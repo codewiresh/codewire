@@ -50,6 +50,8 @@ pub enum IdentityErrorCode {
     HumanVerificationFailed,
     /// The sign-up email domain is blocked as disposable/throwaway (#8098).
     DisposableEmail,
+    /// The sign-up email domain is not in `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS`.
+    EmailDomainNotAllowed,
 }
 
 #[derive(Deserialize)]
@@ -338,7 +340,8 @@ where
                         | IdentityErrorCode::VerificationEmailUnsent
                         | IdentityErrorCode::InvitationInvalid
                         | IdentityErrorCode::HumanVerificationFailed
-                        | IdentityErrorCode::DisposableEmail),
+                        | IdentityErrorCode::DisposableEmail
+                        | IdentityErrorCode::EmailDomainNotAllowed),
                     ),
                 ..
             }) => (None, Some(code), None),

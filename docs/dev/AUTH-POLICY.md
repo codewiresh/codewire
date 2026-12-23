@@ -371,6 +371,13 @@ with no external runtime API dependency (#8098).
   Addy.io) are explicitly allowlisted so they are never accidentally blocked by
   the built-in disposable list.
 - **Operator overrides and precedence:**
+  0. `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS` (optional, unset by default): when set,
+     a comma-separated allowlist of exact email domains permitted to create new
+     accounts. Any other domain, subdomain, or malformed address fails closed
+     with `403` `email_domain_not_allowed` (or OAuth redirect
+     `/login?oauth_error=email_domain_not_allowed`) before Turnstile, database
+     writes, or rate-limit consumption, while existing accounts still sign in.
+     Must not overlap with `IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST`.
   1. `IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST`: comma-separated domains always allowed
      (overrides the built-in disposable blocklist).
   2. `IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST`: comma-separated additional domains

@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use codewire_server_core::AppError;
 
 pub const DISPOSABLE_EMAIL_POLICY_ENV: &str = "IDP_SIGNUP_DISPOSABLE_EMAIL_POLICY";
+pub const ALLOWED_EMAIL_DOMAINS_ENV: &str = "IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS";
 pub const EMAIL_DOMAIN_ALLOWLIST_ENV: &str = "IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST";
 pub const EMAIL_DOMAIN_BLOCKLIST_ENV: &str = "IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST";
 
@@ -23,6 +24,24 @@ pub const DISPOSABLE_EMAIL_ERROR_CODE: &str = "disposable_email";
 
 /// User-facing detail emitted by the IdP when a sign-up email domain is blocked.
 pub const DISPOSABLE_EMAIL_ERROR_DETAIL: &str = "Disposable or temporary email addresses are not allowed. Use a permanent email address or a privacy relay.";
+
+/// Machine-readable error code emitted when `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS`
+/// is configured and a sign-up email's domain is not in the allowlist.
+pub const EMAIL_DOMAIN_NOT_ALLOWED_ERROR_CODE: &str = "email_domain_not_allowed";
+
+/// User-facing detail emitted by the IdP when a sign-up email domain is not in
+/// `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS`.
+pub const EMAIL_DOMAIN_NOT_ALLOWED_ERROR_DETAIL: &str =
+    "Sign-up is restricted to approved email domains.";
+
+/// Why a sign-up email address was refused by [`SignupEmailDomainPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmailDomainRefusal {
+    /// The domain is on the built-in disposable list or operator blocklist.
+    Disposable,
+    /// `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS` is set and the exact domain is not listed.
+    DomainNotAllowed,
+}
 
 const RAW_DISPOSABLE_DOMAINS: &str = include_str!("disposable_email_domains.txt");
 
@@ -100,6 +119,10 @@ impl DisposableEmailPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignupEmailDomainPolicy {
     disposable_policy: DisposableEmailPolicy,
+    /// When non-empty (`IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS`), only exact matches
+    /// in this set may create a new account; every other domain (including
+    /// subdomains and malformed addresses) fails closed.
+    restricted_allowed: Arc<BTreeSet<String>>,
     extra_allowed: Arc<BTreeSet<String>>,
     extra_blocked: Arc<BTreeSet<String>>,
 }
@@ -109,6 +132,10 @@ impl SignupEmailDomainPolicy {
     pub fn from_values(mut value: impl FnMut(&str) -> Option<String>) -> anyhow::Result<Self> {
         let disposable_policy =
             DisposableEmailPolicy::from_env_value(value(DISPOSABLE_EMAIL_POLICY_ENV).as_deref())?;
+        let restricted_allowed = parse_domain_list(
+            ALLOWED_EMAIL_DOMAINS_ENV,
+            value(ALLOWED_EMAIL_DOMAINS_ENV).as_deref(),
+        )?;
         let extra_allowed = parse_domain_list(
             EMAIL_DOMAIN_ALLOWLIST_ENV,
             value(EMAIL_DOMAIN_ALLOWLIST_ENV).as_deref(),
@@ -122,8 +149,14 @@ impl SignupEmailDomainPolicy {
                 "domain `{conflict}` cannot appear in both {EMAIL_DOMAIN_ALLOWLIST_ENV} and {EMAIL_DOMAIN_BLOCKLIST_ENV}"
             );
         }
+        if let Some(conflict) = restricted_allowed.intersection(&extra_blocked).next() {
+            anyhow::bail!(
+                "domain `{conflict}` cannot appear in both {ALLOWED_EMAIL_DOMAINS_ENV} and {EMAIL_DOMAIN_BLOCKLIST_ENV}"
+            );
+        }
         Ok(Self {
             disposable_policy,
+            restricted_allowed: Arc::new(restricted_allowed),
             extra_allowed: Arc::new(extra_allowed),
             extra_blocked: Arc::new(extra_blocked),
         })
@@ -138,48 +171,71 @@ impl SignupEmailDomainPolicy {
         self.disposable_policy
     }
 
-    /// Returns `Ok(())` when `email` is permitted to sign up, or a `400`
-    /// `disposable_email` [`AppError`] when its domain is blocked.
+    /// Returns `Ok(())` when `email` is permitted to sign up, or a coded
+    /// [`AppError`] (`403 email_domain_not_allowed` or `400 disposable_email`)
+    /// when its domain is refused.
     pub fn check_email(&self, email: &str) -> Result<(), AppError> {
-        if self.is_email_allowed(email) {
-            Ok(())
-        } else {
-            Err(AppError::Coded {
+        match self.check_email_refusal(email) {
+            Ok(()) => Ok(()),
+            Err(EmailDomainRefusal::DomainNotAllowed) => Err(AppError::Coded {
+                status: StatusCode::FORBIDDEN,
+                code: EMAIL_DOMAIN_NOT_ALLOWED_ERROR_CODE,
+                detail: EMAIL_DOMAIN_NOT_ALLOWED_ERROR_DETAIL.into(),
+            }),
+            Err(EmailDomainRefusal::Disposable) => Err(AppError::Coded {
                 status: StatusCode::BAD_REQUEST,
                 code: DISPOSABLE_EMAIL_ERROR_CODE,
                 detail: DISPOSABLE_EMAIL_ERROR_DETAIL.into(),
-            })
+            }),
         }
     }
 
-    /// Whether `email` is allowed to sign up under this policy.
+    /// Checks whether `email` is permitted to sign up, returning the specific
+    /// refusal reason if not.
     ///
     /// Precedence (highest to lowest):
+    /// 0. `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS` (when non-empty): exact domain
+    ///    match required; any other domain, subdomain, or malformed address
+    ///    fails closed with [`EmailDomainRefusal::DomainNotAllowed`].
     /// 1. `IDP_SIGNUP_EMAIL_DOMAIN_ALLOWLIST` (exact or parent suffix) -> allow
     /// 2. `IDP_SIGNUP_EMAIL_DOMAIN_BLOCKLIST` (exact or parent suffix) -> block
     /// 3. Built-in `PROTECTED_ALLOWED_DOMAINS` (exact or parent suffix) -> allow
     /// 4. Built-in disposable blocklist (when `Block`) -> block
     /// 5. Default -> allow
-    pub fn is_email_allowed(&self, email: &str) -> bool {
+    pub fn check_email_refusal(&self, email: &str) -> Result<(), EmailDomainRefusal> {
+        if !self.restricted_allowed.is_empty() {
+            let Some(domain) = extract_strict_domain(email) else {
+                return Err(EmailDomainRefusal::DomainNotAllowed);
+            };
+            if !self.restricted_allowed.contains(&domain) {
+                return Err(EmailDomainRefusal::DomainNotAllowed);
+            }
+        }
+
         let Some(domain) = extract_normalized_domain(email) else {
-            return true;
+            return Ok(());
         };
 
         if matches_any_suffix(&domain, |candidate| self.extra_allowed.contains(candidate)) {
-            return true;
+            return Ok(());
         }
         if matches_any_suffix(&domain, |candidate| self.extra_blocked.contains(candidate)) {
-            return false;
+            return Err(EmailDomainRefusal::Disposable);
         }
         if matches_any_suffix(&domain, is_protected_allowed_domain) {
-            return true;
+            return Ok(());
         }
         if self.disposable_policy == DisposableEmailPolicy::Block
             && matches_any_suffix(&domain, is_builtin_disposable_domain)
         {
-            return false;
+            return Err(EmailDomainRefusal::Disposable);
         }
-        true
+        Ok(())
+    }
+
+    /// Whether `email` is allowed to sign up under this policy.
+    pub fn is_email_allowed(&self, email: &str) -> bool {
+        self.check_email_refusal(email).is_ok()
     }
 }
 
@@ -213,6 +269,23 @@ fn extract_normalized_domain(email: &str) -> Option<String> {
         return None;
     }
     Some(domain.to_ascii_lowercase())
+}
+
+/// Strictly extract and normalize the domain part of an email address for
+/// fail-closed allowlist matching: requires exactly one `@`, a non-empty local
+/// part with no whitespace, and a syntactically valid domain.
+fn extract_strict_domain(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    let (local, raw_domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || local.chars().any(char::is_whitespace)
+        || raw_domain.contains('@')
+        || raw_domain.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let domain = raw_domain.trim_end_matches('.').to_ascii_lowercase();
+    is_valid_domain(&domain).then_some(domain)
 }
 
 /// Test `domain` and each multi-label parent suffix (e.g. `a.b.example.com`,
@@ -470,5 +543,90 @@ mod tests {
         })
         .unwrap_err();
         assert!(conflict.to_string().contains("example.com"));
+
+        let restricted_conflict = SignupEmailDomainPolicy::from_values(|key| match key {
+            ALLOWED_EMAIL_DOMAINS_ENV => Some("corp.example".into()),
+            EMAIL_DOMAIN_BLOCKLIST_ENV => Some("CORP.EXAMPLE.".into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(restricted_conflict.to_string().contains("corp.example"));
+
+        for bad_restricted in [
+            "corp.example,",
+            ",corp.example",
+            "localhost",
+            "a@corp.example",
+        ] {
+            let error = SignupEmailDomainPolicy::from_values(|key| match key {
+                ALLOWED_EMAIL_DOMAINS_ENV => Some(bad_restricted.into()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(ALLOWED_EMAIL_DOMAINS_ENV),
+                "for `{bad_restricted}`: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_allowed_domains_fail_closed_for_everything_else() {
+        let policy = SignupEmailDomainPolicy::from_values(|key| match key {
+            ALLOWED_EMAIL_DOMAINS_ENV => Some("corp.example, Team.Example.".into()),
+            _ => None,
+        })
+        .unwrap();
+
+        for allowed in [
+            "alice@corp.example",
+            "ALICE@CORP.EXAMPLE",
+            "alice@corp.example.",
+            "  bob@team.example  ",
+        ] {
+            assert!(
+                policy.is_email_allowed(allowed),
+                "expected `{allowed}` to be allowed"
+            );
+            assert!(policy.check_email(allowed).is_ok());
+        }
+
+        for refused in [
+            "alice@other.example",
+            "alice@sub.corp.example",
+            "alice@notcorp.example",
+            "agent@agentmail.to",
+            "user@proton.me",
+            "user@gmail.com",
+            "burner@mailinator.com",
+            "",
+            "no-at-sign",
+            "@corp.example",
+            "a@b@corp.example",
+            "alice bob@corp.example",
+            "alice@corp.example extra",
+        ] {
+            assert!(
+                !policy.is_email_allowed(refused),
+                "expected `{refused}` to be refused"
+            );
+            assert_eq!(
+                policy.check_email_refusal(refused),
+                Err(EmailDomainRefusal::DomainNotAllowed),
+                "unexpected refusal for `{refused}`"
+            );
+            let error = policy.check_email(refused).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    AppError::Coded {
+                        status: StatusCode::FORBIDDEN,
+                        code: EMAIL_DOMAIN_NOT_ALLOWED_ERROR_CODE,
+                        ..
+                    }
+                ),
+                "unexpected error for `{refused}`: {error:?}"
+            );
+        }
     }
 }

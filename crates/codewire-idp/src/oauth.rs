@@ -141,6 +141,8 @@ enum Refusal {
     InviteOnly,
     /// New sign-up email domain is on the disposable/throwaway blocklist (#8098).
     DisposableEmail,
+    /// New sign-up email domain is not in `IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS`.
+    EmailDomainNotAllowed,
     /// Anything else: the provider failed or answered badly.
     Failed,
 }
@@ -159,6 +161,7 @@ impl Refusal {
             | Self::Disabled
             | Self::InviteOnly
             | Self::DisposableEmail
+            | Self::EmailDomainNotAllowed
             | Self::Failed => LinkResult::Failed,
         }
     }
@@ -175,6 +178,9 @@ impl Refusal {
             Self::InviteOnly => "invite_only",
             Self::DisposableEmail => {
                 crate::auth_session::signup_email_domain::DISPOSABLE_EMAIL_ERROR_CODE
+            }
+            Self::EmailDomainNotAllowed => {
+                crate::auth_session::signup_email_domain::EMAIL_DOMAIN_NOT_ALLOWED_ERROR_CODE
             }
             Self::Failed => "failed",
         }
@@ -983,15 +989,23 @@ async fn resolve(
                     tx.rollback().await.map_err(failed)?;
                     return Err(Refusal::InviteOnly);
                 }
-                [] if !state
+                [] if let Err(refusal) = state
                     .session
                     .signup_invite_policy
                     .email_domain_policy()
-                    .is_email_allowed(&identity.email) =>
+                    .check_email_refusal(&identity.email) =>
                 {
                     tx.rollback().await.map_err(failed)?;
-                    crate::abuse_metrics::sign_up_refused(StatusCode::BAD_REQUEST);
-                    return Err(Refusal::DisposableEmail);
+                    match refusal {
+                        crate::auth_session::signup_email_domain::EmailDomainRefusal::Disposable => {
+                            crate::abuse_metrics::sign_up_refused(StatusCode::BAD_REQUEST);
+                            return Err(Refusal::DisposableEmail);
+                        }
+                        crate::auth_session::signup_email_domain::EmailDomainRefusal::DomainNotAllowed => {
+                            crate::abuse_metrics::sign_up_refused(StatusCode::FORBIDDEN);
+                            return Err(Refusal::EmailDomainNotAllowed);
+                        }
+                    }
                 }
                 [] => {
                     tx.commit().await.map_err(failed)?;

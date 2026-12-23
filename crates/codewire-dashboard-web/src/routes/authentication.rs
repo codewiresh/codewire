@@ -335,6 +335,7 @@ fn oauth_error_message(code: &str) -> Option<&'static str> {
         "disposable_email" => {
             "Disposable or temporary email addresses can't be used to sign up. Use a permanent email address or a privacy relay."
         }
+        "email_domain_not_allowed" => "Sign-up is restricted to approved email domains.",
         _ => {
             "Sign-in with that provider didn't finish. Try again, or sign in with your email and password."
         }

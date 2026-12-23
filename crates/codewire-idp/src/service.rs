@@ -472,5 +472,17 @@ mod tests {
                 .to_string()
                 .contains("IDP_SIGNUP_DISPOSABLE_EMAIL_POLICY")
         );
+
+        let restricted = IdpConfig::from_values(|key| match key {
+            "PUBLIC_OIDC_ISSUER_URL" => Some("https://idp.example".to_owned()),
+            "IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS" => Some("corp.example, team.example".to_owned()),
+            _ => None,
+        })
+        .expect("restricted email domain allowlist resolves");
+        let restricted_policy = restricted.signup_invite_policy.email_domain_policy();
+        assert!(restricted_policy.is_email_allowed("alice@corp.example"));
+        assert!(restricted_policy.is_email_allowed("bob@team.example"));
+        assert!(!restricted_policy.is_email_allowed("carol@gmail.com"));
+        assert!(!restricted_policy.is_email_allowed("dave@sub.corp.example"));
     }
 }

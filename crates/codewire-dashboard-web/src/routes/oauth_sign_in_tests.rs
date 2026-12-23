@@ -458,6 +458,10 @@ async fn a_failed_provider_sign_in_shows_a_fixed_message() {
             "disposable_email",
             "Disposable or temporary email addresses can&#39;t be used to sign up.",
         ),
+        (
+            "email_domain_not_allowed",
+            "Sign-up is restricted to approved email domains.",
+        ),
         ("unavailable", "isn&#39;t available right now"),
         ("failed", "didn&#39;t finish"),
         ("%3Cscript%3Ealert(1)%3C%2Fscript%3E", "didn&#39;t finish"),

@@ -242,3 +242,49 @@ async fn operator_allowlist_and_blocklist_overrides_apply_at_signup() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "disposable_email", "{body}");
 }
+
+#[tokio::test]
+async fn restricted_allowed_email_domains_fail_closed_before_database_access() {
+    let pool = lazy_pool();
+    let domain_policy =
+        codewire_idp::auth_session::SignupEmailDomainPolicy::from_values(|key| match key {
+            "IDP_SIGNUP_ALLOWED_EMAIL_DOMAINS" => Some("corp.example, team.example".into()),
+            _ => None,
+        })
+        .unwrap();
+    let policy = codewire_idp::auth_session::SignupInvitePolicy::open()
+        .with_email_domain_policy(domain_policy);
+    let app = codewire_idp::auth_session::router(pool, false, policy);
+
+    for allowed in ["alice@corp.example", "BOB@TEAM.EXAMPLE"] {
+        let payload = format!(r#"{{"email":"{allowed}","password":"CorrectHorse9#xy"}}"#);
+        let (status, body) = post_json(app.clone(), "/api/auth/sign-up", &payload).await;
+        // Mail is disabled in this lazy-pool test router, so reaching 503 proves
+        // the allowlisted address passed domain validation.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{allowed}: {body}");
+    }
+
+    for refused in [
+        "outsider@gmail.com",
+        "outsider@sub.corp.example",
+        "outsider@notcorp.example",
+        "agent@agentmail.to",
+        "malformed-address",
+        "a@b@corp.example",
+    ] {
+        let payload = format!(r#"{{"email":"{refused}","password":"CorrectHorse9#xy"}}"#);
+        let (status, body) = post_json(app.clone(), "/api/auth/sign-up", &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}: {body}");
+        assert_eq!(
+            body["code"], "email_domain_not_allowed",
+            "{refused}: {body}"
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("restricted to approved email domains"),
+            "{refused}: {body}"
+        );
+    }
+}

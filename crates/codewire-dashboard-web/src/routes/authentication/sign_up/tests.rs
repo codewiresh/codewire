@@ -638,6 +638,15 @@ async fn a_disposable_email_refusal_shows_its_user_facing_message() {
     );
 }
 
+#[tokio::test]
+async fn an_email_domain_not_allowed_refusal_shows_its_user_facing_message() {
+    let body = refused_sign_up(StatusCode::FORBIDDEN, "email_domain_not_allowed", false).await;
+    assert!(
+        body.contains("Sign-up is restricted to approved email domains."),
+        "{body}"
+    );
+}
+
 #[test]
 fn only_a_plausible_token_and_an_address_hint_are_kept() {
     assert_eq!(super::invitation_token(" token-1 "), "token-1");

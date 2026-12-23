@@ -354,6 +354,9 @@ fn refusal_message<T>(identity: &IdentityResponse<T>, operation: &'static str) -
         Some(IdentityErrorCode::DisposableEmail) => {
             "Disposable or temporary email addresses can't be used to sign up. Use a permanent email address or a privacy relay.".to_owned()
         }
+        Some(IdentityErrorCode::EmailDomainNotAllowed) => {
+            "Sign-up is restricted to approved email domains.".to_owned()
+        }
         _ => user_message(identity.status, operation).to_owned(),
     }
 }
