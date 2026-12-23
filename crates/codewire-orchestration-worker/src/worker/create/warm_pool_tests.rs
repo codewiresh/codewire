@@ -136,9 +136,8 @@ fn confidential_tier_settings_leave_commodity_pools_unchanged() {
         disk_gib: 120,
     };
     for shape in shapes().into_iter().chain([hosted_default]) {
-        let commodity_only = render_configured_warm_pool(&dev_cfg(), shape, 2).unwrap();
-        let with_confidential =
-            render_configured_warm_pool(&confidential_enabled, shape, 2).unwrap();
+        let commodity_only = render_configured_warm_pool(&dev_cfg(), shape).unwrap();
+        let with_confidential = render_configured_warm_pool(&confidential_enabled, shape).unwrap();
         // The revision is what the reconciler compares: equal, no Recreate.
         assert_eq!(with_confidential.revision, commodity_only.revision);
         assert_eq!(with_confidential.name, commodity_only.name);
@@ -157,7 +156,7 @@ fn pool_template_equals_the_environment_rendering_of_its_shape() {
             ..dev_cfg()
         };
         for shape in shapes() {
-            let pool = render_configured_warm_pool(&cfg, shape, 2).unwrap();
+            let pool = render_configured_warm_pool(&cfg, shape).unwrap();
             for env in [environment(shape), environment_with_selection(shape)] {
                 let opts = environment_opts(&cfg, &env);
                 assert!(!opts.workspace_binding_url.is_empty());
@@ -226,7 +225,7 @@ fn pool_opts_use_the_canonical_image_and_carry_no_identity() {
     assert!(opts.name.is_empty() && opts.environment_id.is_empty());
     assert!(opts.organization_id.is_empty() && opts.operation_generation == 0);
     assert!(opts.projection_selection_sha256.is_none());
-    let objects = render_configured_warm_pool(&cfg, shapes()[0], 2).unwrap();
+    let objects = render_configured_warm_pool(&cfg, shapes()[0]).unwrap();
     assert!(objects.name.starts_with("cw-pool-1000m-4096mi-10gi-"));
     assert_eq!(objects.template["metadata"]["namespace"], SANDBOX_NAMESPACE);
 }
@@ -240,7 +239,7 @@ fn confidential_is_never_pooled() {
     for shape in shapes() {
         let error = warm_pool_template_opts(&cfg, shape).unwrap_err();
         assert!(error.to_string().contains("confidential"), "{error}");
-        assert!(render_configured_warm_pool(&cfg, shape, 2).is_err());
+        assert!(render_configured_warm_pool(&cfg, shape).is_err());
     }
 }
 
@@ -265,14 +264,14 @@ fn unbindable_and_unmanaged_runtimes_render_no_pool() {
         allow_diagnostic_runtime: true,
         ..diagnostic
     };
-    assert!(render_configured_warm_pool(&diagnostic_cluster, shape, 1).is_ok());
+    assert!(render_configured_warm_pool(&diagnostic_cluster, shape).is_ok());
 
     // A managed cluster pools only digest-pinned images.
     let tagged = SandboxWorkerCfg {
         daemon_image: "registry.example.invalid/codewire/daemon:main-4b5b65d-1783969421".into(),
         ..dev_cfg()
     };
-    let error = render_configured_warm_pool(&tagged, shape, 2).unwrap_err();
+    let error = render_configured_warm_pool(&tagged, shape).unwrap_err();
     assert!(error.to_string().contains("digest-pinned"), "{error}");
 }
 
@@ -301,7 +300,7 @@ fn every_warm_pool_runs_only_the_canonical_image_and_the_platform_keepalive() {
                 "{shape:?}: {:?}",
                 opts.image_command
             );
-            let objects = render_configured_warm_pool(&cfg, shape, 1).unwrap();
+            let objects = render_configured_warm_pool(&cfg, shape).unwrap();
             let containers = objects.template["spec"]["podTemplate"]["spec"]["containers"]
                 .as_array()
                 .unwrap()
@@ -349,7 +348,7 @@ fn every_warm_pool_runs_only_the_canonical_image_and_the_platform_keepalive() {
             image_command: command.clone(),
             ..warm_pool_template_opts(&cfg, shapes()[0]).unwrap()
         };
-        let error = render_warm_pool(&cfg.sandbox_namespace, &entrypoint, 1, false).unwrap_err();
+        let error = render_warm_pool(&cfg.sandbox_namespace, &entrypoint, false).unwrap_err();
         assert!(
             error.to_string().contains("never a workload entrypoint"),
             "{command:?}: {error}"
@@ -397,7 +396,7 @@ fn a_broker_mode_warm_pool_matches_its_golden_file() {
         shapes()[0],
     );
     opts.hosted_egress = Some(broker_egress());
-    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, 2, false).unwrap();
+    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, false).unwrap();
     crate::test_golden::assert_golden(
         "warm-pool-broker-sandboxtemplate.golden.json",
         &objects.template,
@@ -432,9 +431,9 @@ fn the_admission_policy_names_the_broker_rendering() {
         shapes()[0],
     );
     let server = opts.server_namespace.clone();
-    let today = render_warm_pool(&cfg.sandbox_namespace, &opts, 2, false).unwrap();
+    let today = render_warm_pool(&cfg.sandbox_namespace, &opts, false).unwrap();
     opts.hosted_egress = Some(broker_egress());
-    let broker = render_warm_pool(&cfg.sandbox_namespace, &opts, 2, false).unwrap();
+    let broker = render_warm_pool(&cfg.sandbox_namespace, &opts, false).unwrap();
     let pod = |template: &Value| template["spec"]["podTemplate"]["spec"].clone();
     let workspace_env = |template: &Value| -> Vec<String> {
         pod(template)["containers"]
@@ -546,9 +545,8 @@ fn warm_pool_matches_golden_files() {
         &standard_runtime_profile_spec(&cfg),
         shapes()[0],
     );
-    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, 2, false).unwrap();
+    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, false).unwrap();
     crate::test_golden::assert_golden("warm-pool-sandboxtemplate.golden.json", &objects.template);
-    crate::test_golden::assert_golden("warm-pool-sandboxwarmpool.golden.json", &objects.pool);
     // Policy drift runs main's trusted Pod builder, which still lists this
     // golden. It stays, the same template, until that builder stops naming
     // it (#4026).
@@ -617,7 +615,7 @@ fn rendered_pool_templates_pass_the_admission_volume_rule() {
         ),
     ] {
         for shape in shapes() {
-            let rendered = render_configured_warm_pool(&cfg, shape, 1).unwrap();
+            let rendered = render_configured_warm_pool(&cfg, shape).unwrap();
             let volumes = rendered.template["spec"]["podTemplate"]["spec"]["volumes"]
                 .as_array()
                 .unwrap();
@@ -1332,7 +1330,7 @@ fn runc_warm_pool_member_permits_only_non_privileged_daemon_init_root() {
     cfg.runtime_profile = "runc".into();
     cfg.allow_diagnostic_runtime = true;
     let wanted = warm_pool_template_opts(&cfg, shapes()[0]).unwrap();
-    let rendered = render_warm_pool(&cfg.sandbox_namespace, &wanted, 1, true).unwrap();
+    let rendered = render_warm_pool(&cfg.sandbox_namespace, &wanted, true).unwrap();
     let spec = rendered.template["spec"]["podTemplate"]["spec"].clone();
     assert_eq!(pool_member_isolated(&spec, &wanted), Ok(()));
 
@@ -1368,7 +1366,7 @@ fn runc_warm_pool_member_permits_only_non_privileged_daemon_init_root() {
 fn a_standard_warm_pool_matches_its_golden_file() {
     let cfg = standard_cfg();
     let opts = warm_pool_template_opts(&cfg, shapes()[0]).unwrap();
-    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, 2, false).unwrap();
+    let objects = render_warm_pool(&cfg.sandbox_namespace, &opts, false).unwrap();
     // A standard pool serves only the canonical workspace image, so its
     // rendering names the published pin, and its revision and name hash it.
     // The file names a synthetic digest and a zero revision instead, so a pin
@@ -1428,7 +1426,6 @@ fn the_admission_policy_names_the_standard_pool_rendering() {
     let standard = render_warm_pool(
         &cfg.sandbox_namespace,
         &warm_pool_template_opts(&cfg, shapes()[0]).unwrap(),
-        2,
         false,
     )
     .unwrap();
@@ -1439,7 +1436,7 @@ fn the_admission_policy_names_the_standard_pool_rendering() {
         shapes()[0],
     );
     broker_opts.hosted_egress = Some(broker_egress());
-    let broker = render_warm_pool(&cfg.sandbox_namespace, &broker_opts, 2, false).unwrap();
+    let broker = render_warm_pool(&cfg.sandbox_namespace, &broker_opts, false).unwrap();
     let before = workspace_env(&broker.template);
     let mut added: Vec<String> = workspace_env(&standard.template)
         .into_iter()

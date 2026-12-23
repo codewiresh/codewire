@@ -99,7 +99,7 @@ fn configured_shapes_render_through_the_identity_free_pool_renderer() {
             .starts_with("cw-pool-1000m-4096mi-10gi-")
     );
     assert_eq!(config.wanted.pools[1].configured.members, 1);
-    assert_eq!(rendered.pools[1].objects.pool["spec"]["replicas"], 1);
+    assert_eq!(rendered.pools[1].configured.members, 1);
     assert_eq!(runtime_classes(&rendered), ["gvisor"]);
     // A 32 GiB pool renders its memory tier's class, listed once.
     let tiers = WarmPoolConfig::from_cfg(

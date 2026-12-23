@@ -166,6 +166,31 @@ async fn empty_cluster_short_circuits_without_listing_sandboxes_or_claims() {
     );
 }
 
+fn legacy_warm_pool_json(pool: &DesiredPool, replicas: i64) -> Value {
+    json!({
+        "apiVersion": EXTENSIONS_API_VERSION,
+        "kind": "SandboxWarmPool",
+        "metadata": {
+            "name": pool.objects.name,
+            "namespace": NAMESPACE,
+            "uid": "pool-uid",
+            "resourceVersion": "20",
+            "labels": {
+                "app.kubernetes.io/managed-by": "codewire",
+                "codewire.sh/type": crate::sandbox::warm_pool::WARM_POOL_TYPE,
+            },
+            "annotations": {
+                crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION: pool.objects.revision,
+            },
+        },
+        "spec": {
+            "replicas": replicas,
+            "sandboxTemplateRef": { "name": pool.objects.name },
+            "updateStrategy": { "type": "Recreate" },
+        },
+    })
+}
+
 #[tokio::test]
 async fn drain_scales_to_zero_deletes_unclaimed_members_then_pool_and_template() {
     let pool = rendered_pool();
@@ -176,10 +201,7 @@ async fn drain_scales_to_zero_deletes_unclaimed_members_then_pool_and_template()
     live_template["metadata"]["uid"] = json!("tmpl-uid");
     live_template["metadata"]["resourceVersion"] = json!("10");
 
-    let mut live_pool = pool.objects.pool.clone();
-    live_pool["metadata"]["uid"] = json!("pool-uid");
-    live_pool["metadata"]["resourceVersion"] = json!("20");
-    live_pool["spec"]["replicas"] = json!(1);
+    let live_pool = legacy_warm_pool_json(&pool, 1);
 
     let member = json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
@@ -260,10 +282,7 @@ async fn drain_maps_409_to_conflict_and_404_delete_to_wrote() {
     let pool = rendered_pool();
     let name = pool.objects.name.clone();
 
-    let mut live_pool = pool.objects.pool.clone();
-    live_pool["metadata"]["uid"] = json!("pool-uid");
-    live_pool["metadata"]["resourceVersion"] = json!("20");
-    live_pool["spec"]["replicas"] = json!(0);
+    let live_pool = legacy_warm_pool_json(&pool, 0);
 
     let cluster = Arc::new(Mutex::new(Cluster {
         pools: BTreeMap::from([(name.clone(), live_pool)]),

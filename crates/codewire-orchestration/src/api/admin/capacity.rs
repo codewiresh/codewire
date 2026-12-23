@@ -290,7 +290,7 @@ fn shape_reservations(
                 memory_mib: *memory_mib,
                 disk_gib: SHAPE_DISK_GIB,
             };
-            let reservation = render_configured_warm_pool(&state.sandbox_cfg, shape, 0)
+            let reservation = render_configured_warm_pool(&state.sandbox_cfg, shape)
                 .inspect_err(|error| {
                     tracing::warn!(shape = name, error = %format!("{error:#}"), "capacity: shape not rendered");
                 })
@@ -417,7 +417,6 @@ async fn read_cluster(state: &ApiState, kube: &kube::Client) -> anyhow::Result<C
                 memory_mib,
                 disk_gib: SHAPE_DISK_GIB,
             },
-            0,
         )?
         .template;
         let pod_spec = &template["spec"]["podTemplate"]["spec"];

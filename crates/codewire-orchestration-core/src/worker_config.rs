@@ -133,7 +133,6 @@ impl WarmPoolConfig {
                 render_configured_warm_pool_for_profile_and_preload(
                     cfg,
                     entry.configured.shape,
-                    entry.configured.members,
                     entry.profile.as_deref(),
                     entry.prewarm_browser,
                 )?;
@@ -738,9 +737,8 @@ pub fn workspace_binding_configured(cfg: &SandboxWorkerCfg) -> bool {
 pub fn render_configured_warm_pool(
     cfg: &SandboxWorkerCfg,
     shape: WorkspaceShape,
-    replicas: i32,
 ) -> anyhow::Result<WarmPoolObjects> {
-    render_configured_warm_pool_for_profile(cfg, shape, replicas, None)
+    render_configured_warm_pool_for_profile(cfg, shape, None)
 }
 
 /// [`render_configured_warm_pool`] with an optional per-pool runtime profile
@@ -748,22 +746,14 @@ pub fn render_configured_warm_pool(
 pub fn render_configured_warm_pool_for_profile(
     cfg: &SandboxWorkerCfg,
     shape: WorkspaceShape,
-    replicas: i32,
     profile_override: Option<&str>,
 ) -> anyhow::Result<WarmPoolObjects> {
-    render_configured_warm_pool_for_profile_and_preload(
-        cfg,
-        shape,
-        replicas,
-        profile_override,
-        false,
-    )
+    render_configured_warm_pool_for_profile_and_preload(cfg, shape, profile_override, false)
 }
 
 pub fn render_configured_warm_pool_for_profile_and_preload(
     cfg: &SandboxWorkerCfg,
     shape: WorkspaceShape,
-    replicas: i32,
     profile_override: Option<&str>,
     prewarm_browser: bool,
 ) -> anyhow::Result<WarmPoolObjects> {
@@ -772,12 +762,7 @@ pub fn render_configured_warm_pool_for_profile_and_preload(
         profile_override,
         prewarm_browser,
     )?;
-    render_warm_pool(
-        &cfg.sandbox_namespace,
-        &opts,
-        replicas,
-        cfg.allow_diagnostic_runtime,
-    )
+    render_warm_pool(&cfg.sandbox_namespace, &opts, cfg.allow_diagnostic_runtime)
 }
 
 /// Resolves per-zone direct-UDP VIP and port bounds from

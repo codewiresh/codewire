@@ -70,7 +70,6 @@ MEASURED_ROOTS_ENV = "CODEWIRE_MEASURED_BINDING_ROOTS"
 MEASURED_ENVIRONMENT_ENV = "CODEWIRE_MEASURED_ENVIRONMENT_ID"
 BINDING_URL_ENV = "CODEWIRE_WORKSPACE_BINDING_URL"
 POOL_TEMPLATE_FIXTURE = "crates/codewire-orchestration/tests/fixtures/sandbox/warm-pool-sandboxtemplate.golden.json"
-POOL_FIXTURE = "crates/codewire-orchestration/tests/fixtures/sandbox/warm-pool-sandboxwarmpool.golden.json"
 TEMPLATE_GOLDENS = "crates/codewire-orchestration/tests/fixtures/sandbox"
 ENVIRONMENT_BROKER_FIXTURE = "crates/codewire-orchestration/tests/fixtures/sandbox/environment-broker-sandboxtemplate.golden.json"
 RUN_VOLUME = {"name": "codewire-run", "emptyDir": {"medium": "Memory", "sizeLimit": "16Mi"}}
@@ -778,47 +777,33 @@ def init_data_text(template: dict[str, Any]) -> str | None:
         return None
 
 
-def pool_violations(template: dict[str, Any], pool: dict[str, Any], label: str) -> list[str]:
+def pool_violations(template: dict[str, Any], label: str) -> list[str]:
     output: list[str] = []
     name = (template.get("metadata") or {}).get("name", "")
     if not POOL_NAME.fullmatch(str(name)):
         output.append(f"{label}: template name {name!r} is not a cw-pool-<cpu>m-<mem>mi-<disk>gi-<h8> name")
-    if template.get("kind") != "SandboxTemplate" or pool.get("kind") != "SandboxWarmPool":
-        output.append(f"{label}: objects are not a SandboxTemplate and its SandboxWarmPool")
-    if (pool.get("metadata") or {}).get("name") != name or (pool.get("metadata") or {}).get("namespace") != (
-        template.get("metadata") or {}
-    ).get("namespace"):
-        output.append(f"{label}: pool and template do not share one name and namespace")
-    expected_spec_keys = {"replicas", "sandboxTemplateRef", "updateStrategy"}
-    pool_spec = pool.get("spec") or {}
-    if set(pool_spec) != expected_spec_keys or pool_spec.get("sandboxTemplateRef") != {"name": name}:
-        output.append(f"{label}: pool spec is not exactly its own template, replicas and update strategy")
-    replicas = pool_spec.get("replicas")
-    if not isinstance(replicas, int) or isinstance(replicas, bool) or replicas < 0:
-        output.append(f"{label}: pool replicas are not a non-negative integer")
-    if pool_spec.get("updateStrategy") != {"type": "Recreate"}:
-        output.append(f"{label}: pool does not recreate stale members")
+    if template.get("kind") != "SandboxTemplate":
+        output.append(f"{label}: object is not a SandboxTemplate")
     revision = pool_revision(template)
     # Review M1: the workspace container carries exactly its revision, which
     # the bind reads from the immutable Pod spec.
     if revision_markers(template) != [("workspace", {"name": POOL_REVISION_ENV, "value": revision})]:
         output.append(f"{label}: the workspace container does not carry exactly its pool revision")
-    for kind, obj in (("template", template), ("pool", pool)):
-        metadata = obj.get("metadata") or {}
-        if metadata.get("labels") != POOL_LABELS:
-            output.append(f"{label}: {kind} labels are not exactly the pool labels")
-        if metadata.get("annotations") != {POOL_REVISION: revision}:
-            output.append(f"{label}: {kind} {POOL_REVISION} is not the SHA-256 of the template spec")
-        text = json.dumps(obj, sort_keys=True)
-        if UUID.search(text):
-            output.append(f"{label}: {kind} carries a UUID")
-        if ENVIRONMENT_LABEL in text:
-            output.append(f"{label}: {kind} carries the environment label")
-        for fragment in POOL_FORBIDDEN_TEXT:
-            if fragment in text:
-                output.append(f"{label}: {kind} carries {fragment}")
-        for key in sorted(SECRET_KEYS.intersection(walk_keys(obj))):
-            output.append(f"{label}: {kind} references a secret through {key}")
+    metadata = template.get("metadata") or {}
+    if metadata.get("labels") != POOL_LABELS:
+        output.append(f"{label}: template labels are not exactly the pool labels")
+    if metadata.get("annotations") != {POOL_REVISION: revision}:
+        output.append(f"{label}: template {POOL_REVISION} is not the SHA-256 of the template spec")
+    text = json.dumps(template, sort_keys=True)
+    if UUID.search(text):
+        output.append(f"{label}: template carries a UUID")
+    if ENVIRONMENT_LABEL in text:
+        output.append(f"{label}: template carries the environment label")
+    for fragment in POOL_FORBIDDEN_TEXT:
+        if fragment in text:
+            output.append(f"{label}: template carries {fragment}")
+    for key in sorted(SECRET_KEYS.intersection(walk_keys(template))):
+        output.append(f"{label}: template references a secret through {key}")
     pod = ((template.get("spec") or {}).get("podTemplate") or {})
     if (pod.get("metadata") or {}).get("labels") != POOL_POD_LABELS:
         output.append(f"{label}: member Pod labels are not exactly the workspace type")
@@ -840,61 +825,57 @@ def pool_violations(template: dict[str, Any], pool: dict[str, Any], label: str) 
     return output
 
 
-def pool_self_test(template: dict[str, Any], pool: dict[str, Any]) -> None:
+def pool_self_test(template: dict[str, Any]) -> None:
     environment_id = "3d6bb495-efac-419f-bf3a-91696e7c7ca4"
 
     def rejected(name: str, mutate: Any, resign: bool = True) -> None:
-        fixture = {"template": copy.deepcopy(template), "pool": copy.deepcopy(pool)}
+        fixture = copy.deepcopy(template)
         mutate(fixture)
         # Re-sign the spec so each negative fails for its own reason, not only
         # for a stale revision.
-        signed = pool_revision(fixture["template"])
-        for obj in fixture.values() if resign else ():
-            annotations = (obj.get("metadata") or {}).get("annotations")
+        signed = pool_revision(fixture)
+        if resign:
+            annotations = (fixture.get("metadata") or {}).get("annotations")
             if isinstance(annotations, dict) and POOL_REVISION in annotations:
                 annotations[POOL_REVISION] = signed
-        if resign:
-            for _, entry in revision_markers(fixture["template"]):
+            for _, entry in revision_markers(fixture):
                 entry["value"] = signed
-        if not pool_violations(fixture["template"], fixture["pool"], f"negative pool fixture {name}"):
+        if not pool_violations(fixture, f"negative pool fixture {name}"):
             raise RuntimeError(f"negative pool fixture {name} was accepted")
 
     def pod_spec(fixture: dict[str, Any]) -> dict[str, Any]:
-        return fixture["template"]["spec"]["podTemplate"]["spec"]
+        return fixture["spec"]["podTemplate"]["spec"]
 
     def workspace(fixture: dict[str, Any]) -> dict[str, Any]:
         return next(c for c in pod_spec(fixture)["containers"] if c["name"] == "workspace")
 
     def rename(fixture: dict[str, Any], name: str) -> None:
-        fixture["template"]["metadata"]["name"] = name
-        fixture["pool"]["metadata"]["name"] = name
-        fixture["pool"]["spec"]["sandboxTemplateRef"]["name"] = name
+        fixture["metadata"]["name"] = name
 
     def init_data(fixture: dict[str, Any], text: str) -> None:
-        fixture["template"]["spec"]["podTemplate"]["metadata"]["annotations"][KATA_INIT_DATA] = base64.b64encode(
+        fixture["spec"]["podTemplate"]["metadata"]["annotations"][KATA_INIT_DATA] = base64.b64encode(
             gzip.compress(text.encode("utf-8"))
         ).decode("ascii")
 
     rejected("legacy shared name", lambda f: rename(f, "sandbox-warmpool-workspace-5513aec3"))
     rejected("shadow name", lambda f: rename(f, f"shadow-pool-workspace-{environment_id}"))
     rejected("per-environment name", lambda f: rename(f, f"workspace-{environment_id}"))
-    rejected("uppercase hash", lambda f: rename(f, f["template"]["metadata"]["name"].upper()))
-    rejected("template ref mismatch", lambda f: f["pool"]["spec"]["sandboxTemplateRef"].__setitem__("name", "cw-pool-1m-1mi-1gi-00000000"))
-    rejected("pool environment label", lambda f: f["pool"]["metadata"]["labels"].__setitem__(ENVIRONMENT_LABEL, environment_id))
-    rejected("pool organization label", lambda f: f["pool"]["metadata"]["labels"].__setitem__("codewire.sh/org-id", "org"))
-    rejected("member generation label", lambda f: f["template"]["spec"]["podTemplate"]["metadata"]["labels"].__setitem__(
+    rejected("uppercase hash", lambda f: rename(f, f["metadata"]["name"].upper()))
+    rejected("template environment label", lambda f: f["metadata"]["labels"].__setitem__(ENVIRONMENT_LABEL, environment_id))
+    rejected("template organization label", lambda f: f["metadata"]["labels"].__setitem__("codewire.sh/org-id", "org"))
+    rejected("member generation label", lambda f: f["spec"]["podTemplate"]["metadata"]["labels"].__setitem__(
         "codewire.sh/environment-operation-generation", "7"))
-    rejected("missing revision", lambda f: f["pool"]["metadata"].__setitem__("annotations", {}))
-    rejected("stale revision", lambda f: f["template"]["metadata"]["annotations"].__setitem__(POOL_REVISION, "0" * 64), resign=False)
+    rejected("missing revision", lambda f: f["metadata"].__setitem__("annotations", {}))
+    rejected("stale revision", lambda f: f["metadata"]["annotations"].__setitem__(POOL_REVISION, "0" * 64), resign=False)
 
     def stale_marker(f: dict[str, Any]) -> None:
-        for _, entry in revision_markers(f["template"]):
+        for _, entry in revision_markers(f):
             entry["value"] = "0" * 64
 
     rejected("stale revision marker", stale_marker, resign=False)
 
     def no_marker(f: dict[str, Any]) -> None:
-        f["template"]["spec"] = without_revision_marker(f["template"]["spec"])
+        f["spec"] = without_revision_marker(f["spec"])
 
     rejected("missing revision marker", no_marker)
     rejected("unsigned image change", lambda f: workspace(f).__setitem__(
@@ -906,16 +887,14 @@ def pool_self_test(template: dict[str, Any], pool: dict[str, Any]) -> None:
     rejected("tagged support image", lambda f: next(v for v in pod_spec(f)["volumes"] if "image" in v)["image"].__setitem__(
         "reference", "registry.example.invalid/codewire/daemon:main-4b5b65d"))
     rejected("confidential runtime", lambda f: pod_spec(f).__setitem__("runtimeClassName", "confidential"))
-    rejected("confidential tier label", lambda f: f["template"]["spec"]["podTemplate"]["metadata"]["labels"].__setitem__(
+    rejected("confidential tier label", lambda f: f["spec"]["podTemplate"]["metadata"]["labels"].__setitem__(
         "codewire.sh/isolation-tier", "confidential"))
-    rejected("confidential volume", lambda f: f["template"]["spec"]["volumeClaimTemplates"][0]["spec"].__setitem__(
+    rejected("confidential volume", lambda f: f["spec"]["volumeClaimTemplates"][0]["spec"].__setitem__(
         "accessModes", ["ReadWriteOncePod"]))
     rejected("environment init-data", lambda f: init_data(
         f, f'"codewire_workspace_storage_key_id" = "{environment_id}"\n'))
-    rejected("undecodable init-data", lambda f: f["template"]["spec"]["podTemplate"]["metadata"]["annotations"].__setitem__(
+    rejected("undecodable init-data", lambda f: f["spec"]["podTemplate"]["metadata"]["annotations"].__setitem__(
         KATA_INIT_DATA, "not base64"))
-    rejected("stale member reuse", lambda f: f["pool"]["spec"].__setitem__("updateStrategy", {"type": "OnReplenish"}))
-    rejected("negative replicas", lambda f: f["pool"]["spec"].__setitem__("replicas", -1))
     pool_ingress.self_test(template, "warm-pool template ingress")
 
 
@@ -1046,14 +1025,12 @@ def check_identity_free_workspace(args: argparse.Namespace) -> int:
             continue
         base = base or template
         failures.extend(violations(template, rel))
-    pool_objects = []
-    for rel in (POOL_TEMPLATE_FIXTURE, POOL_FIXTURE):
-        try:
-            pool_objects.append(json.loads((ROOT / rel).read_text(encoding="utf-8")))
-        except (OSError, ValueError) as error:
-            failures.append(f"{rel}: unreadable ({error})")
-    if len(pool_objects) == 2:
-        failures.extend(pool_violations(pool_objects[0], pool_objects[1], POOL_FIXTURE))
+    pool_template = None
+    try:
+        pool_template = json.loads((ROOT / POOL_TEMPLATE_FIXTURE).read_text(encoding="utf-8"))
+        failures.extend(pool_violations(pool_template, POOL_TEMPLATE_FIXTURE))
+    except (OSError, ValueError) as error:
+        failures.append(f"{POOL_TEMPLATE_FIXTURE}: unreadable ({error})")
     confidential = None
     try:
         confidential = json.loads((ROOT / CONFIDENTIAL_FIXTURE).read_text(encoding="utf-8"))
@@ -1088,8 +1065,8 @@ def check_identity_free_workspace(args: argparse.Namespace) -> int:
                 if not extra_roots_setting_violations(manifests):
                     raise RuntimeError(f"self-test accepted coordinator extra roots: {name}")
             self_test(base)
-            if len(pool_objects) == 2:
-                pool_self_test(pool_objects[0], pool_objects[1])
+            if pool_template is not None:
+                pool_self_test(pool_template)
             if confidential is not None:
                 confidential_self_test(confidential)
         except RuntimeError as error:

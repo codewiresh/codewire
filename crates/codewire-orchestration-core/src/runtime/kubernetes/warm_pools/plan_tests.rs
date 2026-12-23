@@ -62,11 +62,33 @@ fn live(rendered: &Value, uid: &str) -> DynamicObject {
     object(value)
 }
 
+fn legacy_warm_pool_json(pool: &DesiredPool, replicas: i64) -> Value {
+    json!({
+        "apiVersion": crate::sandbox::EXTENSIONS_API_VERSION,
+        "kind": "SandboxWarmPool",
+        "metadata": {
+            "name": pool.objects.name,
+            "namespace": NAMESPACE,
+            "labels": {
+                "app.kubernetes.io/managed-by": "codewire",
+                "codewire.sh/type": crate::sandbox::warm_pool::WARM_POOL_TYPE,
+            },
+            "annotations": {
+                crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION: pool.objects.revision,
+            },
+        },
+        "spec": {
+            "replicas": replicas,
+            "sandboxTemplateRef": { "name": pool.objects.name },
+            "updateStrategy": { "type": "Recreate" },
+        },
+    })
+}
+
 fn live_pool(pool: &DesiredPool, uid: &str, replicas: i64, ready: i64) -> DynamicObject {
-    let mut value = pool.objects.pool.clone();
+    let mut value = legacy_warm_pool_json(pool, replicas);
     value["metadata"]["uid"] = json!(uid);
     value["metadata"]["resourceVersion"] = json!("52");
-    value["spec"]["replicas"] = json!(replicas);
     value["status"] = json!({ "replicas": replicas, "readyReplicas": ready });
     object(value)
 }
@@ -204,11 +226,10 @@ fn legacy_drain_scales_to_zero_deletes_members_and_waits_for_claims_and_template
 fn legacy_drain_skips_terminating_objects() {
     let pool_spec = &desired()[0];
     let name = pool_spec.objects.name.clone();
-    let mut pool = pool_spec.objects.pool.clone();
+    let mut pool = legacy_warm_pool_json(pool_spec, 2);
     pool["metadata"]["uid"] = json!("pool-uid");
     pool["metadata"]["resourceVersion"] = json!("52");
     pool["metadata"]["deletionTimestamp"] = json!("2026-12-17T00:00:00Z");
-    pool["spec"]["replicas"] = json!(2);
     let mut template = pool_spec.objects.template.clone();
     template["metadata"]["uid"] = json!("tmpl-uid");
     template["metadata"]["resourceVersion"] = json!("41");

@@ -41,11 +41,11 @@ use codewire_daemon_proto::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::LABEL_TYPE;
 use super::template::{
     RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts,
     WORKSPACE_EPHEMERAL_STORAGE_GI, render_sandbox_template,
 };
-use super::{EXTENSIONS_API_VERSION, LABEL_TYPE};
 
 /// Every warm pool and its template carry this prefix, and nothing else does.
 pub const WARM_POOL_NAME_PREFIX: &str = "cw-pool-";
@@ -632,14 +632,13 @@ pub fn without_revision_marker(spec: &Value) -> Value {
     spec
 }
 
-/// One rendered pool: the shared SandboxTemplate and its SandboxWarmPool.
+/// One rendered identity-free warm-pool template and its deterministic key/revision.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WarmPoolObjects {
     pub key: WarmPoolKey,
     pub name: String,
     pub revision: String,
     pub template: Value,
-    pub pool: Value,
 }
 
 /// One configured pool, rendered by this replica from its own configuration.
@@ -666,11 +665,9 @@ impl DesiredPool {
 pub fn render_warm_pool(
     namespace: &str,
     opts: &TemplateOpts,
-    replicas: i32,
     allow_unpinned_images: bool,
 ) -> anyhow::Result<WarmPoolObjects> {
     validate_pool_template_opts(opts)?;
-    anyhow::ensure!(replicas >= 0, "warm pool replicas must not be negative");
     let key = WarmPoolKey::new(
         WorkspaceShape::of(opts),
         opts.effective_workspace_storage_class(),
@@ -706,30 +703,11 @@ pub fn render_warm_pool(
     let metadata = &mut template["metadata"];
     metadata["labels"] = pool_labels();
     metadata["annotations"] = json!({ POOL_REVISION_ANNOTATION: revision });
-    let pool = json!({
-        "apiVersion": EXTENSIONS_API_VERSION,
-        "kind": "SandboxWarmPool",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": pool_labels(),
-            "annotations": { POOL_REVISION_ANNOTATION: revision },
-        },
-        "spec": {
-            "replicas": replicas,
-            "sandboxTemplateRef": { "name": name },
-            // A changed template replaces every unclaimed member at once, so
-            // the reconciler (C2) may change it only once the image cache is
-            // warm.
-            "updateStrategy": { "type": "Recreate" },
-        },
-    });
     Ok(WarmPoolObjects {
         key,
         name,
         revision,
         template,
-        pool,
     })
 }
 

@@ -70,7 +70,7 @@ fn direct_pool_supports_at_least_128_members() {
 fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
     for profile in [RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_GVISOR] {
         let opts = base_pool_opts(profile);
-        let rendered = render_warm_pool("dev-sandboxes", &opts, 2, profile == RUNTIME_PROFILE_RUNC)
+        let rendered = render_warm_pool("dev-sandboxes", &opts, profile == RUNTIME_PROFILE_RUNC)
             .expect("render warm pool");
         let slot = slot_name(&rendered.name, "0123abcd").unwrap();
 
@@ -232,7 +232,7 @@ fn ready_direct_slot_fixture(
     };
 
     let opts = base_pool_opts(profile);
-    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, profile == RUNTIME_PROFILE_RUNC)
+    let rendered = render_warm_pool("dev-sandboxes", &opts, profile == RUNTIME_PROFILE_RUNC)
         .expect("render warm pool");
     let slot = slot_name(&rendered.name, "0123abcd").unwrap();
     let mut objs = render_direct_slot_objects(
@@ -1113,7 +1113,7 @@ fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity
     );
 
     // Per-environment cold-create Pod omits topologySpreadConstraints so PV affinity decides.
-    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, false).expect("render warm pool");
+    let rendered = render_warm_pool("dev-sandboxes", &opts, false).expect("render warm pool");
     let slot = slot_name(&rendered.name, "0123abcd").unwrap();
     let cold = render_direct_cold_slot_objects(
         "dev-sandboxes",
@@ -1141,7 +1141,7 @@ fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity
 fn attest_warming_slot_accepts_seeded_oci_pull_slot_without_pool_revision_env_and_rejects_tampering()
  {
     let opts = standard_cold_opts("docker.io/library/ubuntu:24.04", None, None);
-    let rendered = render_warm_pool("dev-sandboxes", &opts, 2, false).expect("render oci pool");
+    let rendered = render_warm_pool("dev-sandboxes", &opts, false).expect("render oci pool");
     let slot = slot_name(&rendered.name, "0123abcd").unwrap();
     let mut objs = render_direct_slot_objects(
         "dev-sandboxes",
@@ -1255,7 +1255,7 @@ fn attest_warming_slot_accepts_seeded_oci_pull_slot_without_pool_revision_env_an
 #[test]
 fn target_node_affinity_sets_vap_admitted_node_affinity_and_forbids_node_name() {
     let opts = base_pool_opts(RUNTIME_PROFILE_RUNC);
-    let rendered = render_warm_pool("dev-sandboxes", &opts, 1, true).expect("render warm pool");
+    let rendered = render_warm_pool("dev-sandboxes", &opts, true).expect("render warm pool");
     let slot = slot_name(&rendered.name, "cafe0123").unwrap();
 
     // Unclaimed warm-pool Pod must be refused fail-closed.

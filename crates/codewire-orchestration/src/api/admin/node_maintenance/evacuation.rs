@@ -246,7 +246,6 @@ async fn load_standard_scheduling_rules(
             memory_mib: 8192,
             disk_gib: 80,
         },
-        0,
     );
     let Ok(rendered) = rendered else {
         return (Vec::new(), BTreeMap::new());

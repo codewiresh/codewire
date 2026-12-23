@@ -78,7 +78,6 @@ pub fn render_pool_from(
         objects: crate::sandbox::warm_pool::render_warm_pool(
             namespace,
             opts,
-            wanted.configured.members,
             wanted.allow_unpinned_images,
         )?,
         configured: wanted.configured,

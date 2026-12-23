@@ -65,7 +65,7 @@ fn a_cpu_sharing_change_is_a_new_pool_revision_of_the_same_shape() {
 }
 
 fn render(opts: &TemplateOpts) -> WarmPoolObjects {
-    render_warm_pool(NAMESPACE, opts, 2, false).unwrap()
+    render_warm_pool(NAMESPACE, opts, false).unwrap()
 }
 
 fn key(shape: WorkspaceShape, storage_class: &str, sandbox: &str, server: &str) -> WarmPoolKey {
@@ -191,38 +191,27 @@ fn pool_names_are_disjoint_from_shadow_and_legacy_pools() {
 }
 
 #[test]
-fn pool_objects_share_one_name_revision_and_identity_free_labels() {
+fn pool_template_carries_name_revision_and_identity_free_labels() {
     let objects = render(&pool_opts());
-    let [template, pool] = [&objects.template, &objects.pool];
+    let template = &objects.template;
     assert_eq!(objects.name, objects.key.name(&objects.revision));
     assert_eq!(template["kind"], "SandboxTemplate");
-    assert_eq!(pool["kind"], "SandboxWarmPool");
-    for object in [template, pool] {
-        assert_eq!(object["metadata"]["name"], objects.name);
-        assert_eq!(object["metadata"]["namespace"], NAMESPACE);
-        assert_eq!(
-            object["metadata"]["labels"],
-            json!({
-                "app.kubernetes.io/managed-by": "codewire",
-                "codewire.sh/type": "workspace-pool",
-            })
-        );
-        assert_eq!(
-            object["metadata"]["annotations"],
-            json!({ POOL_REVISION_ANNOTATION: objects.revision })
-        );
-    }
-    assert_eq!(objects.revision, pool_revision(&template["spec"]));
-    assert_eq!(objects.revision.len(), 64);
+    assert_eq!(template["metadata"]["name"], objects.name);
+    assert_eq!(template["metadata"]["namespace"], NAMESPACE);
     assert_eq!(
-        pool["spec"],
+        template["metadata"]["labels"],
         json!({
-            "replicas": 2,
-            "sandboxTemplateRef": { "name": objects.name },
-            "updateStrategy": { "type": "Recreate" },
+            "app.kubernetes.io/managed-by": "codewire",
+            "codewire.sh/type": "workspace-pool",
         })
     );
-    let text = format!("{template}{pool}");
+    assert_eq!(
+        template["metadata"]["annotations"],
+        json!({ POOL_REVISION_ANNOTATION: objects.revision })
+    );
+    assert_eq!(objects.revision, pool_revision(&template["spec"]));
+    assert_eq!(objects.revision.len(), 64);
+    let text = format!("{template}");
     assert!(!text.contains("codewire.sh/environment-id"));
     assert!(!text.contains("codewire.sh/org-id"));
 }
@@ -324,15 +313,7 @@ fn each_image_digest_changes_the_revision() {
 }
 
 #[test]
-fn revision_ignores_replicas_and_key_order() {
-    let opts = pool_opts();
-    let two = render_warm_pool(NAMESPACE, &opts, 2, false).unwrap();
-    let zero = render_warm_pool(NAMESPACE, &opts, 0, false).unwrap();
-    assert_eq!(two.revision, zero.revision);
-    assert_eq!(two.template, zero.template);
-    assert_eq!(zero.pool["spec"]["replicas"], 0);
-    assert!(render_warm_pool(NAMESPACE, &opts, -1, false).is_err());
-
+fn revision_ignores_key_order() {
     let mut forward = serde_json::Map::new();
     forward.insert("a".into(), json!(1));
     forward.insert("b".into(), json!({ "y": 2, "x": 3 }));
@@ -387,7 +368,7 @@ fn pool_inputs_carry_no_environment_identity() {
     ];
     for opts in environment_state {
         assert!(
-            render_warm_pool(NAMESPACE, &opts, 2, false).is_err(),
+            render_warm_pool(NAMESPACE, &opts, false).is_err(),
             "{opts:?}"
         );
     }
@@ -399,7 +380,7 @@ fn confidential_is_never_pooled() {
         runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
         ..pool_opts()
     };
-    let error = render_warm_pool(NAMESPACE, &confidential, 2, true).unwrap_err();
+    let error = render_warm_pool(NAMESPACE, &confidential, true).unwrap_err();
     assert!(error.to_string().contains("confidential"), "{error}");
 }
 
@@ -429,9 +410,9 @@ fn pool_images_must_be_digest_pinned_outside_diagnostic_runtimes() {
         },
     ];
     for opts in tagged {
-        let error = render_warm_pool(NAMESPACE, &opts, 2, false).unwrap_err();
+        let error = render_warm_pool(NAMESPACE, &opts, false).unwrap_err();
         assert!(error.to_string().contains("digest-pinned"), "{error}");
-        assert!(render_warm_pool(NAMESPACE, &opts, 2, true).is_ok());
+        assert!(render_warm_pool(NAMESPACE, &opts, true).is_ok());
     }
     // A tag plus digest is pinned.
     let tag_and_digest = TemplateOpts {
@@ -441,7 +422,7 @@ fn pool_images_must_be_digest_pinned_outside_diagnostic_runtimes() {
         ),
         ..pool_opts()
     };
-    assert!(render_warm_pool(NAMESPACE, &tag_and_digest, 2, false).is_ok());
+    assert!(render_warm_pool(NAMESPACE, &tag_and_digest, false).is_ok());
 }
 
 #[test]
@@ -605,7 +586,6 @@ fn the_admission_policy_pins_the_renderer() {
         assert_eq!(hash.len(), 8);
     }
     let rendered = render(&pool_opts());
-    assert_eq!(rendered.pool["spec"]["updateStrategy"]["type"], "Recreate");
     // A pool claim is never the confidential shape the policy refuses: a
     // commodity Block volume, ReadWriteOnce (codewire#3718).
     let claims = rendered.template["spec"]["volumeClaimTemplates"]
