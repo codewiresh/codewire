@@ -185,7 +185,29 @@ async fn http_oauth_initiation_endpoints_enforce_per_ip_and_global_limits() {
             global_per_minute: 5,
         },
     };
-    let app = codewire_idp::service::router_with_rate_limits(minimal_provider(), limits);
+    struct NoopSessions;
+    #[async_trait::async_trait]
+    impl codewire_idp::end_session::BrowserSessionStore for NoopSessions {
+        async fn active_session_user(
+            &self,
+            _: &str,
+        ) -> Result<Option<String>, codewire_idp::end_session::BrowserSessionError> {
+            Ok(None)
+        }
+        async fn delete_session(
+            &self,
+            _: &str,
+        ) -> Result<(), codewire_idp::end_session::BrowserSessionError> {
+            Ok(())
+        }
+        async fn record_signout_audit(&self, _: &str, _: &str, _: &str) {}
+    }
+    let app = codewire_idp::service::router_with_end_session_store_and_rate_limits(
+        minimal_provider(),
+        Arc::new(NoopSessions),
+        false,
+        limits,
+    );
 
     // 1. /api/oauth/authorize: 2 allowed for 203.0.113.1, 3rd returns 429.
     for _ in 0..2 {

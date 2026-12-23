@@ -29,6 +29,7 @@ pub mod customizer;
 pub mod device_authorizations;
 pub mod device_verification;
 pub mod email_password;
+pub mod end_session;
 mod expired_rows;
 pub mod feedback_notice;
 pub mod invitation_email;

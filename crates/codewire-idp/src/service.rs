@@ -233,15 +233,53 @@ pub async fn build_provider(
     .expect("all required stores are provided"))
 }
 
-/// The full OIDC router: the library's endpoints plus the Codewire
-/// resume-after-login and interactive OAuth consent callback (`/api/oidc/callback`),
-/// protected by the default OAuth initiation rate limits.
-pub fn router(provider: Provider) -> Router {
-    router_with_rate_limits(provider, OAuthInitiationRateLimits::default())
+/// The full OIDC router: the library's endpoints, the Codewire
+/// resume-after-login and interactive OAuth consent callback
+/// (`/api/oidc/callback`), and the host-aware RP-initiated logout handler
+/// backed by Postgres browser sessions (`/api/oauth/end_session`), protected
+/// by the default OAuth initiation rate limits.
+pub fn router(provider: Provider, pool: PgPool, secure: bool) -> Router {
+    router_with_rate_limits(provider, pool, secure, OAuthInitiationRateLimits::default())
 }
 
 /// The full OIDC router with explicit OAuth initiation rate limits.
-pub fn router_with_rate_limits(provider: Provider, limits: OAuthInitiationRateLimits) -> Router {
+pub fn router_with_rate_limits(
+    provider: Provider,
+    pool: PgPool,
+    secure: bool,
+    limits: OAuthInitiationRateLimits,
+) -> Router {
+    router_with_end_session_store_and_rate_limits(
+        provider,
+        Arc::new(crate::end_session::PgBrowserSessionStore::new(pool)),
+        secure,
+        limits,
+    )
+}
+
+/// Assemble the OIDC router with a caller-supplied [`crate::end_session::BrowserSessionStore`]
+/// and default OAuth initiation rate limits (used by in-memory integration tests).
+pub fn router_with_end_session_store(
+    provider: Provider,
+    sessions: Arc<dyn crate::end_session::BrowserSessionStore>,
+    secure: bool,
+) -> Router {
+    router_with_end_session_store_and_rate_limits(
+        provider,
+        sessions,
+        secure,
+        OAuthInitiationRateLimits::default(),
+    )
+}
+
+/// Assemble the OIDC router with a caller-supplied [`crate::end_session::BrowserSessionStore`]
+/// and explicit OAuth initiation rate limits.
+pub fn router_with_end_session_store_and_rate_limits(
+    provider: Provider,
+    sessions: Arc<dyn crate::end_session::BrowserSessionStore>,
+    secure: bool,
+    limits: OAuthInitiationRateLimits,
+) -> Router {
     let limiter = OAuthInitiationRateLimiter::new(limits);
     let callback = Router::new()
         .route(
@@ -249,12 +287,23 @@ pub fn router_with_rate_limits(provider: Provider, limits: OAuthInitiationRateLi
             get(crate::consent::callback_get).post(crate::consent::callback_post),
         )
         .with_state(provider.clone());
-    codewire_oidc::transport::router(provider)
+    let end_session = Router::new()
+        .route(
+            "/api/oauth/end_session",
+            get(crate::end_session::end_session_get).post(crate::end_session::end_session_post),
+        )
+        .with_state(crate::end_session::EndSessionState {
+            provider: provider.clone(),
+            sessions,
+            secure,
+        });
+    codewire_oidc::transport::router_without_end_session(provider)
         .layer(middleware::from_fn_with_state(
             limiter,
             crate::oauth_rate_limit::middleware,
         ))
         .merge(callback)
+        .merge(end_session)
 }
 
 /// The issuer is in every token and in discovery, so it must be `https`.

@@ -435,7 +435,7 @@ pub fn build_consent_csp(redirect_uri: &str) -> String {
     )
 }
 
-fn redirect_csp_target(redirect_uri: &str) -> Option<String> {
+pub(crate) fn redirect_csp_target(redirect_uri: &str) -> Option<String> {
     let parsed = url::Url::parse(redirect_uri).ok()?;
     let candidate = match parsed.scheme() {
         "http" | "https" => {
@@ -523,7 +523,7 @@ fn cookie_value(header: &str, name: &str) -> Option<String> {
     })
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

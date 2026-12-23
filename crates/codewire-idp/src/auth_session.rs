@@ -530,7 +530,7 @@ pub(crate) fn session_cookie_string(token: &str, secure: bool) -> String {
 /// Build the clear `Set-Cookie` value, byte-for-byte matching Go's
 /// `(&http.Cookie{…, MaxAge: -1}).String()`: an empty value and
 /// `Max-Age=0` (Go renders any negative `MaxAge` as `Max-Age=0`).
-fn clear_cookie_string(secure: bool) -> String {
+pub(crate) fn clear_cookie_string(secure: bool) -> String {
     let mut s = format!(
         "{}=; Path=/; Max-Age=0; HttpOnly",
         codewire_server_core::auth::SESSION_COOKIE_NAME

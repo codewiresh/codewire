@@ -32,6 +32,17 @@ use crate::types::RequestContext;
 /// the paths in its [`crate::EndpointPaths`] (plus the two well-known
 /// discovery URLs).
 pub fn router(provider: Provider) -> Router {
+    let end_session_path = provider.config().paths.end_session.clone();
+    let end_session_route = Router::new()
+        .route(&end_session_path, get(end_session).post(end_session))
+        .with_state(provider.clone());
+    router_without_end_session(provider).merge(end_session_route)
+}
+
+/// Build an [`axum::Router`] serving every provider HTTP endpoint except
+/// `end_session`, so a host with a browser session store can mount its own
+/// session-aware `end_session` handler at `provider.config().paths.end_session`.
+pub fn router_without_end_session(provider: Provider) -> Router {
     let paths = provider.config().paths.clone();
     Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -43,7 +54,6 @@ pub fn router(provider: Provider) -> Router {
         .route(&paths.introspection, post(introspect))
         .route(&paths.revocation, post(revoke))
         .route(&paths.device_authorization, post(device_authorization))
-        .route(&paths.end_session, get(end_session).post(end_session))
         .route(&paths.registration, post(register))
         .with_state(provider)
 }

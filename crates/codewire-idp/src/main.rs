@@ -161,6 +161,7 @@ async fn serve() -> anyhow::Result<()> {
         tracing::warn!(error = %e, "oidc: failed to seed CLI client");
     }
 
+    let secure = idp_cfg.frontend_url.starts_with("https");
     let provider = codewire_idp::build_provider(
         pool.clone(),
         &idp_cfg,
@@ -168,8 +169,12 @@ async fn serve() -> anyhow::Result<()> {
         cfg.session_secret.clone(),
     )
     .await?;
-    let oidc =
-        codewire_idp::service::router_with_rate_limits(provider.clone(), idp_cfg.oauth_rate_limits);
+    let oidc = codewire_idp::service::router_with_rate_limits(
+        provider.clone(),
+        pool.clone(),
+        secure,
+        idp_cfg.oauth_rate_limits,
+    );
 
     let auth_state = AuthState { pool: pool.clone() };
     let device_verification =
@@ -177,7 +182,6 @@ async fn serve() -> anyhow::Result<()> {
 
     // Session-core credential auth (`/api/auth/{sign-up,sign-in,sign-out,
     // get-session}`). Cookies are `Secure` only for HTTPS frontends.
-    let secure = idp_cfg.frontend_url.starts_with("https");
     let signup_mode =
         codewire_idp::auth_session::signup_policy::mode_router(&idp_cfg.signup_invite_policy);
     // Keys the client-address hashes the sign-up limit counts.

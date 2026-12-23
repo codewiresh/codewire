@@ -12,6 +12,8 @@
 // A test reports failure by panicking, so it may unwrap.
 #![allow(clippy::unwrap_used)]
 
+#[path = "db_flow/oidc_end_session.rs"]
+mod oidc_end_session;
 #[path = "db_flow/session_expiry_throttle.rs"]
 mod session_expiry_throttle;
 
@@ -7972,7 +7974,7 @@ async fn api_responses_are_never_stored_by_a_shared_cache_in_its_database(pool: 
     .await
     .unwrap();
     let app = codewire_idp::private_api::private_api_responses(
-        codewire_idp::service::router(provider)
+        codewire_idp::service::router(provider, pool.clone(), false)
             .merge(codewire_idp::auth_session::router(
                 pool.clone(),
                 false,
@@ -8175,7 +8177,7 @@ async fn prompt_and_max_age(pool: PgPool) {
     )
     .await
     .unwrap();
-    let app = codewire_idp::service::router(provider.clone());
+    let app = codewire_idp::service::router(provider.clone(), pool.clone(), false);
 
     // Where `/authorize` sends the browser.
     let authorize = |cookie: &'static str, prompt: Option<&str>, max_age: Option<u64>| {

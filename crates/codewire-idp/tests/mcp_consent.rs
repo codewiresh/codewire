@@ -27,7 +27,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use codewire_idp::consent::requires_interactive_consent;
-use codewire_idp::service::router;
+use codewire_idp::end_session::{BrowserSessionError, BrowserSessionStore};
+use codewire_idp::service::router_with_end_session_store;
 use codewire_oidc::jwks::{PublicJwk, SigningKey};
 use codewire_oidc::{
     AccessGrant, ApplicationType, AuthCodeGrant, AuthMethod, AuthOutcome, AuthRequestId,
@@ -44,6 +45,21 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const SESSION_ALICE: &str = "alice_secret_session_token_0123456789abcdef";
 const SESSION_BOB: &str = "bob_secret_session_token_fedcba9876543210";
+
+struct NoopBrowserSessionStore;
+
+#[async_trait]
+impl BrowserSessionStore for NoopBrowserSessionStore {
+    async fn active_session_user(&self, _: &str) -> Result<Option<String>, BrowserSessionError> {
+        Ok(None)
+    }
+
+    async fn delete_session(&self, _: &str) -> Result<(), BrowserSessionError> {
+        Ok(())
+    }
+
+    async fn record_signout_audit(&self, _: &str, _: &str, _: &str) {}
+}
 
 #[derive(Default, Clone)]
 struct InMemoryIdpStore {
@@ -307,7 +323,7 @@ async fn dcr_and_cimd_clients_enforce_interactive_consent_and_csrf_protection() 
     .build()
     .unwrap();
 
-    let app = router(provider);
+    let app = router_with_end_session_store(provider, Arc::new(NoopBrowserSessionStore), false);
     let alice_cookie = format!("codewire.session_token={SESSION_ALICE}");
     let bob_cookie = format!("codewire.session_token={SESSION_BOB}");
 
