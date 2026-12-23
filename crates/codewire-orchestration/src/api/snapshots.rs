@@ -266,7 +266,10 @@ pub async fn create_snapshot_core(
     )
     .await?;
     require_environment_creator(&state.pool, &user.user_id, org_id, environment_id).await?;
-    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
+    let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
+    if state.sandbox_cfg.volume_snapshot_class.is_empty()
+        && env.runtime_profile != RUNTIME_PROFILE_METAL_V2
+    {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "snapshots_unavailable",
@@ -289,7 +292,6 @@ pub async fn create_snapshot_core(
         "snapshot creates",
     )
     .await?;
-    let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
     check_snapshot_source(&env)?;
 
     let dispatch_ambiguous = AtomicBool::new(false);

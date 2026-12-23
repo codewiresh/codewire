@@ -99,8 +99,9 @@ pub(crate) fn copy_regular_reflink_or_copy(src: &Path, dst: &Path, mode: u32) ->
 }
 
 /// Recursively copy a regular directory tree (refusing symlinks and special
-/// files) using `copy_regular_reflink_or_copy`.
-fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+/// files) using `copy_regular_reflink_or_copy`, setting `file_mode` on each
+/// copied regular file and `0o700` on each created directory.
+fn copy_dir_tree_no_symlinks_with_mode(src: &Path, dst: &Path, file_mode: u32) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if !meta.file_type().is_dir() {
         return Err(io::Error::new(
@@ -116,9 +117,9 @@ fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
         let entry_meta = fs::symlink_metadata(&path)?;
         let target = dst.join(entry.file_name());
         if entry_meta.file_type().is_dir() {
-            copy_dir_tree_no_symlinks(&path, &target)?;
+            copy_dir_tree_no_symlinks_with_mode(&path, &target, file_mode)?;
         } else if entry_meta.file_type().is_file() {
-            copy_regular_reflink_or_copy(&path, &target, 0o600)?;
+            copy_regular_reflink_or_copy(&path, &target, file_mode)?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -127,6 +128,24 @@ fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Recursively copy a regular directory tree (refusing symlinks and special
+/// files) using `copy_regular_reflink_or_copy`.
+fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_dir_tree_no_symlinks_with_mode(src, dst, 0o600)
+}
+
+/// Create each directory component of `rel` beneath `base` with `0o700`
+/// permissions so `PrivateRoot::open` admits the staged tree.
+fn create_private_dir_chain(base: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for component in rel.components() {
+        cur.push(component);
+        fs::create_dir_all(&cur)?;
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(cur)
 }
 
 fn chown_tree_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError> {
@@ -222,6 +241,21 @@ fn write_capture_meta(dir: &Path, record: &CaptureRecord) -> Result<(), WorkerEr
     Ok(())
 }
 
+fn capture_state_disk_rel_path() -> PathBuf {
+    PathBuf::from("runtime")
+        .join("vms")
+        .join(CHECKPOINT_VM_ID)
+        .join("disks")
+        .join("state.raw")
+}
+
+fn engine_state_disk_rel_path() -> PathBuf {
+    PathBuf::from("vms")
+        .join(CHECKPOINT_VM_ID)
+        .join("disks")
+        .join("state.raw")
+}
+
 fn snapshot_checkpoint_rel_dir() -> PathBuf {
     PathBuf::from("runtime")
         .join("vms")
@@ -230,8 +264,40 @@ fn snapshot_checkpoint_rel_dir() -> PathBuf {
         .join("snapshot")
 }
 
+fn engine_snapshot_checkpoint_rel_dir() -> PathBuf {
+    PathBuf::from("vms")
+        .join(CHECKPOINT_VM_ID)
+        .join("checkpoints")
+        .join("snapshot")
+}
+
 fn snapshot_record_rel_dir() -> PathBuf {
     PathBuf::from("runtime").join("snapshot-checkpoint")
+}
+
+fn engine_snapshot_record_rel_dir() -> PathBuf {
+    PathBuf::from("snapshot-checkpoint")
+}
+
+fn find_source_state_disk(source_root: &Path) -> Option<PathBuf> {
+    [
+        source_root.join(engine_state_disk_rel_path()),
+        source_root.join(capture_state_disk_rel_path()),
+        source_root.join("disks").join("state.raw"),
+        source_root.join("disk.raw"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.exists())
+}
+
+fn find_capture_state_disk(capture_dir: &Path) -> Option<PathBuf> {
+    [
+        capture_dir.join(capture_state_disk_rel_path()),
+        capture_dir.join("disks").join("state.raw"),
+        capture_dir.join("disk.raw"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.exists())
 }
 
 fn copy_vm_volume_into_capture(
@@ -242,32 +308,46 @@ fn copy_vm_volume_into_capture(
 ) -> Result<u64, WorkerError> {
     let mut size_bytes = 0u64;
 
-    let state_raw = source_root.join("disks").join("state.raw");
-    if state_raw.exists() {
-        size_bytes = copy_regular_reflink_or_copy(
-            &state_raw,
-            &staging_dir.join("disks").join("state.raw"),
-            0o600,
-        )
-        .map_err(WorkerError::Io)?;
-    } else {
-        let disk_raw = source_root.join("disk.raw");
-        if disk_raw.exists() {
-            size_bytes =
-                copy_regular_reflink_or_copy(&disk_raw, &staging_dir.join("disk.raw"), 0o600)
-                    .map_err(WorkerError::Io)?;
+    // Stage into `runtime/vms/<POD_VM_ID>/disks/state.raw` so
+    // `cw __snapshot-clear --standard-vm` and `--standard-vm-live-checkpoint`
+    // operate on the exact layout they expect while reading from metal-v2's
+    // `engine_root` (`vms/<POD_VM_ID>/disks/state.raw`).
+    if let Some(src_disk) = find_source_state_disk(source_root) {
+        let dst_rel = capture_state_disk_rel_path();
+        if let Some(parent_rel) = dst_rel.parent() {
+            create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
         }
+        size_bytes = copy_regular_reflink_or_copy(&src_disk, &staging_dir.join(&dst_rel), 0o600)
+            .map_err(WorkerError::Io)?;
     }
 
     if volume_mode == CaptureVolumeMode::StandardVmLiveCheckpoint {
-        let record_src = source_root.join(snapshot_record_rel_dir());
-        if record_src.is_dir() {
-            copy_dir_tree_no_symlinks(&record_src, &staging_dir.join(snapshot_record_rel_dir()))
+        let record_src = [
+            source_root.join(engine_snapshot_record_rel_dir()),
+            source_root.join(snapshot_record_rel_dir()),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_dir());
+        if let Some(record_src) = record_src {
+            let record_dst_rel = snapshot_record_rel_dir();
+            if let Some(parent_rel) = record_dst_rel.parent() {
+                create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
+            }
+            copy_dir_tree_no_symlinks(&record_src, &staging_dir.join(&record_dst_rel))
                 .map_err(WorkerError::Io)?;
         }
-        let ckpt_src = source_root.join(snapshot_checkpoint_rel_dir());
-        if ckpt_src.is_dir() {
-            copy_dir_tree_no_symlinks(&ckpt_src, &staging_dir.join(snapshot_checkpoint_rel_dir()))
+        let ckpt_src = [
+            source_root.join(engine_snapshot_checkpoint_rel_dir()),
+            source_root.join(snapshot_checkpoint_rel_dir()),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_dir());
+        if let Some(ckpt_src) = ckpt_src {
+            let ckpt_dst_rel = snapshot_checkpoint_rel_dir();
+            if let Some(parent_rel) = ckpt_dst_rel.parent() {
+                create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
+            }
+            copy_dir_tree_no_symlinks(&ckpt_src, &staging_dir.join(&ckpt_dst_rel))
                 .map_err(WorkerError::Io)?;
         }
     }
@@ -628,36 +708,47 @@ impl MetalVmManager {
             )));
         }
 
-        let state_raw = capture_dir.join("disks").join("state.raw");
-        if state_raw.exists() {
-            let dest_state = dest_root.join("disks").join("state.raw");
-            copy_regular_reflink_or_copy(&state_raw, &dest_state, 0o600)
-                .map_err(WorkerError::Io)?;
-            chown_tree_if_root(&dest_root.join("disks"), uid, gid)?;
-        } else {
-            let disk_raw = capture_dir.join("disk.raw");
-            if disk_raw.exists() {
-                let dest_disk = dest_root.join("disk.raw");
-                copy_regular_reflink_or_copy(&disk_raw, &dest_disk, 0o600)
-                    .map_err(WorkerError::Io)?;
-                chown_if_root(&dest_disk, uid, gid)?;
+        // Stage into metal-v2's `engine_root` layout (`vms/<POD_VM_ID>/disks/state.raw`)
+        // with `0o700` private directories and per-VM UID/GID ownership so
+        // `HostedGuestVmmBackend` detects the restored disk and `PrivateRoot::open`
+        // admits it.
+        if let Some(src_disk) = find_capture_state_disk(&capture_dir) {
+            let dst_rel = engine_state_disk_rel_path();
+            if let Some(parent_rel) = dst_rel.parent() {
+                create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
             }
+            copy_regular_reflink_or_copy(&src_disk, &dest_root.join(&dst_rel), 0o600)
+                .map_err(WorkerError::Io)?;
+            chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
         }
 
         if restore_generation.is_some() {
-            let record_src = capture_dir.join(snapshot_record_rel_dir());
-            if record_src.is_dir() {
-                let record_dst = dest_root.join(snapshot_record_rel_dir());
+            let record_src = [
+                capture_dir.join(snapshot_record_rel_dir()),
+                capture_dir.join(engine_snapshot_record_rel_dir()),
+            ]
+            .into_iter()
+            .find(|candidate| candidate.is_dir());
+            if let Some(record_src) = record_src {
+                let record_dst = dest_root.join(engine_snapshot_record_rel_dir());
                 copy_dir_tree_no_symlinks(&record_src, &record_dst).map_err(WorkerError::Io)?;
+                chown_tree_if_root(&record_dst, uid, gid)?;
             }
-            let ckpt_src = capture_dir.join(snapshot_checkpoint_rel_dir());
-            if ckpt_src.is_dir() {
-                let ckpt_dst = dest_root.join(snapshot_checkpoint_rel_dir());
-                copy_dir_tree_no_symlinks(&ckpt_src, &ckpt_dst).map_err(WorkerError::Io)?;
-            }
-            let runtime_dst = dest_root.join("runtime");
-            if runtime_dst.exists() {
-                chown_tree_if_root(&runtime_dst, uid, gid)?;
+            let ckpt_src = [
+                capture_dir.join(snapshot_checkpoint_rel_dir()),
+                capture_dir.join(engine_snapshot_checkpoint_rel_dir()),
+            ]
+            .into_iter()
+            .find(|candidate| candidate.is_dir());
+            if let Some(ckpt_src) = ckpt_src {
+                let ckpt_dst_rel = engine_snapshot_checkpoint_rel_dir();
+                if let Some(parent_rel) = ckpt_dst_rel.parent() {
+                    create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
+                }
+                let ckpt_dst = dest_root.join(&ckpt_dst_rel);
+                copy_dir_tree_no_symlinks_with_mode(&ckpt_src, &ckpt_dst, 0o400)
+                    .map_err(WorkerError::Io)?;
+                chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
             }
         }
 
@@ -758,12 +849,13 @@ mod tests {
                 .entry(spec.vm_id.clone())
                 .or_insert_with(|| {
                     let dir = self.root.join("hosted-vms").join(&spec.vm_id);
-                    fs::create_dir_all(dir.join("disks")).unwrap();
-                    fs::write(dir.join("disks").join("state.raw"), b"initial-state-disk").unwrap();
+                    let disk = dir.join(engine_state_disk_rel_path());
+                    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+                    fs::write(&disk, b"initial-state-disk").unwrap();
                     dir
                 })
                 .clone();
-            assert!(vol.join("disks").join("state.raw").is_file());
+            assert!(vol.join(engine_state_disk_rel_path()).is_file());
             Ok(VmmHandle {
                 pid: 4242,
                 api_socket: spec.vm_state_dir.join("ch.sock"),
@@ -892,12 +984,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let clearer: Arc<CaptureClearer> = Arc::new(|clear_dir, mode| {
             assert_eq!(mode, CaptureVolumeMode::StandardVm);
+            // `cw __snapshot-clear --standard-vm` requires the canonical
+            // `runtime/vms/<POD_VM_ID>/disks/state.raw` layout.
+            let state_disk = clear_dir.join(capture_state_disk_rel_path());
+            assert_eq!(fs::read(&state_disk).unwrap(), b"initial-state-disk");
             // Simulate credential scrubbing mutating the copied disk.
-            fs::write(
-                clear_dir.join("disks").join("state.raw"),
-                b"cleared-state-disk",
-            )
-            .unwrap();
+            fs::write(&state_disk, b"cleared-state-disk").unwrap();
             Ok(Some("cleared logins=2 trees=1 ms=4".into()))
         });
         let (mgr, vmm) = test_manager(&dir, Some(clearer));
@@ -992,7 +1084,9 @@ mod tests {
             WorkerError::EpochFencingViolation(_)
         ));
 
-        // Same-tenant restore stages the cleared disk and boots cleanly.
+        // Same-tenant restore stages the cleared disk into metal-v2's
+        // `engine_root/vms/<POD_VM_ID>/disks/state.raw` layout with `0o700`
+        // private directories and `0o600` file mode.
         mgr.create_vm(sample_create(
             "sandbox-dst",
             "org-a",
@@ -1003,14 +1097,22 @@ mod tests {
         ))
         .await
         .unwrap();
-        let dst_disk = fs::read(
-            vmm.vm_volume_root("sandbox-dst")
-                .unwrap()
-                .join("disks")
-                .join("state.raw"),
-        )
-        .unwrap();
+        let dst_root = vmm.vm_volume_root("sandbox-dst").unwrap();
+        let dst_disk_path = dst_root.join(engine_state_disk_rel_path());
+        let dst_disk = fs::read(&dst_disk_path).unwrap();
         assert_eq!(dst_disk, b"cleared-state-disk");
+        assert_eq!(
+            fs::metadata(&dst_disk_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dst_disk_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         assert_eq!(
             vmm.restored_generations.lock().unwrap().get("sandbox-dst"),
             Some(&None)
@@ -1068,17 +1170,20 @@ mod tests {
         mgr.create_vm(sample_create("sandbox-live", "org-a", LaunchMode::ColdBoot))
             .await
             .unwrap();
+        // Source VM uses metal-v2's `engine_root` layout (no `runtime/` prefix).
         let src_root = vmm.vm_volume_root("sandbox-live").unwrap();
-        fs::create_dir_all(src_root.join(snapshot_record_rel_dir())).unwrap();
+        fs::create_dir_all(src_root.join(engine_snapshot_record_rel_dir())).unwrap();
         fs::write(
-            src_root.join(snapshot_record_rel_dir()).join("generation"),
+            src_root
+                .join(engine_snapshot_record_rel_dir())
+                .join("generation"),
             b"7\n",
         )
         .unwrap();
-        fs::create_dir_all(src_root.join(snapshot_checkpoint_rel_dir())).unwrap();
+        fs::create_dir_all(src_root.join(engine_snapshot_checkpoint_rel_dir())).unwrap();
         fs::write(
             src_root
-                .join(snapshot_checkpoint_rel_dir())
+                .join(engine_snapshot_checkpoint_rel_dir())
                 .join("config.json"),
             b"{}",
         )
@@ -1096,6 +1201,24 @@ mod tests {
             .unwrap();
         assert_eq!(kept.stage, CaptureStageKind::Kept);
 
+        // Kept capture stores files under `runtime/` so both
+        // `cw __snapshot-clear --standard-vm-live-checkpoint` and UFFD
+        // indexing find them.
+        let kept_dir = dir.path().join("snapshots").join("cw-ckpt-live1");
+        assert!(kept_dir.join(capture_state_disk_rel_path()).is_file());
+        assert!(
+            kept_dir
+                .join(snapshot_record_rel_dir())
+                .join("generation")
+                .is_file()
+        );
+        assert!(
+            kept_dir
+                .join(snapshot_checkpoint_rel_dir())
+                .join("config.json")
+                .is_file()
+        );
+
         mgr.create_vm(sample_create(
             "sandbox-live-r2",
             "org-a",
@@ -1110,11 +1233,19 @@ mod tests {
         assert_eq!(
             fs::read(
                 restored_root
-                    .join(snapshot_record_rel_dir())
+                    .join(engine_snapshot_record_rel_dir())
                     .join("generation")
             )
             .unwrap(),
             b"7\n"
+        );
+        let restored_cfg = restored_root
+            .join(engine_snapshot_checkpoint_rel_dir())
+            .join("config.json");
+        assert_eq!(fs::read(&restored_cfg).unwrap(), b"{}");
+        assert_eq!(
+            fs::metadata(&restored_cfg).unwrap().permissions().mode() & 0o777,
+            0o400
         );
         assert_eq!(
             vmm.restored_generations
