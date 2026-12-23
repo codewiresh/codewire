@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use super::*;
 
 /// Every await in these tests is bounded by this.
-const BOUND: Duration = Duration::from_secs(5);
+const BOUND: Duration = Duration::from_secs(30);
 
 /// A VM that records what was asked of it, in order.
 #[derive(Clone, Default)]

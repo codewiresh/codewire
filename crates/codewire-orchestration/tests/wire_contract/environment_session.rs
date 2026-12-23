@@ -365,7 +365,7 @@ async fn stopped_within_hang_guard(
 ) -> EnvironmentSession {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let session = client
+            match client
                 .get_session(GetSessionRequest {
                     org_id: PRIMARY_ORG.into(),
                     environment_id: BACKEND_ENV.into(),
@@ -373,13 +373,22 @@ async fn stopped_within_hang_guard(
                     ..Default::default()
                 })
                 .await
-                .expect("durable session GetSession round trip")
-                .into_owned()
-                .session
-                .into_option()
-                .expect("get acknowledgement contains a session");
-            if session.state.as_known() != Some(EnvironmentSessionState::Running) {
-                return session;
+            {
+                Ok(response) => {
+                    let session = response
+                        .into_owned()
+                        .session
+                        .into_option()
+                        .expect("get acknowledgement contains a session");
+                    if session.state.as_known() != Some(EnvironmentSessionState::Running) {
+                        return session;
+                    }
+                }
+                // While the shared-PID-namespace daemon finishes scanning the
+                // runner's process table, a refresh RPC can also hit the 5 s
+                // daemon RPC timeout and return retryable `Unavailable`.
+                Err(error) if error.code == ErrorCode::Unavailable => {}
+                Err(error) => panic!("durable session GetSession round trip: {error:?}"),
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
