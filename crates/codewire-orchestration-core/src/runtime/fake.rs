@@ -28,6 +28,9 @@ use crate::sandbox::host_keys::HostKeyStore;
 #[derive(Default)]
 pub struct FakeRuntimeDriver {
     pub probe: RuntimeProbe,
+    /// When true, `has_metal_driver()` returns `true` so callers and
+    /// `RoutingRuntimeDriver` tests can exercise `metal-v2` branches.
+    pub has_metal: bool,
     pub members: Mutex<Vec<RuntimeMember>>,
     /// When set, listing members fails with this message.
     pub members_error: Mutex<Option<String>>,
@@ -450,6 +453,10 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
 
     fn check_runtime_profile(&self, _intent: &RenderingIntent) -> Result<(), String> {
         Ok(())
+    }
+
+    fn has_metal_driver(&self) -> bool {
+        self.has_metal
     }
 
     fn measured_init_data(&self, _intent: &RenderingIntent) -> anyhow::Result<Option<String>> {

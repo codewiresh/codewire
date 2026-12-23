@@ -54,6 +54,7 @@ use sqlx::{PgPool, Row};
 use super::WorkerContext;
 use super::loops::Leadership;
 use crate::runtime::{MemberPhase as Phase, Placement, Resources, RuntimeDriver, RuntimeMember};
+use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
 
 /// Mirrors the retired Go billing-session controller's default
 /// `ResyncInterval` of `time.Minute`.
@@ -724,88 +725,150 @@ async fn reconcile(
     Reconciled::default()
 }
 
-/// One reconcile cycle: list every Sandbox, reconcile it, then close DB
-/// rows whose Sandbox is gone (mirrors `recoverOpenSessions`, run every
-/// tick rather than only at cache sync — see the module note).
-async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) {
-    let members = match runtime.list_members(&Placement::new(namespace)).await {
-        Ok(members) => members,
-        Err(e) => {
-            tracing::error!(namespace, error = %e, "billing-session: list sandboxes");
-            return;
-        }
-    };
+/// Placement namespaces reconciled by [`run_cycle`].
+///
+/// Always includes the primary Kubernetes sandbox `namespace`, and adds
+/// [`RUNTIME_PROFILE_METAL_V2`] when a `MetalDriver` is configured on
+/// `runtime` (avoiding duplicates if `namespace` is already `"metal-v2"`).
+fn billing_placements<'a>(runtime: &dyn RuntimeDriver, namespace: &'a str) -> Vec<&'a str> {
+    let mut placements = vec![namespace];
+    if runtime.has_metal_driver() && namespace != RUNTIME_PROFILE_METAL_V2 {
+        placements.push(RUNTIME_PROFILE_METAL_V2);
+    }
+    placements
+}
 
+/// Namespaces scanned for hibernated storage billing sessions.
+///
+/// An empty `namespace` already matches every namespace in SQL; otherwise
+/// include [`RUNTIME_PROFILE_METAL_V2`] alongside the primary K8s namespace so
+/// hibernated `metal-v2` sandboxes are metered without colliding with K8s rows.
+fn hibernated_namespaces(namespace: &str) -> Vec<&str> {
+    let mut namespaces = vec![namespace];
+    if !namespace.is_empty() && namespace != RUNTIME_PROFILE_METAL_V2 {
+        namespaces.push(RUNTIME_PROFILE_METAL_V2);
+    }
+    namespaces
+}
+
+/// One reconcile cycle: list every Sandbox across the configured placements,
+/// reconcile each, then close DB rows whose Sandbox is gone (mirrors
+/// `recoverOpenSessions`, run every tick rather than only at cache sync — see
+/// the module note).
+async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) {
+    let placements = billing_placements(runtime, namespace);
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut listed_namespaces: Vec<&str> = Vec::with_capacity(placements.len());
     let mut unbillable_running = 0i64;
     let mut awaiting_bind = 0i64;
     let mut active_by_tier: [(&str, i64); 4] = RUNTIME_TIERS.map(|tier| (tier, 0));
-    for member in &members {
-        if !member.uid.is_empty() {
-            seen.insert(member.uid.clone());
-        }
-        let reconciled = reconcile(pool, runtime, member).await;
-        unbillable_running += i64::from(reconciled.unbillable);
-        awaiting_bind += i64::from(reconciled.awaiting_bind);
-        if let Some(tier) = reconciled.active_runtime_tier
-            && let Some((_, count)) = active_by_tier.iter_mut().find(|(label, _)| *label == tier)
-        {
-            *count += 1;
+
+    for placement_ns in &placements {
+        let members = match runtime.list_members(&Placement::new(placement_ns)).await {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::error!(
+                    namespace = placement_ns,
+                    error = %e,
+                    "billing-session: list sandboxes"
+                );
+                continue;
+            }
+        };
+        listed_namespaces.push(placement_ns);
+        for member in &members {
+            if !member.uid.is_empty() {
+                seen.insert(member.uid.clone());
+            }
+            let reconciled = reconcile(pool, runtime, member).await;
+            unbillable_running += i64::from(reconciled.unbillable);
+            awaiting_bind += i64::from(reconciled.awaiting_bind);
+            if let Some(tier) = reconciled.active_runtime_tier
+                && let Some((_, count)) =
+                    active_by_tier.iter_mut().find(|(label, _)| *label == tier)
+            {
+                *count += 1;
+            }
         }
     }
-    unbillable_running_metric().set(unbillable_running);
-    awaiting_bind_metric().set(awaiting_bind);
-    record_active_sandboxes(&active_by_tier);
 
-    let open = match list_open(pool, namespace).await {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::error!(error = %e, "billing-session: list open sessions for recovery");
-            return;
-        }
+    let all_listed = listed_namespaces.len() == placements.len();
+    if all_listed {
+        unbillable_running_metric().set(unbillable_running);
+        awaiting_bind_metric().set(awaiting_bind);
+        record_active_sandboxes(&active_by_tier);
+    }
+
+    let recovery_namespaces: Vec<&str> = if namespace.is_empty() {
+        if all_listed { vec![""] } else { Vec::new() }
+    } else {
+        listed_namespaces
     };
-    for row in open {
-        if seen.contains(&row.runtime_uid) {
-            continue;
-        }
-        if let Err(e) =
-            // A vanished runtime stopped contributing billable usage when it
-            // was last observed, not when a later recovery poll noticed it.
-            close_by_uid(
-                pool,
-                &row.runtime_uid,
-                "controller_lost_track",
-                row.last_observed_at,
-            )
-            .await
-        {
-            tracing::error!(session_id = row.id, runtime_uid = row.runtime_uid, error = %e, "billing-session: recover missing session");
+    for recovery_ns in recovery_namespaces {
+        let open = match list_open(pool, recovery_ns).await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::error!(
+                    namespace = recovery_ns,
+                    error = %e,
+                    "billing-session: list open sessions for recovery"
+                );
+                continue;
+            }
+        };
+        for row in open {
+            if seen.contains(&row.runtime_uid) {
+                continue;
+            }
+            if let Err(e) =
+                // A vanished runtime stopped contributing billable usage when it
+                // was last observed, not when a later recovery poll noticed it.
+                close_by_uid(
+                    pool,
+                    &row.runtime_uid,
+                    "controller_lost_track",
+                    row.last_observed_at,
+                )
+                .await
+            {
+                tracing::error!(
+                    session_id = row.id,
+                    runtime_uid = row.runtime_uid,
+                    error = %e,
+                    "billing-session: recover missing session"
+                );
+            }
         }
     }
 
-    reconcile_hibernated_sessions(pool, namespace, time::OffsetDateTime::now_utc()).await;
+    let now = time::OffsetDateTime::now_utc();
+    for hib_ns in hibernated_namespaces(namespace) {
+        reconcile_hibernated_sessions(pool, hib_ns, now).await;
+    }
 }
 
-/// Reconciles `rate_kind = 'hibernated'` billing sessions for `standard`
-/// Sandboxes whose Pod is gone and whose host-observed `hibernated_at` mark is
-/// set (#6647, `docs/dev/BILLING.md`, "A hibernated stretch"). Uses
-/// `runtime_type = 'sandbox_hibernate'` so hibernated storage sessions never
-/// collide with live Sandbox CR sessions (`runtime_type = 'sandbox'`).
+/// Reconciles `rate_kind = 'hibernated'` billing sessions for `standard` and
+/// `metal-v2` Sandboxes whose runtime is stopped and whose host-observed
+/// `hibernated_at` mark is set (#6647, `docs/dev/BILLING.md`, "A hibernated
+/// stretch"). Uses `runtime_type = 'sandbox_hibernate'` so hibernated storage
+/// sessions never collide with live Sandbox sessions (`runtime_type = 'sandbox'`).
 async fn reconcile_hibernated_sessions(pool: &PgPool, namespace: &str, now: time::OffsetDateTime) {
     #[derive(sqlx::FromRow)]
     struct HibernatedEnv {
         id: String,
         org_id: String,
+        runtime_profile: String,
         isolation_tier: String,
         disk_gb: i32,
         hibernated_at: time::OffsetDateTime,
         namespace: String,
     }
     let hibernated: Vec<HibernatedEnv> = match sqlx::query_as(
-        r#"SELECT e.id, e.org_id, e.isolation_tier, e.disk_gb, e.hibernated_at, b.namespace
+        r#"SELECT e.id, e.org_id, e.runtime_profile, e.isolation_tier, e.disk_gb,
+                  e.hibernated_at, b.namespace
              FROM environments e
              JOIN sandbox_environment_backend b ON b.environment_id = e.id
-            WHERE e.runtime_profile = 'standard'
+            WHERE e.runtime_profile IN ('standard', 'metal-v2')
               AND e.state = 'stopped'
               AND e.desired_state <> 'destroyed'
               AND e.hibernated_at IS NOT NULL
@@ -837,7 +900,7 @@ async fn reconcile_hibernated_sessions(pool: &PgPool, namespace: &str, now: time
                    runtime_namespace, cpu_millicores, memory_mib, disk_gib, runtime_class,
                    runtime_tier, started_at, last_observed_at, updated_at, rate_kind
                )
-               VALUES ($1, $2, 'sandbox_hibernate', $3, $4, $5, 0, 0, $6, 'standard', $7, $8, $9, $9, 'hibernated')
+               VALUES ($1, $2, 'sandbox_hibernate', $3, $4, $5, 0, 0, $6, $7, $8, $9, $10, $10, 'hibernated')
                ON CONFLICT (runtime_type, runtime_uid) WHERE ended_at IS NULL
                DO UPDATE SET
                    disk_gib = EXCLUDED.disk_gib,
@@ -850,6 +913,7 @@ async fn reconcile_hibernated_sessions(pool: &PgPool, namespace: &str, now: time
         .bind(format!("hibernate-{}", env.id))
         .bind(&env.namespace)
         .bind(env.disk_gb)
+        .bind(&env.runtime_profile)
         .bind(&env.isolation_tier)
         .bind(started_at)
         .bind(now)
@@ -1049,5 +1113,59 @@ mod tests {
         assert_eq!(metric.with_label_values(&["standard"]).get(), 0);
         assert_eq!(metric.with_label_values(&["reserved"]).get(), 0);
         assert_eq!(metric.with_label_values(&["confidential"]).get(), 1);
+    }
+
+    #[test]
+    fn billing_placements_includes_metal_v2_only_when_metal_driver_is_configured() {
+        use crate::runtime::fake::FakeRuntimeDriver;
+        use crate::runtime::routing::RoutingRuntimeDriver;
+
+        let k8s_only = FakeRuntimeDriver::default();
+        assert_eq!(
+            billing_placements(&k8s_only, "codewire-sandboxes"),
+            vec!["codewire-sandboxes"]
+        );
+
+        let direct_metal = FakeRuntimeDriver {
+            has_metal: true,
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            billing_placements(&direct_metal, "codewire-sandboxes"),
+            vec!["codewire-sandboxes", RUNTIME_PROFILE_METAL_V2]
+        );
+        assert_eq!(
+            billing_placements(&direct_metal, RUNTIME_PROFILE_METAL_V2),
+            vec![RUNTIME_PROFILE_METAL_V2]
+        );
+        assert_eq!(
+            billing_placements(&direct_metal, ""),
+            vec!["", RUNTIME_PROFILE_METAL_V2]
+        );
+
+        let routing = RoutingRuntimeDriver::new(
+            Arc::new(FakeRuntimeDriver::default()),
+            Arc::new(FakeRuntimeDriver {
+                has_metal: true,
+                ..FakeRuntimeDriver::default()
+            }),
+        );
+        assert_eq!(
+            billing_placements(&routing, "codewire-sandboxes"),
+            vec!["codewire-sandboxes", RUNTIME_PROFILE_METAL_V2]
+        );
+    }
+
+    #[test]
+    fn hibernated_namespaces_includes_metal_v2_without_duplicates() {
+        assert_eq!(
+            hibernated_namespaces("codewire-sandboxes"),
+            vec!["codewire-sandboxes", RUNTIME_PROFILE_METAL_V2]
+        );
+        assert_eq!(
+            hibernated_namespaces(RUNTIME_PROFILE_METAL_V2),
+            vec![RUNTIME_PROFILE_METAL_V2]
+        );
+        assert_eq!(hibernated_namespaces(""), vec![""]);
     }
 }

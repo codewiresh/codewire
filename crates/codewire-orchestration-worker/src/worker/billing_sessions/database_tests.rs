@@ -1103,3 +1103,386 @@ async fn db_resolve_identity_uses_environment_dedicated_cpu_not_organization() -
     .await;
     db.finish(result).await
 }
+
+const METAL_ENV: &str = "660e8400-e29b-41d4-a716-446655440000";
+const METAL_CLAIM: &str = "d0ffee00-e29b-41d4-a716-446655440000";
+const METAL_UID: &str = "6a4db0c5-e29b-41d4-a716-446655440000";
+
+async fn seed_metal_v2_env(db: &TestDatabase, disk_gb: i32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO environments \
+         (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+          environment_operation_generation,runtime_profile,disk_gb) \
+         VALUES ($1,$2,$3,$4,'sandbox','creating','started', \
+         '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,$5,$6,$7)",
+    )
+    .bind(METAL_ENV)
+    .bind(ORGANIZATION)
+    .bind(CREATOR)
+    .bind(PRESET)
+    .bind(GENERATION)
+    .bind(RUNTIME_PROFILE_METAL_V2)
+    .bind(disk_gb)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO sandbox_environment_backend \
+         (environment_id,namespace,sandbox_claim_name,sandbox_claim_uid) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(METAL_ENV)
+    .bind(RUNTIME_PROFILE_METAL_V2)
+    .bind(format!("sandbox-{METAL_ENV}"))
+    .bind(METAL_CLAIM)
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+async fn bind_metal_v2(pool: &PgPool) -> Result<OffsetDateTime> {
+    let authority = ActivityAuthority::capture(pool, METAL_ENV, GENERATION).await?;
+    let mut guard = authority.begin_external_mutation(&["creating"]).await?;
+    write_binding(
+        guard.transaction(),
+        &BindingRecord {
+            environment_id: METAL_ENV.into(),
+            organization_id: ORGANIZATION.into(),
+            pod_uid: METAL_UID.into(),
+            namespace: RUNTIME_PROFILE_METAL_V2.into(),
+            pod_name: format!("sandbox-{METAL_ENV}"),
+            claim_uid: METAL_CLAIM.into(),
+            sandbox_uid: METAL_UID.into(),
+            workspace_pvc_uid: None,
+            operation_generation: GENERATION,
+            projection_selection_sha256: None,
+            managed_credential_clients: codewire_access::ManagedCredentialClients::default()
+                .encode()
+                .to_owned(),
+            credential_scope: WorkspaceCredentialScope::Pod,
+        },
+    )
+    .await?;
+    guard.commit().await?;
+    Ok(
+        sqlx::query_scalar("SELECT bound_at FROM sandbox_workspace_bindings WHERE pod_uid = $1")
+            .bind(METAL_UID)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+fn metal_member(
+    phase: Phase,
+    phase_reason: &str,
+    stopped_at: Option<OffsetDateTime>,
+) -> RuntimeMember {
+    let declared = Resources {
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+        disk_gib: 40,
+        runtime_class: Some(RUNTIME_PROFILE_METAL_V2.into()),
+    };
+    RuntimeMember {
+        namespace: RUNTIME_PROFILE_METAL_V2.into(),
+        name: format!("sandbox-{METAL_ENV}"),
+        uid: METAL_UID.into(),
+        environment_id: METAL_ENV.into(),
+        organization_id: ORGANIZATION.into(),
+        claim_uid: METAL_CLAIM.into(),
+        snapshot_clearing: false,
+        phase,
+        phase_reason: phase_reason.into(),
+        stopped_at,
+        declared: declared.clone(),
+        workspace: declared,
+    }
+}
+
+async fn sessions_for(pool: &PgPool, env_id: &str) -> Result<Vec<SessionTimes>> {
+    Ok(sqlx::query_as(
+        "SELECT started_at, last_observed_at, ended_at FROM sandbox_running_sessions \
+          WHERE environment_id = $1 ORDER BY started_at, id",
+    )
+    .bind(env_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// #8551: live `metal-v2` compute sessions open, heartbeat, and close
+/// accurately alongside K8s standard sessions without double-billing or
+/// cross-namespace interference.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_metal_v2_live_session_opens_heartbeats_and_closes_alongside_k8s() -> Result<()> {
+    use crate::runtime::routing::RoutingRuntimeDriver;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed_profile(&db, "standard").await?;
+        let k8s_bound_at = bind(&db.pool).await?;
+        seed_metal_v2_env(&db, 40).await?;
+        let metal_bound_at = bind_metal_v2(&db.pool).await?;
+
+        let primary = Arc::new(runtime_listing(vec![member(Phase::Running, "")]));
+        let metal = Arc::new(FakeRuntimeDriver {
+            has_metal: true,
+            members: vec![metal_member(Phase::Running, "running", None)].into(),
+            ..FakeRuntimeDriver::default()
+        });
+        let routing = RoutingRuntimeDriver::new(primary.clone(), metal.clone());
+
+        // First cycle opens both the K8s session and the metal-v2 session.
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        let k8s_rows = sessions_for(&db.pool, ENV).await?;
+        let metal_rows = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(k8s_rows.len() == 1 && k8s_rows[0].0 == k8s_bound_at && k8s_rows[0].2.is_none());
+        ensure!(
+            metal_rows.len() == 1 && metal_rows[0].0 == metal_bound_at && metal_rows[0].2.is_none(),
+            "expected open metal-v2 session at bind, got {metal_rows:?}"
+        );
+        let (ns, cpu, mem, disk, class, tier, rate_kind): (
+            String,
+            i32,
+            i32,
+            i32,
+            Option<String>,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT runtime_namespace, cpu_millicores, memory_mib, disk_gib, runtime_class, \
+                    runtime_tier, rate_kind \
+               FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(METAL_ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            (
+                ns.as_str(),
+                cpu,
+                mem,
+                disk,
+                class.as_deref(),
+                tier.as_str(),
+                rate_kind.as_str()
+            ) == (
+                RUNTIME_PROFILE_METAL_V2,
+                2000,
+                4096,
+                40,
+                Some(RUNTIME_PROFILE_METAL_V2),
+                "standard",
+                "running"
+            )
+        );
+
+        // Second cycle heartbeats both without creating duplicate rows.
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        ensure!(sessions_for(&db.pool, ENV).await?.len() == 1);
+        ensure!(sessions_for(&db.pool, METAL_ENV).await?.len() == 1);
+
+        // A transient metal listing error must not close the open metal-v2
+        // session, while K8s continues to reconcile normally.
+        let before_err = sessions_for(&db.pool, METAL_ENV).await?[0];
+        *metal.members_error.lock().unwrap() = Some("metal worker unreachable".into());
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        let during_err = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            during_err.len() == 1 && during_err[0].2.is_none() && during_err[0].1 == before_err.1,
+            "transient metal error must leave open metal-v2 session untouched: {during_err:?}"
+        );
+        ensure!(sessions_for(&db.pool, ENV).await?[0].2.is_none());
+
+        // Stopping the metal-v2 VM closes only the metal-v2 session at
+        // `stopped_at` with its reason; the K8s session remains open.
+        *metal.members_error.lock().unwrap() = None;
+        let observed = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::seconds(30);
+        sqlx::query(
+            "UPDATE sandbox_running_sessions SET started_at = $1, last_observed_at = $1 \
+              WHERE environment_id = $2",
+        )
+        .bind(observed)
+        .bind(METAL_ENV)
+        .execute(&db.pool)
+        .await?;
+        let stopped_at = observed + Duration::seconds(10);
+        *metal.members.lock().unwrap() =
+            vec![metal_member(Phase::Terminated, "stopped", Some(stopped_at))];
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        let closed_metal = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            closed_metal.len() == 1 && closed_metal[0].2 == Some(stopped_at),
+            "metal-v2 session must close at stopped_at, got {closed_metal:?}"
+        );
+        let metal_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(METAL_ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(metal_reason.as_deref() == Some("stopped"));
+        ensure!(sessions_for(&db.pool, ENV).await?[0].2.is_none());
+
+        // Vanishing a re-opened metal-v2 VM closes it via recovery sweep with
+        // `controller_lost_track` at `last_observed_at` without touching K8s.
+        sqlx::query("DELETE FROM sandbox_running_sessions WHERE environment_id = $1")
+            .bind(METAL_ENV)
+            .execute(&db.pool)
+            .await?;
+        *metal.members.lock().unwrap() = vec![metal_member(Phase::Running, "running", None)];
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        let last_seen = sessions_for(&db.pool, METAL_ENV).await?[0].1;
+        metal.members.lock().unwrap().clear();
+        run_cycle(&db.pool, &routing, NAMESPACE).await;
+        let recovered = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            recovered.len() == 1 && recovered[0].2 == Some(last_seen),
+            "vanished metal-v2 VM must close at last_observed_at: {recovered:?}"
+        );
+        let lost_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(METAL_ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(lost_reason.as_deref() == Some("controller_lost_track"));
+        ensure!(sessions_for(&db.pool, ENV).await?[0].2.is_none());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// #8551: hibernated `metal-v2` storage sessions open, heartbeat, and close
+/// accurately alongside K8s `standard` hibernated sessions without colliding.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_metal_v2_hibernated_session_opens_heartbeats_and_closes_without_colliding() -> Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed_profile(&db, "standard").await?;
+        seed_metal_v2_env(&db, 40).await?;
+
+        let t0 = truncate_to_micros(OffsetDateTime::now_utc()) - Duration::minutes(30);
+        let t1 = t0 + Duration::minutes(5);
+        let t2 = t1 + Duration::minutes(10);
+        let t3 = t2 + Duration::minutes(10);
+
+        for env_id in [ENV, METAL_ENV] {
+            sqlx::query(
+                "UPDATE environments
+                    SET state = 'stopped',
+                        desired_state = 'stopped',
+                        hibernated_at = $2,
+                        hibernate_reason = 'idle',
+                        hibernate_record = '{}'::jsonb
+                  WHERE id = $1",
+            )
+            .bind(env_id)
+            .bind(t0)
+            .execute(&db.pool)
+            .await?;
+        }
+
+        // Reconciling both namespaces opens separate hibernated sessions for
+        // K8s standard and metal-v2 without double-billing or collision.
+        for hib_ns in hibernated_namespaces(NAMESPACE) {
+            reconcile_hibernated_sessions(&db.pool, hib_ns, t1).await;
+        }
+        let k8s_open = sessions_for(&db.pool, ENV).await?;
+        let metal_open = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            k8s_open.len() == 1
+                && k8s_open[0].0 == t0
+                && k8s_open[0].1 == t1
+                && k8s_open[0].2.is_none(),
+            "unexpected k8s hibernated rows: {k8s_open:?}"
+        );
+        ensure!(
+            metal_open.len() == 1
+                && metal_open[0].0 == t0
+                && metal_open[0].1 == t1
+                && metal_open[0].2.is_none(),
+            "unexpected metal-v2 hibernated rows: {metal_open:?}"
+        );
+        let (rt_type, ns, cpu, mem, disk, class, rate_kind): (
+            String,
+            String,
+            i32,
+            i32,
+            i32,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT runtime_type, runtime_namespace, cpu_millicores, memory_mib, disk_gib, \
+                    runtime_class, rate_kind \
+               FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(METAL_ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            (
+                rt_type.as_str(),
+                ns.as_str(),
+                cpu,
+                mem,
+                disk,
+                class.as_deref(),
+                rate_kind.as_str()
+            ) == (
+                "sandbox_hibernate",
+                RUNTIME_PROFILE_METAL_V2,
+                0,
+                0,
+                40,
+                Some(RUNTIME_PROFILE_METAL_V2),
+                "hibernated"
+            )
+        );
+
+        // Heartbeat advances last_observed_at on the existing row.
+        for hib_ns in hibernated_namespaces(NAMESPACE) {
+            reconcile_hibernated_sessions(&db.pool, hib_ns, t2).await;
+        }
+        let metal_hb = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            metal_hb.len() == 1 && metal_hb[0].1 == t2 && metal_hb[0].2.is_none(),
+            "hibernated metal-v2 session must heartbeat in place: {metal_hb:?}"
+        );
+
+        // Waking metal-v2 closes only its hibernated session with
+        // `hibernate_ended` while K8s stays open.
+        sqlx::query(
+            "UPDATE environments
+                SET state = 'running',
+                    desired_state = 'started',
+                    hibernated_at = NULL,
+                    hibernate_reason = NULL,
+                    hibernate_record = NULL
+              WHERE id = $1",
+        )
+        .bind(METAL_ENV)
+        .execute(&db.pool)
+        .await?;
+        for hib_ns in hibernated_namespaces(NAMESPACE) {
+            reconcile_hibernated_sessions(&db.pool, hib_ns, t3).await;
+        }
+        let metal_closed = sessions_for(&db.pool, METAL_ENV).await?;
+        ensure!(
+            metal_closed.len() == 1 && metal_closed[0].2 == Some(t3),
+            "woken metal-v2 hibernated session must close at t3: {metal_closed:?}"
+        );
+        let close_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(METAL_ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(close_reason.as_deref() == Some("hibernate_ended"));
+        ensure!(sessions_for(&db.pool, ENV).await?[0].2.is_none());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
