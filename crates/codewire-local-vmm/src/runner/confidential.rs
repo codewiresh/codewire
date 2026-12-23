@@ -371,7 +371,8 @@ impl CloudHypervisorRunner {
         };
         let command = vm_config.command()?;
 
-        let mut vmm = spawn_cloud_hypervisor_piped(&command, &paths.vm_dir)?;
+        let mut vmm =
+            spawn_cloud_hypervisor_piped(&command, &paths.vm_dir, self.isolate_vmm_netns)?;
         let diagnostics = ConfidentialBootDiagnostics::attach(&mut vmm);
         let mut startup = StartupOwnership::new(vmm);
         let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;

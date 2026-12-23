@@ -1,5 +1,6 @@
 //! Axum HTTP/2 internal control API for `cw-metal-worker` (#8109).
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,58 @@ use crate::types::{
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
 use crate::uffd_r2::{UploadSnapshotR2Request, UploadSnapshotR2Response};
+
+/// Default TCP port for the `cw-metal-worker` internal control API.
+pub const DEFAULT_CONTROL_API_PORT: u16 = 9_443;
+
+/// Resolve the control API listener address, ensuring `cw-metal-worker` binds
+/// strictly to the Pod IP and never exposes the control API on `127.0.0.1` or
+/// `0.0.0.0` / `::`.
+///
+/// When `explicit_listen_addr` has an unspecified IP (`0.0.0.0` / `::`) and a
+/// routable `pod_ip` is present, upgrades the bind IP to `pod_ip` so existing
+/// manifests transition safely off loopback. Fails closed if the resolved
+/// address is unspecified or (unless `allow_loopback` is explicitly set for
+/// local tests) loopback.
+pub fn resolve_control_listen_addr(
+    explicit_listen_addr: Option<SocketAddr>,
+    pod_ip: Option<IpAddr>,
+    allow_loopback: bool,
+) -> Result<SocketAddr, WorkerError> {
+    let valid_pod_ip = pod_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+
+    match explicit_listen_addr {
+        Some(addr) if addr.ip().is_unspecified() => {
+            if let Some(ip) = valid_pod_ip {
+                Ok(SocketAddr::new(ip, addr.port()))
+            } else {
+                Err(WorkerError::InvalidRequest(format!(
+                    "refusing to bind cw-metal-worker control API on unspecified address {addr}; set CW_METAL_LISTEN_ADDR or POD_IP to the Pod IP"
+                )))
+            }
+        }
+        Some(addr) if addr.ip().is_loopback() => {
+            if allow_loopback {
+                Ok(addr)
+            } else {
+                Err(WorkerError::InvalidRequest(format!(
+                    "refusing to bind cw-metal-worker control API on loopback address {addr}; bind to the Pod IP via CW_METAL_LISTEN_ADDR or POD_IP"
+                )))
+            }
+        }
+        Some(addr) => Ok(addr),
+        None => {
+            if let Some(ip) = valid_pod_ip {
+                Ok(SocketAddr::new(ip, DEFAULT_CONTROL_API_PORT))
+            } else {
+                Err(WorkerError::InvalidRequest(
+                    "CW_METAL_LISTEN_ADDR or POD_IP must be set to a non-loopback, non-unspecified Pod IP"
+                        .into(),
+                ))
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerState {

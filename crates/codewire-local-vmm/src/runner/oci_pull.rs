@@ -202,8 +202,8 @@ impl CloudHypervisorRunner {
             memory_mib,
         )
         .command()?;
-        let mut child =
-            spawn_cloud_hypervisor(&command, &work.path).map_err(|_| OciPullError::Spawn)?;
+        let mut child = spawn_cloud_hypervisor(&command, &work.path, self.isolate_vmm_netns)
+            .map_err(|_| OciPullError::Spawn)?;
 
         let mut worker: Option<NetworkWorkerProcess> = None;
         let outcome = run_pull_session(

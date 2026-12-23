@@ -412,7 +412,8 @@ async fn init_metal_hosted_runner(
                 pre.artifacts.clone(),
             )?
             .with_cw_runtime_root(cw_runtime_root)?
-            .with_admitted_cw_runtime_disk(admitted_cw_runtime);
+            .with_admitted_cw_runtime_disk(admitted_cw_runtime)
+            .with_isolate_vmm_netns(true);
             return Ok((runner, catalog));
         }
     }
@@ -423,7 +424,8 @@ async fn init_metal_hosted_runner(
     })
     .await?
     .with_cw_runtime_root(cw_runtime_root)?
-    .with_admitted_cw_runtime_disk(admitted_cw_runtime);
+    .with_admitted_cw_runtime_disk(admitted_cw_runtime)
+    .with_isolate_vmm_netns(true);
     Ok((runner, catalog))
 }
 

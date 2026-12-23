@@ -2033,3 +2033,217 @@ async fn m4_p0_7_failed_cgroup_destroy_quarantines_uid_slot_instead_of_recycling
         .expect_err("quarantined slots must never be reused");
     assert!(matches!(err, WorkerError::UidPoolExhausted));
 }
+
+// ============================================================================
+// 8. P0 #8574 regression proofs: control API off loopback + per-VM netns
+// ============================================================================
+
+#[test]
+fn m4_p0_8574_control_api_listen_addr_rejects_loopback_and_unspecified_and_binds_pod_ip() {
+    use std::net::{IpAddr, SocketAddr};
+
+    use codewire_metal_worker::server::{DEFAULT_CONTROL_API_PORT, resolve_control_listen_addr};
+
+    let pod_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 17));
+
+    // Unspecified listen addr with no Pod IP must fail closed.
+    let err = resolve_control_listen_addr(Some("0.0.0.0:9443".parse().unwrap()), None, false)
+        .expect_err("0.0.0.0 without POD_IP must fail closed");
+    assert!(err.to_string().contains("unspecified"), "got: {err}");
+
+    // Loopback listen addr must fail closed unless explicit local opt-in is set.
+    let err =
+        resolve_control_listen_addr(Some("127.0.0.1:9443".parse().unwrap()), Some(pod_ip), false)
+            .expect_err("127.0.0.1 must fail closed");
+    assert!(err.to_string().contains("loopback"), "got: {err}");
+
+    let err = resolve_control_listen_addr(Some("[::1]:9443".parse().unwrap()), Some(pod_ip), false)
+        .expect_err("::1 must fail closed");
+    assert!(err.to_string().contains("loopback"), "got: {err}");
+
+    // Missing both listen addr and Pod IP must fail closed.
+    resolve_control_listen_addr(None, None, false)
+        .expect_err("missing listen addr and POD_IP must fail closed");
+
+    // Unspecified listen addr with Pod IP upgrades cleanly to <pod_ip>:<port>.
+    let upgraded =
+        resolve_control_listen_addr(Some("0.0.0.0:9443".parse().unwrap()), Some(pod_ip), false)
+            .expect("0.0.0.0 with POD_IP upgrades to POD_IP");
+    assert_eq!(upgraded, SocketAddr::new(pod_ip, DEFAULT_CONTROL_API_PORT));
+
+    // Omitted listen addr with Pod IP defaults to <pod_ip>:9443.
+    let defaulted = resolve_control_listen_addr(None, Some(pod_ip), false)
+        .expect("default listen addr binds POD_IP");
+    assert_eq!(defaulted, SocketAddr::new(pod_ip, DEFAULT_CONTROL_API_PORT));
+
+    // Explicit Pod IP listen addr is preserved.
+    let explicit = SocketAddr::new(pod_ip, 9445);
+    assert_eq!(
+        resolve_control_listen_addr(Some(explicit), Some(pod_ip), false).expect("explicit pod ip"),
+        explicit
+    );
+
+    // Explicit local test opt-in permits 127.0.0.1.
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    assert_eq!(
+        resolve_control_listen_addr(Some(loopback), None, true).expect("test opt-in"),
+        loopback
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn m4_p0_8574_isolated_vmm_cannot_reach_worker_control_api_on_loopback_or_sibling_sockets() {
+    use std::io::Write as _;
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener};
+    use std::os::unix::process::CommandExt as _;
+
+    // Start a real cw-metal-worker control API listener on host loopback to
+    // prove that even if a listener exists on 127.0.0.1 in the worker Pod
+    // netns, an isolated VMM child cannot reach it.
+    let (_tmp, manager) = build_worker("metal-p0-8574", None, 4, 16, 32_768);
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("p0-8574-test-token".into()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind worker control API");
+    let control_port = listener.local_addr().expect("local_addr").port();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    // Bind a sibling VM abstract Unix socket in the worker Pod netns.
+    let sibling_abstract = format!("cw-metal-p0-8574-sibling-{}", std::process::id());
+    let abstract_addr = UnixSocketAddr::from_abstract_name(sibling_abstract.as_bytes())
+        .expect("abstract unix addr");
+    let _sibling_listener =
+        UnixListener::bind_addr(&abstract_addr).expect("bind sibling abstract socket");
+
+    // Bind a per-VM filesystem Unix socket (simulating api.sock / vsock.sock).
+    let vm_dir = tempfile::tempdir().expect("tempdir");
+    let vfs_sock = vm_dir.path().join("vsock.sock");
+    let _vfs_listener = UnixListener::bind(&vfs_sock).expect("bind vfs unix socket");
+
+    let python_bin = if std::path::Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        server_task.abort();
+        return;
+    };
+
+    // Enter a fresh per-VM netns via unshare(CLONE_NEWUSER | CLONE_NEWNET)
+    // matching codewire-local-vmm's PreparedVmmNetnsIsolation, and verify:
+    //  1. /proc/self/ns/net differs from the worker's netns;
+    //  2. 127.0.0.1:<control_port> (/v1/healthz) is unreachable;
+    //  3. sibling abstract Unix socket is unreachable;
+    //  4. per-VM filesystem Unix socket (vsock.sock) remains reachable.
+    let parent_netns = fs::read_link("/proc/self/ns/net")
+        .expect("read parent netns")
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` takes no arguments and cannot fail.
+    let egid = unsafe { libc::getegid() };
+    let uid_map = format!("{euid} {euid} 1\n");
+    let gid_map = format!("{egid} {egid} 1\n");
+
+    let probe_script = r#"
+import os, socket, sys
+parent_ns = sys.argv[1]
+control_port = int(sys.argv[2])
+sibling_abstract = sys.argv[3]
+vfs_sock = sys.argv[4]
+
+child_ns = os.readlink("/proc/self/ns/net")
+if child_ns == parent_ns:
+    sys.exit(10)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(("127.0.0.1", control_port))
+    sys.exit(11)
+except OSError:
+    pass
+finally:
+    s.close()
+
+u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+u.settimeout(1.0)
+try:
+    u.connect("\0" + sibling_abstract)
+    sys.exit(12)
+except OSError:
+    pass
+finally:
+    u.close()
+
+v = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+v.settimeout(1.0)
+try:
+    v.connect(vfs_sock)
+finally:
+    v.close()
+"#;
+
+    let mut cmd = std::process::Command::new(python_bin);
+    cmd.args([
+        "-c",
+        probe_script,
+        &parent_netns,
+        &control_port.to_string(),
+        &sibling_abstract,
+        vfs_sock.to_str().expect("utf-8 vfs sock"),
+    ]);
+    // SAFETY: pre_exec runs between fork and exec and only calls
+    // unshare + procfs open/write/close on pre-formatted strings.
+    unsafe {
+        cmd.pre_exec(move || {
+            if euid == 0 {
+                if libc::unshare(libc::CLONE_NEWNET) == 0 {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EPERM) {
+                    return Err(err);
+                }
+            }
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for (path, data) in [
+                ("/proc/self/setgroups", b"deny".as_slice()),
+                ("/proc/self/uid_map", uid_map.as_bytes()),
+                ("/proc/self/gid_map", gid_map.as_bytes()),
+            ] {
+                let mut f = fs::OpenOptions::new().write(true).open(path)?;
+                f.write_all(data)?;
+            }
+            Ok(())
+        });
+    }
+
+    let status = match cmd.status() {
+        Ok(status) => status,
+        Err(err) if err.raw_os_error() == Some(libc::EPERM) => {
+            server_task.abort();
+            eprintln!(
+                "skipping live unshare netns probe: container seccomp/kernel denies unshare (EPERM)"
+            );
+            return;
+        }
+        Err(err) => {
+            server_task.abort();
+            panic!("run isolated VMM probe: {err}");
+        }
+    };
+    server_task.abort();
+    assert!(
+        status.success(),
+        "isolated VMM probe failed with {status:?} (10=shared netns, 11=reached worker control API on 127.0.0.1, 12=reached sibling abstract socket)"
+    );
+}

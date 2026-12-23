@@ -105,6 +105,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: CW_METAL_MIGRATION_ADVERTISE_IP
               valueFrom:
                 fieldRef:
@@ -114,7 +118,7 @@ spec:
             - name: CW_METAL_MIGRATION_PORT_END
               value: "9460"
             - name: CW_METAL_LISTEN_ADDR
-              value: "0.0.0.0:9443"
+              value: "$(POD_IP):9443"
             - name: CW_METAL_STATE_ROOT
               value: "/var/lib/cw-metal-worker"
             - name: CW_METAL_CGROUP_ROOT

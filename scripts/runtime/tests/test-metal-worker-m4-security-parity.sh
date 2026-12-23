@@ -29,6 +29,11 @@ grep -q 'automountServiceAccountToken: false' "$DAEMONSET"
 grep -q 'allowPrivilegeEscalation: false' "$DAEMONSET"
 grep -q 'readOnlyRootFilesystem: true' "$DAEMONSET"
 grep -q 'operator: DoesNotExist' "$DAEMONSET"
+grep -q 'value: "\$(POD_IP):9443"' "$DAEMONSET"
+if grep -Ev '^[[:space:]]*#' "$DAEMONSET" | grep -Eq '0\.0\.0\.0:9443|127\.0\.0\.1:9443'; then
+  echo "ERROR: cw-metal-worker must bind to POD_IP, never 0.0.0.0 or 127.0.0.1" >&2
+  exit 1
+fi
 if grep -Ev '^[[:space:]]*#' "$DAEMONSET" | grep -q 'SYS_MODULE'; then
   echo "ERROR: CAP_SYS_MODULE must never be granted to cw-metal-worker" >&2
   exit 1

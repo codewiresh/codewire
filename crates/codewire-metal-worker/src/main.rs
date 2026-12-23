@@ -15,7 +15,9 @@ use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
-use codewire_metal_worker::server::{ServerState, build_mtls_router, build_router};
+use codewire_metal_worker::server::{
+    ServerState, build_mtls_router, build_router, resolve_control_listen_addr,
+};
 use codewire_metal_worker::tap_ebpf::{
     DEFAULT_EGRESS_PROXY_IP, DEFAULT_EGRESS_PROXY_PORT, DEFAULT_NODE_IP, TapIsolationConfig,
     TapIsolationEnforcer,
@@ -206,12 +208,44 @@ async fn main() -> anyhow::Result<()> {
         "metal-v2-node".to_owned(),
         |s| Ok(s.to_owned()),
     )?;
-    let listen_addr: SocketAddr = env_or(
-        cli.listen_addr,
-        "CW_METAL_LISTEN_ADDR",
-        "0.0.0.0:9443".parse()?,
-        |s| s.parse().map_err(Into::into),
-    )?;
+    let explicit_listen_addr: Option<SocketAddr> = match cli.listen_addr {
+        Some(addr) => Some(addr),
+        None => match std::env::var("CW_METAL_LISTEN_ADDR") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                Some(raw.trim().parse().context("parse CW_METAL_LISTEN_ADDR")?)
+            }
+            _ => None,
+        },
+    };
+    let pod_ip: Option<IpAddr> = [
+        "CW_METAL_WORKER_IP",
+        "POD_IP",
+        "CW_METAL_MIGRATION_ADVERTISE_IP",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+    });
+    let allow_loopback_listen = std::env::var("CW_METAL_ALLOW_LOOPBACK_LISTEN")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    let listen_addr =
+        resolve_control_listen_addr(explicit_listen_addr, pod_ip, allow_loopback_listen)
+            .context("resolve cw-metal-worker control API listen address")?;
+    if explicit_listen_addr.is_some_and(|addr| addr.ip().is_unspecified()) {
+        tracing::warn!(
+            resolved_listen_addr = %listen_addr,
+            "upgraded unspecified CW_METAL_LISTEN_ADDR to Pod IP so control API is never exposed on loopback"
+        );
+    }
     let state_root = env_or(
         cli.state_root,
         "CW_METAL_STATE_ROOT",

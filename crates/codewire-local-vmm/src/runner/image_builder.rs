@@ -422,7 +422,8 @@ pub async fn run_image_build_vm(
             BUILDER_MEMORY_MIB,
         )
         .command()?;
-        spawn_cloud_hypervisor(&command, work.root.path()).map_err(|_| ImageBuildError::Spawn)?
+        spawn_cloud_hypervisor(&command, work.root.path(), false)
+            .map_err(|_| ImageBuildError::Spawn)?
     };
     #[cfg(target_os = "macos")]
     let (_lock, mut child) = {

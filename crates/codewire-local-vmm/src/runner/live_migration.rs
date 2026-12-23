@@ -218,7 +218,7 @@ impl CloudHypervisorRunner {
             &prepared.paths.api_socket,
         )?;
         let started_at = std::time::Instant::now();
-        let vmm = spawn_cloud_hypervisor(&command, &prepared.paths.vm_dir)?;
+        let vmm = spawn_cloud_hypervisor(&command, &prepared.paths.vm_dir, self.isolate_vmm_netns)?;
         let mut startup = StartupOwnership::new(vmm);
         let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
         let process = match LiveProcess::capture_child(pid, command.program()) {

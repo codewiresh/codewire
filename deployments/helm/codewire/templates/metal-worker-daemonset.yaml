@@ -109,6 +109,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: CW_METAL_MIGRATION_ADVERTISE_IP
               valueFrom:
                 fieldRef:
@@ -118,7 +122,7 @@ spec:
             - name: CW_METAL_MIGRATION_PORT_END
               value: {{ .migrationPortEnd | default 9460 | quote }}
             - name: CW_METAL_LISTEN_ADDR
-              value: {{ printf "0.0.0.0:%v" .port | quote }}
+              value: {{ printf "$(POD_IP):%v" .port | quote }}
             - name: CW_METAL_STATE_ROOT
               value: {{ .stateRoot | quote }}
             - name: CW_METAL_CGROUP_ROOT

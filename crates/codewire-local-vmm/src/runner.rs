@@ -119,6 +119,8 @@ pub use live_migration::ReceivingVm;
 #[cfg(target_os = "linux")]
 mod oci_pull;
 #[cfg(target_os = "linux")]
+mod vmm_netns;
+#[cfg(target_os = "linux")]
 pub use oci_pull::{OciPullError, OciPullRequest};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod image_builder;
@@ -290,6 +292,8 @@ pub struct CloudHypervisorRunner {
     cw_runtime_root: Option<PrivateRoot>,
     pre_admitted_cw_runtime: Option<crate::cw_runtime::AdmittedCwRuntimeDisk>,
     artifacts: AdmittedArtifacts,
+    #[cfg(target_os = "linux")]
+    isolate_vmm_netns: bool,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
     /// `artifacts` is admitted once, in `new`, and never replaced.
@@ -335,6 +339,8 @@ impl CloudHypervisorRunner {
             cw_runtime_root: None,
             pre_admitted_cw_runtime: None,
             artifacts,
+            #[cfg(target_os = "linux")]
+            isolate_vmm_netns: false,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         })
@@ -737,7 +743,11 @@ impl CloudHypervisorRunner {
         // Arm cancellation cleanup in the same synchronous span as spawn. An
         // aborted start future must never drop the VM lock while leaving a VMM
         // alive, including before a pidfd identity has been admitted.
-        let vmm = match spawn_cloud_hypervisor(&prepared.command, &prepared.paths.vm_dir) {
+        let vmm = match spawn_cloud_hypervisor(
+            &prepared.command,
+            &prepared.paths.vm_dir,
+            self.isolate_vmm_netns,
+        ) {
             Ok(vmm) => vmm,
             Err(error) => {
                 direct_share_startup.stop().await?;
@@ -4002,6 +4012,7 @@ fn validate_seed_file(path: &Path, catalog_generation: Option<&str>) -> Result<(
 fn cloud_hypervisor_process(
     command: &CommandSpec,
     working_directory: &Path,
+    isolate_netns: bool,
 ) -> Result<tokio::process::Command, RunnerError> {
     // Re-admit the cwd itself immediately before constructing the child. CH
     // must never inherit the supervisor's repository or arbitrary launch cwd,
@@ -4014,6 +4025,7 @@ fn cloud_hypervisor_process(
     // PR_SET_PDEATHSIG is installed.
     // SAFETY: getpid has no preconditions and cannot fail on Linux.
     let expected_parent_pid = unsafe { libc::getpid() };
+    let netns_isolation = isolate_netns.then(vmm_netns::PreparedVmmNetnsIsolation::prepare);
     let mut process = tokio::process::Command::new(command.program());
     process
         .args(command.arguments())
@@ -4022,13 +4034,9 @@ fn cloud_hypervisor_process(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: prctl, getppid, close_range through syscall, and umask are direct
-    // libc operations with no Rust-managed state in the fork-to-exec interval.
-    // The returned static OS errors do not run arbitrary code. close_range
-    // applies CLOEXEC to every non-stdio descriptor so an eventual supervisor
-    // cannot accidentally grant an already-open host capability to the VMM.
-    // umask ensures every CH-created socket/log is private even when the
-    // supervisor inherited a permissive shell umask.
+    // SAFETY: prctl, getppid, close_range through syscall, umask, and optional
+    // netns unshare/procfs writes are direct libc operations with no
+    // Rust-managed state in the fork-to-exec interval.
     unsafe {
         process.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -4036,6 +4044,9 @@ fn cloud_hypervisor_process(
             }
             if libc::getppid() != expected_parent_pid {
                 return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            if let Some(isolation) = netns_isolation {
+                isolation.enter_in_pre_exec()?;
             }
             if libc::syscall(
                 libc::SYS_close_range,
@@ -4057,8 +4068,9 @@ fn cloud_hypervisor_process(
 fn spawn_cloud_hypervisor(
     command: &CommandSpec,
     working_directory: &Path,
+    isolate_netns: bool,
 ) -> Result<tokio::process::Child, RunnerError> {
-    cloud_hypervisor_process(command, working_directory)?
+    cloud_hypervisor_process(command, working_directory, isolate_netns)?
         .spawn()
         .map_err(|_| RunnerError::Spawn)
 }
@@ -4067,8 +4079,9 @@ fn spawn_cloud_hypervisor(
 fn spawn_cloud_hypervisor_piped(
     command: &CommandSpec,
     working_directory: &Path,
+    isolate_netns: bool,
 ) -> Result<tokio::process::Child, RunnerError> {
-    let mut process = cloud_hypervisor_process(command, working_directory)?;
+    let mut process = cloud_hypervisor_process(command, working_directory, isolate_netns)?;
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     process.spawn().map_err(|_| RunnerError::Spawn)
 }
@@ -4875,6 +4888,8 @@ mod tests {
             cw_runtime_root: None,
             pre_admitted_cw_runtime: None,
             artifacts: AdmittedArtifacts::for_test(artifact.clone(), artifact.clone(), artifact),
+            #[cfg(target_os = "linux")]
+            isolate_vmm_netns: false,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         };
@@ -6575,7 +6590,7 @@ mod tests {
         )
         .unwrap();
         let command = CommandSpec::for_test("/usr/bin/true".into());
-        let process = cloud_hypervisor_process(&command, private.path()).unwrap();
+        let process = cloud_hypervisor_process(&command, private.path(), false).unwrap();
         assert_eq!(process.as_std().get_current_dir(), Some(private.path()));
     }
 
@@ -6812,7 +6827,7 @@ exit 0"#,
             .map(Into::into)
             .collect(),
         );
-        let mut child = cloud_hypervisor_process(&command, private.path())
+        let mut child = cloud_hypervisor_process(&command, private.path(), false)
             .unwrap()
             .spawn()
             .unwrap();
