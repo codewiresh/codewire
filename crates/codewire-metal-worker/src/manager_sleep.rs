@@ -23,6 +23,11 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
+        if vm.record.confidential && generation.is_some() {
+            return Err(WorkerError::InvalidRequest(
+                "VM hibernate/restore is forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
         vm.restore_generation = generation;
         vm.record.restore_generation = generation;
         Ok(())

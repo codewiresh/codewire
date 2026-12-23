@@ -79,6 +79,7 @@ impl Fixture {
             uid_range_start: DEFAULT_UID_BASE,
             uid_range_end: DEFAULT_UID_BASE + 128,
             require_existing_paths,
+            sev_snp_capable: false,
         };
         let metrics = Arc::new(AdmissionMetrics::new().expect("metrics"));
         let sink = Arc::new(InMemoryAuditSink::default());
@@ -137,6 +138,7 @@ impl Fixture {
             },
             io_limits: DiskIoLimits::default(),
             confinement: VmmConfinementPosture::enforced(),
+            confidential: None,
         }
     }
 }
@@ -661,6 +663,7 @@ fn create_request(vm_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
         migration_epoch: None,
         dedicated_cpu: false,
         inline_binding: None,
+        confidential: None,
     }
 }
 

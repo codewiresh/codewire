@@ -1,0 +1,452 @@
+//! Contract and security-boundary tests for AMD SEV-SNP confidential VMs on
+//! `cw-metal-worker` (#8399 Slice 1).
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use codewire_metal_worker::admission::{
+    AdmissionMetrics, AdmissionResult, InMemoryAuditSink, VmAdmissionGate, VmAdmissionPolicy,
+    VmAdmissionRequest,
+};
+use codewire_metal_worker::cgroup::{CgroupHandle, InMemoryCgroupManager};
+use codewire_metal_worker::confidential::{
+    CONFIDENTIAL_WORKSPACE_DISK_SERIAL, ConfidentialLaunchSpec, ConfidentialVmmSpec,
+    INIT_DATA_DISK_FILENAME, INIT_DATA_DISK_HEADER_LEN, INIT_DATA_DISK_MAGIC,
+    INIT_DATA_DISK_SECTOR_BYTES, INIT_DATA_DISK_SERIAL, SEV_SNP_FW_CFG_VALUE,
+    SEV_SNP_PLATFORM_VALUE,
+};
+use codewire_metal_worker::error::WorkerError;
+use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::migration::{QuiesceAndFenceRequest, TransferMigrationRequest};
+use codewire_metal_worker::netns::InMemoryNetnsManager;
+use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::types::{
+    CreateVmRequest, LaunchMode, METAL_TUNNEL_PROTOCOL, NodeCapacity, SnapshotVmRequest, VmPhase,
+    VmResources,
+};
+use codewire_metal_worker::uid_pool::UidSlot;
+use codewire_metal_worker::vmm::{
+    CloudHypervisorArgs, DiskIoLimits, InProcessVmmBackend, VmmLaunchSpec,
+};
+use codewire_vmm_guest_probe::hosted_control::SignedInlineBinding;
+use tower::ServiceExt as _;
+
+const TEST_INIT_DATA: &str =
+    "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\n\"environment_id\" = \"env-conf-1\"\n";
+
+fn test_config(root: &std::path::Path) -> WorkerConfig {
+    WorkerConfig {
+        node_name: "metal-snp-01".into(),
+        state_root: root.join("state"),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: root.join("snapshots"),
+        total_vcpus: 32,
+        total_memory_mib: 65_536,
+        max_vms: 64,
+        uid_base: 200_000,
+    }
+}
+
+fn confidential_create_req(vm_id: &str) -> CreateVmRequest {
+    let conf = ConfidentialLaunchSpec::from_init_data(TEST_INIT_DATA.to_owned(), None)
+        .expect("test fixture");
+    CreateVmRequest {
+        vm_id: vm_id.into(),
+        environment_id: "env-conf-1".into(),
+        organization_id: "org-conf-1".into(),
+        claim_uid: "claim-conf-1".into(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "cwmv2.daemon.conf.secret".into(),
+        egress_token: "cwmv2.egress.conf.secret".into(),
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        dedicated_cpu: false,
+        inline_binding: None,
+        confidential: Some(conf),
+    }
+}
+
+fn sample_conf_vmm_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
+    let conf = ConfidentialLaunchSpec::from_init_data(TEST_INIT_DATA.to_owned(), None)
+        .expect("test fixture");
+    VmmLaunchSpec {
+        vm_id: "sandbox-conf-1".into(),
+        vm_state_dir: PathBuf::from("/var/lib/cw-metal-worker/vms/sandbox-conf-1"),
+        uid_slot: UidSlot {
+            slot_index: 0,
+            uid: 200_000,
+            gid: 200_000,
+        },
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 4096,
+            disk_gib: 20,
+        },
+        launch_mode,
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        disk_path: PathBuf::from("/var/lib/cw-metal-worker/vms/sandbox-conf-1/disk.raw"),
+        snapshot_dir: None,
+        netns_path: Some(PathBuf::from(
+            "/var/lib/cw-metal-worker/netns/cw-vm-sandbox-conf-1",
+        )),
+        image_ref: None,
+        restore_generation: None,
+        inline_binding: None,
+        confidential: Some(ConfidentialVmmSpec {
+            igvm_path: PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm"),
+            host_data_hex: conf.host_data_hex,
+            init_data_disk_path: PathBuf::from(
+                "/var/lib/cw-metal-worker/vms/sandbox-conf-1/init_data.raw",
+            ),
+        }),
+    }
+}
+
+#[test]
+fn cloud_hypervisor_sev_snp_args_enforce_mandatory_and_forbidden_flags() {
+    let spec = sample_conf_vmm_spec(LaunchMode::ColdBoot);
+    let built = CloudHypervisorArgs::build(PathBuf::from("/usr/bin/ch").as_path(), &spec)
+        .expect("valid confidential SEV-SNP args");
+
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--platform" && w[1] == SEV_SNP_PLATFORM_VALUE)
+    );
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--igvm" && w[1] == "/opt/codewire/runtime/artifacts/stage0.igvm")
+    );
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--fw-cfg-config" && w[1] == SEV_SNP_FW_CFG_VALUE)
+    );
+    assert!(built.args.windows(2).any(|w| w[0] == "--host-data"));
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--cpus" && w[1] == "boot=2,max=2")
+    );
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--memory" && w[1] == "size=4096M,shared=off,mergeable=off")
+    );
+    assert!(
+        built
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--seccomp" && w[1] == "true")
+    );
+    assert!(built.args.iter().any(|a| a == "--landlock"));
+    assert!(!built.args.iter().any(|a| a == "--landlock-rules"));
+    assert!(!built.args.iter().any(|a| a == "--restore"));
+    assert!(!built.args.iter().any(|a| a == "--fs"));
+    assert!(!built.args.iter().any(|a| a == "--balloon"));
+
+    assert!(built.args.windows(2).any(|w| {
+        w[0] == "--disk"
+            && w[1].contains("direct=on")
+            && w[1].contains(&format!("serial={CONFIDENTIAL_WORKSPACE_DISK_SERIAL}"))
+            && w[1].contains("bw_size=")
+    }));
+    assert!(built.args.windows(2).any(|w| {
+        w[0] == "--disk"
+            && w[1].contains("readonly=on")
+            && w[1].contains(&format!("serial={INIT_DATA_DISK_SERIAL}"))
+    }));
+
+    // Non-ColdBoot modes are unconditionally refused for SEV-SNP.
+    for forbidden_mode in [
+        LaunchMode::GoldenSnapshotFork {
+            snapshot_id: "golden-1".into(),
+        },
+        LaunchMode::ReceiveMigration,
+        LaunchMode::UffdLazyWake {
+            snapshot_id: "golden-1".into(),
+            peer_worker_url: None,
+            r2_source: None,
+        },
+    ] {
+        let bad_spec = sample_conf_vmm_spec(forbidden_mode);
+        assert!(
+            CloudHypervisorArgs::build(PathBuf::from("/usr/bin/ch").as_path(), &bad_spec).is_err()
+        );
+    }
+
+    // Mutating built args to add forbidden flags fails validate_guardrails.
+    for forbidden in ["--landlock-rules", "--restore", "--fs", "--balloon"] {
+        let mut tampered = built.clone();
+        tampered.args.push(forbidden.to_owned());
+        assert!(tampered.validate_guardrails().is_err());
+    }
+}
+
+#[tokio::test]
+async fn non_sev_snp_node_advertises_false_and_rejects_confidential_create() {
+    let tmp = tempfile::tempdir().expect("test fixture");
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let manager = MetalVmManager::new(
+        test_config(tmp.path()),
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .expect("test fixture");
+
+    assert!(!manager.capacity().sev_snp_capable);
+
+    let err = manager
+        .create_vm(confidential_create_req("sandbox-conf-deny"))
+        .await
+        .expect_err("non-SNP node must reject confidential create");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "confidential_unsupported_on_node",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn sev_snp_node_stages_init_data_enforces_lifecycle_and_tunnel_gates() {
+    let tmp = tempfile::tempdir().expect("test fixture");
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            test_config(tmp.path()),
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .expect("test fixture")
+        .with_cpu_burst_max_vcpus(8)
+        .with_igvm_path(PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm")),
+    );
+
+    let cap: NodeCapacity = manager.capacity();
+    assert!(cap.sev_snp_capable);
+
+    // Reject tampered host_data_hex, host OCI pull, non-ColdBoot, and inline_binding.
+    let mut bad_digest = confidential_create_req("sandbox-bad-digest");
+    bad_digest
+        .confidential
+        .as_mut()
+        .expect("test fixture")
+        .init_data_toml
+        .push('!');
+    assert!(manager.create_vm(bad_digest).await.is_err());
+
+    let mut bad_oci = confidential_create_req("sandbox-bad-oci");
+    bad_oci.image_ref = Some("ubuntu:24.04".into());
+    assert!(manager.create_vm(bad_oci).await.is_err());
+
+    let mut bad_mode = confidential_create_req("sandbox-bad-mode");
+    bad_mode.launch_mode = LaunchMode::GoldenSnapshotFork {
+        snapshot_id: "golden-1".into(),
+    };
+    assert!(manager.create_vm(bad_mode).await.is_err());
+
+    let mut bad_inline = confidential_create_req("sandbox-bad-inline");
+    bad_inline.inline_binding = Some(SignedInlineBinding {
+        environment_id: "env-conf-1".into(),
+        pod_uid: "claim-conf-1".into(),
+        operation_generation: 1,
+        daemon_credential: "secret".into(),
+        projection_selection_sha256: String::new(),
+        managed_credential_clients: String::new(),
+        working_directory: "/workspace".into(),
+        server_url: "https://example.invalid".into(),
+        interception: false,
+        migration_epoch: 1,
+        binding_token_sha256: "0".repeat(64),
+        issued_at_unix_secs: 0,
+        expires_at_unix_secs: 60,
+        signature_hex: "0".repeat(128),
+    });
+    assert!(manager.create_vm(bad_inline).await.is_err());
+
+    // Valid confidential create succeeds with no CPU burst and staged 0400 CWINITD1 disk.
+    let rec = manager
+        .create_vm(confidential_create_req("sandbox-conf-ok"))
+        .await
+        .expect("create confidential VM on SNP node");
+    assert!(rec.confidential);
+    assert_eq!(rec.phase, VmPhase::Running);
+    assert_eq!(
+        rec.burst_vcpus, None,
+        "SEV-SNP VMs must never receive dynamic CPU burst overcommit"
+    );
+
+    let init_data_path = tmp
+        .path()
+        .join("state/vms/sandbox-conf-ok")
+        .join(INIT_DATA_DISK_FILENAME);
+    let raw_disk = fs::read(&init_data_path).expect("staged init_data.raw");
+    assert_eq!(raw_disk.len() % INIT_DATA_DISK_SECTOR_BYTES, 0);
+    assert_eq!(&raw_disk[..8], &INIT_DATA_DISK_MAGIC);
+    let payload_len =
+        u32::from_le_bytes(raw_disk[8..12].try_into().expect("test fixture")) as usize;
+    assert_eq!(
+        &raw_disk[INIT_DATA_DISK_HEADER_LEN..INIT_DATA_DISK_HEADER_LEN + payload_len],
+        TEST_INIT_DATA.as_bytes()
+    );
+    let mode = fs::metadata(&init_data_path)
+        .expect("test fixture")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o400);
+
+    // Fail-closed lifecycle gates: suspend, resume, snapshot, hibernate restore-gen, live migration.
+    assert!(manager.suspend_vm("sandbox-conf-ok").await.is_err());
+    assert!(manager.resume_vm("sandbox-conf-ok").await.is_err());
+    assert!(
+        manager
+            .snapshot_vm(
+                "sandbox-conf-ok",
+                SnapshotVmRequest {
+                    snapshot_id: "snap-conf-1".into(),
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        manager
+            .set_restore_generation("sandbox-conf-ok", Some(1))
+            .is_err()
+    );
+    assert!(
+        manager
+            .transfer_migration_source(
+                "sandbox-conf-ok",
+                TransferMigrationRequest {
+                    migration_id: "mig-1".into(),
+                    expected_epoch: 1,
+                    destination_url: "unix:/tmp/mig.sock".into(),
+                    stream_key_hex: None,
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        manager
+            .quiesce_and_fence_source(
+                "sandbox-conf-ok",
+                QuiesceAndFenceRequest {
+                    migration_id: "mig-1".into(),
+                    expected_epoch: 1,
+                    target_node: "metal-snp-02".into(),
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    // Direct host SSH vsock tunnel is refused on confidential VMs.
+    let app = build_router(ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("test-token".into()),
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/vms/sandbox-conf-ok/connect/ssh")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::UPGRADE, METAL_TUNNEL_PROTOCOL)
+                .body(Body::empty())
+                .expect("test fixture"),
+        )
+        .await
+        .expect("test fixture");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // stop_vm -> start_vm succeeds and preserves confidential mode.
+    let stopped = manager
+        .stop_vm("sandbox-conf-ok")
+        .await
+        .expect("test fixture");
+    assert_eq!(stopped.phase, VmPhase::Stopped);
+    assert!(stopped.confidential);
+
+    let restarted = manager
+        .start_vm("sandbox-conf-ok")
+        .await
+        .expect("test fixture");
+    assert_eq!(restarted.phase, VmPhase::Running);
+    assert!(restarted.confidential);
+}
+
+#[test]
+fn admission_gate_audits_and_counts_confidential_denials() {
+    let tmp = tempfile::tempdir().expect("test fixture");
+    let cfg = test_config(tmp.path());
+    let policy = VmAdmissionPolicy::from_worker_config(&cfg, false).with_sev_snp_capable(false);
+    let metrics = Arc::new(AdmissionMetrics::new().expect("test fixture"));
+    let sink = Arc::new(InMemoryAuditSink::default());
+    let gate = VmAdmissionGate::with_sink(policy, Arc::clone(&metrics), Arc::clone(&sink) as _);
+
+    let mut spec = sample_conf_vmm_spec(LaunchMode::ColdBoot);
+    spec.vm_state_dir = cfg.state_root.join("vms").join(&spec.vm_id);
+    spec.disk_path = spec.vm_state_dir.join("disk.raw");
+    spec.confidential
+        .as_mut()
+        .expect("test fixture")
+        .init_data_disk_path = spec.vm_state_dir.join(INIT_DATA_DISK_FILENAME);
+    let cgroup = CgroupHandle {
+        path: PathBuf::from("/sys/fs/cgroup/cw-metal-worker/sandbox-conf-1"),
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        memory_max_bytes: (4096 + 128) * 1024 * 1024,
+        pids_max: 256,
+    };
+    let req = VmAdmissionRequest::for_launch(
+        &cfg.node_name,
+        "org-conf-1",
+        &spec,
+        &cgroup,
+        DiskIoLimits::default(),
+    );
+
+    let err = gate
+        .admit(&req)
+        .expect_err("non-SNP policy must deny confidential launch");
+    assert!(matches!(
+        err,
+        WorkerError::AdmissionDenied {
+            reason: "confidential_unsupported_on_node",
+            ..
+        }
+    ));
+    assert_eq!(
+        metrics.count(AdmissionResult::Deny, "confidential_unsupported_on_node"),
+        1
+    );
+    assert_eq!(sink.events().len(), 1);
+    assert_eq!(sink.events()[0].reason, "confidential_unsupported_on_node");
+}

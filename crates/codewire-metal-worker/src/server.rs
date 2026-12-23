@@ -565,7 +565,15 @@ async fn connect_vm_tunnel(
     }
     let vsock_port = match target.as_str() {
         "daemon" => HOSTED_DAEMON_INGRESS_VSOCK_PORT,
-        "ssh" => HOSTED_SSH_INGRESS_VSOCK_PORT,
+        "ssh" => {
+            if state.manager.is_vm_confidential(&vm_id)? {
+                return Err(WorkerError::InvalidRequest(
+                    "direct host SSH tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
+                        .into(),
+                ));
+            }
+            HOSTED_SSH_INGRESS_VSOCK_PORT
+        }
         other => {
             return Err(WorkerError::InvalidRequest(format!(
                 "unsupported tunnel target {other:?}; expected \"daemon\" or \"ssh\""

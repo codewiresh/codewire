@@ -29,6 +29,9 @@ use time::OffsetDateTime;
 use crate::cgroup::{
     CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, VMM_MEMORY_OVERHEAD_MIB,
 };
+use crate::confidential::{
+    ConfidentialVmmSpec, is_valid_host_data_hex, validate_sev_snp_resources,
+};
 use crate::error::WorkerError;
 use crate::manager::WorkerConfig;
 use crate::types::{LaunchMode, VmResources, validate_vm_id};
@@ -85,6 +88,11 @@ pub enum AdmissionDenyReason {
     CgroupPidsLimitInvalid,
     CgroupPathInvalid,
     IoLimitInvalid,
+    ConfidentialUnsupportedOnNode,
+    ConfidentialForbiddenMode,
+    ConfidentialInvalidHostData,
+    UntrustedIgvmPath,
+    ConfidentialInvalidResources,
 }
 
 impl AdmissionDenyReason {
@@ -107,6 +115,11 @@ impl AdmissionDenyReason {
             Self::CgroupPidsLimitInvalid => "cgroup_pids_limit_invalid",
             Self::CgroupPathInvalid => "cgroup_path_invalid",
             Self::IoLimitInvalid => "io_limit_invalid",
+            Self::ConfidentialUnsupportedOnNode => "confidential_unsupported_on_node",
+            Self::ConfidentialForbiddenMode => "confidential_forbidden_mode",
+            Self::ConfidentialInvalidHostData => "confidential_invalid_host_data",
+            Self::UntrustedIgvmPath => "untrusted_igvm_path",
+            Self::ConfidentialInvalidResources => "confidential_invalid_resources",
         }
     }
 }
@@ -284,6 +297,8 @@ pub struct VmAdmissionPolicy {
     /// disk (for `ColdBoot`), and snapshot paths must exist on disk and
     /// canonicalize cleanly within their trusted roots.
     pub require_existing_paths: bool,
+    /// Whether this node advertises verified AMD SEV-SNP hardware support.
+    pub sev_snp_capable: bool,
 }
 
 impl VmAdmissionPolicy {
@@ -303,7 +318,13 @@ impl VmAdmissionPolicy {
             uid_range_start: config.uid_base,
             uid_range_end: config.uid_base.saturating_add(uid_pool_capacity),
             require_existing_paths,
+            sev_snp_capable: false,
         }
+    }
+
+    pub fn with_sev_snp_capable(mut self, capable: bool) -> Self {
+        self.sev_snp_capable = capable;
+        self
     }
 }
 
@@ -343,6 +364,7 @@ pub struct VmAdmissionRequest {
     pub cgroup: CgroupHandle,
     pub io_limits: DiskIoLimits,
     pub confinement: VmmConfinementPosture,
+    pub confidential: Option<ConfidentialVmmSpec>,
 }
 
 impl VmAdmissionRequest {
@@ -369,6 +391,7 @@ impl VmAdmissionRequest {
             cgroup: cgroup.clone(),
             io_limits,
             confinement: VmmConfinementPosture::enforced(),
+            confidential: spec.confidential.clone(),
         }
     }
 }
@@ -451,6 +474,73 @@ impl VmAdmissionGate {
         self.validate_uid_gid(req.uid_slot)?;
         self.validate_limits(req.resources, &req.cgroup, req.io_limits)?;
         self.validate_paths(req)?;
+        if let Some(conf) = &req.confidential {
+            self.validate_confidential(req, conf)?;
+        }
+        Ok(())
+    }
+
+    fn validate_confidential(
+        &self,
+        req: &VmAdmissionRequest,
+        conf: &ConfidentialVmmSpec,
+    ) -> Result<(), (AdmissionDenyReason, String)> {
+        if !self.policy.sev_snp_capable {
+            return Err((
+                AdmissionDenyReason::ConfidentialUnsupportedOnNode,
+                "node does not advertise verified AMD SEV-SNP hardware capability".into(),
+            ));
+        }
+        if !matches!(req.launch_mode, LaunchMode::ColdBoot) {
+            return Err((
+                AdmissionDenyReason::ConfidentialForbiddenMode,
+                "confidential SEV-SNP VMs only permit ColdBoot".into(),
+            ));
+        }
+        if let Err(err) = validate_sev_snp_resources(req.resources) {
+            return Err((AdmissionDenyReason::ConfidentialInvalidResources, err));
+        }
+        if !is_valid_host_data_hex(&conf.host_data_hex) {
+            return Err((
+                AdmissionDenyReason::ConfidentialInvalidHostData,
+                "confidential host_data_hex must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        if !conf.igvm_path.is_absolute() || has_disallowed_components(&conf.igvm_path) {
+            return Err((
+                AdmissionDenyReason::UntrustedIgvmPath,
+                format!(
+                    "igvm_path {} must be an absolute path without traversal components",
+                    conf.igvm_path.display()
+                ),
+            ));
+        }
+        if self.policy.require_existing_paths {
+            let meta = fs::symlink_metadata(&conf.igvm_path).map_err(|err| {
+                (
+                    AdmissionDenyReason::UntrustedIgvmPath,
+                    format!("igvm_path {} missing: {err}", conf.igvm_path.display()),
+                )
+            })?;
+            if !meta.file_type().is_file() {
+                return Err((
+                    AdmissionDenyReason::UntrustedIgvmPath,
+                    format!(
+                        "igvm_path {} must be a regular file",
+                        conf.igvm_path.display()
+                    ),
+                ));
+            }
+        }
+        validate_exact_or_contained_path(
+            &conf.init_data_disk_path,
+            &req.vm_state_dir,
+            None,
+            self.policy.require_existing_paths,
+            PathKind::RegularFile,
+            AdmissionDenyReason::UntrustedStateDir,
+            "init_data_disk",
+        )?;
         Ok(())
     }
 

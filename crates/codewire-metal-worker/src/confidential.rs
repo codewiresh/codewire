@@ -1,0 +1,366 @@
+//! Confidential AMD SEV-SNP primitives, `CWINITD1` `init_data` disk staging,
+//! and host hardware capability probing for `cw-metal-worker` (#8399).
+//!
+//! Security invariants:
+//! - Raw `init_data` TOML bytes are never mutated; `SHA-256(init_data_toml)`
+//!   must match `host_data_hex` (64 lowercase ASCII hex chars) before staging.
+//! - The staged `CWINITD1` disk image is written atomically with mode `0400`,
+//!   sector-aligned to 512 bytes, and owned by the VM's dedicated unprivileged
+//!   `uid_slot`.
+//! - Host SEV-SNP capability fails closed (`false`) unless both `/dev/kvm` and
+//!   `/dev/sev` are present character devices accessible for read/write.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
+
+pub use codewire_vmm_guest_probe::confidential::init_data::{
+    INIT_DATA_DISK_HEADER_LEN, INIT_DATA_DISK_MAGIC, INIT_DATA_DISK_SECTOR_BYTES,
+    MAX_INIT_DATA_BYTES,
+};
+pub use codewire_vmm_guest_probe::confidential::{
+    CONFIDENTIAL_WORKSPACE_DISK_SERIAL, INIT_DATA_DISK_SERIAL,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
+
+use crate::credentials::chown_if_root;
+use crate::error::WorkerError;
+use crate::types::VmResources;
+
+/// Exact Cloud Hypervisor `v55.0` `--platform` value for KVM AMD SEV-SNP.
+pub const SEV_SNP_PLATFORM_VALUE: &str = "sev_snp=on";
+
+/// Exact Cloud Hypervisor `v55.0` `--fw-cfg-config` value for IGVM + Linux
+/// direct boot.
+pub const SEV_SNP_FW_CFG_VALUE: &str = "e820=on,kernel=on,cmdline=on,initramfs=on,acpi_table=on";
+
+/// Maximum vCPU count matching the Trustee RVPS launch-measurement range.
+pub const MAX_SEV_SNP_VCPUS: u32 = 128;
+
+/// Minimum guest memory in MiB for an encrypted SEV-SNP sandbox guest.
+pub const MIN_SEV_SNP_MEMORY_MIB: u32 = 256;
+
+/// Maximum guest memory in MiB admitted for an SEV-SNP sandbox guest.
+pub const MAX_SEV_SNP_MEMORY_MIB: u32 = 65_536;
+
+/// Expected length of `--host-data` (SHA-256 hex digest, lowercase ASCII).
+pub const HOST_DATA_HEX_LEN: usize = 64;
+
+/// Filename of the staged read-only `CWINITD1` disk inside a VM's state dir.
+pub const INIT_DATA_DISK_FILENAME: &str = "init_data.raw";
+
+/// Confidential AMD SEV-SNP launch parameters carried on `CreateVmRequest`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfidentialLaunchSpec {
+    /// Lowercase 64-hex `SHA-256` digest of `init_data_toml`, bound into AMD
+    /// Secure Processor `HOST_DATA` via Cloud Hypervisor `--host-data`.
+    pub host_data_hex: String,
+    /// Unmodified `init_data` TOML payload staged into the read-only `CWINITD1`
+    /// disk image so the guest verifies `SHA-256(init_data) == HOST_DATA`.
+    pub init_data_toml: String,
+    /// Optional node-local IGVM firmware path (`stage0.igvm`). When omitted,
+    /// the worker uses its configured admitted IGVM firmware path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub igvm_path: Option<String>,
+}
+
+impl std::fmt::Debug for ConfidentialLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfidentialLaunchSpec")
+            .field("host_data_hex", &"[REDACTED]")
+            .field(
+                "init_data_toml",
+                &format!("[REDACTED {} bytes]", self.init_data_toml.len()),
+            )
+            .field("igvm_path", &self.igvm_path)
+            .finish()
+    }
+}
+
+impl ConfidentialLaunchSpec {
+    /// Build a validated [`ConfidentialLaunchSpec`] directly from raw
+    /// `init_data` TOML bytes, computing `host_data_hex = SHA-256(init_data)`.
+    pub fn from_init_data(
+        init_data_toml: String,
+        igvm_path: Option<String>,
+    ) -> Result<Self, String> {
+        let host_data_hex = sha256_hex_lower(init_data_toml.as_bytes());
+        let spec = Self {
+            host_data_hex,
+            init_data_toml,
+            igvm_path,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate `init_data_toml` bounds, `host_data_hex` format and cryptographic
+    /// match, and optional `igvm_path` safety.
+    pub fn validate(&self) -> Result<(), String> {
+        let raw = self.init_data_toml.as_bytes();
+        if raw.is_empty() {
+            return Err("confidential init_data_toml must not be empty".into());
+        }
+        if raw.len() > MAX_INIT_DATA_BYTES {
+            return Err(format!(
+                "confidential init_data_toml ({} bytes) exceeds maximum {MAX_INIT_DATA_BYTES} bytes",
+                raw.len()
+            ));
+        }
+        if !is_valid_host_data_hex(&self.host_data_hex) {
+            return Err(
+                "confidential host_data_hex must be 64 lowercase hexadecimal characters".into(),
+            );
+        }
+        let expected = sha256_hex_lower(raw);
+        if !bool::from(expected.as_bytes().ct_eq(self.host_data_hex.as_bytes())) {
+            return Err("confidential host_data_hex does not match SHA-256(init_data_toml)".into());
+        }
+        if let Some(igvm) = &self.igvm_path {
+            validate_normal_absolute_path_str(igvm, "igvm_path")?;
+        }
+        Ok(())
+    }
+}
+
+/// Staged, node-local confidential SEV-SNP parameters passed to [`crate::vmm::VmmLaunchSpec`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfidentialVmmSpec {
+    pub igvm_path: PathBuf,
+    pub host_data_hex: String,
+    pub init_data_disk_path: PathBuf,
+}
+
+impl std::fmt::Debug for ConfidentialVmmSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfidentialVmmSpec")
+            .field("igvm_path", &self.igvm_path)
+            .field("host_data_hex", &"[REDACTED]")
+            .field("init_data_disk_path", &self.init_data_disk_path)
+            .finish()
+    }
+}
+
+/// Return `true` when `value` is exactly 64 lowercase ASCII hex characters.
+pub fn is_valid_host_data_hex(value: &str) -> bool {
+    value.len() == HOST_DATA_HEX_LEN
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate resource bounds for an AMD SEV-SNP confidential VM.
+pub fn validate_sev_snp_resources(resources: VmResources) -> Result<(), String> {
+    resources.validate()?;
+    if resources.vcpus == 0 || resources.vcpus > MAX_SEV_SNP_VCPUS {
+        return Err(format!(
+            "confidential SEV-SNP vcpus {} must be in 1..={MAX_SEV_SNP_VCPUS}",
+            resources.vcpus
+        ));
+    }
+    if !(MIN_SEV_SNP_MEMORY_MIB..=MAX_SEV_SNP_MEMORY_MIB).contains(&resources.memory_mib) {
+        return Err(format!(
+            "confidential SEV-SNP memory_mib {} must be in {MIN_SEV_SNP_MEMORY_MIB}..={MAX_SEV_SNP_MEMORY_MIB}",
+            resources.memory_mib
+        ));
+    }
+    Ok(())
+}
+
+/// Encode unmodified `init_data` bytes into a sector-aligned `CWINITD1` disk
+/// image and return `(disk_bytes, host_data_hex)`.
+pub fn encode_init_data_disk(raw_bytes: &[u8]) -> Result<(Vec<u8>, String), WorkerError> {
+    if raw_bytes.is_empty() {
+        return Err(WorkerError::InvalidRequest(
+            "confidential init_data payload is empty".into(),
+        ));
+    }
+    if raw_bytes.len() > MAX_INIT_DATA_BYTES {
+        return Err(WorkerError::InvalidRequest(format!(
+            "confidential init_data payload ({} bytes) exceeds maximum {MAX_INIT_DATA_BYTES} bytes",
+            raw_bytes.len()
+        )));
+    }
+    let host_data_hex = sha256_hex_lower(raw_bytes);
+    let payload_len = u32::try_from(raw_bytes.len()).map_err(|_| {
+        WorkerError::InvalidRequest(format!(
+            "confidential init_data payload ({} bytes) exceeds u32 length",
+            raw_bytes.len()
+        ))
+    })?;
+    let unpadded = INIT_DATA_DISK_HEADER_LEN + raw_bytes.len();
+    let disk_len = unpadded.div_ceil(INIT_DATA_DISK_SECTOR_BYTES) * INIT_DATA_DISK_SECTOR_BYTES;
+    let mut disk = vec![0u8; disk_len];
+    disk[..8].copy_from_slice(&INIT_DATA_DISK_MAGIC);
+    disk[8..12].copy_from_slice(&payload_len.to_le_bytes());
+    disk[INIT_DATA_DISK_HEADER_LEN..unpadded].copy_from_slice(raw_bytes);
+    Ok((disk, host_data_hex))
+}
+
+/// Validate `spec` and atomically stage the read-only (`0400`) `CWINITD1`
+/// disk image at `<vm_state_dir>/init_data.raw`, owned by `(uid, gid)`.
+pub fn stage_init_data_disk(
+    vm_state_dir: &Path,
+    spec: &ConfidentialLaunchSpec,
+    uid: u32,
+    gid: u32,
+) -> Result<PathBuf, WorkerError> {
+    spec.validate().map_err(WorkerError::InvalidRequest)?;
+    let (disk_bytes, computed_hex) = encode_init_data_disk(spec.init_data_toml.as_bytes())?;
+    if !bool::from(computed_hex.as_bytes().ct_eq(spec.host_data_hex.as_bytes())) {
+        return Err(WorkerError::InvalidRequest(
+            "confidential host_data_hex does not match staged init_data digest".into(),
+        ));
+    }
+
+    let final_path = vm_state_dir.join(INIT_DATA_DISK_FILENAME);
+    let tmp_path = vm_state_dir.join(format!(".{INIT_DATA_DISK_FILENAME}.tmp"));
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = opts.open(&tmp_path).map_err(WorkerError::Io)?;
+    if let Err(err) = file.write_all(&disk_bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WorkerError::Io(err));
+    }
+    drop(file);
+
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o400)).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        WorkerError::Io(err)
+    })?;
+    chown_if_root(&tmp_path, uid, gid)?;
+    fs::rename(&tmp_path, &final_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        WorkerError::Io(err)
+    })?;
+    Ok(final_path)
+}
+
+/// Probe whether both `/dev/kvm` and `/dev/sev` exist as accessible character
+/// devices on this host. Fails closed to `false` on any missing device,
+/// non-character file, or permission error.
+pub fn probe_host_sev_snp() -> bool {
+    probe_sev_snp_devices(Path::new("/dev/kvm"), Path::new("/dev/sev"))
+}
+
+/// Probe custom device paths for KVM + AMD SEV-SNP availability.
+pub fn probe_sev_snp_devices(kvm_path: &Path, sev_path: &Path) -> bool {
+    is_rw_char_device(kvm_path) && is_rw_char_device(sev_path)
+}
+
+fn is_rw_char_device(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_char_device() {
+            return false;
+        }
+        OpenOptions::new().read(true).write(true).open(path).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn validate_normal_absolute_path_str(raw: &str, label: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.contains(',')
+        || raw.contains('\0')
+        || raw.contains('\n')
+        || raw.contains('\r')
+    {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(format!("{label} must be an absolute path"));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(format!("{label} must not contain traversal segments"));
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex_lower(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(HOST_DATA_HEX_LEN);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confidential_spec_validates_digest_and_redacts_debug() {
+        let toml = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\nsecret = \"top-secret\"\n";
+        let spec = ConfidentialLaunchSpec::from_init_data(toml.into(), None).unwrap();
+        assert_eq!(spec.host_data_hex.len(), HOST_DATA_HEX_LEN);
+        assert!(spec.validate().is_ok());
+
+        let dbg = format!("{spec:?}");
+        assert!(!dbg.contains("top-secret"));
+        assert!(!dbg.contains(&spec.host_data_hex));
+        assert!(dbg.contains("[REDACTED"));
+
+        let mut tampered = spec.clone();
+        tampered.init_data_toml.push(' ');
+        assert!(tampered.validate().is_err());
+
+        let mut bad_hex = spec;
+        bad_hex.host_data_hex = bad_hex.host_data_hex.to_uppercase();
+        assert!(bad_hex.validate().is_err());
+    }
+
+    #[test]
+    fn stage_init_data_disk_writes_sector_aligned_readonly_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n";
+        let spec = ConfidentialLaunchSpec::from_init_data(toml.into(), None).unwrap();
+        let disk_path = stage_init_data_disk(dir.path(), &spec, 200_000, 200_000).unwrap();
+
+        let bytes = fs::read(&disk_path).unwrap();
+        assert_eq!(bytes.len() % INIT_DATA_DISK_SECTOR_BYTES, 0);
+        assert_eq!(&bytes[..8], &INIT_DATA_DISK_MAGIC);
+        let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(len, toml.len());
+        assert_eq!(
+            &bytes[INIT_DATA_DISK_HEADER_LEN..INIT_DATA_DISK_HEADER_LEN + len],
+            toml.as_bytes()
+        );
+        let mode = fs::metadata(&disk_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400);
+    }
+
+    #[test]
+    fn probe_sev_snp_devices_fails_closed_on_missing_or_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_kvm = dir.path().join("kvm");
+        let fake_sev = dir.path().join("sev");
+        assert!(!probe_sev_snp_devices(&fake_kvm, &fake_sev));
+
+        fs::write(&fake_kvm, b"").unwrap();
+        fs::write(&fake_sev, b"").unwrap();
+        // Regular files are not character devices, so probe must fail closed.
+        assert!(!probe_sev_snp_devices(&fake_kvm, &fake_sev));
+    }
+}

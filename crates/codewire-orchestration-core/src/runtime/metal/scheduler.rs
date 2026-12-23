@@ -80,29 +80,41 @@ impl MetalScheduler {
     }
 
     /// Return ordered endpoint indices for placing a VM of `resources` and
-    /// optional `image_ref`.
+    /// optional `image_ref`. When `require_sev_snp` is `true`, only nodes
+    /// advertising `sev_snp_capable == true` are eligible and zero fallback to
+    /// non-SEV-SNP nodes is permitted (#8399).
     pub(super) async fn rank_candidates(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
         resources: VmResources,
         image_ref: Option<&str>,
+        require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<usize> {
         let len = config.endpoints.len();
-        if len <= 1 {
-            return (0..len).collect();
+        if len == 0 {
+            return Vec::new();
+        }
+        if len == 1 && !require_sev_snp {
+            return vec![0];
         }
 
         let refreshed_now = self.refresh_if_stale(client, config, false).await;
 
-        let mut ranked = self.score_eligible(resources, image_ref, tie_break_cursor);
+        let mut ranked =
+            self.score_eligible(resources, image_ref, require_sev_snp, tie_break_cursor);
         if ranked.is_empty() && !refreshed_now {
             self.refresh_if_stale(client, config, true).await;
-            ranked = self.score_eligible(resources, image_ref, tie_break_cursor);
+            ranked = self.score_eligible(resources, image_ref, require_sev_snp, tie_break_cursor);
         }
 
         if ranked.is_empty() {
+            if require_sev_snp {
+                // Fail closed: confidential SEV-SNP VMs must never fall back to
+                // non-SEV-SNP or unverified worker nodes (#8399).
+                return Vec::new();
+            }
             // Fall back to rotated endpoint order so the worker returns the
             // authoritative capacity/connectivity error if every node is full
             // or momentarily failed `/v1/capacity`.
@@ -111,6 +123,30 @@ impl MetalScheduler {
         }
 
         ranked
+    }
+
+    /// Return the count of healthy worker nodes currently advertising
+    /// `sev_snp_capable == true` (#8399).
+    pub(super) async fn sev_snp_host_count(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+    ) -> u32 {
+        self.refresh_if_stale(client, config, false).await;
+        let now = Instant::now();
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = state
+            .nodes
+            .iter()
+            .filter(|snapshot| {
+                !snapshot.unhealthy_until.is_some_and(|until| now < until)
+                    && snapshot
+                        .capacity
+                        .as_ref()
+                        .is_some_and(|cap| cap.sev_snp_capable)
+            })
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
     }
 
     async fn refresh_if_stale(
@@ -180,6 +216,7 @@ impl MetalScheduler {
         &self,
         resources: VmResources,
         image_ref: Option<&str>,
+        require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<usize> {
         let now = Instant::now();
@@ -199,6 +236,9 @@ impl MetalScheduler {
             let Some(cap) = snapshot.capacity.as_ref() else {
                 continue;
             };
+            if require_sev_snp && !cap.sev_snp_capable {
+                continue;
+            }
             let used_vcpus = cap.used_vcpus.saturating_add(snapshot.reserved_vcpus);
             let used_memory_mib = cap
                 .used_memory_mib
@@ -218,7 +258,11 @@ impl MetalScheduler {
                 continue;
             }
 
-            let warm_tier = warm_affinity_tier(cap, resources, image_ref);
+            let warm_tier = if require_sev_snp {
+                WarmAffinityTier::Cold
+            } else {
+                warm_affinity_tier(cap, resources, image_ref)
+            };
             let headroom_bps = headroom_score_bps(cap, free_vcpus, free_memory_mib);
             // Reverse distance from rotating cursor so ties spread evenly
             // rather than pinning to node 0.
@@ -404,6 +448,7 @@ impl MetalDriver {
         req: &CreateVmRequest,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
         let cursor = self.pick_endpoint_index();
+        let require_sev_snp = req.confidential.is_some();
         let candidates = self
             .scheduler
             .rank_candidates(
@@ -411,9 +456,17 @@ impl MetalDriver {
                 &self.config,
                 req.resources,
                 req.image_ref.as_deref(),
+                require_sev_snp,
                 cursor,
             )
             .await;
+
+        if candidates.is_empty() && require_sev_snp {
+            return Err(anyhow!(
+                "no SEV-SNP-capable metal worker node available to create confidential VM {}",
+                req.vm_id
+            ));
+        }
 
         let mut last_failover_err: Option<anyhow::Error> = None;
 

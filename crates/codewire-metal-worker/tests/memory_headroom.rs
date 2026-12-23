@@ -43,6 +43,7 @@ fn make_create_req(vm_id: &str, vcpus: u32, memory_mib: u32) -> CreateVmRequest 
         migration_epoch: None,
         dedicated_cpu: false,
         inline_binding: None,
+        confidential: None,
     }
 }
 

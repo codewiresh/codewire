@@ -55,6 +55,7 @@ pub(crate) mod utc_rfc3339 {
     }
 }
 
+use crate::confidential::ConfidentialLaunchSpec;
 use crate::migration::INITIAL_MIGRATION_EPOCH;
 use crate::uffd_r2::R2WakeSource;
 
@@ -171,6 +172,11 @@ pub struct CreateVmRequest {
     /// `HostedMessage::Tokens` on warm claims (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_binding: Option<SignedInlineBinding>,
+    /// Optional confidential AMD SEV-SNP launch contract (#8399). When set,
+    /// `cw-metal-worker` requires a `sev_snp_capable` host, `ColdBoot`,
+    /// measured IGVM firmware, and stages a read-only `CWINITD1` disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<ConfidentialLaunchSpec>,
 }
 
 impl std::fmt::Debug for CreateVmRequest {
@@ -192,6 +198,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("migration_epoch", &self.migration_epoch)
             .field("dedicated_cpu", &self.dedicated_cpu)
             .field("inline_binding", &self.inline_binding)
+            .field("confidential", &self.confidential)
             .finish()
     }
 }
@@ -269,6 +276,9 @@ pub struct VmRecord {
     /// (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_generation: Option<u64>,
+    /// True when this VM runs inside an AMD SEV-SNP confidential guest (#8399).
+    #[serde(default)]
+    pub confidential: bool,
 }
 
 impl VmRecord {
@@ -309,6 +319,10 @@ pub struct NodeCapacity {
     pub pagemap_verified: bool,
     #[serde(default)]
     pub uffd_available: bool,
+    /// True when this node exposes accessible `/dev/kvm` and `/dev/sev`
+    /// character devices and can host AMD SEV-SNP confidential VMs (#8399).
+    #[serde(default)]
+    pub sev_snp_capable: bool,
     pub shared_memory_disabled: bool,
     pub custom_kernel_modules: bool,
     /// Ready pre-booted warm-pool standby counts on this node.
@@ -441,6 +455,7 @@ mod tests {
             migration_epoch: None,
             dedicated_cpu: false,
             inline_binding: None,
+            confidential: None,
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));

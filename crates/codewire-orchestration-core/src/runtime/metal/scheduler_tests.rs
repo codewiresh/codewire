@@ -157,6 +157,7 @@ async fn seed_vm_directly(manager: &MetalVmManager, vm_id: &str, vcpus: u32, mem
             migration_epoch: None,
             dedicated_cpu: false,
             inline_binding: None,
+            confidential: None,
         })
         .await
         .expect("seed VM directly on worker");
@@ -465,4 +466,184 @@ async fn two_node_scheduler_skips_warm_pool_saturated_16gib_node_for_12gib_vm() 
         0,
         "warm-pool-loaded 16 GiB node-a must not admit the 12 GiB VM"
     );
+}
+
+async fn spawn_sev_snp_worker(
+    node_name: &str,
+    auth_token: &str,
+    total_vcpus: u32,
+    total_memory_mib: u32,
+    max_vms: u32,
+) -> TestWorkerHandle {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: node_name.to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus,
+        total_memory_mib,
+        max_vms,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let manager = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+            None,
+        )
+        .expect("init SEV-SNP MetalVmManager")
+        .with_peer_auth_token(auth_token)
+        .with_igvm_path(PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm")),
+    );
+    let app = build_router(ServerState {
+        manager: manager.clone(),
+        auth_token: Arc::new(auth_token.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    TestWorkerHandle {
+        _dir: dir,
+        node_name: node_name.to_owned(),
+        base_url: format!("http://{addr}"),
+        manager,
+        vmm,
+        shutdown_tx: Some(shutdown_tx),
+    }
+}
+
+fn confidential_vm_request(vm_id: &str) -> CreateVmRequest {
+    let conf = codewire_metal_worker::confidential::ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned(),
+        None,
+    )
+    .expect("valid ConfidentialLaunchSpec");
+    CreateVmRequest {
+        vm_id: vm_id.to_owned(),
+        environment_id: "env-conf-sched".to_owned(),
+        organization_id: "org-sched".to_owned(),
+        claim_uid: "claim-conf-sched".to_owned(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "cwmv2.daemon.conf.tok".to_owned(),
+        egress_token: "cwmv2.egress.conf.tok".to_owned(),
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        dedicated_cpu: false,
+        inline_binding: None,
+        confidential: Some(conf),
+    }
+}
+
+#[tokio::test]
+async fn confidential_hosts_counts_live_sev_snp_capable_metal_workers() {
+    let token = "sched-snp-count-token";
+    let node_std = spawn_configurable_worker("metal-std-01", token, 16, 32_768, 32).await;
+    let node_snp = spawn_sev_snp_worker("metal-snp-01", token, 16, 32_768, 32).await;
+    let placement = Placement::new("metal-v2");
+
+    let driver_mixed = build_two_node_driver(
+        token,
+        &node_std.node_name,
+        node_std.base_url.clone(),
+        &node_snp.node_name,
+        node_snp.base_url.clone(),
+    );
+    assert_eq!(driver_mixed.confidential_hosts(&placement).await, Some(1));
+
+    let node_std_b = spawn_configurable_worker("metal-std-02", token, 16, 32_768, 32).await;
+    let driver_none = build_two_node_driver(
+        token,
+        &node_std.node_name,
+        node_std.base_url.clone(),
+        &node_std_b.node_name,
+        node_std_b.base_url.clone(),
+    );
+    assert_eq!(driver_none.confidential_hosts(&placement).await, Some(0));
+}
+
+#[tokio::test]
+async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallback() {
+    let token = "sched-snp-place-token";
+    // Node A is standard with massive headroom + warm standby; Node B is SEV-SNP.
+    let node_std = spawn_configurable_worker("metal-std-big", token, 64, 131_072, 64).await;
+    node_std.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 4,
+        }],
+        Vec::new(),
+    );
+    let node_snp = spawn_sev_snp_worker("metal-snp-only", token, 16, 32_768, 32).await;
+
+    let driver = build_two_node_driver(
+        token,
+        &node_std.node_name,
+        node_std.base_url.clone(),
+        &node_snp.node_name,
+        node_snp.base_url.clone(),
+    );
+
+    let req = confidential_vm_request("sandbox-conf-placed");
+    let outcome = driver
+        .create_vm_with_failover(&req)
+        .await
+        .expect("confidential create must place on SEV-SNP node");
+    match outcome {
+        scheduler::CreateVmAttemptOutcome::Created { idx, record } => {
+            assert_eq!(idx, 1, "must place on SEV-SNP node index 1");
+            assert_eq!(record.node_name, "metal-snp-only");
+            assert!(record.confidential);
+        }
+        scheduler::CreateVmAttemptOutcome::Conflict => panic!("unexpected conflict"),
+    }
+    assert_eq!(node_std.manager.capacity().active_vms, 0);
+    assert_eq!(node_snp.manager.capacity().active_vms, 1);
+
+    // Fleet with zero SEV-SNP nodes must fail closed and never fall back.
+    let node_std_b = spawn_configurable_worker("metal-std-b", token, 64, 131_072, 64).await;
+    let driver_no_snp = build_two_node_driver(
+        token,
+        &node_std.node_name,
+        node_std.base_url.clone(),
+        &node_std_b.node_name,
+        node_std_b.base_url.clone(),
+    );
+    let err = driver_no_snp
+        .create_vm_with_failover(&confidential_vm_request("sandbox-conf-no-snp"))
+        .await
+        .err()
+        .expect("must fail closed when zero SEV-SNP nodes exist");
+    assert!(
+        err.to_string()
+            .contains("no SEV-SNP-capable metal worker node available"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(node_std.manager.capacity().active_vms, 0);
+    assert_eq!(node_std_b.manager.capacity().active_vms, 0);
 }

@@ -1308,6 +1308,7 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         inline_bound: false,
         host_public_key_openssh: None,
         restore_generation: None,
+        confidential: false,
     };
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);

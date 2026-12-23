@@ -234,6 +234,7 @@ mod tests {
             inline_bound: false,
             host_public_key_openssh: None,
             restore_generation: None,
+            confidential: false,
         }
     }
 

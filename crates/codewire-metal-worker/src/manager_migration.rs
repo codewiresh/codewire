@@ -87,6 +87,7 @@ impl MetalVmManager {
             migration_epoch: Some(req.target_epoch),
             dedicated_cpu: false,
             inline_binding: None,
+            confidential: None,
         };
 
         let _ = self.create_vm(create_req).await?;
@@ -203,6 +204,11 @@ impl MetalVmManager {
                     return Err(WorkerError::NotFound(vm_id.to_owned()));
                 }
             };
+            if vm.record.confidential {
+                return Err(WorkerError::InvalidRequest(
+                    "VM live migration is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
             if vm.record.migration_epoch != req.expected_epoch {
                 return Err(WorkerError::StaleEpoch {
                     vm_id: vm_id.to_owned(),
@@ -296,6 +302,11 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get(vm_id) {
                 Some(ShardSlot::Ready(vm)) => {
+                    if vm.record.confidential {
+                        return Err(WorkerError::InvalidRequest(
+                            "VM live migration is forbidden for confidential SEV-SNP VMs".into(),
+                        ));
+                    }
                     if vm.record.migration_epoch != req.expected_epoch {
                         return Err(WorkerError::StaleEpoch {
                             vm_id: vm_id.to_owned(),

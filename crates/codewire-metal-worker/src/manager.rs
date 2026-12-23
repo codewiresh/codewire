@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 
 use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
 use crate::cgroup::{CgroupHandle, CgroupManager};
+use crate::confidential::{ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources};
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
 use crate::memory_budget::{
@@ -117,6 +118,7 @@ pub(crate) struct ManagedVm {
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) restore_generation: Option<u64>,
     pub(crate) stopping: bool,
+    pub(crate) confidential: Option<ConfidentialVmmSpec>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -274,6 +276,8 @@ pub struct MetalVmManager {
     used_memory_mib: Arc<AtomicU32>,
     pagemap_verified: bool,
     uffd_available: bool,
+    sev_snp_capable: bool,
+    igvm_path: Option<PathBuf>,
 }
 
 impl MetalVmManager {
@@ -297,6 +301,7 @@ impl MetalVmManager {
         let uid_pool = UidPool::new(config.uid_base, config.max_vms)?;
         let pagemap_verified = vmm.verify_pagemap()?;
         let uffd_available = vmm.verify_uffd().unwrap_or(false);
+        let sev_snp_capable = vmm.verify_sev_snp();
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
             shards.push(Arc::new(Mutex::new(HashMap::new())));
@@ -305,7 +310,8 @@ impl MetalVmManager {
             Arc::new(InMemoryOverlayDataplane::new(v.clone())) as Arc<dyn OverlayDataplane>
         });
         let admission = Arc::new(VmAdmissionGate::new(
-            VmAdmissionPolicy::from_worker_config(&config, vmm.requires_existing_artifact_paths()),
+            VmAdmissionPolicy::from_worker_config(&config, vmm.requires_existing_artifact_paths())
+                .with_sev_snp_capable(sev_snp_capable),
         )?);
         let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
             &config.node_name,
@@ -344,7 +350,29 @@ impl MetalVmManager {
             used_memory_mib: Arc::new(AtomicU32::new(0)),
             pagemap_verified,
             uffd_available,
+            sev_snp_capable,
+            igvm_path: None,
         })
+    }
+
+    /// Override AMD SEV-SNP capability advertised by `GET /v1/capacity` and
+    /// enforced by [`VmAdmissionGate`] (#8399).
+    pub fn with_sev_snp_capable(mut self, capable: bool) -> Result<Self, WorkerError> {
+        self.sev_snp_capable = capable;
+        let policy = self
+            .admission
+            .policy()
+            .clone()
+            .with_sev_snp_capable(capable);
+        self.admission = Arc::new(VmAdmissionGate::new(policy)?);
+        Ok(self)
+    }
+
+    /// Configure the node's admitted IGVM firmware path (`stage0.igvm`) used
+    /// when confidential SEV-SNP launch requests omit an explicit override (#8399).
+    pub fn with_igvm_path(mut self, path: PathBuf) -> Self {
+        self.igvm_path = Some(path);
+        self
     }
 
     /// Override the worker base memory headroom (MiB) reserved inside the
@@ -652,6 +680,42 @@ impl MetalVmManager {
                 "environment_id and organization_id must be non-empty".into(),
             ));
         }
+        if let Some(conf) = &req.confidential {
+            if !self.sev_snp_capable {
+                return Err(WorkerError::AdmissionDenied {
+                    reason: "confidential_unsupported_on_node",
+                    detail: format!(
+                        "node {} does not advertise verified AMD SEV-SNP capability",
+                        self.config.node_name
+                    ),
+                });
+            }
+            conf.validate().map_err(WorkerError::InvalidRequest)?;
+            validate_sev_snp_resources(req.resources).map_err(WorkerError::InvalidRequest)?;
+            if !matches!(req.launch_mode, LaunchMode::ColdBoot) {
+                return Err(WorkerError::InvalidRequest(
+                    "confidential SEV-SNP VMs only support ColdBoot; snapshot fork, UFFD wake, and live migration are forbidden"
+                        .into(),
+                ));
+            }
+            if req.image_ref.is_some() {
+                return Err(WorkerError::InvalidRequest(
+                    "host-side OCI pull (image_ref) is forbidden for confidential SEV-SNP VMs"
+                        .into(),
+                ));
+            }
+            if req.inline_binding.is_some() {
+                return Err(WorkerError::InvalidRequest(
+                    "host-relayed inline workspace binding is forbidden for confidential SEV-SNP VMs"
+                        .into(),
+                ));
+            }
+            if conf.igvm_path.is_none() && self.igvm_path.is_none() {
+                return Err(WorkerError::InvalidRequest(
+                    "confidential SEV-SNP launch requires an admitted IGVM firmware path".into(),
+                ));
+            }
+        }
 
         // Atomically reserve `vm_id` in its shard BEFORE touching disk,
         // credentials, cgroups, or netns so a racing duplicate create fails
@@ -715,12 +779,18 @@ impl MetalVmManager {
         guard.credentials = Some(credentials.clone());
         let _ = fs::write(vm_state_dir.join("claim.uid"), req.claim_uid.as_bytes());
 
-        let burst_vcpus = Self::effective_burst_vcpus(
-            resources.vcpus,
-            req.dedicated_cpu,
-            self.cpu_burst_max_vcpus,
-            self.config.total_vcpus,
-        );
+        let burst_vcpus = if req.confidential.is_some() {
+            // SEV-SNP guest vCPU count is measured into the IGVM launch
+            // measurement; never apply dynamic CPU burst overcommit.
+            resources.vcpus
+        } else {
+            Self::effective_burst_vcpus(
+                resources.vcpus,
+                req.dedicated_cpu,
+                self.cpu_burst_max_vcpus,
+                self.config.total_vcpus,
+            )
+        };
         let effective_resources = crate::types::VmResources {
             vcpus: burst_vcpus,
             ..resources
@@ -828,6 +898,30 @@ impl MetalVmManager {
             None => None,
         };
 
+        let confidential_vmm = match &req.confidential {
+            Some(conf) => {
+                let igvm_path = conf
+                    .igvm_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .or_else(|| self.igvm_path.clone())
+                    .ok_or_else(|| {
+                        WorkerError::InvalidRequest(
+                            "confidential SEV-SNP launch requires an admitted IGVM firmware path"
+                                .into(),
+                        )
+                    })?;
+                let init_data_disk_path =
+                    stage_init_data_disk(&vm_state_dir, conf, uid_slot.uid, uid_slot.gid)?;
+                Some(ConfidentialVmmSpec {
+                    igvm_path,
+                    host_data_hex: conf.host_data_hex.clone(),
+                    init_data_disk_path,
+                })
+            }
+            None => None,
+        };
+
         let launch_spec = VmmLaunchSpec {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
@@ -841,6 +935,7 @@ impl MetalVmManager {
             image_ref: req.image_ref.clone(),
             restore_generation: None,
             inline_binding: verified_inline_binding,
+            confidential: confidential_vmm.clone(),
         };
 
         let admission_req = VmAdmissionRequest::for_launch(
@@ -912,6 +1007,7 @@ impl MetalVmManager {
             inline_bound: false,
             host_public_key_openssh: None,
             restore_generation: None,
+            confidential: confidential_vmm.is_some(),
         };
 
         {
@@ -984,6 +1080,7 @@ impl MetalVmManager {
             uffd_session,
             restore_generation: None,
             stopping: false,
+            confidential: confidential_vmm,
         };
 
         {
@@ -1197,6 +1294,7 @@ impl MetalVmManager {
                     image_ref: vm.record.image_ref.clone(),
                     restore_generation: vm.restore_generation,
                     inline_binding: None,
+                    confidential: vm.confidential.clone(),
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -1410,6 +1508,11 @@ impl MetalVmManager {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
+            if vm.record.confidential {
+                return Err(WorkerError::InvalidRequest(
+                    "VM suspend is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
             if vm.record.phase == VmPhase::Paused {
                 return Ok(vm.record.clone());
             }
@@ -1446,6 +1549,11 @@ impl MetalVmManager {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
+            if vm.record.confidential {
+                return Err(WorkerError::InvalidRequest(
+                    "VM resume is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
             if vm.pending_migration.is_some() {
                 return Err(WorkerError::EpochFencingViolation(format!(
                     "VM {vm_id} is staged for live migration and cannot unpause without a verified EpochCertificate"
@@ -1509,6 +1617,11 @@ impl MetalVmManager {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
+            if vm.record.confidential {
+                return Err(WorkerError::InvalidRequest(
+                    "VM snapshot is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
             if vm.record.phase != VmPhase::Paused {
                 return Err(WorkerError::InvalidStateTransition {
                     from: vm.record.phase.as_str(),
@@ -1834,6 +1947,19 @@ impl MetalVmManager {
         Ok(self.vm_vsock_target(vm_id)?.socket_path)
     }
 
+    /// Return whether `vm_id` is a confidential AMD SEV-SNP VM.
+    pub fn is_vm_confidential(&self, vm_id: &str) -> Result<bool, WorkerError> {
+        let shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match shard.get(vm_id) {
+            Some(ShardSlot::Ready(vm)) => Ok(vm.record.confidential),
+            Some(ShardSlot::Launching(vm)) => Ok(vm.record.confidential),
+            _ => Err(WorkerError::NotFound(vm_id.to_owned())),
+        }
+    }
+
     pub fn capacity(&self) -> NodeCapacity {
         let (warm_pool, cached_oci_images) = self.vmm.scheduler_hints();
         let active_memory_mib = self.used_memory_mib.load(Ordering::Acquire);
@@ -1854,6 +1980,7 @@ impl MetalVmManager {
             active_vms: self.active_vms.load(Ordering::Acquire),
             pagemap_verified: self.pagemap_verified,
             uffd_available: self.uffd_available,
+            sev_snp_capable: self.sev_snp_capable,
             shared_memory_disabled: true,
             custom_kernel_modules: false,
             warm_pool,
@@ -2149,6 +2276,7 @@ mod tests {
             migration_epoch: None,
             dedicated_cpu: false,
             inline_binding: None,
+            confidential: None,
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -2269,6 +2397,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .expect("create burstable VM");
@@ -2305,6 +2434,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: true,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .expect("create dedicated VM");
@@ -2437,6 +2567,7 @@ mod tests {
             migration_epoch: None,
             dedicated_cpu: false,
             inline_binding: None,
+            confidential: None,
         };
 
         // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
@@ -2590,6 +2721,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .expect("create_vm must succeed");
@@ -2770,6 +2902,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: Some(valid_inline.clone()),
+                confidential: None,
             })
             .await
             .unwrap();
@@ -2806,6 +2939,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: Some(bad_inline),
+                confidential: None,
             })
             .await
             .unwrap();
@@ -2863,6 +2997,7 @@ mod tests {
                     migration_epoch: None,
                     dedicated_cpu: false,
                     inline_binding: None,
+                    confidential: None,
                 })
                 .await
                 .expect("cooldown UID past max_vms must pass admission");
@@ -2915,6 +3050,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .unwrap();
@@ -3007,6 +3143,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .unwrap();
@@ -3082,6 +3219,7 @@ mod tests {
                 migration_epoch: None,
                 dedicated_cpu: false,
                 inline_binding: None,
+                confidential: None,
             })
             .await
             .unwrap();

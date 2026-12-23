@@ -509,6 +509,7 @@ impl MetalDriver {
                 "tenantVni": rec.tenant_vni,
                 "migrationEpoch": rec.migration_epoch,
                 "restoreGeneration": rec.restore_generation,
+                "confidential": rec.confidential,
             }),
         }
     }
@@ -556,7 +557,11 @@ impl RuntimePools for MetalDriver {
     }
 
     async fn confidential_hosts(&self, _placement: &Placement) -> Option<u32> {
-        Some(0)
+        Some(
+            self.scheduler
+                .sev_snp_host_count(&self.client, &self.config)
+                .await,
+        )
     }
 }
 
@@ -689,6 +694,7 @@ impl RuntimeClaims for MetalDriver {
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
             dedicated_cpu: claim.dedicated_cpu,
             inline_binding,
+            confidential: None,
         };
 
         let (idx, record) = match self.create_vm_with_failover(&req).await? {

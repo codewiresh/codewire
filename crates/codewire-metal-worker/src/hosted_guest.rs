@@ -2626,6 +2626,11 @@ impl VmmBackend for HostedGuestVmmBackend {
         spec: &VmmLaunchSpec,
         on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
     ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+        if spec.confidential.is_some() {
+            return Err(WorkerError::Vmm(
+                "confidential SEV-SNP hosted-guest supervisor launch is not yet implemented".into(),
+            ));
+        }
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -3543,6 +3548,7 @@ mod tests {
             image_ref: None,
             restore_generation: None,
             inline_binding: None,
+            confidential: None,
         };
         assert!(
             backend

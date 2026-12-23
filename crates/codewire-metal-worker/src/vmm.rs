@@ -18,6 +18,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::confidential::{
+    CONFIDENTIAL_WORKSPACE_DISK_SERIAL, ConfidentialVmmSpec, INIT_DATA_DISK_SERIAL,
+    SEV_SNP_FW_CFG_VALUE, SEV_SNP_PLATFORM_VALUE, is_valid_host_data_hex,
+    validate_sev_snp_resources,
+};
 use crate::error::WorkerError;
 use crate::types::{LaunchMode, VmResources, WarmPoolSlotHint};
 use crate::uid_pool::UidSlot;
@@ -127,6 +132,8 @@ pub struct VmmLaunchSpec {
     /// Optional control-plane signed inline workspace binding carried over
     /// `HostedMessage::Tokens` (#8109).
     pub inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
+    /// Optional staged confidential AMD SEV-SNP parameters (#8399).
+    pub confidential: Option<ConfidentialVmmSpec>,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -183,8 +190,74 @@ impl CloudHypervisorArgs {
             "--landlock".to_owned(),
         ];
 
-        match &spec.launch_mode {
-            LaunchMode::ColdBoot => {
+        match (&spec.launch_mode, &spec.confidential) {
+            (LaunchMode::ColdBoot, Some(conf)) => {
+                validate_sev_snp_resources(spec.resources).map_err(WorkerError::InvalidRequest)?;
+                if !is_valid_host_data_hex(&conf.host_data_hex) {
+                    return Err(WorkerError::InvalidRequest(
+                        "confidential host_data_hex must be 64 lowercase hexadecimal characters"
+                            .into(),
+                    ));
+                }
+                // Cloud Hypervisor v55.0 SEV-SNP forbids `--landlock-rules`;
+                // pre_exec Landlock + native `--landlock` remain enforced.
+                args.extend([
+                    "--platform".to_owned(),
+                    SEV_SNP_PLATFORM_VALUE.to_owned(),
+                    "--igvm".to_owned(),
+                    conf.igvm_path.display().to_string(),
+                    "--fw-cfg-config".to_owned(),
+                    SEV_SNP_FW_CFG_VALUE.to_owned(),
+                    "--host-data".to_owned(),
+                    conf.host_data_hex.clone(),
+                    "--cpus".to_owned(),
+                    format!("boot={0},max={0}", spec.resources.vcpus),
+                    "--memory".to_owned(),
+                    format!(
+                        "size={}M,shared=off,mergeable=off",
+                        spec.resources.memory_mib
+                    ),
+                    "--kernel".to_owned(),
+                    spec.kernel_path.display().to_string(),
+                ]);
+                if let Some(group_arg) = rate_limit_arg {
+                    args.extend([
+                        "--rate-limit-group".to_owned(),
+                        group_arg,
+                        "--disk".to_owned(),
+                        format!(
+                            "path={},readonly=off,direct=on,serial={},image_type=raw,rate_limit_group=disk0",
+                            spec.disk_path.display(),
+                            CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
+                        ),
+                    ]);
+                } else {
+                    args.extend([
+                        "--disk".to_owned(),
+                        format!(
+                            "path={},readonly=off,direct=on,serial={},image_type=raw,{}",
+                            spec.disk_path.display(),
+                            CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
+                            DEFAULT_DISK_RATE_LIMITER_ARGS,
+                        ),
+                    ]);
+                }
+                args.extend([
+                    "--disk".to_owned(),
+                    format!(
+                        "path={},readonly=on,direct=off,serial={},image_type=raw",
+                        conf.init_data_disk_path.display(),
+                        INIT_DATA_DISK_SERIAL,
+                    ),
+                ]);
+            }
+            (_, Some(_)) => {
+                return Err(WorkerError::Vmm(
+                    "confidential SEV-SNP VMs only support ColdBoot; snapshot fork, UFFD wake, and live migration are forbidden"
+                        .into(),
+                ));
+            }
+            (LaunchMode::ColdBoot, None) => {
                 // Cloud Hypervisor's `--landlock-rules` belongs to the
                 // `vm-config` CLI group (which requires `--kernel`/payload).
                 // Restore modes carry rewritten per-VM `landlock_rules` in
@@ -224,7 +297,7 @@ impl CloudHypervisorArgs {
                     ]);
                 }
             }
-            LaunchMode::GoldenSnapshotFork { .. } => {
+            (LaunchMode::GoldenSnapshotFork { .. }, None) => {
                 let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
                     WorkerError::Vmm("golden snapshot fork requires snapshot_dir".into())
                 })?;
@@ -239,12 +312,12 @@ impl CloudHypervisorArgs {
                     ),
                 ]);
             }
-            LaunchMode::ReceiveMigration => {
+            (LaunchMode::ReceiveMigration, None) => {
                 // Confined bare VMM waiting for `PUT /api/v1/vm.receive-migration`
                 // on `api_socket`; memory and device topology arrive over the
                 // sparse `shared=off` migration stream.
             }
-            LaunchMode::UffdLazyWake { .. } => {
+            (LaunchMode::UffdLazyWake { .. }, None) => {
                 let snapshot_dir = spec.snapshot_dir.as_ref().ok_or_else(|| {
                     WorkerError::Vmm("UFFD lazy wake requires snapshot_dir".into())
                 })?;
@@ -292,12 +365,20 @@ impl CloudHypervisorArgs {
         {
             return Err(WorkerError::Vmm("--seccomp true is mandatory".into()));
         }
-        // Whenever a disk is attached on the CLI, require either an inline
-        // bounded virtio-blk rate limiter (`bw_size=` + `ops_size=`) or a
-        // matching bounded `--rate-limit-group` to prevent noisy-neighbor NVMe
-        // starvation.
+        // Whenever a writable disk is attached on the CLI, require either an
+        // inline bounded virtio-blk rate limiter (`bw_size=` + `ops_size=`) or
+        // a matching bounded `--rate-limit-group` to prevent noisy-neighbor
+        // NVMe starvation. The read-only measured `CWINITDT` init_data disk is
+        // small and static so it does not require a rate limiter.
         for pair in self.args.windows(2) {
             if pair[0] == "--disk" {
+                let is_readonly_init_data = pair[1].split(',').any(|p| p == "readonly=on")
+                    && pair[1]
+                        .split(',')
+                        .any(|p| p == format!("serial={INIT_DATA_DISK_SERIAL}"));
+                if is_readonly_init_data {
+                    continue;
+                }
                 let has_inline_limiter =
                     pair[1].contains("bw_size=") && pair[1].contains("ops_size=");
                 if has_inline_limiter {
@@ -322,6 +403,67 @@ impl CloudHypervisorArgs {
                         "missing bounded --rate-limit-group definition for {group_id:?}"
                     )));
                 }
+            }
+        }
+
+        // Additional mandatory guardrails for AMD SEV-SNP confidential VMs.
+        if self
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--platform" && w[1] == SEV_SNP_PLATFORM_VALUE)
+        {
+            for forbidden in ["--restore", "--fs", "--balloon", "--landlock-rules"] {
+                if self.args.iter().any(|a| a == forbidden) {
+                    return Err(WorkerError::Vmm(format!(
+                        "{forbidden} is forbidden for confidential SEV-SNP VMs"
+                    )));
+                }
+            }
+            if !self
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--igvm" && !w[1].is_empty())
+            {
+                return Err(WorkerError::Vmm(
+                    "confidential SEV-SNP VMs require --igvm".into(),
+                ));
+            }
+            if !self
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--fw-cfg-config" && w[1] == SEV_SNP_FW_CFG_VALUE)
+            {
+                return Err(WorkerError::Vmm(
+                    "confidential SEV-SNP VMs require --fw-cfg-config".into(),
+                ));
+            }
+            if !self
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--host-data" && is_valid_host_data_hex(&w[1]))
+            {
+                return Err(WorkerError::Vmm(
+                    "confidential SEV-SNP VMs require a 64-lowercase-hex --host-data".into(),
+                ));
+            }
+            let has_workspace_disk = self.args.windows(2).any(|w| {
+                w[0] == "--disk"
+                    && w[1].split(',').any(|p| p == "direct=on")
+                    && w[1]
+                        .split(',')
+                        .any(|p| p == format!("serial={CONFIDENTIAL_WORKSPACE_DISK_SERIAL}"))
+            });
+            let has_init_data_disk = self.args.windows(2).any(|w| {
+                w[0] == "--disk"
+                    && w[1].split(',').any(|p| p == "readonly=on")
+                    && w[1]
+                        .split(',')
+                        .any(|p| p == format!("serial={INIT_DATA_DISK_SERIAL}"))
+            });
+            if !has_workspace_disk || !has_init_data_disk {
+                return Err(WorkerError::Vmm(
+                    "confidential SEV-SNP VMs require both CWCONFWS (direct=on) and CWINITDT (readonly=on) disks".into(),
+                ));
             }
         }
         Ok(())
@@ -400,6 +542,11 @@ pub trait VmmBackend: Send + Sync {
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
     fn verify_uffd(&self) -> Result<bool, WorkerError> {
         Ok(crate::uffd::probe_uffd_capability().supported)
+    }
+    /// Whether this node can launch AMD SEV-SNP confidential VMs (`/dev/kvm`
+    /// and `/dev/sev` accessible character devices). Fails closed to `false`.
+    fn verify_sev_snp(&self) -> bool {
+        false
     }
     /// Whether this backend spawns a real VMM requiring kernel, disk, and
     /// snapshot paths to exist on disk during fail-closed admission.
@@ -520,11 +667,17 @@ impl VmmBackend for CloudHypervisorBackend {
                 }
                 read_only_files.push(snap.clone());
             }
+            let mut read_write_files = vec![spec.disk_path.clone()];
+            if let Some(conf) = &spec.confidential {
+                read_only_files.push(conf.igvm_path.clone());
+                read_only_files.push(conf.init_data_disk_path.clone());
+                read_write_files.push(PathBuf::from("/dev/sev"));
+            }
             let fs_domain = prepare_metal_vmm_filesystem_domain(&MetalVmmFilesystemSpec {
                 vm_state_dir: spec.vm_state_dir.clone(),
                 executable: cmd_spec.binary.clone(),
                 read_only_files,
-                read_write_files: vec![spec.disk_path.clone()],
+                read_write_files,
                 allow_kvm: true,
                 allow_tun: Path::new("/dev/net/tun").exists(),
             })
@@ -703,6 +856,10 @@ impl VmmBackend for CloudHypervisorBackend {
             Ok(false)
         }
     }
+
+    fn verify_sev_snp(&self) -> bool {
+        crate::confidential::probe_host_sev_snp()
+    }
 }
 
 /// Fast in-process VMM backend that validates every [`CloudHypervisorArgs`]
@@ -714,6 +871,7 @@ pub struct InProcessVmmBackend {
     next_pid: AtomicU32,
     fail_send_migration: AtomicBool,
     fail_receive_migration: AtomicBool,
+    sev_snp_capable: AtomicBool,
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     cached_oci_images: Mutex<Vec<String>>,
 }
@@ -724,9 +882,16 @@ impl InProcessVmmBackend {
             next_pid: AtomicU32::new(10_000),
             fail_send_migration: AtomicBool::new(false),
             fail_receive_migration: AtomicBool::new(false),
+            sev_snp_capable: AtomicBool::new(false),
             warm_pool_hints: Mutex::new(Vec::new()),
             cached_oci_images: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Configure synthetic AMD SEV-SNP capability reported by
+    /// `GET /v1/capacity` for deterministic confidential placement tests.
+    pub fn set_sev_snp_capable(&self, capable: bool) {
+        self.sev_snp_capable.store(capable, Ordering::Release);
     }
 
     /// Configure synthetic warm-pool and cached-OCI hints reported by
@@ -768,13 +933,15 @@ impl VmmBackend for InProcessVmmBackend {
             .warm_pool_hints
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = hints.iter_mut().find(|slot| {
-            slot.ready_count > 0
-                && slot.vcpus == spec.resources.vcpus
-                && slot.memory_mib == spec.resources.memory_mib
-                && slot.disk_gib == spec.resources.disk_gib
-                && slot.image_ref.as_deref() == spec.image_ref.as_deref()
-        }) {
+        if spec.confidential.is_none()
+            && let Some(slot) = hints.iter_mut().find(|slot| {
+                slot.ready_count > 0
+                    && slot.vcpus == spec.resources.vcpus
+                    && slot.memory_mib == spec.resources.memory_mib
+                    && slot.disk_gib == spec.resources.disk_gib
+                    && slot.image_ref.as_deref() == spec.image_ref.as_deref()
+            })
+        {
             slot.ready_count -= 1;
         }
         Ok(VmmHandle {
@@ -886,6 +1053,10 @@ impl VmmBackend for InProcessVmmBackend {
         false
     }
 
+    fn verify_sev_snp(&self) -> bool {
+        self.sev_snp_capable.load(Ordering::Acquire)
+    }
+
     fn uses_stream_transport(&self) -> bool {
         false
     }
@@ -953,6 +1124,7 @@ mod tests {
             image_ref: None,
             restore_generation: None,
             inline_binding: None,
+            confidential: None,
         }
     }
 
