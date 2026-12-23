@@ -1376,3 +1376,124 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         Err(crate::egress::admission::GuestRefusal::NotARunningWorkspace)
     );
 }
+
+#[tokio::test]
+async fn metal_driver_fetches_telemetry_and_enforces_anti_abuse_containment_end_to_end() {
+    let auth_token = "metal-v2-containment-test-token";
+    let (_dir, base_url) = spawn_test_worker(auth_token).await;
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-test-node-0".to_owned(),
+            base_url,
+        }],
+        auth_token: auth_token.to_owned(),
+        org_gate: MetalV2OrgGate::parse("org-abuse").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        default_golden_snapshot_id: None,
+        default_igvm_path: None,
+        confidential_render: None,
+        epoch_authority: None,
+        tls: None,
+    })
+    .expect("construct MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let opts = sample_claim("org-abuse", "env-abuse-e2e");
+    let _created = driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim_with_details");
+
+    let snap = driver
+        .fetch_vm_telemetry("env-abuse-e2e")
+        .await
+        .expect("fetch_vm_telemetry");
+    assert_eq!(snap.environment_id, "env-abuse-e2e");
+    assert!(!snap.throttled);
+    assert!(!snap.quarantined);
+
+    let all = driver
+        .list_node_telemetry("metal-v2-test-node-0")
+        .await
+        .expect("list_node_telemetry");
+    assert_eq!(all.len(), 1);
+
+    // Trigger automated throttle via correlated anti-abuse scorer.
+    let scorer = AntiAbuseScorer::with_mode(AbusePolicyMode::EnforceFull);
+    let throttle_input = AbuseScoreInput {
+        window_secs: 15,
+        cpu_usage_delta_usec: 10_000_000,
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        sustained_high_cpu_secs: 0,
+        block_io_delta_bytes: 0,
+        psi_cpu_some_avg10: 5.0,
+        psi_memory_some_avg10: 0.0,
+        tap_drops_delta: 60,
+        egress: EgressAbuseSignals {
+            egress_refusals: 35,
+            ..Default::default()
+        },
+        has_active_interactive_session: false,
+        trust_tier: OrgTrustTier::Payg,
+        confidential: false,
+    };
+    let verdict = driver
+        .evaluate_and_contain_vm("env-abuse-e2e", &scorer, &throttle_input)
+        .await
+        .expect("evaluate_and_contain_vm throttle");
+    assert_eq!(
+        verdict.effective_action,
+        ContainmentAction::Throttle {
+            cpu_quota_percent: 25
+        }
+    );
+    let snap_after_throttle = driver
+        .fetch_vm_telemetry("env-abuse-e2e")
+        .await
+        .expect("fetch_vm_telemetry after throttle");
+    assert!(snap_after_throttle.throttled);
+    assert_eq!(snap_after_throttle.throttled_cpu_percent, Some(25));
+
+    // Escalate to automated quarantine on stratum pool detection.
+    let quarantine_input = AbuseScoreInput {
+        window_secs: 15,
+        cpu_usage_delta_usec: 28_500_000,
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        sustained_high_cpu_secs: 900,
+        block_io_delta_bytes: 1_024,
+        psi_cpu_some_avg10: 30.0,
+        psi_memory_some_avg10: 0.0,
+        tap_drops_delta: 15,
+        egress: EgressAbuseSignals {
+            stratum_pool_hits: 2,
+            ..Default::default()
+        },
+        has_active_interactive_session: false,
+        trust_tier: OrgTrustTier::Payg,
+        confidential: false,
+    };
+    let verdict = driver
+        .evaluate_and_contain_vm("env-abuse-e2e", &scorer, &quarantine_input)
+        .await
+        .expect("evaluate_and_contain_vm quarantine");
+    assert!(matches!(
+        verdict.effective_action,
+        ContainmentAction::Quarantine { .. }
+    ));
+    let snap_after_quarantine = driver
+        .fetch_vm_telemetry("env-abuse-e2e")
+        .await
+        .expect("fetch_vm_telemetry after quarantine");
+    assert!(snap_after_quarantine.quarantined);
+    assert_eq!(snap_after_quarantine.phase, VmPhase::Paused);
+
+    // Lift quarantine and verify recovery.
+    let unquarantined = driver
+        .unquarantine_vm("env-abuse-e2e", UnquarantineVmRequest::default())
+        .await
+        .expect("unquarantine_vm");
+    assert!(!unquarantined.quarantined);
+    assert_eq!(unquarantined.phase, VmPhase::Running);
+}

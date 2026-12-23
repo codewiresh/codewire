@@ -64,6 +64,7 @@ async fn mtls_router_matches_plain_router_routes_and_enforces_client_cert() {
     let routes = [
         (Method::GET, "/metrics"),
         (Method::GET, "/v1/capacity"),
+        (Method::GET, "/v1/telemetry"),
         (Method::GET, "/v1/vms"),
         (Method::GET, "/v1/vms/vm-missing/connect/daemon"),
         (Method::POST, "/v1/snapshots/snap-missing/upload-r2"),
@@ -188,4 +189,245 @@ fn scoped_credentials_wipe_refuses_symlink_without_touching_canary() {
         b"must-not-be-zeroed",
         "ScopedVmCredentials::wipe must never follow a symlink to overwrite canary"
     );
+}
+
+#[tokio::test]
+async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdown() {
+    use crate::cgroup::{CgroupCpuStat, CgroupVmStats, PsiPressure, PsiWindow};
+    use crate::ch_api::VmCounters;
+    use crate::tap_ebpf::{TapDropReason, bytecode::TC_ACT_SHOT};
+    use crate::telemetry::{
+        CONTAINMENT_ACTIONS_METRIC, QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest,
+        ThrottleVmResponse, UnquarantineVmRequest, VM_CPU_USAGE_USEC_METRIC,
+        VM_QUARANTINED_COUNT_METRIC, VM_THROTTLED_COUNT_METRIC, VmTelemetrySnapshot,
+    };
+    use crate::types::{CreateVmRequest, LaunchMode, VmPhase, VmResources};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::default());
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let cfg = WorkerConfig {
+        node_name: "telemetry-node".to_owned(),
+        state_root: dir.path().join("state"),
+        snapshot_root: dir.path().join("snapshots"),
+        kernel_path: dir.path().join("vmlinux"),
+        total_vcpus: 8,
+        total_memory_mib: 8192,
+        max_vms: 8,
+        uid_base: 200_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::clone(&cgroups) as Arc<dyn crate::cgroup::CgroupManager>,
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&vmm) as Arc<dyn crate::vmm::VmmBackend>,
+        )
+        .unwrap(),
+    );
+
+    let vm = manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-abuse-1".to_owned(),
+            environment_id: "env-abuse-1".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-abuse-1".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+        })
+        .await
+        .unwrap();
+
+    cgroups.set_stats(
+        std::path::Path::new(&vm.cgroup_path),
+        CgroupVmStats {
+            cpu: CgroupCpuStat {
+                usage_usec: 1_234_567,
+                throttled_usec: 9_000,
+                ..Default::default()
+            },
+            memory_current_bytes: 256 * 1024 * 1024,
+            pids_current: 11,
+            cpu_pressure: PsiPressure {
+                some: PsiWindow {
+                    avg10: 14.2,
+                    ..Default::default()
+                },
+                full: PsiWindow::default(),
+            },
+            ..Default::default()
+        },
+    );
+    vmm.set_vm_counters(
+        &vm.vm_id,
+        VmCounters {
+            net_rx_bytes: 4096,
+            net_tx_bytes: 8192,
+            block_read_bytes: 512,
+            block_write_bytes: 1024,
+            ..Default::default()
+        },
+    );
+
+    let app = build_router(ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("test-bearer-token".to_owned()),
+    });
+
+    // 1. Poll single-VM telemetry endpoint.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/sandbox-abuse-1/telemetry")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let snap: VmTelemetrySnapshot = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snap.cgroup.cpu.usage_usec, 1_234_567);
+    assert_eq!(snap.counters.net_tx_bytes, 8192);
+    assert!(!snap.throttled);
+    assert!(!snap.quarantined);
+
+    // 2. Throttle VM to 25% CPU via POST /v1/vms/{vm_id}/throttle.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-abuse-1/throttle")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&ThrottleVmRequest {
+                        cpu_quota_percent: 25,
+                        reason: Some("sustained cpu burn".to_owned()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let throttle: ThrottleVmResponse = serde_json::from_slice(&body).unwrap();
+    assert!(throttle.throttled);
+    assert_eq!(throttle.cpu_quota_us, 50_000);
+    assert_eq!(throttle.baseline_cpu_quota_us, 200_000);
+    assert_eq!(
+        cgroups
+            .handle_for_path(std::path::Path::new(&vm.cgroup_path))
+            .unwrap()
+            .cpu_quota_us,
+        50_000
+    );
+
+    // 3. Quarantine VM (pause + TAP lockdown + forensic snapshot).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-abuse-1/quarantine")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&QuarantineVmRequest {
+                        pause_vm: true,
+                        lock_tap: true,
+                        capture_forensic_snapshot: true,
+                        snapshot_id: Some("forensic-test-1".to_owned()),
+                        reason: Some("stratum pool detected".to_owned()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let quarantine: QuarantineVmResponse = serde_json::from_slice(&body).unwrap();
+    assert!(quarantine.quarantined);
+    assert!(quarantine.paused);
+    assert!(quarantine.tap_locked);
+    assert_eq!(quarantine.phase, VmPhase::Paused);
+    assert_eq!(
+        quarantine.forensic_snapshot_id.as_deref(),
+        Some("forensic-test-1")
+    );
+
+    // TAP lockdown drops any guest ingress frame unconditionally.
+    let (action, reason) = manager
+        .tap_isolation()
+        .evaluate_ingress_frame(&vm.vm_id, &[0u8; 64])
+        .unwrap();
+    assert_eq!(action, TC_ACT_SHOT);
+    assert_eq!(reason, Some(TapDropReason::VmQuarantined));
+    assert_eq!(manager.tap_isolation().vm_drop_count(&vm.vm_id), 1);
+
+    // 4. Poll node telemetry and check Prometheus /metrics bounded-cardinality output.
+    let _ = manager.poll_telemetry_once().await;
+    let metrics_text = manager.render_metrics().unwrap();
+    assert!(metrics_text.contains(VM_CPU_USAGE_USEC_METRIC));
+    assert!(metrics_text.contains(VM_THROTTLED_COUNT_METRIC));
+    assert!(metrics_text.contains(VM_QUARANTINED_COUNT_METRIC));
+    assert!(metrics_text.contains(CONTAINMENT_ACTIONS_METRIC));
+    assert!(
+        !metrics_text.contains("sandbox-abuse-1"),
+        "Prometheus /metrics must remain bounded-cardinality with zero vm_id labels"
+    );
+
+    // 5. Unquarantine VM and verify it resumes cleanly.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-abuse-1/unquarantine")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&UnquarantineVmRequest::default()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let unquarantine: QuarantineVmResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!unquarantine.quarantined);
+    assert!(!unquarantine.paused);
+    assert!(!unquarantine.tap_locked);
+    assert_eq!(unquarantine.phase, VmPhase::Running);
 }

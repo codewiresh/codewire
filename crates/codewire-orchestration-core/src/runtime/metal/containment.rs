@@ -1,0 +1,203 @@
+//! Host-side telemetry retrieval and anti-abuse containment (`throttle` /
+//! `quarantine` / `unquarantine`) client methods on [`MetalDriver`] (#8552).
+
+use anyhow::{Context as _, bail};
+use codewire_metal_worker::telemetry::{
+    QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
+    UnquarantineVmRequest, VmTelemetrySnapshot,
+};
+
+use super::MetalDriver;
+use super::anti_abuse::{AbuseScoreInput, AbuseVerdict, AntiAbuseScorer, ContainmentAction};
+
+impl MetalDriver {
+    /// Poll fresh host-side cgroup v2, PSI, Cloud Hypervisor `vm.counters`, and
+    /// TAP drop telemetry for one `metal-v2` sandbox.
+    pub async fn fetch_vm_telemetry(
+        &self,
+        environment_id: &str,
+    ) -> anyhow::Result<VmTelemetrySnapshot> {
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        };
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/telemetry",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.config.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()
+            .with_context(|| format!("GET {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    /// Fetch host-side telemetry snapshots for all VMs on `node_name`.
+    pub async fn list_node_telemetry(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<Vec<VmTelemetrySnapshot>> {
+        let ep = self
+            .config
+            .endpoints
+            .iter()
+            .find(|ep| ep.node_name == node_name)
+            .ok_or_else(|| anyhow::anyhow!("unknown metal-v2 worker node {node_name:?}"))?;
+        let url = format!("{}/v1/telemetry", ep.base_url.trim_end_matches('/'));
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.config.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()
+            .with_context(|| format!("GET {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    /// Apply host-enforced live cgroup v2 `cpu.max` throttling (or restore
+    /// `100%` quota) on a `metal-v2` sandbox.
+    pub async fn throttle_vm(
+        &self,
+        environment_id: &str,
+        req: ThrottleVmRequest,
+    ) -> anyhow::Result<ThrottleVmResponse> {
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        };
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/throttle",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    /// Apply host-enforced quarantine containment (TAP eBPF lockdown, `vm.pause`,
+    /// optional forensic snapshot) on a `metal-v2` sandbox.
+    pub async fn quarantine_vm(
+        &self,
+        environment_id: &str,
+        req: QuarantineVmRequest,
+    ) -> anyhow::Result<QuarantineVmResponse> {
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        };
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/quarantine",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    /// Lift host-enforced quarantine on a `metal-v2` sandbox.
+    pub async fn unquarantine_vm(
+        &self,
+        environment_id: &str,
+        req: UnquarantineVmRequest,
+    ) -> anyhow::Result<QuarantineVmResponse> {
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        };
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/unquarantine",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    /// Score correlated host-side telemetry + egress signals and execute the
+    /// resulting containment action (`throttle` or `quarantine`) when policy
+    /// enforcement is enabled.
+    pub async fn evaluate_and_contain_vm(
+        &self,
+        environment_id: &str,
+        scorer: &AntiAbuseScorer,
+        input: &AbuseScoreInput,
+    ) -> anyhow::Result<AbuseVerdict> {
+        let verdict = scorer.evaluate(input);
+        match verdict.effective_action {
+            ContainmentAction::None | ContainmentAction::ObserveAlert => {}
+            ContainmentAction::Throttle { cpu_quota_percent } => {
+                let reason = format!(
+                    "anti-abuse score={} reasons={:?}",
+                    verdict.score, verdict.reasons
+                );
+                let _ = self
+                    .throttle_vm(
+                        environment_id,
+                        ThrottleVmRequest {
+                            cpu_quota_percent,
+                            reason: Some(reason),
+                        },
+                    )
+                    .await?;
+            }
+            ContainmentAction::Quarantine {
+                pause_vm,
+                lock_tap,
+                capture_forensic_snapshot,
+            } => {
+                let reason = format!(
+                    "anti-abuse score={} reasons={:?}",
+                    verdict.score, verdict.reasons
+                );
+                let _ = self
+                    .quarantine_vm(
+                        environment_id,
+                        QuarantineVmRequest {
+                            pause_vm,
+                            lock_tap,
+                            capture_forensic_snapshot,
+                            snapshot_id: None,
+                            reason: Some(reason),
+                        },
+                    )
+                    .await?;
+            }
+        }
+        Ok(verdict)
+    }
+}

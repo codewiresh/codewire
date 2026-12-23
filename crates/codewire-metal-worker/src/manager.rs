@@ -35,6 +35,7 @@ use crate::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
 };
 use crate::tap_ebpf::{TapIsolationConfig, TapIsolationEnforcer};
+use crate::telemetry::{HostTelemetryMetrics, VmTelemetrySnapshot};
 use crate::types::{
     AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity,
     SnapshotVmRequest, SnapshotVmResponse, VmPhase, VmRecord, validate_vm_id,
@@ -109,6 +110,9 @@ pub(crate) struct ManagedVm {
     pub(crate) record: VmRecord,
     pub(crate) uid_slot: UidSlot,
     pub(crate) cgroup: CgroupHandle,
+    pub(crate) baseline_cpu_quota_us: u64,
+    pub(crate) throttled_cpu_percent: Option<u8>,
+    pub(crate) quarantined: bool,
     pub(crate) netns: NetnsHandle,
     pub(crate) vmm: Option<VmmHandle>,
     pub(crate) credentials: ScopedVmCredentials,
@@ -233,7 +237,9 @@ pub struct MetalVmManager {
     pub(crate) vmm: Arc<dyn VmmBackend>,
     admission: Arc<VmAdmissionGate>,
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
-    shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
+    pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
+    pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
+    pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
     /// resumed, attested, or replayed at a stale epoch on this node.
     pub(crate) fenced_epochs: Mutex<HashMap<String, u64>>,
@@ -318,6 +324,7 @@ impl MetalVmManager {
         let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
             &config.node_name,
         ))?);
+        let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let effective_total_memory_mib =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
@@ -329,6 +336,8 @@ impl MetalVmManager {
             vmm,
             admission,
             tap_ebpf,
+            telemetry_metrics,
+            latest_telemetry: Mutex::new(HashMap::new()),
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
             epoch_verifier,
@@ -470,12 +479,15 @@ impl MetalVmManager {
         &self.tap_ebpf
     }
 
-    /// Encode Prometheus telemetry registered on this worker (admission gate +
-    /// TAP eBPF isolation counters and conntrack gauges).
+    /// Encode Prometheus telemetry registered on this worker (admission gate,
+    /// TAP eBPF isolation counters/conntrack gauges, and host-side VM cgroup
+    /// v2/PSI/vm.counters aggregates).
     pub fn render_metrics(&self) -> Result<String, WorkerError> {
         let mut out = self.admission.metrics().render_prometheus()?;
         let tap_metrics = self.tap_ebpf.metrics().render_prometheus()?;
         out.push_str(&tap_metrics);
+        let host_metrics = self.telemetry_metrics.render_prometheus()?;
+        out.push_str(&host_metrics);
         Ok(out)
     }
 
@@ -1096,10 +1108,14 @@ impl MetalVmManager {
 
         record.phase = VmPhase::Running;
 
+        let baseline_cpu_quota_us = cgroup.cpu_quota_us;
         let managed = ManagedVm {
             record: record.clone(),
             uid_slot,
             cgroup,
+            baseline_cpu_quota_us,
+            throttled_cpu_percent: None,
+            quarantined: false,
             netns,
             vmm: Some(vmm_handle),
             credentials,
@@ -1821,6 +1837,10 @@ impl MetalVmManager {
         // verify cgroup teardown before releasing the per-VM UID/GID slot so a
         // surviving VMM process can never collide with a future tenant's UID.
         self.tap_ebpf.detach_vm(vm_id);
+        self.latest_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
         let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {
             Ok(()) => true,
             Err(err) => {

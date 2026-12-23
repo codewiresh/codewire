@@ -6,6 +6,7 @@
 //! per-org exporter pipeline.
 
 pub mod exporter;
+pub mod metal_telemetry;
 pub mod otlp_wire;
 pub mod service;
 pub mod transport;

@@ -11,6 +11,8 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::WorkerError;
 use crate::types::VmResources;
 
@@ -121,6 +123,202 @@ pub fn validate_cgroup_v2_limits(dir: &Path, resources: VmResources) -> Result<(
     handle.verify_bounds(resources)
 }
 
+/// Minimum CPU quota allowed when live-throttling a VM cgroup (1 ms per 100 ms period = 1%).
+pub const MIN_CPU_QUOTA_US: u64 = 1_000;
+
+/// Parsed `cpu.stat` counters from a per-VM cgroup v2 leaf slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupCpuStat {
+    pub usage_usec: u64,
+    pub user_usec: u64,
+    pub system_usec: u64,
+    pub nr_periods: u64,
+    pub nr_throttled: u64,
+    pub throttled_usec: u64,
+}
+
+/// Aggregated `io.stat` counters summed across all block devices in a cgroup v2 slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupIoStat {
+    pub rbytes: u64,
+    pub wbytes: u64,
+    pub rios: u64,
+    pub wios: u64,
+}
+
+/// One PSI pressure line (`some` or `full`) from `cpu.pressure`, `memory.pressure`,
+/// or `io.pressure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PsiWindow {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    pub total_usec: u64,
+}
+
+/// Parsed Linux Pressure Stall Information (PSI) for a resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PsiPressure {
+    pub some: PsiWindow,
+    pub full: PsiWindow,
+}
+
+/// Point-in-time cgroup v2 resource and PSI counters read from a VM's leaf slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CgroupVmStats {
+    pub cpu: CgroupCpuStat,
+    pub memory_current_bytes: u64,
+    pub pids_current: u32,
+    pub io: CgroupIoStat,
+    pub cpu_pressure: PsiPressure,
+    pub memory_pressure: PsiPressure,
+    pub io_pressure: PsiPressure,
+}
+
+/// Parse cgroup v2 `cpu.stat` text (`key value` per line).
+pub fn parse_cpu_stat(raw: &str) -> CgroupCpuStat {
+    let mut stat = CgroupCpuStat::default();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "usage_usec" => stat.usage_usec = val,
+            "user_usec" => stat.user_usec = val,
+            "system_usec" => stat.system_usec = val,
+            "nr_periods" => stat.nr_periods = val,
+            "nr_throttled" => stat.nr_throttled = val,
+            "throttled_usec" => stat.throttled_usec = val,
+            _ => {}
+        }
+    }
+    stat
+}
+
+/// Parse cgroup v2 `io.stat` text (`MAJ:MIN rbytes=... wbytes=... rios=... wios=...`).
+pub fn parse_io_stat(raw: &str) -> CgroupIoStat {
+    let mut stat = CgroupIoStat::default();
+    for line in raw.lines() {
+        for token in line.split_whitespace().skip(1) {
+            let Some((key, val_str)) = token.split_once('=') else {
+                continue;
+            };
+            let Ok(val) = val_str.parse::<u64>() else {
+                continue;
+            };
+            match key {
+                "rbytes" => stat.rbytes = stat.rbytes.saturating_add(val),
+                "wbytes" => stat.wbytes = stat.wbytes.saturating_add(val),
+                "rios" => stat.rios = stat.rios.saturating_add(val),
+                "wios" => stat.wios = stat.wios.saturating_add(val),
+                _ => {}
+            }
+        }
+    }
+    stat
+}
+
+/// Parse Linux PSI file (`some avg10=... avg60=... avg300=... total=...` and optional `full ...`).
+pub fn parse_psi_pressure(raw: &str) -> PsiPressure {
+    let mut pressure = PsiPressure::default();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let mut window = PsiWindow::default();
+        for token in parts {
+            let Some((key, val_str)) = token.split_once('=') else {
+                continue;
+            };
+            match key {
+                "avg10" => {
+                    if let Ok(v) = val_str.parse::<f64>()
+                        && v.is_finite()
+                    {
+                        window.avg10 = v;
+                    }
+                }
+                "avg60" => {
+                    if let Ok(v) = val_str.parse::<f64>()
+                        && v.is_finite()
+                    {
+                        window.avg60 = v;
+                    }
+                }
+                "avg300" => {
+                    if let Ok(v) = val_str.parse::<f64>()
+                        && v.is_finite()
+                    {
+                        window.avg300 = v;
+                    }
+                }
+                "total" => {
+                    if let Ok(v) = val_str.parse::<u64>() {
+                        window.total_usec = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match kind {
+            "some" => pressure.some = window,
+            "full" => pressure.full = window,
+            _ => {}
+        }
+    }
+    pressure
+}
+
+/// Read cgroup v2 resource and PSI files from a VM leaf cgroup directory.
+/// Missing optional files (such as `io.stat` or `*.pressure` on kernels without
+/// PSI enabled) default to zero rather than failing the whole poll.
+pub fn read_cgroup_v2_stats(dir: &Path) -> Result<CgroupVmStats, WorkerError> {
+    if !dir.exists() {
+        return Err(WorkerError::Cgroup(format!(
+            "cgroup directory {} does not exist",
+            dir.display()
+        )));
+    }
+    let cpu = fs::read_to_string(dir.join("cpu.stat"))
+        .map(|raw| parse_cpu_stat(&raw))
+        .unwrap_or_default();
+    let memory_current_bytes = fs::read_to_string(dir.join("memory.current"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let pids_current = fs::read_to_string(dir.join("pids.current"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let io = fs::read_to_string(dir.join("io.stat"))
+        .map(|raw| parse_io_stat(&raw))
+        .unwrap_or_default();
+    let cpu_pressure = fs::read_to_string(dir.join("cpu.pressure"))
+        .map(|raw| parse_psi_pressure(&raw))
+        .unwrap_or_default();
+    let memory_pressure = fs::read_to_string(dir.join("memory.pressure"))
+        .map(|raw| parse_psi_pressure(&raw))
+        .unwrap_or_default();
+    let io_pressure = fs::read_to_string(dir.join("io.pressure"))
+        .map(|raw| parse_psi_pressure(&raw))
+        .unwrap_or_default();
+
+    Ok(CgroupVmStats {
+        cpu,
+        memory_current_bytes,
+        pids_current,
+        io,
+        cpu_pressure,
+        memory_pressure,
+        io_pressure,
+    })
+}
+
 /// Manages per-VM cgroup v2 slices.
 pub trait CgroupManager: Send + Sync {
     fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError>;
@@ -129,6 +327,25 @@ pub trait CgroupManager: Send + Sync {
     /// cores up to their bounded `cpu.max` ceiling.
     fn set_cpu_weight(&self, _handle: &CgroupHandle, _weight: u32) -> Result<(), WorkerError> {
         Ok(())
+    }
+    /// Live-update a VM's `cpu.max` quota/period (e.g. host-enforced anti-abuse
+    /// throttling or restoring full allocated quota). Never accepts unbounded `"max"`.
+    fn update_cpu_max(
+        &self,
+        _handle: &CgroupHandle,
+        cpu_quota_us: u64,
+        cpu_period_us: u64,
+    ) -> Result<(), WorkerError> {
+        if cpu_quota_us < MIN_CPU_QUOTA_US || cpu_period_us == 0 {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid cpu.max quota={cpu_quota_us} period={cpu_period_us}"
+            )));
+        }
+        Ok(())
+    }
+    /// Read current cgroup v2 CPU/memory/PIDs/IO and PSI telemetry for this VM slice.
+    fn read_stats(&self, _handle: &CgroupHandle) -> Result<CgroupVmStats, WorkerError> {
+        Ok(CgroupVmStats::default())
     }
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError>;
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError>;
@@ -261,6 +478,28 @@ impl CgroupManager for LinuxCgroupV2Manager {
         write_cgroup_file(&handle.path, "cpu.weight", &format!("{clamped}\n"))
     }
 
+    fn update_cpu_max(
+        &self,
+        handle: &CgroupHandle,
+        cpu_quota_us: u64,
+        cpu_period_us: u64,
+    ) -> Result<(), WorkerError> {
+        if cpu_quota_us < MIN_CPU_QUOTA_US || cpu_period_us == 0 {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid cpu.max quota={cpu_quota_us} period={cpu_period_us}"
+            )));
+        }
+        write_cgroup_file(
+            &handle.path,
+            "cpu.max",
+            &format!("{cpu_quota_us} {cpu_period_us}\n"),
+        )
+    }
+
+    fn read_stats(&self, handle: &CgroupHandle) -> Result<CgroupVmStats, WorkerError> {
+        read_cgroup_v2_stats(&handle.path)
+    }
+
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError> {
         write_cgroup_file(&handle.path, "cgroup.procs", &format!("{pid}\n"))
     }
@@ -358,6 +597,7 @@ fn write_cgroup_file(dir: &Path, name: &str, content: &str) -> Result<(), Worker
 #[derive(Debug, Default)]
 pub struct InMemoryCgroupManager {
     slices: Mutex<HashMap<PathBuf, CgroupHandle>>,
+    synthetic_stats: Mutex<HashMap<PathBuf, CgroupVmStats>>,
     memory_limit_mib: Option<u32>,
 }
 
@@ -367,6 +607,7 @@ impl InMemoryCgroupManager {
     pub fn with_memory_limit_mib(limit_mib: u32) -> Self {
         Self {
             slices: Mutex::new(HashMap::new()),
+            synthetic_stats: Mutex::new(HashMap::new()),
             memory_limit_mib: Some(limit_mib),
         }
     }
@@ -376,6 +617,23 @@ impl InMemoryCgroupManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Inject synthetic cgroup v2 telemetry for a VM's cgroup path in tests.
+    pub fn set_stats(&self, path: &Path, stats: CgroupVmStats) {
+        self.synthetic_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), stats);
+    }
+
+    /// Read the current in-memory [`CgroupHandle`] for `path` (e.g. after `update_cpu_max`).
+    pub fn handle_for_path(&self, path: &Path) -> Option<CgroupHandle> {
+        self.slices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .cloned()
     }
 }
 
@@ -400,12 +658,46 @@ impl CgroupManager for InMemoryCgroupManager {
         Ok(handle)
     }
 
+    fn update_cpu_max(
+        &self,
+        handle: &CgroupHandle,
+        cpu_quota_us: u64,
+        cpu_period_us: u64,
+    ) -> Result<(), WorkerError> {
+        if cpu_quota_us < MIN_CPU_QUOTA_US || cpu_period_us == 0 {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid cpu.max quota={cpu_quota_us} period={cpu_period_us}"
+            )));
+        }
+        let mut guard = self.slices.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get_mut(&handle.path).ok_or_else(|| {
+            WorkerError::Cgroup(format!("cgroup {} not found", handle.path.display()))
+        })?;
+        entry.cpu_quota_us = cpu_quota_us;
+        entry.cpu_period_us = cpu_period_us;
+        Ok(())
+    }
+
+    fn read_stats(&self, handle: &CgroupHandle) -> Result<CgroupVmStats, WorkerError> {
+        Ok(self
+            .synthetic_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle.path)
+            .copied()
+            .unwrap_or_default())
+    }
+
     fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
         Ok(())
     }
 
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
         self.slices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.path);
+        self.synthetic_stats
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.path);
@@ -429,7 +721,68 @@ fn is_container_cgroup_ns_entry(proc_self_cgroup: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_container_cgroup_ns_entry, mount_cgroup2};
+    use super::{
+        is_container_cgroup_ns_entry, mount_cgroup2, parse_cpu_stat, parse_io_stat,
+        parse_psi_pressure, read_cgroup_v2_stats,
+    };
+
+    #[test]
+    fn parses_cgroup_v2_cpu_io_and_psi_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 950000\nuser_usec 800000\nsystem_usec 150000\nnr_periods 100\nnr_throttled 12\nthrottled_usec 42000\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("memory.current"), "268435456\n").unwrap();
+        std::fs::write(dir.path().join("pids.current"), "14\n").unwrap();
+        std::fs::write(
+            dir.path().join("io.stat"),
+            "259:0 rbytes=4096 wbytes=8192 rios=1 wios=2 dbytes=0 dios=0\n259:1 rbytes=1024 wbytes=2048 rios=3 wios=4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cpu.pressure"),
+            "some avg10=12.50 avg60=8.25 avg300=4.00 total=123456\nfull avg10=1.25 avg60=0.50 avg300=0.10 total=9876\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("memory.pressure"),
+            "some avg10=0.40 avg60=0.20 avg300=0.05 total=500\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("io.pressure"),
+            "some avg10=3.10 avg60=2.00 avg300=1.00 total=4000\nfull avg10=0.50 avg60=0.25 avg300=0.10 total=800\n",
+        )
+        .unwrap();
+
+        let stats = read_cgroup_v2_stats(dir.path()).unwrap();
+        assert_eq!(stats.cpu.usage_usec, 950_000);
+        assert_eq!(stats.cpu.user_usec, 800_000);
+        assert_eq!(stats.cpu.system_usec, 150_000);
+        assert_eq!(stats.cpu.nr_periods, 100);
+        assert_eq!(stats.cpu.nr_throttled, 12);
+        assert_eq!(stats.cpu.throttled_usec, 42_000);
+        assert_eq!(stats.memory_current_bytes, 268_435_456);
+        assert_eq!(stats.pids_current, 14);
+        assert_eq!(stats.io.rbytes, 5_120);
+        assert_eq!(stats.io.wbytes, 10_240);
+        assert_eq!(stats.io.rios, 4);
+        assert_eq!(stats.io.wios, 6);
+        assert!((stats.cpu_pressure.some.avg10 - 12.50).abs() < f64::EPSILON);
+        assert_eq!(stats.cpu_pressure.full.total_usec, 9_876);
+        assert!((stats.memory_pressure.some.avg10 - 0.40).abs() < f64::EPSILON);
+        assert!((stats.io_pressure.some.avg10 - 3.10).abs() < f64::EPSILON);
+
+        // Verify direct parsers handle malformed/partial lines safely.
+        assert_eq!(parse_cpu_stat("usage_usec bad\n").usage_usec, 0);
+        assert_eq!(parse_io_stat("259:0 rbytes=nope\n").rbytes, 0);
+        assert_eq!(
+            parse_psi_pressure("some avg10=NaN total=10\n").some.avg10,
+            0.0
+        );
+    }
 
     #[test]
     fn container_cgroup_ns_matches_root_and_evacuated_supervisor() {

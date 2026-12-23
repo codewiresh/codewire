@@ -5,12 +5,13 @@
 //! (`PUT /api/v1/vm.receive-migration`, `PUT /api/v1/vm.send-migration`)
 //! without pulling in extra HTTP client dependencies.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
@@ -156,6 +157,67 @@ fn validate_absolute_path(path: &Path, label: &str) -> Result<String, WorkerErro
 fn validate_file_url_path(path: &Path, label: &str) -> Result<String, WorkerError> {
     let raw = validate_absolute_path(path, label)?;
     Ok(format!("file://{raw}"))
+}
+
+/// Aggregated device counters parsed from Cloud Hypervisor
+/// `GET /api/v1/vm.counters` (virtio-net RX/TX and virtio-block read/write).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCounters {
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub net_rx_frames: u64,
+    pub net_tx_frames: u64,
+    pub block_read_bytes: u64,
+    pub block_write_bytes: u64,
+    pub block_read_ops: u64,
+    pub block_write_ops: u64,
+}
+
+impl VmCounters {
+    /// Aggregate Cloud Hypervisor's per-device counter map (`device_id -> {counter -> u64}`)
+    /// into totals across all attached virtio-net and virtio-block devices.
+    pub fn from_ch_map(devices: &HashMap<String, HashMap<String, u64>>) -> Self {
+        let mut out = Self::default();
+        for counters in devices.values() {
+            if let Some(&v) = counters.get("rx_bytes") {
+                out.net_rx_bytes = out.net_rx_bytes.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("tx_bytes") {
+                out.net_tx_bytes = out.net_tx_bytes.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("rx_frames") {
+                out.net_rx_frames = out.net_rx_frames.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("tx_frames") {
+                out.net_tx_frames = out.net_tx_frames.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("read_bytes") {
+                out.block_read_bytes = out.block_read_bytes.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("write_bytes") {
+                out.block_write_bytes = out.block_write_bytes.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("read_ops") {
+                out.block_read_ops = out.block_read_ops.saturating_add(v);
+            }
+            if let Some(&v) = counters.get("write_ops") {
+                out.block_write_ops = out.block_write_ops.saturating_add(v);
+            }
+        }
+        out
+    }
+}
+
+/// Read virtio-net and virtio-block device counters from a running Cloud
+/// Hypervisor VMM (`GET /api/v1/vm.counters`).
+pub async fn vm_counters(api_socket: &Path) -> Result<VmCounters, WorkerError> {
+    let body = get_json(api_socket, "/api/v1/vm.counters", DEFAULT_CH_API_TIMEOUT).await?;
+    if body.is_empty() {
+        return Ok(VmCounters::default());
+    }
+    let map: HashMap<String, HashMap<String, u64>> = serde_json::from_slice(&body)
+        .map_err(|err| WorkerError::Vmm(format!("decode vm.counters JSON: {err}")))?;
+    Ok(VmCounters::from_ch_map(&map))
 }
 
 /// Pause a running Cloud Hypervisor VMM (`PUT /api/v1/vm.pause`).
@@ -329,13 +391,29 @@ pub async fn wait_for_api_socket(api_socket: &Path, timeout: Duration) -> Result
     }
 }
 
+async fn get_json(
+    api_socket: &Path,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, WorkerError> {
+    tokio::time::timeout(timeout, send_http_inner(api_socket, "GET", path, None))
+        .await
+        .map_err(|_| {
+            WorkerError::Vmm(format!(
+                "Cloud Hypervisor API GET {path} on {} timed out after {}s",
+                api_socket.display(),
+                timeout.as_secs()
+            ))
+        })?
+}
+
 async fn put_json(
     api_socket: &Path,
     path: &str,
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
-    tokio::time::timeout(timeout, put_json_inner(api_socket, path, body))
+    tokio::time::timeout(timeout, send_http_inner(api_socket, "PUT", path, body))
         .await
         .map_err(|_| {
             WorkerError::Vmm(format!(
@@ -343,14 +421,16 @@ async fn put_json(
                 api_socket.display(),
                 timeout.as_secs()
             ))
-        })?
+        })??;
+    Ok(())
 }
 
-async fn put_json_inner(
+async fn send_http_inner(
     api_socket: &Path,
+    method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> Result<(), WorkerError> {
+) -> Result<Vec<u8>, WorkerError> {
     let mut stream = UnixStream::connect(api_socket).await.map_err(|err| {
         WorkerError::Vmm(format!(
             "connect Cloud Hypervisor socket {}: {err}",
@@ -362,7 +442,7 @@ async fn put_json_inner(
     let mut request = Vec::with_capacity(192 + payload.len());
     request.extend_from_slice(
         format!(
-            "PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
             payload.len()
         )
         .as_bytes(),
@@ -390,7 +470,11 @@ async fn put_json_inner(
 
     let status = parse_http_status(&raw)?;
     if (200..300).contains(&status) {
-        return Ok(());
+        let body = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(&[][..], |idx| &raw[idx + 4..]);
+        return Ok(body.to_vec());
     }
     let body_preview = extract_body_preview(&raw);
     Err(WorkerError::Vmm(format!(
@@ -758,5 +842,41 @@ mod tests {
         assert!(err.to_string().contains("migration failed"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_polls_and_aggregates_vm_counters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-counters.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let payload = br#"{"net0":{"rx_bytes":1024,"tx_bytes":2048,"rx_frames":10,"tx_frames":12},"net1":{"rx_bytes":512,"tx_bytes":256},"disk0":{"read_bytes":8192,"write_bytes":4096,"read_ops":4,"write_ops":2}}"#;
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let n = conn.read(&mut buf).await.expect("read request");
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            conn.write_all(resp.as_bytes())
+                .await
+                .expect("write headers");
+            conn.write_all(payload).await.expect("write body");
+            req
+        });
+
+        let counters = vm_counters(&sock_path).await.expect("vm_counters");
+        let req = server.await.expect("join mock server");
+        assert!(req.starts_with("GET /api/v1/vm.counters HTTP/1.1\r\n"));
+        assert_eq!(counters.net_rx_bytes, 1536);
+        assert_eq!(counters.net_tx_bytes, 2304);
+        assert_eq!(counters.net_rx_frames, 10);
+        assert_eq!(counters.net_tx_frames, 12);
+        assert_eq!(counters.block_read_bytes, 8192);
+        assert_eq!(counters.block_write_bytes, 4096);
+        assert_eq!(counters.block_read_ops, 4);
+        assert_eq!(counters.block_write_ops, 2);
     }
 }

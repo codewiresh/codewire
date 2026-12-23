@@ -566,6 +566,14 @@ pub trait VmmBackend: Send + Sync {
     ) -> Result<MigrationTransferStats, WorkerError>;
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
+    /// Poll Cloud Hypervisor `GET /api/v1/vm.counters` (virtio-net/block counters).
+    async fn counters(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+    ) -> Result<ch_api::VmCounters, WorkerError> {
+        Ok(ch_api::VmCounters::default())
+    }
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
     fn verify_uffd(&self) -> Result<bool, WorkerError> {
         Ok(crate::uffd::probe_uffd_capability().supported)
@@ -922,6 +930,14 @@ impl VmmBackend for CloudHypervisorBackend {
         self.stop(vm_id, handle).await
     }
 
+    async fn counters(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+    ) -> Result<ch_api::VmCounters, WorkerError> {
+        ch_api::vm_counters(&handle.api_socket).await
+    }
+
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
         #[cfg(target_os = "linux")]
         {
@@ -973,6 +989,7 @@ pub struct InProcessVmmBackend {
     sev_snp_capable: AtomicBool,
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     cached_oci_images: Mutex<Vec<String>>,
+    synthetic_counters: Mutex<HashMap<String, ch_api::VmCounters>>,
 }
 
 impl InProcessVmmBackend {
@@ -984,7 +1001,16 @@ impl InProcessVmmBackend {
             sev_snp_capable: AtomicBool::new(false),
             warm_pool_hints: Mutex::new(Vec::new()),
             cached_oci_images: Mutex::new(Vec::new()),
+            synthetic_counters: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Inject synthetic `GET /api/v1/vm.counters` values for `vm_id` in tests.
+    pub fn set_vm_counters(&self, vm_id: &str, counters: ch_api::VmCounters) {
+        self.synthetic_counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), counters);
     }
 
     /// Configure synthetic AMD SEV-SNP capability reported by
@@ -1055,6 +1081,20 @@ impl VmmBackend for InProcessVmmBackend {
 
     async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
         Ok(())
+    }
+
+    async fn counters(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+    ) -> Result<ch_api::VmCounters, WorkerError> {
+        Ok(self
+            .synthetic_counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .copied()
+            .unwrap_or_default())
     }
 
     async fn snapshot(

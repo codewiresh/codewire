@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::WorkerError;
-use bytecode::{CompiledTapProgram, TC_ACT_OK, compile_tap_ingress_program, eval_tap_bytecode};
+use bytecode::{
+    CompiledTapProgram, TC_ACT_OK, TC_ACT_SHOT, compile_tap_ingress_program, eval_tap_bytecode,
+};
 
 /// Default node-local `cw-egress` proxy IPv4 address reachable from VM TAPs.
 pub const DEFAULT_EGRESS_PROXY_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
@@ -93,6 +95,7 @@ pub enum TapDropReason {
     CrossTenantVmBlocked,
     ReservedAddressBlocked,
     DirectEgressBypassBlocked,
+    VmQuarantined,
 }
 
 impl TapDropReason {
@@ -110,6 +113,7 @@ impl TapDropReason {
             Self::CrossTenantVmBlocked => 10,
             Self::ReservedAddressBlocked => 11,
             Self::DirectEgressBypassBlocked => 12,
+            Self::VmQuarantined => 13,
         }
     }
 
@@ -127,6 +131,7 @@ impl TapDropReason {
             10 => Some(Self::CrossTenantVmBlocked),
             11 => Some(Self::ReservedAddressBlocked),
             12 => Some(Self::DirectEgressBypassBlocked),
+            13 => Some(Self::VmQuarantined),
             _ => None,
         }
     }
@@ -145,6 +150,7 @@ impl TapDropReason {
             Self::CrossTenantVmBlocked => "cross_tenant_vm_blocked",
             Self::ReservedAddressBlocked => "reserved_address_blocked",
             Self::DirectEgressBypassBlocked => "direct_egress_bypass_blocked",
+            Self::VmQuarantined => "vm_quarantined",
         }
     }
 }
@@ -550,6 +556,8 @@ struct AttachedVmTap {
     policy: TapIsolationPolicy,
     program: CompiledTapProgram,
     conntrack: HashSet<FlowTuple>,
+    quarantined: bool,
+    drop_count: u64,
     /// Live kernel BPF program and TCX link FDs when attached to a real Linux
     /// TAP interface. Dropping these FDs atomically detaches the kernel filter.
     #[cfg(target_os = "linux")]
@@ -626,6 +634,8 @@ impl TapIsolationEnforcer {
                 policy: policy.clone(),
                 program,
                 conntrack: HashSet::new(),
+                quarantined: false,
+                drop_count: 0,
                 #[cfg(target_os = "linux")]
                 kernel_handles: None,
             },
@@ -758,6 +768,41 @@ impl TapIsolationEnforcer {
             .map(|v| v.policy.clone())
     }
 
+    /// Lock down or unlock a VM's TAP isolation policy for host-enforced
+    /// quarantine containment (#8552). While quarantined, all guest ingress
+    /// packets are dropped unconditionally and existing conntrack state is cleared.
+    pub fn set_vm_quarantined(&self, vm_id: &str, quarantined: bool) -> Result<(), WorkerError> {
+        let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.get_mut(vm_id).ok_or_else(|| {
+            WorkerError::NotFound(format!("no TAP eBPF program attached for VM {vm_id}"))
+        })?;
+        entry.quarantined = quarantined;
+        if quarantined {
+            entry.conntrack.clear();
+            let total_conntrack: usize = guard.values().map(|v| v.conntrack.len()).sum();
+            self.metrics.set_conntrack_entries(total_conntrack);
+        }
+        Ok(())
+    }
+
+    /// Return `true` when `vm_id` has TAP quarantine lockdown active.
+    pub fn is_vm_quarantined(&self, vm_id: &str) -> bool {
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .is_some_and(|v| v.quarantined)
+    }
+
+    /// Return the cumulative TAP drop count recorded for `vm_id`.
+    pub fn vm_drop_count(&self, vm_id: &str) -> u64 {
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map_or(0, |v| v.drop_count)
+    }
+
     /// Execute the compiled TC ingress eBPF bytecode for `vm_id` against a raw
     /// Ethernet frame, ingesting any emitted `BPF_MAP_TYPE_RINGBUF` drop event
     /// into Loki audit logs and Prometheus counters, and tracking allowed flows
@@ -767,13 +812,47 @@ impl TapIsolationEnforcer {
         vm_id: &str,
         frame: &[u8],
     ) -> Result<(u32, Option<TapDropReason>), WorkerError> {
-        let (policy, program) = {
+        let (policy, program, quarantined) = {
             let guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.get(vm_id).ok_or_else(|| {
                 WorkerError::NotFound(format!("no TAP eBPF program attached for VM {vm_id}"))
             })?;
-            (entry.policy.clone(), entry.program.clone())
+            (
+                entry.policy.clone(),
+                entry.program.clone(),
+                entry.quarantined,
+            )
         };
+
+        if quarantined {
+            self.increment_vm_drop_count(vm_id);
+            self.metrics
+                .record_drop(TapFlowDirection::Ingress, TapDropReason::VmQuarantined);
+            let tuple = parse_ipv4_flow_tuple(frame);
+            let audit = TapAuditEvent {
+                event: "tap_ebpf_drop".to_owned(),
+                policy: TAP_POLICY_NAME.to_owned(),
+                action: "drop".to_owned(),
+                direction: TapFlowDirection::Ingress,
+                reason: TapDropReason::VmQuarantined.as_str().to_owned(),
+                node_name: policy.node_name.clone(),
+                vm_id: policy.vm_id.clone(),
+                organization_id: policy.organization_id.clone(),
+                tenant_vni: policy.tenant_vni,
+                src_ip: tuple.map_or_else(|| policy.guest_ip.to_string(), |t| t.src_ip.to_string()),
+                dst_ip: tuple.map_or_else(
+                    || Ipv4Addr::UNSPECIFIED.to_string(),
+                    |t| t.dst_ip.to_string(),
+                ),
+                src_port: tuple.map_or(0, |t| t.src_port),
+                dst_port: tuple.map_or(0, |t| t.dst_port),
+                proto: tuple.map_or(0, |t| t.proto),
+                kernel_timestamp_ns: 0,
+                timestamp: OffsetDateTime::now_utc(),
+            };
+            self.audit_sink.record(&audit);
+            return Ok((TC_ACT_SHOT, Some(TapDropReason::VmQuarantined)));
+        }
 
         let verdict = eval_tap_bytecode(&program, frame)
             .map_err(|err| WorkerError::Overlay(format!("eval TAP eBPF bytecode: {err}")))?;
@@ -796,10 +875,18 @@ impl TapIsolationEnforcer {
             return Ok((verdict.tc_action, Some(reason)));
         }
 
+        self.increment_vm_drop_count(vm_id);
         self.metrics.record_ringbuf_status("dropped");
         self.metrics
             .record_drop(TapFlowDirection::Ingress, TapDropReason::MalformedPacket);
         Ok((verdict.tc_action, Some(TapDropReason::MalformedPacket)))
+    }
+
+    fn increment_vm_drop_count(&self, vm_id: &str) {
+        let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(vm_id) {
+            entry.drop_count = entry.drop_count.saturating_add(1);
+        }
     }
 
     /// Decode a raw `BPF_MAP_TYPE_RINGBUF` sample, increment Prometheus drop
@@ -822,6 +909,7 @@ impl TapIsolationEnforcer {
             .reason_enum()
             .unwrap_or(TapDropReason::MalformedPacket);
 
+        self.increment_vm_drop_count(&policy.vm_id);
         self.metrics.record_ringbuf_status("decoded");
         self.metrics.record_drop(direction, reason);
 

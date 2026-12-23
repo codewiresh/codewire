@@ -47,8 +47,23 @@ use crate::sandbox::template::{
 };
 use crate::sandbox::{ClaimOpts, claim_name};
 
+pub use codewire_metal_worker::cgroup::{
+    CgroupCpuStat, CgroupIoStat, CgroupVmStats, PsiPressure, PsiWindow,
+};
+pub use codewire_metal_worker::ch_api::VmCounters;
+pub use codewire_metal_worker::telemetry::{
+    QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
+    UnquarantineVmRequest, VmTelemetrySnapshot,
+};
+pub use codewire_metal_worker::types::VmPhase as MetalVmPhase;
+mod anti_abuse;
+pub use anti_abuse::{
+    AbusePolicyMode, AbuseScoreInput, AbuseSignalReason, AbuseVerdict, AntiAbuseScorer,
+    ContainmentAction, EgressAbuseSignals, OrgTrustTier,
+};
 mod confidential;
 mod config;
+mod containment;
 pub use config::{
     CW_METAL_AUTH_TOKEN_ENV, CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV,
     CW_METAL_DEFAULT_IGVM_PATH_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV,

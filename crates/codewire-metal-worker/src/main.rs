@@ -476,6 +476,19 @@ async fn main() -> anyhow::Result<()> {
         hosted.start_warm_pool();
     }
     let manager = Arc::new(manager);
+    {
+        let telemetry_manager = Arc::clone(&manager);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(
+                codewire_metal_worker::telemetry::DEFAULT_TELEMETRY_POLL_INTERVAL,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = telemetry_manager.poll_telemetry_once().await;
+            }
+        });
+    }
     #[cfg(target_os = "linux")]
     {
         let ringbuf_enforcer = Arc::clone(&tap_ebpf);

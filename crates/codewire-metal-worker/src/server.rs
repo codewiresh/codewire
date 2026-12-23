@@ -25,6 +25,10 @@ use crate::migration::{
     TransferMigrationRequest, TransferMigrationResponse,
 };
 use crate::overlay::OverlayRouteEntry;
+use crate::telemetry::{
+    QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
+    UnquarantineVmRequest, VmTelemetrySnapshot,
+};
 use crate::types::{
     AttestRequest, AttestResponse, CaptureRecord, ClearCaptureRequest, CreateCaptureRequest,
     CreateVmRequest, HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_SSH_INGRESS_VSOCK_PORT,
@@ -45,8 +49,13 @@ fn build_protected_routes() -> Router<ServerState> {
     Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/capacity", get(capacity))
+        .route("/v1/telemetry", get(list_telemetry))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/{vm_id}", get(get_vm).delete(destroy_vm))
+        .route("/v1/vms/{vm_id}/telemetry", get(get_vm_telemetry))
+        .route("/v1/vms/{vm_id}/throttle", post(throttle_vm))
+        .route("/v1/vms/{vm_id}/quarantine", post(quarantine_vm))
+        .route("/v1/vms/{vm_id}/unquarantine", post(unquarantine_vm))
         .route("/v1/vms/{vm_id}/stop", post(stop_vm))
         .route("/v1/vms/{vm_id}/start", post(start_vm))
         .route("/v1/vms/{vm_id}/suspend", post(suspend_vm))
@@ -165,6 +174,53 @@ async fn capacity(
 ) -> Result<Json<NodeCapacity>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.capacity()))
+}
+
+async fn list_telemetry(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<VmTelemetrySnapshot>>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.poll_telemetry_once().await))
+}
+
+async fn get_vm_telemetry(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+) -> Result<Json<VmTelemetrySnapshot>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.vm_telemetry(&vm_id).await?))
+}
+
+async fn throttle_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<ThrottleVmRequest>,
+) -> Result<Json<ThrottleVmResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.throttle_vm(&vm_id, req)?))
+}
+
+async fn quarantine_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<QuarantineVmRequest>,
+) -> Result<Json<QuarantineVmResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.quarantine_vm(&vm_id, req).await?))
+}
+
+async fn unquarantine_vm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<UnquarantineVmRequest>,
+) -> Result<Json<QuarantineVmResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.unquarantine_vm(&vm_id, req).await?))
 }
 
 async fn list_vms(
