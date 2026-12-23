@@ -9,14 +9,17 @@ environments (#6314). The specification is in
 
 ## Where it stands
 
-Written first, 2026-11-29. Every step is **not yet observed**.
+Written first, 2026-11-29. Dev CLI walks (`65f460959c`) and Linux local VM walks
+(`cw v0.4.106`, `03b09ad944`) are recorded below; macOS local VM, Linux local VM
+`platform:` delegation, Dev admin-browser interactive dashboard CRUD / 390 px
+viewport, and Production remain unobserved.
 
 | ID | Linux local VM | macOS local VM | Dev | Production |
 | --- | --- | --- | --- | --- |
-| `proj-env-lifecycle` | not yet observed | not yet observed | not yet observed | not yet observed |
-| `proj-env-keys` | not yet observed | not yet observed | not yet observed | not yet observed |
-| `proj-env-selection` | not yet observed | not yet observed | not yet observed | not yet observed |
-| `proj-env-dashboard` | n/a | n/a | not yet observed | not yet observed |
+| `proj-env-lifecycle` | observed 2026-12-23 (`cw v0.4.106`, `03b09ad944`) | not yet observed | observed 2026-11-30 (`65f460959c`) | not yet observed |
+| `proj-env-keys` | observed 2026-12-23 (`cw v0.4.106`, `03b09ad944`; bound-host swap on Dev) | not yet observed | observed 2026-11-30 (`65f460959c`) | not yet observed |
+| `proj-env-selection` | local sources observed 2026-12-23 (`cw v0.4.106`, `03b09ad944`); `platform:` delegation not yet observed | not yet observed | observed 2026-11-30 (`65f460959c`) | not yet observed |
+| `proj-env-dashboard` | n/a | n/a | GET `/secrets/` & `/new/` 200 on `65f460959c`; admin interactive CRUD & 390 px not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -81,7 +84,10 @@ Written first, 2026-11-29. Every step is **not yet observed**.
     `secrets_environment_missing`.
 - **Gotchas:** test both `--local` and `--cloud` placements separately; a pass
   on one does not prove the other.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux local VM (`cw v0.4.106`, `03b09ad944`, isolated `local_credential_store = "file"`, `DBUS_SESSION_BUS_ADDRESS` unset), 2026-12-23: created `walk-envs` (`a50f143f-a410-477e-a329-dabca212d655`); `projects env list` printed `walk-envs has no environments.` and `[]` in JSON; created `prod` (`d8056ca8-b553-4baa-8c07-cc5a0fa1e8b5`) and `stg` (`90dfebbe-6a4f-4ff7-a3d7-8e04b546fe6c`); refusals verified for `-bad` (exit 2), duplicate `PROD` (exit 1), unknown `prd` (`did you mean prod?`, exit 1), and `--env=prod` without `--project` (exit 1); renamed `stg` -> `staging` preserving ID `90dfebbe-6a4f-4ff7-a3d7-8e04b546fe6c`; deleted unused `staging`; with running VM `walk-yaml` selecting `prod`, `projects env delete prod` refused without `--yes` naming `walk-yaml` and its 3 own keys, succeeded with `--yes`, and subsequent `cw stop` + `cw start` refused with `the secrets environment selected by this Sandbox no longer exists; update its secrets selection before starting`. Cleaned up all scratch VMs and projects.
+  - Dev (`65f460959c`, `codewire/deploy` `343031a2`, `cw 0.1.0` built from `65f460959c`), 2026-11-30: created `walk-6314`, verified empty list (`[]`), created `dev`/`prod`/`stg`, verified refusals (`-bad`, `PROD`, `prd` -> `did you mean prod?`, `--env` without `--project`, non-admin member refusal), renamed `stg` -> `staging` preserving ID `046a7a07-c29d-40e0-bf31-bdb971887bf8`, deleted unused `staging`, and verified running-Sandbox delete guard + post-delete start refusal on `walk-6314-env`. Cleaned up by exact ID/name.
+  - macOS local VM, Production: not yet observed.
 
 ## `proj-env-keys`: project keys, environment overrides and host-bound keys
 
@@ -120,7 +126,10 @@ Written first, 2026-11-29. Every step is **not yet observed**.
     host.
 - **Gotchas:** compare SHA-256 digests of canary values, never print raw
   values.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux local VM (`cw v0.4.106`, `03b09ad944`, isolated file store), 2026-12-23: `walk-plain` (no environments) printed the unchanged `KEY  DELIVERY  UPDATED` table; on `walk-envs` (`prod`, `stg`), set project keys (`DATABASE_URL`, `SENTRY_DSN`, host-bound `STRIPE_KEY` with `--prefix sk_`) and `prod` keys (`DATABASE_URL` override, `FEATURE_X`, host-bound `STRIPE_KEY` with `--prefix sk_`); `list` printed the matrix (`+` / `.` / `own` / `-` + `DELIVERY`) and JSON `project` + `environments`; `--env=prod list` showed `SOURCE` (`prod` vs `walk-envs`); deleting `DATABASE_URL` from `prod` returned `SOURCE` to `walk-envs` (`.` in matrix); inside `walk-base` vs `walk-prod`, `STRIPE_KEY` projected distinct `sk_cwp1_` placeholders (len 51, SHA-256 `68cdfd05...` vs `1897aa7b...`). Cleaned up all scratch VMs and projects.
+  - Dev (`65f460959c`, `codewire/deploy` `343031a2`), 2026-11-30: set project keys (`SHARED_KEY`, `APP_ENV`, host-bound `API_TOKEN --prefix pr_`), `dev` keys (`APP_ENV`, `DEV_ONLY`), and `prod` keys (`APP_ENV`, `PROD_ONLY`, host-bound `API_TOKEN --prefix pr_`); verified matrix `list`, `--env prod list`, and distinct host-bound canary swaps at the Dev walk echo host (HTTP 200 on both `dev` and `prod`). Cleaned up by exact ID/name.
+  - macOS local VM, Production: not yet observed.
 
 ## `proj-env-selection`: selecting `PROJECT` vs `PROJECT/ENV` for a Sandbox
 
@@ -163,7 +172,10 @@ Written first, 2026-11-29. Every step is **not yet observed**.
     projection and bound-secret swap through delegation.
 - **Gotchas:** renaming `prod` keeps running Sandboxes working, while a
   `codewire.yaml` naming `prod` must be updated before the next `cw create`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux local VM (`cw v0.4.106`, `03b09ad944`, Cloud Hypervisor on KVM, isolated file store), 2026-12-23: `walk-base` (`--secrets local:walk-envs`) received project `DATABASE_URL` (`c92514b5...`) and `SENTRY_DSN` (`14f4881a...`) with `FEATURE_X` absent; `walk-prod` (`--secrets local:walk-envs/prod -e LOG_LEVEL=debug`) received `prod` `DATABASE_URL` (`5a8551cb...`), project `SENTRY_DSN` (`14f4881a...`), `prod` `FEATURE_X` (`d740f567...`), and explicit `LOG_LEVEL` (`0b8e9e99...`); `cw update --local walk-prod --secrets local:walk-envs/stg --yes` switched `DATABASE_URL` back to project (`c92514b5...`) with `FEATURE_X` absent; `codewire.yaml` with `secrets.project: local:walk-envs` + `secrets.environment: prod` booted `walk-yaml` with `prod` digests, while `secrets.environment` without `secrets.project` was refused at parse time (`invalid secrets.environment: requires secrets.project`). Cleaned up all scratch VMs and projects. `platform:` delegation on Linux local VM is not yet observed.
+  - Dev (`65f460959c`, `codewire/deploy` `343031a2`), 2026-11-30: booted `walk-6314-env` (`--secrets walk-6314/dev`), verified SHA-256 digests (`SHARED_KEY == project`, `APP_ENV == dev`, `DEV_ONLY == dev`, `PROD_ONLY` absent, host-bound `API_TOKEN` swapped project canary), ran `cw --cloud update walk-6314-env --secrets walk-6314/prod --yes` and verified `prod` digests and `prod` host-bound canary swap. Cleaned up by exact ID/name.
+  - macOS local VM, Production: not yet observed.
 
 ## `proj-env-dashboard`: managing project environments in the dashboard
 
@@ -201,4 +213,6 @@ Written first, 2026-11-29. Every step is **not yet observed**.
     vice versa.
 - **Gotchas:** walk both 1440 px and 390 px viewports and check keyboard focus
   and error states.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev (`65f460959c`, `codewire/deploy` `343031a2`), 2026-11-30: authenticated GET `/secrets/` (HTTP 200) and GET `/new/` (HTTP 200, secret environment selector rendered) passed; admin-browser interactive project-environment tab CRUD and 390 px mobile viewport check are not yet observed.
+  - Production: not yet observed.
