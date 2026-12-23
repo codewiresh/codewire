@@ -9,6 +9,7 @@ import os
 import posixpath
 import shlex
 import tarfile
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,23 @@ from codewire_harbor.config import CodewireEnvironmentConfig
 
 _WORKSPACE_ROOT = "/workspace"
 _TRANSFER_TIMEOUT_SEC = 600
+
+
+def _wrap_command_for_user(command: str | Sequence[str], user: str | int | None) -> str | Sequence[str]:
+    """Wrap *command* to run as *user* via su when a non-root user is requested."""
+    if user is None or str(user) in ("root", "0"):
+        return command
+    cmd_str = command if isinstance(command, str) else shlex.join(command)
+    if isinstance(user, int) or str(user).isdigit():
+        uid = int(user)
+        user_arg = f'"$(getent passwd {uid} | cut -d: -f1)"'
+    else:
+        user_arg = shlex.quote(str(user))
+    wrapped = (
+        "if [ -x /bin/bash ]; then shell=/bin/bash; else shell=/bin/sh; fi; "
+        f'exec su {user_arg} -s "$shell" -c {shlex.quote(cmd_str)}'
+    )
+    return ["/bin/sh", "-c", wrapped]
 
 
 def _tar_pack_succeeded(
@@ -264,7 +282,35 @@ class CodewireEnvironment(BaseEnvironment):
         if self._client is not None:
             create_kwargs["client"] = self._client
 
-        self._sandbox = await asyncio.to_thread(sandbox_cls.create, **create_kwargs)
+        cancelled = threading.Event()
+
+        def _create() -> Any:
+            sb = sandbox_cls.create(**create_kwargs)
+            if cancelled.is_set():
+                try:
+                    sb.delete()
+                except Exception as cleanup_exc:
+                    if not is_idempotent_delete_error(cleanup_exc) and self.logger:
+                        self.logger.warning(
+                            "Failed to delete sandbox %r created after start() cancellation: %s",
+                            getattr(sb, "id", None),
+                            cleanup_exc,
+                        )
+                finally:
+                    close = getattr(sb, "close", None)
+                    if callable(close):
+                        close()
+                return None
+            return sb
+
+        try:
+            sandbox = await asyncio.to_thread(_create)
+        except BaseException:
+            cancelled.set()
+            raise
+        if sandbox is None:
+            raise asyncio.CancelledError()
+        self._sandbox = sandbox
 
     async def stop(self, delete: bool = True) -> None:
         """Stop or delete the Codewire sandbox and release SDK transport handles."""
@@ -296,19 +342,22 @@ class CodewireEnvironment(BaseEnvironment):
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
         timeout_sec: int | float | None = None,
+        user: str | int | None = None,
         **kwargs: Any,
     ) -> ExecResult:
         """Execute a command inside the Codewire sandbox."""
         sandbox = self.sandbox
         effective_timeout = timeout_sec if timeout_sec is not None else kwargs.get("timeout")
+        effective_command = _wrap_command_for_user(command, user)
 
         def _run() -> Any:
             try:
                 return sandbox.commands.run(
-                    command,
+                    effective_command,
                     cwd=cwd,
                     env=dict(env) if env is not None else None,
                     timeout=effective_timeout,
+                    user="root",
                 )
             except Exception as exc:
                 if is_timeout_error(exc):
@@ -346,7 +395,7 @@ class CodewireEnvironment(BaseEnvironment):
             if self.logger:
                 self.logger.debug("Failed to remove staged file %r via files API: %s", staged_path, exc)
         try:
-            sandbox.commands.run(f"rm -f -- {shlex.quote(staged_path)}", timeout=30)
+            sandbox.commands.run(f"rm -f -- {shlex.quote(staged_path)}", timeout=30, user="root")
         except Exception as exc:
             if self.logger:
                 self.logger.debug("Failed to remove staged file %r via rm: %s", staged_path, exc)
@@ -376,7 +425,7 @@ class CodewireEnvironment(BaseEnvironment):
                     f"mkdir -p {shlex.quote(parent)} && "
                     f"mv -f -- {shlex.quote(staged)} {shlex.quote(resolved_target)}"
                 )
-                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC, user="root")
                 if res.exit_code != 0:
                     output = res.stderr or res.stdout or "no output"
                     raise RuntimeError(
@@ -403,8 +452,10 @@ class CodewireEnvironment(BaseEnvironment):
                 staged = self._staging_path(".bin")
                 try:
                     res = sandbox.commands.run(
-                        f"cp -f -- {shlex.quote(resolved_source)} {shlex.quote(staged)}",
+                        f"cp -f -- {shlex.quote(resolved_source)} {shlex.quote(staged)} && "
+                        f"chmod 0644 -- {shlex.quote(staged)}",
                         timeout=_TRANSFER_TIMEOUT_SEC,
+                        user="root",
                     )
                     if res.exit_code != 0:
                         output = res.stderr or res.stdout or "no output"
@@ -447,7 +498,7 @@ class CodewireEnvironment(BaseEnvironment):
                     f"tar -xzf {shlex.quote(staged)} --no-same-owner "
                     f"-C {shlex.quote(resolved_target)}"
                 )
-                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC, user="root")
                 if res.exit_code != 0:
                     output = res.stderr or res.stdout or "no output"
                     raise RuntimeError(
@@ -473,8 +524,11 @@ class CodewireEnvironment(BaseEnvironment):
         def _download_tree() -> None:
             staged = self._staging_path(".tar.gz")
             try:
-                cmd = f"tar -czf {shlex.quote(staged)} -C {shlex.quote(resolved_source)} ."
-                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC)
+                cmd = (
+                    f"tar -czf {shlex.quote(staged)} -C {shlex.quote(resolved_source)} . && "
+                    f"chmod 0644 -- {shlex.quote(staged)}"
+                )
+                res = sandbox.commands.run(cmd, timeout=_TRANSFER_TIMEOUT_SEC, user="root")
                 if not _tar_pack_succeeded(
                     res.exit_code,
                     stdout=res.stdout,

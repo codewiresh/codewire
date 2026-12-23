@@ -1,7 +1,7 @@
 ---
 title: Harbor (Terminal-Bench)
 description: Run Terminal-Bench evaluations and RL rollouts on hardware-isolated Codewire microVMs using the codewire-harbor environment provider.
-updated: 2026-12-16
+updated: 2026-12-23
 weight: 5
 ---
 
@@ -47,10 +47,10 @@ harbor run \
 | `docker_image` | `image` |
 | `cpus` | `resources["cpu"]` |
 | `memory_mb` | `resources["memory_mib"]` |
-| `storage_mb` | `resources["disk_gib"]` (rounded up to whole GiB) |
+| `storage_mb` | `resources["disk_gib"]` (rounded up to whole GiB, minimum 10 GiB) |
 | `allow_internet = false` or `network_mode = "none"` | `network_policy = "locked"` (override via `CODEWIRE_HARBOR_NO_INTERNET_POLICY`) |
 
-Additional environment variables: `CODEWIRE_HARBOR_WORKING_DIR` (default `/workspace`), `CODEWIRE_HARBOR_NETWORK_POLICY`, `CODEWIRE_HARBOR_ISOLATION_TIER`, `CODEWIRE_HARBOR_TIMEOUT`, and `CODEWIRE_HARBOR_WAIT_TIMEOUT` (default `300`).
+Additional environment variables: `CODEWIRE_HARBOR_WORKING_DIR` (default `/workspace`), `CODEWIRE_HARBOR_NETWORK_POLICY`, `CODEWIRE_HARBOR_ISOLATION_TIER`, `CODEWIRE_HARBOR_TIMEOUT`, `CODEWIRE_HARBOR_WAIT_TIMEOUT` (default `300`), and `CODEWIRE_HARBOR_API_URL`.
 
 ## Snapshot once, branch many RL rollouts
 

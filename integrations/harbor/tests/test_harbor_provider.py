@@ -13,6 +13,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import threading
 import types
 import unittest
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ class FakeTaskEnvConfig:
     storage_mb: int | None = None
     allow_internet: bool | None = None
     network_mode: str | None = None
+    workdir: str | None = None
     env: dict[str, str] | None = None
 
 
@@ -98,7 +100,8 @@ class FakeSandboxCommands:
                 return FakeCommandResult(0)
 
             if cmd.startswith("cp -f -- "):
-                parts = shlex.split(cmd[len("cp -f -- ") :])
+                cp_part = cmd.split(" && ", 1)[0]
+                parts = shlex.split(cp_part[len("cp -f -- ") :])
                 src = self._host_path(parts[0])
                 dst = self._host_path(parts[1])
                 if not src.is_file():
@@ -117,7 +120,8 @@ class FakeSandboxCommands:
                 return FakeCommandResult(0)
 
             if cmd.startswith("tar -czf "):
-                tokens = shlex.split(cmd[len("tar -czf ") :])
+                tar_part = cmd.split(" && ", 1)[0]
+                tokens = shlex.split(tar_part[len("tar -czf ") :])
                 archive_host = self._host_path(tokens[0])
                 source_host = self._host_path(tokens[tokens.index("-C") + 1])
                 if not source_host.is_dir():
@@ -253,7 +257,7 @@ class ConfigTests(unittest.TestCase):
             environ={},
         )
         self.assertEqual(cfg.image, "ghcr.io/example/task:latest")
-        self.assertEqual(cfg.resources, {"cpu": 2, "memory_mib": 4096, "disk_gib": 3})
+        self.assertEqual(cfg.resources, {"cpu": 2, "memory_mib": 4096, "disk_gib": 10})
         self.assertEqual(cfg.network_policy, "locked")
         self.assertEqual(cfg.env, {"TASK_MODE": "eval", "EXTRA": "1"})
         self.assertEqual(cfg.name, "harbor-terminal-bench-task-trial-01")
@@ -271,6 +275,56 @@ class ConfigTests(unittest.TestCase):
             environ={"CODEWIRE_HARBOR_NO_INTERNET_POLICY": "eval-isolated"},
         )
         self.assertEqual(cfg.network_policy, "eval-isolated")
+
+    def test_storage_above_minimum_rounds_up_to_whole_gib(self) -> None:
+        task_cfg = FakeTaskEnvConfig(docker_image="python:3.12-slim", storage_mb=12000)
+        cfg = CodewireEnvironmentConfig.resolve(
+            environment_name="task",
+            session_id="s1",
+            task_env_config=task_cfg,
+            environ={},
+        )
+        self.assertEqual(cfg.resources, {"disk_gib": 12})
+
+    def test_rejects_conflicting_network_policy_when_internet_disabled(self) -> None:
+        task_cfg = FakeTaskEnvConfig(docker_image="python:3.12-slim", allow_internet=False)
+        with self.assertRaisesRegex(ValueError, "forbids internet access"):
+            CodewireEnvironmentConfig.resolve(
+                environment_name="task",
+                session_id="s1",
+                task_env_config=task_cfg,
+                network_policy="open",
+                environ={},
+            )
+
+        # Matching explicit policy or env override still enforces no-internet policy.
+        cfg = CodewireEnvironmentConfig.resolve(
+            environment_name="task",
+            session_id="s1",
+            task_env_config=task_cfg,
+            environ={"CODEWIRE_HARBOR_NETWORK_POLICY": "open"},
+        )
+        self.assertEqual(cfg.network_policy, "locked")
+
+    def test_resolves_task_workdir_and_validates_api_url(self) -> None:
+        task_cfg = FakeTaskEnvConfig(docker_image="python:3.12-slim", workdir="/app")
+        cfg = CodewireEnvironmentConfig.resolve(
+            environment_name="task",
+            session_id="s1",
+            task_env_config=task_cfg,
+            environ={"CODEWIRE_HARBOR_API_URL": "http://127.0.0.1:8080"},
+        )
+        self.assertEqual(cfg.working_directory, "/app")
+        self.assertEqual(cfg.api_url, "http://127.0.0.1:8080")
+
+        with self.assertRaisesRegex(ValueError, "Invalid api_url"):
+            CodewireEnvironmentConfig.resolve(
+                environment_name="task",
+                session_id="s1",
+                image="python:3.12-slim",
+                api_url="http://example.com",
+                environ={},
+            )
 
     def test_rejects_both_preset_and_preset_id(self) -> None:
         with self.assertRaises(ValueError):
@@ -395,7 +449,13 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(
             sandbox.commands.calls[0],
-            {"cmd": "echo hello", "cwd": "/workspace", "env": {"FOO": "bar"}, "timeout": 15},
+            {
+                "cmd": "echo hello",
+                "cwd": "/workspace",
+                "env": {"FOO": "bar"},
+                "timeout": 15,
+                "user": "root",
+            },
         )
 
         snap = await env.snapshot("checkpoint-1")
@@ -450,6 +510,60 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await env.exec("sleep 999", timeout_sec=1)
 
+    async def test_exec_wraps_non_root_user_and_passes_root_to_sdk(self) -> None:
+        env = self._make_env()
+        await env.start()
+        sandbox = FakeSandbox.instances[0]
+
+        await env.exec("whoami", user="codewire")
+        call = sandbox.commands.calls[-1]
+        self.assertEqual(call["user"], "root")
+        self.assertEqual(call["cmd"][:2], ["/bin/sh", "-c"])
+        self.assertIn("exec su codewire -s", call["cmd"][2])
+
+        await env.exec(["echo", "hi"], user=1000)
+        call_uid = sandbox.commands.calls[-1]
+        self.assertEqual(call_uid["user"], "root")
+        self.assertIn("getent passwd 1000", call_uid["cmd"][2])
+        self.assertIn("echo hi", call_uid["cmd"][2])
+
+    async def test_start_cancellation_cleans_up_created_sandbox(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowFakeSandbox(FakeSandbox):
+            @classmethod
+            def create(cls, **kwargs: Any) -> FakeSandbox:
+                entered.set()
+                release.wait(timeout=5)
+                return super().create(**kwargs)
+
+        env = CodewireEnvironment(
+            environment_dir=self.tmp_path,
+            environment_name="demo-task",
+            session_id="trial-cancel",
+            trial_paths=None,
+            task_env_config=FakeTaskEnvConfig(docker_image="python:3.12-slim"),
+            sandbox_cls=SlowFakeSandbox,
+        )
+        task = asyncio.create_task(env.start())
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        # Wait briefly for the worker thread cleanup to finish.
+        for _ in range(50):
+            if FakeSandbox.instances and FakeSandbox.instances[0].deleted:
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(len(FakeSandbox.instances), 1)
+        self.assertTrue(FakeSandbox.instances[0].deleted)
+        self.assertTrue(FakeSandbox.instances[0].closed)
+        self.assertIsNone(env.sandbox_id)
+
     async def test_upload_and_download_single_file_inside_and_outside_workspace(self) -> None:
         env = self._make_env()
         await env.start()
@@ -482,6 +596,8 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         reward_dst = self.tmp_path / "dl" / "reward.txt"
         await env.download_file("/logs/verifier/reward.txt", reward_dst)
         self.assertEqual(reward_dst.read_bytes(), b"1\n")
+        self.assertTrue(all(call["user"] == "root" for call in sandbox.commands.calls))
+        self.assertIn("chmod 0644 --", sandbox.commands.calls[-1]["cmd"])
 
         leftover = list((sandbox.fs_root / "workspace").glob(".harbor-transfer-*"))
         self.assertEqual(leftover, [])
@@ -550,7 +666,8 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         malicious_bytes = buf.getvalue()
 
         def _fake_pack(cmd: Any, **kwargs: Any) -> FakeCommandResult:
-            tokens = shlex.split(cmd[len("tar -czf ") :])
+            tar_part = cmd.split(" && ", 1)[0]
+            tokens = shlex.split(tar_part[len("tar -czf ") :])
             sandbox.files.write(tokens[0], malicious_bytes)
             return FakeCommandResult(0)
 

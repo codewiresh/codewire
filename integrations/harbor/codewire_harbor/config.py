@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 # Codewire built-in egress policy that blocks outbound internet access except
 # mediated model provider endpoints (see docs: secrets/egress.md).
@@ -15,6 +16,22 @@ DEFAULT_NO_INTERNET_POLICY = "locked"
 
 _UNSAFE_NAME_CHARS = re.compile(r"[^a-zA-Z0-9-]+")
 _MAX_SANDBOX_NAME_LEN = 63
+_MIN_DISK_GIB = 10
+
+
+def _validate_api_url(api_url: str) -> str:
+    """Validate that a custom Codewire API URL uses HTTPS or local loopback HTTP."""
+    cleaned = api_url.strip()
+    parsed = urlparse(cleaned)
+    host = parsed.hostname
+    if parsed.scheme == "https" and host:
+        return cleaned
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return cleaned
+    raise ValueError(
+        f"Invalid api_url {api_url!r}: must use https:// "
+        "(or http://localhost / http://127.0.0.1)."
+    )
 
 
 def _env_str(environ: Mapping[str, str], name: str) -> str | None:
@@ -82,7 +99,8 @@ def _extract_resources(task_env_config: Any, explicit: Mapping[str, Any] | None)
                 raise ValueError(
                     f"Harbor task_env_config.storage_mb must be a positive integer, got {storage_mb!r}"
                 )
-            resources["disk_gib"] = max(1, math.ceil(storage_mb / 1024))
+            # Codewire VMs enforce a 10 GiB minimum disk size.
+            resources["disk_gib"] = max(_MIN_DISK_GIB, math.ceil(storage_mb / 1024))
 
     if explicit:
         for key, value in explicit.items():
@@ -98,23 +116,29 @@ def _resolve_network_policy(
     no_internet_policy: str,
     environ: Mapping[str, str],
 ) -> str | None:
+    forbids_internet = False
+    if task_env_config is not None:
+        network_mode = getattr(task_env_config, "network_mode", None)
+        if isinstance(network_mode, str) and network_mode.strip().lower() in {
+            "none",
+            "no-network",
+            "locked",
+        }:
+            forbids_internet = True
+        if getattr(task_env_config, "allow_internet", None) is False:
+            forbids_internet = True
+
+    if forbids_internet:
+        if explicit_policy is not None and explicit_policy != no_internet_policy:
+            raise ValueError(
+                f"Cannot apply network_policy={explicit_policy!r} when the task forbids "
+                f"internet access; expected {no_internet_policy!r} or unset."
+            )
+        return no_internet_policy
+
     if explicit_policy is not None:
         return explicit_policy
-    env_policy = _env_str(environ, "CODEWIRE_HARBOR_NETWORK_POLICY")
-    if env_policy is not None:
-        return env_policy
-    if task_env_config is None:
-        return None
-
-    network_mode = getattr(task_env_config, "network_mode", None)
-    if isinstance(network_mode, str) and network_mode.strip().lower() in {"none", "no-network", "locked"}:
-        return no_internet_policy
-
-    allow_internet = getattr(task_env_config, "allow_internet", None)
-    if allow_internet is False:
-        return no_internet_policy
-
-    return None
+    return _env_str(environ, "CODEWIRE_HARBOR_NETWORK_POLICY")
 
 
 @dataclass(frozen=True)
@@ -183,8 +207,12 @@ class CodewireEnvironmentConfig:
             raise ValueError("Set either preset or preset_id, not both")
 
         resolved_snapshot = snapshot or _env_str(env_map, "CODEWIRE_HARBOR_SNAPSHOT")
+        task_workdir = (
+            getattr(task_env_config, "workdir", None) if task_env_config is not None else None
+        )
         resolved_working_dir = (
             working_directory
+            or task_workdir
             or _env_str(env_map, "CODEWIRE_HARBOR_WORKING_DIR")
             or "/workspace"
         )
@@ -238,6 +266,8 @@ class CodewireEnvironmentConfig:
             merged_labels.update({str(k): str(v) for k, v in labels.items()})
 
         resolved_resources = _extract_resources(task_env_config, resources)
+        raw_api_url = api_url or _env_str(env_map, "CODEWIRE_HARBOR_API_URL")
+        resolved_api_url = _validate_api_url(raw_api_url) if raw_api_url is not None else None
 
         return cls(
             image=resolved_image,
@@ -258,7 +288,7 @@ class CodewireEnvironmentConfig:
             wait_timeout=resolved_wait_timeout,
             api_key=api_key,
             organization_id=organization_id,
-            api_url=api_url,
+            api_url=resolved_api_url,
         )
 
     def to_sandbox_create_kwargs(self) -> dict[str, Any]:

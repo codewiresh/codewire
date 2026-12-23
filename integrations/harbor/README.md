@@ -53,7 +53,7 @@ harbor run \
 | `docker_image` | `image` |
 | `cpus` | `resources["cpu"]` |
 | `memory_mb` | `resources["memory_mib"]` |
-| `storage_mb` | `resources["disk_gib"]` (rounded up to whole GiB) |
+| `storage_mb` | `resources["disk_gib"]` (rounded up to whole GiB, minimum 10 GiB) |
 | `allow_internet = false` or `network_mode = "none"` | `network_policy = "locked"` (override via `CODEWIRE_HARBOR_NO_INTERNET_POLICY`) |
 
 Additional environment variables:
@@ -63,6 +63,7 @@ Additional environment variables:
 - `CODEWIRE_HARBOR_ISOLATION_TIER` — isolation tier override
 - `CODEWIRE_HARBOR_TIMEOUT` — sandbox TTL in seconds
 - `CODEWIRE_HARBOR_WAIT_TIMEOUT` — readiness wait timeout in seconds (default `300`)
+- `CODEWIRE_HARBOR_API_URL` — custom Codewire API URL (`https://` or local loopback `http://`)
 
 ### Snapshotting for RL rollouts
 
