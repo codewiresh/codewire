@@ -143,6 +143,34 @@ pub(super) async fn resolve_backend_facts(
     Ok(facts)
 }
 
+/// Enforces workspace PVC immutability for Kubernetes sandboxes while skipping
+/// the legacy PVC check for `metal-v2` (and clearing any stale `workspace_pvc_uid`
+/// left on a locked `metal-v2` backend row by earlier backfill passes).
+pub(super) async fn check_or_clear_backend_pvc_uid(
+    tx: &mut sqlx::PgConnection,
+    record: &super::BindingRecord,
+    namespace: &str,
+    recorded_pvc: Option<&str>,
+) -> anyhow::Result<()> {
+    if namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        if recorded_pvc.is_some() {
+            sqlx::query(
+                "UPDATE sandbox_environment_backend SET workspace_pvc_uid = NULL
+                  WHERE environment_id = $1 AND namespace = $2 AND workspace_pvc_uid IS NOT NULL",
+            )
+            .bind(&record.environment_id)
+            .bind(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+            .execute(tx)
+            .await?;
+        }
+        return Ok(());
+    }
+    if recorded_pvc.is_some_and(|recorded| record.workspace_pvc_uid.as_deref() != Some(recorded)) {
+        return Err(super::WriteRefused::PvcMismatch.into());
+    }
+    Ok(())
+}
+
 /// Optional `workspace_bind` log + milestone parameters folded into
 /// [`insert_fresh_binding_and_notify_with_log`] so direct warm-Pod `TX2`
 /// records the binding, egress row, `workspace_bind` log, and both

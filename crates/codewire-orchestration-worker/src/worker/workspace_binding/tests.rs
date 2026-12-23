@@ -701,3 +701,15 @@ fn a_confidential_pod_binds_with_pod_scope_like_a_standard_one() {
         .push(env(DAEMON_AUTH_TOKEN_ENV, "synthetic-environment-token"));
     assert_eq!(credential_scope(&facts(&both)), None);
 }
+
+#[test]
+fn unresolved_pvc_backfill_query_excludes_metal_v2_environments() {
+    assert!(
+        UNRESOLVED_PVC.contains("b.namespace <> 'metal-v2'"),
+        "UNRESOLVED_PVC must exclude metal-v2 namespace: {UNRESOLVED_PVC}"
+    );
+    assert!(
+        UNRESOLVED_PVC.contains("e.runtime_profile <> 'metal-v2'"),
+        "UNRESOLVED_PVC must exclude metal-v2 runtime_profile: {UNRESOLVED_PVC}"
+    );
+}

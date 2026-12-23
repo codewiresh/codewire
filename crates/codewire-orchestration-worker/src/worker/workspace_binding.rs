@@ -230,12 +230,8 @@ pub(crate) async fn write_binding_with_plain_interception_and_log(
     {
         return Err(WriteRefused::BackendChanged.into());
     }
-    if recorded_pvc
-        .as_deref()
-        .is_some_and(|recorded| record.workspace_pvc_uid.as_deref() != Some(recorded))
-    {
-        return Err(WriteRefused::PvcMismatch.into());
-    }
+    fast_bind::check_or_clear_backend_pvc_uid(tx, record, &namespace, recorded_pvc.as_deref())
+        .await?;
 
     let existing: Option<(String, bool)> = sqlx::query_as(
         "SELECT environment_id, released_at IS NOT NULL
@@ -634,7 +630,9 @@ async fn first_pvc(ctx: &WorkerContext, environment_id: &str) -> anyhow::Result<
     let Some(backend) = load_backend_facts(&ctx.pool, environment_id).await? else {
         return Ok(RecordResult::NotReady);
     };
-    if backend.workspace_pvc_uid.is_some() {
+    if backend.workspace_pvc_uid.is_some()
+        || backend.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+    {
         return Ok(RecordResult::Unchanged);
     }
     let authority = ActivityAuthority::capture(&ctx.pool, environment_id, generation).await?;
@@ -1670,7 +1668,7 @@ const UNRESOLVED_PVC: &str = "SELECT e.id FROM environments e
       JOIN sandbox_environment_backend b ON b.environment_id = e.id
      WHERE e.type = 'sandbox' AND e.state IN ('running', 'stopped') AND e.disk_gb > 0
        AND e.deletion_requested_at IS NULL AND b.sandbox_claim_uid IS NOT NULL
-       AND b.workspace_pvc_uid IS NULL AND e.id > $1
+       AND b.workspace_pvc_uid IS NULL AND b.namespace <> 'metal-v2' AND e.runtime_profile <> 'metal-v2' AND e.id > $1
      ORDER BY e.id LIMIT $2";
 
 /// Live bindings of environments that are not stably running, by Pod UID:

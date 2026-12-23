@@ -12,7 +12,7 @@ use codewire_metal_worker::types::{
 
 use super::{
     FailedLiveResize, Incarnation, MemberReplacement, MetalDriver, ResizeState, VolumeGrowth,
-    VolumeIdentity, VolumeRef, WorkspaceVolume,
+    VolumeIdentity, VolumeRef,
 };
 use crate::runtime::PodResizeInfeasible;
 use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
@@ -284,22 +284,6 @@ impl MetalDriver {
                 "restoring previous resources on metal VM {vm_id} failed: {err:#}"
             )),
         }
-    }
-
-    pub(super) async fn workspace_volume_impl(
-        &self,
-        volume: &VolumeRef,
-    ) -> anyhow::Result<WorkspaceVolume> {
-        let (_, rec) = self
-            .find_vm(&volume.claim_name)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {} not found", volume.claim_name))?;
-        verify_volume_anchor(volume, &rec)?;
-        Ok(WorkspaceVolume::Claim {
-            name: rec.vm_id,
-            uid: rec.claim_uid,
-            bound: rec.phase != VmPhase::Terminated,
-        })
     }
 
     pub(super) async fn volume_impl(&self, volume: &VolumeRef) -> anyhow::Result<VolumeIdentity> {

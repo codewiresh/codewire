@@ -173,6 +173,22 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
     assert!(obs.bind_ready);
     assert_eq!(obs.member.ip, probe.pod_ip);
 
+    let volume_ref = VolumeRef {
+        claim_name: created.claim.name.clone(),
+        claim_uid: created.claim.uid.clone(),
+        recorded_pvc_name: None,
+        recorded_pvc_uid: None,
+    };
+    let resolved_volume = runtime
+        .workspace_volume(&placement, &volume_ref)
+        .await
+        .expect("workspace_volume on metal-v2");
+    assert_eq!(resolved_volume, WorkspaceVolume::VolumeLess);
+    assert!(crate::workspace_binding::checks::volume_matches(
+        &obs.member,
+        &resolved_volume
+    ));
+
     let evidence = runtime
         .member_evidence(&placement, &created.claim.name)
         .await
@@ -219,6 +235,21 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
             .expect("readiness"),
         ClaimReadiness::Ready
     );
+    let resumed_obs = runtime
+        .observe(&created.claim)
+        .await
+        .expect("observe resumed metal VM");
+    assert!(resumed_obs.converged);
+    assert!(resumed_obs.bind_ready);
+    let resumed_volume = runtime
+        .workspace_volume(&placement, &volume_ref)
+        .await
+        .expect("workspace_volume after stop -> start on metal-v2");
+    assert_eq!(resumed_volume, WorkspaceVolume::VolumeLess);
+    assert!(crate::workspace_binding::checks::volume_matches(
+        &resumed_obs.member,
+        &resumed_volume
+    ));
 
     runtime
         .tear_down(

@@ -1432,9 +1432,9 @@ impl RuntimeObservations for MetalDriver {
     async fn workspace_volume(
         &self,
         _placement: &Placement,
-        volume: &VolumeRef,
+        _volume: &VolumeRef,
     ) -> anyhow::Result<WorkspaceVolume> {
-        self.workspace_volume_impl(volume).await
+        Ok(WorkspaceVolume::VolumeLess)
     }
 
     async fn wait_member_change(

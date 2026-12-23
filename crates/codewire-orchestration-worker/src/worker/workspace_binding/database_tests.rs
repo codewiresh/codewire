@@ -384,6 +384,88 @@ async fn db_backend_changes_and_pvc_substitution_are_refused() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_metal_v2_stop_start_skips_pvc_backfill_and_clears_stale_pvc_uid() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let metal_ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+        db.user(CREATOR).await?;
+        db.organization(ORGANIZATION).await?;
+        sqlx::query(
+            "INSERT INTO environment_presets(id,org_id,name,slug,project_spec) \
+             VALUES ($1,$2,'Binding','binding', \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .bind(PRESET)
+        .bind(ORGANIZATION)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environments \
+             (id,org_id,created_by,preset_id,type,state,desired_state,runtime_profile,disk_gb, \
+              project_spec,environment_operation_generation) \
+             VALUES ($1,$2,$3,$4,'sandbox','stopped','started',$5,20, \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,$6)",
+        )
+        .bind(ENV_A)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(PRESET)
+        .bind(metal_ns)
+        .bind(GENERATION)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend \
+             (environment_id,namespace,sandbox_claim_name,sandbox_claim_uid) \
+             VALUES ($1,$2,$3,$4)",
+        )
+        .bind(ENV_A)
+        .bind(metal_ns)
+        .bind(format!("sandbox-{ENV_A}"))
+        .bind(claim_uid(ENV_A))
+        .execute(&db.pool)
+        .await?;
+
+        // Backfill query must exclude metal-v2 environments even when disk_gb > 0
+        // and workspace_pvc_uid IS NULL.
+        let unresolved: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(UNRESOLVED_PVC))
+            .bind("")
+            .bind(50_i64)
+            .fetch_all(&db.pool)
+            .await?;
+        ensure!(
+            !unresolved.iter().any(|(id,)| id == ENV_A),
+            "metal-v2 environment must not be selected by UNRESOLVED_PVC"
+        );
+
+        // Simulate a metal-v2 row polluted by an earlier PVC backfill pass.
+        sqlx::query(
+            "UPDATE sandbox_environment_backend SET workspace_pvc_uid = $2 WHERE environment_id = $1",
+        )
+        .bind(ENV_A)
+        .bind(PVC)
+        .execute(&db.pool)
+        .await?;
+
+        // Rebinding on stop -> start with workspace_pvc_uid = None must succeed
+        // and self-heal the stale backend workspace_pvc_uid back to NULL.
+        let mut resumed = record(ENV_A, POD_2);
+        resumed.namespace = metal_ns.to_owned();
+        resumed.workspace_pvc_uid = None;
+        let authority = ActivityAuthority::capture(&db.pool, ENV_A, GENERATION).await?;
+        let mut guard = authority.begin_external_mutation(&["stopped"]).await?;
+        let outcome = write_binding(guard.transaction(), &resumed).await?;
+        guard.commit().await?;
+        ensure!(outcome == WriteOutcome::Recorded);
+        ensure!(pointer(&db.pool, ENV_A).await? == (Some(POD_2.into()), true, None));
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn db_the_first_workspace_pvc_uid_is_recorded_once() -> Result<()> {
     let db = TestDatabase::create().await?;
     let result = async {
