@@ -71,11 +71,23 @@ message NetworkPolicySelector {
   }
 }
 
+// Transport protocol a network policy rule applies to.
+// Unspecified defaults to TCP for backward compatibility.
+enum NetworkPolicyProtocol {
+  NETWORK_POLICY_PROTOCOL_UNSPECIFIED = 0;
+  NETWORK_POLICY_PROTOCOL_TCP = 1;
+  NETWORK_POLICY_PROTOCOL_UDP = 2;
+}
+
 // One allow rule: an exact name, a `*.` descendant pattern or a public CIDR,
-// and the TCP ports it may be dialed on.
+// the ports it may be dialed on, and its transport protocol (TCP by default;
+// UDP is opt-in, and UDP 443 to credential-intercepted hosts is always refused
+// at runtime so HTTP/3 clients fall back to intercepted TCP HTTPS).
 message NetworkPolicyRule {
   string target = 1;
   repeated uint32 ports = 2;
+  // Transport protocol for this rule. Unspecified defaults to TCP.
+  NetworkPolicyProtocol protocol = 3;
 }
 
 message NetworkPolicy {

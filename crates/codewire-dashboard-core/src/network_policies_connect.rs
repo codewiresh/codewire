@@ -6,14 +6,15 @@ use std::net::IpAddr;
 
 use axum::http::HeaderValue;
 use codewire_egress_policy::check::CheckDestination;
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, TypedPolicy};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, RuleProtocol, TypedPolicy};
 use codewire_egress_policy::{BuiltinPolicy, DEFAULT_ALLOW_PORTS};
 use codewire_proto::codewire::v1::__buffa::oneof::{network_policy_selector, network_policy_usage};
 use codewire_proto::codewire::v1::{
     CreateNetworkPolicyRequest, DeleteNetworkPolicyRequest, GetNetworkPolicyRequest,
     GetNetworkPolicyResponse, ListNetworkPoliciesRequest, ListNetworkPoliciesResponse,
-    NetworkPolicy, NetworkPolicyRule, NetworkPolicySelector, NetworkPolicyServiceClient,
-    NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest, UpdateNetworkPolicyRequest,
+    NetworkPolicy, NetworkPolicyProtocol, NetworkPolicyRule, NetworkPolicySelector,
+    NetworkPolicyServiceClient, NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest,
+    UpdateNetworkPolicyRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -39,16 +40,20 @@ pub struct PolicyRow {
 pub struct RuleRow {
     pub target: String,
     pub ports: Vec<u32>,
+    pub protocol: RuleProtocol,
 }
 
 impl RuleRow {
-    /// `docs.rs (443)` or `*.crates.io (22, 80, 443)`.
+    /// `docs.rs (443)`, `*.crates.io (22, 80, 443)`, or `udp:stun.example.org (3478)`.
     pub fn summary(&self) -> String {
         let ports: Vec<String> = self.ports.iter().map(u32::to_string).collect();
-        format!("{} ({})", self.target, ports.join(", "))
+        match self.protocol {
+            RuleProtocol::Tcp => format!("{} ({})", self.target, ports.join(", ")),
+            RuleProtocol::Udp => format!("udp:{} ({})", self.target, ports.join(", ")),
+        }
     }
 
-    /// `port 443` or `ports 22, 80, 443`.
+    /// `port 443`, `ports 22, 80, 443`, or `UDP port 3478`.
     pub fn ports_text(&self) -> String {
         let ports: Vec<String> = self.ports.iter().map(u32::to_string).collect();
         let noun = if self.ports.len() == 1 {
@@ -56,7 +61,10 @@ impl RuleRow {
         } else {
             "ports"
         };
-        format!("{noun} {}", ports.join(", "))
+        match self.protocol {
+            RuleProtocol::Tcp => format!("{noun} {}", ports.join(", ")),
+            RuleProtocol::Udp => format!("UDP {noun} {}", ports.join(", ")),
+        }
     }
 }
 
@@ -99,8 +107,9 @@ pub struct PolicyDetail {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleInput {
     pub target: String,
-    /// Empty means 22, 80 and 443.
+    /// Empty means 22, 80 and 443 for TCP; UDP rules require explicit ports.
     pub ports: Vec<u32>,
+    pub protocol: RuleProtocol,
 }
 
 /// A check's answer in the CLI's words.
@@ -140,11 +149,16 @@ fn proto_rules(rules: &[RuleInput]) -> Vec<NetworkPolicyRule> {
         .iter()
         .map(|rule| NetworkPolicyRule {
             target: rule.target.clone(),
-            ports: if rule.ports.is_empty() {
+            ports: if rule.ports.is_empty() && rule.protocol == RuleProtocol::Tcp {
                 DEFAULT_ALLOW_PORTS.map(u32::from).to_vec()
             } else {
                 rule.ports.clone()
             },
+            protocol: match rule.protocol {
+                RuleProtocol::Tcp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP,
+                RuleProtocol::Udp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP,
+            }
+            .into(),
             ..Default::default()
         })
         .collect()
@@ -162,6 +176,10 @@ fn policy_row(policy: &NetworkPolicy, usage: Usage) -> PolicyRow {
             .map(|rule| RuleRow {
                 target: rule.target.clone(),
                 ports: rule.ports.clone(),
+                protocol: match rule.protocol.as_known() {
+                    Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP) => RuleProtocol::Udp,
+                    _ => RuleProtocol::Tcp,
+                },
             })
             .collect(),
         saved: policy
@@ -353,10 +371,11 @@ pub enum CheckError {
     Policy,
 }
 
-/// `destination` (`NAME`, `NAME:PORT`, `ADDRESS`, `[V6]:PORT`) judged
-/// against exactly the revision `policy` shows, as `cw policy check` judges it.
+/// `destination` (`NAME`, `NAME:PORT`, `ADDRESS`, `[V6]:PORT`, or
+/// `udp:HOST:PORT`) judged against exactly the revision `policy` shows, as
+/// `cw policy check` judges it.
 pub fn check(policy: &PolicyRow, destination: &str) -> Result<CheckAnswer, CheckError> {
-    let (host, port) = split_destination(destination.trim())?;
+    let (protocol, host, port) = split_destination(destination.trim())?;
     let parsed = CheckDestination::parse(host).map_err(|_| CheckError::Destination)?;
     let rules = policy
         .rules
@@ -369,7 +388,7 @@ pub fn check(policy: &PolicyRow, destination: &str) -> Result<CheckAnswer, Check
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| CheckError::Policy)?;
             let target = AllowTarget::parse(&rule.target).map_err(|_| CheckError::Policy)?;
-            AllowRule::new(target, ports).map_err(|_| CheckError::Policy)
+            AllowRule::with_protocol(target, rule.protocol, ports).map_err(|_| CheckError::Policy)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let compiled = TypedPolicy::new(rules)
@@ -379,13 +398,17 @@ pub fn check(policy: &PolicyRow, destination: &str) -> Result<CheckAnswer, Check
         return Err(CheckError::Policy);
     }
     let answer = compiled
-        .check(&parsed, port)
+        .check_protocol(&parsed, protocol, port)
         .map_err(|_| CheckError::Destination)?;
     let named = matches!(parsed, CheckDestination::Name(_));
+    let prefix = match protocol {
+        RuleProtocol::Tcp => "",
+        RuleProtocol::Udp => "udp:",
+    };
     let shown = match &parsed {
-        CheckDestination::Name(name) => format!("{name}:{port}"),
-        CheckDestination::Address(IpAddr::V6(address)) => format!("[{address}]:{port}"),
-        CheckDestination::Address(address) => format!("{address}:{port}"),
+        CheckDestination::Name(name) => format!("{prefix}{name}:{port}"),
+        CheckDestination::Address(IpAddr::V6(address)) => format!("{prefix}[{address}]:{port}"),
+        CheckDestination::Address(address) => format!("{prefix}{address}:{port}"),
     };
     let detail = match answer.refusal {
         None if named => "when the name answers public addresses".to_owned(),
@@ -413,29 +436,42 @@ pub fn check(policy: &PolicyRow, destination: &str) -> Result<CheckAnswer, Check
     })
 }
 
-/// `host`, `host:port`, `[v6]` or `[v6]:port`; the port defaults to 443.
-fn split_destination(value: &str) -> Result<(&str, u16), CheckError> {
+/// `host`, `host:port`, `[v6]`, `[v6]:port`, or `udp:host:port`.
+/// TCP defaults to port 443; UDP requires an explicit port.
+fn split_destination(value: &str) -> Result<(RuleProtocol, &str, u16), CheckError> {
+    let (protocol, rest) = if let Some(rest) = value.strip_prefix("udp:") {
+        (RuleProtocol::Udp, rest)
+    } else if let Some(rest) = value.strip_prefix("tcp:") {
+        (RuleProtocol::Tcp, rest)
+    } else {
+        (RuleProtocol::Tcp, value)
+    };
     let port = |text: &str| {
         text.parse::<u16>()
             .ok()
             .filter(|port| *port != 0)
             .ok_or(CheckError::Destination)
     };
-    if let Some(rest) = value.strip_prefix('[') {
+    let default_port = || match protocol {
+        RuleProtocol::Tcp => Ok(DEFAULT_CHECK_PORT),
+        RuleProtocol::Udp => Err(CheckError::Destination),
+    };
+    if let Some(rest) = rest.strip_prefix('[') {
         let (host, tail) = rest.split_once(']').ok_or(CheckError::Destination)?;
         return match tail {
-            "" => Ok((host, DEFAULT_CHECK_PORT)),
+            "" => Ok((protocol, host, default_port()?)),
             _ => Ok((
+                protocol,
                 host,
                 port(tail.strip_prefix(':').ok_or(CheckError::Destination)?)?,
             )),
         };
     }
-    match value.rsplit_once(':') {
+    match rest.rsplit_once(':') {
         // A bare IPv6 address has colons and no port.
-        Some(_) if value.parse::<IpAddr>().is_ok() => Ok((value, DEFAULT_CHECK_PORT)),
-        Some((host, text)) => Ok((host, port(text)?)),
-        None => Ok((value, DEFAULT_CHECK_PORT)),
+        Some(_) if rest.parse::<IpAddr>().is_ok() => Ok((protocol, rest, default_port()?)),
+        Some((host, text)) => Ok((protocol, host, port(text)?)),
+        None => Ok((protocol, rest, default_port()?)),
     }
 }
 
@@ -464,6 +500,7 @@ mod tests {
                 .map(|(target, ports)| RuleRow {
                     target: (*target).into(),
                     ports: ports.iter().copied().map(u32::from).collect(),
+                    protocol: RuleProtocol::Tcp,
                 })
                 .collect(),
             saved: String::new(),
@@ -564,5 +601,51 @@ mod tests {
         assert_eq!(list.web.sandboxes, 2);
         assert_eq!(list.web.names, vec!["docs", "web-app"]);
         assert_eq!(list.locked.sandboxes, 1);
+    }
+
+    #[test]
+    fn udp_rules_render_with_protocol_and_verify_digest_in_check() {
+        let typed = TypedPolicy::new([
+            AllowRule::new(AllowTarget::parse("docs.rs").unwrap(), [443]).unwrap(),
+            AllowRule::new_udp(AllowTarget::parse("stun.example.org").unwrap(), [3478]).unwrap(),
+        ])
+        .unwrap();
+        let policy = PolicyRow {
+            id: "id".into(),
+            name: "webrtc".into(),
+            revision: 1,
+            digest: typed.compile().digest().to_hex(),
+            rules: vec![
+                RuleRow {
+                    target: "docs.rs".into(),
+                    ports: vec![443],
+                    protocol: RuleProtocol::Tcp,
+                },
+                RuleRow {
+                    target: "stun.example.org".into(),
+                    ports: vec![3478],
+                    protocol: RuleProtocol::Udp,
+                },
+            ],
+            saved: String::new(),
+            usage: Usage::default(),
+        };
+        assert_eq!(policy.rules[0].summary(), "docs.rs (443)");
+        assert_eq!(policy.rules[1].summary(), "udp:stun.example.org (3478)");
+        assert_eq!(policy.rules[1].ports_text(), "UDP port 3478");
+
+        let allowed = check(&policy, "udp:stun.example.org:3478").unwrap();
+        assert!(allowed.allowed);
+        assert_eq!(allowed.destination, "udp:stun.example.org:3478");
+
+        let wrong_port = check(&policy, "udp:stun.example.org:443").unwrap();
+        assert!(!wrong_port.allowed);
+        assert_eq!(wrong_port.detail, "port not allowed");
+
+        // UDP check requires an explicit port.
+        assert_eq!(
+            check(&policy, "udp:stun.example.org"),
+            Err(CheckError::Destination)
+        );
     }
 }

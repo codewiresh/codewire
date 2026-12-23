@@ -147,6 +147,7 @@ pub(crate) fn rule(target: &str) -> Option<RuleInput> {
     Some(RuleInput {
         target: host,
         ports: vec![port],
+        ..Default::default()
     })
 }
 

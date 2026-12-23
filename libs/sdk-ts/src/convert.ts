@@ -1432,7 +1432,7 @@ export function assertRuntimeConverterCoverage(): void {
     [1, "id"], [2, "org_id"], [3, "name"], [4, "revision"], [5, "current_revision"], [6, "rules"], [7, "digest"], [8, "created_at"], [9, "created_by"],
   ]));
   assertDescriptorCoverage("network policy rule", NetworkPolicyRuleSchema.fields, new Map([
-    [1, "target"], [2, "ports"],
+    [1, "target"], [2, "ports"], [3, "protocol"],
   ]));
   assertDescriptorCoverage("environment network policy", EnvironmentNetworkPolicySchema.fields, new Map([
     [1, "reference"], [2, "name"], [3, "revision"], [4, "digest"], [5, "enforcement"], [6, "enforced_revision"], [7, "enforced_digest"], [8, "enforced_at"], [9, "failure_code"],

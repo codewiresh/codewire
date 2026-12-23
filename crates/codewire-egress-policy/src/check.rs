@@ -15,9 +15,10 @@ use std::net::IpAddr;
 
 use crate::hostname::{canonical_hostname, protected_name};
 use crate::lease::RefusalReason;
+use crate::typed::RuleProtocol;
 use crate::{
-    CompiledPolicy, DecisionReason, EgressRequest, PolicyAction, PolicyError, RouteClass,
-    classify_address,
+    CompiledPolicy, DecisionReason, EgressProtocol, EgressRequest, PolicyAction, PolicyError,
+    RouteClass, classify_address,
 };
 
 /// One destination to check.
@@ -92,13 +93,33 @@ impl CompiledPolicy {
         destination: &CheckDestination,
         port: u16,
     ) -> Result<PolicyCheck, PolicyError> {
+        self.check_protocol(destination, RuleProtocol::Tcp, port)
+    }
+
+    /// What this policy decides for a dial to `destination` on `protocol` and
+    /// `port`. For UDP, policies without any UDP allow rule (including
+    /// built-ins `open`, `web`, and `locked`) refuse with
+    /// [`RefusalReason::UdpNotCarried`] after protected address/name checks.
+    pub fn check_protocol(
+        &self,
+        destination: &CheckDestination,
+        protocol: RuleProtocol,
+        port: u16,
+    ) -> Result<PolicyCheck, PolicyError> {
         let route_class = RouteClass::General;
+        let egress_protocol = protocol.egress_protocol();
         match destination {
             CheckDestination::Address(address) => {
                 if classify_address(*address).is_some() {
                     return Ok(PolicyCheck::refused(RefusalReason::ProtectedAddress));
                 }
-                let request = EgressRequest::tcp(*address, port, None, route_class)?;
+                if egress_protocol == EgressProtocol::Udp && !self.allows_any_udp() {
+                    return Ok(PolicyCheck::refused(RefusalReason::UdpNotCarried));
+                }
+                let request = match protocol {
+                    RuleProtocol::Tcp => EgressRequest::tcp(*address, port, None, route_class)?,
+                    RuleProtocol::Udp => EgressRequest::udp(*address, port, None, route_class)?,
+                };
                 let decision = self.evaluate(&request);
                 if decision.is_allowed() {
                     return Ok(PolicyCheck::allowed(decision.rule_id));
@@ -121,6 +142,9 @@ impl CompiledPolicy {
                 if protected_name(name).is_some() {
                     return Ok(PolicyCheck::refused(RefusalReason::ProtectedAnswersOnly));
                 }
+                if egress_protocol == EgressProtocol::Udp && !self.allows_any_udp() {
+                    return Ok(PolicyCheck::refused(RefusalReason::UdpNotCarried));
+                }
                 let lookup = self.evaluate(&EgressRequest::dns_query(name, route_class)?);
                 if !lookup.is_allowed() {
                     if matches!(
@@ -135,7 +159,8 @@ impl CompiledPolicy {
                             lookup.rule_id,
                         ));
                     }
-                    let dial = self.judge_named_dial(name, port, route_class)?;
+                    let dial =
+                        self.judge_named_dial_protocol(name, egress_protocol, port, route_class)?;
                     if let Some((PolicyAction::Deny, rule_id)) = dial.decided_by {
                         return Ok(PolicyCheck::refused_by_rule(
                             RefusalReason::NameNotAllowed,
@@ -144,7 +169,8 @@ impl CompiledPolicy {
                     }
                     return Ok(PolicyCheck::refused(RefusalReason::NameNotAllowed));
                 }
-                let dial = self.judge_named_dial(name, port, route_class)?;
+                let dial =
+                    self.judge_named_dial_protocol(name, egress_protocol, port, route_class)?;
                 match dial.decided_by {
                     Some((PolicyAction::Allow, rule_id)) => Ok(PolicyCheck {
                         refused_within: dial.refused_within,
@@ -533,5 +559,90 @@ mod tests {
             Some(RefusalReason::AddressNotAllowed)
         );
         assert!(overridden_addr.rule_id.is_some());
+    }
+
+    #[test]
+    fn udp_check_refuses_builtins_and_tcp_only_policies_and_evaluates_opt_in_udp() {
+        for builtin in [
+            BuiltinPolicy::Open,
+            BuiltinPolicy::Web,
+            BuiltinPolicy::Locked,
+        ] {
+            let compiled = builtin.compile();
+            assert_eq!(
+                compiled
+                    .check_protocol(
+                        &CheckDestination::parse("1.1.1.1").unwrap(),
+                        RuleProtocol::Udp,
+                        3478,
+                    )
+                    .unwrap()
+                    .refusal,
+                Some(RefusalReason::UdpNotCarried),
+                "{builtin}"
+            );
+            assert_eq!(
+                compiled
+                    .check_protocol(
+                        &CheckDestination::parse("10.0.0.1").unwrap(),
+                        RuleProtocol::Udp,
+                        3478,
+                    )
+                    .unwrap()
+                    .refusal,
+                Some(RefusalReason::ProtectedAddress),
+                "{builtin}"
+            );
+        }
+
+        let udp_policy = TypedPolicy::new([
+            AllowRule::new_udp(AllowTarget::parse("stun.example.org").unwrap(), [3478]).unwrap(),
+            AllowRule::new_udp(AllowTarget::parse("8.0.0.0/8").unwrap(), [51820]).unwrap(),
+        ])
+        .unwrap()
+        .compile();
+
+        assert!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("stun.example.org").unwrap(),
+                    RuleProtocol::Udp,
+                    3478,
+                )
+                .unwrap()
+                .is_allowed()
+        );
+        assert_eq!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("stun.example.org").unwrap(),
+                    RuleProtocol::Udp,
+                    443,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::PortNotAllowed)
+        );
+        assert!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("8.8.8.8").unwrap(),
+                    RuleProtocol::Udp,
+                    51820,
+                )
+                .unwrap()
+                .is_allowed()
+        );
+        assert_eq!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("169.254.169.254").unwrap(),
+                    RuleProtocol::Udp,
+                    51820,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::ProtectedAddress)
+        );
     }
 }

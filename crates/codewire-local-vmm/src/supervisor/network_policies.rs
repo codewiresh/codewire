@@ -4,7 +4,7 @@
 //! what to change.
 
 use codewire_egress_policy::reference::{PolicyId, PolicyName, PolicyReferenceError};
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule, RuleProtocol};
 use tonic::Status;
 
 use codewire_egress_policy::BuiltinPolicy;
@@ -254,6 +254,25 @@ fn target_from(value: &str) -> Result<AllowTarget, Status> {
     AllowTarget::parse(value).map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
+fn rule_protocol_from_proto(value: i32) -> Result<RuleProtocol, Status> {
+    match v1::NetworkPolicyProtocol::try_from(value) {
+        Ok(v1::NetworkPolicyProtocol::Unspecified | v1::NetworkPolicyProtocol::Tcp) => {
+            Ok(RuleProtocol::Tcp)
+        }
+        Ok(v1::NetworkPolicyProtocol::Udp) => Ok(RuleProtocol::Udp),
+        Err(_) => Err(Status::invalid_argument(
+            "unsupported network policy protocol",
+        )),
+    }
+}
+
+fn rule_protocol_to_proto(protocol: RuleProtocol) -> i32 {
+    match protocol {
+        RuleProtocol::Tcp => v1::NetworkPolicyProtocol::Tcp as i32,
+        RuleProtocol::Udp => v1::NetworkPolicyProtocol::Udp as i32,
+    }
+}
+
 fn rules_from(rules: &[v1::NetworkPolicyRule]) -> Result<Vec<AllowRule>, Status> {
     if rules.len() > MAX_REQUEST_RULES {
         return Err(Status::invalid_argument(format!(
@@ -263,15 +282,21 @@ fn rules_from(rules: &[v1::NetworkPolicyRule]) -> Result<Vec<AllowRule>, Status>
     rules
         .iter()
         .map(|rule| {
+            let protocol = rule_protocol_from_proto(rule.protocol)?;
+            let proto_label = match protocol {
+                RuleProtocol::Tcp => "TCP",
+                RuleProtocol::Udp => "UDP",
+            };
             let ports = rule
                 .ports
                 .iter()
                 .map(|port| {
-                    u16::try_from(*port)
-                        .map_err(|_| Status::invalid_argument(format!("{port} is not a TCP port")))
+                    u16::try_from(*port).map_err(|_| {
+                        Status::invalid_argument(format!("{port} is not a {proto_label} port"))
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            AllowRule::new(target_from(&rule.target)?, ports)
+            AllowRule::with_protocol(target_from(&rule.target)?, protocol, ports)
                 .map_err(|error| Status::invalid_argument(error.to_string()))
         })
         .collect()
@@ -286,15 +311,21 @@ fn deny_rules_from(rules: &[v1::NetworkPolicyRule]) -> Result<Vec<DenyRule>, Sta
     rules
         .iter()
         .map(|rule| {
+            let protocol = rule_protocol_from_proto(rule.protocol)?;
+            let proto_label = match protocol {
+                RuleProtocol::Tcp => "TCP",
+                RuleProtocol::Udp => "UDP",
+            };
             let ports = rule
                 .ports
                 .iter()
                 .map(|port| {
-                    u16::try_from(*port)
-                        .map_err(|_| Status::invalid_argument(format!("{port} is not a TCP port")))
+                    u16::try_from(*port).map_err(|_| {
+                        Status::invalid_argument(format!("{port} is not a {proto_label} port"))
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            DenyRule::new(target_from(&rule.target)?, ports)
+            DenyRule::with_protocol(target_from(&rule.target)?, protocol, ports)
                 .map_err(|error| Status::invalid_argument(error.to_string()))
         })
         .collect()
@@ -313,6 +344,7 @@ pub(super) fn policy_proto(stored: &StoredPolicy) -> v1::NetworkPolicy {
             .map(|rule| v1::NetworkPolicyRule {
                 target: rule.target().to_string(),
                 ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+                protocol: rule_protocol_to_proto(rule.protocol()),
             })
             .collect(),
         deny_rules: stored
@@ -322,6 +354,7 @@ pub(super) fn policy_proto(stored: &StoredPolicy) -> v1::NetworkPolicy {
             .map(|rule| v1::NetworkPolicyRule {
                 target: rule.target().to_string(),
                 ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+                protocol: rule_protocol_to_proto(rule.protocol()),
             })
             .collect(),
         digest: stored.digest.to_hex(),
@@ -362,6 +395,7 @@ mod tests {
         v1::NetworkPolicyRule {
             target: target.to_owned(),
             ports: ports.to_vec(),
+            protocol: v1::NetworkPolicyProtocol::Tcp as i32,
         }
     }
 
@@ -652,5 +686,51 @@ mod tests {
         .unwrap();
         assert_eq!(removed.revision, 3);
         assert!(removed.deny_rules.is_empty());
+    }
+
+    #[test]
+    fn opt_in_udp_rules_round_trip_and_unknown_protocol_is_refused() {
+        let store = NetworkPolicyStore::in_memory().unwrap();
+        let udp_rule = v1::NetworkPolicyRule {
+            target: "STUN.Example.org".to_owned(),
+            ports: vec![5349, 3478],
+            protocol: v1::NetworkPolicyProtocol::Udp as i32,
+        };
+        let created = create(
+            &store,
+            v1::CreateNetworkPolicyRequest {
+                name: "webrtc".to_owned(),
+                from: None,
+                allow: vec![rule("github.com", &[443]), udp_rule],
+            },
+        )
+        .unwrap();
+        assert_eq!(created.revision, 1);
+        assert_eq!(
+            created.rules,
+            [
+                rule("github.com", &[443]),
+                v1::NetworkPolicyRule {
+                    target: "stun.example.org".to_owned(),
+                    ports: vec![3478, 5349],
+                    protocol: v1::NetworkPolicyProtocol::Udp as i32,
+                },
+            ]
+        );
+
+        let bad_proto = create(
+            &store,
+            v1::CreateNetworkPolicyRequest {
+                name: "bad-proto".to_owned(),
+                from: None,
+                allow: vec![v1::NetworkPolicyRule {
+                    target: "stun.example.org".to_owned(),
+                    ports: vec![3478],
+                    protocol: 99,
+                }],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_proto.code(), tonic::Code::InvalidArgument);
     }
 }

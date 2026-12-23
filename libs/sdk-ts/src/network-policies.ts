@@ -2,14 +2,21 @@ import type {
   EnvironmentNetworkPolicy as ProtoEnvironmentNetworkPolicy,
   NetworkPolicy as ProtoNetworkPolicy,
 } from "@codewire/proto-ts/gen/codewire/v1/network_policy_pb";
-import { NetworkPolicyEnforcement } from "@codewire/proto-ts/gen/codewire/v1/network_policy_pb";
+import {
+  NetworkPolicyEnforcement,
+  NetworkPolicyProtocol as ProtoNetworkPolicyProtocol,
+} from "@codewire/proto-ts/gen/codewire/v1/network_policy_pb";
 import type { NetworkPolicyClient } from "./transport.js";
 import { mapConnectError } from "./types.js";
 
-/** One allow rule: an exact name, a `*.` pattern or a public CIDR, and its TCP ports. */
+/** Transport protocol a network policy rule applies to (TCP by default; UDP is opt-in). */
+export type NetworkPolicyProtocol = "tcp" | "udp";
+
+/** One allow rule: an exact name, a `*.` pattern or a public CIDR, its ports, and protocol (default `"tcp"`). */
 export interface NetworkPolicyRule {
   target: string;
   ports: number[];
+  protocol?: NetworkPolicyProtocol;
 }
 
 /** One immutable revision of an organization's network policy (#4000). */
@@ -70,6 +77,24 @@ function selector(value: NetworkPolicySelector) {
     : { selector: { case: "id" as const, value: value.id } };
 }
 
+function toProtoRule(rule: NetworkPolicyRule) {
+  let protocol = ProtoNetworkPolicyProtocol.TCP;
+  if (rule.protocol === "udp") {
+    protocol = ProtoNetworkPolicyProtocol.UDP;
+  } else if (rule.protocol !== undefined && rule.protocol !== "tcp") {
+    throw new Error(`codewire: unknown network policy protocol ${JSON.stringify(rule.protocol)}`);
+  }
+  return {
+    target: rule.target,
+    ports: [...rule.ports],
+    protocol,
+  };
+}
+
+function fromProtoProtocol(protocol: ProtoNetworkPolicyProtocol): NetworkPolicyProtocol {
+  return protocol === ProtoNetworkPolicyProtocol.UDP ? "udp" : "tcp";
+}
+
 function fromPolicy(policy: ProtoNetworkPolicy | undefined): NetworkPolicy {
   if (!policy) throw new Error("network policy response omitted policy");
   return {
@@ -78,7 +103,11 @@ function fromPolicy(policy: ProtoNetworkPolicy | undefined): NetworkPolicy {
     name: policy.name,
     revision: policy.revision,
     current_revision: policy.currentRevision,
-    rules: policy.rules.map((rule) => ({ target: rule.target, ports: [...rule.ports] })),
+    rules: policy.rules.map((rule) => ({
+      target: rule.target,
+      ports: [...rule.ports],
+      protocol: fromProtoProtocol(rule.protocol),
+    })),
     digest: policy.digest,
     created_at: policy.createdAt ? new Date(Number(policy.createdAt.seconds) * 1000) : undefined,
     created_by: policy.createdBy,
@@ -123,7 +152,7 @@ export class NetworkPolicies {
         orgId: resolveOrgId(this.orgId),
         name,
         from: from === undefined ? undefined : selector(from),
-        allow,
+        allow: allow.map(toProtoRule),
       });
       return fromPolicy(response.policy);
     } catch (error) {
@@ -165,7 +194,7 @@ export class NetworkPolicies {
       const response = await this.client.updateNetworkPolicy({
         orgId: resolveOrgId(this.orgId),
         policy: selector(policy),
-        allow: change.allow ?? [],
+        allow: (change.allow ?? []).map(toProtoRule),
         remove: change.remove ?? [],
         expectedRevision: change.expectedRevision ?? 0,
       });

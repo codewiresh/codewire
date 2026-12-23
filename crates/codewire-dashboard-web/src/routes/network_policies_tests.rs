@@ -42,6 +42,7 @@ fn policy(name: &str, rules: &[(&str, &[u32])], usage: Usage) -> PolicyRow {
             .map(|(target, ports)| RuleRow {
                 target: (*target).into(),
                 ports: ports.to_vec(),
+                protocol: codewire_egress_policy::typed::RuleProtocol::Tcp,
             })
             .collect(),
         saved: "4m ago".into(),

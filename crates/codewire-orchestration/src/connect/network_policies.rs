@@ -4,15 +4,16 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
+use codewire_egress_policy::typed::RuleProtocol;
 use codewire_proto::codewire::v1::__buffa::oneof::{network_policy_selector, network_policy_usage};
 use codewire_proto::codewire::v1::{
     CreateNetworkPolicyRequest, CreateNetworkPolicyResponse, DeleteNetworkPolicyRequest,
     DeleteNetworkPolicyResponse, EnvironmentNetworkPolicy, GetNetworkPolicyRequest,
     GetNetworkPolicyResponse, ListNetworkPoliciesRequest, ListNetworkPoliciesResponse,
-    NetworkPolicy, NetworkPolicyEnforcement, NetworkPolicyRule, NetworkPolicySelector,
-    NetworkPolicyService, NetworkPolicyUsage, UpdateEnvironmentNetworkPolicyRequest,
-    UpdateEnvironmentNetworkPolicyResponse, UpdateNetworkPolicyRequest,
-    UpdateNetworkPolicyResponse,
+    NetworkPolicy, NetworkPolicyEnforcement, NetworkPolicyProtocol, NetworkPolicyRule,
+    NetworkPolicySelector, NetworkPolicyService, NetworkPolicyUsage,
+    UpdateEnvironmentNetworkPolicyRequest, UpdateEnvironmentNetworkPolicyResponse,
+    UpdateNetworkPolicyRequest, UpdateNetworkPolicyResponse,
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use codewire_server_core::{AppError, AppResult};
@@ -51,7 +52,7 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
             self.flags.require()?;
             let from = request.from.into_option();
             let from = from.as_ref().map(selector).transpose()?;
-            let allow = rules(&request.allow);
+            let allow = rules(&request.allow)?;
             create_policy(
                 &self.pool,
                 &user,
@@ -119,7 +120,7 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
             self.flags.require()?;
             let policy = request.policy.into_option();
             let policy = required_selector(policy.as_ref())?;
-            let allow = rules(&request.allow);
+            let allow = rules(&request.allow)?;
             let remove: Vec<&str> = request.remove.iter().map(String::as_str).collect();
             let expected = (request.expected_revision != 0).then_some(request.expected_revision);
             update_policy(
@@ -138,12 +139,18 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
         let added = request
             .allow
             .iter()
-            .flat_map(|rule| match rule.ports.as_slice() {
-                [] => vec![rule.target.clone()],
-                ports => ports
-                    .iter()
-                    .map(|port| format!("{}:{port}", rule.target))
-                    .collect(),
+            .flat_map(|rule| {
+                let prefix = match rule.protocol.as_known() {
+                    Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP) => "udp:",
+                    _ => "",
+                };
+                match rule.ports.as_slice() {
+                    [] => vec![format!("{prefix}{}", rule.target)],
+                    ports => ports
+                        .iter()
+                        .map(|port| format!("{prefix}{}:{port}", rule.target))
+                        .collect(),
+                }
             })
             .collect();
         super::audit::record_policy_edited(
@@ -249,12 +256,35 @@ fn no_selector() -> AppError {
     }
 }
 
-fn rules(values: &[NetworkPolicyRule]) -> Vec<RuleInput<'_>> {
+fn proto_rule_protocol(protocol: RuleProtocol) -> NetworkPolicyProtocol {
+    match protocol {
+        RuleProtocol::Tcp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP,
+        RuleProtocol::Udp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP,
+    }
+}
+
+fn parse_rule_protocol(value: buffa::EnumValue<NetworkPolicyProtocol>) -> AppResult<RuleProtocol> {
+    match value.as_known() {
+        Some(
+            NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UNSPECIFIED
+            | NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP,
+        ) => Ok(RuleProtocol::Tcp),
+        Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP) => Ok(RuleProtocol::Udp),
+        None => Err(AppError::BadRequest(
+            "unsupported network policy protocol".into(),
+        )),
+    }
+}
+
+fn rules(values: &[NetworkPolicyRule]) -> AppResult<Vec<RuleInput<'_>>> {
     values
         .iter()
-        .map(|rule| RuleInput {
-            target: &rule.target,
-            ports: &rule.ports,
+        .map(|rule| {
+            Ok(RuleInput {
+                target: &rule.target,
+                ports: &rule.ports,
+                protocol: parse_rule_protocol(rule.protocol)?,
+            })
         })
         .collect()
 }
@@ -277,6 +307,7 @@ fn proto_policy(view: PolicyView) -> NetworkPolicy {
             .map(|rule| NetworkPolicyRule {
                 target: rule.target().to_string(),
                 ports: rule.ports().iter().copied().map(u32::from).collect(),
+                protocol: proto_rule_protocol(rule.protocol()).into(),
                 ..Default::default()
             })
             .collect(),
@@ -567,6 +598,69 @@ mod tests {
                 .enforcement
                 .as_known(),
             Some(Enforcement::NETWORK_POLICY_ENFORCEMENT_NOT_ENFORCED)
+        );
+    }
+
+    #[test]
+    fn proto_rules_default_unspecified_to_tcp_preserve_udp_and_reject_unknown_protocol() {
+        let valid = [
+            NetworkPolicyRule {
+                target: "github.com".into(),
+                ports: vec![443],
+                ..Default::default()
+            },
+            NetworkPolicyRule {
+                target: "stun.example.org".into(),
+                ports: vec![3478],
+                protocol: NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP.into(),
+                ..Default::default()
+            },
+        ];
+        let converted = rules(&valid).unwrap();
+        assert_eq!(converted[0].protocol, RuleProtocol::Tcp);
+        assert_eq!(converted[1].protocol, RuleProtocol::Udp);
+
+        let invalid = [NetworkPolicyRule {
+            target: "stun.example.org".into(),
+            ports: vec![3478],
+            protocol: buffa::EnumValue::Unknown(99),
+            ..Default::default()
+        }];
+        let unknown = rules(&invalid);
+        assert!(unknown.is_err());
+
+        let policy = TypedPolicy::new([
+            codewire_egress_policy::typed::AllowRule::new(
+                codewire_egress_policy::typed::AllowTarget::parse("github.com").unwrap(),
+                [443],
+            )
+            .unwrap(),
+            codewire_egress_policy::typed::AllowRule::new_udp(
+                codewire_egress_policy::typed::AllowTarget::parse("stun.example.org").unwrap(),
+                [3478],
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let digest = policy.compile().digest().to_hex();
+        let wire = proto_policy(PolicyView {
+            id: "id".into(),
+            org_id: "org".into(),
+            name: "webrtc".into(),
+            revision: 1,
+            current_revision: 1,
+            policy,
+            digest,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            created_by: None,
+        });
+        assert_eq!(
+            wire.rules[0].protocol.as_known(),
+            Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP)
+        );
+        assert_eq!(
+            wire.rules[1].protocol.as_known(),
+            Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP)
         );
     }
 }

@@ -213,6 +213,7 @@ export type {
   EnvironmentNetworkPolicy,
   NetworkPolicy,
   NetworkPolicyEnforcementState,
+  NetworkPolicyProtocol,
   NetworkPolicyRule,
   NetworkPolicySelector,
 } from "./network-policies.js";

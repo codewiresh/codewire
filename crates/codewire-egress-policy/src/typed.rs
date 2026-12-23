@@ -1,22 +1,23 @@
-//! The typed rule subset a user policy may contain (#2537, #5456).
+//! The typed rule subset a user policy may contain (#2537, #5456, #6844).
 //!
 //! A user policy is default deny plus allow rules and deny rules. Each rule
 //! selects one exact DNS name, one descendant-domain pattern (every
-//! descendant, never the apex) or one public CIDR, plus a finite set of TCP
-//! ports. Its content is still one version 1 document, in a canonical form
-//! this module writes and reads, so the brokers evaluate it with the same
-//! [`CompiledPolicy`] as any other document and its digest does not depend on
-//! rule order.
+//! descendant, never the apex) or one public CIDR, a transport protocol
+//! (TCP by default, or opt-in UDP), and a finite set of ports. Its content is
+//! still one version 1 document, in a canonical form this module writes and
+//! reads, so the brokers evaluate it with the same [`CompiledPolicy`] as any
+//! other document and its digest does not depend on rule order.
 //!
 //! In that form an allow name rule is two version 1 rules: `<id>.dns` lets the
-//! name resolve and `<id>.tcp` lets its leased addresses be dialed on the
-//! rule's ports. An allow CIDR rule is `<id>.tcp` alone. A deny rule is
-//! `deny-<hash>.tcp` alone, which refuses dials on its ports even on an
-//! intercepted host (SPEC, the interception paragraph). The id is derived from
-//! the target and action. `locked` is the empty set; `open` is outside the
-//! subset.
+//! name resolve and `<id>.tcp` or `<id>.udp` lets its leased addresses be
+//! dialed on the rule's ports (when both TCP and UDP allow the same name,
+//! `<id>.dns` is emitted once). An allow CIDR rule is `<id>.tcp` or `<id>.udp`
+//! alone. A deny rule is `deny-<hash>.tcp` or `deny-<hash>.udp` alone, which
+//! refuses dials on its ports even on an intercepted host (SPEC, the
+//! interception paragraph). The id is derived from the target and action.
+//! `locked` is the empty set; `open` is outside the subset.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -41,7 +42,45 @@ const ALLOW_ID_PREFIX: &str = "allow-";
 const DENY_ID_PREFIX: &str = "deny-";
 const DNS_SUFFIX: &str = ".dns";
 const TCP_SUFFIX: &str = ".tcp";
+const UDP_SUFFIX: &str = ".udp";
 const DNS_PORT: u16 = 53;
+
+/// Transport protocol for a typed policy rule (TCP by default, or opt-in UDP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl RuleProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    pub const fn egress_protocol(self) -> EgressProtocol {
+        match self {
+            Self::Tcp => EgressProtocol::Tcp,
+            Self::Udp => EgressProtocol::Udp,
+        }
+    }
+
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Tcp => TCP_SUFFIX,
+            Self::Udp => UDP_SUFFIX,
+        }
+    }
+}
+
+impl fmt::Display for RuleProtocol {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 /// How a rule's target matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -185,18 +224,39 @@ fn name(value: &str) -> Result<String, TypedPolicyError> {
     Ok(name)
 }
 
-/// One allow rule: a target and the TCP ports it may be dialed on.
+/// One allow rule: a target, transport protocol (TCP by default, or opt-in
+/// UDP), and the ports it may be dialed on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllowRule {
     target: AllowTarget,
+    protocol: RuleProtocol,
     ports: Vec<u16>,
 }
 
 impl AllowRule {
-    /// Ports must be non-zero and distinct, at least one and at most
-    /// [`MAX_ALLOW_RULE_PORTS`].
+    /// Build a TCP allow rule. Ports must be non-zero and distinct, at least
+    /// one and at most [`MAX_ALLOW_RULE_PORTS`].
     pub fn new(
         target: AllowTarget,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, TypedPolicyError> {
+        Self::with_protocol(target, RuleProtocol::Tcp, ports)
+    }
+
+    /// Build an opt-in UDP allow rule. Ports must be non-zero and distinct, at
+    /// least one and at most [`MAX_ALLOW_RULE_PORTS`].
+    pub fn new_udp(
+        target: AllowTarget,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, TypedPolicyError> {
+        Self::with_protocol(target, RuleProtocol::Udp, ports)
+    }
+
+    /// Build an allow rule for `protocol`. Ports must be non-zero and distinct,
+    /// at least one and at most [`MAX_ALLOW_RULE_PORTS`].
+    pub fn with_protocol(
+        target: AllowTarget,
+        protocol: RuleProtocol,
         ports: impl IntoIterator<Item = u16>,
     ) -> Result<Self, TypedPolicyError> {
         let ports: Vec<u16> = ports.into_iter().collect();
@@ -205,7 +265,10 @@ impl AllowRule {
             detail,
         };
         if ports.is_empty() {
-            return Err(invalid("at least one TCP port is required"));
+            return Err(invalid(match protocol {
+                RuleProtocol::Tcp => "at least one TCP port is required",
+                RuleProtocol::Udp => "at least one UDP port is required",
+            }));
         }
         if ports.len() > MAX_ALLOW_RULE_PORTS {
             return Err(invalid("a rule allows at most 32 ports"));
@@ -219,6 +282,7 @@ impl AllowRule {
         }
         Ok(Self {
             target,
+            protocol,
             ports: unique.into_iter().collect(),
         })
     }
@@ -227,66 +291,99 @@ impl AllowRule {
         &self.target
     }
 
+    pub fn protocol(&self) -> RuleProtocol {
+        self.protocol
+    }
+
     /// Ascending and distinct.
     pub fn ports(&self) -> &[u16] {
         &self.ports
     }
 
-    fn rules(&self) -> Vec<PolicyRule> {
+    fn dns_rule(&self) -> Option<PolicyRule> {
+        if !self.target.is_named() {
+            return None;
+        }
+        let id = self.target.rule_id();
+        Some(PolicyRule {
+            id: format!("{id}{DNS_SUFFIX}"),
+            action: PolicyAction::Allow,
+            protocols: vec![EgressProtocol::Dns],
+            ports: vec![DNS_PORT],
+            cidrs: Vec::new(),
+            destinations: vec![self.target.to_string()],
+            route_classes: vec![RouteClass::General],
+        })
+    }
+
+    fn transport_rule(&self) -> PolicyRule {
         let id = self.target.rule_id();
         let (cidrs, destinations) = match &self.target.0 {
             Target::Cidr(network) => (vec![network.to_string()], Vec::new()),
             Target::Name(_) | Target::Descendants(_) => (Vec::new(), vec![self.target.to_string()]),
         };
-        let mut rules = Vec::with_capacity(2);
-        if self.target.is_named() {
-            rules.push(PolicyRule {
-                id: format!("{id}{DNS_SUFFIX}"),
-                action: PolicyAction::Allow,
-                protocols: vec![EgressProtocol::Dns],
-                ports: vec![DNS_PORT],
-                cidrs: Vec::new(),
-                destinations: destinations.clone(),
-                route_classes: vec![RouteClass::General],
-            });
-        }
-        rules.push(PolicyRule {
-            id: format!("{id}{TCP_SUFFIX}"),
+        PolicyRule {
+            id: format!("{id}{}", self.protocol.suffix()),
             action: PolicyAction::Allow,
-            protocols: vec![EgressProtocol::Tcp],
+            protocols: vec![self.protocol.egress_protocol()],
             ports: self.ports.clone(),
             cidrs,
             destinations,
             route_classes: vec![RouteClass::General],
-        });
-        rules
+        }
     }
 }
 
-/// One deny rule: a target and the TCP ports it is explicitly refused on,
-/// even when the host is intercepted or matched by an allow rule (#5456).
+/// One deny rule: a target, transport protocol (TCP by default, or UDP), and
+/// the ports it is explicitly refused on, even when the host is intercepted or
+/// matched by an allow rule (#5456).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DenyRule {
     target: AllowTarget,
+    protocol: RuleProtocol,
     ports: Vec<u16>,
 }
 
 impl DenyRule {
-    /// Ports must be non-zero and distinct, at least one and at most
-    /// [`MAX_ALLOW_RULE_PORTS`].
+    /// Build a TCP deny rule. Ports must be non-zero and distinct, at least
+    /// one and at most [`MAX_ALLOW_RULE_PORTS`].
     pub fn new(
         target: AllowTarget,
         ports: impl IntoIterator<Item = u16>,
     ) -> Result<Self, TypedPolicyError> {
-        let rule = AllowRule::new(target, ports)?;
+        Self::with_protocol(target, RuleProtocol::Tcp, ports)
+    }
+
+    /// Build a UDP deny rule. Ports must be non-zero and distinct, at least
+    /// one and at most [`MAX_ALLOW_RULE_PORTS`].
+    pub fn new_udp(
+        target: AllowTarget,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, TypedPolicyError> {
+        Self::with_protocol(target, RuleProtocol::Udp, ports)
+    }
+
+    /// Build a deny rule for `protocol`. Ports must be non-zero and distinct,
+    /// at least one and at most [`MAX_ALLOW_RULE_PORTS`].
+    pub fn with_protocol(
+        target: AllowTarget,
+        protocol: RuleProtocol,
+        ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, TypedPolicyError> {
+        let rule = AllowRule::with_protocol(target, protocol, ports)?;
         Ok(Self {
             target: rule.target,
+            protocol: rule.protocol,
             ports: rule.ports,
         })
     }
 
     pub fn target(&self) -> &AllowTarget {
         &self.target
+    }
+
+    pub fn protocol(&self) -> RuleProtocol {
+        self.protocol
     }
 
     /// Ascending and distinct.
@@ -301,9 +398,9 @@ impl DenyRule {
             Target::Name(_) | Target::Descendants(_) => (Vec::new(), vec![self.target.to_string()]),
         };
         PolicyRule {
-            id: format!("{id}{TCP_SUFFIX}"),
+            id: format!("{id}{}", self.protocol.suffix()),
             action: PolicyAction::Deny,
-            protocols: vec![EgressProtocol::Tcp],
+            protocols: vec![self.protocol.egress_protocol()],
             ports: self.ports.clone(),
             cidrs,
             destinations,
@@ -342,36 +439,51 @@ impl TypedPolicy {
         rules.sort();
         if let Some(pair) = rules
             .windows(2)
-            .find(|pair| pair[0].target == pair[1].target)
+            .find(|pair| pair[0].target == pair[1].target && pair[0].protocol == pair[1].protocol)
         {
-            return Err(TypedPolicyError::DuplicateTarget(
-                pair[0].target.to_string(),
-            ));
+            let name = match pair[0].protocol {
+                RuleProtocol::Tcp => pair[0].target.to_string(),
+                RuleProtocol::Udp => format!("udp:{}", pair[0].target),
+            };
+            return Err(TypedPolicyError::DuplicateTarget(name));
         }
         deny_rules.sort();
         if let Some(pair) = deny_rules
             .windows(2)
-            .find(|pair| pair[0].target == pair[1].target)
+            .find(|pair| pair[0].target == pair[1].target && pair[0].protocol == pair[1].protocol)
         {
-            return Err(TypedPolicyError::DuplicateTarget(
-                pair[0].target.to_string(),
-            ));
+            let name = match pair[0].protocol {
+                RuleProtocol::Tcp => pair[0].target.to_string(),
+                RuleProtocol::Udp => format!("udp:{}", pair[0].target),
+            };
+            return Err(TypedPolicyError::DuplicateTarget(name));
         }
-        let mut ids = BTreeSet::new();
-        if let Some(rule) = rules.iter().find(|rule| !ids.insert(rule.target.rule_id())) {
-            return Err(TypedPolicyError::InvalidRule {
-                target: rule.target.to_string(),
-                detail: "its rule id collides with another rule's",
-            });
+        let mut ids: BTreeMap<String, &AllowTarget> = BTreeMap::new();
+        for rule in &rules {
+            let id = rule.target.rule_id();
+            if let Some(existing) = ids.get(&id) {
+                if **existing != rule.target {
+                    return Err(TypedPolicyError::InvalidRule {
+                        target: rule.target.to_string(),
+                        detail: "its rule id collides with another rule's",
+                    });
+                }
+            } else {
+                ids.insert(id, &rule.target);
+            }
         }
-        if let Some(rule) = deny_rules
-            .iter()
-            .find(|rule| !ids.insert(rule.target.deny_rule_id()))
-        {
-            return Err(TypedPolicyError::InvalidRule {
-                target: rule.target.to_string(),
-                detail: "its rule id collides with another rule's",
-            });
+        for rule in &deny_rules {
+            let id = rule.target.deny_rule_id();
+            if let Some(existing) = ids.get(&id) {
+                if **existing != rule.target {
+                    return Err(TypedPolicyError::InvalidRule {
+                        target: rule.target.to_string(),
+                        detail: "its rule id collides with another rule's",
+                    });
+                }
+            } else {
+                ids.insert(id, &rule.target);
+            }
         }
         Ok(Self { rules, deny_rules })
     }
@@ -391,12 +503,21 @@ impl TypedPolicy {
                 rule_id: rule.id.clone(),
                 detail,
             };
-            if !rule.id.ends_with(TCP_SUFFIX) {
-                return Err(unsupported("its id is not a .dns or .tcp allow rule id"));
-            }
-            if rule.protocols != [EgressProtocol::Tcp] {
-                return Err(unsupported("a .tcp rule allows TCP only"));
-            }
+            let protocol = if rule.id.ends_with(TCP_SUFFIX) {
+                if rule.protocols != [EgressProtocol::Tcp] {
+                    return Err(unsupported("a .tcp rule allows TCP only"));
+                }
+                RuleProtocol::Tcp
+            } else if rule.id.ends_with(UDP_SUFFIX) {
+                if rule.protocols != [EgressProtocol::Udp] {
+                    return Err(unsupported("a .udp rule allows UDP only"));
+                }
+                RuleProtocol::Udp
+            } else {
+                return Err(unsupported(
+                    "its id is not a .dns, .tcp or .udp allow rule id",
+                ));
+            };
             if rule.route_classes != [RouteClass::General] {
                 return Err(unsupported("only the general route class is supported"));
             }
@@ -415,12 +536,13 @@ impl TypedPolicy {
             })?;
             match rule.action {
                 PolicyAction::Allow => {
-                    rules.push(AllowRule::new(target, rule.ports.iter().copied()).map_err(
-                        |error| TypedPolicyError::UnsupportedRule {
-                            rule_id: rule.id.clone(),
-                            detail: error.detail(),
-                        },
-                    )?);
+                    rules.push(
+                        AllowRule::with_protocol(target, protocol, rule.ports.iter().copied())
+                            .map_err(|error| TypedPolicyError::UnsupportedRule {
+                                rule_id: rule.id.clone(),
+                                detail: error.detail(),
+                            })?,
+                    );
                 }
                 PolicyAction::Deny => {
                     if !rule.id.starts_with(DENY_ID_PREFIX) {
@@ -428,12 +550,13 @@ impl TypedPolicy {
                             "it is not in the canonical form of its allow rule",
                         ));
                     }
-                    deny_rules.push(DenyRule::new(target, rule.ports.iter().copied()).map_err(
-                        |error| TypedPolicyError::UnsupportedRule {
-                            rule_id: rule.id.clone(),
-                            detail: error.detail(),
-                        },
-                    )?);
+                    deny_rules.push(
+                        DenyRule::with_protocol(target, protocol, rule.ports.iter().copied())
+                            .map_err(|error| TypedPolicyError::UnsupportedRule {
+                                rule_id: rule.id.clone(),
+                                detail: error.detail(),
+                            })?,
+                    );
                 }
             }
         }
@@ -469,9 +592,17 @@ impl TypedPolicy {
 
     /// The allow rule a version 1 rule id from a decision belongs to.
     pub fn rule_for_id(&self, rule_id: &str) -> Option<&AllowRule> {
-        let prefix = rule_id
-            .strip_suffix(DNS_SUFFIX)
-            .or_else(|| rule_id.strip_suffix(TCP_SUFFIX))?;
+        if let Some(prefix) = rule_id.strip_suffix(TCP_SUFFIX) {
+            return self.rules.iter().find(|rule| {
+                rule.protocol == RuleProtocol::Tcp && rule.target.rule_id() == prefix
+            });
+        }
+        if let Some(prefix) = rule_id.strip_suffix(UDP_SUFFIX) {
+            return self.rules.iter().find(|rule| {
+                rule.protocol == RuleProtocol::Udp && rule.target.rule_id() == prefix
+            });
+        }
+        let prefix = rule_id.strip_suffix(DNS_SUFFIX)?;
         self.rules
             .iter()
             .find(|rule| rule.target.rule_id() == prefix)
@@ -479,20 +610,30 @@ impl TypedPolicy {
 
     /// The deny rule a version 1 rule id from a decision belongs to.
     pub fn deny_rule_for_id(&self, rule_id: &str) -> Option<&DenyRule> {
-        let prefix = rule_id.strip_suffix(TCP_SUFFIX)?;
+        let (prefix, protocol) = if let Some(prefix) = rule_id.strip_suffix(TCP_SUFFIX) {
+            (prefix, RuleProtocol::Tcp)
+        } else {
+            (rule_id.strip_suffix(UDP_SUFFIX)?, RuleProtocol::Udp)
+        };
         self.deny_rules
             .iter()
-            .find(|rule| rule.target.deny_rule_id() == prefix)
+            .find(|rule| rule.protocol == protocol && rule.target.deny_rule_id() == prefix)
     }
 
     /// The canonical version 1 document, rules ascending by id.
     pub fn to_document(&self) -> PolicyDocument {
-        let mut rules: Vec<PolicyRule> = self
-            .rules
-            .iter()
-            .flat_map(AllowRule::rules)
-            .chain(self.deny_rules.iter().map(DenyRule::rule))
-            .collect();
+        let mut dns_emitted = BTreeSet::new();
+        let mut rules: Vec<PolicyRule> =
+            Vec::with_capacity(self.rules.len() * 2 + self.deny_rules.len());
+        for rule in &self.rules {
+            if let Some(dns) = rule.dns_rule()
+                && dns_emitted.insert(dns.id.clone())
+            {
+                rules.push(dns);
+            }
+            rules.push(rule.transport_rule());
+        }
+        rules.extend(self.deny_rules.iter().map(DenyRule::rule));
         rules.sort_by(|left, right| left.id.cmp(&right.id));
         PolicyDocument {
             version: POLICY_SCHEMA_VERSION,
@@ -506,8 +647,8 @@ impl TypedPolicy {
         CompiledPolicy::compile(self.to_document())
             .expect("a typed egress policy always compiles within the library ceilings")
     }
-    /// These rules plus `rules`. A target already allowed gains the new
-    /// ports. Every store makes its revisions with this, so the same edits
+    /// These rules plus `rules`. A target+protocol already allowed gains the
+    /// new ports. Every store makes its revisions with this, so the same edits
     /// give the same document and digest wherever they are stored.
     pub fn with_rules(
         &self,
@@ -515,10 +656,9 @@ impl TypedPolicy {
     ) -> Result<Self, TypedPolicyError> {
         let mut merged: Vec<AllowRule> = self.rules.clone();
         for rule in rules {
-            match merged
-                .iter_mut()
-                .find(|existing| existing.target == rule.target)
-            {
+            match merged.iter_mut().find(|existing| {
+                existing.target == rule.target && existing.protocol == rule.protocol
+            }) {
                 Some(existing) => {
                     let ports = existing
                         .ports
@@ -526,7 +666,11 @@ impl TypedPolicy {
                         .chain(rule.ports())
                         .copied()
                         .collect::<BTreeSet<_>>();
-                    *existing = AllowRule::new(existing.target.clone(), ports)?;
+                    *existing = AllowRule::with_protocol(
+                        existing.target.clone(),
+                        existing.protocol,
+                        ports,
+                    )?;
                 }
                 None => merged.push(rule),
             }
@@ -534,18 +678,17 @@ impl TypedPolicy {
         Self::new_with_denies(merged, self.deny_rules.clone())
     }
 
-    /// These rules plus `deny_rules`. A target already denied gains the new
-    /// ports.
+    /// These rules plus `deny_rules`. A target+protocol already denied gains
+    /// the new ports.
     pub fn with_deny_rules(
         &self,
         deny_rules: impl IntoIterator<Item = DenyRule>,
     ) -> Result<Self, TypedPolicyError> {
         let mut merged: Vec<DenyRule> = self.deny_rules.clone();
         for rule in deny_rules {
-            match merged
-                .iter_mut()
-                .find(|existing| existing.target == rule.target)
-            {
+            match merged.iter_mut().find(|existing| {
+                existing.target == rule.target && existing.protocol == rule.protocol
+            }) {
                 Some(existing) => {
                     let ports = existing
                         .ports
@@ -553,7 +696,8 @@ impl TypedPolicy {
                         .chain(rule.ports())
                         .copied()
                         .collect::<BTreeSet<_>>();
-                    *existing = DenyRule::new(existing.target.clone(), ports)?;
+                    *existing =
+                        DenyRule::with_protocol(existing.target.clone(), existing.protocol, ports)?;
                 }
                 None => merged.push(rule),
             }
@@ -945,7 +1089,7 @@ mod tests {
         );
         assert_eq!(
             mutate(&|document| document.rules[tcp_index].id = "custom".into()),
-            "egress policy rule custom is outside the supported subset: its id is not a .dns or .tcp allow rule id"
+            "egress policy rule custom is outside the supported subset: its id is not a .dns, .tcp or .udp allow rule id"
         );
         assert_eq!(
             mutate(&|document| {
@@ -1061,6 +1205,61 @@ mod tests {
             removed
                 .without_targets(&[target("api.anthropic.com")])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn opt_in_udp_rules_round_trip_share_dns_and_compile_to_udp_admission() {
+        let policy = TypedPolicy::new([
+            rule("stun.example.org", &[443]),
+            AllowRule::new_udp(target("stun.example.org"), [3478, 5349]).unwrap(),
+            AllowRule::new_udp(target("*.webrtc.example.org"), [3478]).unwrap(),
+            AllowRule::new_udp(target("8.0.0.0/8"), [51820]).unwrap(),
+        ])
+        .unwrap();
+        let document = policy.to_document();
+        // stun.example.org shares one .dns rule across its .tcp and .udp rules;
+        // *.webrtc.example.org has .dns + .udp; 8.0.0.0/8 has .udp alone.
+        assert_eq!(document.rules.len(), 6);
+        assert_eq!(TypedPolicy::from_document(&document).unwrap(), policy);
+
+        let compiled = policy.compile();
+        assert!(compiled.allows_any_udp());
+        assert!(!sample().compile().allows_any_udp());
+
+        let leased: IpAddr = "93.184.216.34".parse().unwrap();
+        let udp = |address, port, name: Option<&str>| {
+            compiled
+                .evaluate(&EgressRequest::udp(address, port, name, RouteClass::General).unwrap())
+        };
+        assert!(udp(leased, 3478, Some("stun.example.org")).is_allowed());
+        assert!(!udp(leased, 443, Some("stun.example.org")).is_allowed());
+        assert!(udp(leased, 3478, Some("turn.webrtc.example.org")).is_allowed());
+        assert!(udp(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 51820, None).is_allowed());
+        assert!(!udp(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 3478, None).is_allowed());
+
+        // Merging adds UDP ports without colliding with TCP rule for the same target.
+        let merged = policy
+            .with_rules([AllowRule::new_udp(target("stun.example.org"), [19302]).unwrap()])
+            .unwrap();
+        let udp_rule = merged
+            .rules()
+            .iter()
+            .find(|r| {
+                r.target().to_string() == "stun.example.org" && r.protocol() == RuleProtocol::Udp
+            })
+            .unwrap();
+        assert_eq!(udp_rule.ports(), [3478, 5349, 19302]);
+
+        // Removing a target removes both TCP and UDP rules for that target.
+        let removed = merged
+            .without_targets(&[target("stun.example.org")])
+            .unwrap();
+        assert!(
+            !removed
+                .rules()
+                .iter()
+                .any(|r| r.target().to_string() == "stun.example.org")
         );
     }
 }

@@ -401,6 +401,7 @@ pub(super) async fn create(
         vec![RuleInput {
             target: form.target.clone(),
             ports,
+            ..Default::default()
         }]
     };
     let from = (!form.from.is_empty()).then_some(form.from.as_str());
@@ -655,7 +656,14 @@ async fn change(
         }
     };
     let (allow, remove) = if adding {
-        (vec![RuleInput { target, ports }], Vec::new())
+        (
+            vec![RuleInput {
+                target,
+                ports,
+                ..Default::default()
+            }],
+            Vec::new(),
+        )
     } else {
         (Vec::new(), vec![target])
     };

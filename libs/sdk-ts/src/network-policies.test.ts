@@ -40,14 +40,24 @@ export async function runNetworkPolicyTests(): Promise<void> {
   });
 
   const listed = await cw.networkPolicies.list();
-  assert.deepEqual(listed[0].rules, [{ target: "github.com", ports: [22, 443] }]);
+  assert.deepEqual(listed[0].rules, [{ target: "github.com", ports: [22, 443], protocol: "tcp" }]);
   assert.equal(listed[0].current_revision, 2);
   assert.equal(listed[0].created_at?.toISOString(), "2026-11-11T18:00:00.000Z");
   assert.equal(calls[0].body.orgId, "org-one");
 
-  await cw.networkPolicies.create("web", [{ target: "github.com", ports: [443] }], "base");
+  await cw.networkPolicies.create(
+    "web",
+    [
+      { target: "github.com", ports: [443] },
+      { target: "stun.example.org", ports: [3478], protocol: "udp" },
+    ],
+    "base",
+  );
   assert.deepEqual(calls.at(-1)!.body.from, { name: "base" });
-  assert.deepEqual(calls.at(-1)!.body.allow, [{ target: "github.com", ports: [443] }]);
+  assert.deepEqual(calls.at(-1)!.body.allow, [
+    { target: "github.com", ports: [443], protocol: "NETWORK_POLICY_PROTOCOL_TCP" },
+    { target: "stun.example.org", ports: [3478], protocol: "NETWORK_POLICY_PROTOCOL_UDP" },
+  ]);
 
   await cw.networkPolicies.get({ id: policy.id }, 1);
   assert.deepEqual(calls.at(-1)!.body.policy, { id: policy.id });

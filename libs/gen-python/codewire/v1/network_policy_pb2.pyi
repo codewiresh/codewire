@@ -8,6 +8,12 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class NetworkPolicyProtocol(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    NETWORK_POLICY_PROTOCOL_UNSPECIFIED: _ClassVar[NetworkPolicyProtocol]
+    NETWORK_POLICY_PROTOCOL_TCP: _ClassVar[NetworkPolicyProtocol]
+    NETWORK_POLICY_PROTOCOL_UDP: _ClassVar[NetworkPolicyProtocol]
+
 class NetworkPolicyEnforcement(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     NETWORK_POLICY_ENFORCEMENT_UNSPECIFIED: _ClassVar[NetworkPolicyEnforcement]
@@ -16,6 +22,9 @@ class NetworkPolicyEnforcement(int, metaclass=_enum_type_wrapper.EnumTypeWrapper
     NETWORK_POLICY_ENFORCEMENT_ENFORCING: _ClassVar[NetworkPolicyEnforcement]
     NETWORK_POLICY_ENFORCEMENT_FAILED_CLOSED: _ClassVar[NetworkPolicyEnforcement]
     NETWORK_POLICY_ENFORCEMENT_UNCONFIRMED: _ClassVar[NetworkPolicyEnforcement]
+NETWORK_POLICY_PROTOCOL_UNSPECIFIED: NetworkPolicyProtocol
+NETWORK_POLICY_PROTOCOL_TCP: NetworkPolicyProtocol
+NETWORK_POLICY_PROTOCOL_UDP: NetworkPolicyProtocol
 NETWORK_POLICY_ENFORCEMENT_UNSPECIFIED: NetworkPolicyEnforcement
 NETWORK_POLICY_ENFORCEMENT_NOT_ENFORCED: NetworkPolicyEnforcement
 NETWORK_POLICY_ENFORCEMENT_ENFORCED: NetworkPolicyEnforcement
@@ -32,12 +41,14 @@ class NetworkPolicySelector(_message.Message):
     def __init__(self, name: _Optional[str] = ..., id: _Optional[str] = ...) -> None: ...
 
 class NetworkPolicyRule(_message.Message):
-    __slots__ = ("target", "ports")
+    __slots__ = ("target", "ports", "protocol")
     TARGET_FIELD_NUMBER: _ClassVar[int]
     PORTS_FIELD_NUMBER: _ClassVar[int]
+    PROTOCOL_FIELD_NUMBER: _ClassVar[int]
     target: str
     ports: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, target: _Optional[str] = ..., ports: _Optional[_Iterable[int]] = ...) -> None: ...
+    protocol: NetworkPolicyProtocol
+    def __init__(self, target: _Optional[str] = ..., ports: _Optional[_Iterable[int]] = ..., protocol: _Optional[_Union[NetworkPolicyProtocol, str]] = ...) -> None: ...
 
 class NetworkPolicy(_message.Message):
     __slots__ = ("id", "org_id", "name", "revision", "current_revision", "rules", "digest", "created_at", "created_by")

@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 use codewire_egress_policy::check::{CheckDestination, PolicyCheck};
 use codewire_egress_policy::lease::RefusalReason;
 use codewire_egress_policy::reference::{PolicyReference, PolicyStore};
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule, TypedPolicy};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, DenyRule, RuleProtocol, TypedPolicy};
 use codewire_egress_policy::{BuiltinPolicy, CompiledPolicy, is_reserved_policy_name};
 
 use super::*;
@@ -98,7 +98,7 @@ pub(crate) struct PolicyArgs {
 pub(crate) enum PolicyCommand {
     #[command(
         about = "Create a network policy from `locked` or another policy",
-        after_help = "Examples:\n  cw policy --local create work --allow github.com,'*.npmjs.org'\n  cw policy --local create work-plus --from work --allow extra.example.org:443\n\nA target is a DNS name, a `*.` pattern for every name under a domain, or a public CIDR, with an optional :PORT (repeat the target for more ports). Without a port it allows 22, 80 and 443."
+        after_help = "Examples:\n  cw policy --local create work --allow github.com,'*.npmjs.org'\n  cw policy --local create work-plus --from work --allow extra.example.org:443\n  cw policy --local create webrtc --allow udp:stun.example.org:3478\n\nA target is a DNS name, a `*.` pattern for every name under a domain, or a public CIDR, with an optional :PORT (repeat the target for more ports). Without a port, TCP rules allow 22, 80 and 443. Prefix `udp:` with an explicit :PORT to opt into outbound UDP (UDP 443 to credential-intercepted hosts is always refused at runtime)."
     )]
     Create(PolicyCreateArgs),
     #[command(visible_alias = "ls", about = "List network policies and their rules")]
@@ -507,77 +507,124 @@ fn require_local(store: Option<PolicyStore>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `[tcp:|udp:]TARGET[:PORT]`. An IPv6 range with a port is written
+/// `[RANGE]:PORT` (or `udp:[RANGE]:PORT`).
+fn split_target_protocol_and_port(
+    value: &str,
+) -> anyhow::Result<(RuleProtocol, &str, Option<u16>)> {
+    let value = value.trim();
+    let (protocol, rest) = if let Some(rest) = value.strip_prefix("udp:") {
+        (RuleProtocol::Udp, rest)
+    } else if let Some(rest) = value.strip_prefix("tcp:") {
+        (RuleProtocol::Tcp, rest)
+    } else {
+        (RuleProtocol::Tcp, value)
+    };
+    let (target, port) = split_port_for(value, rest, protocol)?;
+    Ok((protocol, target, port))
+}
+
 /// `TARGET[:PORT]`. An IPv6 range with a port is written `[RANGE]:PORT`.
 fn split_port(value: &str) -> anyhow::Result<(&str, Option<u16>)> {
-    let value = value.trim();
+    split_port_for(value, value.trim(), RuleProtocol::Tcp)
+}
+
+fn split_port_for<'a>(
+    original: &str,
+    value: &'a str,
+    protocol: RuleProtocol,
+) -> anyhow::Result<(&'a str, Option<u16>)> {
     if let Some(rest) = value.strip_prefix('[') {
         let (target, tail) = rest.split_once(']').ok_or_else(|| {
-            anyhow::anyhow!("the destination {value}: a `[` needs its closing `]`")
+            anyhow::anyhow!("the destination {original}: a `[` needs its closing `]`")
         })?;
         return match tail {
             "" => Ok((target, None)),
             _ => {
                 let port = tail.strip_prefix(':').ok_or_else(|| {
-                    anyhow::anyhow!("the destination {value}: write `[RANGE]:PORT`")
+                    anyhow::anyhow!("the destination {original}: write `[RANGE]:PORT`")
                 })?;
-                Ok((target, Some(parse_port(value, port)?)))
+                Ok((target, Some(parse_port(original, port, protocol)?)))
             }
         };
     }
     match value.rsplit_once(':') {
         // A bare IPv6 address or range has colons of its own.
         Some((target, port)) if !target.contains(':') => {
-            Ok((target, Some(parse_port(value, port)?)))
+            Ok((target, Some(parse_port(original, port, protocol)?)))
         }
         _ => Ok((value, None)),
     }
 }
 
-fn parse_port(value: &str, port: &str) -> anyhow::Result<u16> {
+fn parse_port(value: &str, port: &str, protocol: RuleProtocol) -> anyhow::Result<u16> {
+    let proto_label = match protocol {
+        RuleProtocol::Tcp => "TCP",
+        RuleProtocol::Udp => "UDP",
+    };
     match port.parse::<u16>() {
         Ok(port) if port != 0 => Ok(port),
-        _ => anyhow::bail!("the destination {value}: {port} is not a TCP port from 1 to 65535"),
+        _ => anyhow::bail!(
+            "the destination {value}: {port} is not a {proto_label} port from 1 to 65535"
+        ),
     }
 }
 
-/// Group `TARGET[:PORT]` items into one rule per target. A target given
-/// without any port gets the default ports.
+/// Group `[tcp:|udp:]TARGET[:PORT]` items into one rule per target and
+/// protocol. A TCP target given without any port gets the default ports; a UDP
+/// target requires an explicit port.
 fn rules_from(items: &[String]) -> anyhow::Result<Vec<AllowRule>> {
-    let mut ports: BTreeMap<AllowTarget, Vec<u16>> = BTreeMap::new();
+    let mut ports: BTreeMap<(AllowTarget, RuleProtocol), Vec<u16>> = BTreeMap::new();
     for item in items.iter().filter(|item| !item.trim().is_empty()) {
-        let (target, port) = split_port(item)?;
+        let (protocol, target, port) = split_target_protocol_and_port(item)?;
         let target = AllowTarget::parse(target).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let entry = ports.entry(target).or_default();
-        match port {
-            Some(port) => entry.push(port),
-            None => entry.extend(DEFAULT_PORTS),
+        let entry = ports.entry((target, protocol)).or_default();
+        match (protocol, port) {
+            (_, Some(port)) => entry.push(port),
+            (RuleProtocol::Tcp, None) => entry.extend(DEFAULT_PORTS),
+            (RuleProtocol::Udp, None) => anyhow::bail!(
+                "the destination {item}: UDP rules require an explicit port, as in udp:TARGET:PORT"
+            ),
         }
     }
     ports
         .into_iter()
-        .map(|(target, mut ports)| {
+        .map(|((target, protocol), mut ports)| {
             ports.sort_unstable();
             ports.dedup();
-            AllowRule::new(target, ports).map_err(|error| anyhow::anyhow!("{error}"))
-        })
-        .collect()
-}
-
-/// Group `TARGET[:PORT]` items into one deny rule per target. A target given
-/// without any port gets the default ports.
-fn deny_rules_from(items: &[String]) -> anyhow::Result<Vec<DenyRule>> {
-    rules_from(items)?
-        .into_iter()
-        .map(|rule| {
-            DenyRule::new(rule.target().clone(), rule.ports().iter().copied())
+            AllowRule::with_protocol(target, protocol, ports)
                 .map_err(|error| anyhow::anyhow!("{error}"))
         })
         .collect()
 }
 
-/// `rm` drops a target's whole rule, so it takes no port.
+/// Group `[tcp:|udp:]TARGET[:PORT]` items into one deny rule per target and
+/// protocol. A TCP target given without any port gets the default ports; a UDP
+/// target requires an explicit port.
+fn deny_rules_from(items: &[String]) -> anyhow::Result<Vec<DenyRule>> {
+    rules_from(items)?
+        .into_iter()
+        .map(|rule| {
+            DenyRule::with_protocol(
+                rule.target().clone(),
+                rule.protocol(),
+                rule.ports().iter().copied(),
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .collect()
+}
+
+/// `rm` drops a target's whole rule (TCP and UDP, allow and deny), so it takes
+/// no protocol prefix or port.
 fn removal_target(value: &str) -> anyhow::Result<String> {
-    let (target, port) = split_port(value)?;
+    let trimmed = value.trim();
+    if trimmed.starts_with("udp:") || trimmed.starts_with("tcp:") {
+        anyhow::bail!(
+            "the destination {value}: `rm` removes all rules for a destination; name it without a protocol or port"
+        );
+    }
+    let (target, port) = split_port(trimmed)?;
     anyhow::ensure!(
         port.is_none(),
         "the destination {value}: `rm` removes a destination's whole rule; name it without a port"
@@ -588,10 +635,29 @@ fn removal_target(value: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_protocol_to_proto(protocol: RuleProtocol) -> i32 {
+    use codewire_local_vmm::control::v1::NetworkPolicyProtocol;
+    match protocol {
+        RuleProtocol::Tcp => NetworkPolicyProtocol::Tcp as i32,
+        RuleProtocol::Udp => NetworkPolicyProtocol::Udp as i32,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_protocol_from_proto(value: i32) -> RuleProtocol {
+    use codewire_local_vmm::control::v1::NetworkPolicyProtocol;
+    match NetworkPolicyProtocol::try_from(value) {
+        Ok(NetworkPolicyProtocol::Udp) => RuleProtocol::Udp,
+        _ => RuleProtocol::Tcp,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rule_proto(rule: AllowRule) -> codewire_local_vmm::control::v1::NetworkPolicyRule {
     codewire_local_vmm::control::v1::NetworkPolicyRule {
         target: rule.target().to_string(),
         ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+        protocol: local_protocol_to_proto(rule.protocol()),
     }
 }
 
@@ -600,6 +666,7 @@ fn deny_rule_proto(rule: DenyRule) -> codewire_local_vmm::control::v1::NetworkPo
     codewire_local_vmm::control::v1::NetworkPolicyRule {
         target: rule.target().to_string(),
         ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+        protocol: local_protocol_to_proto(rule.protocol()),
     }
 }
 
@@ -611,8 +678,8 @@ trait ShownPolicy {
     fn reference(&self) -> String;
     fn revision(&self) -> u32;
     fn digest(&self) -> &str;
-    fn rules(&self) -> Vec<(&str, &[u32])>;
-    fn deny_rules(&self) -> Vec<(&str, &[u32])> {
+    fn rules(&self) -> Vec<(&str, RuleProtocol, &[u32])>;
+    fn deny_rules(&self) -> Vec<(&str, RuleProtocol, &[u32])> {
         Vec::new()
     }
     fn json(&self) -> serde_json::Value;
@@ -640,17 +707,29 @@ impl ShownPolicy for codewire_local_vmm::control::v1::NetworkPolicy {
         &self.digest
     }
 
-    fn rules(&self) -> Vec<(&str, &[u32])> {
+    fn rules(&self) -> Vec<(&str, RuleProtocol, &[u32])> {
         self.rules
             .iter()
-            .map(|rule| (rule.target.as_str(), rule.ports.as_slice()))
+            .map(|rule| {
+                (
+                    rule.target.as_str(),
+                    local_protocol_from_proto(rule.protocol),
+                    rule.ports.as_slice(),
+                )
+            })
             .collect()
     }
 
-    fn deny_rules(&self) -> Vec<(&str, &[u32])> {
+    fn deny_rules(&self) -> Vec<(&str, RuleProtocol, &[u32])> {
         self.deny_rules
             .iter()
-            .map(|rule| (rule.target.as_str(), rule.ports.as_slice()))
+            .map(|rule| {
+                (
+                    rule.target.as_str(),
+                    local_protocol_from_proto(rule.protocol),
+                    rule.ports.as_slice(),
+                )
+            })
             .collect()
     }
 
@@ -681,24 +760,32 @@ fn typed_from(policy: &impl ShownPolicy, source: &str) -> anyhow::Result<TypedPo
     let rules = policy
         .rules()
         .into_iter()
-        .map(|(target, ports)| {
+        .map(|(target, protocol, ports)| {
             let ports = ports
                 .iter()
                 .map(|port| u16::try_from(*port))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(AllowRule::new(AllowTarget::parse(target)?, ports)?)
+            Ok(AllowRule::with_protocol(
+                AllowTarget::parse(target)?,
+                protocol,
+                ports,
+            )?)
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .with_context(|| format!("the network policy from {source} is invalid"))?;
     let deny_rules = policy
         .deny_rules()
         .into_iter()
-        .map(|(target, ports)| {
+        .map(|(target, protocol, ports)| {
             let ports = ports
                 .iter()
                 .map(|port| u16::try_from(*port))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(DenyRule::new(AllowTarget::parse(target)?, ports)?)
+            Ok(DenyRule::with_protocol(
+                AllowTarget::parse(target)?,
+                protocol,
+                ports,
+            )?)
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .with_context(|| format!("the network policy from {source} is invalid"))?;
@@ -714,7 +801,13 @@ fn rules_json(policy: &impl ShownPolicy) -> Vec<serde_json::Value> {
     policy
         .rules()
         .into_iter()
-        .map(|(target, ports)| serde_json::json!({ "target": target, "ports": ports }))
+        .map(|(target, protocol, ports)| {
+            serde_json::json!({
+                "target": target,
+                "protocol": protocol.as_str(),
+                "ports": ports,
+            })
+        })
         .collect()
 }
 
@@ -722,20 +815,29 @@ fn deny_rules_json(policy: &impl ShownPolicy) -> Vec<serde_json::Value> {
     policy
         .deny_rules()
         .into_iter()
-        .map(|(target, ports)| serde_json::json!({ "target": target, "ports": ports }))
+        .map(|(target, protocol, ports)| {
+            serde_json::json!({
+                "target": target,
+                "protocol": protocol.as_str(),
+                "ports": ports,
+            })
+        })
         .collect()
 }
 
-fn format_rule_list(rules: &[(&str, &[u32])]) -> String {
+fn format_rule_list(rules: &[(&str, RuleProtocol, &[u32])]) -> String {
     rules
         .iter()
-        .map(|(target, ports)| {
+        .map(|(target, protocol, ports)| {
             let ports = ports
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("{target} ({ports})")
+            match protocol {
+                RuleProtocol::Tcp => format!("{target} ({ports})"),
+                RuleProtocol::Udp => format!("udp:{target} ({ports})"),
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -826,7 +928,9 @@ fn policies_text(policies: &[impl ShownPolicy], udp_blocked: bool) -> String {
         }
     }
     if udp_blocked {
-        text.push_str("UDP other than DNS is blocked under every policy.\n");
+        text.push_str(
+            "UDP other than DNS is blocked by default; custom policies can opt in with udp:TARGET:PORT (UDP 443 to credential-intercepted hosts is always refused).\n",
+        );
     }
     text
 }
@@ -867,18 +971,30 @@ fn print_check(
     typed: Option<&TypedPolicy>,
     hosted_enforced: Option<bool>,
 ) -> anyhow::Result<()> {
-    let (destination, port) = split_port(&args.destination)?;
-    let port = port.unwrap_or(DEFAULT_CHECK_PORT);
+    let (protocol, destination, port) = split_target_protocol_and_port(&args.destination)?;
+    let port = match (protocol, port) {
+        (_, Some(port)) => port,
+        (RuleProtocol::Tcp, None) => DEFAULT_CHECK_PORT,
+        (RuleProtocol::Udp, None) => anyhow::bail!(
+            "the destination {}: UDP checks require an explicit port, as in udp:TARGET:PORT",
+            args.destination
+        ),
+    };
     let parsed = CheckDestination::parse(destination).map_err(|_| {
         anyhow::anyhow!("the destination {destination} is not a DNS name or IP address")
     })?;
-    let check: PolicyCheck = policy.check(&parsed, port)?;
+    let check: PolicyCheck = policy.check_protocol(&parsed, protocol, port)?;
     let named = matches!(parsed, CheckDestination::Name(_));
-    let shown = match &parsed {
-        CheckDestination::Name(name) => format!("{name}:{port}"),
-        CheckDestination::Address(IpAddr::V6(address)) => format!("[{address}]:{port}"),
-        CheckDestination::Address(address) => format!("{address}:{port}"),
+    let prefix = match protocol {
+        RuleProtocol::Tcp => "",
+        RuleProtocol::Udp => "udp:",
     };
+    let shown = match &parsed {
+        CheckDestination::Name(name) => format!("{prefix}{name}:{port}"),
+        CheckDestination::Address(IpAddr::V6(address)) => format!("{prefix}[{address}]:{port}"),
+        CheckDestination::Address(address) => format!("{prefix}{address}:{port}"),
+    };
+    let udp_443_note = protocol == RuleProtocol::Udp && port == 443 && check.is_allowed();
     match args.output {
         OutputFormat::Json => {
             let json = format_check_json(name, revision, &shown, &check, typed, hosted_enforced);
@@ -887,7 +1003,7 @@ fn print_check(
         OutputFormat::Text => {
             print!(
                 "{}",
-                format_check_text(name, revision, &shown, named, &check, typed)
+                format_check_text(name, revision, &shown, named, &check, typed, udp_443_note)
             );
         }
     }
@@ -942,6 +1058,7 @@ fn format_check_text(
     named: bool,
     check: &PolicyCheck,
     typed: Option<&TypedPolicy>,
+    udp_443_note: bool,
 ) -> String {
     let revision_text = revision
         .map(|revision| format!(" rev {revision}"))
@@ -967,6 +1084,11 @@ fn format_check_text(
     };
     if let Some(within) = check_networks_text(check) {
         out.push_str(&format!("  {within}\n"));
+    }
+    if udp_443_note {
+        out.push_str(
+            "  Note: UDP 443 to credential-intercepted hosts is always refused at runtime so HTTP/3 clients fall back to intercepted TCP HTTPS.\n",
+        );
     }
     out
 }
@@ -1038,7 +1160,7 @@ mod tests {
                 "web  rev 2 · nothing (like `locked`)\n\
                  \x20 Its name is now a built-in's, so give it a new one: `cw --local policy create NAME --from local:id:0b8f6a52-0f6c-4a59-9f43-1b1f0c3a9e01`.\n\
                  team  rev 2 · nothing (like `locked`)\n\
-                 UDP other than DNS is blocked under every policy.\n"
+                 UDP other than DNS is blocked by default; custom policies can opt in with udp:TARGET:PORT (UDP 443 to credential-intercepted hosts is always refused).\n"
             ),
             "{text}"
         );
@@ -1202,6 +1324,7 @@ mod tests {
             true,
             &denied,
             Some(&typed),
+            false,
         );
         assert_eq!(
             text,
@@ -1230,6 +1353,7 @@ mod tests {
             true,
             &default_denied,
             Some(&typed),
+            false,
         );
         assert_eq!(
             default_text,
@@ -1256,6 +1380,7 @@ mod tests {
             deny_rules: vec![codewire_local_vmm::control::v1::NetworkPolicyRule {
                 target: "api.anthropic.com".into(),
                 ports: vec![22, 80, 443],
+                protocol: codewire_local_vmm::control::v1::NetworkPolicyProtocol::Tcp as i32,
             }],
             ..Default::default()
         };
@@ -1266,5 +1391,49 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn udp_targets_require_explicit_port_and_format_with_udp_prefix() {
+        assert!(
+            rules_from(&["udp:stun.example.org".to_owned()])
+                .unwrap_err()
+                .to_string()
+                .contains("require an explicit port")
+        );
+        assert!(
+            removal_target("udp:stun.example.org")
+                .unwrap_err()
+                .to_string()
+                .contains("without a protocol or port")
+        );
+        let rules = rules_from(&[
+            "stun.example.org:443".to_owned(),
+            "udp:stun.example.org:3478".to_owned(),
+            "udp:stun.example.org:5349".to_owned(),
+            "udp:[2606:4700::/32]:51820".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(rules.len(), 3);
+        let typed = TypedPolicy::new(rules).unwrap();
+        let compiled = typed.compile();
+        let udp_check = compiled
+            .check_protocol(
+                &CheckDestination::parse("stun.example.org").unwrap(),
+                RuleProtocol::Udp,
+                3478,
+            )
+            .unwrap();
+        assert!(udp_check.is_allowed());
+        let udp_443_text = format_check_text(
+            "webrtc",
+            Some(1),
+            "udp:example.org:443",
+            true,
+            &udp_check,
+            Some(&typed),
+            true,
+        );
+        assert!(udp_443_text.contains("credential-intercepted hosts"));
     }
 }

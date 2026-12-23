@@ -84,10 +84,7 @@ async fn db_a_sandbox_is_assigned_its_selections_current_revision() -> anyhow::R
         assert_eq!(hex(&locked), BuiltinPolicy::Locked.digest_hex());
 
         // A stored policy, followed to its current revision.
-        let rule = [RuleInput {
-            target: "github.com",
-            ports: &[443],
-        }];
+        let rule = [RuleInput::tcp("github.com", &[443])];
         let created = create_policy(&db.pool, &owner(), ORG, "team-web", None, &rule)
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -108,10 +105,7 @@ async fn db_a_sandbox_is_assigned_its_selections_current_revision() -> anyhow::R
             "the document reproduces its digest"
         );
 
-        let extra = [RuleInput {
-            target: "crates.io",
-            ports: &[443],
-        }];
+        let extra = [RuleInput::tcp("crates.io", &[443])];
         let changed = update_policy(
             &db.pool,
             &owner(),
@@ -147,10 +141,7 @@ async fn db_with_the_store_off_a_sandbox_is_assigned_open_and_on_again_its_selec
     let db = TestDatabase::create().await?;
     let result = async {
         fixture(&db).await?;
-        let rule = [RuleInput {
-            target: "github.com",
-            ports: &[443],
-        }];
+        let rule = [RuleInput::tcp("github.com", &[443])];
         let created = create_policy(&db.pool, &owner(), ORG, "team-web", None, &rule)
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;

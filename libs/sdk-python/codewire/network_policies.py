@@ -7,18 +7,22 @@ method raises the normal CodewireError for UNAVAILABLE.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from codewire._context import ConnectContext
 from codewire.v1 import network_policy_pb2 as pb
 from codewire.v1.network_policy_connect import NetworkPolicyServiceClientSync
 
 
+NetworkPolicyProtocol = Literal["tcp", "udp"]
+
+
 class NetworkPolicyRule(TypedDict):
-    """An exact name, a ``*.`` pattern or a public CIDR, and its TCP ports."""
+    """An exact name, a ``*.`` pattern or a public CIDR, its ports, and protocol."""
 
     target: str
     ports: list[int]
+    protocol: NotRequired[NetworkPolicyProtocol]
 
 
 class NetworkPolicy(TypedDict):
@@ -77,7 +81,17 @@ def _selector(policy: str | dict[str, str]) -> pb.NetworkPolicySelector:
 
 
 def _rules(rules: Sequence[NetworkPolicyRule]) -> list[pb.NetworkPolicyRule]:
-    return [pb.NetworkPolicyRule(target=rule["target"], ports=rule["ports"]) for rule in rules]
+    result: list[pb.NetworkPolicyRule] = []
+    for rule in rules:
+        protocol_name = rule.get("protocol", "tcp")
+        if protocol_name == "tcp":
+            protocol = pb.NETWORK_POLICY_PROTOCOL_TCP
+        elif protocol_name == "udp":
+            protocol = pb.NETWORK_POLICY_PROTOCOL_UDP
+        else:
+            raise ValueError(f"codewire: unknown network policy protocol {protocol_name!r}")
+        result.append(pb.NetworkPolicyRule(target=rule["target"], ports=rule["ports"], protocol=protocol))
+    return result
 
 
 def _policy(response) -> NetworkPolicy:
@@ -90,7 +104,14 @@ def _policy(response) -> NetworkPolicy:
         "name": value.name,
         "revision": value.revision,
         "current_revision": value.current_revision,
-        "rules": [{"target": rule.target, "ports": list(rule.ports)} for rule in value.rules],
+        "rules": [
+            {
+                "target": rule.target,
+                "ports": list(rule.ports),
+                "protocol": "udp" if rule.protocol == pb.NETWORK_POLICY_PROTOCOL_UDP else "tcp",
+            }
+            for rule in value.rules
+        ],
         "digest": value.digest,
         "created_by": value.created_by,
     }

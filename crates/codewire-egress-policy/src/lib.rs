@@ -733,14 +733,29 @@ impl CompiledPolicy {
         port: u16,
         route_class: RouteClass,
     ) -> Result<NamedDial, PolicyError> {
+        self.judge_named_dial_protocol(hostname, EgressProtocol::Tcp, port, route_class)
+    }
+
+    /// How this policy judges a TCP or UDP dial to `hostname` on `port` before
+    /// the name's answers are known.
+    pub(crate) fn judge_named_dial_protocol(
+        &self,
+        hostname: &str,
+        protocol: EgressProtocol,
+        port: u16,
+        route_class: RouteClass,
+    ) -> Result<NamedDial, PolicyError> {
         if port == 0 {
             return Err(PolicyError::InvalidRequest {
                 field: "port",
-                detail: "TCP port must be non-zero".to_string(),
+                detail: match protocol {
+                    EgressProtocol::Udp => "UDP port must be non-zero".to_string(),
+                    _ => "TCP port must be non-zero".to_string(),
+                },
             });
         }
         let mut request = EgressRequest::dns_query(hostname, route_class)?;
-        request.protocol = EgressProtocol::Tcp;
+        request.protocol = protocol;
         request.port = port;
         let mut dial = NamedDial {
             decided_by: None,

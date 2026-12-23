@@ -10,10 +10,12 @@ import (
 )
 
 // NetworkPolicyRule is one allow rule: an exact name, a `*.` pattern or a
-// public CIDR, and the TCP ports it may be dialed on.
+// public CIDR, the ports it may be dialed on, and its transport protocol
+// ("tcp" by default; "udp" is opt-in).
 type NetworkPolicyRule struct {
-	Target string   `json:"target"`
-	Ports  []uint32 `json:"ports"`
+	Target   string   `json:"target"`
+	Ports    []uint32 `json:"ports"`
+	Protocol string   `json:"protocol,omitempty"`
 }
 
 // NetworkPolicy is one immutable revision of an organization's network policy
@@ -75,7 +77,11 @@ func networkPolicySelector(selector NetworkPolicySelector) (*codewirev1.NetworkP
 func networkPolicyRules(rules []NetworkPolicyRule) []*codewirev1.NetworkPolicyRule {
 	result := make([]*codewirev1.NetworkPolicyRule, 0, len(rules))
 	for _, rule := range rules {
-		result = append(result, &codewirev1.NetworkPolicyRule{Target: rule.Target, Ports: rule.Ports})
+		protocol := codewirev1.NetworkPolicyProtocol_NETWORK_POLICY_PROTOCOL_TCP
+		if rule.Protocol == "udp" {
+			protocol = codewirev1.NetworkPolicyProtocol_NETWORK_POLICY_PROTOCOL_UDP
+		}
+		result = append(result, &codewirev1.NetworkPolicyRule{Target: rule.Target, Ports: rule.Ports, Protocol: protocol})
 	}
 	return result
 }
@@ -89,7 +95,15 @@ func fromProtoNetworkPolicy(policy *codewirev1.NetworkPolicy) (*NetworkPolicy, e
 		Digest: policy.GetDigest(), CreatedBy: policy.GetCreatedBy(),
 		Rules: make([]NetworkPolicyRule, 0, len(policy.GetRules()))}
 	for _, rule := range policy.GetRules() {
-		result.Rules = append(result.Rules, NetworkPolicyRule{Target: rule.GetTarget(), Ports: append([]uint32(nil), rule.GetPorts()...)})
+		protocol := "tcp"
+		if rule.GetProtocol() == codewirev1.NetworkPolicyProtocol_NETWORK_POLICY_PROTOCOL_UDP {
+			protocol = "udp"
+		}
+		result.Rules = append(result.Rules, NetworkPolicyRule{
+			Target:   rule.GetTarget(),
+			Ports:    append([]uint32(nil), rule.GetPorts()...),
+			Protocol: protocol,
+		})
 	}
 	return result, nil
 }

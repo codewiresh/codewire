@@ -82,14 +82,25 @@ class NetworkPoliciesTestCase(unittest.TestCase):
 
     def test_every_method_names_the_organization_and_its_policy(self):
         listed = self.cw.network_policies.list()
-        self.assertEqual(listed[0]["rules"], [{"target": "github.com", "ports": [22, 443]}])
+        self.assertEqual(
+            listed[0]["rules"],
+            [{"target": "github.com", "ports": [22, 443], "protocol": "tcp"}],
+        )
         self.assertEqual(listed[0]["current_revision"], 2)
 
-        self.cw.network_policies.create("web", [{"target": "github.com", "ports": [443]}],
-                                        from_policy="base")
+        self.cw.network_policies.create(
+            "web",
+            [
+                {"target": "github.com", "ports": [443]},
+                {"target": "stun.example.org", "ports": [3478], "protocol": "udp"},
+            ],
+            from_policy="base",
+        )
         request = self.fixture.calls[-1][1]
         self.assertEqual(getattr(request, "from").name, "base")
         self.assertEqual(list(request.allow[0].ports), [443])
+        self.assertEqual(request.allow[0].protocol, pb.NETWORK_POLICY_PROTOCOL_TCP)
+        self.assertEqual(request.allow[1].protocol, pb.NETWORK_POLICY_PROTOCOL_UDP)
 
         self.cw.network_policies.get({"id": POLICY_ID}, revision=1)
         request = self.fixture.calls[-1][1]

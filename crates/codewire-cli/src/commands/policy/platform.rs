@@ -9,9 +9,9 @@ use codewire_client::{
     UpdateNetworkPolicyRequest,
 };
 use codewire_egress_policy::reference::{PolicyReference, PolicyStore};
-use codewire_egress_policy::typed::AllowRule;
+use codewire_egress_policy::typed::{AllowRule, RuleProtocol};
 use codewire_proto::codewire::v1::__buffa::oneof::network_policy_selector::Selector;
-use codewire_proto::codewire::v1::NetworkPolicySelector;
+use codewire_proto::codewire::v1::{NetworkPolicyProtocol, NetworkPolicySelector};
 
 use super::*;
 
@@ -99,10 +99,16 @@ impl ShownPolicy for NetworkPolicy {
         &self.digest
     }
 
-    fn rules(&self) -> Vec<(&str, &[u32])> {
+    fn rules(&self) -> Vec<(&str, RuleProtocol, &[u32])> {
         self.rules
             .iter()
-            .map(|rule| (rule.target.as_str(), rule.ports.as_slice()))
+            .map(|rule| {
+                let protocol = match rule.protocol.as_known() {
+                    Some(NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP) => RuleProtocol::Udp,
+                    _ => RuleProtocol::Tcp,
+                };
+                (rule.target.as_str(), protocol, rule.ports.as_slice())
+            })
             .collect()
     }
 
@@ -286,6 +292,11 @@ fn rules_proto(rules: Vec<AllowRule>) -> Vec<NetworkPolicyRule> {
         .map(|rule| NetworkPolicyRule {
             target: rule.target().to_string(),
             ports: rule.ports().iter().map(|port| u32::from(*port)).collect(),
+            protocol: match rule.protocol() {
+                RuleProtocol::Tcp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP,
+                RuleProtocol::Udp => NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP,
+            }
+            .into(),
             ..Default::default()
         })
         .collect()
@@ -386,11 +397,20 @@ mod tests {
             name: "web".into(),
             revision: 2,
             current_revision: 2,
-            rules: vec![NetworkPolicyRule {
-                target: "github.com".into(),
-                ports: vec![22, 443],
-                ..Default::default()
-            }],
+            rules: vec![
+                NetworkPolicyRule {
+                    target: "github.com".into(),
+                    ports: vec![22, 443],
+                    protocol: NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_TCP.into(),
+                    ..Default::default()
+                },
+                NetworkPolicyRule {
+                    target: "stun.example.org".into(),
+                    ports: vec![3478],
+                    protocol: NetworkPolicyProtocol::NETWORK_POLICY_PROTOCOL_UDP.into(),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let json = policy.json();
@@ -399,7 +419,12 @@ mod tests {
             "platform:id:0b8f6a52-0f6c-4a59-9f43-1b1f0c3a9e01"
         );
         assert_eq!(json["rules"][0]["ports"], serde_json::json!([22, 443]));
-        assert_eq!(rules_text(&policy), "github.com (22, 443)");
+        assert_eq!(json["rules"][0]["protocol"], "tcp");
+        assert_eq!(json["rules"][1]["protocol"], "udp");
+        assert_eq!(
+            rules_text(&policy),
+            "github.com (22, 443), udp:stun.example.org (3478)"
+        );
     }
 
     #[test]

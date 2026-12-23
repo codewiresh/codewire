@@ -83,7 +83,7 @@ fn code(error: AppError) -> String {
 }
 
 fn rule<'a>(target: &'a str, ports: &'a [u32]) -> RuleInput<'a> {
-    RuleInput { target, ports }
+    RuleInput::tcp(target, ports)
 }
 
 fn targets(view: &PolicyView) -> Vec<(String, Vec<u16>)> {

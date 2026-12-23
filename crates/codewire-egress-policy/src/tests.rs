@@ -564,7 +564,7 @@ fn locked_is_the_empty_typed_policy_and_open_and_web_are_outside_the_subset() {
         assert_eq!(
             error.to_string(),
             format!(
-                "egress policy rule {rule} is outside the supported subset: its id is not a .dns or .tcp allow rule id"
+                "egress policy rule {rule} is outside the supported subset: its id is not a .dns, .tcp or .udp allow rule id"
             )
         );
     }

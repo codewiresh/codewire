@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use codewire_egress_policy::reference::{
     PolicyName, PolicyPlacement, PolicyReference, PolicyReferenceError,
 };
-use codewire_egress_policy::typed::{AllowRule, AllowTarget, TypedPolicy};
+use codewire_egress_policy::typed::{AllowRule, AllowTarget, RuleProtocol, TypedPolicy};
 use codewire_egress_policy::{BuiltinPolicy, PolicyDigest, PolicyDocument};
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
@@ -130,6 +130,25 @@ pub enum Selector<'a> {
 pub struct RuleInput<'a> {
     pub target: &'a str,
     pub ports: &'a [u32],
+    pub protocol: RuleProtocol,
+}
+
+impl<'a> RuleInput<'a> {
+    pub const fn tcp(target: &'a str, ports: &'a [u32]) -> Self {
+        Self {
+            target,
+            ports,
+            protocol: RuleProtocol::Tcp,
+        }
+    }
+
+    pub const fn udp(target: &'a str, ports: &'a [u32]) -> Self {
+        Self {
+            target,
+            ports,
+            protocol: RuleProtocol::Udp,
+        }
+    }
 }
 
 /// An environment's selection, resolved, and what its current Pod enforces.
@@ -480,16 +499,22 @@ fn parse_rules(rules: &[RuleInput<'_>]) -> AppResult<Vec<AllowRule>> {
         .map(|rule| {
             let target = AllowTarget::parse(rule.target)
                 .map_err(|error| AppError::BadRequest(error.to_string().into()))?;
+            let proto_label = match rule.protocol {
+                RuleProtocol::Tcp => "TCP",
+                RuleProtocol::Udp => "UDP",
+            };
             let ports = rule
                 .ports
                 .iter()
                 .map(|port| {
                     u16::try_from(*port).map_err(|_| {
-                        AppError::BadRequest(format!("port {port} is not a TCP port").into())
+                        AppError::BadRequest(
+                            format!("port {port} is not a {proto_label} port").into(),
+                        )
                     })
                 })
                 .collect::<AppResult<Vec<u16>>>()?;
-            AllowRule::new(target, ports)
+            AllowRule::with_protocol(target, rule.protocol, ports)
                 .map_err(|error| AppError::BadRequest(error.to_string().into()))
         })
         .collect()
@@ -1119,7 +1144,7 @@ mod tests {
     #[test]
     fn rules_name_what_is_wrong_with_them() {
         let refused = |target: &str, ports: &[u32]| {
-            parse_rules(&[RuleInput { target, ports }])
+            parse_rules(&[RuleInput::tcp(target, ports)])
                 .unwrap_err()
                 .to_string()
         };
@@ -1127,14 +1152,21 @@ mod tests {
         assert!(refused("github.com", &[70000]).contains("not a TCP port"));
         assert!(refused("10.0.0.0/8", &[443]).contains("invalid allow target"));
         assert_eq!(
-            parse_rules(&[RuleInput {
-                target: "github.com",
-                ports: &[443, 22],
-            }])
-            .unwrap()[0]
-                .ports(),
+            parse_rules(&[RuleInput::tcp("github.com", &[443, 22])]).unwrap()[0].ports(),
             &[22, 443]
         );
+
+        let refused_udp = |target: &str, ports: &[u32]| {
+            parse_rules(&[RuleInput::udp(target, ports)])
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused_udp("stun.example.org", &[]).contains("at least one UDP port"));
+        assert!(refused_udp("stun.example.org", &[70000]).contains("not a UDP port"));
+        assert!(refused_udp("10.0.0.0/8", &[3478]).contains("invalid allow target"));
+        let parsed_udp = parse_rules(&[RuleInput::udp("stun.example.org", &[5349, 3478])]).unwrap();
+        assert_eq!(parsed_udp[0].protocol(), RuleProtocol::Udp);
+        assert_eq!(parsed_udp[0].ports(), &[3478, 5349]);
     }
 
     #[test]

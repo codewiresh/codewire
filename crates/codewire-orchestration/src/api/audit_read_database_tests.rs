@@ -343,10 +343,7 @@ database_case!(
             RuleInput, Selector, create_policy, select_for_environment, update_policy,
         };
         let owner = user(OWNER);
-        let docs = [RuleInput {
-            target: "docs.rs",
-            ports: &[443],
-        }];
+        let docs = [RuleInput::tcp("docs.rs", &[443])];
         let policy = create_policy(pool, &owner, ORG, "walk-docs", None, &docs).await?;
         select_for_environment(pool, &owner, ORG, ENV, "walk-docs").await?;
         let refused_under_one = |destination: &str| Refusal {
@@ -362,10 +359,7 @@ database_case!(
         };
         let crates = refused_under_one("crates.io");
         let pypi = refused_under_one("pypi.org");
-        let crates_allowed = [RuleInput {
-            target: "crates.io",
-            ports: &[443],
-        }];
+        let crates_allowed = [RuleInput::tcp("crates.io", &[443])];
         update_policy(
             pool,
             &owner,
@@ -520,10 +514,7 @@ database_case!(
     {
         use crate::api::network_policies::{RuleInput, create_policy, select_for_environment};
         let owner = user(OWNER);
-        let docs = [RuleInput {
-            target: "docs.rs",
-            ports: &[443],
-        }];
+        let docs = [RuleInput::tcp("docs.rs", &[443])];
         let policy = create_policy(pool, &owner, ORG, "walk-docs", None, &docs).await?;
         select_for_environment(pool, &owner, ORG, ENV, "walk-docs").await?;
         crate::connect::audit::record_policy_edited(
