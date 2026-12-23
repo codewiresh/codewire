@@ -5,6 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
+use codewire_metal_worker::memory_budget::{PER_VM_MEMORY_OVERHEAD_MIB, vm_memory_footprint_mib};
 use codewire_metal_worker::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
 use futures_util::future::join_all;
 use reqwest::StatusCode;
@@ -207,9 +208,11 @@ impl MetalScheduler {
             let free_vcpus = cap.total_vcpus.saturating_sub(used_vcpus);
             let free_memory_mib = cap.total_memory_mib.saturating_sub(used_memory_mib);
             let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
+            let required_memory_mib =
+                vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
 
             if free_vcpus < resources.vcpus
-                || free_memory_mib < resources.memory_mib
+                || free_memory_mib < required_memory_mib
                 || free_vm_slots == 0
             {
                 continue;
@@ -244,12 +247,12 @@ impl MetalScheduler {
         image_ref: Option<&str>,
     ) -> ReservationReceipt {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let reserved_memory_mib =
+            vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
         let mut warm_slot_idx = None;
         if let Some(slot) = state.nodes.get_mut(idx) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
-            slot.reserved_memory_mib = slot
-                .reserved_memory_mib
-                .saturating_add(resources.memory_mib);
+            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(reserved_memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_add(1);
             if let Some(cap) = slot.capacity.as_mut()
                 && let Some((pos, hint)) = cap
@@ -265,7 +268,7 @@ impl MetalScheduler {
         ReservationReceipt {
             idx,
             vcpus: resources.vcpus,
-            memory_mib: resources.memory_mib,
+            memory_mib: reserved_memory_mib,
             warm_slot_idx,
         }
     }

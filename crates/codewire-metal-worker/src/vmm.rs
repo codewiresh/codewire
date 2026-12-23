@@ -442,6 +442,15 @@ pub trait VmmBackend: Send + Sync {
     fn scheduler_hints(&self) -> (Vec<WarmPoolSlotHint>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+    /// Total host memory (in MiB, including per-VM VMM overhead) currently
+    /// reserved by resident or booting warm-pool standby VMs.
+    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+        let (hints, _) = self.scheduler_hints();
+        crate::memory_budget::warm_pool_hints_memory_mib(&hints, per_vm_overhead_mib)
+    }
+    /// Notify the backend that active VM capacity was released so any
+    /// budget-deferred warm-pool refill can resume.
+    fn notify_capacity_available(&self) {}
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.

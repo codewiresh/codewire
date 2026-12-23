@@ -9,6 +9,7 @@ use anyhow::Context as _;
 use clap::Parser;
 use codewire_metal_worker::cgroup::LinuxCgroupV2Manager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::memory_budget::DEFAULT_WORKER_MEMORY_HEADROOM_MIB;
 use codewire_metal_worker::migration::EpochVerifier;
 use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
@@ -56,6 +57,10 @@ struct Cli {
 
     #[arg(long)]
     total_memory_mib: Option<u32>,
+
+    /// Base memory headroom (MiB) reserved for the worker daemon and kernel overhead.
+    #[arg(long)]
+    memory_headroom_mib: Option<u32>,
 
     #[arg(long)]
     max_vms: Option<u32>,
@@ -121,6 +126,7 @@ impl std::fmt::Debug for Cli {
             .field("snapshot_root", &self.snapshot_root)
             .field("total_vcpus", &self.total_vcpus)
             .field("total_memory_mib", &self.total_memory_mib)
+            .field("memory_headroom_mib", &self.memory_headroom_mib)
             .field("max_vms", &self.max_vms)
             .field("uid_base", &self.uid_base)
             .field(
@@ -249,6 +255,12 @@ async fn main() -> anyhow::Result<()> {
         cli.total_memory_mib,
         "CW_METAL_TOTAL_MEMORY_MIB",
         262_144,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let memory_headroom_mib = env_or(
+        cli.memory_headroom_mib,
+        "CW_METAL_MEMORY_HEADROOM_MIB",
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
         |s| s.parse().map_err(Into::into),
     )?;
     let max_vms = env_or(cli.max_vms, "CW_METAL_MAX_VMS", 1_500, |s| {
@@ -401,6 +413,10 @@ async fn main() -> anyhow::Result<()> {
 
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
+    #[cfg(feature = "hosted-guest")]
+    let mut hosted_backend: Option<
+        Arc<codewire_metal_worker::hosted_guest::HostedGuestVmmBackend>,
+    > = None;
     let vmm: Arc<dyn codewire_metal_worker::vmm::VmmBackend> = {
         #[cfg(feature = "hosted-guest")]
         {
@@ -411,7 +427,7 @@ async fn main() -> anyhow::Result<()> {
                 .context("initialize hosted-guest VMM backend")?
             {
                 let hosted = Arc::new(hosted);
-                hosted.start_warm_pool();
+                hosted_backend = Some(Arc::clone(&hosted));
                 tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
                 hosted
             } else {
@@ -426,6 +442,7 @@ async fn main() -> anyhow::Result<()> {
     let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
+            .with_memory_headroom_mib(memory_headroom_mib)
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
             .with_cpu_burst_max_vcpus(cpu_burst_max_vcpus)
@@ -439,6 +456,11 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|raw| raw.trim().parse::<Ipv4Addr>().ok())
     {
         manager = manager.with_worker_ip(ip);
+    }
+    #[cfg(feature = "hosted-guest")]
+    if let Some(hosted) = hosted_backend {
+        hosted.set_memory_budget(manager.memory_budget());
+        hosted.start_warm_pool();
     }
     let manager = Arc::new(manager);
     #[cfg(target_os = "linux")]
@@ -456,6 +478,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         node = %capacity.node_name,
         max_vms = capacity.max_vms,
+        total_memory_mib = capacity.total_memory_mib,
+        used_memory_mib = capacity.used_memory_mib,
         pagemap_verified = capacity.pagemap_verified,
         shared_memory_disabled = capacity.shared_memory_disabled,
         listen_addr = %listen_addr,

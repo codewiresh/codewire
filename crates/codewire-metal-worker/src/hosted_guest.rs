@@ -505,12 +505,57 @@ struct WarmPoolState {
     /// Lock ordering invariant: whenever both `oci_targets` and `ready` are
     /// acquired together, ALWAYS lock `oci_targets` before `ready`.
     ready: Mutex<HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>>,
+    /// Memory (MiB, including per-VM overhead) of standby VMs currently booting
+    /// inside `spawn_standby_supervisor`, released under `ready` lock once
+    /// pushed into `ready` (or on boot failure).
+    in_flight_memory_mib: std::sync::atomic::AtomicU32,
     oci_lru_max: usize,
     oci_lru_ttl: Duration,
     oci_targets: Mutex<VecDeque<OciWarmTarget>>,
     refill_notify: Notify,
     uid_base: u32,
     next_seq: AtomicU64,
+}
+
+struct InFlightStandbyMemGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicU32,
+    footprint_mib: u32,
+    active: bool,
+}
+
+impl<'a> InFlightStandbyMemGuard<'a> {
+    fn acquire(counter: &'a std::sync::atomic::AtomicU32, footprint_mib: u32) -> Self {
+        counter.fetch_add(footprint_mib, Ordering::AcqRel);
+        Self {
+            counter,
+            footprint_mib,
+            active: true,
+        }
+    }
+
+    fn release_now(mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self
+                .counter
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(self.footprint_mib))
+                });
+        }
+    }
+}
+
+impl Drop for InFlightStandbyMemGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self
+                .counter
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(self.footprint_mib))
+                });
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -877,6 +922,7 @@ pub struct HostedGuestVmmBackend {
     engine_roots: Mutex<HashMap<String, (PathBuf, u32)>>,
     runtime_logs: Arc<RuntimeLogStore>,
     warm_pool: Option<WarmPoolState>,
+    memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
     oci_image_cache: OciImageCacheState,
 }
@@ -994,6 +1040,7 @@ impl HostedGuestVmmBackend {
                     Some(WarmPoolState {
                         targets,
                         ready: Mutex::new(HashMap::new()),
+                        in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
                         oci_lru_max,
                         oci_lru_ttl: Duration::from_secs(oci_lru_ttl_secs),
                         oci_targets: Mutex::new(VecDeque::new()),
@@ -1028,9 +1075,37 @@ impl HostedGuestVmmBackend {
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
+            memory_budget: Mutex::new(None),
             golden_snapshots,
             oci_image_cache,
         }))
+    }
+
+    /// Attach the worker's memory budget so background warm-pool refills never
+    /// overcommit the enclosing Pod/host cgroup memory ceiling.
+    pub fn set_memory_budget(&self, budget: crate::memory_budget::WorkerMemoryBudget) {
+        *self
+            .memory_budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        if let Some(pool) = &self.warm_pool {
+            pool.refill_notify.notify_one();
+        }
+    }
+
+    fn can_admit_standby(&self, guest_memory_mib: u32) -> bool {
+        let budget = self
+            .memory_budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match budget {
+            Some(budget) => {
+                let warm_mib = self.warm_pool_memory_mib(budget.per_vm_overhead_mib());
+                budget.can_admit(guest_memory_mib, warm_mib)
+            }
+            None => true,
+        }
     }
 
     /// Start background tasks: warm-pool refill (when `CW_METAL_WARM_POOL_SHAPES`
@@ -2036,6 +2111,23 @@ impl HostedGuestVmmBackend {
                 Some(img) => WarmPoolKey::oci(shape, &img.build_id),
                 None => WarmPoolKey::default_image(shape),
             };
+            if !self.can_admit_standby(shape.memory_mib) {
+                tracing::warn!(
+                    ?shape,
+                    oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
+                    "deferring warm-pool standby refill: insufficient memory headroom"
+                );
+                let _ =
+                    tokio::time::timeout(WARM_POOL_RETRY_BACKOFF, pool.refill_notify.notified())
+                        .await;
+                continue;
+            }
+            let standby_footprint = crate::memory_budget::vm_memory_footprint_mib(
+                shape.memory_mib,
+                crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+            );
+            let in_flight_guard =
+                InFlightStandbyMemGuard::acquire(&pool.in_flight_memory_mib, standby_footprint);
             match self.spawn_standby_supervisor(shape, custom.as_ref()).await {
                 Ok(standby) => {
                     let keep = match &custom {
@@ -2050,12 +2142,15 @@ impl HostedGuestVmmBackend {
                     if keep {
                         let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.entry(key).or_default().push_back(standby);
+                        in_flight_guard.release_now();
                     } else {
                         stop_supervisor_child(standby.child).await;
                         let _ = fs::remove_dir_all(&standby.engine_root);
+                        in_flight_guard.release_now();
                     }
                 }
                 Err(err) => {
+                    drop(in_flight_guard);
                     tracing::warn!(
                         error = %err,
                         ?shape,
@@ -3071,6 +3166,29 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
         (warm_pool, cached_images.into_iter().collect())
     }
+
+    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+        let Some(pool) = self.warm_pool.as_ref() else {
+            return 0;
+        };
+        let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready_mib = ready.iter().fold(0_u32, |acc, (key, queue)| {
+            let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                key.shape.memory_mib,
+                per_vm_overhead_mib,
+            );
+            let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+            acc.saturating_add(count.saturating_mul(per_vm))
+        });
+        let in_flight_mib = pool.in_flight_memory_mib.load(Ordering::Acquire);
+        ready_mib.saturating_add(in_flight_mib)
+    }
+
+    fn notify_capacity_available(&self) {
+        if let Some(pool) = self.warm_pool.as_ref() {
+            pool.refill_notify.notify_one();
+        }
+    }
 }
 
 /// Ensures `engine_root` is a non-symlink directory with mode `0o700` owned by
@@ -3340,6 +3458,7 @@ mod tests {
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
+            memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
                 state_root.join("golden"),
                 state_root.join("golden-staging"),

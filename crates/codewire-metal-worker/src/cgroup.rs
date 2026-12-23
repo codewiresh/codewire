@@ -132,6 +132,11 @@ pub trait CgroupManager: Send + Sync {
     }
     fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError>;
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError>;
+    /// Effective cgroup v2 memory ceiling (MiB) enclosing this worker, if a
+    /// finite numeric `memory.max` cap is enforced (e.g. Kubernetes Pod limit).
+    fn memory_limit_mib(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Real Linux cgroup v2 filesystem manager (`<root>/vm-<vm_id>`).
@@ -288,6 +293,18 @@ impl CgroupManager for LinuxCgroupV2Manager {
         }
         Ok(())
     }
+
+    fn memory_limit_mib(&self) -> Option<u32> {
+        if let Ok(effective_root) = self.resolve_and_prepare_root()
+            && let Some(limit) =
+                crate::memory_budget::read_cgroup_dir_memory_limit_mib(&effective_root)
+        {
+            return Some(limit);
+        }
+        crate::memory_budget::read_cgroup_dir_memory_limit_mib(&self.root).or_else(|| {
+            crate::memory_budget::read_cgroup_dir_memory_limit_mib(Path::new("/sys/fs/cgroup"))
+        })
+    }
 }
 
 fn mount_cgroup2(target: &Path) -> Result<(), WorkerError> {
@@ -341,9 +358,19 @@ fn write_cgroup_file(dir: &Path, name: &str, content: &str) -> Result<(), Worker
 #[derive(Debug, Default)]
 pub struct InMemoryCgroupManager {
     slices: Mutex<HashMap<PathBuf, CgroupHandle>>,
+    memory_limit_mib: Option<u32>,
 }
 
 impl InMemoryCgroupManager {
+    /// Construct an in-memory cgroup manager enforcing a synthetic enclosing
+    /// Pod/container cgroup v2 memory limit (in MiB) for admission tests.
+    pub fn with_memory_limit_mib(limit_mib: u32) -> Self {
+        Self {
+            slices: Mutex::new(HashMap::new()),
+            memory_limit_mib: Some(limit_mib),
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.slices
             .lock()
@@ -383,6 +410,10 @@ impl CgroupManager for InMemoryCgroupManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&handle.path);
         Ok(())
+    }
+
+    fn memory_limit_mib(&self) -> Option<u32> {
+        self.memory_limit_mib
     }
 }
 

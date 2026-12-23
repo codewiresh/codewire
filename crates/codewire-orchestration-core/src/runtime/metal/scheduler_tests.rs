@@ -289,8 +289,9 @@ async fn two_node_scheduler_prefers_warm_standby_and_cached_oci_hits() {
 #[tokio::test]
 async fn two_node_scheduler_fails_over_on_503_to_healthy_second_node() {
     let token = "sched-503-token";
-    // node-a has capacity for only 1 VM; node-b has ample headroom.
-    let node_a = spawn_configurable_worker("metal-node-a", token, 4, 4_096, 1).await;
+    // node-a has capacity for only 1 VM (with headroom for its 2 warm standbys
+    // plus 1 seeded VM); node-b has ample headroom.
+    let node_a = spawn_configurable_worker("metal-node-a", token, 4, 8_192, 1).await;
     let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
 
     // Give node-a a warm-pool hint so the scheduler ranks node-a first.
@@ -419,4 +420,49 @@ async fn two_node_scheduler_fails_over_when_first_node_is_unreachable() {
         .await
         .expect("probe after mid-crash failover");
     assert_eq!(probe_after_crash.node_name, "metal-node-b");
+}
+
+#[tokio::test]
+async fn two_node_scheduler_skips_warm_pool_saturated_16gib_node_for_12gib_vm() {
+    let token = "sched-warm-headroom-token";
+    let node_a = spawn_configurable_worker("metal-node-a-16gi", token, 16, 16_384, 32).await;
+    let node_b = spawn_configurable_worker("metal-node-b-32gi", token, 32, 32_768, 64).await;
+
+    // 8 resident 1 GiB warm-pool VMs consume 8 * (1024 + 128) = 9,216 MiB plus
+    // 512 MiB worker headroom = 9,728 MiB used on node-a (leaving 6,656 MiB).
+    node_a.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 120,
+            image_ref: None,
+            ready_count: 8,
+        }],
+        Vec::new(),
+    );
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    driver
+        .claim_with_details(&placement, &claim_opts("env-12gib-vm", 4, 12_288, None))
+        .await
+        .expect("12 GiB VM must schedule onto node-b with ample headroom");
+
+    let probe = driver
+        .probe(&placement, "env-12gib-vm")
+        .await
+        .expect("probe 12 GiB VM");
+    assert_eq!(probe.node_name, "metal-node-b-32gi");
+    assert_eq!(
+        node_a.manager.capacity().active_vms,
+        0,
+        "warm-pool-loaded 16 GiB node-a must not admit the 12 GiB VM"
+    );
 }

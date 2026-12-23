@@ -1433,7 +1433,9 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
     assert!(unbounded_disk.validate_guardrails().is_err());
 
     // (c) Node-level capacity ceiling rejects noisy-neighbor over-allocation.
-    let (_wdir, mgr) = build_worker("metal-cap-0", None, 2, 4, 4096);
+    // Size node memory for exactly 2 VMs of 2048 MiB each plus per-VM VMM
+    // overhead (128 MiB each) and worker base headroom (512 MiB).
+    let (_wdir, mgr) = build_worker("metal-cap-0", None, 2, 4, 4_864);
     mgr.create_vm(sample_create_request(
         "sandbox-cap-1",
         "org-cap",

@@ -16,6 +16,7 @@ pub mod manager;
 mod manager_migration;
 mod manager_sleep;
 mod manager_uffd;
+pub mod memory_budget;
 pub mod migration;
 pub mod migration_tunnel;
 pub mod netns;

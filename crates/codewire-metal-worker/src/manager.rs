@@ -19,6 +19,10 @@ use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
 use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
+use crate::memory_budget::{
+    DEFAULT_WORKER_MEMORY_HEADROOM_MIB, PER_VM_MEMORY_OVERHEAD_MIB, WorkerMemoryBudget,
+    effective_total_memory_mib, vm_memory_footprint_mib,
+};
 use crate::migration::{
     EpochVerifier, INITIAL_MIGRATION_EPOCH, OverlayRoutesResponse, RemoveOverlayRouteRequest,
     SyncOverlayRouteRequest,
@@ -259,9 +263,15 @@ pub struct MetalVmManager {
     worker_ip: Option<Ipv4Addr>,
     /// Maximum bounded burst vCPUs granted to non-dedicated VMs (`0` = disabled).
     cpu_burst_max_vcpus: u32,
+    /// Effective memory ceiling (MiB), clamped to any enclosing cgroup v2 `memory.max`.
+    effective_total_memory_mib: u32,
+    /// Base memory headroom (MiB) reserved for the worker daemon and kernel overhead.
+    worker_memory_headroom_mib: u32,
+    /// Per-VM VMM/supervisor memory overhead (MiB) added above each guest's RAM.
+    per_vm_memory_overhead_mib: u32,
     active_vms: AtomicU32,
     used_vcpus: AtomicU32,
-    used_memory_mib: AtomicU32,
+    used_memory_mib: Arc<AtomicU32>,
     pagemap_verified: bool,
     uffd_available: bool,
 }
@@ -301,6 +311,8 @@ impl MetalVmManager {
             &config.node_name,
         ))?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
+        let effective_total_memory_mib =
+            effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
         Ok(Self {
             config,
             uid_pool,
@@ -324,12 +336,33 @@ impl MetalVmManager {
             r2_auth_token: None,
             worker_ip: None,
             cpu_burst_max_vcpus: 0,
+            effective_total_memory_mib,
+            worker_memory_headroom_mib: DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+            per_vm_memory_overhead_mib: PER_VM_MEMORY_OVERHEAD_MIB,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
-            used_memory_mib: AtomicU32::new(0),
+            used_memory_mib: Arc::new(AtomicU32::new(0)),
             pagemap_verified,
             uffd_available,
         })
+    }
+
+    /// Override the worker base memory headroom (MiB) reserved inside the
+    /// worker's effective memory ceiling.
+    pub fn with_memory_headroom_mib(mut self, headroom_mib: u32) -> Self {
+        self.worker_memory_headroom_mib = headroom_mib;
+        self
+    }
+
+    /// Return a shared read-only view of this worker's memory ceiling and
+    /// active VM reservations for background warm-pool refill budgeting.
+    pub fn memory_budget(&self) -> WorkerMemoryBudget {
+        WorkerMemoryBudget::new(
+            self.effective_total_memory_mib,
+            self.worker_memory_headroom_mib,
+            self.per_vm_memory_overhead_mib,
+            Arc::clone(&self.used_memory_mib),
+        )
     }
 
     pub fn node_name(&self) -> &str {
@@ -537,29 +570,54 @@ impl MetalVmManager {
                 self.config.total_vcpus, self.config.node_name
             )));
         }
-        let prev_mem = self.used_memory_mib.fetch_add(memory_mib, Ordering::AcqRel);
-        if prev_mem.saturating_add(memory_mib) > self.config.total_memory_mib {
-            self.used_memory_mib.fetch_sub(memory_mib, Ordering::AcqRel);
+        let required_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        let warm_pool_mib = self
+            .vmm
+            .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+        let reserved_base_mib = self
+            .worker_memory_headroom_mib
+            .saturating_add(warm_pool_mib);
+        let allocatable_for_active_mib = self
+            .effective_total_memory_mib
+            .saturating_sub(reserved_base_mib);
+
+        let update = self
+            .used_memory_mib
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(required_mib)?;
+                (next <= allocatable_for_active_mib).then_some(next)
+            });
+        if update.is_err() {
+            let active_mib = self.used_memory_mib.load(Ordering::Acquire);
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
             return Err(WorkerError::CapacityExhausted(format!(
-                "memory capacity ({} MiB) exceeded on {}",
-                self.config.total_memory_mib, self.config.node_name
+                "memory capacity ({} MiB) exceeded on {}: requested {} MiB ({} MiB guest + {} MiB overhead), active {} MiB, warm_pool {} MiB, worker_headroom {} MiB",
+                self.effective_total_memory_mib,
+                self.config.node_name,
+                required_mib,
+                memory_mib,
+                self.per_vm_memory_overhead_mib,
+                active_mib,
+                warm_pool_mib,
+                self.worker_memory_headroom_mib,
             )));
         }
         Ok(())
     }
 
     fn release_compute(&self, vcpus: u32, memory_mib: u32) {
+        let footprint_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
         let _ = self
             .used_memory_mib
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(memory_mib))
+                Some(cur.saturating_sub(footprint_mib))
             });
         let _ = self
             .used_vcpus
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(vcpus))
             });
+        self.vmm.notify_capacity_available();
     }
 
     fn reserve_capacity(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
@@ -1778,12 +1836,20 @@ impl MetalVmManager {
 
     pub fn capacity(&self) -> NodeCapacity {
         let (warm_pool, cached_oci_images) = self.vmm.scheduler_hints();
+        let active_memory_mib = self.used_memory_mib.load(Ordering::Acquire);
+        let warm_pool_memory_mib = self
+            .vmm
+            .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+        let used_memory_mib = self
+            .worker_memory_headroom_mib
+            .saturating_add(active_memory_mib)
+            .saturating_add(warm_pool_memory_mib);
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
             used_vcpus: self.used_vcpus.load(Ordering::Acquire),
-            total_memory_mib: self.config.total_memory_mib,
-            used_memory_mib: self.used_memory_mib.load(Ordering::Acquire),
+            total_memory_mib: self.effective_total_memory_mib,
+            used_memory_mib,
             max_vms: self.config.max_vms,
             active_vms: self.active_vms.load(Ordering::Acquire),
             pagemap_verified: self.pagemap_verified,
@@ -2337,7 +2403,9 @@ mod tests {
                     kernel_path: dir.path().join("vmlinux"),
                     snapshot_root: dir.path().join("snapshots"),
                     total_vcpus: 4,
-                    total_memory_mib: 8192,
+                    total_memory_mib: 8192
+                        + DEFAULT_WORKER_MEMORY_HEADROOM_MIB
+                        + PER_VM_MEMORY_OVERHEAD_MIB,
                     max_vms: 2,
                     uid_base: 210_000,
                 },
@@ -2377,7 +2445,10 @@ mod tests {
         let mgr_task = Arc::clone(&manager);
         let handle = tokio::spawn(async move { mgr_task.create_vm(make_req()).await });
         started.notified().await;
-        assert_eq!(manager.capacity().used_memory_mib, 8192);
+        assert_eq!(
+            manager.capacity().used_memory_mib,
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 8192 + PER_VM_MEMORY_OVERHEAD_MIB
+        );
         assert!(manager.get_vm("sandbox-cancel-1").is_ok());
 
         handle.abort();
@@ -2385,7 +2456,7 @@ mod tests {
 
         // Every reserved resource must be released immediately on drop.
         let cap = manager.capacity();
-        assert_eq!(cap.used_memory_mib, 0);
+        assert_eq!(cap.used_memory_mib, DEFAULT_WORKER_MEMORY_HEADROOM_MIB);
         assert_eq!(cap.used_vcpus, 0);
         assert_eq!(cap.active_vms, 0);
         assert!(matches!(
@@ -2852,7 +2923,10 @@ mod tests {
         manager.stop_vm("sandbox-rotate-1").await.unwrap();
         let cap_stopped = manager.capacity();
         assert_eq!(cap_stopped.used_vcpus, 0);
-        assert_eq!(cap_stopped.used_memory_mib, 0);
+        assert_eq!(
+            cap_stopped.used_memory_mib,
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB
+        );
 
         let started = manager.start_vm("sandbox-rotate-1").await.unwrap();
         assert_eq!(
@@ -2874,7 +2948,10 @@ mod tests {
 
         let cap_restarted = manager.capacity();
         assert_eq!(cap_restarted.used_vcpus, 1);
-        assert_eq!(cap_restarted.used_memory_mib, 1024);
+        assert_eq!(
+            cap_restarted.used_memory_mib,
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 1024 + PER_VM_MEMORY_OVERHEAD_MIB
+        );
 
         // Destroying a Stopped VM must not underflow used_vcpus / used_memory_mib.
         manager.stop_vm("sandbox-rotate-1").await.unwrap();
@@ -2882,7 +2959,10 @@ mod tests {
         let cap_destroyed = manager.capacity();
         assert_eq!(cap_destroyed.active_vms, 0);
         assert_eq!(cap_destroyed.used_vcpus, 0);
-        assert_eq!(cap_destroyed.used_memory_mib, 0);
+        assert_eq!(
+            cap_destroyed.used_memory_mib,
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB
+        );
     }
 
     #[tokio::test]
