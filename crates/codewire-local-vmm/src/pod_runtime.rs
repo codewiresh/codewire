@@ -509,6 +509,39 @@ pub fn stage_pod_runtime_ram_blob_upload_grant() -> Result<(), ram_blob::RamBlob
     ram_blob::stage_upload_grant_from_reader(io::stdin().lock(), &grant_path)
 }
 
+/// Host-only helper (`cw __pod-runtime-stage-live-migration-receive`) invoked
+/// by orchestration over Kubernetes `pods/exec` to deliver the one-shot target
+/// ephemeral mTLS bundle into `/codewire/run/live-migration-receive.json`
+/// (`0600`, `O_NOFOLLOW`, #8023).
+pub fn stage_pod_runtime_live_migration_receive() -> Result<(), live_migration::LiveMigrationError>
+{
+    let paths = PodPaths::default();
+    let target_path = std::env::var_os(live_migration::LIVE_MIGRATION_RECEIVE_FILE_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            paths
+                .run_directory
+                .join(live_migration::LIVE_MIGRATION_RECEIVE_FILE_NAME)
+        });
+    live_migration::stage_receive_from_reader(io::stdin().lock(), &target_path)
+}
+
+/// Host-only helper (`cw __pod-runtime-stage-live-migration-send`) invoked by
+/// orchestration over Kubernetes `pods/exec` to trigger a source-side Cloud
+/// Hypervisor live migration via `/codewire/run/live-migration-send.json`
+/// (`0600`, `O_NOFOLLOW`, #8023).
+pub fn stage_pod_runtime_live_migration_send() -> Result<(), live_migration::LiveMigrationError> {
+    let paths = PodPaths::default();
+    let target_path = std::env::var_os(live_migration::LIVE_MIGRATION_SEND_FILE_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            paths
+                .run_directory
+                .join(live_migration::LIVE_MIGRATION_SEND_FILE_NAME)
+        });
+    live_migration::stage_send_from_reader(io::stdin().lock(), &target_path)
+}
+
 /// Per-phase millisecond timings collected across a `standard` Pod boot (#5602).
 struct BootTimings {
     started: std::time::Instant,

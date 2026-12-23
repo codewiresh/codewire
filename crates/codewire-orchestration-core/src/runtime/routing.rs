@@ -1565,6 +1565,28 @@ impl RuntimeAccess for RoutingRuntimeDriver {
             .await
     }
 
+    async fn stage_live_migration_receive(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        self.driver_for_member(placement, member_name)
+            .stage_live_migration_receive(placement, member_name, payload_json)
+            .await
+    }
+
+    async fn stage_live_migration_send(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        self.driver_for_member(placement, member_name)
+            .stage_live_migration_send(placement, member_name, payload_json)
+            .await
+    }
+
     async fn ssh_stream(
         &self,
         placement: &Placement,

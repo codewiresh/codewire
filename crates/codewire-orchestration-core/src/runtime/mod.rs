@@ -1514,6 +1514,32 @@ pub trait RuntimeAccess: Send + Sync {
         anyhow::bail!("this runtime does not support staging RAM blob upload grants")
     }
 
+    /// Stages a host-only one-shot target live-migration mTLS bundle into
+    /// `/codewire/run/live-migration-receive.json` inside the `workspace`
+    /// container of a `receive-migration` Pod (#8023).
+    async fn stage_live_migration_receive(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        let _ = (placement, member_name, payload_json);
+        anyhow::bail!("this runtime does not support staging live-migration receive bundles")
+    }
+
+    /// Stages a host-only one-shot source live-migration send request into
+    /// `/codewire/run/live-migration-send.json` inside the `workspace`
+    /// container of a running source Pod (#8023).
+    async fn stage_live_migration_send(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        let _ = (placement, member_name, payload_json);
+        anyhow::bail!("this runtime does not support staging live-migration send requests")
+    }
+
     /// A stream to the SSH server of the environment's current runtime, proven
     /// to be the one its bound claim controls.
     async fn ssh_stream(

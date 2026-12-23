@@ -625,3 +625,70 @@ fn migrate_record_lines_are_valid_json_with_host_marker() {
     assert_eq!(json["operation_generation"], 42);
     assert_eq!(json["bytes_received"], 1024);
 }
+
+#[test]
+fn staged_receive_and_send_validate_atomic_write_and_unlink_on_consume() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = EphemeralMigrationPki::generate(7).unwrap();
+
+    let receive_json = serde_json::json!({
+        "operation_generation": 7,
+        "ca_cert_pem": pki.target.ca_cert_pem,
+        "leaf_cert_pem": pki.target.leaf_cert_pem,
+        "leaf_key_pem": pki.target.leaf_key_pem.as_str(),
+    })
+    .to_string();
+    let receive_path = dir.path().join(LIVE_MIGRATION_RECEIVE_FILE_NAME);
+    stage_receive_from_reader(receive_json.as_bytes(), &receive_path).unwrap();
+    assert!(receive_path.exists());
+    let consumed = StagedLiveMigrationReceive::try_consume_from_file(&receive_path)
+        .unwrap()
+        .expect("receive staged file consumed");
+    assert_eq!(consumed.operation_generation, 7);
+    assert_eq!(
+        consumed.tls_bundle.leaf_cert_sha256().unwrap(),
+        pki.target_cert_sha256
+    );
+    assert!(!receive_path.exists(), "must unlink immediately on consume");
+    assert!(
+        StagedLiveMigrationReceive::try_consume_from_file(&receive_path)
+            .unwrap()
+            .is_none()
+    );
+
+    let send_json = serde_json::json!({
+        "operation_generation": 7,
+        "target_addr": "10.244.2.22:7786",
+        "ca_cert_pem": pki.source.ca_cert_pem,
+        "leaf_cert_pem": pki.source.leaf_cert_pem,
+        "leaf_key_pem": pki.source.leaf_key_pem.as_str(),
+        "expected_target_cert_sha256": pki.target_cert_sha256,
+    })
+    .to_string();
+    let send_path = dir.path().join(LIVE_MIGRATION_SEND_FILE_NAME);
+    stage_send_from_reader(send_json.as_bytes(), &send_path).unwrap();
+    let consumed_send = StagedLiveMigrationSend::try_consume_from_file(&send_path)
+        .unwrap()
+        .expect("send staged file consumed");
+    assert_eq!(consumed_send.operation_generation, 7);
+    assert_eq!(consumed_send.target_addr.to_string(), "10.244.2.22:7786");
+    assert_eq!(
+        consumed_send.expected_target_cert_sha256.as_deref(),
+        Some(pki.target_cert_sha256.as_str())
+    );
+    assert!(!send_path.exists(), "must unlink immediately on consume");
+
+    // Reject generation 0, unknown fields, and symlink targets fail-closed.
+    let bad_gen = serde_json::json!({
+        "operation_generation": 0,
+        "ca_cert_pem": pki.target.ca_cert_pem,
+        "leaf_cert_pem": pki.target.leaf_cert_pem,
+        "leaf_key_pem": pki.target.leaf_key_pem.as_str(),
+    })
+    .to_string();
+    assert!(stage_receive_from_reader(bad_gen.as_bytes(), &receive_path).is_err());
+
+    let symlink_target = dir.path().join("symlink.json");
+    std::os::unix::fs::symlink(dir.path().join("other"), &symlink_target).unwrap();
+    assert!(stage_receive_from_reader(receive_json.as_bytes(), &symlink_target).is_err());
+}

@@ -360,62 +360,49 @@ impl RuntimeAccess for KubernetesDriver {
         member_name: &str,
         grant_json: &[u8],
     ) -> anyhow::Result<()> {
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
-        let params = AttachParams {
-            container: Some("workspace".into()),
-            stdin: true,
-            stdout: false,
-            stderr: true,
-            tty: false,
-            ..Default::default()
-        };
-        let mut attached = pods
-            .exec(
-                member_name,
-                ["/usr/local/bin/cw", "__pod-runtime-stage-ram-blob-grant"],
-                &params,
-            )
-            .await?;
-        let status_fut = attached.take_status();
-        let mut stderr_reader = attached.stderr();
-        let stderr_task = async {
-            let mut buf = Vec::new();
-            if let Some(reader) = stderr_reader.as_mut() {
-                let _ = reader.take(8 * 1024).read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let write_task = async {
-            let mut stdin = attached
-                .stdin()
-                .ok_or_else(|| anyhow::anyhow!("pods/exec stdin unavailable"))?;
-            stdin.write_all(grant_json).await?;
-            stdin.shutdown().await?;
-            Ok::<(), anyhow::Error>(())
-        };
-        let (write_res, stderr_bytes, status) = match status_fut {
-            Some(status_fut) => {
-                let (w, err, st) = tokio::join!(write_task, stderr_task, status_fut);
-                (w, err, st)
-            }
-            None => {
-                let (w, err) = tokio::join!(write_task, stderr_task);
-                (w, err, None)
-            }
-        };
-        attached.join().await?;
-        write_res?;
-        if let Some(status) = status
-            && status.status.as_deref() != Some("Success")
-        {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
-            anyhow::bail!(
-                "stage RAM blob upload grant failed ({:?}): {}",
-                status.message,
-                stderr.trim()
-            );
-        }
-        Ok(())
+        exec_workspace_stdin_helper(
+            &self.client,
+            &placement.namespace,
+            member_name,
+            "__pod-runtime-stage-ram-blob-grant",
+            "stage RAM blob upload grant",
+            grant_json,
+        )
+        .await
+    }
+
+    async fn stage_live_migration_receive(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        exec_workspace_stdin_helper(
+            &self.client,
+            &placement.namespace,
+            member_name,
+            "__pod-runtime-stage-live-migration-receive",
+            "stage live-migration receive bundle",
+            payload_json,
+        )
+        .await
+    }
+
+    async fn stage_live_migration_send(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        exec_workspace_stdin_helper(
+            &self.client,
+            &placement.namespace,
+            member_name,
+            "__pod-runtime-stage-live-migration-send",
+            "stage live-migration send request",
+            payload_json,
+        )
+        .await
     }
 
     async fn ssh_stream(
@@ -437,4 +424,66 @@ impl RuntimeAccess for KubernetesDriver {
             .port_forward_stream(environment_id, WORKSPACE_DAEMON_PORT)
             .await
     }
+}
+
+async fn exec_workspace_stdin_helper(
+    client: &kube::Client,
+    namespace: &str,
+    member_name: &str,
+    subcommand: &str,
+    action_label: &str,
+    payload_json: &[u8],
+) -> anyhow::Result<()> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let params = AttachParams {
+        container: Some("workspace".into()),
+        stdin: true,
+        stdout: false,
+        stderr: true,
+        tty: false,
+        ..Default::default()
+    };
+    let mut attached = pods
+        .exec(member_name, ["/usr/local/bin/cw", subcommand], &params)
+        .await?;
+    let status_fut = attached.take_status();
+    let mut stderr_reader = attached.stderr();
+    let stderr_task = async {
+        let mut buf = Vec::new();
+        if let Some(reader) = stderr_reader.as_mut() {
+            let _ = reader.take(8 * 1024).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let write_task = async {
+        let mut stdin = attached
+            .stdin()
+            .ok_or_else(|| anyhow::anyhow!("pods/exec stdin unavailable"))?;
+        stdin.write_all(payload_json).await?;
+        stdin.shutdown().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (write_res, stderr_bytes, status) = match status_fut {
+        Some(status_fut) => {
+            let (w, err, st) = tokio::join!(write_task, stderr_task, status_fut);
+            (w, err, st)
+        }
+        None => {
+            let (w, err) = tokio::join!(write_task, stderr_task);
+            (w, err, None)
+        }
+    };
+    attached.join().await?;
+    write_res?;
+    if let Some(status) = status
+        && status.status.as_deref() != Some("Success")
+    {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        anyhow::bail!(
+            "{action_label} failed ({:?}): {}",
+            status.message,
+            stderr.trim()
+        );
+    }
+    Ok(())
 }

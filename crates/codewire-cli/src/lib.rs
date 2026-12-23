@@ -598,6 +598,16 @@ What to do next:
     #[cfg(target_os = "linux")]
     #[command(name = "__pod-runtime-stage-ram-blob-grant", hide = true)]
     PodRuntimeStageRamBlobGrant,
+    /// Host-only helper invoked by orchestration over `pods/exec` to stage a
+    /// one-shot target live-migration mTLS bundle into `/codewire/run` (#8023).
+    #[cfg(target_os = "linux")]
+    #[command(name = "__pod-runtime-stage-live-migration-receive", hide = true)]
+    PodRuntimeStageLiveMigrationReceive,
+    /// Host-only helper invoked by orchestration over `pods/exec` to stage a
+    /// one-shot source live-migration send request into `/codewire/run` (#8023).
+    #[cfg(target_os = "linux")]
+    #[command(name = "__pod-runtime-stage-live-migration-send", hide = true)]
+    PodRuntimeStageLiveMigrationSend,
     /// Isolated Phase 1 arbitrary-OCI pull+unpack helper invoked by guest init
     /// inside a `Seed::for_oci_pull` VM.
     #[cfg(target_os = "linux")]
@@ -1136,6 +1146,16 @@ where
         #[cfg(target_os = "linux")]
         Command::PodRuntimeStageRamBlobGrant => {
             codewire_local_vmm::pod_runtime::stage_pod_runtime_ram_blob_upload_grant()
+                .map_err(anyhow::Error::from)
+        }
+        #[cfg(target_os = "linux")]
+        Command::PodRuntimeStageLiveMigrationReceive => {
+            codewire_local_vmm::pod_runtime::stage_pod_runtime_live_migration_receive()
+                .map_err(anyhow::Error::from)
+        }
+        #[cfg(target_os = "linux")]
+        Command::PodRuntimeStageLiveMigrationSend => {
+            codewire_local_vmm::pod_runtime::stage_pod_runtime_live_migration_send()
                 .map_err(anyhow::Error::from)
         }
         #[cfg(target_os = "linux")]

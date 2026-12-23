@@ -14,6 +14,7 @@
 
 pub mod mtls;
 pub mod source;
+pub mod staging;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,11 @@ pub use mtls::{
 };
 pub use source::{
     LiveMigratableVm, SourceMigrationOutcome, SourceMigrationRequest, run_source_migration,
+};
+pub use staging::{
+    LIVE_MIGRATION_RECEIVE_FILE_ENV, LIVE_MIGRATION_RECEIVE_FILE_NAME,
+    LIVE_MIGRATION_SEND_FILE_ENV, LIVE_MIGRATION_SEND_FILE_NAME, StagedLiveMigrationReceive,
+    StagedLiveMigrationSend, stage_receive_from_reader, stage_send_from_reader,
 };
 
 /// Host-observed Pod log marker for live-migration lifecycle events.
@@ -157,6 +163,45 @@ fn now_unix_ms() -> u128 {
         .map_or(0, |since| since.as_millis())
 }
 
+/// Loads the target's ephemeral mTLS bundle from `paths.migration_tls_dir` if
+/// pre-populated, or waits for orchestration to stage it into
+/// `/codewire/run/live-migration-receive.json` via `pods/exec`.
+async fn load_or_wait_receive_tls_bundle(
+    paths: &PodPaths,
+    expected_generation: u64,
+    mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+) -> Result<Option<MigrationTlsBundle>, LiveMigrationError> {
+    match MigrationTlsBundle::load_from_dir(&paths.migration_tls_dir) {
+        Ok(bundle) => return Ok(Some(bundle)),
+        Err(LiveMigrationError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let staged_path = std::env::var_os(LIVE_MIGRATION_RECEIVE_FILE_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| paths.run_directory.join(LIVE_MIGRATION_RECEIVE_FILE_NAME));
+    let deadline = tokio::time::Instant::now() + staging::RECEIVE_TLS_WAIT_TIMEOUT;
+    loop {
+        if let Some(staged) = StagedLiveMigrationReceive::try_consume_from_file(&staged_path)? {
+            if staged.operation_generation != expected_generation {
+                return Err(LiveMigrationError::InvalidTlsMaterial(
+                    "staged receive operation_generation mismatch",
+                ));
+            }
+            return Ok(Some(staged.tls_bundle));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(LiveMigrationError::Timeout);
+        }
+        let wait = staging::RECEIVE_TLS_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            () = stop.as_mut() => return Ok(None),
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
 /// Target Pod startup mode for `CODEWIRE_VM_STATE=receive-migration` (#8023):
 /// 1. Validates raw Block PVC + `operation_generation` + ephemeral mTLS bundle.
 /// 2. Launches Cloud Hypervisor in bare `--api-socket` receiver mode and binds
@@ -199,7 +244,24 @@ pub(super) async fn receive_and_wait(
         ));
     }
 
-    let tls_bundle = MigrationTlsBundle::load_from_dir(&paths.migration_tls_dir)?;
+    let tls_bundle =
+        match load_or_wait_receive_tls_bundle(paths, operation_generation, stop.as_mut()).await {
+            Ok(Some(bundle)) => bundle,
+            Ok(None) => {
+                eprintln!(
+                    "{}",
+                    format_receive_failed_line(operation_generation, "stopped-before-tls")
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    format_receive_failed_line(operation_generation, error.reason_code())
+                );
+                return Err(error.into());
+            }
+        };
     let hosted_settings = hosted::read_settings(
         |name| std::env::var(name).ok(),
         &paths.hosted,

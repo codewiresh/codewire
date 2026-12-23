@@ -108,6 +108,10 @@ pub struct FakeRuntimeDriver {
     pub staged_ram_blob_grants: Mutex<Vec<(String, Vec<u8>)>>,
     /// Scripted error for `stage_ram_blob_upload_grant`.
     pub stage_ram_blob_error: Mutex<Option<String>>,
+    /// Recorded `stage_live_migration_receive(member_name, payload_json)` calls.
+    pub staged_live_migration_receives: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Recorded `stage_live_migration_send(member_name, payload_json)` calls.
+    pub staged_live_migration_sends: Mutex<Vec<(String, Vec<u8>)>>,
     /// Recorded `set_vm_restore_generation(environment_id, generation)` calls.
     pub vm_restore_generation_calls: Mutex<Vec<(String, Option<u64>)>>,
     /// Recorded `set_claim_vm_restore_generation(claim_name, generation)` calls.
@@ -1335,6 +1339,32 @@ impl RuntimeAccess for FakeRuntimeDriver {
             .lock()
             .unwrap()
             .push((member_name.to_owned(), grant_json.to_vec()));
+        Ok(())
+    }
+
+    async fn stage_live_migration_receive(
+        &self,
+        _placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        self.staged_live_migration_receives
+            .lock()
+            .unwrap()
+            .push((member_name.to_owned(), payload_json.to_vec()));
+        Ok(())
+    }
+
+    async fn stage_live_migration_send(
+        &self,
+        _placement: &Placement,
+        member_name: &str,
+        payload_json: &[u8],
+    ) -> anyhow::Result<()> {
+        self.staged_live_migration_sends
+            .lock()
+            .unwrap()
+            .push((member_name.to_owned(), payload_json.to_vec()));
         Ok(())
     }
 
