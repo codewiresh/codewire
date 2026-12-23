@@ -14,6 +14,9 @@ pub enum WorkerError {
     #[error("unauthorized request")]
     Unauthorized,
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("VM {0} not found")]
     NotFound(String),
 
@@ -80,7 +83,9 @@ impl WorkerError {
         match self {
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::EpochFencingViolation(_) | Self::AdmissionDenied { .. } => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::EpochFencingViolation(_) | Self::AdmissionDenied { .. } => {
+                StatusCode::FORBIDDEN
+            }
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::AlreadyExists(_)
             | Self::InvalidStateTransition { .. }

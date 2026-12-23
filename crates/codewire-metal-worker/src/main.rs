@@ -14,17 +14,23 @@ use codewire_metal_worker::migration::EpochVerifier;
 use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
 };
+use codewire_metal_worker::mtls::{
+    CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV, MtlsAuthorizer,
+};
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::server::{
-    ServerState, build_mtls_router, build_router, resolve_control_listen_addr,
+    ServerState, build_metrics_router, build_mtls_router, build_router, resolve_control_listen_addr,
 };
 use codewire_metal_worker::tap_ebpf::{
     DEFAULT_EGRESS_PROXY_IP, DEFAULT_EGRESS_PROXY_PORT, DEFAULT_NODE_IP, TapIsolationConfig,
     TapIsolationEnforcer,
 };
+use codewire_metal_worker::uffd_peer::PeerTlsConfig;
 use codewire_metal_worker::uid_pool::{DEFAULT_UID_BASE, DEFAULT_UID_REUSE_COOLDOWN};
 use codewire_metal_worker::vmm::CloudHypervisorBackend;
 use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener, TlsPeer};
+
+const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:9461";
 
 #[derive(Parser)]
 #[command(name = "cw-metal-worker")]
@@ -35,6 +41,10 @@ struct Cli {
 
     #[arg(long)]
     listen_addr: Option<SocketAddr>,
+
+    /// Dedicated listen address for Prometheus `GET /metrics` (default `0.0.0.0:9461`).
+    #[arg(long)]
+    metrics_addr: Option<SocketAddr>,
 
     #[arg(long)]
     state_root: Option<PathBuf>,
@@ -106,6 +116,16 @@ struct Cli {
     #[arg(long)]
     tls_client_ca_path: Option<PathBuf>,
 
+    /// Comma-separated exact DNS/URI SANs authorized as control-plane callers
+    /// when mTLS is enabled (defaults to `codewire-orchestration`).
+    #[arg(long)]
+    tls_allowed_control_sans: Option<String>,
+
+    /// Comma-separated exact DNS/URI SANs authorized as peer `cw-metal-worker`
+    /// callers (snapshot manifest/chunk routes only) when mTLS is enabled.
+    #[arg(long)]
+    tls_allowed_peer_sans: Option<String>,
+
     /// Start of inclusive TCP port range for `cwmig://` listeners (default 9444; 0 = ephemeral).
     #[arg(long)]
     migration_port_start: Option<u16>,
@@ -120,6 +140,7 @@ impl std::fmt::Debug for Cli {
         f.debug_struct("Cli")
             .field("node_name", &self.node_name)
             .field("listen_addr", &self.listen_addr)
+            .field("metrics_addr", &self.metrics_addr)
             .field("state_root", &self.state_root)
             .field("cgroup_root", &self.cgroup_root)
             .field("netns_dir", &self.netns_dir)
@@ -145,6 +166,8 @@ impl std::fmt::Debug for Cli {
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("tls_client_ca_path", &self.tls_client_ca_path)
+            .field("tls_allowed_control_sans", &self.tls_allowed_control_sans)
+            .field("tls_allowed_peer_sans", &self.tls_allowed_peer_sans)
             .field("migration_port_start", &self.migration_port_start)
             .field("migration_port_end", &self.migration_port_end)
             .finish()
@@ -246,6 +269,16 @@ async fn main() -> anyhow::Result<()> {
             "upgraded unspecified CW_METAL_LISTEN_ADDR to Pod IP so control API is never exposed on loopback"
         );
     }
+    let metrics_addr: SocketAddr = env_or(
+        cli.metrics_addr,
+        "CW_METAL_METRICS_ADDR",
+        DEFAULT_METRICS_ADDR.parse()?,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    anyhow::ensure!(
+        metrics_addr.port() == 0 || listen_addr.port() == 0 || metrics_addr != listen_addr,
+        "CW_METAL_METRICS_ADDR ({metrics_addr}) must not match CW_METAL_LISTEN_ADDR ({listen_addr})"
+    );
     let state_root = env_or(
         cli.state_root,
         "CW_METAL_STATE_ROOT",
@@ -376,24 +409,47 @@ async fn main() -> anyhow::Result<()> {
     let tls_cert_path = opt_env_path(cli.tls_cert_path, "CW_METAL_TLS_CERT_PATH");
     let tls_key_path = opt_env_path(cli.tls_key_path, "CW_METAL_TLS_KEY_PATH");
     let tls_client_ca_path = opt_env_path(cli.tls_client_ca_path, "CW_METAL_TLS_CLIENT_CA_PATH");
-    let tls_files = match (tls_cert_path, tls_key_path, tls_client_ca_path) {
-        (None, None, None) => None,
+    let tls_allowed_control_sans = opt_env_string(
+        cli.tls_allowed_control_sans,
+        CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV,
+    );
+    let tls_allowed_peer_sans = opt_env_string(
+        cli.tls_allowed_peer_sans,
+        CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
+    );
+    let (tls_files, mtls_authorizer, peer_tls_config) = match (
+        tls_cert_path,
+        tls_key_path,
+        tls_client_ca_path,
+    ) {
+        (None, None, None) => (None, None, None),
         (Some(cert), Some(key), client_ca) => {
-            let mut files =
-                ServerTlsFiles::new(cert, key).context("configure cw-metal-worker server TLS")?;
-            let mtls = if let Some(ca) = client_ca {
+            let mut files = ServerTlsFiles::new(cert.clone(), key.clone())
+                .context("configure cw-metal-worker server TLS")?;
+            let (authorizer, peer_tls) = if let Some(ca) = client_ca {
                 files = files
-                    .with_client_roots(ca)
+                    .with_client_roots(ca.clone())
                     .context("configure cw-metal-worker mTLS client CA")?;
-                true
+                let auth = MtlsAuthorizer::from_csv(
+                    tls_allowed_control_sans.as_deref(),
+                    tls_allowed_peer_sans.as_deref(),
+                )
+                .context("configure cw-metal-worker mTLS caller SAN authorizer")?;
+                let peer_tls = PeerTlsConfig {
+                    ca_cert_path: ca,
+                    client_cert_path: cert,
+                    client_key_path: key,
+                };
+                (Some(auth), Some(peer_tls))
             } else {
-                false
+                (None, None)
             };
             files
                 .validate()
                 .await
                 .context("validate cw-metal-worker TLS certificate and key files")?;
-            Some((files, mtls))
+            let mtls = authorizer.is_some();
+            (Some((files, mtls)), authorizer, peer_tls)
         }
         _ => {
             anyhow::bail!(
@@ -484,6 +540,9 @@ async fn main() -> anyhow::Result<()> {
             .with_peer_auth_token(peer_auth_token)
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
             .with_migration_tunnel_port_range(migration_port_start, migration_port_end);
+    if let Some(peer_tls) = peer_tls_config {
+        manager = manager.with_peer_tls(peer_tls);
+    }
     if let Some(ip) = std::env::var("CW_METAL_WORKER_IP")
         .ok()
         .or_else(|| std::env::var("POD_IP").ok())
@@ -558,6 +617,7 @@ async fn main() -> anyhow::Result<()> {
         pagemap_verified = capacity.pagemap_verified,
         shared_memory_disabled = capacity.shared_memory_disabled,
         listen_addr = %listen_addr,
+        metrics_addr = %metrics_addr,
         tls_enabled = tls_files.is_some(),
         mtls_enabled = tls_files.as_ref().is_some_and(|(_, mtls)| *mtls),
         migration_advertise_ip = %migration_advertise_ip,
@@ -573,32 +633,70 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .with_context(|| format!("bind {listen_addr}"))?;
+    let metrics_listener = tokio::net::TcpListener::bind(metrics_addr)
+        .await
+        .with_context(|| format!("bind metrics {metrics_addr}"))?;
 
-    match tls_files {
-        Some((files, true)) => {
-            let tls_listener = PeerTlsListener::new(listener, files)
-                .context("initialize mTLS control API listener")?;
-            axum::serve(
-                tls_listener,
-                build_mtls_router(state).into_make_service_with_connect_info::<TlsPeer>(),
-            )
-            .with_graceful_shutdown(shutdown_signal())
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+    let mut metrics_shutdown = shutdown_rx.clone();
+    let metrics_state = state.clone();
+    let metrics_fut = async move {
+        axum::serve(metrics_listener, build_metrics_router(metrics_state))
+            .with_graceful_shutdown(async move {
+                // Watch channel closes only if the shutdown sender was dropped.
+                let _ = metrics_shutdown.wait_for(|v| *v).await;
+            })
             .await
-            .context("serve cw-metal-worker mTLS control API")
-        }
-        Some((files, false)) => {
-            let tls_listener =
-                TlsListener::new(listener, files).context("initialize TLS control API listener")?;
-            axum::serve(tls_listener, build_router(state))
-                .with_graceful_shutdown(shutdown_signal())
+            .context("serve cw-metal-worker Prometheus metrics")
+    };
+
+    let mut control_shutdown = shutdown_rx;
+    let control_fut = async move {
+        match (tls_files, mtls_authorizer) {
+            (Some((files, true)), Some(authorizer)) => {
+                let tls_listener = PeerTlsListener::new(listener, files)
+                    .context("initialize mTLS control API listener")?;
+                axum::serve(
+                    tls_listener,
+                    build_mtls_router(state, authorizer)
+                        .into_make_service_with_connect_info::<TlsPeer>(),
+                )
+                .with_graceful_shutdown(async move {
+                    // Watch channel closes only if the shutdown sender was dropped.
+                    let _ = control_shutdown.wait_for(|v| *v).await;
+                })
                 .await
-                .context("serve cw-metal-worker TLS control API")
+                .context("serve cw-metal-worker mTLS control API")
+            }
+            (Some((files, false)), _) => {
+                let tls_listener = TlsListener::new(listener, files)
+                    .context("initialize TLS control API listener")?;
+                axum::serve(tls_listener, build_router(state))
+                    .with_graceful_shutdown(async move {
+                        // Watch channel closes only if the shutdown sender was dropped.
+                        let _ = control_shutdown.wait_for(|v| *v).await;
+                    })
+                    .await
+                    .context("serve cw-metal-worker TLS control API")
+            }
+            (None, _) => axum::serve(listener, build_router(state))
+                .with_graceful_shutdown(async move {
+                    // Watch channel closes only if the shutdown sender was dropped.
+                    let _ = control_shutdown.wait_for(|v| *v).await;
+                })
+                .await
+                .context("serve cw-metal-worker control API"),
+            (Some((_, true)), None) => {
+                anyhow::bail!("mTLS enabled without caller SAN authorizer")
+            }
         }
-        None => axum::serve(listener, build_router(state))
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .context("serve cw-metal-worker control API"),
-    }
+    };
+
+    tokio::try_join!(control_fut, metrics_fut).map(|_| ())
 }
 
 fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {
@@ -610,6 +708,16 @@ fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+fn opt_env_string(cli_value: Option<String>, env_key: &str) -> Option<String> {
+    if cli_value.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return cli_value;
+    }
+    std::env::var(env_key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 async fn shutdown_signal() {

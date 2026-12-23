@@ -270,6 +270,8 @@ pub struct MetalVmManager {
     pub(crate) uffd_fallback_policy: UffdFallbackPolicy,
     /// Optional bearer token used when fetching UFFD chunks from peer workers.
     pub(crate) peer_auth_token: Option<Arc<String>>,
+    /// Optional mTLS client configuration for worker-to-worker UFFD fetches.
+    pub(crate) peer_tls: Option<crate::uffd_peer::PeerTlsConfig>,
     /// Optional bearer token used when accessing an internal R2 HTTP gateway.
     pub(crate) r2_auth_token: Option<Arc<String>>,
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
@@ -365,6 +367,7 @@ impl MetalVmManager {
             download_scheduler,
             uffd_fallback_policy: UffdFallbackPolicy::InMemoryFallback,
             peer_auth_token: None,
+            peer_tls: None,
             r2_auth_token: None,
             worker_ip: None,
             cpu_burst_max_vcpus: 0,

@@ -65,11 +65,11 @@ mod confidential;
 mod config;
 mod containment;
 pub use config::{
-    CW_METAL_AUTH_TOKEN_ENV, CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV,
-    CW_METAL_DEFAULT_IGVM_PATH_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV,
-    CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV, CW_METAL_REQUEST_TIMEOUT_SECS_ENV,
-    CW_METAL_REQUIRE_TLS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV, CW_METAL_WORKER_ENDPOINTS_ENV,
-    MetalDriverConfig, MetalWorkerEndpoint,
+    CW_METAL_ALLOW_INSECURE_HTTP_ENV, CW_METAL_AUTH_TOKEN_ENV,
+    CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV, CW_METAL_DEFAULT_IGVM_PATH_ENV,
+    CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV,
+    CW_METAL_REQUEST_TIMEOUT_SECS_ENV, CW_METAL_REQUIRE_TLS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV,
+    CW_METAL_WORKER_ENDPOINTS_ENV, MetalDriverConfig, MetalWorkerEndpoint,
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
@@ -192,6 +192,15 @@ impl MetalDriver {
             !config.auth_token.trim().is_empty(),
             "MetalDriver requires a non-empty auth_token"
         );
+        if config.tls.is_some() {
+            for ep in &config.endpoints {
+                anyhow::ensure!(
+                    ep.base_url.starts_with("https://"),
+                    "MetalDriver plaintext http:// endpoint {:?} is forbidden when TLS/mTLS is configured",
+                    ep.base_url
+                );
+            }
+        }
         let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
         let tunnel_client =
             tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;

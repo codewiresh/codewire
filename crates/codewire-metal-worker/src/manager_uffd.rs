@@ -17,7 +17,7 @@ use crate::uffd::{
 use crate::uffd_bridge::{FatalFaultCallback, UffdBridgeMode, UffdFallbackPolicy};
 use crate::uffd_peer::{
     ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DEFAULT_UFFD_CACHE_BYTES, DemandFaultResponse,
-    FaultResolutionKind, HttpPeerChunkSource,
+    FaultResolutionKind, HttpPeerChunkSource, PeerTlsConfig,
 };
 use crate::uffd_r2::{
     DEFAULT_R2_FETCH_TIMEOUT, HttpR2ObjectStore, R2AeadChunkSource, R2ObjectStore,
@@ -79,6 +79,13 @@ impl MetalVmManager {
     /// unavailable (default: [`UffdFallbackPolicy::InMemoryFallback`]).
     pub fn with_uffd_fallback_policy(mut self, policy: UffdFallbackPolicy) -> Self {
         self.uffd_fallback_policy = policy;
+        self
+    }
+
+    /// Configure mTLS client material for worker-to-worker UFFD snapshot
+    /// manifest and chunk fetches over `https://`.
+    pub fn with_peer_tls(mut self, tls: PeerTlsConfig) -> Self {
+        self.peer_tls = Some(tls);
         self
     }
 
@@ -242,10 +249,11 @@ impl MetalVmManager {
                 )?) as Arc<dyn ChunkSource>;
                 (r2.manifest.clone(), source, true)
             } else if let Some(peer_url) = peer_worker_url {
-                let peer = Arc::new(HttpPeerChunkSource::new(
+                let peer = Arc::new(HttpPeerChunkSource::new_with_tls(
                     peer_url,
                     self.peer_auth_token.clone(),
                     DEFAULT_PEER_FETCH_TIMEOUT,
+                    self.peer_tls.as_ref(),
                 )?);
                 let manifest = peer.fetch_manifest(organization_id, snapshot_id).await?;
                 (manifest, peer as Arc<dyn ChunkSource>, true)

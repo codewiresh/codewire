@@ -42,7 +42,8 @@ fn test_state() -> (ServerState, tempfile::TempDir) {
 async fn mtls_router_matches_plain_router_routes_and_enforces_client_cert() {
     let (state, _dir) = test_state();
     let plain = build_router(state.clone());
-    let mtls = build_mtls_router(state);
+    let mtls = build_mtls_router(state.clone(), MtlsAuthorizer::default_control_plane());
+    let metrics = build_metrics_router(state);
 
     // `/v1/healthz` stays accessible without a client cert.
     let health = mtls
@@ -58,15 +59,67 @@ async fn mtls_router_matches_plain_router_routes_and_enforces_client_cert() {
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
 
-    // Every protected route (including connect and upload-r2) must be
-    // registered on both routers and return 401 (never 404) on
+    // `/metrics` must NOT be served on the control port (neither plain nor mTLS).
+    for (label, router) in [("plain", plain.clone()), ("mtls", mtls.clone())] {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{label} control router must not expose GET /metrics"
+        );
+    }
+
+    // Dedicated metrics router serves ONLY `GET /metrics` and nothing else.
+    let metrics_ok = metrics
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_ok.status(), StatusCode::OK);
+    for forbidden_path in ["/v1/healthz", "/v1/capacity", "/v1/vms"] {
+        let resp = metrics
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(forbidden_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "dedicated metrics router must not serve {forbidden_path}"
+        );
+    }
+
+    // Every protected route (including connect, peer snapshot, and upload-r2)
+    // must be registered on both routers and return 401 (never 404) on
     // `build_mtls_router` when no verified client certificate is present.
     let routes = [
-        (Method::GET, "/metrics"),
         (Method::GET, "/v1/capacity"),
         (Method::GET, "/v1/telemetry"),
         (Method::GET, "/v1/vms"),
         (Method::GET, "/v1/vms/vm-missing/connect/daemon"),
+        (Method::GET, "/v1/snapshots/snap-missing/manifest"),
+        (Method::GET, "/v1/snapshots/snap-missing/chunks/0"),
         (Method::POST, "/v1/snapshots/snap-missing/upload-r2"),
     ];
     for (method, uri) in routes {

@@ -25,6 +25,7 @@ use crate::migration::{
     RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
     TransferMigrationRequest, TransferMigrationResponse,
 };
+use crate::mtls::{MtlsAuthorizer, MtlsCallerRole};
 use crate::overlay::OverlayRouteEntry;
 use crate::telemetry::{
     QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
@@ -98,9 +99,8 @@ pub struct ServerState {
     pub auth_token: Arc<String>,
 }
 
-fn build_protected_routes() -> Router<ServerState> {
+fn build_control_plane_routes() -> Router<ServerState> {
     Router::new()
-        .route("/metrics", get(metrics))
         .route("/v1/capacity", get(capacity))
         .route("/v1/telemetry", get(list_telemetry))
         .route("/v1/vms", get(list_vms).post(create_vm))
@@ -137,14 +137,6 @@ fn build_protected_routes() -> Router<ServerState> {
         .route("/v1/overlay/routes/remove", post(remove_overlay_route))
         .route("/v1/snapshots/{snapshot_id}", delete(delete_snapshot))
         .route(
-            "/v1/snapshots/{snapshot_id}/manifest",
-            get(get_snapshot_manifest),
-        )
-        .route(
-            "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
-            get(get_snapshot_chunk),
-        )
-        .route(
             "/v1/snapshots/{snapshot_id}/upload-r2",
             post(upload_snapshot_r2),
         )
@@ -162,35 +154,91 @@ fn build_protected_routes() -> Router<ServerState> {
         .route("/v1/attest", post(attest_vm))
 }
 
+fn build_peer_snapshot_routes() -> Router<ServerState> {
+    Router::new()
+        .route(
+            "/v1/snapshots/{snapshot_id}/manifest",
+            get(get_snapshot_manifest),
+        )
+        .route(
+            "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
+            get(get_snapshot_chunk),
+        )
+}
+
 /// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
-/// certificate verification on every endpoint except `GET /v1/healthz`
-/// (which kubelet probes without a client certificate).
-pub fn build_mtls_router(state: ServerState) -> Router {
-    let protected = build_protected_routes()
-        .layer(middleware::from_fn(require_verified_mtls_client))
+/// certificate verification and caller SAN role authorization on every control
+/// endpoint except `GET /v1/healthz` (which kubelet probes without a client
+/// certificate). `GET /metrics` is served separately via [`build_metrics_router`].
+pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Router {
+    let authorizer = Arc::new(authorizer);
+    let control_plane = build_control_plane_routes()
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&authorizer),
+            require_control_plane_mtls,
+        ))
+        .with_state(state.clone());
+    let peer_snapshot = build_peer_snapshot_routes()
+        .route_layer(middleware::from_fn_with_state(
+            authorizer,
+            require_peer_or_control_mtls,
+        ))
         .with_state(state);
 
     Router::new()
         .route("/v1/healthz", get(healthz))
-        .merge(protected)
+        .merge(control_plane)
+        .merge(peer_snapshot)
 }
 
-async fn require_verified_mtls_client(req: Request, next: Next) -> Response {
-    let has_verified_client = req
-        .extensions()
-        .get::<ConnectInfo<TlsPeer>>()
-        .is_some_and(|ConnectInfo(peer)| peer.client.is_some());
-    if !has_verified_client {
+async fn require_control_plane_mtls(
+    State(authorizer): State<Arc<MtlsAuthorizer>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
         return WorkerError::Unauthorized.into_response();
+    };
+    match authorizer.authorize_peer(peer) {
+        Ok(MtlsCallerRole::ControlPlane) => next.run(req).await,
+        Ok(MtlsCallerRole::PeerWorker) => WorkerError::Forbidden(
+            "peer worker mTLS identity is not permitted on control-plane routes".to_owned(),
+        )
+        .into_response(),
+        Err(err) => err.into_response(),
     }
-    next.run(req).await
 }
 
-/// Build the `cw-metal-worker` HTTP router.
-pub fn build_router(state: ServerState) -> Router {
+async fn require_peer_or_control_mtls(
+    State(authorizer): State<Arc<MtlsAuthorizer>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
+        return WorkerError::Unauthorized.into_response();
+    };
+    match authorizer.authorize_peer(peer) {
+        Ok(MtlsCallerRole::ControlPlane | MtlsCallerRole::PeerWorker) => next.run(req).await,
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Build the dedicated Prometheus metrics router serving only `GET /metrics`
+/// on its own listener port (off the control API port).
+pub fn build_metrics_router(state: ServerState) -> Router {
     Router::new()
-        .route("/v1/healthz", get(healthz))
-        .merge(build_protected_routes().with_state(state))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+/// Build the `cw-metal-worker` plaintext control API router (dev/test only).
+/// `GET /metrics` is served separately via [`build_metrics_router`].
+pub fn build_router(state: ServerState) -> Router {
+    Router::new().route("/v1/healthz", get(healthz)).merge(
+        build_control_plane_routes()
+            .merge(build_peer_snapshot_routes())
+            .with_state(state),
+    )
 }
 
 fn require_auth(headers: &HeaderMap, expected: &str) -> Result<(), WorkerError> {

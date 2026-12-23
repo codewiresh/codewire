@@ -7,6 +7,7 @@
 //! SHA-256 verification, and clean background-prefetch cancellation on VM stop,
 //! destroy, or migration fence.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,17 +83,28 @@ pub struct DemandFaultResponse {
     pub stats: UffdPagerStats,
 }
 
-/// Validated HTTP peer worker base URL (`http://<host>[:<port>][/<prefix>]`).
+/// Optional mTLS client configuration for worker-to-worker snapshot manifest
+/// and chunk fetches over `https://`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerTlsConfig {
+    pub ca_cert_path: PathBuf,
+    pub client_cert_path: PathBuf,
+    pub client_key_path: PathBuf,
+}
+
+/// Validated HTTP/HTTPS peer worker base URL (`http[s]://<host>[:<port>][/<prefix>]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerEndpointUrl {
+    is_https: bool,
+    origin: String,
     host_header: String,
     connect_addr: String,
     path_prefix: String,
 }
 
 impl PeerEndpointUrl {
-    /// Parse and validate a peer worker HTTP base URL, rejecting control
-    /// characters and non-HTTP schemes.
+    /// Parse and validate a peer worker HTTP/HTTPS base URL, rejecting control
+    /// characters and non-HTTP(S) schemes.
     pub fn parse(raw: &str) -> Result<Self, WorkerError> {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty()
@@ -104,11 +116,15 @@ impl PeerEndpointUrl {
                 "peer_worker_url contains disallowed whitespace or control characters".into(),
             ));
         }
-        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-            WorkerError::InvalidRequest(format!(
-                "peer_worker_url {trimmed:?} must use the http:// scheme on the encrypted node overlay"
-            ))
-        })?;
+        let (is_https, default_port, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+            (true, 443_u16, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            (false, 80_u16, rest)
+        } else {
+            return Err(WorkerError::InvalidRequest(format!(
+                "peer_worker_url {trimmed:?} must use http:// or https://"
+            )));
+        };
         let (authority, prefix) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
@@ -122,14 +138,17 @@ impl PeerEndpointUrl {
             if authority.contains("]:") {
                 authority.to_owned()
             } else {
-                format!("{authority}:80")
+                format!("{authority}:{default_port}")
             }
         } else if authority.contains(':') {
             authority.to_owned()
         } else {
-            format!("{authority}:80")
+            format!("{authority}:{default_port}")
         };
+        let scheme = if is_https { "https" } else { "http" };
         Ok(Self {
+            is_https,
+            origin: format!("{scheme}://{authority}"),
             host_header: authority.to_owned(),
             connect_addr,
             path_prefix: prefix.trim_end_matches('/').to_owned(),
@@ -145,13 +164,14 @@ impl PeerEndpointUrl {
     }
 }
 
-/// Authenticated, tenant-scoped HTTP/1.1 client for fetching sparse snapshot
+/// Authenticated, tenant-scoped HTTP/HTTPS client for fetching sparse snapshot
 /// manifests and verified RAM chunks from a peer `cw-metal-worker`.
 #[derive(Clone)]
 pub struct HttpPeerChunkSource {
     endpoint: PeerEndpointUrl,
     auth_token: Option<Arc<String>>,
     timeout: Duration,
+    https_client: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for HttpPeerChunkSource {
@@ -163,6 +183,7 @@ impl std::fmt::Debug for HttpPeerChunkSource {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("timeout", &self.timeout)
+            .field("mtls_enabled", &self.https_client.is_some())
             .finish()
     }
 }
@@ -173,11 +194,35 @@ impl HttpPeerChunkSource {
         auth_token: Option<Arc<String>>,
         timeout: Duration,
     ) -> Result<Self, WorkerError> {
+        Self::new_with_tls(peer_worker_url, auth_token, timeout, None)
+    }
+
+    pub fn new_with_tls(
+        peer_worker_url: &str,
+        auth_token: Option<Arc<String>>,
+        timeout: Duration,
+        tls: Option<&PeerTlsConfig>,
+    ) -> Result<Self, WorkerError> {
         let endpoint = PeerEndpointUrl::parse(peer_worker_url)?;
+        let https_client = match (endpoint.is_https, tls) {
+            (false, Some(_)) => {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "plaintext http:// peer_worker_url {peer_worker_url:?} is forbidden when peer mTLS is enabled"
+                )));
+            }
+            (true, None) => {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "https:// peer_worker_url {peer_worker_url:?} requires peer mTLS configuration"
+                )));
+            }
+            (false, None) => None,
+            (true, Some(tls)) => Some(build_peer_mtls_client(timeout, tls)?),
+        };
         Ok(Self {
             endpoint,
             auth_token,
             timeout,
+            https_client,
         })
     }
 
@@ -235,6 +280,11 @@ impl HttpPeerChunkSource {
         organization_id: &str,
         max_bytes: usize,
     ) -> Result<RawHttpResponse, WorkerError> {
+        if let Some(client) = &self.https_client {
+            return self
+                .get_raw_https(client, path, organization_id, max_bytes)
+                .await;
+        }
         let mut stream = TcpStream::connect(&self.endpoint.connect_addr)
             .await
             .map_err(|err| {
@@ -285,6 +335,117 @@ impl HttpPeerChunkSource {
             ))),
         }
     }
+
+    async fn get_raw_https(
+        &self,
+        client: &reqwest::Client,
+        path: &str,
+        organization_id: &str,
+        max_bytes: usize,
+    ) -> Result<RawHttpResponse, WorkerError> {
+        let url = format!("{}{path}", self.endpoint.origin);
+        let mut req = client
+            .get(&url)
+            .header(SNAPSHOT_ORG_HEADER, organization_id);
+        if let Some(token) = &self.auth_token {
+            validate_header_value(token, "authorization")?;
+            req = req.bearer_auth(token.as_str());
+        }
+        let resp = req.send().await.map_err(|err| {
+            WorkerError::Uffd(format!(
+                "peer worker HTTPS request {path} to {} failed: {err}",
+                self.endpoint.connect_addr
+            ))
+        })?;
+        let status = resp.status().as_u16();
+        let chunk_sha256 = resp
+            .headers()
+            .get(CHUNK_SHA256_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        match status {
+            200..=299 => {
+                let bytes = resp.bytes().await.map_err(|err| {
+                    WorkerError::Uffd(format!("read peer HTTPS response {path}: {err}"))
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err(WorkerError::Uffd(format!(
+                        "peer HTTPS response {path} exceeded {max_bytes} bytes"
+                    )));
+                }
+                Ok(RawHttpResponse {
+                    status,
+                    chunk_sha256,
+                    body: bytes.to_vec(),
+                })
+            }
+            401 => Err(WorkerError::Unauthorized),
+            403 => Err(WorkerError::EpochFencingViolation(format!(
+                "peer denied tenant-scoped snapshot access for {path}"
+            ))),
+            404 => Err(WorkerError::NotFound(path.to_owned())),
+            code => Err(WorkerError::Uffd(format!(
+                "peer worker returned HTTP {code} for {path}"
+            ))),
+        }
+    }
+}
+
+fn build_peer_mtls_client(
+    timeout: Duration,
+    tls: &PeerTlsConfig,
+) -> Result<reqwest::Client, WorkerError> {
+    let ca_pem = std::fs::read(&tls.ca_cert_path).map_err(|err| {
+        WorkerError::Uffd(format!(
+            "read peer mTLS CA cert {:?}: {err}",
+            tls.ca_cert_path
+        ))
+    })?;
+    let ca_certs = reqwest::Certificate::from_pem_bundle(&ca_pem).map_err(|err| {
+        WorkerError::Uffd(format!(
+            "parse peer mTLS CA bundle {:?}: {err}",
+            tls.ca_cert_path
+        ))
+    })?;
+    if ca_certs.is_empty() {
+        return Err(WorkerError::Uffd(format!(
+            "peer mTLS CA bundle {:?} contains no certificates",
+            tls.ca_cert_path
+        )));
+    }
+    let mut combined = std::fs::read(&tls.client_cert_path).map_err(|err| {
+        WorkerError::Uffd(format!(
+            "read peer mTLS client cert {:?}: {err}",
+            tls.client_cert_path
+        ))
+    })?;
+    if !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    let key_pem = std::fs::read(&tls.client_key_path).map_err(|err| {
+        WorkerError::Uffd(format!(
+            "read peer mTLS client key {:?}: {err}",
+            tls.client_key_path
+        ))
+    })?;
+    combined.extend_from_slice(&key_pem);
+    let identity = reqwest::Identity::from_pem(&combined).map_err(|err| {
+        WorkerError::Uffd(format!(
+            "parse peer mTLS client identity from {:?} and {:?}: {err}",
+            tls.client_cert_path, tls.client_key_path
+        ))
+    })?;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .tls_built_in_root_certs(false)
+        .identity(identity);
+    for cert in ca_certs {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|err| WorkerError::Uffd(format!("build peer mTLS HTTP client: {err}")))
 }
 
 #[async_trait]
@@ -561,10 +722,25 @@ mod tests {
             "/metal/v1/snapshots/snap-1/chunks/0"
         );
 
-        assert!(PeerEndpointUrl::parse("https://127.0.0.1:9443").is_err());
+        let https_ep =
+            PeerEndpointUrl::parse("https://worker-a.internal:9443/metal").expect("valid https");
+        assert!(https_ep.is_https);
+        assert_eq!(https_ep.connect_addr, "worker-a.internal:9443");
+        assert_eq!(
+            https_ep.path_for("/v1/snapshots/snap-1/manifest"),
+            "/metal/v1/snapshots/snap-1/manifest"
+        );
+
+        assert!(PeerEndpointUrl::parse("ftp://127.0.0.1:9443").is_err());
         assert!(PeerEndpointUrl::parse("http://127.0.0.1:9443\r\nEvil: 1").is_err());
         assert!(PeerEndpointUrl::parse("http://user@127.0.0.1:9443").is_err());
         assert!(PeerEndpointUrl::parse("").is_err());
+
+        // https:// without PeerTlsConfig fails closed.
+        assert!(
+            HttpPeerChunkSource::new("https://127.0.0.1:9443", None, DEFAULT_PEER_FETCH_TIMEOUT)
+                .is_err()
+        );
     }
 
     #[test]

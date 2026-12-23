@@ -1772,7 +1772,7 @@ mod tests {
         let cfg = MetalDriverConfig::from_env_lookup(lookup_from(&[
             (
                 CW_METAL_WORKER_ENDPOINTS_ENV,
-                "metal-0=http://10.0.0.1:9443/, https://10.0.0.2:9443",
+                "metal-0=https://10.0.0.1:9443/, https://10.0.0.2:9443",
             ),
             (CW_METAL_AUTH_TOKEN_ENV, "tok-1"),
             (CW_METAL_V2_ALLOWED_ORGS_ENV, "org-a, org-b"),
@@ -1787,7 +1787,7 @@ mod tests {
             vec![
                 MetalWorkerEndpoint {
                     node_name: "metal-0".into(),
-                    base_url: "http://10.0.0.1:9443".into(),
+                    base_url: "https://10.0.0.1:9443".into(),
                 },
                 MetalWorkerEndpoint {
                     node_name: "10.0.0.2".into(),
@@ -1803,7 +1803,7 @@ mod tests {
 
         // Legacy env name fallback remains supported when CW_METAL_V2_ALLOWED_ORGS is unset.
         let fallback_cfg = MetalDriverConfig::from_env_lookup(lookup_from(&[
-            (CW_METAL_WORKER_ENDPOINTS_ENV, "http://10.0.0.3:9443"),
+            (CW_METAL_WORKER_ENDPOINTS_ENV, "https://10.0.0.3:9443"),
             (CW_METAL_AUTH_TOKEN_ENV, "tok-2"),
             (METAL_V2_ALLOWED_ORG_IDS_ENV, "org-legacy"),
         ]))

@@ -27,7 +27,7 @@ use codewire_metal_worker::ch_api::MigrationTransportUrl;
 use codewire_metal_worker::error::WorkerError;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::netns::InMemoryNetnsManager;
-use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::server::{ServerState, build_metrics_router, build_router};
 use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources};
 use codewire_metal_worker::uid_pool::{DEFAULT_UID_BASE, UidSlot};
 use codewire_metal_worker::vmm::{
@@ -704,10 +704,12 @@ async fn manager_and_http_metrics_enforce_admission_before_every_launch_and_roll
         .expect("init manager")
         .with_admission_gate(gate),
     );
-    let router = build_router(ServerState {
+    let state = ServerState {
         manager: Arc::clone(&manager),
         auth_token: Arc::new(TEST_AUTH_TOKEN.to_owned()),
-    });
+    };
+    let router = build_router(state.clone());
+    let metrics_router = build_metrics_router(state);
 
     // 1. ColdBoot via HTTP -> 201 Created, admission allowed.
     let body = serde_json::to_vec(&create_request("vm-cold", LaunchMode::ColdBoot)).unwrap();
@@ -756,8 +758,20 @@ async fn manager_and_http_metrics_enforce_admission_before_every_launch_and_roll
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert_eq!(vmm.launches(), 3);
 
-    // 4. GET /metrics exposes Prometheus counters with 3 admitted decisions.
-    let metrics_resp = router
+    // 4. GET /metrics is served on the dedicated metrics router (not the control port).
+    let control_metrics_resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(control_metrics_resp.status(), StatusCode::NOT_FOUND);
+
+    let metrics_resp = metrics_router
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -819,10 +833,12 @@ async fn manager_and_http_metrics_enforce_admission_before_every_launch_and_roll
         .expect("init deny manager")
         .with_admission_gate(deny_gate),
     );
-    let deny_router = build_router(ServerState {
+    let deny_state = ServerState {
         manager: Arc::clone(&deny_manager),
         auth_token: Arc::new(TEST_AUTH_TOKEN.to_owned()),
-    });
+    };
+    let deny_router = build_router(deny_state.clone());
+    let deny_metrics_router = build_metrics_router(deny_state);
 
     let body = serde_json::to_vec(&create_request("vm-blocked", LaunchMode::ColdBoot)).unwrap();
     let resp = deny_router
@@ -852,7 +868,7 @@ async fn manager_and_http_metrics_enforce_admission_before_every_launch_and_roll
         "denied VM state dir must be rolled back"
     );
 
-    let deny_metrics_resp = deny_router
+    let deny_metrics_resp = deny_metrics_router
         .oneshot(
             Request::builder()
                 .method("GET")

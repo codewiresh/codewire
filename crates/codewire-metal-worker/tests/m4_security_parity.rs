@@ -1724,19 +1724,41 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
 
 #[tokio::test]
 async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
+    use codewire_metal_worker::mtls::MtlsAuthorizer;
     use codewire_metal_worker::server::build_mtls_router;
+    use codewire_metal_worker::uffd::ChunkSource as _;
+    use codewire_metal_worker::uffd_peer::{
+        DEFAULT_PEER_FETCH_TIMEOUT, HttpPeerChunkSource, PeerTlsConfig,
+    };
     use codewire_tls::test_support::SyntheticPki;
     use codewire_tls::{PeerTlsListener, TlsPeer};
 
     let (_dir, manager) = build_worker("metal-mtls-node", None, 4, 8, 16_384);
+    let (manifest, chunks) = build_snapshot_fixture("org-mtls", "snap-mtls", &[0], 0x5a);
+    let chunk0 = chunks[&0].clone();
+    manager
+        .register_snapshot_chunks(manifest, chunks)
+        .expect("register snapshot chunks");
+
     let pki = SyntheticPki::new("localhost");
-    let (client_cert_path, client_key_path) = pki.client_identity("codewire-orchestration");
+    let (control_cert_path, control_key_path) = pki.client_identity("codewire-orchestration");
+    let (peer_cert_path, peer_key_path) = pki.client_identity("cw-metal-worker-peer");
+    let (rogue_cert_path, rogue_key_path) = pki.client_identity("rogue-caller");
+    let (wildcard_cert_path, wildcard_key_path) = pki.client_identity_with_sans(
+        "wildcard-caller",
+        vec!["*.codewire.svc.cluster.local".into()],
+    );
+
     let server_files = pki
         .files
         .clone()
         .with_client_roots(pki.roots.clone())
         .expect("attach client roots");
     server_files.validate().await.expect("validate server TLS");
+
+    let authorizer =
+        MtlsAuthorizer::from_csv(Some("codewire-orchestration"), Some("cw-metal-worker-peer"))
+            .expect("build mTLS authorizer");
 
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1751,7 +1773,7 @@ async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(
             tls_listener,
-            build_mtls_router(state).into_make_service_with_connect_info::<TlsPeer>(),
+            build_mtls_router(state, authorizer).into_make_service_with_connect_info::<TlsPeer>(),
         )
         .await;
     });
@@ -1759,8 +1781,22 @@ async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
     let ca_pem = fs::read(&pki.roots).expect("read ca");
     let ca_cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse ca");
 
+    let build_mtls_client = |cert_path: &std::path::Path, key_path: &std::path::Path| {
+        let mut combined_pem = fs::read(cert_path).expect("read client cert");
+        combined_pem.push(b'\n');
+        combined_pem.extend_from_slice(&fs::read(key_path).expect("read client key"));
+        let identity = reqwest::Identity::from_pem(&combined_pem).expect("parse client identity");
+        reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca_cert.clone())
+            .identity(identity)
+            .build()
+            .expect("mtls client")
+    };
+
     // 1. Client WITHOUT client cert: /v1/healthz succeeds (kubelet probe),
-    //    but protected /v1/capacity MUST be rejected with 401 even with valid bearer token.
+    //    /metrics is not exposed on the control port (404), and protected
+    //    routes MUST be rejected with 401 even with a valid bearer token.
     let no_cert_client = reqwest::Client::builder()
         .tls_built_in_root_certs(false)
         .add_root_certificate(ca_cert.clone())
@@ -1772,6 +1808,17 @@ async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
         .await
         .expect("healthz");
     assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+
+    let metrics_resp = no_cert_client
+        .get(format!("https://localhost:{}/metrics", addr.port()))
+        .send()
+        .await
+        .expect("metrics on control port");
+    assert_eq!(
+        metrics_resp.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "/metrics must not be served on the control port"
+    );
 
     let unauth_resp = no_cert_client
         .get(format!("https://localhost:{}/v1/capacity", addr.port()))
@@ -1785,24 +1832,97 @@ async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
         "mTLS server must reject protected routes without verified client cert"
     );
 
-    // 2. Client WITH valid CA-signed client cert + bearer token succeeds.
-    let mut combined_pem = fs::read(&client_cert_path).expect("read client cert");
-    combined_pem.push(b'\n');
-    combined_pem.extend_from_slice(&fs::read(&client_key_path).expect("read client key"));
-    let identity = reqwest::Identity::from_pem(&combined_pem).expect("parse client identity");
-    let mtls_client = reqwest::Client::builder()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(ca_cert)
-        .identity(identity)
-        .build()
-        .expect("mtls client");
-    let ok_resp = mtls_client
+    // 2. Control-plane client (`codewire-orchestration`) has full control API access.
+    let control_client = build_mtls_client(&control_cert_path, &control_key_path);
+    let ok_resp = control_client
         .get(format!("https://localhost:{}/v1/capacity", addr.port()))
         .bearer_auth(TEST_AUTH_TOKEN)
         .send()
         .await
-        .expect("capacity with mTLS client cert");
+        .expect("capacity with control-plane mTLS cert");
     assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+    // 3. Peer worker client (`cw-metal-worker-peer`) is FORBIDDEN (403) on
+    //    control-plane routes, but ALLOWED on peer snapshot manifest/chunk routes.
+    let peer_client = build_mtls_client(&peer_cert_path, &peer_key_path);
+    let peer_capacity = peer_client
+        .get(format!("https://localhost:{}/v1/capacity", addr.port()))
+        .bearer_auth(TEST_AUTH_TOKEN)
+        .send()
+        .await
+        .expect("peer capacity");
+    assert_eq!(
+        peer_capacity.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "peer worker SAN must be denied control-plane routes with 403"
+    );
+    let peer_delete_snap = peer_client
+        .delete(format!(
+            "https://localhost:{}/v1/snapshots/snap-mtls",
+            addr.port()
+        ))
+        .bearer_auth(TEST_AUTH_TOKEN)
+        .send()
+        .await
+        .expect("peer delete snapshot");
+    assert_eq!(
+        peer_delete_snap.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "peer worker SAN must not be allowed to delete snapshots"
+    );
+
+    // Worker-to-worker UFFD peer chunk fetch over mTLS succeeds with peer SAN.
+    let peer_source = HttpPeerChunkSource::new_with_tls(
+        &format!("https://localhost:{}", addr.port()),
+        Some(Arc::new(TEST_AUTH_TOKEN.to_owned())),
+        DEFAULT_PEER_FETCH_TIMEOUT,
+        Some(&PeerTlsConfig {
+            ca_cert_path: pki.roots.clone(),
+            client_cert_path: peer_cert_path,
+            client_key_path: peer_key_path,
+        }),
+    )
+    .expect("construct mTLS peer chunk source");
+    let fetched_manifest = peer_source
+        .fetch_manifest("org-mtls", "snap-mtls")
+        .await
+        .expect("peer worker fetches manifest over mTLS");
+    assert_eq!(fetched_manifest.snapshot_id, "snap-mtls");
+    let fetched_chunk = peer_source
+        .fetch_chunk("org-mtls", "snap-mtls", 0)
+        .await
+        .expect("peer worker fetches chunk over mTLS");
+    assert_eq!(fetched_chunk, chunk0);
+
+    // 4. Unauthorized SAN and wildcard SAN (even signed by the same CA) get 403.
+    let rogue_client = build_mtls_client(&rogue_cert_path, &rogue_key_path);
+    for path in ["/v1/capacity", "/v1/snapshots/snap-mtls/manifest"] {
+        let resp = rogue_client
+            .get(format!("https://localhost:{}{path}", addr.port()))
+            .bearer_auth(TEST_AUTH_TOKEN)
+            .header("x-codewire-org-id", "org-mtls")
+            .send()
+            .await
+            .expect("rogue caller");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "unauthorized SAN must be rejected with 403 on {path}"
+        );
+    }
+
+    let wildcard_client = build_mtls_client(&wildcard_cert_path, &wildcard_key_path);
+    let wildcard_resp = wildcard_client
+        .get(format!("https://localhost:{}/v1/capacity", addr.port()))
+        .bearer_auth(TEST_AUTH_TOKEN)
+        .send()
+        .await
+        .expect("wildcard caller");
+    assert_eq!(
+        wildcard_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "wildcard DNS SAN must be rejected fail-closed with 403"
+    );
 
     server_task.abort();
 }

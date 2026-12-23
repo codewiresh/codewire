@@ -15,7 +15,7 @@ use codewire_metal_worker::cgroup::InMemoryCgroupManager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, InMemoryNetnsManager};
 use codewire_metal_worker::overlay::derive_tenant_vni;
-use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::server::{ServerState, build_metrics_router, build_router};
 use codewire_metal_worker::tap_ebpf::bytecode::{TC_ACT_OK, TC_ACT_SHOT};
 use codewire_metal_worker::tap_ebpf::{
     DEFAULT_EGRESS_PROXY_IP, DEFAULT_EGRESS_PROXY_PORT, InMemoryTapAuditSink,
@@ -342,10 +342,12 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         )
         .expect("init manager"),
     );
-    let router = build_router(ServerState {
+    let state = ServerState {
         manager: Arc::clone(&manager),
         auth_token: Arc::new(TEST_AUTH_TOKEN.to_owned()),
-    });
+    };
+    let router = build_router(state.clone());
+    let metrics_router = build_metrics_router(state);
 
     let req = CreateVmRequest {
         vm_id: "vm-tap-1".into(),
@@ -399,8 +401,20 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         (TC_ACT_SHOT, Some(TapDropReason::MetadataBlocked))
     );
 
-    // GET /metrics must expose both Slice 8A admission and Slice 8B TAP eBPF metrics.
-    let resp = router
+    // GET /metrics is served on the dedicated metrics router (not control port).
+    let control_metrics = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(control_metrics.status(), StatusCode::NOT_FOUND);
+
+    let resp = metrics_router
         .oneshot(
             Request::builder()
                 .method("GET")

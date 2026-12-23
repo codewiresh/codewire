@@ -34,6 +34,9 @@ pub const CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV: &str = "CW_METAL_EPOCH_AUTHORIT
 /// When set to `true` (mandatory for Production), requires `https://` worker
 /// endpoints and complete mTLS configuration (CA + client cert + client key).
 pub const CW_METAL_REQUIRE_TLS_ENV: &str = "CW_METAL_REQUIRE_TLS";
+/// Explicit dev-only opt-in permitting plaintext `http://` worker endpoints
+/// when TLS/mTLS is not configured. Never set in Production.
+pub const CW_METAL_ALLOW_INSECURE_HTTP_ENV: &str = "CW_METAL_ALLOW_INSECURE_HTTP";
 /// Optional default node-local IGVM firmware path (`stage0.igvm`) forwarded on
 /// confidential SEV-SNP `CreateVmRequest`s. When unset, each worker uses its
 /// own admitted `stage0.igvm`.
@@ -120,16 +123,19 @@ impl MetalDriverConfig {
             _ => DEFAULT_METAL_REQUEST_TIMEOUT,
         };
         let tls = MetalTlsConfig::from_env_lookup(&get)?;
-        let require_tls = match get(CW_METAL_REQUIRE_TLS_ENV) {
-            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "false" | "0" => false,
-                "true" | "1" => true,
-                other => {
-                    bail!("{CW_METAL_REQUIRE_TLS_ENV}: invalid boolean value {other:?}");
-                }
-            },
-            None => false,
-        };
+        let require_tls = parse_env_bool(get(CW_METAL_REQUIRE_TLS_ENV), CW_METAL_REQUIRE_TLS_ENV)?;
+        let allow_insecure_http = parse_env_bool(
+            get(CW_METAL_ALLOW_INSECURE_HTTP_ENV),
+            CW_METAL_ALLOW_INSECURE_HTTP_ENV,
+        )?;
+        anyhow::ensure!(
+            !(require_tls && allow_insecure_http),
+            "{CW_METAL_REQUIRE_TLS_ENV}=true and {CW_METAL_ALLOW_INSECURE_HTTP_ENV}=true are mutually exclusive"
+        );
+        anyhow::ensure!(
+            !(tls.is_some() && allow_insecure_http),
+            "{CW_METAL_ALLOW_INSECURE_HTTP_ENV}=true cannot be combined with TLS/mTLS configuration"
+        );
         if require_tls {
             let Some(ref tls_cfg) = tls else {
                 bail!(
@@ -143,11 +149,17 @@ impl MetalDriverConfig {
                 "{CW_METAL_REQUIRE_TLS_ENV}=true requires CA cert, client cert, and client key"
             );
         }
-        if require_tls || tls.is_some() {
-            for ep in &endpoints {
+        for ep in &endpoints {
+            if !ep.base_url.starts_with("https://") {
+                if require_tls || tls.is_some() {
+                    bail!(
+                        "{CW_METAL_WORKER_ENDPOINTS_ENV}: plaintext http:// endpoint {:?} is forbidden when TLS/mTLS is configured",
+                        ep.base_url
+                    );
+                }
                 anyhow::ensure!(
-                    ep.base_url.starts_with("https://"),
-                    "{CW_METAL_WORKER_ENDPOINTS_ENV}: plaintext http:// endpoint {:?} is forbidden when TLS/mTLS is configured",
+                    allow_insecure_http,
+                    "{CW_METAL_WORKER_ENDPOINTS_ENV}: plaintext http:// endpoint {:?} is forbidden unless dev-only {CW_METAL_ALLOW_INSECURE_HTTP_ENV}=true is explicitly set",
                     ep.base_url
                 );
             }
@@ -167,6 +179,17 @@ impl MetalDriverConfig {
             default_igvm_path,
             confidential_render: None,
         }))
+    }
+}
+
+fn parse_env_bool(raw: Option<String>, env_key: &str) -> anyhow::Result<bool> {
+    match raw {
+        Some(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "0" => Ok(false),
+            "true" | "1" => Ok(true),
+            other => bail!("{env_key}: invalid boolean value {other:?}"),
+        },
+        None => Ok(false),
     }
 }
 

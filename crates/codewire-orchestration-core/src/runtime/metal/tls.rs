@@ -107,14 +107,20 @@ fn build_metal_http_client_inner(
         if let Some(ca_path) = &tls.ca_cert_path {
             let ca_pem = std::fs::read(ca_path)
                 .with_context(|| format!("read {CW_METAL_TLS_CA_CERT_PATH_ENV} {:?}", ca_path))?;
-            let cert = reqwest::Certificate::from_pem(&ca_pem).with_context(|| {
+            let certs = reqwest::Certificate::from_pem_bundle(&ca_pem).with_context(|| {
                 format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV} {:?}", ca_path)
             })?;
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "{CW_METAL_TLS_CA_CERT_PATH_ENV} {:?} contains no certificates",
+                ca_path
+            );
             // Disable public WebPKI root certificates when an internal CA is
             // pinned so only the private cluster CA can authenticate workers.
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(cert);
+            builder = builder.tls_built_in_root_certs(false);
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         match (&tls.client_cert_path, &tls.client_key_path) {
             (Some(cert_path), Some(key_path)) => {

@@ -24,6 +24,7 @@ mod manager_uffd;
 pub mod memory_budget;
 pub mod migration;
 pub mod migration_tunnel;
+pub mod mtls;
 pub mod netns;
 pub mod nvme_cache;
 pub mod overlay;

@@ -965,7 +965,7 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
 
     // 1. Load from CW_METAL_EPOCH_AUTHORITY_SEED_HEX.
     let cfg_hex = MetalDriverConfig::from_env_lookup(|key| match key {
-        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
         CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
         CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some(seed_hex.clone()),
         _ => None,
@@ -983,7 +983,7 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
     let seed_path = dir.path().join("epoch.seed");
     std::fs::write(&seed_path, format!("{seed_hex}\n")).expect("write seed file");
     let cfg_file = MetalDriverConfig::from_env_lookup(|key| match key {
-        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
         CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
         CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV => Some(seed_path.display().to_string()),
         _ => None,
@@ -999,7 +999,7 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
     // 3. Fail-closed when both FILE and HEX are set simultaneously.
     assert!(
         MetalDriverConfig::from_env_lookup(|key| match key {
-            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
             CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
             CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV => Some(seed_path.display().to_string()),
             CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some(seed_hex.clone()),
@@ -1011,7 +1011,7 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
     // 4. Fail-closed on malformed hex seed.
     assert!(
         MetalDriverConfig::from_env_lookup(|key| match key {
-            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
             CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
             CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV => Some("deadbeef".into()),
             _ => None,
@@ -1022,6 +1022,48 @@ fn metal_driver_config_loads_persistent_epoch_authority_from_hex_and_file() {
 
 #[test]
 fn metal_driver_config_enforces_tls_and_rejects_plaintext_when_tls_configured() {
+    // 0. Plaintext http:// endpoint fails closed by default without dev-only flag.
+    let err = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        _ => None,
+    })
+    .expect_err("http:// endpoint without CW_METAL_ALLOW_INSECURE_HTTP must fail closed");
+    assert!(err.to_string().contains(CW_METAL_ALLOW_INSECURE_HTTP_ENV));
+
+    // 0b. Explicit dev-only CW_METAL_ALLOW_INSECURE_HTTP=true permits http:// when TLS is unset.
+    let dev_cfg = MetalDriverConfig::from_env_lookup(|key| match key {
+        CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=http://127.0.0.1:9443".into()),
+        CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+        CW_METAL_ALLOW_INSECURE_HTTP_ENV => Some("true".into()),
+        _ => None,
+    })
+    .expect("dev insecure flag permits http://")
+    .expect("config present");
+    assert_eq!(dev_cfg.endpoints[0].base_url, "http://127.0.0.1:9443");
+
+    // 0c. CW_METAL_ALLOW_INSECURE_HTTP=true cannot be combined with CW_METAL_REQUIRE_TLS or TLS paths.
+    assert!(
+        MetalDriverConfig::from_env_lookup(|key| match key {
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
+            CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+            CW_METAL_REQUIRE_TLS_ENV => Some("true".into()),
+            CW_METAL_ALLOW_INSECURE_HTTP_ENV => Some("true".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+    assert!(
+        MetalDriverConfig::from_env_lookup(|key| match key {
+            CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
+            CW_METAL_AUTH_TOKEN_ENV => Some("tok".into()),
+            CW_METAL_TLS_CA_CERT_PATH_ENV => Some("/etc/tls/ca.crt".into()),
+            CW_METAL_ALLOW_INSECURE_HTTP_ENV => Some("true".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+
     // 1. CW_METAL_REQUIRE_TLS=true fails closed without mTLS files.
     let err = MetalDriverConfig::from_env_lookup(|key| match key {
         CW_METAL_WORKER_ENDPOINTS_ENV => Some("node-a=https://127.0.0.1:9443".into()),
@@ -1497,4 +1539,168 @@ async fn metal_driver_fetches_telemetry_and_enforces_anti_abuse_containment_end_
         .expect("unquarantine_vm");
     assert!(!unquarantined.quarantined);
     assert_eq!(unquarantined.phase, VmPhase::Running);
+}
+
+#[tokio::test]
+async fn metal_driver_mtls_enforces_pinned_ca_and_caller_san_roles() {
+    use codewire_metal_worker::mtls::MtlsAuthorizer;
+    use codewire_metal_worker::server::build_mtls_router;
+    use codewire_tls::test_support::SyntheticPki;
+    use codewire_tls::{PeerTlsListener, TlsPeer};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: "metal-mtls-e2e".into(),
+        state_root: dir.path().join("state"),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 8,
+        total_memory_mib: 16_384,
+        max_vms: 8,
+        uid_base: 210_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .expect("manager"),
+    );
+
+    let pki = SyntheticPki::new("localhost");
+    let wrong_pki = SyntheticPki::new("localhost");
+    let (control_cert, control_key) = pki.client_identity("codewire-orchestration");
+    let (peer_cert, peer_key) = pki.client_identity("cw-metal-worker-peer");
+
+    let server_files = pki
+        .files
+        .clone()
+        .with_client_roots(pki.roots.clone())
+        .expect("attach client roots");
+    server_files.validate().await.expect("validate server TLS");
+
+    let authorizer =
+        MtlsAuthorizer::from_csv(Some("codewire-orchestration"), Some("cw-metal-worker-peer"))
+            .expect("authorizer");
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = tcp.local_addr().expect("local_addr").port();
+    let tls_listener = PeerTlsListener::new(tcp, server_files).expect("PeerTlsListener");
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("mtls-driver-tok".into()),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tls_listener,
+            build_mtls_router(state, authorizer).into_make_service_with_connect_info::<TlsPeer>(),
+        )
+        .await;
+    });
+
+    let base_url = format!("https://localhost:{port}");
+
+    // 1. Authorized control-plane SAN + pinned CA succeeds.
+    let ok_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-mtls-e2e".into(),
+            base_url: base_url.clone(),
+        }],
+        auth_token: "mtls-driver-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-mtls").expect("org gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: Some(MetalTlsConfig {
+            ca_cert_path: Some(pki.roots.clone()),
+            client_cert_path: Some(control_cert.clone()),
+            client_key_path: Some(control_key.clone()),
+        }),
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("construct authorized mTLS MetalDriver");
+    let created = ok_driver
+        .claim_with_details(
+            &Placement::new(RUNTIME_PROFILE_METAL_V2),
+            &sample_claim("org-mtls", "env-mtls-ok"),
+        )
+        .await
+        .expect("authorized mTLS MetalDriver must claim VM");
+    assert_eq!(created.claim.name, claim_name("env-mtls-ok"));
+
+    // 2. Wrong pinned CA fails TLS handshake (built-in WebPKI roots disabled).
+    let wrong_ca_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-mtls-e2e".into(),
+            base_url: base_url.clone(),
+        }],
+        auth_token: "mtls-driver-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-mtls").expect("org gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: Some(MetalTlsConfig {
+            ca_cert_path: Some(wrong_pki.roots.clone()),
+            client_cert_path: Some(control_cert),
+            client_key_path: Some(control_key),
+        }),
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("construct wrong-CA driver");
+    assert!(
+        wrong_ca_driver
+            .claim_with_details(
+                &Placement::new(RUNTIME_PROFILE_METAL_V2),
+                &sample_claim("org-mtls", "env-mtls-wrong-ca"),
+            )
+            .await
+            .is_err(),
+        "mismatched pinned CA must fail TLS verification"
+    );
+
+    // 3. Peer-worker SAN is rejected on control-plane routes (403 Forbidden).
+    let peer_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-mtls-e2e".into(),
+            base_url,
+        }],
+        auth_token: "mtls-driver-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-mtls").expect("org gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: Some(MetalTlsConfig {
+            ca_cert_path: Some(pki.roots.clone()),
+            client_cert_path: Some(peer_cert),
+            client_key_path: Some(peer_key),
+        }),
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("construct peer-SAN driver");
+    let err = peer_driver
+        .claim_with_details(
+            &Placement::new(RUNTIME_PROFILE_METAL_V2),
+            &sample_claim("org-mtls", "env-mtls-peer-denied"),
+        )
+        .await
+        .expect_err("peer-worker SAN must be denied control-plane create_vm");
+    let is_forbidden = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            == Some(reqwest::StatusCode::FORBIDDEN)
+    });
+    assert!(
+        is_forbidden,
+        "expected 403 Forbidden for peer SAN on control-plane route, got: {err:#}"
+    );
+
+    server_task.abort();
 }
