@@ -540,6 +540,42 @@
         "scripts/ci/setup/fetch-openbao-harbor-credentials.sh"
       ]
     },
+    "trustee_custody_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-trustee-custody",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "trustee_custody_image": {
+      "kind": "composite",
+      "dependencies": [
+        "trustee_custody_binary"
+      ],
+      "inputs": [
+        "deployments/docker/trustee-custody.Dockerfile",
+        "deployments/docker/trustee-custody.Dockerfile.dockerignore",
+        "deployments/docker/rust-base.Dockerfile",
+        "docker-bake.hcl",
+        "scripts/ci/images/build-push-image.sh",
+        "scripts/ci/images/build-push-runtime-images.sh",
+        "scripts/ci/images/compute-image-tags.sh",
+        "scripts/ci/images/pipeline-identity.sh",
+        "scripts/ci/setup/trusted-buildkit.sh",
+        "scripts/ci/setup/fetch-openbao-trusted-buildkit-client.sh",
+        "scripts/ci/setup/fetch-openbao-harbor-credentials.sh"
+      ]
+    },
     "local_vmm_smoke_binary": {
       "kind": "rust-package",
       "manifest": "Cargo.toml",

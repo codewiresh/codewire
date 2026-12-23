@@ -138,6 +138,16 @@ target "metal-worker" {
   }
 }
 
+# In-TEE SEV-SNP Trustee custody daemon (`codewire-trustee-custody`, #76).
+target "trustee-custody" {
+  inherits   = ["_rust-product"]
+  dockerfile = "deployments/docker/trustee-custody.Dockerfile"
+  tags       = ["${IMAGE_PREFIX}-trustee-custody:${IMAGE_TAG}"]
+  labels = {
+    "org.opencontainers.image.title" = "codewire-trustee-custody"
+  }
+}
+
 target "daemon" {
   # Build through scripts/ci/images/build-product-images.sh (or the owning
   # Kind/protected wrapper). It admits and binds codewire-verified-cw before

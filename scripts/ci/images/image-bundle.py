@@ -29,6 +29,7 @@ PUBLICATION_FAMILIES = FAMILIES + (
     "kvm-device-plugin",
     "metal-worker",
     "pod-runtime",
+    "trustee-custody",
     "workspace-disk",
     "workspace-systemd",
 )

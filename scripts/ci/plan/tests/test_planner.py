@@ -376,6 +376,14 @@ class FixtureRepository:
                         "crates/**",
                     ],
                 },
+                "trustee_custody_image": {
+                    "kind": "file-set",
+                    "inputs": [
+                        "Cargo.toml",
+                        "Cargo.lock",
+                        "crates/**",
+                    ],
+                },
                 "workspace_disk_image": {
                     "kind": "file-set",
                     "inputs": [

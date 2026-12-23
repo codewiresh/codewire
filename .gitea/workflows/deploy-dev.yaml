@@ -60,6 +60,7 @@ jobs:
       pod_runtime_image_fingerprint: ${{ steps.select.outputs.pod_runtime_image_fingerprint }}
       kvm_device_plugin_image_fingerprint: ${{ steps.select.outputs.kvm_device_plugin_image_fingerprint }}
       metal_worker_image_fingerprint: ${{ steps.select.outputs.metal_worker_image_fingerprint }}
+      trustee_custody_image_fingerprint: ${{ steps.select.outputs.trustee_custody_image_fingerprint }}
       workspace_disk_image_fingerprint: ${{ steps.select.outputs.workspace_disk_image_fingerprint }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1135,6 +1136,157 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/metal-worker-image-tag.sh tag "$CODEWIRE_METAL_WORKER_CANDIDATE" "$CODEWIRE_METAL_WORKER_FINGERPRINT"
+
+  # The in-TEE SEV-SNP Trustee custody daemon image (`codewire-trustee-custody`,
+  # #76) is built and signed here and never delivered, exactly as cw-egress,
+  # kvm-device-plugin, and metal-worker are: only a pinned digest in the
+  # Trustee VM image build consumes it. Its fingerprint is the custody crate's
+  # own closure and Dockerfile, so it builds rarely and only on the run that
+  # holds the delivery turn.
+  build-trustee-custody-image:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
+    name: Build and push the trustee-custody image
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 60
+    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.trustee_custody_image_fingerprint != '' }}
+    outputs:
+      candidate_ref: ${{ steps.build.outputs.trustee-custody_candidate_ref }}
+    env:
+      OPENBAO_ROLE: codewire-source-dev-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-dev-publisher
+      CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT: ${{ needs.deploy-selection.outputs.trustee_custody_image_fingerprint }}
+      CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Look for a signed image of these inputs
+        id: existing
+        run: |
+          set -euo pipefail
+          state="$(scripts/ci/images/trustee-custody-image-tag.sh exists "$CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT")"
+          echo "trustee-custody image for fingerprint $CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT: $state"
+          echo "state=$state" >>"$GITHUB_OUTPUT"
+
+      - name: Build and push the trustee-custody image
+        id: build
+        if: ${{ steps.existing.outputs.state == 'absent' }}
+        env:
+          CODEWIRE_SCCACHE_MODE: local
+          CODEWIRE_RUNTIME_CARRY_FORWARD: '0'
+        run: scripts/ci/images/build-push-runtime-images.sh trustee-custody
+
+  # Signs only the digest this run's build reported, after main CI's verdict
+  # for this exact commit, as sign-metal-worker-image does.
+  sign-trustee-custody-image:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
+    name: Sign the trustee-custody image
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 30
+    needs: [deploy-selection, build-trustee-custody-image]
+    if: ${{ always() && needs.build-trustee-custody-image.result == 'success' && needs.build-trustee-custody-image.outputs.candidate_ref != '' }}
+    env:
+      OPENBAO_ROLE: codewire-source-dev-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-dev-publisher
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Read main CI's verdict for this commit
+        id: verdict
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+
+      - name: Sign the exact trustee-custody image this run built
+        id: sign
+        if: ${{ steps.verdict.outputs.verified == 'true' }}
+        env:
+          CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
+          CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
+        run: |
+          set -euo pipefail
+          source_digest="$(scripts/ci/images/trustee-custody-image-tag.sh source-digest "$GITHUB_SHA")"
+          [[ "$source_digest" == "${CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE##*@}" ]] || {
+            echo "::error::the trustee-custody source tag names $source_digest, not the digest this run built" >&2
+            exit 1
+          }
+          scripts/ci/images/sign-runtime-image-set.sh --trustee-custody "$CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Prepare the image scan's Harbor pull login
+        id: scan-auth
+        if: ${{ steps.sign.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
+        run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
+
+      - name: Scan the trustee-custody image's OS packages
+        id: scan
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+          IMAGE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
+        run: scripts/ci/images/scan-runtime-image-os.sh trustee-custody "$IMAGE"
+
+      - name: Remove the image scan's Harbor pull login
+        if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
+        env:
+          SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+        run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign the trustee-custody image scan pass
+        id: sign-scan
+        if: ${{ steps.scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
+        run: |
+          scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+            trustee-custody "$IMAGE" "${RUNNER_TEMP:?}/os-scan-trustee-custody-pass.json" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Upload the trustee-custody image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: trustee-custody-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-trustee-custody-findings.json
+            ${{ runner.temp }}/os-scan-trustee-custody.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the trustee-custody OS-package vulnerability gate
+        if: ${{ always() && steps.sign.outcome == 'success' }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success || "$SIGN_SCAN_OUTCOME" != success ]]; then
+            echo "::error::trustee-custody failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
+            exit 1
+          fi
+
+      - name: Publish the trustee-custody fingerprint tag
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        env:
+          CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
+          CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT: ${{ needs.deploy-selection.outputs.trustee_custody_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          scripts/ci/images/trustee-custody-image-tag.sh tag "$CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE" "$CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT"
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in

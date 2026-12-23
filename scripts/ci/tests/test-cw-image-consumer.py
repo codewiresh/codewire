@@ -89,7 +89,7 @@ class Consumer(unittest.TestCase):
         # cw-egress and the /dev/kvm device plugin build alone, outside the
         # runtime set's groups; any other unlisted target is refused.
         prefix = ["docker", "buildx", "bake", "--file", str(self.source / "docker-bake.hcl")]
-        for target in ("egress", "kvm-device-plugin", "metal-worker"):
+        for target in ("egress", "kvm-device-plugin", "metal-worker", "trustee-custody"):
             with self.subTest(target=target):
                 self.validate(command=prefix + [target])
         with self.assertRaises(consumer.asset.Refused):

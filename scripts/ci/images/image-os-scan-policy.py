@@ -55,6 +55,7 @@ KNOWN_IMAGES = frozenset({
     "mesh",
     "metal-worker",
     "pod-runtime",
+    "trustee-custody",
     "services",
     "workspace",
 })

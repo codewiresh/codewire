@@ -10,6 +10,8 @@
 #                                           # (#6202), likewise
 #   build-push-runtime-images.sh metal-worker
 #                                           # the cw-metal-worker image (#8109), likewise
+#   build-push-runtime-images.sh trustee-custody
+#                                           # the codewire-trustee-custody image (#76), likewise
 #   build-push-runtime-images.sh pod-runtime
 #                                           # the standard pod-runtime image (#5602),
 #                                           # likewise; its context is the directory
@@ -41,7 +43,7 @@ readonly PUBLISH_REGISTRY_HOST="${CODEWIRE_IMAGE_REGISTRY:?set to the image regi
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
 if [ "$#" -ne 1 ]; then
-  echo 'Usage: build-push-runtime-images.sh services|daemon|egress|kvm-device-plugin|metal-worker|pod-runtime|workspace-disk' >&2
+  echo 'Usage: build-push-runtime-images.sh services|daemon|egress|kvm-device-plugin|metal-worker|trustee-custody|pod-runtime|workspace-disk' >&2
   exit 2
 fi
 readonly runtime_group="$1"
@@ -51,10 +53,11 @@ case "$runtime_group" in
   egress) image_families=(egress) ;;
   kvm-device-plugin) image_families=(kvm-device-plugin) ;;
   metal-worker) image_families=(metal-worker) ;;
+  trustee-custody) image_families=(trustee-custody) ;;
   pod-runtime) image_families=(pod-runtime) ;;
   workspace-disk) image_families=(workspace-disk) ;;
   *)
-    echo 'Runtime image group must be exactly services, daemon, egress, kvm-device-plugin, metal-worker, pod-runtime or workspace-disk' >&2
+    echo 'Runtime image group must be exactly services, daemon, egress, kvm-device-plugin, metal-worker, trustee-custody, pod-runtime or workspace-disk' >&2
     exit 2
     ;;
 esac
@@ -388,6 +391,8 @@ elif [ "$runtime_group" = kvm-device-plugin ]; then
   build_one kvm-device-plugin deployments/docker/kvm-device-plugin.Dockerfile
 elif [ "$runtime_group" = metal-worker ]; then
   build_one metal-worker deployments/docker/metal-worker.Dockerfile
+elif [ "$runtime_group" = trustee-custody ]; then
+  build_one trustee-custody deployments/docker/trustee-custody.Dockerfile
 elif [ "$runtime_group" = workspace-disk ]; then
   # The disk directory the KVM runner built, unpacked inside this checkout,
   # so the build's provenance names this commit as every runtime image's does.

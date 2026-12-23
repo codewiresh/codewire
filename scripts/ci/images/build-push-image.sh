@@ -914,6 +914,7 @@ case "$image_name:$dockerfile_from_context" in
   egress:deployments/docker/egress.Dockerfile) product_bake_target=egress ;;
   kvm-device-plugin:deployments/docker/kvm-device-plugin.Dockerfile) product_bake_target=kvm-device-plugin ;;
   metal-worker:deployments/docker/metal-worker.Dockerfile) product_bake_target=metal-worker ;;
+  trustee-custody:deployments/docker/trustee-custody.Dockerfile) product_bake_target=trustee-custody ;;
   services:deployments/docker/services.Dockerfile) product_bake_target=services ;;
 esac
 if [ "$build_runtime_set" = 1 ] && [ "$product_bake_target" != services ]; then

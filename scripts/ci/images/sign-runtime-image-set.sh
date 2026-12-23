@@ -40,7 +40,7 @@ elif [[ "${1:-}" == --os-scan-pass ]]; then
   single_ref="$3"
   os_scan_receipt="$4"
   set -- "$single_ref" "$5"
-elif [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --metal-worker || "${1:-}" == --workspace-disk ]]; then
+elif [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --metal-worker || "${1:-}" == --trustee-custody || "${1:-}" == --workspace-disk ]]; then
   sign_target=single
   single_family="${1#--}"
   single_ref="${2:-}"
@@ -53,6 +53,7 @@ if [[ $# -ne 2 ]]; then
   echo '       sign-runtime-image-set.sh --pod-runtime HARBOR_POD_RUNTIME_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --kvm-device-plugin HARBOR_KVM_DEVICE_PLUGIN_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --metal-worker HARBOR_METAL_WORKER_REF PUBLIC_KEY' >&2
+  echo '       sign-runtime-image-set.sh --trustee-custody HARBOR_TRUSTEE_CUSTODY_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --workspace-disk HARBOR_WORKSPACE_DISK_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --os-scan-pass FAMILY HARBOR_REF PASS_RECEIPT PUBLIC_KEY' >&2
   exit 2
@@ -154,7 +155,7 @@ jq -e '
 os_scan_scanner_rev=''
 os_scan_db_built=''
 if [[ "$sign_target" == os-scan-pass ]]; then
-  [[ "$single_family" =~ ^(dashboard|derp|daemon|services|mesh|egress|kvm-device-plugin|metal-worker|pod-runtime)$ ]] || {
+  [[ "$single_family" =~ ^(dashboard|derp|daemon|services|mesh|egress|kvm-device-plugin|metal-worker|trustee-custody|pod-runtime)$ ]] || {
     echo "Unsupported OS-package scan family for runtime signing: $single_family" >&2
     exit 1
   }
