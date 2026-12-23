@@ -113,6 +113,11 @@ const CREDENTIAL_REVOKED: &str = "access revoked";
 const INVALID_NODE_REASON: &str = "INVALID_NODE";
 /// The message a peer reads when a node it announced fails to decode.
 const INVALID_NODE_MESSAGE: &str = "coordinator refused invalid node";
+/// The message a client reads when concurrent client session caps are reached.
+const CLIENT_SESSION_LIMIT_EXCEEDED: &str =
+    "too many concurrent client sessions for this environment";
+/// The message a peer reads when inbound `Node` updates exceed its rate limit.
+const NODE_UPDATE_RATE_LIMITED: &str = "node update rate limit exceeded";
 
 /// The error a peer reads when a node frame it announced fails to decode.
 fn invalid_node_error() -> ConnectError {
@@ -271,6 +276,16 @@ impl ProductionAuthorizer {
             Err(response) => return Err(response_to_connect_error(response).await),
         };
         let environment_id = authorized.environment_id;
+        let principal = Principal::User(authentication.user.user_id.clone());
+        if self
+            .state
+            .peers
+            .client_limit_reached(environment_id, &principal)
+        {
+            return Err(ConnectError::resource_exhausted(
+                CLIENT_SESSION_LIMIT_EXCEEDED,
+            ));
+        }
         let fenced = self
             .fence_client(headers, &authentication, hello.org_id.trim())
             .await?;
@@ -526,6 +541,12 @@ impl SessionSink for ConnectSink {
                 Err(ConnectError::invalid_argument(refusal.message()))
             }
             SessionOutput::InvalidNode => Err(invalid_node_error()),
+            SessionOutput::SessionLimitExceeded => Err(ConnectError::resource_exhausted(
+                CLIENT_SESSION_LIMIT_EXCEEDED,
+            )),
+            SessionOutput::RateLimited => {
+                Err(ConnectError::resource_exhausted(NODE_UPDATE_RATE_LIMITED))
+            }
             output => {
                 let response = session_output_to_proto(output);
                 if let Err(err) = &response {
@@ -569,6 +590,14 @@ fn session_output_to_proto(output: SessionOutput) -> Result<CoordinateResponse, 
             return Err(ConnectError::invalid_argument(refusal.message()));
         }
         SessionOutput::InvalidNode => return Err(invalid_node_error()),
+        SessionOutput::SessionLimitExceeded => {
+            return Err(ConnectError::resource_exhausted(
+                CLIENT_SESSION_LIMIT_EXCEEDED,
+            ));
+        }
+        SessionOutput::RateLimited => {
+            return Err(ConnectError::resource_exhausted(NODE_UPDATE_RATE_LIMITED));
+        }
     };
     Ok(CoordinateResponse {
         msg,

@@ -21,12 +21,13 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub mod access_audit;
 mod connect;
 mod disco_bindings;
+mod event_queue;
+mod limits;
 mod node_bindings;
 mod node_keys;
 mod peer;
@@ -528,15 +529,16 @@ impl PeerKind {
 
 fn spawn_node_subscription(
     mut sub: async_nats::Subscriber,
-    tx: mpsc::UnboundedSender<RemoteEvent>,
+    tx: event_queue::CoalescingSender<RemoteEvent>,
     env_id: Uuid,
     source: &'static str,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
             let payload = msg.payload.as_ref();
             let event = if source == "agent" {
                 serde_json::from_slice::<Node>(payload).map(|node| {
+                    let key = node.id;
                     log_node(
                         "coordinator NATS node received",
                         env_id,
@@ -545,11 +547,12 @@ fn spawn_node_subscription(
                         &node,
                         None,
                     );
-                    RemoteEvent::Peer(PeerEvent::Update(vec![node]))
+                    (key, RemoteEvent::Peer(PeerEvent::Update(vec![node])))
                 })
             } else {
                 serde_json::from_slice::<session::ClientNodeMessage>(payload).map(|message| {
                     let node = &message.node;
+                    let key = node.id;
                     log_node(
                         "coordinator NATS node received",
                         env_id,
@@ -558,26 +561,31 @@ fn spawn_node_subscription(
                         node,
                         None,
                     );
-                    RemoteEvent::Client(Box::new(message))
+                    (key, RemoteEvent::Client(Box::new(message)))
                 })
             };
             match event {
-                Ok(event) => {
-                    let _ = tx.send(event);
+                Ok((key, event)) => {
+                    if matches!(
+                        tx.push(key, event),
+                        event_queue::PushOutcome::Closed | event_queue::PushOutcome::Overflowed
+                    ) {
+                        break;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = ?err, %env_id, source, "coordinator NATS node decode failed");
                 }
             }
         }
-    });
+    })
 }
 
 fn spawn_remove_subscription(
     mut sub: async_nats::Subscriber,
-    tx: mpsc::UnboundedSender<RemoteEvent>,
+    tx: event_queue::CoalescingSender<RemoteEvent>,
     env_id: Uuid,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
             let Ok(peer_id) = std::str::from_utf8(msg.payload.as_ref()) else {
@@ -591,14 +599,19 @@ fn spawn_remove_subscription(
                         %peer_id,
                         "coordinator NATS peer remove received"
                     );
-                    let _ = tx.send(RemoteEvent::Peer(PeerEvent::Remove(peer_id)));
+                    if matches!(
+                        tx.push(peer_id, RemoteEvent::Peer(PeerEvent::Remove(peer_id))),
+                        event_queue::PushOutcome::Closed | event_queue::PushOutcome::Overflowed
+                    ) {
+                        break;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = ?err, %env_id, "coordinator NATS remove payload was not a UUID");
                 }
             }
         }
-    });
+    })
 }
 
 /// The DERP map every peer session is sent first: one or more regions with each
@@ -1078,6 +1091,7 @@ fn log_node(
 #[derive(Default)]
 struct PeerRegistry {
     inner: Mutex<RegistryInner>,
+    limits: limits::CoordinatorLimits,
     /// Node key bindings when there is no NATS plane to hold them.
     bindings: Arc<node_bindings::MemoryBindings>,
     /// Disco key bindings, likewise (#5962).
@@ -1088,50 +1102,152 @@ struct PeerRegistry {
 struct RegistryInner {
     peers: HashMap<Uuid, Peer>,
     tunnels: HashMap<Uuid, Uuid>,
+    client_counts_by_principal: HashMap<(Uuid, node_bindings::Principal), usize>,
+    client_counts_by_env: HashMap<Uuid, usize>,
+}
+
+/// Ownership accounting for a `PeerKind::Client` session in [`PeerRegistry`].
+#[derive(Clone, Debug)]
+struct ClientSlot {
+    env_id: Uuid,
+    principal: node_bindings::Principal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisterError {
+    /// An environment peer with equal or newer rank already holds this id.
+    Outranked,
+    /// Concurrent client session cap for this principal or environment reached.
+    ClientLimitExceeded,
 }
 
 struct Peer {
     node: Option<Node>,
-    tx: mpsc::UnboundedSender<PeerEvent>,
+    tx: event_queue::CoalescingSender<PeerEvent>,
     /// The session that owns this entry. Only it updates or removes it.
     owner: Uuid,
     /// An environment peer's proven `(generation, expiry)`. A second session
     /// for the same environment replaces this one only with a newer rank.
     rank: Option<(i64, i64)>,
+    /// Present for `PeerKind::Client` sessions so concurrent caps release
+    /// atomically on deregister or retire.
+    client: Option<ClientSlot>,
 }
 
 /// One session's registry entry.
 struct Registration {
-    events: mpsc::UnboundedReceiver<PeerEvent>,
+    events: event_queue::CoalescingReceiver<PeerEvent>,
     owner: Uuid,
 }
 
 impl PeerRegistry {
+    #[cfg(test)]
+    fn with_limits(limits: limits::CoordinatorLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    fn limits(&self) -> limits::CoordinatorLimits {
+        self.limits
+    }
+
+    /// Fast pre-check for admission before running downstream auth/wake work.
+    fn client_limit_reached(&self, env_id: Uuid, principal: &node_bindings::Principal) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::client_limit_reached_locked(&inner, self.limits, env_id, principal)
+    }
+
+    fn client_limit_reached_locked(
+        inner: &RegistryInner,
+        limits: limits::CoordinatorLimits,
+        env_id: Uuid,
+        principal: &node_bindings::Principal,
+    ) -> bool {
+        let by_env = inner
+            .client_counts_by_env
+            .get(&env_id)
+            .copied()
+            .unwrap_or(0);
+        if by_env >= limits.max_clients_per_env {
+            return true;
+        }
+        let by_principal = inner
+            .client_counts_by_principal
+            .get(&(env_id, principal.clone()))
+            .copied()
+            .unwrap_or(0);
+        by_principal >= limits.max_clients_per_principal_per_env
+    }
+
     /// Registers a session for `id`. An environment peer (`rank` set)
     /// replaces an existing session for the same environment only when its
-    /// rank is strictly newer; otherwise it is refused (`None`).
-    fn register(&self, id: Uuid, rank: Option<(i64, i64)>) -> Option<Registration> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    /// rank is strictly newer; a client (`client` set) is refused when its
+    /// per-principal or per-environment concurrent session cap is reached.
+    fn register(
+        &self,
+        id: Uuid,
+        rank: Option<(i64, i64)>,
+        client: Option<ClientSlot>,
+    ) -> Result<Registration, RegisterError> {
+        let (tx, rx) = event_queue::coalescing_channel(self.limits.max_pending_events);
         let owner = Uuid::new_v4();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(existing), Some(rank)) =
             (inner.peers.get(&id).and_then(|peer| peer.rank), rank)
             && rank <= existing
         {
-            return None;
+            return Err(RegisterError::Outranked);
+        }
+        if let Some(slot) = client.as_ref()
+            && Self::client_limit_reached_locked(&inner, self.limits, slot.env_id, &slot.principal)
+        {
+            return Err(RegisterError::ClientLimitExceeded);
+        }
+        if let Some(slot) = client.as_ref() {
+            *inner
+                .client_counts_by_principal
+                .entry((slot.env_id, slot.principal.clone()))
+                .or_insert(0) += 1;
+            *inner.client_counts_by_env.entry(slot.env_id).or_insert(0) += 1;
         }
         // Replacing drops the previous session's sender, which ends it.
-        inner.peers.insert(
+        if let Some(previous) = inner.peers.insert(
             id,
             Peer {
                 node: None,
                 tx,
                 owner,
                 rank,
+                client: client.clone(),
             },
-        );
-        Self::send_all_client_peers(&inner, id);
-        Some(Registration { events: rx, owner })
+        ) && let Some(prev_slot) = previous.client
+        {
+            Self::decrement_client_slot(&mut inner, &prev_slot);
+        }
+        if let Some(slot) = client {
+            Self::attach_tunnel_locked(&mut inner, id, slot.env_id);
+        } else {
+            Self::send_all_client_peers(&inner, id);
+        }
+        Ok(Registration { events: rx, owner })
+    }
+
+    fn decrement_client_slot(inner: &mut RegistryInner, slot: &ClientSlot) {
+        let key = (slot.env_id, slot.principal.clone());
+        if let Some(count) = inner.client_counts_by_principal.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.client_counts_by_principal.remove(&key);
+            }
+        }
+        if let Some(count) = inner.client_counts_by_env.get_mut(&slot.env_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.client_counts_by_env.remove(&slot.env_id);
+            }
+        }
     }
 
     /// Raises the owner's proven rank after an in-band proof.
@@ -1145,8 +1261,13 @@ impl PeerRegistry {
         }
     }
 
+    #[cfg(test)]
     fn add_tunnel(&self, client_id: Uuid, sidecar_id: Uuid) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::attach_tunnel_locked(&mut inner, client_id, sidecar_id);
+    }
+
+    fn attach_tunnel_locked(inner: &mut RegistryInner, client_id: Uuid, sidecar_id: Uuid) {
         inner.tunnels.insert(client_id, sidecar_id);
 
         if let Some(agent_node) = inner
@@ -1155,9 +1276,20 @@ impl PeerRegistry {
             .and_then(|peer| peer.node.clone())
             && let Some(client) = inner.peers.get(&client_id)
         {
-            let _ = client.tx.send(PeerEvent::Update(vec![agent_node]));
+            let _ = client
+                .tx
+                .push(sidecar_id, PeerEvent::Update(vec![agent_node]));
         }
-        Self::send_all_client_peers(&inner, sidecar_id);
+        if let Some(client_node) = inner
+            .peers
+            .get(&client_id)
+            .and_then(|peer| peer.node.clone())
+            && let Some(sidecar) = inner.peers.get(&sidecar_id)
+        {
+            let _ = sidecar
+                .tx
+                .push(client_id, PeerEvent::Update(vec![client_node]));
+        }
     }
 
     fn update_node(&self, id: Uuid, owner: Uuid, node: Node) {
@@ -1170,19 +1302,16 @@ impl PeerRegistry {
         }
         peer.node = Some(node.clone());
 
-        let tunnels: Vec<(Uuid, Uuid)> = inner
-            .tunnels
-            .iter()
-            .map(|(src, dst)| (*src, *dst))
-            .collect();
-        for (src, dst) in tunnels {
-            if src == id {
-                Self::send_all_client_peers(&inner, dst);
-            }
+        if let Some(&dst) = inner.tunnels.get(&id)
+            && let Some(sidecar) = inner.peers.get(&dst)
+        {
+            let _ = sidecar.tx.push(id, PeerEvent::Update(vec![node.clone()]));
+        }
+        for (&src, &dst) in &inner.tunnels {
             if dst == id
                 && let Some(client) = inner.peers.get(&src)
             {
-                let _ = client.tx.send(PeerEvent::Update(vec![node.clone()]));
+                let _ = client.tx.push(id, PeerEvent::Update(vec![node.clone()]));
             }
         }
     }
@@ -1208,25 +1337,24 @@ impl PeerRegistry {
 
     /// Removes `id` and tells the peers it was tunnelled with.
     fn remove_peer(inner: &mut RegistryInner, id: Uuid) {
-        inner.peers.remove(&id);
+        if let Some(removed) = inner.peers.remove(&id)
+            && let Some(slot) = removed.client
+        {
+            Self::decrement_client_slot(inner, &slot);
+        }
 
-        let tunnels: Vec<(Uuid, Uuid)> = inner
-            .tunnels
-            .iter()
-            .map(|(src, dst)| (*src, *dst))
-            .collect();
-        for (src, dst) in tunnels {
-            if src == id {
-                inner.tunnels.remove(&src);
-                if let Some(peer) = inner.peers.get(&dst) {
-                    let _ = peer.tx.send(PeerEvent::Remove(id));
-                }
-            } else if dst == id
+        if let Some(dst) = inner.tunnels.remove(&id)
+            && let Some(peer) = inner.peers.get(&dst)
+        {
+            let _ = peer.tx.push(id, PeerEvent::Remove(id));
+        }
+        for (&src, &dst) in &inner.tunnels {
+            if dst == id
                 && let Some(peer) = inner.peers.get(&src)
             {
                 // Keep the association while the client remains connected so
                 // a replacement sidecar can immediately receive its node.
-                let _ = peer.tx.send(PeerEvent::Remove(id));
+                let _ = peer.tx.push(id, PeerEvent::Remove(id));
             }
         }
     }
@@ -1244,23 +1372,22 @@ impl PeerRegistry {
         let Some(sidecar) = inner.peers.get(&sidecar_id) else {
             return;
         };
-        let nodes: Vec<Node> = inner
-            .tunnels
-            .iter()
-            .filter_map(|(client_id, dst)| {
-                if *dst == sidecar_id {
-                    inner
-                        .peers
-                        .get(client_id)
-                        .and_then(|peer| peer.node.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !nodes.is_empty() {
-            let _ = sidecar.tx.send(PeerEvent::Update(nodes));
+        for (&client_id, &dst) in &inner.tunnels {
+            if dst == sidecar_id
+                && let Some(node) = inner
+                    .peers
+                    .get(&client_id)
+                    .and_then(|peer| peer.node.clone())
+            {
+                let _ = sidecar.tx.push(client_id, PeerEvent::Update(vec![node]));
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn pending_event_count(&self, id: Uuid) -> Option<usize> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.peers.get(&id).map(|peer| peer.tx.pending_len())
     }
 }
 
@@ -1633,7 +1760,9 @@ mod tests {
     }
 
     fn register(registry: &PeerRegistry, id: Uuid, rank: Option<(i64, i64)>) -> Registration {
-        registry.register(id, rank).expect("registration accepted")
+        registry
+            .register(id, rank, None)
+            .expect("registration accepted")
     }
 
     #[tokio::test]
@@ -1646,8 +1775,8 @@ mod tests {
         registry.add_tunnel(client_id, sidecar_id);
 
         registry.update_node(sidecar_id, sidecar.owner, sample_node(sidecar_id, 1));
-        match client.events.recv().await.unwrap() {
-            PeerEvent::Update(nodes) => {
+        match client.events.recv().await {
+            event_queue::RecvOutcome::Item(PeerEvent::Update(nodes)) => {
                 assert_eq!(nodes.len(), 1);
                 assert_eq!(nodes[0].id, sidecar_id);
             }
@@ -1655,8 +1784,8 @@ mod tests {
         }
 
         registry.update_node(client_id, client.owner, sample_node(client_id, 2));
-        match sidecar.events.recv().await.unwrap() {
-            PeerEvent::Update(nodes) => {
+        match sidecar.events.recv().await {
+            event_queue::RecvOutcome::Item(PeerEvent::Update(nodes)) => {
                 assert_eq!(nodes.len(), 1);
                 assert_eq!(nodes[0].id, client_id);
             }
@@ -1664,8 +1793,10 @@ mod tests {
         }
 
         registry.deregister(client_id, client.owner);
-        match sidecar.events.recv().await.unwrap() {
-            PeerEvent::Remove(peer_id) => assert_eq!(peer_id, client_id),
+        match sidecar.events.recv().await {
+            event_queue::RecvOutcome::Item(PeerEvent::Remove(peer_id)) => {
+                assert_eq!(peer_id, client_id)
+            }
             other => panic!("unexpected event: {other:?}"),
         }
     }
@@ -1681,8 +1812,8 @@ mod tests {
         registry.update_node(client_id, client.owner, sample_node(client_id, 2));
         let mut sidecar = register(&registry, sidecar_id, Some((1, 100)));
 
-        match sidecar.events.recv().await.unwrap() {
-            PeerEvent::Update(nodes) => {
+        match sidecar.events.recv().await {
+            event_queue::RecvOutcome::Item(PeerEvent::Update(nodes)) => {
                 assert_eq!(nodes.len(), 1);
                 assert_eq!(nodes[0].id, client_id);
             }
@@ -1701,30 +1832,32 @@ mod tests {
         registry.update_node(client_id, client.owner, sample_node(client_id, 2));
         assert!(matches!(
             sidecar.events.recv().await,
-            Some(PeerEvent::Update(nodes)) if nodes.len() == 1 && nodes[0].id == client_id
+            event_queue::RecvOutcome::Item(PeerEvent::Update(nodes))
+                if nodes.len() == 1 && nodes[0].id == client_id
         ));
 
         registry.deregister(sidecar_id, sidecar.owner);
         assert!(matches!(
             client.events.recv().await,
-            Some(PeerEvent::Remove(peer_id)) if peer_id == sidecar_id
+            event_queue::RecvOutcome::Item(PeerEvent::Remove(peer_id)) if peer_id == sidecar_id
         ));
 
         let mut reconnected = register(&registry, sidecar_id, Some((1, 100)));
         assert!(matches!(
             reconnected.events.recv().await,
-            Some(PeerEvent::Update(nodes)) if nodes.len() == 1 && nodes[0].id == client_id
+            event_queue::RecvOutcome::Item(PeerEvent::Update(nodes))
+                if nodes.len() == 1 && nodes[0].id == client_id
         ));
 
         registry.deregister(client_id, client.owner);
         assert!(matches!(
             reconnected.events.recv().await,
-            Some(PeerEvent::Remove(peer_id)) if peer_id == client_id
+            event_queue::RecvOutcome::Item(PeerEvent::Remove(peer_id)) if peer_id == client_id
         ));
 
         registry.deregister(sidecar_id, reconnected.owner);
         let mut final_sidecar = register(&registry, sidecar_id, Some((1, 100)));
-        assert!(final_sidecar.events.try_recv().is_err());
+        assert!(final_sidecar.events.try_recv().is_none());
     }
 
     #[test]
@@ -1733,19 +1866,34 @@ mod tests {
         let env_id = Uuid::new_v4();
         let first = register(&registry, env_id, Some((4, 1_000)));
         // Equal or older proofs are refused.
-        assert!(registry.register(env_id, Some((4, 1_000))).is_none());
-        assert!(registry.register(env_id, Some((4, 999))).is_none());
-        assert!(registry.register(env_id, Some((3, 9_999))).is_none());
+        assert_eq!(
+            registry.register(env_id, Some((4, 1_000)), None).err(),
+            Some(RegisterError::Outranked)
+        );
+        assert_eq!(
+            registry.register(env_id, Some((4, 999)), None).err(),
+            Some(RegisterError::Outranked)
+        );
+        assert_eq!(
+            registry.register(env_id, Some((3, 9_999)), None).err(),
+            Some(RegisterError::Outranked)
+        );
         // A raised rank refuses what would have outranked the original.
         registry.raise_rank(env_id, first.owner, (4, 1_500));
-        assert!(registry.register(env_id, Some((4, 1_200))).is_none());
+        assert_eq!(
+            registry.register(env_id, Some((4, 1_200)), None).err(),
+            Some(RegisterError::Outranked)
+        );
         // A newer proof replaces the holder; the replaced owner can neither
         // update nor remove its replacement.
         let second = register(&registry, env_id, Some((5, 100)));
         registry.raise_rank(env_id, first.owner, (9, 9_999));
         registry.deregister(env_id, first.owner);
-        assert!(registry.register(env_id, Some((5, 50))).is_none());
+        assert_eq!(
+            registry.register(env_id, Some((5, 50)), None).err(),
+            Some(RegisterError::Outranked)
+        );
         registry.deregister(env_id, second.owner);
-        assert!(registry.register(env_id, Some((1, 1))).is_some());
+        assert!(registry.register(env_id, Some((1, 1)), None).is_ok());
     }
 }

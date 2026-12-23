@@ -11,21 +11,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codewire_tailnet::node::Node;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::Mutex as AsyncMutex;
+#[cfg(test)]
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::disco_bindings::disco_hex;
+use super::event_queue::{CoalescingReceiver, CoalescingSender, RecvOutcome, coalescing_channel};
+use super::limits::{CoordinatorLimits, NodeUpdateRateLimiter};
 use super::node_bindings::{
     BindingStore, Claim, NODE_BINDING_REFRESH, Principal, Refresh, Refusal, SessionBinding,
 };
 use super::node_keys::{SessionNodeKey, key_hex};
 use super::peer::{PeerProof, PeerVerifier, ProofError, unix_now};
 use super::{
-    COORDINATE_HEARTBEAT_INTERVAL, CoordinationPlane, DerpMap, PeerEvent, PeerKind, PeerRegistry,
-    RemoteEvent, SIDECAR_KV_REFRESH, Transport, log_node, spawn_node_subscription,
-    spawn_remove_subscription,
+    COORDINATE_HEARTBEAT_INTERVAL, ClientSlot, CoordinationPlane, DerpMap, PeerEvent, PeerKind,
+    PeerRegistry, RegisterError, RemoteEvent, SIDECAR_KV_REFRESH, Transport, log_node,
+    spawn_node_subscription, spawn_remove_subscription,
 };
 use codewire_server_core::revocation::Revocation;
 
@@ -67,6 +71,10 @@ pub(crate) enum SessionOutput {
     AddressRefused(AddressRefusal),
     /// The peer sent a node that could not be decoded; the session ends.
     InvalidNode,
+    /// Concurrent client session cap reached for this principal or environment.
+    SessionLimitExceeded,
+    /// Inbound `Node` update rate limit exceeded; the session ends.
+    RateLimited,
 }
 
 /// The outcome of re-checking a client's access to its environment.
@@ -155,6 +163,16 @@ enum PeerEnd {
     Retired,
     /// A session that pings went quiet for [`SESSION_SILENCE_LIMIT`].
     Silent,
+    /// Inbound `Node` updates exceeded the session's rate limit.
+    RateLimited,
+    /// Outbound sink stalled or bounded event queue overflowed.
+    SlowConsumer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartRefusal {
+    Refused,
+    ClientLimitExceeded,
 }
 
 /// A session that has pinged ends when nothing arrives from it for this
@@ -221,14 +239,36 @@ pub(crate) async fn run_peer_session_with_audit<Source, Sink>(
     Source: SessionSource,
     Sink: SessionSink,
 {
-    let Some(mut session) =
-        PeerSession::start(context, peer, checks, client_access, fenced, access_audit).await
-    else {
-        return;
+    let sink_send_timeout = context.peers.limits().sink_send_timeout;
+    let mut session = match PeerSession::start(
+        context,
+        peer,
+        checks,
+        client_access,
+        fenced,
+        access_audit,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(StartRefusal::ClientLimitExceeded) => {
+            // Best-effort rejection frame; ignore timeout or closed transport.
+            let _ = tokio::time::timeout(
+                sink_send_timeout,
+                sink.send(SessionOutput::SessionLimitExceeded),
+            )
+            .await;
+            return;
+        }
+        Err(StartRefusal::Refused) => return,
     };
-    if !sink
-        .send(SessionOutput::DerpMap(session.derp_map.to_json()))
+    if session
+        .send_output(
+            &mut sink,
+            SessionOutput::DerpMap(session.derp_map.to_json()),
+        )
         .await
+        .is_break()
     {
         session.abandon().await;
         return;
@@ -247,16 +287,19 @@ pub(crate) async fn run_peer_session_with_audit<Source, Sink>(
 /// One registered peer session and everything it holds until it ends.
 struct PeerSession {
     peers: Arc<PeerRegistry>,
+    limits: CoordinatorLimits,
     coordination: Option<Arc<CoordinationPlane>>,
     derp_map: DerpMap,
     peer: SessionPeer,
     env_id: Uuid,
     /// The session's registry entry owner.
     owner: Uuid,
-    events: mpsc::UnboundedReceiver<PeerEvent>,
+    events: CoalescingReceiver<PeerEvent>,
     /// Held so `remote_rx` stays open while no subscription feeds it.
-    _remote_tx: mpsc::UnboundedSender<RemoteEvent>,
-    remote_rx: mpsc::UnboundedReceiver<RemoteEvent>,
+    _remote_tx: CoalescingSender<RemoteEvent>,
+    remote_rx: CoalescingReceiver<RemoteEvent>,
+    remote_tasks: Vec<JoinHandle<()>>,
+    node_rate_limiter: NodeUpdateRateLimiter,
     /// The session's node key, admitted by DERP while the session lives.
     node_key: SessionNodeKey,
     /// The node key's binding to this session's principal and environment.
@@ -297,7 +340,7 @@ struct PeerSession {
 
 impl PeerSession {
     /// Registers the peer and subscribes it to the cross-replica plane;
-    /// `None` when it may not run.
+    /// `Err` when it may not run.
     async fn start(
         context: SessionContext,
         peer: SessionPeer,
@@ -308,13 +351,14 @@ impl PeerSession {
             Arc<dyn crate::access_audit::AccessReports>,
             crate::access_audit::ClientAccessOpened,
         )>,
-    ) -> Option<Self> {
+    ) -> Result<Self, StartRefusal> {
         let SessionContext {
             peers,
             coordination,
             derp_map,
             revocations,
         } = context;
+        let limits = peers.limits();
         let SessionPeer {
             peer_id,
             sidecar_id,
@@ -332,16 +376,34 @@ impl PeerSession {
             (PeerKind::Sidecar, Some(proof), Some(checks)) => Some(Proven { proof, checks }),
             (PeerKind::Sidecar, _, _) => {
                 tracing::warn!(env_id = %peer_id, "coordinator environment peer without proof refused");
-                return None;
+                return Err(StartRefusal::Refused);
             }
             (PeerKind::Client, _, _) => None,
         };
-        let Some(registration) = peers.register(peer_id, proof.map(PeerProof::rank)) else {
-            tracing::info!(
-                env_id = %peer_id,
-                "coordinator environment peer refused: a newer session holds this environment"
-            );
-            return None;
+        let client_slot = match (kind, sidecar_id) {
+            (PeerKind::Client, Some(env_id)) => Some(ClientSlot {
+                env_id,
+                principal: peer.principal.clone(),
+            }),
+            _ => None,
+        };
+        let registration = match peers.register(peer_id, proof.map(PeerProof::rank), client_slot) {
+            Ok(registration) => registration,
+            Err(RegisterError::Outranked) => {
+                tracing::info!(
+                    env_id = %peer_id,
+                    "coordinator environment peer refused: a newer session holds this environment"
+                );
+                return Err(StartRefusal::Refused);
+            }
+            Err(RegisterError::ClientLimitExceeded) => {
+                tracing::warn!(
+                    env_id = %sidecar_id.unwrap_or(peer_id),
+                    %peer_id,
+                    "coordinator client session refused: concurrent session limit exceeded"
+                );
+                return Err(StartRefusal::ClientLimitExceeded);
+            }
         };
         let owner = registration.owner;
         let node_key = SessionNodeKey::new(coordination.clone(), owner);
@@ -372,15 +434,14 @@ impl PeerSession {
             transport = transport.as_str(),
             "coordinator peer connected"
         );
-        if let Some(sidecar_id) = sidecar_id {
-            peers.add_tunnel(peer_id, sidecar_id);
-        }
 
-        let (remote_tx, remote_rx) = mpsc::unbounded_channel();
+        let (remote_tx, remote_rx) = coalescing_channel(limits.max_pending_events);
         let last_sidecar_node = Arc::new(AsyncMutex::new(None::<Node>));
-        if let Some(coordination) = coordination.as_ref() {
-            subscribe_remote(coordination, &peer, checks.as_ref(), &remote_tx).await;
-        }
+        let remote_tasks = if let Some(coordination) = coordination.as_ref() {
+            subscribe_remote(coordination, &peer, checks.as_ref(), &remote_tx).await
+        } else {
+            Vec::new()
+        };
 
         let generation = proof.map(|proof| proof.generation).unwrap_or_default();
         let refresh_task = match (kind, coordination.as_ref()) {
@@ -392,8 +453,13 @@ impl PeerSession {
             )),
             _ => None,
         };
-        Some(Self {
+        let node_rate_limiter = NodeUpdateRateLimiter::new(
+            limits.node_update_burst,
+            limits.node_update_refill_interval,
+        );
+        Ok(Self {
             peers,
+            limits,
             coordination,
             derp_map,
             peer,
@@ -402,6 +468,8 @@ impl PeerSession {
             events: registration.events,
             _remote_tx: remote_tx,
             remote_rx,
+            remote_tasks,
+            node_rate_limiter,
             node_key,
             binding,
             disco,
@@ -443,15 +511,9 @@ impl PeerSession {
         loop {
             let silence = tokio::time::sleep_until(self.last_heard + SESSION_SILENCE_LIMIT);
             let turn = tokio::select! {
-                event = self.events.recv() => self.forward(sink, event, "local").await,
+                event = self.events.recv() => self.forward_local(sink, event).await,
                 event = self.remote_rx.recv() => self.forward_remote(sink, event).await,
-                _ = heartbeat.tick() => {
-                    if sink.send(SessionOutput::Heartbeat).await {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(None)
-                    }
-                }
+                _ = heartbeat.tick() => self.send_output(sink, SessionOutput::Heartbeat).await,
                 _ = recheck.tick(), if self.proven.is_some() || self.client_access.is_some() => {
                     self.recheck().await
                 }
@@ -474,6 +536,46 @@ impl PeerSession {
             if let ControlFlow::Break(ended) = turn {
                 return ended;
             }
+        }
+    }
+
+    /// Sends one output frame, disconnecting the session if the consumer
+    /// stalls past `sink_send_timeout`.
+    async fn send_output<Sink: SessionSink>(&self, sink: &mut Sink, output: SessionOutput) -> Turn {
+        match tokio::time::timeout(self.limits.sink_send_timeout, sink.send(output)).await {
+            Ok(true) => ControlFlow::Continue(()),
+            Ok(false) => ControlFlow::Break(None),
+            Err(_) => {
+                tracing::warn!(
+                    env_id = %self.env_id,
+                    peer_id = %self.peer.peer_id,
+                    kind = self.peer.kind.as_str(),
+                    timeout_ms = self.limits.sink_send_timeout.as_millis(),
+                    "coordinator disconnecting stalled peer: outbound sink timed out"
+                );
+                ControlFlow::Break(Some(PeerEnd::SlowConsumer))
+            }
+        }
+    }
+
+    async fn forward_local<Sink: SessionSink>(
+        &mut self,
+        sink: &mut Sink,
+        outcome: RecvOutcome<PeerEvent>,
+    ) -> Turn {
+        match outcome {
+            RecvOutcome::Item(event) => self.forward(sink, Some(event), "local").await,
+            RecvOutcome::Overflowed => {
+                tracing::warn!(
+                    env_id = %self.env_id,
+                    peer_id = %self.peer.peer_id,
+                    kind = self.peer.kind.as_str(),
+                    source = "local",
+                    "coordinator disconnecting stalled peer: event queue overflowed"
+                );
+                ControlFlow::Break(Some(PeerEnd::SlowConsumer))
+            }
+            RecvOutcome::Closed => ControlFlow::Break(None),
         }
     }
 
@@ -510,11 +612,7 @@ impl PeerSession {
             source,
             self.peer.transport,
         );
-        if sink.send(SessionOutput::Peer(event)).await {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(None)
-        }
+        self.send_output(sink, SessionOutput::Peer(event)).await
     }
 
     /// Sends one event from another replica. A removal naming this session
@@ -524,10 +622,10 @@ impl PeerSession {
     async fn forward_remote<Sink: SessionSink>(
         &mut self,
         sink: &mut Sink,
-        event: Option<RemoteEvent>,
+        outcome: RecvOutcome<RemoteEvent>,
     ) -> Turn {
-        let event = match event {
-            Some(RemoteEvent::Client(message)) => {
+        let event = match outcome {
+            RecvOutcome::Item(RemoteEvent::Client(message)) => {
                 let ClientNodeMessage { node, admission } = *message;
                 if let Some(revocations) = self.revocations.as_ref() {
                     let forward = self
@@ -540,8 +638,18 @@ impl PeerSession {
                 }
                 Some(PeerEvent::Update(vec![node]))
             }
-            Some(RemoteEvent::Peer(event)) => Some(event),
-            None => None,
+            RecvOutcome::Item(RemoteEvent::Peer(event)) => Some(event),
+            RecvOutcome::Overflowed => {
+                tracing::warn!(
+                    env_id = %self.env_id,
+                    peer_id = %self.peer.peer_id,
+                    kind = self.peer.kind.as_str(),
+                    source = "remote",
+                    "coordinator disconnecting stalled peer: remote event queue overflowed"
+                );
+                return ControlFlow::Break(Some(PeerEnd::SlowConsumer));
+            }
+            RecvOutcome::Closed => None,
         };
         match (event, self.peer.kind) {
             (Some(PeerEvent::Remove(id)), _) if id == self.binding.session() => {
@@ -679,6 +787,15 @@ impl PeerSession {
         }
         match input {
             Some(SessionInput::Node(node)) => {
+                if !self.node_rate_limiter.allow(Instant::now()) {
+                    tracing::warn!(
+                        env_id = %self.env_id,
+                        peer_id = %self.peer.peer_id,
+                        kind = self.peer.kind.as_str(),
+                        "coordinator node update rate limit exceeded"
+                    );
+                    return ControlFlow::Break(Some(PeerEnd::RateLimited));
+                }
                 if let Err(refusal) =
                     addresses::check(self.peer.kind, self.env_id, &node, &mut self.address)
                 {
@@ -835,6 +952,9 @@ impl PeerSession {
 
     /// Releases what the session holds when its first send already failed.
     async fn abandon(self) {
+        for task in self.remote_tasks {
+            task.abort();
+        }
         self.peers.deregister(self.peer.peer_id, self.owner);
         self.node_key.close().await;
         if let Some(task) = self.refresh_task {
@@ -867,11 +987,15 @@ impl PeerSession {
             Some(PeerEnd::NodeKeyRefused(refusal)) => Some(SessionOutput::NodeKeyRefused(refusal)),
             Some(PeerEnd::AddressRefused(refusal)) => Some(SessionOutput::AddressRefused(refusal)),
             Some(PeerEnd::InvalidNode) => Some(SessionOutput::InvalidNode),
+            Some(PeerEnd::RateLimited) => Some(SessionOutput::RateLimited),
             _ => None,
         };
         if let Some(reason) = reason {
-            // Tell the peer why before its stream closes; it may already be gone.
-            let _ = sink.send(reason).await;
+            // Tell the peer why before its stream closes; it may already be gone or stalled.
+            let _ = tokio::time::timeout(self.limits.sink_send_timeout, sink.send(reason)).await;
+        }
+        for task in self.remote_tasks {
+            task.abort();
         }
         if let (Some(PeerEnd::CredentialRevoked(revocation)), Some(fenced), Some(revocations)) =
             (ended, self.fenced.as_ref(), self.revocations.as_ref())
@@ -931,8 +1055,8 @@ async fn subscribe_remote(
     coordination: &CoordinationPlane,
     peer: &SessionPeer,
     checks: Option<&PeerChecks>,
-    remote_tx: &mpsc::UnboundedSender<RemoteEvent>,
-) {
+    remote_tx: &CoalescingSender<RemoteEvent>,
+) -> Vec<JoinHandle<()>> {
     let SessionPeer {
         peer_id,
         sidecar_id,
@@ -940,20 +1064,30 @@ async fn subscribe_remote(
         transport,
         ..
     } = *peer;
+    let mut tasks = Vec::new();
     match kind {
         PeerKind::Client => {
             let Some(env_id) = sidecar_id else {
-                return;
+                return tasks;
             };
             match coordination.subscribe_agent(env_id).await {
-                Ok(sub) => spawn_node_subscription(sub, remote_tx.clone(), env_id, "agent"),
+                Ok(sub) => {
+                    tasks.push(spawn_node_subscription(
+                        sub,
+                        remote_tx.clone(),
+                        env_id,
+                        "agent",
+                    ));
+                }
                 Err(err) => {
                     tracing::warn!(error = ?err, %env_id, "coordinator NATS agent subscribe failed");
                 }
             }
             // A newer session of this client, on any replica, retires this one.
             match coordination.subscribe_remove(env_id).await {
-                Ok(sub) => spawn_remove_subscription(sub, remote_tx.clone(), env_id),
+                Ok(sub) => {
+                    tasks.push(spawn_remove_subscription(sub, remote_tx.clone(), env_id));
+                }
                 Err(err) => {
                     tracing::warn!(error = ?err, %env_id, "coordinator NATS remove subscribe failed");
                 }
@@ -961,6 +1095,7 @@ async fn subscribe_remote(
             match coordination.get_sidecar_node(env_id).await {
                 Ok(Some((generation, node))) => {
                     if stamped_generation_current(checks, env_id, generation).await {
+                        let key = node.id;
                         log_node(
                             "coordinator KV hit for sidecar node",
                             env_id,
@@ -969,7 +1104,8 @@ async fn subscribe_remote(
                             &node,
                             Some(transport),
                         );
-                        let _ = remote_tx.send(RemoteEvent::Peer(PeerEvent::Update(vec![node])));
+                        let _ =
+                            remote_tx.push(key, RemoteEvent::Peer(PeerEvent::Update(vec![node])));
                     } else {
                         tracing::info!(%env_id, %peer_id, generation, "coordinator sidecar KV node is from a past generation");
                     }
@@ -984,19 +1120,29 @@ async fn subscribe_remote(
         }
         PeerKind::Sidecar => {
             match coordination.subscribe_clients(peer_id).await {
-                Ok(sub) => spawn_node_subscription(sub, remote_tx.clone(), peer_id, "client"),
+                Ok(sub) => {
+                    tasks.push(spawn_node_subscription(
+                        sub,
+                        remote_tx.clone(),
+                        peer_id,
+                        "client",
+                    ));
+                }
                 Err(err) => {
                     tracing::warn!(error = ?err, env_id = %peer_id, "coordinator NATS client subscribe failed");
                 }
             }
             match coordination.subscribe_remove(peer_id).await {
-                Ok(sub) => spawn_remove_subscription(sub, remote_tx.clone(), peer_id),
+                Ok(sub) => {
+                    tasks.push(spawn_remove_subscription(sub, remote_tx.clone(), peer_id));
+                }
                 Err(err) => {
                     tracing::warn!(error = ?err, env_id = %peer_id, "coordinator NATS remove subscribe failed");
                 }
             }
         }
     }
+    tasks
 }
 
 /// Rewrites an environment peer's recorded node so it outlives the bucket's
@@ -1133,3 +1279,5 @@ async fn handle_node_update(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bounds;

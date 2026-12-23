@@ -234,7 +234,7 @@ async fn a_lapsed_proof_ends_the_session() {
     ));
     ends(task).await;
     // Its entry is gone, so the next peer registers freely.
-    assert!(peers.register(env_id, Some((1, unix_now()))).is_some());
+    assert!(peers.register(env_id, Some((1, unix_now())), None).is_ok());
 }
 
 #[tokio::test]
@@ -408,7 +408,7 @@ async fn an_environment_peer_without_proof_never_registers() {
     )
     .await;
     assert!(output_rx.try_recv().is_err());
-    assert!(peers.register(env_id, Some((1, 0))).is_some());
+    assert!(peers.register(env_id, Some((1, 0)), None).is_ok());
 }
 
 async fn next_output(rx: &mut mpsc::UnboundedReceiver<SessionOutput>) -> SessionOutput {
@@ -506,9 +506,8 @@ async fn core_sends_derp_first_accumulates_peers_and_removes_on_teardown() {
         .send(SessionInput::Node(sample_node(client_two_id, 3)))
         .unwrap();
     let nodes = expect_peer_update(next_output(&mut sidecar_out).await);
-    assert_eq!(nodes.len(), 2);
-    assert!(nodes.iter().any(|node| node.id == client_one_id));
-    assert!(nodes.iter().any(|node| node.id == client_two_id));
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, client_two_id);
 
     drop(client_one_tx);
     match next_output(&mut sidecar_out).await {
@@ -866,8 +865,6 @@ async fn a_reconnect_while_the_old_session_lingers_leaves_one_session_and_one_pe
         next_output(&mut new_out).await,
         SessionOutput::DerpMap(_)
     ));
-    // A client joining replays the environment's known clients to its peer.
-    assert_eq!(update_ids(next_output(&mut sidecar_out).await), [old_id]);
     new_tx
         .send(SessionInput::Node(node_with_key(new_id, key)))
         .unwrap();
@@ -927,7 +924,6 @@ async fn a_node_key_bound_to_another_principal_is_refused_and_reaches_no_peer() 
         next_output(&mut intruder_out).await,
         SessionOutput::DerpMap(_)
     ));
-    assert_eq!(update_ids(next_output(&mut sidecar_out).await), [owner_id]);
     intruder_tx
         .send(SessionInput::Node(node_with_key(intruder_id, key)))
         .unwrap();
@@ -1255,11 +1251,13 @@ async fn a_second_client_announcing_a_held_address_is_not_forwarded() {
     squatter_tx
         .send(SessionInput::Node(squatter.clone()))
         .unwrap();
-    // The registry sends both local clients; only the holder goes on.
-    let nodes = expect_peer_update(next_output(&mut sidecar_out).await);
-    assert_eq!(
-        nodes.iter().map(|node| node.id).collect::<Vec<_>>(),
-        [holder_id]
+    // Incremental delivery forwards only the updated client; since the holder
+    // owns the address, the squatter's update is filtered out completely.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sidecar_out.recv())
+            .await
+            .is_err(),
+        "squatter announcing a held address must not be forwarded"
     );
 
     drop(holder_tx);

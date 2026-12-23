@@ -28,7 +28,7 @@ pub(crate) const NODE_BINDING_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 
 pub(crate) const NODE_BINDING_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// Who a node key is bound to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Principal {
     /// The signed-in user of a CLI client, by user id.
@@ -38,7 +38,7 @@ pub(crate) enum Principal {
 }
 
 /// One node key's owner, and the session that holds it while one lives.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Binding {
     pub(crate) principal: Principal,
     pub(crate) environment: Uuid,
