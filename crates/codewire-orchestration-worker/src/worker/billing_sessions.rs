@@ -45,7 +45,10 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use prometheus::{IntCounterVec, IntGauge, Opts, register_int_counter_vec, register_int_gauge};
+use prometheus::{
+    IntCounterVec, IntGauge, IntGaugeVec, Opts, register_int_counter_vec, register_int_gauge,
+    register_int_gauge_vec,
+};
 use sqlx::{PgPool, Row};
 
 use super::WorkerContext;
@@ -79,6 +82,43 @@ enum IdentityResolution {
 
 static UNRESOLVED_IDENTITIES: OnceLock<IntCounterVec> = OnceLock::new();
 static UNBILLABLE_RUNNING: OnceLock<IntGauge> = OnceLock::new();
+static ACTIVE_SANDBOXES: OnceLock<IntGaugeVec> = OnceLock::new();
+
+const RUNTIME_TIERS: [&str; 4] = ["standard", "gvisor", "reserved", "confidential"];
+
+fn normalize_runtime_tier(raw: &str) -> &'static str {
+    match raw {
+        "gvisor" => "gvisor",
+        "reserved" => "reserved",
+        "confidential" => "confidential",
+        _ => "standard",
+    }
+}
+
+fn active_sandboxes_metric() -> &'static IntGaugeVec {
+    ACTIVE_SANDBOXES.get_or_init(|| {
+        register_int_gauge_vec!(
+            Opts::new(
+                "codewire_billing_active_sandboxes",
+                "Current running, bound Codewire Sandboxes by runtime_tier."
+            ),
+            &["runtime_tier"]
+        )
+        .expect("active sandboxes billing metric registration must be unique")
+    })
+}
+
+fn record_active_sandboxes(counts: &[(&str, i64)]) {
+    let metric = active_sandboxes_metric();
+    for tier in RUNTIME_TIERS {
+        let count = counts
+            .iter()
+            .filter(|(label, _)| *label == tier)
+            .map(|(_, value)| *value)
+            .sum();
+        metric.with_label_values(&[tier]).set(count);
+    }
+}
 
 fn unresolved_identities_metric() -> &'static IntCounterVec {
     UNRESOLVED_IDENTITIES.get_or_init(|| {
@@ -544,6 +584,8 @@ struct Reconciled {
     unbillable: bool,
     /// Running, resolved, but not bound: billing waits for the bind.
     awaiting_bind: bool,
+    /// Running, resolved, and bound: its normalized `runtime_tier`.
+    active_runtime_tier: Option<&'static str>,
 }
 
 /// Mirrors `handler.reconcile`: resolve identity, classify, then open at
@@ -640,8 +682,17 @@ async fn reconcile(
                         sandbox = name,
                         "billing-session: session opened at bind"
                     );
+                    return Reconciled {
+                        active_runtime_tier: Some(normalize_runtime_tier(&id.runtime_tier)),
+                        ..Reconciled::default()
+                    };
                 }
-                Ok(SessionWrite::Heartbeat) => {}
+                Ok(SessionWrite::Heartbeat) => {
+                    return Reconciled {
+                        active_runtime_tier: Some(normalize_runtime_tier(&id.runtime_tier)),
+                        ..Reconciled::default()
+                    };
+                }
                 Err(e) => {
                     tracing::error!(environment_id = id.environment_id, sandbox = name, error = %e, "billing-session: open/heartbeat session");
                 }
@@ -688,6 +739,7 @@ async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut unbillable_running = 0i64;
     let mut awaiting_bind = 0i64;
+    let mut active_by_tier: [(&str, i64); 4] = RUNTIME_TIERS.map(|tier| (tier, 0));
     for member in &members {
         if !member.uid.is_empty() {
             seen.insert(member.uid.clone());
@@ -695,9 +747,15 @@ async fn run_cycle(pool: &PgPool, runtime: &dyn RuntimeDriver, namespace: &str) 
         let reconciled = reconcile(pool, runtime, member).await;
         unbillable_running += i64::from(reconciled.unbillable);
         awaiting_bind += i64::from(reconciled.awaiting_bind);
+        if let Some(tier) = reconciled.active_runtime_tier
+            && let Some((_, count)) = active_by_tier.iter_mut().find(|(label, _)| *label == tier)
+        {
+            *count += 1;
+        }
     }
     unbillable_running_metric().set(unbillable_running);
     awaiting_bind_metric().set(awaiting_bind);
+    record_active_sandboxes(&active_by_tier);
 
     let open = match list_open(pool, namespace).await {
         Ok(o) => o,
@@ -965,5 +1023,31 @@ mod tests {
         assert_eq!(unknown.disk_gib, 80);
         let below = bill_applied_workspace_disk(&workspace, declared, Some(10));
         assert_eq!(below.disk_gib, 80);
+    }
+
+    #[test]
+    fn normalize_runtime_tier_maps_to_closed_label_set() {
+        assert_eq!(normalize_runtime_tier("standard"), "standard");
+        assert_eq!(normalize_runtime_tier("gvisor"), "gvisor");
+        assert_eq!(normalize_runtime_tier("reserved"), "reserved");
+        assert_eq!(normalize_runtime_tier("confidential"), "confidential");
+        assert_eq!(normalize_runtime_tier(""), "standard");
+        assert_eq!(normalize_runtime_tier("unknown-tier"), "standard");
+    }
+
+    #[test]
+    fn record_active_sandboxes_updates_and_resets_every_runtime_tier() {
+        record_active_sandboxes(&[("gvisor", 3), ("standard", 2), ("reserved", 1)]);
+        let metric = active_sandboxes_metric();
+        assert_eq!(metric.with_label_values(&["gvisor"]).get(), 3);
+        assert_eq!(metric.with_label_values(&["standard"]).get(), 2);
+        assert_eq!(metric.with_label_values(&["reserved"]).get(), 1);
+        assert_eq!(metric.with_label_values(&["confidential"]).get(), 0);
+
+        record_active_sandboxes(&[("confidential", 1)]);
+        assert_eq!(metric.with_label_values(&["gvisor"]).get(), 0);
+        assert_eq!(metric.with_label_values(&["standard"]).get(), 0);
+        assert_eq!(metric.with_label_values(&["reserved"]).get(), 0);
+        assert_eq!(metric.with_label_values(&["confidential"]).get(), 1);
     }
 }

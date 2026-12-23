@@ -14,11 +14,92 @@
 //! runtime vanishes closes at that time, and metering stops counting there,
 //! so credit drawn past it could never be earned (#3898).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use codewire_server_core::credit_enforcement::CreditEnforcement;
+use prometheus::{CounterVec, IntCounterVec, Opts, register_counter_vec, register_int_counter_vec};
 use sqlx::PgPool;
 use time::OffsetDateTime;
+
+/// Prometheus counter for billed running sandbox seconds by `runtime_tier`.
+pub const BILLED_SANDBOX_SECONDS_METRIC: &str = "codewire_billing_billed_sandbox_seconds_total";
+/// Prometheus counter for drawn usage in nano-EUR by `runtime_tier`.
+pub const USAGE_DRAWN_NANO_EUR_METRIC: &str = "codewire_billing_usage_drawn_nano_eur_total";
+
+static BILLED_SANDBOX_SECONDS: OnceLock<CounterVec> = OnceLock::new();
+static USAGE_DRAWN_NANO_EUR: OnceLock<IntCounterVec> = OnceLock::new();
+
+fn billed_sandbox_seconds_metric() -> &'static CounterVec {
+    BILLED_SANDBOX_SECONDS.get_or_init(|| {
+        register_counter_vec!(
+            Opts::new(
+                BILLED_SANDBOX_SECONDS_METRIC,
+                "Total billed running sandbox seconds by runtime_tier."
+            ),
+            &["runtime_tier"]
+        )
+        .expect("billed sandbox seconds metric registration must be unique")
+    })
+}
+
+fn usage_drawn_nano_eur_metric() -> &'static IntCounterVec {
+    USAGE_DRAWN_NANO_EUR.get_or_init(|| {
+        register_int_counter_vec!(
+            Opts::new(
+                USAGE_DRAWN_NANO_EUR_METRIC,
+                "Total usage drawn in nano-euros by runtime_tier."
+            ),
+            &["runtime_tier"]
+        )
+        .expect("usage drawn nano-eur metric registration must be unique")
+    })
+}
+
+/// Zero-initializes every billing unit-economics series across the closed
+/// `runtime_tier` label set so `/metrics` exposes all tiers from startup.
+pub fn expose_metrics() {
+    let billed_seconds = billed_sandbox_seconds_metric();
+    let usage_drawn = usage_drawn_nano_eur_metric();
+    for tier in RuntimeTier::ALL {
+        let _ = billed_seconds.with_label_values(&[tier.as_str()]);
+        let _ = usage_drawn.with_label_values(&[tier.as_str()]);
+    }
+}
+
+fn record_draw_metrics(rates: Rates, rate_card: &str, windows: &[SessionWindow]) {
+    let billed_seconds = billed_sandbox_seconds_metric();
+    let usage_drawn = usage_drawn_nano_eur_metric();
+    for tier in RuntimeTier::ALL {
+        let running_micros: i128 = windows
+            .iter()
+            .filter(|w| w.runtime_tier == tier && !w.paused)
+            .map(|w| i128::from(w.microseconds.max(0)))
+            .sum();
+        if running_micros > 0 {
+            billed_seconds
+                .with_label_values(&[tier.as_str()])
+                .inc_by(running_micros as f64 / 1_000_000.0);
+        }
+        if rate_card != UNLIMITED_RATE_CARD {
+            let tier_windows: Vec<SessionWindow> = windows
+                .iter()
+                .copied()
+                .filter(|w| w.runtime_tier == tier)
+                .collect();
+            if !tier_windows.is_empty() {
+                let tier_amount = usage_nano_eur(rates, &tier_windows);
+                if let Ok(amount_u64) = u64::try_from(tier_amount)
+                    && amount_u64 > 0
+                {
+                    usage_drawn
+                        .with_label_values(&[tier.as_str()])
+                        .inc_by(amount_u64);
+                }
+            }
+        }
+    }
+}
 
 /// How often the leader draws usage.
 pub const CREDIT_METERING_INTERVAL: Duration = Duration::from_secs(60);
@@ -37,12 +118,28 @@ pub enum RuntimeTier {
 }
 
 impl RuntimeTier {
+    pub const ALL: [Self; 4] = [
+        Self::Standard,
+        Self::Gvisor,
+        Self::Reserved,
+        Self::Confidential,
+    ];
+
     pub fn parse(raw: &str) -> Self {
         match raw {
             "gvisor" => Self::Gvisor,
             "reserved" => Self::Reserved,
             "confidential" => Self::Confidential,
             _ => Self::Standard,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Gvisor => "gvisor",
+            Self::Reserved => "reserved",
+            Self::Confidential => "confidential",
         }
     }
 }
@@ -274,22 +371,20 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
             },
         )
         .collect();
+    let rates = Rates {
+        cpu_per_vcpu_hour: cpu,
+        gvisor_cpu_per_vcpu_hour: gvisor_cpu,
+        reserved_cpu_per_vcpu_hour: reserved_cpu,
+        confidential_cpu_per_vcpu_hour: confidential_cpu,
+        memory_per_gib_hour: memory,
+        disk_per_gib_hour: disk,
+        parked_storage_per_gib_hour: parked_storage,
+        gvisor_compute_multiplier_bps: gvisor_multiplier_bps,
+    };
     let amount = if rate_card == UNLIMITED_RATE_CARD {
         0
     } else {
-        usage_nano_eur(
-            Rates {
-                cpu_per_vcpu_hour: cpu,
-                gvisor_cpu_per_vcpu_hour: gvisor_cpu,
-                reserved_cpu_per_vcpu_hour: reserved_cpu,
-                confidential_cpu_per_vcpu_hour: confidential_cpu,
-                memory_per_gib_hour: memory,
-                disk_per_gib_hour: disk,
-                parked_storage_per_gib_hour: parked_storage,
-                gvisor_compute_multiplier_bps: gvisor_multiplier_bps,
-            },
-            &windows,
-        )
+        usage_nano_eur(rates, &windows)
     };
     if amount > 0 {
         let started = due.iter().map(|row| row.4).min().unwrap_or(now);
@@ -319,6 +414,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
+    record_draw_metrics(rates, &rate_card, &windows);
     Ok(amount)
 }
 
@@ -3586,5 +3682,116 @@ mod tests {
         assert_eq!(hour(4_000, RuntimeTier::Standard), 92_000_000);
         assert_eq!(hour(4_000, RuntimeTier::Reserved), 192_000_000);
         assert_eq!(hour(4_000, RuntimeTier::Confidential), 272_000_000);
+    }
+
+    #[test]
+    fn runtime_tier_all_round_trips_closed_label_set() {
+        assert_eq!(
+            RuntimeTier::ALL
+                .iter()
+                .map(|tier| tier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["standard", "gvisor", "reserved", "confidential"]
+        );
+        for tier in RuntimeTier::ALL {
+            assert_eq!(RuntimeTier::parse(tier.as_str()), tier);
+        }
+    }
+
+    #[test]
+    fn record_draw_metrics_tracks_billed_seconds_and_drawn_nano_eur_by_tier() {
+        expose_metrics();
+        let regular = Rates {
+            cpu_per_vcpu_hour: 10_000_000,
+            gvisor_cpu_per_vcpu_hour: 5_000_000,
+            reserved_cpu_per_vcpu_hour: 35_000_000,
+            confidential_cpu_per_vcpu_hour: 55_000_000,
+            memory_per_gib_hour: 5_000_000,
+            disk_per_gib_hour: 100_000,
+            parked_storage_per_gib_hour: 50_000,
+            gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
+        };
+        let gvisor_secs_before = billed_sandbox_seconds_metric()
+            .with_label_values(&["gvisor"])
+            .get();
+        let gvisor_eur_before = usage_drawn_nano_eur_metric()
+            .with_label_values(&["gvisor"])
+            .get();
+        let standard_secs_before = billed_sandbox_seconds_metric()
+            .with_label_values(&["standard"])
+            .get();
+        let standard_eur_before = usage_drawn_nano_eur_metric()
+            .with_label_values(&["standard"])
+            .get();
+
+        let windows = [
+            SessionWindow {
+                cpu_millicores: 2_000,
+                memory_mib: 8 * 1024,
+                disk_gib: 120,
+                microseconds: 3_600_000_000,
+                paused: false,
+                compute_multiplier_bps: BASIS_POINTS_FULL,
+                runtime_tier: RuntimeTier::Gvisor,
+            },
+            SessionWindow {
+                cpu_millicores: 2_000,
+                memory_mib: 8 * 1024,
+                disk_gib: 120,
+                microseconds: 1_800_000_000,
+                paused: true,
+                compute_multiplier_bps: BASIS_POINTS_FULL,
+                runtime_tier: RuntimeTier::Standard,
+            },
+        ];
+
+        record_draw_metrics(regular, "regular", &windows);
+
+        let gvisor_secs_delta = billed_sandbox_seconds_metric()
+            .with_label_values(&["gvisor"])
+            .get()
+            - gvisor_secs_before;
+        let gvisor_eur_delta = usage_drawn_nano_eur_metric()
+            .with_label_values(&["gvisor"])
+            .get()
+            - gvisor_eur_before;
+        let standard_secs_delta = billed_sandbox_seconds_metric()
+            .with_label_values(&["standard"])
+            .get()
+            - standard_secs_before;
+        let standard_eur_delta = usage_drawn_nano_eur_metric()
+            .with_label_values(&["standard"])
+            .get()
+            - standard_eur_before;
+
+        assert!((gvisor_secs_delta - 3600.0).abs() < 1e-6);
+        assert_eq!(gvisor_eur_delta, 62_000_000);
+        // Paused standard windows contribute parked storage charge but 0 running seconds.
+        assert!((standard_secs_delta - 0.0).abs() < 1e-6);
+        assert_eq!(standard_eur_delta, 3_000_000);
+
+        // Unlimited card still records running seconds, never drawn nano-EUR.
+        let gvisor_secs_mid = billed_sandbox_seconds_metric()
+            .with_label_values(&["gvisor"])
+            .get();
+        let gvisor_eur_mid = usage_drawn_nano_eur_metric()
+            .with_label_values(&["gvisor"])
+            .get();
+        record_draw_metrics(regular, UNLIMITED_RATE_CARD, &windows[..1]);
+        assert!(
+            (billed_sandbox_seconds_metric()
+                .with_label_values(&["gvisor"])
+                .get()
+                - gvisor_secs_mid
+                - 3600.0)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            usage_drawn_nano_eur_metric()
+                .with_label_values(&["gvisor"])
+                .get(),
+            gvisor_eur_mid
+        );
     }
 }

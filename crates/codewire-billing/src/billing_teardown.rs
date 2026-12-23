@@ -355,8 +355,9 @@ async fn finalize_usage(
 
     let now = time::OffsetDateTime::now_utc();
     let period_start = crate::time_util::month_start_utc(now);
-    let mut usage_by_tier = Vec::with_capacity(2);
-    for runtime_tier in ["standard", "confidential"] {
+    let mut usage_by_tier = Vec::with_capacity(crate::credit::RuntimeTier::ALL.len());
+    for tier in crate::credit::RuntimeTier::ALL {
+        let runtime_tier = tier.as_str();
         usage_by_tier.push((
             runtime_tier,
             aggregate_monthly_usage(pool, &input.organization_id, period_start, runtime_tier)

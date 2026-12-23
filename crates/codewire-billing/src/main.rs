@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         &codewire_server_core::rate_limit::CARD_SETUP_ADDRESS,
     ]);
     codewire_billing::stripe_delivery_check::expose_metrics();
+    codewire_billing::credit::expose_metrics();
 
     codewire_server_core::migrate::ensure_schema_logged(&cfg.database_url).await?;
     let pool = codewire_server_core::db::connect_published(&cfg.database_url, "main").await?;
@@ -224,6 +225,7 @@ mod tests {
             &codewire_server_core::rate_limit::CARD_SETUP_ADDRESS,
         ]);
         codewire_billing::stripe_delivery_check::expose_metrics();
+        codewire_billing::credit::expose_metrics();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let metrics = codewire_server_core::metrics::router("codewire-billing");
@@ -260,6 +262,15 @@ mod tests {
                     ),
                     "{body}"
                 );
+                assert!(
+                    body.contains(codewire_billing::credit::BILLED_SANDBOX_SECONDS_METRIC)
+                        && body.contains("runtime_tier=\"gvisor\""),
+                    "{body}"
+                );
+                assert!(
+                    body.contains(codewire_billing::credit::USAGE_DRAWN_NANO_EUR_METRIC),
+                    "{body}"
+                );
                 for line in body.lines().filter(|line| !line.starts_with('#')) {
                     let Some((_, labels)) = line.split_once('{') else {
                         continue;
@@ -267,7 +278,10 @@ mod tests {
                     let labels = labels.split_once('}').unwrap().0;
                     for label in labels.split(',').filter(|label| !label.is_empty()) {
                         let name = label.split_once('=').unwrap().0;
-                        assert!(["limit", "service"].contains(&name), "{name} in {line}");
+                        assert!(
+                            ["limit", "runtime_tier", "service"].contains(&name),
+                            "{name} in {line}"
+                        );
                     }
                 }
             }
