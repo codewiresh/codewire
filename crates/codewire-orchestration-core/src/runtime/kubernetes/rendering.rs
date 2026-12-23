@@ -591,7 +591,7 @@ impl KubernetesRenderConfig {
         runtime_class: Option<&str>,
     ) -> Option<serde_json::Value> {
         self.workspace_policy_opts("", isolation, runtime_class)
-            .map(|opts| crate::sandbox::template::render_direct_warm_claimed_network_policy(&opts))
+            .map(|opts| crate::sandbox::template::render_claimed_network_policy(&opts))
     }
 
     /// The shape inputs a broker guest's policies render from, as the egress
@@ -606,6 +606,9 @@ impl KubernetesRenderConfig {
                     &self.docker_mode,
                     self.dind_enabled,
                 )
+            }
+            (Isolation::Standard, Some(crate::sandbox::template::RUNTIME_CLASS_GVISOR)) => {
+                runtime_profile_spec(RUNTIME_PROFILE_GVISOR, &self.docker_mode, self.dind_enabled)
             }
             (Isolation::Standard, Some(class))
                 if crate::sandbox::template::is_commodity_runtime_class(class) =>

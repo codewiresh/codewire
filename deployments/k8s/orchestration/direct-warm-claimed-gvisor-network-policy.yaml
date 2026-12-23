@@ -1,0 +1,129 @@
+# Static cluster-owned NetworkPolicy for claimed gVisor direct warm-pool Pods (#7838).
+# Selects Pods carrying codewire.sh/direct-warm-pool, codewire.sh/claimed=true,
+# and codewire.sh/runtime-profile=gvisor, matching
+# render_direct_warm_claimed_gvisor_network_policy so gVisor direct creates skip
+# per-environment cw-daemon-net-<env> creation without depending on
+# high-cardinality environment-id labels. World UDP 31000 ingress is never
+# admitted for gVisor Pods. Orchestration cannot edit or delete this policy
+# (codewire-orchestration-network-policy VAP).
+#
+# When hosted egress is enabled (CODEWIRE_HOSTED_EGRESS_ENABLED=true), the
+# deployment's overlay or Helm chart replaces the selector and egress rules
+# with the broker-only peers (no world ipBlock egress and no kube-system DNS)
+# so additive NetworkPolicies cannot bypass hosted egress lockdown.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-direct-warm-claimed-gvisor
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchExpressions:
+      - key: codewire.sh/direct-warm-pool
+        operator: Exists
+      - key: codewire.sh/claimed
+        operator: In
+        values:
+          - "true"
+      - key: codewire.sh/runtime-profile
+        operator: In
+        values:
+          - gvisor
+      - key: codewire.sh/egress
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: codewire
+              app.kubernetes.io/component: orchestration
+      ports:
+        - protocol: TCP
+          port: 7777
+        - protocol: TCP
+          port: 2222
+        - protocol: TCP
+          port: 1
+          endPort: 65535
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - ::/128
+              - ::1/128
+              - 64:ff9b::/96
+              - 64:ff9b:1::/48
+              - 100::/64
+              - 2001::/32
+              - 2001:db8::/32
+              - 2002::/16
+              - fc00::/7
+              - fe80::/10
+              - ff00::/8
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: derp
+      ports:
+        - protocol: UDP
+          port: 3478
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: udp-relay
+      ports:
+        - protocol: UDP
+          port: 41641

@@ -49,6 +49,8 @@ pub const RUNTIME_PROFILE_LABEL: &str = "codewire.sh/runtime-profile";
 pub const MIGRATION_TARGET_LABEL: &str = "codewire.sh/migration-target";
 pub const DIRECT_WARM_POOL_NETWORK_POLICY: &str = "cw-direct-warm-pool";
 pub const DIRECT_WARM_CLAIMED_NETWORK_POLICY: &str = "cw-direct-warm-claimed";
+pub const DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY: &str = "cw-direct-warm-claimed-gvisor";
+pub const CONFIDENTIAL_CLAIMED_NETWORK_POLICY: &str = "cw-confidential-claimed";
 pub const LIVE_MIGRATION_NETWORK_POLICY: &str = "cw-live-migration";
 pub const DIRECT_CLAIM_PREFIX: &str = "direct-";
 

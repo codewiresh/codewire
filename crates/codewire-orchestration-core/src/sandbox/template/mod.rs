@@ -68,7 +68,9 @@ pub use naming::{
     workspace_daemon_service_name,
 };
 pub use network::{
-    NON_WORLD_IPV4, NON_WORLD_IPV6, render_direct_udp_service,
+    NON_WORLD_IPV4, NON_WORLD_IPV6, claimed_network_policy_name_for_profile,
+    render_claimed_network_policy, render_confidential_claimed_network_policy,
+    render_direct_udp_service, render_direct_warm_claimed_gvisor_network_policy,
     render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
     render_live_migration_network_policy, render_template_network_policy,
     render_warm_member_bridge, render_workspace_daemon_network_policy,

@@ -221,6 +221,8 @@ DIRECT_WARM_POOL_POLICY = "codewire-orchestration-direct-warm-pool"
 DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
 DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
 DIRECT_WARM_CLAIMED_NETWORK_POLICY = "cw-direct-warm-claimed"
+DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY = "cw-direct-warm-claimed-gvisor"
+CONFIDENTIAL_CLAIMED_NETWORK_POLICY = "cw-confidential-claimed"
 LIVE_MIGRATION_NETWORK_POLICY = "cw-live-migration"
 SNAPSHOT_CLEARING_NETWORK_POLICY = "cw-snapshot-clearing"
 OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY = "cw-oci-image-cache-build"
@@ -2166,6 +2168,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         pvc_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_PVC_POLICY, label, output)
         netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
         claimed_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_NETWORK_POLICY, label, output)
+        claimed_gvisor_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY, label, output)
+        confidential_claimed_netpol = exactly_one(resources, "NetworkPolicy", CONFIDENTIAL_CLAIMED_NETWORK_POLICY, label, output)
         live_migration_netpol = exactly_one(resources, "NetworkPolicy", LIVE_MIGRATION_NETWORK_POLICY, label, output)
         clearing_netpol = exactly_one(resources, "NetworkPolicy", SNAPSHOT_CLEARING_NETWORK_POLICY, label, output)
         oci_cache_netpol = exactly_one(resources, "NetworkPolicy", OCI_IMAGE_CACHE_BUILD_NETWORK_POLICY, label, output)
@@ -2371,6 +2375,55 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                     f"{label}: {DIRECT_WARM_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
                     f"select codewire.sh/direct-warm-pool+codewire.sh/claimed=true without broker Pods, "
                     f"isolate Ingress+Egress, and admit {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535"
+                )
+        if claimed_gvisor_netpol:
+            spec = compact(top_level_block(claimed_gvisor_netpol, "spec"))
+            expected_gvisor_selector = (
+                "podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/claimed operator: In values: - \"true\" "
+                "- key: codewire.sh/runtime-profile operator: In values: - gvisor "
+                "- key: codewire.sh/egress operator: DoesNotExist"
+            )
+            gvisor_orch_ingress = (
+                f"ingress: - from: - namespaceSelector: matchLabels: kubernetes.io/metadata.name: {target['subject_namespace']} "
+                "podSelector: matchLabels: app.kubernetes.io/component: orchestration app.kubernetes.io/name: codewire "
+                "ports: - port: 7777 protocol: TCP - port: 2222 protocol: TCP - endPort: 65535 port: 1 protocol: TCP"
+            )
+            if (
+                metadata_field(claimed_gvisor_netpol, "namespace") != target["role_namespace"]
+                or expected_gvisor_selector not in spec
+                or "policyTypes: - Ingress - Egress" not in spec
+                or f"{gvisor_orch_ingress} podSelector:" not in spec
+            ):
+                output.append(
+                    f"{label}: {DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select codewire.sh/direct-warm-pool+codewire.sh/claimed=true+runtime-profile=gvisor without broker Pods, "
+                    f"isolate Ingress+Egress, and admit only {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535 (no UDP 31000)"
+                )
+        if confidential_claimed_netpol:
+            spec = compact(top_level_block(confidential_claimed_netpol, "spec"))
+            expected_conf_selector = (
+                "podSelector: matchExpressions: "
+                "- key: codewire.sh/isolation-tier operator: In values: - confidential "
+                "- key: codewire.sh/type operator: In values: - workspace "
+                "- key: codewire.sh/egress operator: DoesNotExist"
+            )
+            conf_orch_ingress = (
+                f"ingress: - from: - namespaceSelector: matchLabels: kubernetes.io/metadata.name: {target['subject_namespace']} "
+                "podSelector: matchLabels: app.kubernetes.io/component: orchestration app.kubernetes.io/name: codewire "
+                "ports: - port: 7777 protocol: TCP"
+            )
+            if (
+                metadata_field(confidential_claimed_netpol, "namespace") != target["role_namespace"]
+                or expected_conf_selector not in spec
+                or "policyTypes: - Ingress - Egress" not in spec
+                or f"{conf_orch_ingress} podSelector:" not in spec
+            ):
+                output.append(
+                    f"{label}: {CONFIDENTIAL_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select codewire.sh/isolation-tier=confidential+codewire.sh/type=workspace without broker Pods, "
+                    f"isolate Ingress+Egress, and admit only {target['subject_namespace']} orchestration on TCP 7777"
                 )
         if live_migration_netpol:
             expected_live_migration_netpol = compact(
@@ -2986,6 +3039,20 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             "  name: cw-direct-warm-claimed\n  namespace: prod-sandboxes",
             "  name: cw-direct-warm-claimed\n  namespace: prod",
             DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+        )
+        image_cache_rejected(
+            "gvisor claimed NetworkPolicy selects non-gvisor Pods",
+            "NetworkPolicy",
+            "    - key: codewire.sh/runtime-profile\n      operator: In\n      values:\n      - gvisor\n",
+            "",
+            DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY,
+        )
+        image_cache_rejected(
+            "confidential claimed NetworkPolicy opens SSH port 2222",
+            "NetworkPolicy",
+            "    - port: 7777\n      protocol: TCP\n",
+            "    - port: 7777\n      protocol: TCP\n    - port: 2222\n      protocol: TCP\n",
+            CONFIDENTIAL_CLAIMED_NETWORK_POLICY,
         )
         image_cache_rejected("Sandbox Role in orchestration's namespace", "Role",
                              "  name: codewire-orchestration-sandboxes\n  namespace: prod-sandboxes",

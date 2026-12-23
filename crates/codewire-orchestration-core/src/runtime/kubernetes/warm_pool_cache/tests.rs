@@ -799,29 +799,29 @@ async fn ensure_pre_bind_access_for_create_defers_direct_udp_in_broker_standard_
 }
 
 #[tokio::test]
-async fn direct_warm_claimed_policy_current_fails_closed_for_confidential_and_gvisor() {
+async fn direct_warm_claimed_policy_current_covers_gvisor_and_confidential_and_fails_closed_on_drift()
+ {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::sandbox::template::{
         RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
-        RUNTIME_PROFILE_STANDARD,
+        RUNTIME_PROFILE_STANDARD, render_claimed_network_policy,
     };
 
-    for (profile, expected) in [
-        (RUNTIME_PROFILE_STANDARD, true),
-        (RUNTIME_PROFILE_COMMODITY, true),
-        (RUNTIME_PROFILE_GVISOR, false),
-        (RUNTIME_PROFILE_CONFIDENTIAL, false),
+    for profile in [
+        RUNTIME_PROFILE_STANDARD,
+        RUNTIME_PROFILE_COMMODITY,
+        RUNTIME_PROFILE_GVISOR,
+        RUNTIME_PROFILE_CONFIDENTIAL,
     ] {
         let opts = TemplateOpts {
             runtime_profile: profile.into(),
             network_policy_management: "Managed".into(),
             ..Default::default()
         };
-        assert_eq!(
+        assert!(
             direct_warm_claimed_covers_profile(&opts),
-            expected,
-            "unexpected direct_warm_claimed_covers_profile for {profile}"
+            "expected direct_warm_claimed_covers_profile for {profile}"
         );
     }
 
@@ -833,25 +833,36 @@ async fn direct_warm_claimed_policy_current_fails_closed_for_confidential_and_gv
             network_policy_management: "Managed".into(),
             ..Default::default()
         };
-        let exact = NetworkPolicyFacts {
+        // Wrong policy spec (standard cw-direct-warm-claimed instead of gvisor/confidential) fails closed.
+        let wrong = NetworkPolicyFacts {
             spec: render_direct_warm_claimed_network_policy(&opts)["spec"].clone(),
         };
-        let current = direct_warm_claimed_policy_current_with(&cache, NS, &opts, || {
+        let current_wrong = direct_warm_claimed_policy_current_with(&cache, NS, &opts, || {
             let fetches = Arc::clone(&fetches);
             async move {
                 fetches.fetch_add(1, Ordering::SeqCst);
-                Ok(Some(exact))
+                Ok(Some(wrong))
             }
         })
         .await;
         assert!(
-            !current,
-            "{profile} must fail closed and never skip per-environment cw-daemon-net-<env>"
+            !current_wrong,
+            "{profile} must fail closed when live policy does not match its exact profile policy"
         );
-        assert_eq!(
-            fetches.load(Ordering::SeqCst),
-            0,
-            "{profile} must fail closed before issuing any K8s GET for cw-direct-warm-claimed"
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Exact profile-specific claimed policy (cw-direct-warm-claimed-gvisor / cw-confidential-claimed) passes.
+        let fresh_cache = Arc::new(WarmPoolCache::default());
+        let exact =
+            attestation::rendered_network_policy(render_claimed_network_policy(&opts)).unwrap();
+        let current_exact =
+            direct_warm_claimed_policy_current_with(&fresh_cache, NS, &opts, || async move {
+                Ok(Some(exact))
+            })
+            .await;
+        assert!(
+            current_exact,
+            "{profile} must skip per-env cw-daemon-net-<env> when its exact shared claimed policy is present"
         );
     }
 }
@@ -1124,7 +1135,7 @@ async fn ensure_direct_access_skips_per_env_network_policy_when_claimed_policy_i
         ])
     );
 
-    // 4. gVisor and confidential direct Pods fail closed even with exact cw-direct-warm-claimed.
+    // 4. gVisor and confidential direct Pods fail closed when only standard cw-direct-warm-claimed exists.
     for profile in [RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_CONFIDENTIAL] {
         let (driver_profile, mutations_profile) = make_driver(Some(exact_claimed.clone()));
         driver_profile
@@ -1144,7 +1155,7 @@ async fn ensure_direct_access_skips_per_env_network_policy_when_claimed_policy_i
                 ("POST".to_owned(), daemon_svc.clone()),
                 ("POST".to_owned(), daemon_np.clone()),
             ]),
-            "{profile} direct Pod must fail closed and create cw-daemon-net-<env>"
+            "{profile} direct Pod must fail closed when its profile-specific claimed policy is absent"
         );
     }
 

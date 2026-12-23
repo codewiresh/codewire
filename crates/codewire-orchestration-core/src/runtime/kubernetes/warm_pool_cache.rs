@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use super::attestation;
 use crate::runtime::NetworkPolicyFacts;
 use crate::sandbox::client::{SandboxClient, direct_udp_port_range, pick_free_direct_udp_port};
-use crate::sandbox::template::{TemplateOpts, render_direct_warm_claimed_network_policy};
+#[cfg(test)]
+use crate::sandbox::template::render_direct_warm_claimed_network_policy;
+use crate::sandbox::template::{
+    TemplateOpts, claimed_network_policy_name_for_profile, render_claimed_network_policy,
+};
 
 /// How long a verified Sandbox namespace is not read again.
 const NAMESPACE_VERIFIED_TTL: Duration = Duration::from_secs(30);
@@ -84,7 +88,7 @@ pub(crate) struct WarmPoolCache {
     /// `(namespace, environment_id)`, so immediate `BindWorkspace` grants
     /// avoid redundant `GET Service` reads.
     direct_udp_endpoints: Mutex<HashMap<PoolKey, DirectUdpEndpointEntry>>,
-    direct_claimed_policies: Mutex<HashMap<String, CachedDirectClaimedPolicy>>,
+    direct_claimed_policies: Mutex<HashMap<(String, &'static str), CachedDirectClaimedPolicy>>,
     /// Singleflight lock coalescing `cw-direct-warm-claimed` NetworkPolicy GETs
     /// across a burst so 100 creates share one lookup per TTL window.
     direct_claimed_refresh: tokio::sync::Mutex<()>,
@@ -318,11 +322,12 @@ impl WarmPoolCache {
     pub(crate) fn cached_direct_claimed_policy(
         &self,
         namespace: &str,
+        policy_name: &'static str,
     ) -> Option<Option<NetworkPolicyFacts>> {
         self.direct_claimed_policies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(namespace)
+            .get(&(namespace.to_owned(), policy_name))
             .filter(|entry| entry.checked_at.elapsed() < DIRECT_CLAIMED_POLICY_TTL)
             .map(|entry| entry.facts.clone())
     }
@@ -330,13 +335,14 @@ impl WarmPoolCache {
     pub(crate) fn store_direct_claimed_policy(
         &self,
         namespace: &str,
+        policy_name: &'static str,
         facts: Option<NetworkPolicyFacts>,
     ) {
         self.direct_claimed_policies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                namespace.to_owned(),
+                (namespace.to_owned(), policy_name),
                 CachedDirectClaimedPolicy {
                     facts,
                     checked_at: Instant::now(),
@@ -547,26 +553,19 @@ pub(crate) async fn direct_udp(
     attestation::direct_udp_endpoints(client, &placement.namespace, environment_id).await
 }
 
-/// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy
-/// selects a direct Pod rendered for `rendering`.
-///
-/// `confidential` Pods do not carry `codewire.sh/direct-warm-pool` (they carry
-/// `codewire.sh/isolation-tier=confidential` and require per-environment KBS
-/// egress and daemon-only `:7777` ingress), and `gvisor` Pods are explicitly
-/// excluded via `codewire.sh/runtime-profile NotIn [gvisor]`. Both must always
-/// fail closed to per-environment `cw-daemon-net-<env>`.
-pub(crate) fn direct_warm_claimed_covers_profile(rendering: &TemplateOpts) -> bool {
-    let profile = rendering.runtime_profile_spec().profile;
-    profile != crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
-        && profile != crate::sandbox::template::RUNTIME_PROFILE_GVISOR
+/// Whether a static cluster-owned claimed NetworkPolicy (`cw-direct-warm-claimed`,
+/// `cw-direct-warm-claimed-gvisor`, or `cw-confidential-claimed`) can govern a
+/// direct Pod rendered for `rendering` (#7838).
+pub(crate) fn direct_warm_claimed_covers_profile(_rendering: &TemplateOpts) -> bool {
+    true
 }
 
-/// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy is
-/// present in `namespace` and matches `rendering`'s exact policy rules,
-/// allowing direct Pod creates and lifecycle transitions to skip
-/// per-environment `cw-daemon-net-<env>` creation. Fails closed (`false`) on
-/// unsupported runtime profiles (`confidential`, `gvisor`), absence, drift, or
-/// read error.
+/// Whether the static cluster-owned claimed NetworkPolicy for `rendering`'s
+/// runtime profile (`cw-direct-warm-claimed`, `cw-direct-warm-claimed-gvisor`,
+/// or `cw-confidential-claimed`) is present in `namespace` and matches
+/// `rendering`'s exact policy rules, allowing direct Pod creates and lifecycle
+/// transitions to skip per-environment `cw-daemon-net-<env>` creation (#7838).
+/// Fails closed (`false`) on absence, drift, or read error.
 pub(crate) async fn direct_warm_claimed_policy_current_with<F, Fut>(
     cache: &Arc<WarmPoolCache>,
     namespace: &str,
@@ -585,32 +584,35 @@ where
     {
         return false;
     }
+    let profile = rendering.runtime_profile_spec().profile;
+    let policy_name = claimed_network_policy_name_for_profile(profile.as_str());
     let mut policy_opts = rendering.clone();
     if policy_opts.direct_udp_lb_enabled && policy_opts.direct_udp_lb_port == 0 {
         policy_opts.direct_udp_lb_port = 1;
     }
-    let Ok(expected) = attestation::rendered_network_policy(
-        render_direct_warm_claimed_network_policy(&policy_opts),
-    ) else {
+    let Ok(expected) =
+        attestation::rendered_network_policy(render_claimed_network_policy(&policy_opts))
+    else {
         return false;
     };
-    let live = if let Some(cached) = cache.cached_direct_claimed_policy(namespace) {
+    let live = if let Some(cached) = cache.cached_direct_claimed_policy(namespace, policy_name) {
         cached
     } else {
         let _refresh_guard = cache.lock_direct_claimed_refresh().await;
-        if let Some(cached) = cache.cached_direct_claimed_policy(namespace) {
+        if let Some(cached) = cache.cached_direct_claimed_policy(namespace, policy_name) {
             cached
         } else {
             match fetch_live().await {
                 Ok(live) => {
-                    cache.store_direct_claimed_policy(namespace, live.clone());
+                    cache.store_direct_claimed_policy(namespace, policy_name, live.clone());
                     live
                 }
                 Err(error) => {
                     tracing::debug!(
                         namespace,
+                        policy = policy_name,
                         %error,
-                        "failed to read cw-direct-warm-claimed; falling back to per-env NetworkPolicy"
+                        "failed to read cluster-owned claimed NetworkPolicy; falling back to per-env NetworkPolicy"
                     );
                     return false;
                 }
@@ -618,7 +620,11 @@ where
         }
     };
     live.as_ref().is_some_and(|live| {
-        crate::egress::lockdown::direct_warm_claimed_facts_match(live, &expected)
+        if policy_name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY {
+            crate::egress::lockdown::direct_warm_claimed_facts_match(live, &expected)
+        } else {
+            live == &expected
+        }
     })
 }
 
@@ -629,12 +635,10 @@ pub(crate) async fn direct_warm_claimed_policy_current(
     namespace: &str,
     rendering: &TemplateOpts,
 ) -> bool {
+    let policy_name =
+        claimed_network_policy_name_for_profile(rendering.runtime_profile_spec().profile.as_str());
     direct_warm_claimed_policy_current_with(cache, namespace, rendering, || {
-        attestation::network_policy(
-            client,
-            namespace,
-            crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY,
-        )
+        attestation::network_policy(client, namespace, policy_name)
     })
     .await
 }

@@ -10,4 +10,4 @@ target:
   group: networking.k8s.io
   version: v1
   kind: NetworkPolicy
-  name: cw-(direct-warm-(pool|claimed)|live-migration|snapshot-clearing|oci-image-cache-build)
+  name: cw-(direct-warm-(pool|claimed(-gvisor)?)|confidential-claimed|live-migration|snapshot-clearing|oci-image-cache-build)

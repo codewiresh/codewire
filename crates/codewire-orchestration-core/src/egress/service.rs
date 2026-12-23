@@ -519,7 +519,18 @@ impl EgressServiceState {
         } else {
             None
         };
-        let rendered_direct_claimed = if is_direct {
+        let is_direct_confidential = facts.controllers.is_empty()
+            && facts
+                .labels
+                .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+                .map(String::as_str)
+                == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+            && facts
+                .labels
+                .get(crate::sandbox::LABEL_TYPE)
+                .map(String::as_str)
+                == Some("workspace");
+        let rendered_direct_claimed = if is_direct || is_direct_confidential {
             self.attestation
                 .rendered_direct_warm_claimed_network_policy(isolation, runtime_class)
                 .map_err(|error| {

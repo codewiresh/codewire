@@ -456,6 +456,96 @@ pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
     })
 }
 
+/// Static cluster-owned claimed NetworkPolicy name for a runtime profile (#7838).
+pub fn claimed_network_policy_name_for_profile(profile: &str) -> &'static str {
+    match profile {
+        super::runtime_policy::RUNTIME_PROFILE_GVISOR => {
+            crate::sandbox::DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY
+        }
+        RUNTIME_PROFILE_CONFIDENTIAL => crate::sandbox::CONFIDENTIAL_CLAIMED_NETWORK_POLICY,
+        _ => crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+    }
+}
+
+/// Renders the static cluster-owned claimed NetworkPolicy matching `opts`'s
+/// runtime profile (`cw-direct-warm-claimed`, `cw-direct-warm-claimed-gvisor`,
+/// or `cw-confidential-claimed`, #7838).
+pub fn render_claimed_network_policy(opts: &TemplateOpts) -> Value {
+    match opts.runtime_profile_spec().profile.as_str() {
+        super::runtime_policy::RUNTIME_PROFILE_GVISOR => {
+            render_direct_warm_claimed_gvisor_network_policy(opts)
+        }
+        RUNTIME_PROFILE_CONFIDENTIAL => render_confidential_claimed_network_policy(opts),
+        _ => render_direct_warm_claimed_network_policy(opts),
+    }
+}
+
+/// The static cluster-owned `cw-direct-warm-claimed-gvisor` NetworkPolicy that
+/// selects claimed `gvisor` direct warm-pool Pods (`codewire.sh/direct-warm-pool`
+/// Exists, `codewire.sh/claimed` In `["true"]`, and `codewire.sh/runtime-profile`
+/// In `["gvisor"]`), granting orchestration daemon/SSH/preview ingress (never
+/// world UDP 31000) and workspace egress rules (#7838).
+pub fn render_direct_warm_claimed_gvisor_network_policy(opts: &TemplateOpts) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    {
+                        "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+                        "operator": "Exists",
+                    },
+                    {
+                        "key": crate::sandbox::LABEL_CLAIMED,
+                        "operator": "In",
+                        "values": ["true"],
+                    },
+                    {
+                        "key": crate::sandbox::RUNTIME_PROFILE_LABEL,
+                        "operator": "In",
+                        "values": [super::runtime_policy::RUNTIME_PROFILE_GVISOR],
+                    },
+                ],
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": workspace_daemon_ingress_rules(opts),
+            "egress": workspace_egress_rules(opts),
+        },
+    })
+}
+
+/// The static cluster-owned `cw-confidential-claimed` NetworkPolicy that
+/// selects confidential workspace Pods (`codewire.sh/isolation-tier` In
+/// `["confidential"]` AND `codewire.sh/type` In `["workspace"]`), granting
+/// orchestration TCP 7777 daemon-only ingress and confidential workspace egress
+/// (including the cluster Trustee KBS peer when configured, #7838).
+pub fn render_confidential_claimed_network_policy(opts: &TemplateOpts) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    {
+                        "key": crate::sandbox::direct_pool::ISOLATION_TIER_LABEL,
+                        "operator": "In",
+                        "values": [crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL],
+                    },
+                    {
+                        "key": crate::sandbox::LABEL_TYPE,
+                        "operator": "In",
+                        "values": ["workspace"],
+                    },
+                ],
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": workspace_daemon_ingress_rules(opts),
+            "egress": workspace_egress_rules(opts),
+        },
+    })
+}
+
 /// Static cluster-owned NetworkPolicy for Cloud Hypervisor live migration
 /// (#8023, #7838), matching `deployments/k8s/orchestration/live-migration-network-policy.yaml`.
 /// Allows Pod-to-Pod TCP strictly on `POD_RUNTIME_MIGRATION_PORT` (7786)

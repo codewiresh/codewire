@@ -1,0 +1,121 @@
+{{- if .Values.orchestration.enabled }}
+{{- $hostedEgress := eq (index $.Values.hostedEgress "CODEWIRE_HOSTED_EGRESS_ENABLED") "true" }}
+# Static cluster-owned NetworkPolicy for claimed gVisor direct warm-pool Pods (#7838).
+# Selects Pods carrying codewire.sh/direct-warm-pool, codewire.sh/claimed=true,
+# and codewire.sh/runtime-profile=gvisor, matching
+# render_direct_warm_claimed_gvisor_network_policy so gVisor direct creates skip
+# per-environment cw-daemon-net-<env> creation without depending on
+# high-cardinality environment-id labels. World UDP 31000 ingress is never
+# admitted for gVisor Pods. Orchestration cannot edit or delete this policy
+# (codewire-orchestration-network-policy VAP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-direct-warm-claimed-gvisor
+  namespace: {{ required "sandboxNamespace is required" $.Values.sandboxNamespace }}
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/part-of: codewire
+spec:
+  podSelector:
+    matchExpressions:
+      - key: codewire.sh/direct-warm-pool
+        operator: Exists
+      - key: codewire.sh/claimed
+        operator: In
+        values:
+          - "true"
+      - key: codewire.sh/runtime-profile
+        operator: In
+        values:
+          - gvisor
+      {{- if not $hostedEgress }}
+      - key: codewire.sh/egress
+        operator: DoesNotExist
+      {{- end }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- include "codewire.podPeer" (dict "labels" (include "codewire.selectorLabels" "orchestration" | fromYaml) "namespace" $.Release.Namespace "from" "orchestration's selector labels") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 7777
+        - protocol: TCP
+          port: 2222
+        - protocol: TCP
+          port: 1
+          endPort: 65535
+  egress:
+    {{- if $hostedEgress }}
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (include "codewire.selectorLabels" "egress" | fromYaml) "namespace" $.Release.Namespace "from" "egress's selector labels") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8089
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (include "codewire.selectorLabels" "orchestration" | fromYaml) "namespace" $.Release.Namespace "from" "orchestration's selector labels") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8087
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (include "codewire.selectorLabels" "derp" | fromYaml) "namespace" $.Release.Namespace "from" "derp's selector labels") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8443
+    {{- $gwNs := index $.Values.hostedEgress "CODEWIRE_HOSTED_EGRESS_GATEWAY_NAMESPACE" }}
+    {{- $gwName := index $.Values.hostedEgress "CODEWIRE_HOSTED_EGRESS_GATEWAY_NAME" }}
+    {{- $gwOwnerNs := index $.Values.hostedEgress "CODEWIRE_HOSTED_EGRESS_GATEWAY_OWNER_NAMESPACE" }}
+    {{- $gwPort := index $.Values.hostedEgress "CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT" }}
+    {{- if and $gwNs $gwName $gwOwnerNs $gwPort }}
+    {{- if or (not (regexMatch "^[1-9][0-9]*$" (toString $gwPort))) (gt (atoi (toString $gwPort)) 65535) }}
+    {{- fail "CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT must be a TCP port number between 1 and 65535" }}
+    {{- end }}
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (dict "gateway.envoyproxy.io/owning-gateway-name" $gwName "gateway.envoyproxy.io/owning-gateway-namespace" $gwOwnerNs) "namespace" $gwNs "from" "hostedEgress gateway peer") | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ atoi (toString $gwPort) }}
+    {{- else if or $gwNs $gwName $gwOwnerNs $gwPort }}
+    {{- fail "hostedEgress gateway peer requires all four CODEWIRE_HOSTED_EGRESS_GATEWAY_{NAMESPACE,NAME,OWNER_NAMESPACE,PORT} keys" }}
+    {{- end }}
+    {{- if $.Values.udpRelay.enabled }}
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (include "codewire.selectorLabels" "udp-relay" | fromYaml) "namespace" $.Release.Namespace "from" "udp-relay's selector labels") | nindent 8 }}
+      ports:
+        - protocol: UDP
+          port: 41641
+    {{- end }}
+    {{- else }}
+    - to:
+        {{- include "codewire.worldPeers" . | nindent 8 }}
+    - to:
+        {{- include "codewire.namespacePeer" (dict "namespace" "kube-system" "from" "kube-system DNS") | nindent 8 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- include "codewire.edgePeers" . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/component" "derp") "namespace" $.Release.Namespace "from" "derp STUN peer") | nindent 8 }}
+      ports:
+        - protocol: UDP
+          port: 3478
+    {{- if $.Values.udpRelay.enabled }}
+    - to:
+        {{- include "codewire.podPeer" (dict "labels" (dict "app.kubernetes.io/component" "udp-relay") "namespace" $.Release.Namespace "from" "udp-relay data peer") | nindent 8 }}
+      ports:
+        - protocol: UDP
+          port: 41641
+    {{- end }}
+    {{- end }}
+{{- end }}

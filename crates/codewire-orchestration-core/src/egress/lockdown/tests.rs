@@ -1637,3 +1637,191 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
         differs(migration_name)
     );
 }
+
+#[test]
+fn gvisor_and_confidential_shared_claimed_policies_satisfy_lockdown_and_fail_closed() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
+        render_confidential_claimed_network_policy,
+        render_direct_warm_claimed_gvisor_network_policy, render_direct_warm_pool_network_policy,
+        render_workspace_daemon_network_policy,
+    };
+
+    // 1. gVisor direct warm Pod under cw-direct-warm-claimed-gvisor.
+    let mut gvisor_opts = broker_template_opts(RUNTIME_PROFILE_GVISOR);
+    gvisor_opts.environment_id = ENVIRONMENT.into();
+    gvisor_opts.direct_udp_lb_enabled = true;
+    gvisor_opts.direct_udp_lb_ip = "203.0.113.10".into();
+    gvisor_opts.direct_udp_lb_port = 31000;
+
+    let gvisor_own = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &gvisor_opts)["spec"].clone(),
+    };
+    let gvisor_pool = NetworkPolicyFacts {
+        spec: render_direct_warm_pool_network_policy(&gvisor_opts)["spec"].clone(),
+    };
+    let gvisor_claimed = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_gvisor_network_policy(&gvisor_opts)["spec"].clone(),
+    };
+    // gVisor claimed policy must never carry world UDP 31000 ingress.
+    assert_eq!(gvisor_claimed.spec["ingress"].as_array().unwrap().len(), 1);
+
+    let mut gvisor_guest = bound();
+    gvisor_guest.controllers.clear();
+    gvisor_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-2000m-8192mi-120gi-abcdef01".into(),
+    );
+    gvisor_guest
+        .labels
+        .insert(crate::sandbox::LABEL_CLAIMED.into(), "true".into());
+    gvisor_guest.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.into(),
+        RUNTIME_PROFILE_GVISOR.into(),
+    );
+
+    let gvisor_expected = LockdownExpected {
+        own: Some(&gvisor_own),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&gvisor_pool),
+        direct_claimed: Some(&gvisor_claimed),
+        live_migration: None,
+    };
+    let gvisor_name = crate::sandbox::DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY;
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+
+    // Exact cw-direct-warm-claimed-gvisor satisfies lockdown without cw-daemon-net-<env>.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                named(pool_name, gvisor_pool.clone()),
+                named(gvisor_name, gvisor_claimed.clone()),
+            ],
+        ),
+        Ok(())
+    );
+    // Rolling-upgrade compatibility: both cw-daemon-net-<env> and exact cw-direct-warm-claimed-gvisor pass.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                own(gvisor_own.clone()),
+                named(pool_name, gvisor_pool.clone()),
+                named(gvisor_name, gvisor_claimed.clone()),
+            ],
+        ),
+        Ok(())
+    );
+    // Missing codewire.sh/claimed=true fails closed.
+    let mut gvisor_unclaimed = gvisor_guest.clone();
+    gvisor_unclaimed
+        .labels
+        .remove(crate::sandbox::LABEL_CLAIMED);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_unclaimed,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                named(pool_name, gvisor_pool.clone()),
+                named(gvisor_name, gvisor_claimed.clone()),
+            ],
+        ),
+        Err(LockdownRefusal::PolicyDoesNotSelect)
+    );
+    // Widening gVisor claimed policy with UDP 31000 fails closed.
+    let mut gvisor_widened = gvisor_claimed.clone();
+    gvisor_widened.spec["ingress"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "from": [{ "ipBlock": { "cidr": "0.0.0.0/0" } }], "ports": [{ "protocol": "UDP", "port": 31000 }] }));
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &gvisor_guest,
+            ENVIRONMENT,
+            &gvisor_expected,
+            &[
+                named(pool_name, gvisor_pool.clone()),
+                named(gvisor_name, gvisor_widened),
+            ],
+        ),
+        differs(gvisor_name)
+    );
+
+    // 2. Confidential direct Pod under cw-confidential-claimed.
+    let mut conf_opts = broker_template_opts(RUNTIME_PROFILE_CONFIDENTIAL);
+    conf_opts.environment_id = ENVIRONMENT.into();
+    let conf_own = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &conf_opts)["spec"].clone(),
+    };
+    let conf_claimed = NetworkPolicyFacts {
+        spec: render_confidential_claimed_network_policy(&conf_opts)["spec"].clone(),
+    };
+    // Confidential claimed policy admits TCP 7777 only.
+    assert_eq!(
+        conf_claimed.spec["ingress"][0]["ports"],
+        json!([{ "protocol": "TCP", "port": 7777 }])
+    );
+
+    let mut conf_guest = bound();
+    conf_guest.controllers.clear();
+    conf_guest.labels.insert(
+        crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.into(),
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into(),
+    );
+
+    let conf_expected = LockdownExpected {
+        own: Some(&conf_own),
+        template: None,
+        warm_bridge: None,
+        direct_pool: None,
+        direct_claimed: Some(&conf_claimed),
+        live_migration: None,
+    };
+    let conf_name = crate::sandbox::CONFIDENTIAL_CLAIMED_NETWORK_POLICY;
+
+    // Exact cw-confidential-claimed satisfies lockdown without cw-daemon-net-<env>.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &conf_guest,
+            ENVIRONMENT,
+            &conf_expected,
+            &[named(conf_name, conf_claimed.clone())],
+        ),
+        Ok(())
+    );
+    // Rolling-upgrade compatibility: both cw-daemon-net-<env> and exact cw-confidential-claimed pass.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &conf_guest,
+            ENVIRONMENT,
+            &conf_expected,
+            &[
+                own(conf_own.clone()),
+                named(conf_name, conf_claimed.clone())
+            ],
+        ),
+        Ok(())
+    );
+    // Widening confidential claimed policy with SSH :2222 fails closed.
+    let mut conf_widened = conf_claimed.clone();
+    conf_widened.spec["ingress"][0]["ports"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "protocol": "TCP", "port": 2222 }));
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &conf_guest,
+            ENVIRONMENT,
+            &conf_expected,
+            &[named(conf_name, conf_widened)],
+        ),
+        differs(conf_name)
+    );
+}

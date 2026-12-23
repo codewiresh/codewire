@@ -200,6 +200,8 @@ pub fn lockdown_applied_with_policies(
     }
     let rendered = expected.own.ok_or(LockdownRefusal::PolicyUnmanaged)?;
     let is_direct = is_direct_warm_guest(guest);
+    let is_gvisor = is_gvisor_guest(guest);
+    let is_direct_confidential = is_direct_confidential_guest(guest);
     let own_name = policy_name(environment_id);
     let bound_name: &str = if let Some(own) = live.iter().find(|policy| policy.name == own_name) {
         if !matches_rendered_or_legacy_world_peers(&own.facts, rendered) {
@@ -209,7 +211,10 @@ pub fn lockdown_applied_with_policies(
             return Err(LockdownRefusal::PolicyDoesNotSelect);
         }
         own_name.as_str()
-    } else if is_direct && let Some(expected_claimed) = expected.direct_claimed {
+    } else if is_direct
+        && !is_gvisor
+        && let Some(expected_claimed) = expected.direct_claimed
+    {
         let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
         let claimed = live
             .iter()
@@ -224,6 +229,39 @@ pub fn lockdown_applied_with_policies(
             return Err(LockdownRefusal::PolicyDoesNotSelect);
         }
         claimed_name
+    } else if is_direct
+        && is_gvisor
+        && let Some(expected_claimed) = expected.direct_claimed
+    {
+        let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY;
+        let claimed = live
+            .iter()
+            .find(|policy| policy.name == claimed_name)
+            .ok_or(LockdownRefusal::PolicyMissing)?;
+        if &claimed.facts != expected_claimed {
+            return Err(LockdownRefusal::PolicyDiffers {
+                policy: claimed_name.to_owned(),
+            });
+        }
+        if !selects_direct_claimed_gvisor(&claimed.facts, guest) {
+            return Err(LockdownRefusal::PolicyDoesNotSelect);
+        }
+        claimed_name
+    } else if is_direct_confidential && let Some(expected_claimed) = expected.direct_claimed {
+        let claimed_name = crate::sandbox::CONFIDENTIAL_CLAIMED_NETWORK_POLICY;
+        let claimed = live
+            .iter()
+            .find(|policy| policy.name == claimed_name)
+            .ok_or(LockdownRefusal::PolicyMissing)?;
+        if &claimed.facts != expected_claimed {
+            return Err(LockdownRefusal::PolicyDiffers {
+                policy: claimed_name.to_owned(),
+            });
+        }
+        if !selects_confidential_claimed(&claimed.facts, guest) {
+            return Err(LockdownRefusal::PolicyDoesNotSelect);
+        }
+        claimed_name
     } else {
         return Err(LockdownRefusal::PolicyMissing);
     };
@@ -233,8 +271,17 @@ pub fn lockdown_applied_with_policies(
             || is_template_policy(policy, expected.template)
             || is_warm_member_bridge(policy, environment_id, expected.warm_bridge)
             || (is_direct && is_direct_pool_policy(policy, expected.direct_pool))
-            || (is_direct && is_direct_claimed_policy(policy, expected.direct_claimed))
-            || (is_direct && is_live_migration_policy(policy, expected.live_migration))
+            || (is_direct
+                && !is_gvisor
+                && is_direct_claimed_policy(policy, expected.direct_claimed))
+            || (is_direct
+                && is_gvisor
+                && is_direct_claimed_gvisor_policy(policy, expected.direct_claimed))
+            || (is_direct_confidential
+                && is_confidential_claimed_policy(policy, expected.direct_claimed))
+            || (is_direct
+                && !is_gvisor
+                && is_live_migration_policy(policy, expected.live_migration))
         {
             continue;
         }
@@ -253,6 +300,51 @@ fn is_direct_warm_guest(guest: &MemberFacts) -> bool {
             .labels
             .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
             .is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `guest` is a `gvisor` runtime-profile Pod.
+fn is_gvisor_guest(guest: &MemberFacts) -> bool {
+    guest
+        .labels
+        .get(crate::sandbox::RUNTIME_PROFILE_LABEL)
+        .map(String::as_str)
+        == Some(crate::sandbox::template::RUNTIME_PROFILE_GVISOR)
+}
+
+/// Whether `guest` is a direct `confidential` workspace Pod: zero controllers,
+/// `codewire.sh/isolation-tier=confidential`, and `codewire.sh/type=workspace`.
+fn is_direct_confidential_guest(guest: &MemberFacts) -> bool {
+    guest.controllers.is_empty()
+        && guest
+            .labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        && guest
+            .labels
+            .get(crate::sandbox::LABEL_TYPE)
+            .map(String::as_str)
+            == Some("workspace")
+}
+
+/// Whether `policy` is the cluster-owned `cw-direct-warm-claimed-gvisor`
+/// NetworkPolicy with the exact rendered broker-mode spec (#7838).
+fn is_direct_claimed_gvisor_policy(
+    policy: &NamedNetworkPolicy,
+    rendered: Option<&NetworkPolicyFacts>,
+) -> bool {
+    policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_GVISOR_NETWORK_POLICY
+        && rendered == Some(&policy.facts)
+}
+
+/// Whether `policy` is the cluster-owned `cw-confidential-claimed`
+/// NetworkPolicy with the exact rendered broker-mode spec (#7838).
+fn is_confidential_claimed_policy(
+    policy: &NamedNetworkPolicy,
+    rendered: Option<&NetworkPolicyFacts>,
+) -> bool {
+    policy.name == crate::sandbox::CONFIDENTIAL_CLAIMED_NETWORK_POLICY
+        && rendered == Some(&policy.facts)
 }
 
 /// Whether `policy` is the cluster-owned `cw-direct-warm-pool` NetworkPolicy
@@ -593,6 +685,101 @@ fn selects_direct_claimed(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> b
     {
         return false;
     }
+    let labels_hold = selector.get("matchLabels").is_none_or(|labels| {
+        labels.as_object().is_some_and(|labels| {
+            labels.iter().all(|(key, value)| {
+                value
+                    .as_str()
+                    .is_some_and(|value| guest.labels.get(key).map(String::as_str) == Some(value))
+            })
+        })
+    });
+    let expressions_hold = expressions
+        .iter()
+        .all(|req| strict_requirement_holds(req, guest));
+    labels_hold && expressions_hold
+}
+
+/// Whether `cw-direct-warm-claimed-gvisor` strictly selects `guest`: requires
+/// `codewire.sh/direct-warm-pool` Exists, `codewire.sh/claimed In ["true"]`,
+/// and `codewire.sh/runtime-profile In ["gvisor"]`, with every selector term
+/// holding and no unknown operator (#7838).
+fn selects_direct_claimed_gvisor(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
+    let Some(selector) = policy.spec.get("podSelector") else {
+        return false;
+    };
+    let Some(expressions) = selector
+        .get("matchExpressions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let has_direct_pool = expressions.iter().any(|req| {
+        req.get("key").and_then(serde_json::Value::as_str)
+            == Some(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+            && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+    });
+    let has_in_single = |key: &str, expected_val: &str| {
+        expressions.iter().any(|req| {
+            req.get("key").and_then(serde_json::Value::as_str) == Some(key)
+                && req.get("operator").and_then(serde_json::Value::as_str) == Some("In")
+                && req
+                    .get("values")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|vals| vals.len() == 1 && vals[0].as_str() == Some(expected_val))
+        })
+    };
+    if !has_direct_pool
+        || !has_in_single(crate::sandbox::LABEL_CLAIMED, "true")
+        || !has_in_single(
+            crate::sandbox::RUNTIME_PROFILE_LABEL,
+            crate::sandbox::template::RUNTIME_PROFILE_GVISOR,
+        )
+    {
+        return false;
+    }
+    strict_selector_holds(selector, expressions, guest)
+}
+
+/// Whether `cw-confidential-claimed` strictly selects `guest`: requires
+/// `codewire.sh/isolation-tier In ["confidential"]` and
+/// `codewire.sh/type In ["workspace"]`, with every selector term holding and
+/// no unknown operator (#7838).
+fn selects_confidential_claimed(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
+    let Some(selector) = policy.spec.get("podSelector") else {
+        return false;
+    };
+    let Some(expressions) = selector
+        .get("matchExpressions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let has_in_single = |key: &str, expected_val: &str| {
+        expressions.iter().any(|req| {
+            req.get("key").and_then(serde_json::Value::as_str) == Some(key)
+                && req.get("operator").and_then(serde_json::Value::as_str) == Some("In")
+                && req
+                    .get("values")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|vals| vals.len() == 1 && vals[0].as_str() == Some(expected_val))
+        })
+    };
+    if !has_in_single(
+        crate::sandbox::direct_pool::ISOLATION_TIER_LABEL,
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL,
+    ) || !has_in_single(crate::sandbox::LABEL_TYPE, "workspace")
+    {
+        return false;
+    }
+    strict_selector_holds(selector, expressions, guest)
+}
+
+fn strict_selector_holds(
+    selector: &serde_json::Value,
+    expressions: &[serde_json::Value],
+    guest: &MemberFacts,
+) -> bool {
     let labels_hold = selector.get("matchLabels").is_none_or(|labels| {
         labels.as_object().is_some_and(|labels| {
             labels.iter().all(|(key, value)| {

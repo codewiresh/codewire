@@ -73,7 +73,9 @@ _SERVICES = {
     ("ConfigMap", "codewire-standard-runtime"),
     ("Deployment", "codewire-orchestration"),
     ("NetworkPolicy", "codewire-orchestration-workspace-binding"),
+    ("NetworkPolicy", "cw-confidential-claimed"),
     ("NetworkPolicy", "cw-direct-warm-claimed"),
+    ("NetworkPolicy", "cw-direct-warm-claimed-gvisor"),
     ("NetworkPolicy", "cw-direct-warm-pool"),
     ("NetworkPolicy", "cw-image-cache"),
     ("NetworkPolicy", "cw-live-migration"),
@@ -1062,6 +1064,65 @@ class ChartEquivalence(unittest.TestCase):
             ],
         )
         self.assertEqual(len(non_broker_np["spec"]["ingress"]), 2)
+
+        # gVisor claimed policy never opens world UDP 31000 even with direct-UDP LB enabled.
+        gvisor_claimed_docs = objects(helm(
+            "dev",
+            [SOURCE_VALUES],
+            broker_args + (
+                "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_ENABLED=true",
+                "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_IP=203.0.113.11",
+            ),
+        ))
+        gvisor_claimed_np = next(
+            d for d in gvisor_claimed_docs
+            if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed-gvisor"
+        )
+        self.assertEqual(
+            gvisor_claimed_np["spec"]["podSelector"]["matchExpressions"],
+            [
+                {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
+                {"key": "codewire.sh/claimed", "operator": "In", "values": ["true"]},
+                {"key": "codewire.sh/runtime-profile", "operator": "In", "values": ["gvisor"]},
+            ],
+        )
+        self.assertEqual(len(gvisor_claimed_np["spec"]["ingress"]), 1)
+
+        # Confidential claimed policy admits TCP 7777 only and adds configured Trustee KBS egress.
+        conf_docs = objects(helm(
+            "dev",
+            [SOURCE_VALUES],
+            broker_args + (
+                "--set-string", "config.SANDBOX_KATA_COCO_KBS_URL=http://kbs.trustee.svc.cluster.local:8080",
+                "--set-string", "config.SANDBOX_KATA_COCO_KBS_PEER=trustee:app=kbs",
+            ),
+        ))
+        conf_np = next(
+            d for d in conf_docs
+            if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-confidential-claimed"
+        )
+        self.assertEqual(
+            conf_np["spec"]["podSelector"]["matchExpressions"],
+            [
+                {"key": "codewire.sh/isolation-tier", "operator": "In", "values": ["confidential"]},
+                {"key": "codewire.sh/type", "operator": "In", "values": ["workspace"]},
+            ],
+        )
+        self.assertEqual(len(conf_np["spec"]["ingress"]), 1)
+        self.assertEqual(conf_np["spec"]["ingress"][0]["ports"], [{"protocol": "TCP", "port": 7777}])
+        self.assertEqual(len(conf_np["spec"]["egress"]), 6)
+        self.assertEqual(
+            conf_np["spec"]["egress"][-1],
+            {
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "trustee"}},
+                        "podSelector": {"matchLabels": {"app": "kbs"}},
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": 8080}],
+            },
+        )
 
     def test_derp_mtls_mesh_and_mesh_multi_region_derp_map_values(self) -> None:
         regions_json = (
