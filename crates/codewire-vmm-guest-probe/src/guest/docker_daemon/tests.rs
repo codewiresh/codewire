@@ -250,6 +250,8 @@ while :; do :; done
             args: vec!["-c".to_owned(), script.to_owned()],
             envs: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
             root_switch: RootSwitchMode::PrivateChroot,
+            activation_fd: None,
+            ready_path: None,
         };
         let code = run_docker_namespace_supervisor(&cfg).unwrap();
         if code != 0 {
@@ -300,6 +302,8 @@ while :; do :; done
             args: vec!["-c".to_owned(), script.to_owned()],
             envs: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
             root_switch: RootSwitchMode::PrivateChroot,
+            activation_fd: None,
+            ready_path: None,
         };
         run_docker_namespace_supervisor(&cfg).unwrap()
     });
@@ -309,6 +313,124 @@ while :; do :; done
             code,
             128 + libc::SIGKILL,
             "SIGKILL of daemon PID 2 must terminate namespace supervisor with 137"
+        );
+    }
+}
+
+#[test]
+fn kernel_docker_namespace_socket_activation_defers_spawn_until_first_connect() {
+    let temp = tempfile::tempdir().unwrap();
+    let docker_root = temp.path().join("docker-root");
+    fs::create_dir_all(docker_root.join("run")).unwrap();
+    let sock_path = temp.path().join("docker.sock");
+    let activated_marker = docker_root.join("run/activated");
+    let marker_for_check = activated_marker.clone();
+    let sock_for_client = sock_path.clone();
+
+    let script = r#"
+set -eu
+[ "$$" -eq 2 ]
+[ "${LISTEN_FDS:-}" = "1" ]
+[ "${LISTEN_PID:-}" = "2" ]
+[ -e /proc/self/fd/3 ]
+echo activated > /run/activated
+exit 0
+"#;
+
+    let result = run_in_unprivileged_userns(move || {
+        mount_minimal_sh_root_in_userns(&docker_root);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let fd = listener.as_raw_fd();
+        let client = unsafe { libc::fork() };
+        assert!(client >= 0);
+        if client == 0 {
+            drop(listener);
+            // Give docker-init a moment to enter poll() before connecting.
+            thread::sleep(Duration::from_millis(50));
+            let _ = UnixStream::connect(&sock_for_client);
+            unsafe { libc::_exit(0) };
+        }
+        let cfg = DockerNamespaceConfig {
+            root_path: docker_root,
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            envs: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
+            root_switch: RootSwitchMode::PrivateChroot,
+            activation_fd: Some(fd),
+            ready_path: None,
+        };
+        // `run_docker_namespace_supervisor` closes `fd` in the parent after fork.
+        let code = run_docker_namespace_supervisor(&cfg).unwrap();
+        std::mem::forget(listener);
+        let mut client_status = 0;
+        unsafe {
+            libc::waitpid(client, &mut client_status, 0);
+        }
+        code
+    });
+
+    if let Some(code) = result {
+        assert_eq!(code, 0, "socket-activated daemon should run and exit 0");
+        assert_eq!(
+            fs::read_to_string(&marker_for_check).unwrap().trim(),
+            "activated"
+        );
+    }
+}
+
+#[test]
+fn kernel_docker_namespace_socket_activation_exits_cleanly_on_sigterm_without_spawning() {
+    let temp = tempfile::tempdir().unwrap();
+    let docker_root = temp.path().join("docker-root");
+    fs::create_dir_all(docker_root.join("run")).unwrap();
+    let sock_path = temp.path().join("docker.sock");
+    let marker = docker_root.join("run/should-not-exist");
+    let marker_check = marker.clone();
+
+    let result = run_in_unprivileged_userns(move || {
+        mount_minimal_sh_root_in_userns(&docker_root);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let fd = listener.as_raw_fd();
+        let supervisor_pid = unsafe { libc::getpid() };
+        let killer = unsafe { libc::fork() };
+        assert!(killer >= 0);
+        if killer == 0 {
+            drop(listener);
+            thread::sleep(Duration::from_millis(50));
+            unsafe {
+                libc::kill(supervisor_pid, libc::SIGTERM);
+                libc::_exit(0);
+            }
+        }
+        let cfg = DockerNamespaceConfig {
+            root_path: docker_root,
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".to_owned(),
+                "echo spawned > /run/should-not-exist".to_owned(),
+            ],
+            envs: vec![("PATH".to_owned(), "/bin:/usr/bin".to_owned())],
+            root_switch: RootSwitchMode::PrivateChroot,
+            activation_fd: Some(fd),
+            ready_path: None,
+        };
+        let code = run_docker_namespace_supervisor(&cfg).unwrap();
+        std::mem::forget(listener);
+        let mut killer_status = 0;
+        unsafe {
+            libc::waitpid(killer, &mut killer_status, 0);
+        }
+        code
+    });
+
+    if let Some(code) = result {
+        assert_eq!(
+            code, 0,
+            "idle socket-activated docker-init should exit 0 on SIGTERM"
+        );
+        assert!(
+            !marker_check.exists(),
+            "daemon must not be spawned when SIGTERM arrives before any client connects"
         );
     }
 }

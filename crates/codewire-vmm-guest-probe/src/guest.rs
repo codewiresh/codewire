@@ -585,7 +585,7 @@ pub fn run_init() -> Result<()> {
     }
     checkpoint::set_network_rekey_target(network.pid()?)?;
     let mut docker = if docker_active {
-        Some(start_docker_daemon()?)
+        Some(start_docker_daemon(plan.identity.gid)?)
     } else {
         None
     };
@@ -1001,7 +1001,7 @@ fn finish_confidential_hosted_boot(
     }
     record_boot_stage("persistent-layout-ready")?;
     let mut docker = if docker_active {
-        Some(start_docker_daemon()?)
+        Some(start_docker_daemon(plan.identity.gid)?)
     } else {
         None
     };
@@ -5510,14 +5510,12 @@ fn spawn_daemon() -> Result<std::process::Child> {
 
 fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()> {
     let deadline = Instant::now() + DOCKER_START_TIMEOUT;
+    let ready_marker = Path::new(docker_daemon::DOCKER_READY_PATH);
     loop {
         if let Some(status) = child.try_wait().context("observe Docker startup")? {
             bail!("guest-local Docker daemon exited during startup: {status}");
         }
-        if docker_socket_ready()? {
-            fs::set_permissions(DOCKER_SOCKET_PATH, fs::Permissions::from_mode(0o660))
-                .context("set guest-local Docker socket mode")?;
-            lchown(Path::new(DOCKER_SOCKET_PATH), 0, gid)?;
+        if ready_marker.symlink_metadata().is_ok() {
             let metadata = fs::symlink_metadata(DOCKER_SOCKET_PATH)
                 .context("inspect admitted guest-local Docker socket")?;
             ensure!(
@@ -5534,51 +5532,8 @@ fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()
             let _ = child.wait();
             bail!("guest-local Docker daemon readiness timed out");
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
     }
-}
-
-fn docker_socket_ready() -> Result<bool> {
-    let mut stream = match UnixStream::connect(DOCKER_SOCKET_PATH) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error).context("connect guest-local Docker socket"),
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .context("bound Docker readiness read")?;
-    stream
-        .set_write_timeout(Some(Duration::from_millis(250)))
-        .context("bound Docker readiness write")?;
-    stream
-        .write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
-        .context("write Docker readiness request")?;
-    let mut response = [0_u8; 4096];
-    let length = match stream.read(&mut response) {
-        Ok(length) => length,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error).context("read Docker readiness response"),
-    };
-    Ok(response[..length].starts_with(b"HTTP/1.1 200")
-        && response[..length]
-            .windows(4)
-            .any(|window| window == b"\r\n\r\n"))
 }
 
 fn supervise_guest(

@@ -2,10 +2,17 @@
 //! (`docs/journeys/local-vm-docker.md` step 7, `docs/journeys/standard-runtime.md`
 //! `standard-docker` step 5).
 
+use std::os::unix::net::UnixListener;
+
 use super::*;
 
 pub(super) const DOCKER_EXEC_ROOT_PATH: &str = "/run/codewire/docker-exec";
+pub(super) const DOCKER_READY_PATH: &str = "/run/codewire/docker/.ready";
 const DOCKER_PIDFILE_PATH: &str = "/run/codewire/docker-exec/dockerd.pid";
+/// Standard systemd socket-activation descriptor (`SD_LISTEN_FDS_START = 3`),
+/// inherited from guest PID 1 into `docker-init` and passed to `dockerd --host=fd://`
+/// on the first client connection to `DOCKER_SOCKET_PATH`.
+const DOCKER_ACTIVATION_FD: libc::c_int = 3;
 const DOCKER_NAMESPACE_INIT_NAME: &str = "docker-init";
 const DOCKER_NAMESPACE_INIT_COMM: &[u8] = b"docker-init\0";
 const FORBIDDEN_DOCKER_HOST_PATHS: &[&str] = &[
@@ -39,6 +46,14 @@ pub(super) struct DockerNamespaceConfig {
     pub(super) args: Vec<String>,
     pub(super) envs: Vec<(String, String)>,
     pub(super) root_switch: RootSwitchMode,
+    /// Optional pre-bound listening socket fd for lazy socket activation.
+    /// When `Some(fd)`, `docker-init` waits for the first incoming connection
+    /// (or a shutdown signal) before spawning `program` with `LISTEN_FDS=1`
+    /// and `LISTEN_PID=2`.
+    pub(super) activation_fd: Option<libc::c_int>,
+    /// Optional path inside the Docker root touched once `docker-init` has
+    /// entered its private root/mount namespace and is ready to accept connections.
+    pub(super) ready_path: Option<PathBuf>,
 }
 
 impl DockerNamespaceConfig {
@@ -62,13 +77,15 @@ impl DockerNamespaceConfig {
                 ),
             ],
             root_switch: RootSwitchMode::MoveOverInitramfs,
+            activation_fd: Some(DOCKER_ACTIVATION_FD),
+            ready_path: Some(PathBuf::from(DOCKER_READY_PATH)),
         }
     }
 }
 
 pub(super) fn dockerd_arguments() -> Vec<String> {
     vec![
-        "--host=unix:///run/codewire/docker/docker.sock".to_owned(),
+        "--host=fd://".to_owned(),
         "--data-root=/var/lib/docker".to_owned(),
         format!("--exec-root={DOCKER_EXEC_ROOT_PATH}"),
         format!("--pidfile={DOCKER_PIDFILE_PATH}"),
@@ -88,7 +105,7 @@ pub(super) fn dockerd_arguments() -> Vec<String> {
     ]
 }
 
-pub(super) fn start_docker_daemon() -> Result<std::process::Child> {
+pub(super) fn start_docker_daemon(gid: u32) -> Result<std::process::Child> {
     let metadata = fs::symlink_metadata(DOCKERD_PATH).context("inspect sealed dockerd binary")?;
     ensure!(
         metadata.file_type().is_file()
@@ -96,6 +113,23 @@ pub(super) fn start_docker_daemon() -> Result<std::process::Child> {
             && metadata.permissions().mode() & 0o111 != 0,
         "sealed dockerd binary metadata is invalid"
     );
+    let _ = fs::remove_file(DOCKER_SOCKET_PATH);
+    let _ = fs::remove_file(DOCKER_READY_PATH);
+    let listener = UnixListener::bind(DOCKER_SOCKET_PATH)
+        .context("bind socket-activated guest-local Docker socket")?;
+    fs::set_permissions(DOCKER_SOCKET_PATH, fs::Permissions::from_mode(0o660))
+        .context("set guest-local Docker socket mode")?;
+    lchown(Path::new(DOCKER_SOCKET_PATH), 0, gid)?;
+    let socket_metadata = fs::symlink_metadata(DOCKER_SOCKET_PATH)
+        .context("inspect admitted guest-local Docker socket")?;
+    ensure!(
+        socket_metadata.file_type().is_socket()
+            && socket_metadata.uid() == 0
+            && socket_metadata.gid() == gid
+            && socket_metadata.permissions().mode() & 0o777 == 0o660,
+        "guest-local Docker socket admission failed"
+    );
+    let listener_fd = listener.as_raw_fd();
     let namespace = File::open(NETWORK_NAMESPACE_PATH)
         .context("open pinned workspace network namespace for dockerd")?;
     let namespace_fd = namespace.as_raw_fd();
@@ -127,12 +161,20 @@ pub(super) fn start_docker_daemon() -> Result<std::process::Child> {
             {
                 return Err(io::Error::last_os_error());
             }
+            if listener_fd != DOCKER_ACTIVATION_FD {
+                if libc::dup2(listener_fd, DOCKER_ACTIVATION_FD) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::fcntl(DOCKER_ACTIVATION_FD, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         });
     }
     write_durable(Path::new(DOCKER_ENABLED_PATH), b"", 0o444)
         .context("publish guest-local Docker enabled marker")?;
     let child = command.spawn().context("start guest-local Docker daemon")?;
+    drop(listener);
     drop(namespace);
     drop(cgroup);
     Ok(child)
@@ -213,6 +255,13 @@ pub(super) fn run_docker_namespace_supervisor(config: &DockerNamespaceConfig) ->
     }
 
     drop(alive_read);
+    if let Some(fd) = config.activation_fd {
+        // Only the PID-namespace child should retain the listening socket fd.
+        // SAFETY: `fd` was inherited from the parent solely to hand to the child.
+        unsafe {
+            libc::close(fd);
+        }
+    }
     // If the child exited early before reading, EPIPE is harmless and waitpid reaps it.
     let _ = alive_write.write_all(b"1");
     drop(alive_write);
@@ -318,6 +367,21 @@ fn docker_namespace_pid1_main(
     if enter_private_docker_root_and_mount_proc(&config.root_path, config.root_switch).is_err() {
         unsafe { libc::_exit(113) };
     }
+    if let Some(ready_path) = &config.ready_path
+        && write_durable(ready_path, b"", 0o444).is_err()
+    {
+        unsafe { libc::_exit(116) };
+    }
+
+    if let Some(fd) = config.activation_fd
+        && !wait_for_activation_or_signal(fd, mask)
+    {
+        // Shutdown signal received before any client connected to Docker.
+        unsafe {
+            libc::close(fd);
+            libc::_exit(0);
+        }
+    }
 
     let mut command = Command::new(&config.program);
     command
@@ -328,12 +392,32 @@ fn docker_namespace_pid1_main(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: Runs in the forked child before execve of dockerd, arming PDEATHSIG
+    let activation_fd = config.activation_fd;
+    if activation_fd.is_some() {
+        // Inside this dedicated CLONE_NEWPID namespace, docker-init is PID 1
+        // and has not spawned any earlier child, so dockerd is always PID 2.
+        command.env("LISTEN_FDS", "1").env("LISTEN_PID", "2");
+    }
+    // SAFETY: Runs in the forked child before execve of dockerd, arming PDEATHSIG,
+    // wiring the socket-activation fd onto SD_LISTEN_FDS_START (3) when configured,
     // and restoring an unblocked signal mask; caught handlers reset to SIG_DFL on execve.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = activation_fd {
+                if libc::getpid() != 2 {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                if fd != DOCKER_ACTIVATION_FD {
+                    if libc::dup2(fd, DOCKER_ACTIVATION_FD) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    libc::close(fd);
+                } else if libc::fcntl(DOCKER_ACTIVATION_FD, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             let mut empty: libc::sigset_t = std::mem::zeroed();
             if libc::sigemptyset(&mut empty) == -1
@@ -348,6 +432,12 @@ fn docker_namespace_pid1_main(
     let Ok(daemon) = command.spawn() else {
         unsafe { libc::_exit(114) };
     };
+    if let Some(fd) = activation_fd {
+        // SAFETY: `dockerd` now exclusively owns the listening socket fd.
+        unsafe {
+            libc::close(fd);
+        }
+    }
     let Ok(daemon_pid) = libc::pid_t::try_from(daemon.id()) else {
         unsafe { libc::_exit(115) };
     };
@@ -409,6 +499,59 @@ fn reap_children_until_daemon_exits(daemon_pid: libc::pid_t) -> Option<i32> {
         }
         if pid == daemon_pid {
             return Some(exit_code_from_wait_status(status));
+        }
+    }
+}
+
+/// Wait until a client connects to `activation_fd` (returns `true`) or a
+/// shutdown signal arrives in `mask` (returns `false`).
+fn wait_for_activation_or_signal(activation_fd: libc::c_int, mask: &libc::sigset_t) -> bool {
+    // SAFETY: `mask` is a valid initialized `sigset_t` already blocked on this thread.
+    let sigfd = unsafe { libc::signalfd(-1, mask, libc::SFD_CLOEXEC) };
+    if sigfd < 0 {
+        return true;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: activation_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: sigfd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` points to 2 valid `pollfd` structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            unsafe { libc::close(sigfd) };
+            return true;
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let read = unsafe {
+                libc::read(
+                    sigfd,
+                    std::ptr::addr_of_mut!(info).cast(),
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            if read == std::mem::size_of::<libc::signalfd_siginfo>() as isize
+                && FORWARDED_SIGNALS.contains(&(info.ssi_signo as libc::c_int))
+            {
+                unsafe { libc::close(sigfd) };
+                return false;
+            }
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            unsafe { libc::close(sigfd) };
+            return true;
         }
     }
 }
