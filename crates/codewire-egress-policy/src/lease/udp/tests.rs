@@ -281,6 +281,43 @@ fn still_admits_udp_invalidates_flow_when_policy_or_intercept_tightens() {
 }
 
 #[test]
+fn replace_intercepts_and_policy_report_revoked_established_udp_flows() {
+    use crate::lease::EstablishedFlow;
+
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let now = LeaseInstant::from_millis(1_000);
+    resolve_single(&mut table, "api.openai.com", INTERCEPTED_IP, 120, now);
+
+    let quic = table
+        .admit_udp(INTERCEPTED_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect("allowed before interception is bound");
+    let stun = table
+        .admit_udp(PUBLIC_IP, 3478, RouteClass::General, now)
+        .unwrap()
+        .expect("allowed under broad UDP policy");
+
+    let intercepts =
+        InterceptSet::new([InterceptBinding::new("api.openai.com", 443).unwrap()]).unwrap();
+    let intercept_replacement = table.replace_intercepts(
+        intercepts,
+        [
+            ("quic", EstablishedFlow::from(&quic)),
+            ("stun", EstablishedFlow::from(&stun)),
+        ],
+        now,
+    );
+    assert_eq!(intercept_replacement.reset_flows(), ["quic"]);
+
+    let policy_replacement = table.replace_policy(
+        CompiledPolicy::open(),
+        [("stun", EstablishedFlow::from(&stun))],
+        now,
+    );
+    assert_eq!(policy_replacement.refused_flows(), ["stun"]);
+}
+
+#[test]
 fn platform_peers_never_admit_udp() {
     let policy = CompiledPolicy::locked_with_platform_peers(&[SocketAddrV4::new(
         Ipv4Addr::new(10, 96, 0, 10),

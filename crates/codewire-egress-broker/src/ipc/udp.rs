@@ -17,11 +17,50 @@ use tokio::time::Instant;
 use super::late::LateOperation;
 use super::{
     BROKER_IPC_TRANSACTION_TIMEOUT, BrokerIpcBinding, BrokerIpcClient, BrokerIpcError,
-    BrokerIpcKey, CheckedOut, FRAME_KIND_RESPONSE, OP_REFUSE_UDP, STATUS_OK, SessionPool,
-    decode_empty_response, encode_tcp_request_with_dropped, write_frame,
+    BrokerIpcKey, CheckedOut, FRAME_KIND_RESPONSE, OP_AUTHORIZE_UDP, OP_REFUSE_UDP, STATUS_OK,
+    SessionPool, decode_empty_response, encode_tcp_request_with_dropped, write_frame,
 };
 
 impl BrokerIpcClient {
+    /// Admit one opt-in outbound workload UDP destination on the broker's
+    /// admission session, carrying any pending dropped UDP refusal count.
+    pub async fn authorize_udp(&self, destination: SocketAddr) -> Result<(), BrokerIpcError> {
+        if destination.port() == 0 {
+            return Err(BrokerIpcError::MalformedFrame);
+        }
+        let mut state = self.admission.checkout().await?;
+        let dropped = self.take_dropped_udp_refusals();
+        let request = match encode_tcp_request_with_dropped(OP_AUTHORIZE_UDP, destination, dropped)
+        {
+            Ok(request) => request,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
+        let deadline = Instant::now() + BROKER_IPC_TRANSACTION_TIMEOUT;
+        let response = match self.count_late(
+            state
+                .request(&request, deadline, LateOperation::AuthorizeUdp)
+                .await,
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                return Err(error);
+            }
+        };
+        match decode_empty_response(&response, OP_AUTHORIZE_UDP) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_valid_remote_result() => Err(error),
+            Err(error) => {
+                self.restore_dropped_udp_refusals(dropped);
+                state.failed = true;
+                Err(error)
+            }
+        }
+    }
+
     /// Has the broker record one dropped guest datagram to `destination`.
     /// `Ok` means it was recorded, or the broker keeps no record; nothing is
     /// ever sent to `destination`. [`BrokerIpcError::SessionBusy`] means the

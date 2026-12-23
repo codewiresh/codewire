@@ -20,6 +20,7 @@ use codewire_egress_policy::lease::{
     Admission, AdmittedDnsQuery, AdmittedDnsResolution, DnsResolution, EgressLeaseTable,
     EstablishedFlow, InterceptReplacement, LeaseError, LeaseInstant, PolicyReplacement,
     Readmission, Refusal, RefusalCounts, RefusalReason, TcpAdmission, TcpInterception, TcpVerdict,
+    UdpAdmission, UdpVerdict,
 };
 use codewire_egress_policy::record::{Destination, Transport};
 use codewire_egress_policy::{CompiledPolicy, PolicyDecision, PolicyDigest, RouteClass};
@@ -230,6 +231,7 @@ pub trait PassedFlow: Send + Sync + 'static {
 enum PassedAdmission {
     Dialled(TcpAdmission),
     Intercepted(TcpInterception),
+    Udp(UdpAdmission),
 }
 
 impl<'a> From<&'a PassedAdmission> for EstablishedFlow<'a> {
@@ -239,6 +241,7 @@ impl<'a> From<&'a PassedAdmission> for EstablishedFlow<'a> {
             PassedAdmission::Intercepted(interception) => {
                 EstablishedFlow::Intercepted(interception)
             }
+            PassedAdmission::Udp(admission) => EstablishedFlow::Udp(admission),
         }
     }
 }
@@ -479,6 +482,19 @@ where
         .await
     }
 
+    /// Record an admitted outbound UDP flow before it carries traffic, so a
+    /// live policy or interception update can end it immediately.
+    pub async fn record_passed_udp_flow(
+        &self,
+        admission: UdpAdmission,
+        revision: InterceptRevision,
+        flow: Box<dyn PassedFlow>,
+    ) -> Result<(), BrokerError> {
+        let digest = admission.decision().policy_digest;
+        self.record(digest, revision, PassedAdmission::Udp(admission), flow)
+            .await
+    }
+
     async fn record(
         &self,
         digest: PolicyDigest,
@@ -592,6 +608,72 @@ where
         destination: SocketAddr,
     ) -> Result<TcpAuthorization, BrokerError> {
         Ok(self.admit_tcp(destination).await?.0)
+    }
+
+    /// Admit an opt-in outbound workload UDP destination against the policy,
+    /// protected-address floor, intercepted-host UDP port guard (including
+    /// UDP 443 / QUIC), and DNS lease table.
+    ///
+    /// When only an expired DNS lease matches, re-resolves that lease's own
+    /// name once (never a guest-supplied name) and admits the destination only
+    /// if the fresh answer still contains its address.
+    pub async fn authorize_udp(
+        &self,
+        destination: SocketAddr,
+    ) -> Result<(UdpAdmission, InterceptRevision), BrokerError> {
+        let expired = {
+            let mut state = self.state.lock().await;
+            let revision = self.current_intercept_revision();
+            match state.admit_udp_or_expired(
+                destination.ip(),
+                destination.port(),
+                self.route_class,
+                self.clock.now(),
+            )? {
+                UdpVerdict::Allowed(admission) => return Ok((admission, revision)),
+                UdpVerdict::Refused(refusal) => {
+                    return Err(BrokerError::Denied(self.note_dial(
+                        &state,
+                        destination.ip(),
+                        Transport::Udp {
+                            port: destination.port(),
+                        },
+                        &refusal,
+                    )));
+                }
+                UdpVerdict::LeaseExpired(expired) => expired,
+            }
+        };
+        let family = DnsRecordFamily::of(destination.ip());
+        let request = DnsResolverRequest {
+            name: expired.name().to_string(),
+            family,
+        };
+        let name = Destination::checked_name(expired.name());
+        let resolution = match self.resolver.resolve(request).await {
+            Ok(DnsResolverOutcome::Positive(resolution))
+                if resolution
+                    .addresses()
+                    .iter()
+                    .all(|record| family.accepts(record.address())) =>
+            {
+                Some(resolution)
+            }
+            _ => None,
+        };
+        let mut state = self.state.lock().await;
+        let revision = self.current_intercept_revision();
+        match state.readmit_expired_udp(expired, resolution, self.clock.now())? {
+            Ok(admission) => Ok((admission, revision)),
+            Err(refusal) => Err(BrokerError::Denied(self.note(
+                name,
+                Some(destination.ip()),
+                Transport::Udp {
+                    port: destination.port(),
+                },
+                &refusal,
+            ))),
+        }
     }
 
     /// Re-evaluate policy and lease expiry immediately before every dial. An

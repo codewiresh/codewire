@@ -1262,3 +1262,230 @@ async fn typed_policy_deny_rule_refuses_and_resets_intercepted_provider_host() {
     ));
     assert_eq!(handoff.handed.lock().unwrap().len(), 2);
 }
+
+fn named_udp_policy() -> CompiledPolicy {
+    use codewire_egress_policy::{
+        EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction, PolicyDocument, PolicyRule,
+    };
+
+    CompiledPolicy::compile(PolicyDocument {
+        version: POLICY_SCHEMA_VERSION,
+        default: PolicyAction::Deny,
+        platform_peers: Vec::new(),
+        rules: vec![
+            PolicyRule {
+                id: "allow-dns".to_owned(),
+                action: PolicyAction::Allow,
+                protocols: vec![EgressProtocol::Dns],
+                destinations: vec!["stun.example.com".to_owned(), "api.openai.com".to_owned()],
+                cidrs: Vec::new(),
+                ports: Vec::new(),
+                route_classes: vec![RouteClass::General],
+            },
+            PolicyRule {
+                id: "allow-udp".to_owned(),
+                action: PolicyAction::Allow,
+                protocols: vec![EgressProtocol::Udp],
+                destinations: vec!["stun.example.com".to_owned(), "api.openai.com".to_owned()],
+                cidrs: Vec::new(),
+                ports: vec![443, 3478],
+                route_classes: vec![RouteClass::General],
+            },
+        ],
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn authorize_udp_enforces_opt_in_protected_addresses_interception_and_lease_renewal() {
+    let fold = Arc::new(refusals::RefusalFold::new());
+    let clock = Arc::new(FakeClock::default());
+    let broker = broker(
+        CompiledPolicy::open(),
+        RouteClass::General,
+        Arc::new(FakeResolver::new([
+            positive(PUBLIC_V4, 60),
+            positive(OTHER_PUBLIC_V4, 60),
+            // Renewal at lease expiry keeps PUBLIC_V4 -> allowed.
+            positive(PUBLIC_V4, 60),
+            // Second renewal moves away from PUBLIC_V4 -> refused as lease_expired.
+            positive(OTHER_PUBLIC_V4, 60),
+        ])),
+        Arc::new(FakeConnector::new([])),
+        Arc::clone(&clock),
+    )
+    .with_refusal_fold(Arc::clone(&fold));
+
+    // Built-in `open` refuses non-DNS UDP and folds `udp_not_carried`.
+    let err = broker
+        .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Denied(_)));
+    let rows = fold.take().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].transport, Transport::Udp { port: 3478 });
+    assert_eq!(rows[0].reason, RefusalReason::UdpNotCarried);
+
+    // Switch to opt-in UDP policy and bind interception on api.openai.com:443.
+    broker.replace_policy(named_udp_policy()).await;
+    broker
+        .replace_intercepts(
+            InterceptSet::new([InterceptBinding::new("api.openai.com", HTTPS).unwrap()]).unwrap(),
+        )
+        .await;
+
+    // Protected address is refused even under an opt-in UDP policy.
+    let err = broker
+        .authorize_udp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            3478,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Denied(_)));
+    let rows = fold.take().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, RefusalReason::ProtectedAddress);
+
+    // Resolve both names into active leases.
+    broker
+        .resolve_dns("stun.example.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+    broker
+        .resolve_dns("api.openai.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+
+    // Non-intercepted named UDP destination is admitted.
+    let (admission, _) = broker
+        .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+        .await
+        .expect("named opt-in UDP destination admitted");
+    assert_eq!(admission.hostname(), Some("stun.example.com"));
+
+    // Intercepted host UDP 443 (QUIC) is refused as udp_not_carried, while
+    // non-intercepted port 3478 on the same host remains allowed.
+    let err = broker
+        .authorize_udp(SocketAddr::new(OTHER_PUBLIC_V4, HTTPS))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Denied(_)));
+    let rows = fold.take().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].destination,
+        Destination::checked_name("api.openai.com")
+    );
+    assert_eq!(rows[0].transport, Transport::Udp { port: HTTPS });
+    assert_eq!(rows[0].reason, RefusalReason::UdpNotCarried);
+
+    broker
+        .authorize_udp(SocketAddr::new(OTHER_PUBLIC_V4, 3478))
+        .await
+        .expect("non-intercepted UDP port remains allowed");
+
+    // After lease expiry (within grace), authorize_udp re-resolves once and
+    // re-admits when the fresh answer still contains PUBLIC_V4.
+    clock.milliseconds.store(65_000, Ordering::Relaxed);
+    broker
+        .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+        .await
+        .expect("expired UDP lease re-admitted on matching DNS answer");
+
+    // When the next renewal moves away from PUBLIC_V4, authorize_udp refuses
+    // with LeaseExpired.
+    clock.milliseconds.store(130_000, Ordering::Relaxed);
+    let err = broker
+        .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Denied(_)));
+    let rows = fold.take().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, RefusalReason::LeaseExpired);
+}
+
+#[tokio::test]
+async fn passed_udp_flows_are_revoked_on_intercept_and_policy_updates() {
+    let broker = broker(
+        named_udp_policy(),
+        RouteClass::General,
+        Arc::new(FakeResolver::new([
+            positive(PUBLIC_V4, 120),
+            positive(OTHER_PUBLIC_V4, 120),
+        ])),
+        Arc::new(FakeConnector::new([])),
+        Arc::new(FakeClock::default()),
+    );
+    broker
+        .resolve_dns("api.openai.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+    broker
+        .resolve_dns("stun.example.com", DnsRecordFamily::Ipv4)
+        .await
+        .unwrap();
+
+    let (quic_admission, quic_rev) = broker
+        .authorize_udp(SocketAddr::new(PUBLIC_V4, HTTPS))
+        .await
+        .unwrap();
+    let (stun_admission, stun_rev) = broker
+        .authorize_udp(SocketAddr::new(OTHER_PUBLIC_V4, 3478))
+        .await
+        .unwrap();
+
+    let quic_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stun_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    broker
+        .record_passed_udp_flow(
+            quic_admission.clone(),
+            quic_rev,
+            Box::new(EndedFlow(Arc::clone(&quic_ended))),
+        )
+        .await
+        .unwrap();
+    broker
+        .record_passed_udp_flow(
+            stun_admission,
+            stun_rev,
+            Box::new(EndedFlow(Arc::clone(&stun_ended))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker.passed_flows().await, 2);
+
+    // Binding interception on api.openai.com:443 immediately ends the QUIC
+    // UDP flow and leaves the STUN UDP flow alive.
+    let intercept_replacement = broker
+        .replace_intercepts(
+            InterceptSet::new([InterceptBinding::new("api.openai.com", HTTPS).unwrap()]).unwrap(),
+        )
+        .await;
+    assert_eq!(intercept_replacement.reset_flows(), [0]);
+    assert!(quic_ended.load(Ordering::SeqCst));
+    assert!(!stun_ended.load(Ordering::SeqCst));
+    assert_eq!(broker.passed_flows().await, 1);
+
+    // Recording a UDP flow against a stale intercept revision fails closed.
+    assert!(matches!(
+        broker
+            .record_passed_udp_flow(
+                quic_admission,
+                quic_rev,
+                Box::new(EndedFlow(Arc::new(std::sync::atomic::AtomicBool::new(
+                    false
+                )))),
+            )
+            .await,
+        Err(BrokerError::InterceptsReplaced)
+    ));
+
+    // Replacing the policy with `open` immediately ends the remaining STUN flow.
+    let policy_replacement = broker.replace_policy(CompiledPolicy::open()).await;
+    assert_eq!(policy_replacement.refused_flows(), [1]);
+    assert!(stun_ended.load(Ordering::SeqCst));
+    assert_eq!(broker.passed_flows().await, 0);
+}

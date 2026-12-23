@@ -530,6 +530,7 @@ pub enum Readmission {
 pub enum EstablishedFlow<'a> {
     Dialled(&'a TcpAdmission),
     Intercepted(&'a TcpInterception),
+    Udp(&'a UdpAdmission),
 }
 
 impl<'a> From<&'a TcpAdmission> for EstablishedFlow<'a> {
@@ -541,6 +542,12 @@ impl<'a> From<&'a TcpAdmission> for EstablishedFlow<'a> {
 impl<'a> From<&'a TcpInterception> for EstablishedFlow<'a> {
     fn from(interception: &'a TcpInterception) -> Self {
         Self::Intercepted(interception)
+    }
+}
+
+impl<'a> From<&'a UdpAdmission> for EstablishedFlow<'a> {
+    fn from(admission: &'a UdpAdmission) -> Self {
+        Self::Udp(admission)
     }
 }
 
@@ -1207,6 +1214,7 @@ impl EgressLeaseTable {
                     EstablishedFlow::Intercepted(interception) => {
                         !self.still_intercepts(interception)
                     }
+                    EstablishedFlow::Udp(admission) => !self.still_admits_udp(admission),
                 };
                 reset.then_some(key)
             })

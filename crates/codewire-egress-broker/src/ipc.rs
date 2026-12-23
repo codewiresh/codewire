@@ -111,6 +111,7 @@ impl BrokerIpcSessionClass {
         matches!(
             (self, request),
             (Self::Admission, BrokerRequest::AuthorizeTcp { .. })
+                | (Self::Admission, BrokerRequest::AuthorizeUdp { .. })
                 | (Self::Admission, BrokerRequest::RefuseUdp { .. })
                 | (Self::Dns, BrokerRequest::ResolveDns { .. })
                 | (Self::Connect, BrokerRequest::ConnectTcp { .. })
@@ -122,6 +123,7 @@ const OP_RESOLVE_DNS: u8 = 1;
 const OP_AUTHORIZE_TCP: u8 = 2;
 const OP_CONNECT_TCP: u8 = 3;
 const OP_REFUSE_UDP: u8 = 4;
+const OP_AUTHORIZE_UDP: u8 = 5;
 
 const STATUS_OK: u8 = 0;
 const STATUS_DENIED: u8 = 1;
@@ -828,6 +830,23 @@ where
                 )
                 .await?;
             }
+            BrokerRequest::AuthorizeUdp {
+                destination,
+                dropped,
+            } => {
+                broker.record_dropped_refusals(dropped);
+                let response = broker.authorize_udp(destination).await;
+                let payload = encode_empty_broker_response(OP_AUTHORIZE_UDP, response.map(drop));
+                write_frame(
+                    &mut stream,
+                    FRAME_KIND_RESPONSE,
+                    sequence,
+                    binding,
+                    &key,
+                    &payload,
+                )
+                .await?;
+            }
             BrokerRequest::RefuseUdp {
                 destination,
                 dropped,
@@ -885,6 +904,10 @@ enum BrokerRequest {
         destination: SocketAddr,
         dropped: u64,
     },
+    AuthorizeUdp {
+        destination: SocketAddr,
+        dropped: u64,
+    },
     ConnectTcp {
         destination: SocketAddr,
         dropped: u64,
@@ -919,8 +942,10 @@ fn encode_tcp_request_with_dropped(
     destination: SocketAddr,
     dropped: u64,
 ) -> Result<Vec<u8>, BrokerIpcError> {
-    if !matches!(operation, OP_AUTHORIZE_TCP | OP_CONNECT_TCP | OP_REFUSE_UDP)
-        || destination.port() == 0
+    if !matches!(
+        operation,
+        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_REFUSE_UDP
+    ) || destination.port() == 0
     {
         return Err(BrokerIpcError::MalformedFrame);
     }
@@ -956,7 +981,7 @@ fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
             decoder.finish()?;
             Ok(BrokerRequest::ResolveDns { name, family })
         }
-        OP_AUTHORIZE_TCP | OP_CONNECT_TCP | OP_REFUSE_UDP => {
+        OP_AUTHORIZE_TCP | OP_AUTHORIZE_UDP | OP_CONNECT_TCP | OP_REFUSE_UDP => {
             let address = decode_address(&mut decoder)?;
             let port = decoder.u16()?;
             if port == 0 {
@@ -975,6 +1000,10 @@ fn decode_request(payload: &[u8]) -> Result<BrokerRequest, BrokerIpcError> {
             let destination = SocketAddr::new(address, port);
             Ok(match operation {
                 OP_AUTHORIZE_TCP => BrokerRequest::AuthorizeTcp {
+                    destination,
+                    dropped,
+                },
+                OP_AUTHORIZE_UDP => BrokerRequest::AuthorizeUdp {
                     destination,
                     dropped,
                 },
@@ -3909,5 +3938,133 @@ rules:
         let _ = tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .expect("server did not close");
+    }
+
+    #[tokio::test]
+    async fn authorize_udp_round_trips_over_admission_session_and_enforces_class() {
+        use codewire_egress_policy::intercept::{InterceptBinding, InterceptSet};
+        use codewire_egress_policy::{
+            EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction, PolicyDocument, PolicyRule,
+        };
+
+        let policy = CompiledPolicy::compile(PolicyDocument {
+            version: POLICY_SCHEMA_VERSION,
+            default: PolicyAction::Deny,
+            platform_peers: Vec::new(),
+            rules: vec![
+                PolicyRule {
+                    id: "allow-dns".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Dns],
+                    destinations: vec!["api.openai.com".to_owned()],
+                    cidrs: Vec::new(),
+                    ports: Vec::new(),
+                    route_classes: vec![RouteClass::General],
+                },
+                PolicyRule {
+                    id: "allow-udp".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Udp],
+                    destinations: vec!["api.openai.com".to_owned()],
+                    cidrs: Vec::new(),
+                    ports: vec![443, 3478],
+                    route_classes: vec![RouteClass::General],
+                },
+            ],
+        })
+        .unwrap();
+        let binding = binding(&policy);
+        let fold = Arc::new(crate::refusals::RefusalFold::new());
+        let broker = Arc::new(
+            PolicyEgressBroker::new(
+                policy,
+                RouteClass::General,
+                Arc::new(FakeResolver::new([positive(PUBLIC_V4, 60)])),
+                Arc::new(NoConnector::default()),
+                Arc::new(FakeClock::default()),
+            )
+            .with_refusal_fold(Arc::clone(&fold)),
+        );
+        broker
+            .replace_intercepts(
+                InterceptSet::new([InterceptBinding::new("api.openai.com", 443).unwrap()]).unwrap(),
+            )
+            .await;
+
+        let (client_streams, server_streams) = session_pairs();
+        let server = tokio::spawn(serve_broker_ipc(server_streams, binding, key(), broker));
+        let client = client(client_streams, binding);
+
+        // Port 0 is rejected client-side without touching the session.
+        assert_eq!(
+            client.authorize_udp(SocketAddr::new(PUBLIC_V4, 0)).await,
+            Err(BrokerIpcError::MalformedFrame)
+        );
+
+        client
+            .resolve_dns("api.openai.com", DnsRecordFamily::Ipv4)
+            .await
+            .unwrap();
+
+        // Non-intercepted UDP port is allowed.
+        client
+            .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+            .await
+            .unwrap();
+
+        // Intercepted UDP 443 is denied and folded into refusals.
+        assert_eq!(
+            client.authorize_udp(SocketAddr::new(PUBLIC_V4, 443)).await,
+            Err(BrokerIpcError::Denied)
+        );
+        let batch = fold.take();
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(
+            batch.rows[0].reason,
+            codewire_egress_policy::lease::RefusalReason::UdpNotCarried
+        );
+
+        // Protected address is denied.
+        assert_eq!(
+            client
+                .authorize_udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478))
+                .await,
+            Err(BrokerIpcError::Denied)
+        );
+
+        // Pending dropped UDP refusals ride along on authorize_udp.
+        client.note_dropped_udp_refusal();
+        client.note_dropped_udp_refusal();
+        client
+            .authorize_udp(SocketAddr::new(PUBLIC_V4, 3478))
+            .await
+            .unwrap();
+        let batch = fold.take();
+        assert_eq!(batch.dropped, 2);
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server did not close");
+
+        // OP_AUTHORIZE_UDP is rejected on non-admission session classes.
+        assert!(
+            BrokerIpcSessionClass::Admission.carries(&BrokerRequest::AuthorizeUdp {
+                destination: SocketAddr::new(PUBLIC_V4, 3478),
+                dropped: 0,
+            })
+        );
+        assert!(
+            !BrokerIpcSessionClass::Dns.carries(&BrokerRequest::AuthorizeUdp {
+                destination: SocketAddr::new(PUBLIC_V4, 3478),
+                dropped: 0,
+            })
+        );
+        assert!(
+            !BrokerIpcSessionClass::Connect.carries(&BrokerRequest::AuthorizeUdp {
+                destination: SocketAddr::new(PUBLIC_V4, 3478),
+                dropped: 0,
+            })
+        );
     }
 }
