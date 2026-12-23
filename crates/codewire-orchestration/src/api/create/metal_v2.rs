@@ -31,7 +31,7 @@ pub(super) struct MetalV2Selection<'a> {
 ///   is neither requested nor org-gated.
 /// - Returns `Ok(true)` when the organization is explicitly allowlisted on an
 ///   active `MetalDriver` (either via explicit `requested_runtime_profile` or
-///   via the Dev org allowlist for plain `standard` creates).
+///   via the Dev org allowlist for plain `standard` or `confidential` creates).
 /// - Fails closed (`412 Precondition Failed` / `400 Bad Request`) if `metal-v2`
 ///   is requested or org-gated while `MetalDriver` is unconfigured, or if a
 ///   non-allowlisted organization requests `metal-v2`.
@@ -59,11 +59,11 @@ where
                 "only the opt-in metal-v2 runtime profile may be requested explicitly",
             ));
         }
-        if sel.isolation_tier != "standard" {
+        if !matches!(sel.isolation_tier, "standard" | "confidential") {
             return Err(coded(
                 StatusCode::BAD_REQUEST,
                 "invalid_runtime_profile",
-                "metal-v2 is only supported with standard isolation",
+                "metal-v2 is only supported with standard or confidential isolation",
             ));
         }
         if sel.placed_on_host {
@@ -90,7 +90,10 @@ where
         return Ok(true);
     }
 
-    if sel.isolation_tier != "standard" || sel.placed_on_host || sel.has_source_snapshot {
+    if !matches!(sel.isolation_tier, "standard" | "confidential")
+        || sel.placed_on_host
+        || sel.has_source_snapshot
+    {
         return Ok(false);
     }
 
@@ -315,5 +318,102 @@ mod tests {
         assert!(direct.has_metal_driver());
         assert!(direct.metal_v2_allowed_for_org("org-metal"));
         assert!(!direct.metal_v2_allowed_for_org("org-standard"));
+    }
+
+    #[test]
+    fn confidential_isolation_routes_to_metal_v2_when_allowed_and_fails_closed_otherwise() {
+        let driver = routing_driver("org-metal");
+
+        assert!(
+            resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-metal",
+                    isolation_tier: "confidential",
+                    placed_on_host: false,
+                    has_source_snapshot: false,
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("opted-in org implicit confidential metal-v2")
+        );
+
+        assert!(
+            resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-metal",
+                    isolation_tier: "confidential",
+                    placed_on_host: false,
+                    has_source_snapshot: false,
+                    requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+                },
+                |_| None,
+            )
+            .expect("opted-in org explicit confidential metal-v2")
+        );
+
+        // Non-opted-in org stays on KubernetesDriver by default and fails closed when explicit.
+        assert!(
+            !resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-standard",
+                    isolation_tier: "confidential",
+                    placed_on_host: false,
+                    has_source_snapshot: false,
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("non-opted-in org confidential stays on k8s")
+        );
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(driver.as_ref()),
+                org_id: "org-standard",
+                isolation_tier: "confidential",
+                placed_on_host: false,
+                has_source_snapshot: false,
+                requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+            },
+            |_| None,
+        )
+        .expect_err("non-opted-in org refused explicit confidential metal-v2");
+        assert!(format!("{err:?}").contains("metal_v2_not_enabled"));
+
+        // Opted-in org fails closed when MetalDriver is unconfigured.
+        let primary = FakeRuntimeDriver::default();
+        let env: HashMap<&str, String> =
+            [(CW_METAL_V2_ALLOWED_ORGS_ENV, "org-metal".to_owned())].into();
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(&primary),
+                org_id: "org-metal",
+                isolation_tier: "confidential",
+                placed_on_host: false,
+                has_source_snapshot: false,
+                requested_runtime_profile: None,
+            },
+            |k| env.get(k).cloned(),
+        )
+        .expect_err("opted-in confidential org must fail closed without endpoints");
+        assert!(format!("{err:?}").contains("metal_v2_not_configured"));
+
+        // Unsupported isolation tiers remain refused for explicit metal-v2.
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(driver.as_ref()),
+                org_id: "org-metal",
+                isolation_tier: "gvisor",
+                placed_on_host: false,
+                has_source_snapshot: false,
+                requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+            },
+            |_| None,
+        )
+        .expect_err("gvisor refused explicit metal-v2");
+        assert!(format!("{err:?}").contains("invalid_runtime_profile"));
     }
 }
