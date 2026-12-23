@@ -2,16 +2,22 @@
 //! streaming unpack for encrypted raw-Block hibernate and live-snapshot RAM
 //! blobs (#8023, #8177).
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek as _, Write};
 use std::path::Path;
 
 use super::{
-    ChannelReader, ChannelWriter, DEFAULT_CHUNK_BYTES, HIBERNATE_BUNDLE_MAGIC, MAX_MULTIPART_PARTS,
-    MAX_SINGLE_PART_PUT_BYTES, PRESIGNED_TRANSFER_TIMEOUT, RamBlobDownloadGrant, RamBlobError,
-    RamBlobHeader, RamBlobMultipartUploadGrant, RamBlobTransferStats, RamBlobUploadGrant,
-    decrypt_ram_stream, encrypt_ram_stream, encrypted_stream_len, validate_presigned_url,
+    ChannelReader, DEFAULT_CHUNK_BYTES, HIBERNATE_BUNDLE_MAGIC, HIBERNATE_BUNDLE_MAGIC_V2,
+    MAX_MULTIPART_PARTS, MAX_SINGLE_PART_PUT_BYTES, PRESIGNED_TRANSFER_TIMEOUT,
+    RamBlobDownloadGrant, RamBlobError, RamBlobHeader, RamBlobMultipartUploadGrant,
+    RamBlobTransferStats, RamBlobUploadGrant, create_unlinked_ciphertext_spool, decrypt_ram_stream,
+    encrypt_ram_stream_v2, stream_file_body, validate_presigned_url,
 };
 use crate::pod_runtime::{hibernate, snapshot_checkpoint};
+
+/// Maximum logical byte length permitted for one sparse bundle entry (256 GiB).
+const MAX_SPARSE_ENTRY_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Maximum number of sparse extents permitted for one bundle entry.
+const MAX_SPARSE_EXTENTS: usize = 1_048_576;
 
 const BUNDLE_RECORD_ENTRY: &str = "hibernate/record.json";
 const BUNDLE_CONFIG_ENTRY: &str = "checkpoints/in/config.json";
@@ -81,42 +87,122 @@ fn bundle_entries(
     }
 }
 
+/// Enumerates allocated `(offset, len)` data extents of `file` using
+/// `SEEK_DATA`/`SEEK_HOLE` on Linux, falling back to a single dense extent when
+/// the underlying filesystem does not support sparse hole queries or has too
+/// many fragmented extents.
+#[cfg(target_os = "linux")]
+fn enumerate_file_extents(file: &std::fs::File, logical_len: u64) -> io::Result<Vec<(u64, u64)>> {
+    use std::os::fd::AsRawFd as _;
+
+    if logical_len == 0 {
+        return Ok(Vec::new());
+    }
+    let Ok(len_i64) = i64::try_from(logical_len) else {
+        return Ok(vec![(0, logical_len)]);
+    };
+    let fd = file.as_raw_fd();
+    let mut extents = Vec::new();
+    let mut pos: i64 = 0;
+    while pos < len_i64 {
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`,
+        // and `lseek` with `SEEK_DATA` only queries file extent metadata.
+        let data_start = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENXIO) => break,
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE) => {
+                    return Ok(vec![(0, logical_len)]);
+                }
+                _ => return Err(err),
+            }
+        }
+        if data_start >= len_i64 {
+            break;
+        }
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+        let hole_start = unsafe { libc::lseek(fd, data_start, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENXIO) => len_i64,
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE) => {
+                    return Ok(vec![(0, logical_len)]);
+                }
+                _ => return Err(err),
+            }
+        } else {
+            hole_start.min(len_i64)
+        };
+        if data_end > data_start {
+            extents.push((data_start as u64, (data_end - data_start) as u64));
+            if extents.len() > MAX_SPARSE_EXTENTS {
+                return Ok(vec![(0, logical_len)]);
+            }
+        }
+        pos = data_end.max(data_start.saturating_add(1));
+    }
+    // SAFETY: `fd` is a valid open file descriptor borrowed from `file`.
+    let _ = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    Ok(extents)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enumerate_file_extents(_file: &std::fs::File, logical_len: u64) -> io::Result<Vec<(u64, u64)>> {
+    Ok(if logical_len == 0 {
+        Vec::new()
+    } else {
+        vec![(0, logical_len)]
+    })
+}
+
+struct BundleEntryReader {
+    prefix: std::io::Cursor<Vec<u8>>,
+    file: std::fs::File,
+    extents: std::collections::VecDeque<(u64, u64)>,
+    current_extent_header: std::io::Cursor<[u8; 16]>,
+    current_extent_remaining: u64,
+}
+
 struct BundleReader {
     header: std::io::Cursor<Vec<u8>>,
-    entries: std::collections::VecDeque<(Vec<u8>, std::fs::File, u64)>,
-    current: Option<(std::io::Cursor<Vec<u8>>, std::fs::File, u64)>,
-    total_len: u64,
+    entries: std::collections::VecDeque<BundleEntryReader>,
+    current: Option<BundleEntryReader>,
 }
 
 impl BundleReader {
     fn open(engine_root: &Path, kind: BundleKind) -> io::Result<Self> {
         let mut entries = std::collections::VecDeque::new();
-        let mut total_len: u64 = 12;
         for (name, path, _) in bundle_entries(engine_root, kind) {
             let file = std::fs::File::open(&path)?;
-            let len = file.metadata()?.len();
-            let mut prefix = Vec::with_capacity(2 + name.len() + 8);
+            let logical_len = file.metadata()?.len();
+            let extents = enumerate_file_extents(&file, logical_len)?;
+            let extent_count = u32::try_from(extents.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many extents"))?;
+            let mut prefix = Vec::with_capacity(2 + name.len() + 8 + 4);
             prefix.extend_from_slice(&(name.len() as u16).to_be_bytes());
             prefix.extend_from_slice(name.as_bytes());
-            prefix.extend_from_slice(&len.to_be_bytes());
-            total_len = total_len
-                .saturating_add(prefix.len() as u64)
-                .saturating_add(len);
-            entries.push_back((prefix, file, len));
+            prefix.extend_from_slice(&logical_len.to_be_bytes());
+            prefix.extend_from_slice(&extent_count.to_be_bytes());
+            let mut empty_extent_hdr = std::io::Cursor::new([0u8; 16]);
+            empty_extent_hdr.set_position(16);
+            entries.push_back(BundleEntryReader {
+                prefix: std::io::Cursor::new(prefix),
+                file,
+                extents: extents.into(),
+                current_extent_header: empty_extent_hdr,
+                current_extent_remaining: 0,
+            });
         }
         let mut header = Vec::with_capacity(12);
-        header.extend_from_slice(&HIBERNATE_BUNDLE_MAGIC);
+        header.extend_from_slice(&HIBERNATE_BUNDLE_MAGIC_V2);
         header.extend_from_slice(&(entries.len() as u32).to_be_bytes());
         Ok(Self {
             header: std::io::Cursor::new(header),
             entries,
             current: None,
-            total_len,
         })
-    }
-
-    fn total_len(&self) -> u64 {
-        self.total_len
     }
 }
 
@@ -131,29 +217,43 @@ impl Read for BundleReader {
         }
         loop {
             if self.current.is_none() {
-                let Some((prefix, file, len)) = self.entries.pop_front() else {
+                let Some(next_entry) = self.entries.pop_front() else {
                     return Ok(0);
                 };
-                self.current = Some((std::io::Cursor::new(prefix), file, len));
+                self.current = Some(next_entry);
             }
-            let (prefix, file, remaining) = self.current.as_mut().unwrap();
-            let pn = prefix.read(buf)?;
+            let entry = self.current.as_mut().unwrap();
+            let pn = entry.prefix.read(buf)?;
             if pn > 0 {
                 return Ok(pn);
             }
-            if *remaining == 0 {
-                self.current = None;
+            let hn = entry.current_extent_header.read(buf)?;
+            if hn > 0 {
+                return Ok(hn);
+            }
+            if entry.current_extent_remaining == 0 {
+                let Some((offset, len)) = entry.extents.pop_front() else {
+                    self.current = None;
+                    continue;
+                };
+                entry.file.seek(io::SeekFrom::Start(offset))?;
+                let mut hdr = [0u8; 16];
+                hdr[..8].copy_from_slice(&offset.to_be_bytes());
+                hdr[8..16].copy_from_slice(&len.to_be_bytes());
+                entry.current_extent_header = std::io::Cursor::new(hdr);
+                entry.current_extent_remaining = len;
                 continue;
             }
-            let max_read = usize::try_from((*remaining).min(buf.len() as u64)).unwrap_or(buf.len());
-            let fn_read = file.read(&mut buf[..max_read])?;
+            let max_read = usize::try_from(entry.current_extent_remaining.min(buf.len() as u64))
+                .unwrap_or(buf.len());
+            let fn_read = entry.file.read(&mut buf[..max_read])?;
             if fn_read == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "hibernate bundle source file truncated during upload",
                 ));
             }
-            *remaining -= fn_read as u64;
+            entry.current_extent_remaining -= fn_read as u64;
             return Ok(fn_read);
         }
     }
@@ -190,51 +290,48 @@ async fn upload_bundle(
     }
     validate_presigned_url(&grant.presigned_put_url)?;
     let src = BundleReader::open(engine_root, kind)?;
-    let expected_ciphertext_bytes = encrypted_stream_len(
-        src.total_len(),
-        grant.wrapped_dek.len(),
-        DEFAULT_CHUNK_BYTES,
-    )?;
-    if expected_ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
-        return Err(RamBlobError::HttpTransfer(format!(
-            "encrypted RAM bundle ({expected_ciphertext_bytes} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required"
-        )));
-    }
+    let spool_dir = engine_root.to_owned();
     let dek_copy = grant.dek.clone();
     let wrapped_dek = grant.wrapped_dek.clone();
     let aad = grant.aad.clone();
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
-    let encrypt_task = tokio::task::spawn_blocking(move || {
+    let (spool, stats) = tokio::task::spawn_blocking(move || {
         let mut src = src;
-        let mut sink = ChannelWriter::new(tx);
-        encrypt_ram_stream(
+        let mut spool = create_unlinked_ciphertext_spool(&spool_dir)?;
+        let stats = encrypt_ram_stream_v2(
             &mut src,
-            &mut sink,
+            &mut spool,
             &dek_copy,
             &wrapped_dek,
             &aad,
             DEFAULT_CHUNK_BYTES,
-        )
-    });
+        )?;
+        spool.seek(io::SeekFrom::Start(0))?;
+        Ok::<(std::fs::File, RamBlobTransferStats), RamBlobError>((spool, stats))
+    })
+    .await
+    .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
+
+    if stats.ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "encrypted RAM bundle ({} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required",
+            stats.ciphertext_bytes
+        )));
+    }
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(PRESIGNED_TRANSFER_TIMEOUT)
         .build()
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     let resp = client
         .put(grant.presigned_put_url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .header(reqwest::header::CONTENT_LENGTH, expected_ciphertext_bytes)
-        .body(body)
+        .header(reqwest::header::CONTENT_LENGTH, stats.ciphertext_bytes)
+        .body(stream_file_body(spool))
         .send()
         .await
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let stats = encrypt_task
-        .await
-        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
     if !resp.status().is_success() {
         return Err(RamBlobError::HttpTransfer(format!(
             "presigned PUT failed with HTTP {}",
@@ -275,7 +372,7 @@ async fn upload_bundle_multipart(
     let encrypt_task = tokio::task::spawn_blocking(move || {
         let mut src = src;
         let mut sink = PartChannelWriter::new(tx, part_size);
-        let stats = encrypt_ram_stream(
+        let stats = encrypt_ram_stream_v2(
             &mut src,
             &mut sink,
             &dek_copy,
@@ -525,6 +622,12 @@ pub async fn download_hibernate_bundle(
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleFormatVersion {
+    V1Dense,
+    V2Sparse,
+}
+
 enum UnpackPhase {
     Header {
         buf: [u8; 12],
@@ -547,11 +650,33 @@ enum UnpackPhase {
         file: std::fs::File,
         remaining: u64,
     },
+    SparseExtentCount {
+        file: std::fs::File,
+        logical_len: u64,
+        buf: [u8; 4],
+        filled: usize,
+    },
+    SparseExtentHeader {
+        file: std::fs::File,
+        logical_len: u64,
+        extents_left: u32,
+        prev_end: u64,
+        buf: [u8; 16],
+        filled: usize,
+    },
+    SparseExtentBody {
+        file: std::fs::File,
+        logical_len: u64,
+        extents_left: u32,
+        prev_end: u64,
+        remaining: u64,
+    },
     Done,
 }
 
 struct StreamingBundleUnpacker {
     engine_root: std::path::PathBuf,
+    format: Option<BundleFormatVersion>,
     phase: UnpackPhase,
     entries_done: u32,
     kind: Option<BundleKind>,
@@ -564,6 +689,7 @@ impl StreamingBundleUnpacker {
     fn new(engine_root: std::path::PathBuf) -> Self {
         Self {
             engine_root,
+            format: None,
             phase: UnpackPhase::Header {
                 buf: [0u8; 12],
                 filled: 0,
@@ -676,7 +802,11 @@ impl Write for StreamingBundleUnpacker {
                     *filled += take;
                     input = &input[take..];
                     if *filled == buf.len() {
-                        if buf[..8] != HIBERNATE_BUNDLE_MAGIC {
+                        if buf[..8] == HIBERNATE_BUNDLE_MAGIC {
+                            self.format = Some(BundleFormatVersion::V1Dense);
+                        } else if buf[..8] == HIBERNATE_BUNDLE_MAGIC_V2 {
+                            self.format = Some(BundleFormatVersion::V2Sparse);
+                        } else {
                             return Err(self.fail(RamBlobError::InvalidHeader(
                                 "hibernate bundle magic mismatch",
                             )));
@@ -735,22 +865,43 @@ impl Write for StreamingBundleUnpacker {
                     *filled += take;
                     input = &input[take..];
                     if *filled == buf.len() {
-                        let remaining = u64::from_be_bytes(*buf);
+                        let logical_len = u64::from_be_bytes(*buf);
+                        if logical_len > MAX_SPARSE_ENTRY_BYTES {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "hibernate bundle entry size exceeds maximum",
+                            )));
+                        }
                         let entry_name = std::mem::take(name);
                         let file = self.open_entry(&entry_name)?;
-                        if remaining == 0 {
-                            file.sync_all()?;
-                            self.entries_done += 1;
-                            self.phase = if self.entries_done == 4 {
-                                UnpackPhase::Done
-                            } else {
-                                UnpackPhase::EntryNameLen {
-                                    buf: [0u8; 2],
+                        match self.format {
+                            Some(BundleFormatVersion::V2Sparse) => {
+                                file.set_len(logical_len)?;
+                                self.phase = UnpackPhase::SparseExtentCount {
+                                    file,
+                                    logical_len,
+                                    buf: [0u8; 4],
                                     filled: 0,
+                                };
+                            }
+                            _ => {
+                                if logical_len == 0 {
+                                    file.sync_all()?;
+                                    self.entries_done += 1;
+                                    self.phase = if self.entries_done == 4 {
+                                        UnpackPhase::Done
+                                    } else {
+                                        UnpackPhase::EntryNameLen {
+                                            buf: [0u8; 2],
+                                            filled: 0,
+                                        }
+                                    };
+                                } else {
+                                    self.phase = UnpackPhase::EntryBody {
+                                        file,
+                                        remaining: logical_len,
+                                    };
                                 }
-                            };
-                        } else {
-                            self.phase = UnpackPhase::EntryBody { file, remaining };
+                            }
                         }
                     }
                 }
@@ -771,6 +922,143 @@ impl Write for StreamingBundleUnpacker {
                                 filled: 0,
                             }
                         };
+                    }
+                }
+                UnpackPhase::SparseExtentCount {
+                    file,
+                    logical_len,
+                    buf,
+                    filled,
+                } => {
+                    let take = input.len().min(buf.len() - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == buf.len() {
+                        let extent_count = u32::from_be_bytes(*buf);
+                        if extent_count as usize > MAX_SPARSE_EXTENTS {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "hibernate bundle sparse extent count exceeds maximum",
+                            )));
+                        }
+                        let logical_len = *logical_len;
+                        if extent_count == 0 {
+                            file.sync_all()?;
+                            self.entries_done += 1;
+                            self.phase = if self.entries_done == 4 {
+                                UnpackPhase::Done
+                            } else {
+                                UnpackPhase::EntryNameLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                }
+                            };
+                        } else {
+                            let UnpackPhase::SparseExtentCount { file, .. } =
+                                std::mem::replace(&mut self.phase, UnpackPhase::Done)
+                            else {
+                                unreachable!();
+                            };
+                            self.phase = UnpackPhase::SparseExtentHeader {
+                                file,
+                                logical_len,
+                                extents_left: extent_count,
+                                prev_end: 0,
+                                buf: [0u8; 16],
+                                filled: 0,
+                            };
+                        }
+                    }
+                }
+                UnpackPhase::SparseExtentHeader {
+                    file,
+                    logical_len,
+                    extents_left,
+                    prev_end,
+                    buf,
+                    filled,
+                } => {
+                    let take = input.len().min(buf.len() - *filled);
+                    buf[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == buf.len() {
+                        let offset = u64::from_be_bytes([
+                            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                        ]);
+                        let data_len = u64::from_be_bytes([
+                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                        ]);
+                        let logical_len = *logical_len;
+                        let extents_left = *extents_left;
+                        let prev_end = *prev_end;
+                        let Some(end) = offset.checked_add(data_len) else {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "hibernate bundle sparse extent overflow",
+                            )));
+                        };
+                        if data_len == 0 || offset < prev_end || end > logical_len {
+                            return Err(self.fail(RamBlobError::InvalidHeader(
+                                "hibernate bundle sparse extent out of bounds",
+                            )));
+                        }
+                        file.seek(io::SeekFrom::Start(offset))?;
+                        let UnpackPhase::SparseExtentHeader { file, .. } =
+                            std::mem::replace(&mut self.phase, UnpackPhase::Done)
+                        else {
+                            unreachable!();
+                        };
+                        self.phase = UnpackPhase::SparseExtentBody {
+                            file,
+                            logical_len,
+                            extents_left,
+                            prev_end: end,
+                            remaining: data_len,
+                        };
+                    }
+                }
+                UnpackPhase::SparseExtentBody {
+                    file,
+                    logical_len,
+                    extents_left,
+                    prev_end,
+                    remaining,
+                } => {
+                    let take = usize::try_from((*remaining).min(input.len() as u64))
+                        .unwrap_or(input.len());
+                    file.write_all(&input[..take])?;
+                    *remaining -= take as u64;
+                    input = &input[take..];
+                    if *remaining == 0 {
+                        let next_left = *extents_left - 1;
+                        let logical_len = *logical_len;
+                        let prev_end = *prev_end;
+                        if next_left == 0 {
+                            file.sync_all()?;
+                            self.entries_done += 1;
+                            self.phase = if self.entries_done == 4 {
+                                UnpackPhase::Done
+                            } else {
+                                UnpackPhase::EntryNameLen {
+                                    buf: [0u8; 2],
+                                    filled: 0,
+                                }
+                            };
+                        } else {
+                            let UnpackPhase::SparseExtentBody { file, .. } =
+                                std::mem::replace(&mut self.phase, UnpackPhase::Done)
+                            else {
+                                unreachable!();
+                            };
+                            self.phase = UnpackPhase::SparseExtentHeader {
+                                file,
+                                logical_len,
+                                extents_left: next_left,
+                                prev_end,
+                                buf: [0u8; 16],
+                                filled: 0,
+                            };
+                        }
                     }
                 }
                 UnpackPhase::Done => {

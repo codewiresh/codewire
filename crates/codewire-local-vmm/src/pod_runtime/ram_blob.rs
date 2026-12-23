@@ -24,10 +24,14 @@ use serde::Deserialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Fixed 8-byte binary header magic for encrypted Codewire RAM blobs.
+/// Fixed 8-byte binary header magic for legacy uncompressed encrypted Codewire RAM blobs.
 pub const RAM_BLOB_MAGIC: [u8; 8] = *b"CWRAM01\0";
+/// Fixed 8-byte binary header magic for zstd-1 compressed encrypted Codewire RAM blobs.
+pub const RAM_BLOB_MAGIC_V2: [u8; 8] = *b"CWRAM02\0";
 /// Inner archive magic packing `record.json` + VMM checkpoint files (`CWBNDL1\0`).
 pub const HIBERNATE_BUNDLE_MAGIC: [u8; 8] = *b"CWBNDL1\0";
+/// Inner archive magic packing sparse-extent `record.json` + VMM checkpoint files (`CWBNDL2\0`).
+pub const HIBERNATE_BUNDLE_MAGIC_V2: [u8; 8] = *b"CWBNDL2\0";
 /// Host-only one-shot upload grant filename placed under `run_directory` before
 /// SIGTERM hibernating a raw Block PVC Pod (#8023, Guardrail #4).
 pub const RAM_BLOB_UPLOAD_GRANT_FILE_NAME: &str = "ram-blob-upload.json";
@@ -69,7 +73,19 @@ pub const MAX_MULTIPART_PARTS: usize = 10_000;
 
 const CHUNK_FLAG_NON_FINAL: u8 = 0x00;
 const CHUNK_FLAG_FINAL: u8 = 0x01;
+const CHUNK_CODEC_RAW: u8 = 0x00;
+const CHUNK_CODEC_ZSTD: u8 = 0x01;
 const AAD_DOMAIN_PREFIX: &[u8] = b"cwram-v1\0";
+const AAD_DOMAIN_PREFIX_V2: &[u8] = b"cwram-v2\0";
+
+/// Binary framing version for encrypted Codewire RAM blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamBlobFormatVersion {
+    /// Legacy uncompressed chunked AES-256-GCM (`CWRAM01\0`).
+    V1,
+    /// Per-chunk zstd-1 compressed + chunked AES-256-GCM (`CWRAM02\0`).
+    V2,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RamBlobError {
@@ -89,6 +105,10 @@ pub enum RamBlobError {
     EncryptFailed,
     #[error("RAM blob AEAD authentication failed at chunk {chunk_index}")]
     AuthenticationFailed { chunk_index: u32 },
+    #[error("RAM blob decompression failed at chunk {chunk_index}")]
+    DecompressionFailed { chunk_index: u32 },
+    #[error("RAM blob decompressed chunk {chunk_index} exceeded chunk_size limit")]
+    DecompressionLimitExceeded { chunk_index: u32 },
     #[error("RAM blob stream was truncated before final chunk")]
     TruncatedStream,
     #[error("RAM blob stream contains unexpected trailing bytes after final chunk")]
@@ -141,14 +161,29 @@ impl RamBlobAadBinding {
         })
     }
 
-    /// Canonical length-prefixed binary AAD for one chunk.
+    /// Canonical length-prefixed binary AAD for one `CWRAM01\0` chunk.
     pub fn encode_chunk_aad(&self, chunk_index: u32, is_final: bool) -> Vec<u8> {
+        self.encode_chunk_aad_for_version(RamBlobFormatVersion::V1, chunk_index, is_final)
+    }
+
+    /// Canonical length-prefixed binary AAD for one chunk bound to `version`,
+    /// preventing unencrypted header magic downgrade between `CWRAM01\0` and `CWRAM02\0`.
+    pub fn encode_chunk_aad_for_version(
+        &self,
+        version: RamBlobFormatVersion,
+        chunk_index: u32,
+        is_final: bool,
+    ) -> Vec<u8> {
+        let domain_prefix = match version {
+            RamBlobFormatVersion::V1 => AAD_DOMAIN_PREFIX,
+            RamBlobFormatVersion::V2 => AAD_DOMAIN_PREFIX_V2,
+        };
         let org_bytes = self.org_id.as_bytes();
         let env_bytes = self.env_id.as_bytes();
         let mut out = Vec::with_capacity(
-            AAD_DOMAIN_PREFIX.len() + 4 + org_bytes.len() + 4 + env_bytes.len() + 16 + 8 + 4 + 1,
+            domain_prefix.len() + 4 + org_bytes.len() + 4 + env_bytes.len() + 16 + 8 + 4 + 1,
         );
-        out.extend_from_slice(AAD_DOMAIN_PREFIX);
+        out.extend_from_slice(domain_prefix);
         let org_len = u32::try_from(org_bytes.len()).unwrap_or(u32::MAX);
         let env_len = u32::try_from(env_bytes.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&org_len.to_le_bytes());
@@ -200,6 +235,7 @@ fn validate_binding_id(value: &str, err: &'static str) -> Result<(), RamBlobErro
 /// Transit-wrapped DEK ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RamBlobHeader {
+    pub format_version: RamBlobFormatVersion,
     pub chunk_size: u32,
     pub base_nonce: [u8; BASE_NONCE_BYTES],
     pub wrapped_dek: String,
@@ -212,15 +248,16 @@ impl RamBlobHeader {
         let dek_bytes = self.wrapped_dek.as_bytes();
         let dek_len = u16::try_from(dek_bytes.len())
             .map_err(|_| RamBlobError::InvalidWrappedDek("wrapped DEK exceeds u16 length"))?;
-        writer.write_all(&RAM_BLOB_MAGIC)?;
+        let magic = match self.format_version {
+            RamBlobFormatVersion::V1 => &RAM_BLOB_MAGIC,
+            RamBlobFormatVersion::V2 => &RAM_BLOB_MAGIC_V2,
+        };
+        writer.write_all(magic)?;
         writer.write_all(&self.chunk_size.to_le_bytes())?;
         writer.write_all(&self.base_nonce)?;
         writer.write_all(&dek_len.to_le_bytes())?;
         writer.write_all(dek_bytes)?;
-        Ok(
-            u64::try_from(RAM_BLOB_MAGIC.len() + 4 + BASE_NONCE_BYTES + 2 + dek_bytes.len())
-                .unwrap_or(0),
-        )
+        Ok(u64::try_from(magic.len() + 4 + BASE_NONCE_BYTES + 2 + dek_bytes.len()).unwrap_or(0))
     }
 
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, RamBlobError> {
@@ -228,9 +265,13 @@ impl RamBlobHeader {
         reader
             .read_exact(&mut fixed)
             .map_err(|_| RamBlobError::InvalidHeader("truncated header"))?;
-        if fixed[..8] != RAM_BLOB_MAGIC {
+        let format_version = if fixed[..8] == RAM_BLOB_MAGIC {
+            RamBlobFormatVersion::V1
+        } else if fixed[..8] == RAM_BLOB_MAGIC_V2 {
+            RamBlobFormatVersion::V2
+        } else {
             return Err(RamBlobError::InvalidHeader("magic mismatch"));
-        }
+        };
         let chunk_size = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
         validate_chunk_size(chunk_size)?;
         let mut base_nonce = [0_u8; BASE_NONCE_BYTES];
@@ -249,6 +290,7 @@ impl RamBlobHeader {
             .map_err(|_| RamBlobError::InvalidHeader("wrapped DEK is not UTF-8"))?;
         validate_wrapped_dek(&wrapped_dek)?;
         Ok(Self {
+            format_version,
             chunk_size,
             base_nonce,
             wrapped_dek,
@@ -303,8 +345,8 @@ pub fn generate_ephemeral_dek() -> Zeroizing<[u8; AES_256_KEY_BYTES]> {
     dek
 }
 
-/// Encrypts `reader` into `writer` using streaming chunked AES-256-GCM bound
-/// to `aad`, never holding more than one chunk in memory.
+/// Encrypts `reader` into `writer` using legacy uncompressed `CWRAM01\0`
+/// streaming chunked AES-256-GCM bound to `aad`.
 pub fn encrypt_ram_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -313,11 +355,54 @@ pub fn encrypt_ram_stream<R: Read, W: Write>(
     aad: &RamBlobAadBinding,
     chunk_size: u32,
 ) -> Result<RamBlobTransferStats, RamBlobError> {
+    encrypt_ram_stream_versioned(
+        reader,
+        writer,
+        dek,
+        wrapped_dek,
+        aad,
+        chunk_size,
+        RamBlobFormatVersion::V1,
+    )
+}
+
+/// Encrypts `reader` into `writer` using `CWRAM02\0` per-chunk zstd-1
+/// compression + streaming chunked AES-256-GCM bound to `aad`, never holding
+/// more than a fixed number of chunks in memory.
+pub fn encrypt_ram_stream_v2<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    dek: &[u8; AES_256_KEY_BYTES],
+    wrapped_dek: &str,
+    aad: &RamBlobAadBinding,
+    chunk_size: u32,
+) -> Result<RamBlobTransferStats, RamBlobError> {
+    encrypt_ram_stream_versioned(
+        reader,
+        writer,
+        dek,
+        wrapped_dek,
+        aad,
+        chunk_size,
+        RamBlobFormatVersion::V2,
+    )
+}
+
+fn encrypt_ram_stream_versioned<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    dek: &[u8; AES_256_KEY_BYTES],
+    wrapped_dek: &str,
+    aad: &RamBlobAadBinding,
+    chunk_size: u32,
+    version: RamBlobFormatVersion,
+) -> Result<RamBlobTransferStats, RamBlobError> {
     validate_chunk_size(chunk_size)?;
     validate_wrapped_dek(wrapped_dek)?;
     let mut base_nonce = [0_u8; BASE_NONCE_BYTES];
     rand::rngs::OsRng.fill_bytes(&mut base_nonce);
     let header = RamBlobHeader {
+        format_version: version,
         chunk_size,
         base_nonce,
         wrapped_dek: wrapped_dek.to_owned(),
@@ -328,6 +413,8 @@ pub fn encrypt_ram_stream<R: Read, W: Write>(
         usize::try_from(chunk_size).map_err(|_| RamBlobError::InvalidChunkSize(chunk_size))?;
     let mut current = vec![0_u8; chunk_cap];
     let mut next = vec![0_u8; chunk_cap];
+    let mut zstd_buf = Vec::new();
+    let mut framed_payload = Vec::new();
 
     let mut current_len = read_chunk(reader, &mut current)?;
     let mut plaintext_bytes: u64 = 0;
@@ -342,12 +429,37 @@ pub fn encrypt_ram_stream<R: Read, W: Write>(
         let is_final = next_len == 0;
         let nonce_bytes = chunk_nonce(&base_nonce, chunk_index);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let chunk_aad = aad.encode_chunk_aad(chunk_index, is_final);
+        let chunk_aad = aad.encode_chunk_aad_for_version(version, chunk_index, is_final);
+        let raw_chunk = &current[..current_len];
+        let payload_bytes: &[u8] = match version {
+            RamBlobFormatVersion::V1 => raw_chunk,
+            RamBlobFormatVersion::V2 => {
+                framed_payload.clear();
+                if !raw_chunk.is_empty() {
+                    zstd_buf.clear();
+                    ruzstd::encoding::compress(
+                        raw_chunk,
+                        &mut zstd_buf,
+                        ruzstd::encoding::CompressionLevel::Fastest,
+                    );
+                    if zstd_buf.len() < raw_chunk.len() {
+                        framed_payload.push(CHUNK_CODEC_ZSTD);
+                        framed_payload.extend_from_slice(&zstd_buf);
+                    } else {
+                        framed_payload.push(CHUNK_CODEC_RAW);
+                        framed_payload.extend_from_slice(raw_chunk);
+                    }
+                } else {
+                    framed_payload.push(CHUNK_CODEC_RAW);
+                }
+                &framed_payload
+            }
+        };
         let ciphertext = cipher
             .encrypt(
                 nonce,
                 Payload {
-                    msg: &current[..current_len],
+                    msg: payload_bytes,
                     aad: &chunk_aad,
                 },
             )
@@ -383,9 +495,10 @@ pub fn encrypt_ram_stream<R: Read, W: Write>(
     })
 }
 
-/// Decrypts and authenticates a streaming chunked AES-256-GCM RAM blob from
-/// `reader` into `writer`, failing closed on any tamper, AAD mismatch,
-/// truncation, or trailing bytes.
+/// Decrypts and authenticates a streaming chunked AES-256-GCM RAM blob
+/// (`CWRAM01\0` or `CWRAM02\0`) from `reader` into `writer`, failing closed on
+/// any tamper, AAD mismatch, decompression overflow, truncation, or trailing
+/// bytes.
 pub fn decrypt_ram_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -395,14 +508,27 @@ pub fn decrypt_ram_stream<R: Read, W: Write>(
     let header = RamBlobHeader::read_from(reader)?;
     let cipher = Aes256Gcm::new_from_slice(dek)
         .map_err(|_| RamBlobError::AuthenticationFailed { chunk_index: 0 })?;
-    let max_ct_len = header
-        .chunk_size
-        .checked_add(AEAD_TAG_BYTES as u32)
-        .ok_or(RamBlobError::InvalidChunkSize(header.chunk_size))?;
+    let (min_ct_len, max_ct_len) = match header.format_version {
+        RamBlobFormatVersion::V1 => (
+            AEAD_TAG_BYTES as u32,
+            header
+                .chunk_size
+                .checked_add(AEAD_TAG_BYTES as u32)
+                .ok_or(RamBlobError::InvalidChunkSize(header.chunk_size))?,
+        ),
+        RamBlobFormatVersion::V2 => (
+            1_u32 + AEAD_TAG_BYTES as u32,
+            header
+                .chunk_size
+                .checked_add(1 + AEAD_TAG_BYTES as u32)
+                .ok_or(RamBlobError::InvalidChunkSize(header.chunk_size))?,
+        ),
+    };
     let mut header_bytes =
         (RAM_BLOB_MAGIC.len() + 4 + BASE_NONCE_BYTES + 2 + header.wrapped_dek.len()) as u64;
     let mut plaintext_bytes: u64 = 0;
     let mut chunk_index: u32 = 0;
+    let mut decompressed = Vec::new();
 
     loop {
         let mut frame = [0_u8; 5];
@@ -417,7 +543,7 @@ pub fn decrypt_ram_stream<R: Read, W: Write>(
             _ => return Err(RamBlobError::InvalidHeader("unknown chunk flag")),
         };
         let ct_len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
-        if ct_len < AEAD_TAG_BYTES as u32 || ct_len > max_ct_len {
+        if ct_len < min_ct_len || ct_len > max_ct_len {
             return Err(RamBlobError::InvalidHeader(
                 "chunk ciphertext length out of range",
             ));
@@ -428,8 +554,9 @@ pub fn decrypt_ram_stream<R: Read, W: Write>(
             .map_err(|_| RamBlobError::TruncatedStream)?;
         let nonce_bytes = chunk_nonce(&header.base_nonce, chunk_index);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let chunk_aad = aad.encode_chunk_aad(chunk_index, is_final);
-        let plaintext = cipher
+        let chunk_aad =
+            aad.encode_chunk_aad_for_version(header.format_version, chunk_index, is_final);
+        let decrypted = cipher
             .decrypt(
                 nonce,
                 Payload {
@@ -438,8 +565,38 @@ pub fn decrypt_ram_stream<R: Read, W: Write>(
                 },
             )
             .map_err(|_| RamBlobError::AuthenticationFailed { chunk_index })?;
-        writer.write_all(&plaintext)?;
-        plaintext_bytes = plaintext_bytes.saturating_add(plaintext.len() as u64);
+        let chunk_plain: &[u8] = match header.format_version {
+            RamBlobFormatVersion::V1 => &decrypted,
+            RamBlobFormatVersion::V2 => {
+                let (&codec, body) = decrypted
+                    .split_first()
+                    .ok_or(RamBlobError::InvalidHeader("empty v2 chunk payload"))?;
+                match codec {
+                    CHUNK_CODEC_RAW => body,
+                    CHUNK_CODEC_ZSTD => {
+                        decompressed.clear();
+                        let decoder = ruzstd::decoding::StreamingDecoder::new(body)
+                            .map_err(|_| RamBlobError::DecompressionFailed { chunk_index })?;
+                        let limit = u64::from(header.chunk_size).saturating_add(1);
+                        decoder
+                            .take(limit)
+                            .read_to_end(&mut decompressed)
+                            .map_err(|_| RamBlobError::DecompressionFailed { chunk_index })?;
+                        if decompressed.len() > header.chunk_size as usize {
+                            return Err(RamBlobError::DecompressionLimitExceeded { chunk_index });
+                        }
+                        &decompressed
+                    }
+                    _ => {
+                        return Err(RamBlobError::InvalidHeader(
+                            "unknown chunk compression codec",
+                        ));
+                    }
+                }
+            }
+        };
+        writer.write_all(chunk_plain)?;
+        plaintext_bytes = plaintext_bytes.saturating_add(chunk_plain.len() as u64);
         header_bytes = header_bytes
             .saturating_add(5)
             .saturating_add(ciphertext.len() as u64);
@@ -487,9 +644,62 @@ pub fn validate_presigned_url(url: &url::Url) -> Result<(), RamBlobError> {
     }
 }
 
-/// Encrypts `plaintext_path` chunk-by-chunk and streams ciphertext to the
-/// single-object presigned `PUT` URL with redirects disabled, keeping memory
-/// usage bounded to a small fixed number of chunks regardless of VM RAM size.
+/// Opens an anonymous (unlinked) mode-`0600` ciphertext spool file in `dir`
+/// so single-part `PUT` uploads can send an exact `Content-Length` after
+/// zstd-1 compression without buffering gigabytes in RAM or leaving files on
+/// disk if the process exits unexpectedly.
+pub(super) fn create_unlinked_ciphertext_spool(dir: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut nonce = [0_u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let suffix = u64::from_le_bytes(nonce);
+    let path = dir.join(format!(
+        ".cwram-upload-{}-{suffix:016x}.tmp",
+        std::process::id()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    // Unlink immediately so the kernel reclaims the inode on drop or SIGKILL.
+    let _ = std::fs::remove_file(&path);
+    Ok(file)
+}
+
+/// Streams an already-positioned `std::fs::File` into a `reqwest::Body` in
+/// fixed 64 KiB chunks.
+pub(super) fn stream_file_body(mut file: std::fs::File) -> reqwest::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(bytes::Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// Compresses (`zstd-1`) and encrypts `plaintext_path` chunk-by-chunk as
+/// `CWRAM02\0` and streams the ciphertext to the single-object presigned `PUT`
+/// URL with an exact `Content-Length` and redirects disabled.
 pub async fn upload_encrypted_ram_file(
     presigned_put_url: &url::Url,
     plaintext_path: &Path,
@@ -497,51 +707,55 @@ pub async fn upload_encrypted_ram_file(
     wrapped_dek: &str,
     aad: &RamBlobAadBinding,
 ) -> Result<RamBlobTransferStats, RamBlobError> {
+    use std::io::Seek as _;
+
     validate_presigned_url(presigned_put_url)?;
-    let plaintext_len = std::fs::metadata(plaintext_path)?.len();
-    let expected_ciphertext_bytes =
-        encrypted_stream_len(plaintext_len, wrapped_dek.len(), DEFAULT_CHUNK_BYTES)?;
-    if expected_ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
-        return Err(RamBlobError::HttpTransfer(format!(
-            "encrypted RAM blob ({expected_ciphertext_bytes} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required"
-        )));
-    }
     let plaintext_path = plaintext_path.to_owned();
+    let spool_dir = plaintext_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
     let dek_copy = dek.clone();
     let wrapped_dek = wrapped_dek.to_owned();
     let aad = aad.clone();
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
-    let encrypt_task = tokio::task::spawn_blocking(move || {
+    let (spool, stats) = tokio::task::spawn_blocking(move || {
         let mut src = std::fs::File::open(&plaintext_path)?;
-        let mut sink = ChannelWriter::new(tx);
-        encrypt_ram_stream(
+        let mut spool = create_unlinked_ciphertext_spool(&spool_dir)?;
+        let stats = encrypt_ram_stream_v2(
             &mut src,
-            &mut sink,
+            &mut spool,
             &dek_copy,
             &wrapped_dek,
             &aad,
             DEFAULT_CHUNK_BYTES,
-        )
-    });
+        )?;
+        spool.seek(io::SeekFrom::Start(0))?;
+        Ok::<(std::fs::File, RamBlobTransferStats), RamBlobError>((spool, stats))
+    })
+    .await
+    .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
+
+    if stats.ciphertext_bytes > MAX_SINGLE_PART_PUT_BYTES {
+        return Err(RamBlobError::HttpTransfer(format!(
+            "encrypted RAM blob ({} bytes) exceeds 5 GiB single-part PUT limit; multipart upload grant required",
+            stats.ciphertext_bytes
+        )));
+    }
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(PRESIGNED_TRANSFER_TIMEOUT)
         .build()
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     let resp = client
         .put(presigned_put_url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .header(reqwest::header::CONTENT_LENGTH, expected_ciphertext_bytes)
-        .body(body)
+        .header(reqwest::header::CONTENT_LENGTH, stats.ciphertext_bytes)
+        .body(stream_file_body(spool))
         .send()
         .await
         .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))?;
-    let stats = encrypt_task
-        .await
-        .map_err(|e| RamBlobError::HttpTransfer(e.to_string()))??;
     if !resp.status().is_success() {
         return Err(RamBlobError::HttpTransfer(format!(
             "presigned PUT failed with HTTP {}",
@@ -937,32 +1151,6 @@ impl RamBlobDownloadGrant {
 
 mod bundle;
 pub use bundle::{download_hibernate_bundle, upload_hibernate_bundle, upload_snapshot_bundle};
-
-struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, io::Error>>,
-}
-
-impl ChannelWriter {
-    fn new(tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, io::Error>>) -> Self {
-        Self { tx }
-    }
-}
-
-impl Write for ChannelWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.tx
-            .blocking_send(Ok(bytes::Bytes::copy_from_slice(buf)))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "upload stream closed"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 struct ChannelReader {
     rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, io::Error>>,
@@ -1728,7 +1916,17 @@ mod tests {
         .unwrap();
         std::fs::write(ckpt_in.join("config.json"), b"{\"vcpus\":2}").unwrap();
         std::fs::write(ckpt_in.join("state.json"), b"{\"state\":\"mp\"}").unwrap();
-        std::fs::write(ckpt_in.join("memory-ranges"), vec![0x9e_u8; 5000]).unwrap();
+        // Use incompressible pseudo-random bytes so CWRAM02 stays > 4 KiB and
+        // exercises >= 3 multipart parts at part_size_bytes = 2048.
+        let mut memory_bytes = vec![0u8; 5000];
+        let mut lcg: u64 = 0x5eed_cafe_1234_5678;
+        for b in &mut memory_bytes {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *b = (lcg >> 33) as u8;
+        }
+        std::fs::write(ckpt_in.join("memory-ranges"), &memory_bytes).unwrap();
 
         let dek = generate_ephemeral_dek();
         let aad = sample_aad();
@@ -1801,7 +1999,7 @@ mod tests {
                     .join("memory-ranges")
             )
             .unwrap(),
-            vec![0x9e_u8; 5000]
+            memory_bytes
         );
     }
 
@@ -1844,5 +2042,409 @@ mod tests {
         std::os::unix::fs::symlink(&decoy, &target).unwrap();
         assert!(stage_upload_grant_from_reader(valid_json.as_bytes(), &target).is_err());
         assert_eq!(std::fs::read(&decoy).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cwram02_round_trips_and_compresses_compressible_payloads() {
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let wrapped = "vault:v1:dGVzdC13cmFwcGVkLWRlaw==";
+
+        // 1. Edge sizes including empty, single-chunk, and multi-chunk.
+        for payload_len in [0_usize, 1, 4095, 4096, 4097, 20_000] {
+            let plaintext: Vec<u8> = (0..payload_len).map(|i| (i % 19) as u8).collect();
+            let mut encrypted = Vec::new();
+            let enc_stats = encrypt_ram_stream_v2(
+                &mut io::Cursor::new(&plaintext),
+                &mut encrypted,
+                &dek,
+                wrapped,
+                &aad,
+                MIN_CHUNK_BYTES,
+            )
+            .expect("encrypt v2");
+            assert_eq!(&encrypted[..8], &RAM_BLOB_MAGIC_V2);
+            assert_eq!(enc_stats.plaintext_bytes, payload_len as u64);
+            assert_eq!(enc_stats.ciphertext_bytes, encrypted.len() as u64);
+
+            let mut decrypted = Vec::new();
+            let (header, dec_stats) =
+                decrypt_ram_stream(&mut io::Cursor::new(&encrypted), &mut decrypted, &dek, &aad)
+                    .expect("decrypt v2");
+            assert_eq!(header.format_version, RamBlobFormatVersion::V2);
+            assert_eq!(header.wrapped_dek, wrapped);
+            assert_eq!(dec_stats, enc_stats);
+            assert_eq!(decrypted, plaintext);
+        }
+
+        // 2. Highly compressible guest-RAM-like payload shrinks >50%.
+        let mut compressible = vec![0u8; 2 * 1024 * 1024];
+        for (idx, chunk) in compressible
+            .as_chunks_mut::<4096>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            if idx % 4 == 0 {
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    *b = ((idx + j) % 16) as u8;
+                }
+            }
+        }
+        let mut encrypted = Vec::new();
+        let stats = encrypt_ram_stream_v2(
+            &mut io::Cursor::new(&compressible),
+            &mut encrypted,
+            &dek,
+            wrapped,
+            &aad,
+            DEFAULT_CHUNK_BYTES,
+        )
+        .expect("encrypt compressible");
+        assert!(
+            stats.ciphertext_bytes * 2 < compressible.len() as u64,
+            "expected >50% compression, got {} bytes from {}",
+            stats.ciphertext_bytes,
+            compressible.len()
+        );
+        let mut decrypted = Vec::new();
+        decrypt_ram_stream(&mut io::Cursor::new(&encrypted), &mut decrypted, &dek, &aad)
+            .expect("decrypt compressible");
+        assert_eq!(decrypted, compressible);
+
+        // 3. Incompressible payload falls back to raw codec cleanly without failing.
+        let mut random_data = vec![0u8; 10_000];
+        let mut lcg: u64 = 0x1234_5678_9abc_def0;
+        for b in &mut random_data {
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *b = (lcg >> 33) as u8;
+        }
+        let mut encrypted_rand = Vec::new();
+        encrypt_ram_stream_v2(
+            &mut io::Cursor::new(&random_data),
+            &mut encrypted_rand,
+            &dek,
+            wrapped,
+            &aad,
+            MIN_CHUNK_BYTES,
+        )
+        .expect("encrypt incompressible");
+        let mut decrypted_rand = Vec::new();
+        decrypt_ram_stream(
+            &mut io::Cursor::new(&encrypted_rand),
+            &mut decrypted_rand,
+            &dek,
+            &aad,
+        )
+        .expect("decrypt incompressible");
+        assert_eq!(decrypted_rand, random_data);
+    }
+
+    #[test]
+    fn cwram02_rejects_header_magic_downgrade_to_cwram01() {
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let mut encrypted = Vec::new();
+        encrypt_ram_stream_v2(
+            &mut io::Cursor::new(b"secret-ram-pages"),
+            &mut encrypted,
+            &dek,
+            "vault:v1:abc",
+            &aad,
+            MIN_CHUNK_BYTES,
+        )
+        .expect("encrypt v2");
+
+        // Flipping the unencrypted header magic to CWRAM01\0 must fail AEAD auth.
+        encrypted[..8].copy_from_slice(&RAM_BLOB_MAGIC);
+        let err = decrypt_ram_stream(
+            &mut io::Cursor::new(&encrypted),
+            &mut Vec::new(),
+            &dek,
+            &aad,
+        )
+        .expect_err("magic downgrade must fail authentication");
+        assert!(matches!(
+            err,
+            RamBlobError::AuthenticationFailed { chunk_index: 0 }
+        ));
+    }
+
+    #[test]
+    fn cwram02_enforces_strict_bounded_decompression_limit() {
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let chunk_size = MIN_CHUNK_BYTES;
+        let base_nonce = [0x42_u8; BASE_NONCE_BYTES];
+        let header = RamBlobHeader {
+            format_version: RamBlobFormatVersion::V2,
+            chunk_size,
+            base_nonce,
+            wrapped_dek: "vault:v1:bomb".to_owned(),
+        };
+        let mut wire = Vec::new();
+        header.write_to(&mut wire).expect("write header");
+
+        // Craft a valid zstd frame that expands to chunk_size + 1 bytes while
+        // its compressed size is tiny (fits well within chunk_size).
+        let oversized_plain = vec![0x00_u8; chunk_size as usize + 1];
+        let compressed = ruzstd::encoding::compress_to_vec(
+            oversized_plain.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert!(compressed.len() < chunk_size as usize);
+
+        let mut inner = Vec::with_capacity(1 + compressed.len());
+        inner.push(CHUNK_CODEC_ZSTD);
+        inner.extend_from_slice(&compressed);
+
+        let cipher = Aes256Gcm::new_from_slice(&dek[..]).unwrap();
+        let nonce_bytes = chunk_nonce(&base_nonce, 0);
+        let chunk_aad = aad.encode_chunk_aad_for_version(RamBlobFormatVersion::V2, 0, true);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &inner,
+                    aad: &chunk_aad,
+                },
+            )
+            .unwrap();
+        wire.push(CHUNK_FLAG_FINAL);
+        wire.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&ct);
+
+        let err = decrypt_ram_stream(&mut io::Cursor::new(&wire), &mut Vec::new(), &dek, &aad)
+            .expect_err("oversized zstd expansion must be rejected");
+        assert!(matches!(
+            err,
+            RamBlobError::DecompressionLimitExceeded { chunk_index: 0 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sparse_bundle_round_trip_preserves_holes_and_cuts_blob_size() {
+        use std::io::Seek as _;
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let stored: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let put_ref = Arc::clone(&stored);
+        Mock::given(method("PUT"))
+            .and(path("/sparse-bundle"))
+            .respond_with(move |req: &Request| {
+                assert!(req.headers.get("content-length").is_some());
+                *put_ref.lock().unwrap() = req.body.clone();
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let hib_dir = src_dir
+            .path()
+            .join(super::super::hibernate::HIBERNATE_DIR_NAME);
+        let ckpt_in = super::super::hibernate::vm_checkpoints_dir(src_dir.path())
+            .join(crate::state::CHECKPOINT_IN);
+        std::fs::create_dir_all(&hib_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_in).unwrap();
+
+        // Create a 32 MiB sparse memory-ranges file with two 64 KiB non-zero extents.
+        let logical_ram: u64 = 32 * 1024 * 1024;
+        let extent_a_off: u64 = 1024 * 1024;
+        let extent_b_off: u64 = 24 * 1024 * 1024;
+        let extent_a = vec![0xab_u8; 64 * 1024];
+        let extent_b: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        {
+            let mut mem = std::fs::File::create(ckpt_in.join("memory-ranges")).unwrap();
+            mem.set_len(logical_ram).unwrap();
+            mem.seek(io::SeekFrom::Start(extent_a_off)).unwrap();
+            mem.write_all(&extent_a).unwrap();
+            mem.seek(io::SeekFrom::Start(extent_b_off)).unwrap();
+            mem.write_all(&extent_b).unwrap();
+            mem.sync_all().unwrap();
+        }
+        let record = super::super::hibernate::HibernateRecord {
+            schema_version: 1,
+            restore_generation: 21,
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_generation: 3,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            setup_disk_bytes: None,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: "sha256:sparse".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace:1".to_owned(),
+            image_disk_id: "img-1".to_owned(),
+            build_id: "build-1".to_owned(),
+            vcpus: 2,
+            memory_mib: 32,
+            egress_mode: "broker".to_owned(),
+            docker: false,
+            unified_disk: true,
+            memory_bytes: logical_ram,
+        };
+        std::fs::write(
+            hib_dir.join(super::super::hibernate::RECORD_FILE_NAME),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(ckpt_in.join("config.json"), b"{\"vcpus\":2}").unwrap();
+        std::fs::write(ckpt_in.join("state.json"), b"{\"state\":\"sparse\"}").unwrap();
+
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let upload_grant = RamBlobUploadGrant {
+            presigned_put_url: url::Url::parse(&format!("{}/sparse-bundle", server.uri())).unwrap(),
+            dek: dek.clone(),
+            wrapped_dek: "vault:v1:sparse-dek".to_owned(),
+            aad: aad.clone(),
+            multipart: None,
+        };
+        let stats = upload_hibernate_bundle(src_dir.path(), &upload_grant)
+            .await
+            .expect("sparse upload");
+        let blob = stored.lock().unwrap().clone();
+        assert_eq!(&blob[..8], &RAM_BLOB_MAGIC_V2);
+        assert_eq!(blob.len() as u64, stats.ciphertext_bytes);
+        // 32 MiB logical RAM with two 64 KiB extents must compress far below 50%.
+        assert!(
+            stats.ciphertext_bytes < logical_ram / 10,
+            "expected >90% reduction on sparse 32 MiB RAM, got {} bytes",
+            stats.ciphertext_bytes
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/sparse-bundle"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
+            .mount(&server)
+            .await;
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let download_grant = RamBlobDownloadGrant {
+            presigned_get_url: url::Url::parse(&format!("{}/sparse-bundle", server.uri())).unwrap(),
+            dek,
+            aad,
+        };
+        let (header, _) = download_hibernate_bundle(dst_dir.path(), &download_grant)
+            .await
+            .expect("sparse download");
+        assert_eq!(header.format_version, RamBlobFormatVersion::V2);
+
+        let restored_path = super::super::hibernate::vm_checkpoints_dir(dst_dir.path())
+            .join(crate::state::CHECKPOINT_IN)
+            .join("memory-ranges");
+        assert_eq!(
+            std::fs::metadata(&restored_path).unwrap().len(),
+            logical_ram
+        );
+        let mut restored = std::fs::File::open(&restored_path).unwrap();
+        let mut buf_a = vec![0u8; extent_a.len()];
+        restored.seek(io::SeekFrom::Start(extent_a_off)).unwrap();
+        restored.read_exact(&mut buf_a).unwrap();
+        assert_eq!(buf_a, extent_a);
+
+        let mut buf_b = vec![0u8; extent_b.len()];
+        restored.seek(io::SeekFrom::Start(extent_b_off)).unwrap();
+        restored.read_exact(&mut buf_b).unwrap();
+        assert_eq!(buf_b, extent_b);
+
+        // Spot-check that hole regions read back as zero.
+        let mut hole_probe = vec![0xff_u8; 4096];
+        restored.seek(io::SeekFrom::Start(4 * 1024 * 1024)).unwrap();
+        restored.read_exact(&mut hole_probe).unwrap();
+        assert!(hole_probe.iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn legacy_cwram01_cwbndl1_bundle_decodes_cleanly() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let record = super::super::hibernate::HibernateRecord {
+            schema_version: 1,
+            restore_generation: 9,
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_generation: 1,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            setup_disk_bytes: None,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: "sha256:v1".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace:1".to_owned(),
+            image_disk_id: "img-1".to_owned(),
+            build_id: "build-1".to_owned(),
+            vcpus: 2,
+            memory_mib: 512,
+            egress_mode: "broker".to_owned(),
+            docker: false,
+            unified_disk: true,
+            memory_bytes: 16,
+        };
+        let record_bytes = serde_json::to_vec(&record).unwrap();
+        let entries: [(&str, &[u8]); 4] = [
+            ("hibernate/record.json", &record_bytes),
+            ("checkpoints/in/config.json", b"{\"vcpus\":2}"),
+            ("checkpoints/in/state.json", b"{\"state\":\"v1\"}"),
+            ("checkpoints/in/memory-ranges", b"0123456789abcdef"),
+        ];
+        let mut legacy_bundle = Vec::new();
+        legacy_bundle.extend_from_slice(&HIBERNATE_BUNDLE_MAGIC);
+        legacy_bundle.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (name, body) in entries {
+            legacy_bundle.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            legacy_bundle.extend_from_slice(name.as_bytes());
+            legacy_bundle.extend_from_slice(&(body.len() as u64).to_be_bytes());
+            legacy_bundle.extend_from_slice(body);
+        }
+
+        let dek = generate_ephemeral_dek();
+        let aad = sample_aad();
+        let mut encrypted_v1 = Vec::new();
+        encrypt_ram_stream(
+            &mut io::Cursor::new(&legacy_bundle),
+            &mut encrypted_v1,
+            &dek,
+            "vault:v1:legacy",
+            &aad,
+            MIN_CHUNK_BYTES,
+        )
+        .expect("encrypt legacy v1");
+        assert_eq!(&encrypted_v1[..8], &RAM_BLOB_MAGIC);
+
+        Mock::given(method("GET"))
+            .and(path("/legacy-bundle"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(encrypted_v1))
+            .mount(&server)
+            .await;
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let download_grant = RamBlobDownloadGrant {
+            presigned_get_url: url::Url::parse(&format!("{}/legacy-bundle", server.uri())).unwrap(),
+            dek,
+            aad,
+        };
+        let (header, _) = download_hibernate_bundle(dst_dir.path(), &download_grant)
+            .await
+            .expect("legacy v1 bundle download");
+        assert_eq!(header.format_version, RamBlobFormatVersion::V1);
+        assert_eq!(
+            std::fs::read(
+                super::super::hibernate::vm_checkpoints_dir(dst_dir.path())
+                    .join(crate::state::CHECKPOINT_IN)
+                    .join("memory-ranges")
+            )
+            .unwrap(),
+            b"0123456789abcdef"
+        );
     }
 }
