@@ -149,6 +149,7 @@ Indexes: `(org_id, updated_at DESC) WHERE deleted_at IS NULL AND latest_version 
 | `content_type` | `TEXT NOT NULL` | Server-verified MIME type |
 | `render_kind` | `TEXT NOT NULL` | `CHECK (render_kind IN ('markdown', 'image', 'download'))` |
 | `size_bytes` | `BIGINT NOT NULL` | Exact committed byte length (`>= 0`) |
+| `expected_size_bytes` | `BIGINT NOT NULL DEFAULT 0` | Declared byte length reserved at `BeginArtifactUpload` (`>= 0`; added in `0163_artifact_versions_expected_size_bytes.sql`) |
 | `sha256` | `TEXT NOT NULL` | Lowercase hex SHA-256 computed server-side during upload |
 | `object_key` | `TEXT NOT NULL UNIQUE` | `orgs/<org_id>/artifacts/<artifact_id>/v<version>/<id>` |
 | `source_environment_id` | `UUID` | Provenance Sandbox ID (not FK-deleted when Sandbox is removed) |
@@ -212,8 +213,10 @@ with no public or custom domain):
 | Max single artifact upload | `50 MiB` | Checked at `BeginArtifactUpload` and enforced while streaming chunks |
 | Max inline Markdown render | `2 MiB` | Larger `.md` files are stored and offered as download-only |
 | Max inline raster image | `10 MiB` | Larger images are stored and offered as download-only |
-| Organization storage quota | `5 GiB` | Sum of `committed` + active `uploading` bytes per `org_id` |
-| Upload chunk size | `4 MiB` | Bounded per `UploadArtifactChunk` RPC |
+| Organization storage quota | `5 GiB` | Serialized per `org_id` under an advisory transaction lock across `committed` + reserved `uploading` (`GREATEST(size_bytes, expected_size_bytes)`) bytes |
+| Max concurrent active uploads per org | `32` | Capped per `org_id` in `BeginArtifactUpload` across active `uploading` rows |
+| Upload chunk size | `4 MiB` | Bounded per `UploadArtifactChunk` RPC; total uploaded bytes cannot exceed `expected_size_bytes` |
+| Completion reassembly memory budget | `128 MiB` | Global byte-budget semaphore per orchestration replica bounding concurrent in-memory `CompleteArtifactUpload` assemblies |
 
 ### Content classification and sanitization
 

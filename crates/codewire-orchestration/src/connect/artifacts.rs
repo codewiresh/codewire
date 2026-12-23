@@ -191,6 +191,7 @@ impl ArtifactService for ArtifactConnectService {
         let output = complete_upload_core(
             &self.state.pool,
             self.state.artifact_store.as_ref(),
+            &self.state.artifact_completion_limiter,
             &self.state.frontend_url,
             &caller,
             req.upload_id,

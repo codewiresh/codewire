@@ -1,17 +1,21 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use codewire_server_core::AppError;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::sandbox_api_token::{SandboxCapabilities, SandboxPrincipal};
 
-use super::classify::ArtifactVisibility;
+use super::classify::{ArtifactVisibility, DEFAULT_ORG_QUOTA_BYTES, MAX_CONCURRENT_ORG_UPLOADS};
 use super::storage::{ArtifactStore, InMemoryArtifactStore, StorageError};
 use super::{
-    BeginUploadInput, PublishCaller, begin_upload_core, cleanup_stale_uploads_core,
-    cleanup_stale_uploads_if_leader, complete_upload_core, download_version_core, get_version_core,
-    hex_sha256, list_artifacts_core, part_object_key, update_visibility_core, upload_chunk_core,
+    ArtifactCompletionMemoryLimiter, BeginUploadInput, PublishCaller, abort_upload_core,
+    begin_upload_core, cleanup_stale_uploads_core, cleanup_stale_uploads_if_leader,
+    complete_upload_core, download_version_core, get_version_core, hex_sha256, list_artifacts_core,
+    part_object_key, update_visibility_core, upload_chunk_core,
 };
 use crate::api::admin::set_organization_artifacts_core;
 use crate::test_database_support::TestDatabase;
@@ -84,9 +88,11 @@ async fn publish_bytes(
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     }
     let sha = hex_sha256(bytes);
+    let limiter = ArtifactCompletionMemoryLimiter::default();
     let done = complete_upload_core(
         pool,
         Some(store),
+        &limiter,
         "https://app.codewire.test",
         caller,
         &begin.upload_id,
@@ -563,6 +569,523 @@ async fn stale_upload_gc_defers_abort_on_r2_delete_failure_and_requires_leadersh
             ensure!(state == "aborted");
         }
         ensure!(faulty.inner.is_empty());
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn zero_byte_reservation_and_overstated_or_understated_chunks_are_rejected() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let mem = Arc::new(InMemoryArtifactStore::default());
+        let store: Arc<dyn ArtifactStore> = mem.clone();
+        let limiter = ArtifactCompletionMemoryLimiter::default();
+
+        let owner = "art-quota-owner";
+        let org_id = "art-quota-org-chunks";
+        db.user(owner).await?;
+        db.organization(org_id).await?;
+        add_org_member(pool, org_id, owner, "owner").await?;
+        set_organization_artifacts_core(pool, owner, org_id, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let caller = PublishCaller::User(auth_user(owner));
+
+        // 1. Declaring expected_size_bytes = 0 refuses any non-empty chunk before R2 write.
+        let zero_begin = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "empty.txt".into(),
+                title: "Empty".into(),
+                expected_size_bytes: 0,
+                publisher_label: "test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let chunk_err = upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &zero_begin.upload_id,
+            0,
+            b"sneaky-bytes".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(chunk_err, AppError::BadRequest(_)));
+        ensure!(
+            mem.is_empty(),
+            "rejected chunk must not write to object store"
+        );
+
+        // Completing a legitimate 0-byte upload succeeds.
+        let empty_sha = hex_sha256(b"");
+        let done = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &caller,
+            &zero_begin.upload_id,
+            &empty_sha,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(done.version.size_bytes == 0);
+
+        // 2. Declaring expected_size_bytes = 10 refuses a 11-byte chunk and refuses
+        //    completing after only 6 bytes.
+        let ten_begin = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "ten.txt".into(),
+                title: "Ten".into(),
+                expected_size_bytes: 10,
+                publisher_label: "test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let over_err = upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &ten_begin.upload_id,
+            0,
+            b"0123456789X".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(over_err, AppError::BadRequest(_)));
+
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &ten_begin.upload_id,
+            0,
+            b"012345".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let short_complete_err = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &caller,
+            &ten_begin.upload_id,
+            &hex_sha256(b"012345"),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(short_complete_err, AppError::BadRequest(_)));
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn concurrent_begin_upload_serializes_org_quota_caps_active_uploads_and_rechecks_on_complete()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let mem = Arc::new(InMemoryArtifactStore::default());
+        let store: Arc<dyn ArtifactStore> = mem.clone();
+        let limiter = ArtifactCompletionMemoryLimiter::default();
+
+        let owner = "art-race-owner";
+        let org_id = "art-race-org";
+        db.user(owner).await?;
+        db.organization(org_id).await?;
+        add_org_member(pool, org_id, owner, "owner").await?;
+        set_organization_artifacts_core(pool, owner, org_id, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        // Seed committed usage leaving room for exactly 2 uploads of 10 MiB each.
+        let chunk_ten_mib: i64 = 10 * 1024 * 1024;
+        let seeded_used = DEFAULT_ORG_QUOTA_BYTES - (2 * chunk_ten_mib);
+        sqlx::query(
+            "INSERT INTO artifacts (id, org_id, creator_user_id, title, visibility, latest_version) \
+             VALUES ('art-seed', $1, $2, 'Seed', 'private', 1)",
+        )
+        .bind(org_id)
+        .bind(owner)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO artifact_versions \
+                 (id, artifact_id, org_id, version_number, state, filename, content_type, \
+                  render_kind, size_bytes, expected_size_bytes, sha256, object_key, \
+                  created_by_user_id, committed_at) \
+             VALUES ('ver-seed-1', 'art-seed', $1, 1, 'committed', 'seed.bin', \
+                     'application/octet-stream', 'download', $2, $2, repeat('b', 64), \
+                     'orgs/art-race-org/artifacts/art-seed/v1/ver-seed-1', $3, now())",
+        )
+        .bind(org_id)
+        .bind(seeded_used)
+        .bind(owner)
+        .execute(pool)
+        .await?;
+
+        // Launch 8 concurrent BeginArtifactUpload calls of 10 MiB each.
+        let caller = PublishCaller::User(auth_user(owner));
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let pool = pool.clone();
+            let store = store.clone();
+            let caller = caller.clone();
+            let org_id = org_id.to_owned();
+            handles.push(tokio::spawn(async move {
+                begin_upload_core(
+                    &pool,
+                    Some(&store),
+                    &caller,
+                    BeginUploadInput {
+                        org_id,
+                        artifact_id: String::new(),
+                        filename: format!("race-{idx}.bin"),
+                        title: format!("Race {idx}"),
+                        expected_size_bytes: chunk_ten_mib,
+                        publisher_label: "test".into(),
+                        session_id: String::new(),
+                    },
+                )
+                .await
+            }));
+        }
+
+        let mut admitted = Vec::new();
+        let mut quota_rejected = 0usize;
+        for handle in handles {
+            match handle.await? {
+                Ok(out) => admitted.push(out.upload_id),
+                Err(AppError::Coded {
+                    code: "artifact_quota_exceeded",
+                    ..
+                }) => quota_rejected += 1,
+                Err(other) => anyhow::bail!("unexpected error from begin_upload_core: {other:?}"),
+            }
+        }
+        ensure!(
+            admitted.len() == 2 && quota_rejected == 6,
+            "expected exactly 2 admitted and 6 quota-rejected, got {} admitted and {} rejected",
+            admitted.len(),
+            quota_rejected
+        );
+
+        // Clean up the 2 admitted uploads and test complete_upload_core quota recheck.
+        for upload_id in &admitted {
+            abort_upload_core(pool, Some(&store), &caller, upload_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+
+        let small_bytes = b"complete-quota-recheck".to_vec();
+        let small_begin = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "recheck.txt".into(),
+                title: "Recheck".into(),
+                expected_size_bytes: small_bytes.len() as i64,
+                publisher_label: "test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &caller,
+            &small_begin.upload_id,
+            0,
+            small_bytes.clone(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        // Push org usage over DEFAULT_ORG_QUOTA_BYTES before completion.
+        sqlx::query(
+            "UPDATE artifact_versions SET size_bytes = $1, expected_size_bytes = $1 WHERE id = 'ver-seed-1'",
+        )
+        .bind(DEFAULT_ORG_QUOTA_BYTES)
+        .execute(pool)
+        .await?;
+
+        let complete_err = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &caller,
+            &small_begin.upload_id,
+            &hex_sha256(&small_bytes),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(
+            complete_err,
+            AppError::Coded {
+                code: "artifact_quota_exceeded",
+                ..
+            }
+        ));
+
+        // Reset seeded usage to 0 and abort the pending upload to test MAX_CONCURRENT_ORG_UPLOADS.
+        abort_upload_core(pool, Some(&store), &caller, &small_begin.upload_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        sqlx::query(
+            "UPDATE artifact_versions SET size_bytes = 0, expected_size_bytes = 0 WHERE id = 'ver-seed-1'",
+        )
+        .execute(pool)
+        .await?;
+
+        let mut active_ids = Vec::new();
+        for idx in 0..MAX_CONCURRENT_ORG_UPLOADS {
+            let out = begin_upload_core(
+                pool,
+                Some(&store),
+                &caller,
+                BeginUploadInput {
+                    org_id: org_id.into(),
+                    artifact_id: String::new(),
+                    filename: format!("slot-{idx}.txt"),
+                    title: format!("Slot {idx}"),
+                    expected_size_bytes: 0,
+                    publisher_label: "test".into(),
+                    session_id: String::new(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            active_ids.push(out.upload_id);
+        }
+
+        let cap_err = begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "slot-overflow.txt".into(),
+                title: "Overflow".into(),
+                expected_size_bytes: 0,
+                publisher_label: "test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(
+            cap_err,
+            AppError::Coded {
+                code: "artifact_concurrent_uploads_exceeded",
+                ..
+            }
+        ));
+
+        // Aborting one frees a slot.
+        abort_upload_core(pool, Some(&store), &caller, &active_ids[0])
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        begin_upload_core(
+            pool,
+            Some(&store),
+            &caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "slot-recovered.txt".into(),
+                title: "Recovered".into(),
+                expected_size_bytes: 0,
+                publisher_label: "test".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+struct TrackingArtifactStore {
+    inner: InMemoryArtifactStore,
+    put_delay: Duration,
+    in_flight_put_bytes: AtomicUsize,
+    peak_in_flight_put_bytes: AtomicUsize,
+}
+
+impl TrackingArtifactStore {
+    fn new(put_delay: Duration) -> Self {
+        Self {
+            inner: InMemoryArtifactStore::default(),
+            put_delay,
+            in_flight_put_bytes: AtomicUsize::new(0),
+            peak_in_flight_put_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn peak_bytes(&self) -> usize {
+        self.peak_in_flight_put_bytes.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ArtifactStore for TrackingArtifactStore {
+    async fn put_object(&self, key: &str, body: Vec<u8>) -> Result<(), StorageError> {
+        let is_final = !key.contains(".part.");
+        let len = body.len();
+        if is_final {
+            let current = self.in_flight_put_bytes.fetch_add(len, Ordering::SeqCst) + len;
+            self.peak_in_flight_put_bytes
+                .fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.put_delay).await;
+        }
+        let res = self.inner.put_object(key, body).await;
+        if is_final {
+            self.in_flight_put_bytes.fetch_sub(len, Ordering::SeqCst);
+        }
+        res
+    }
+
+    async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.inner.get_object(key).await
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), StorageError> {
+        self.inner.delete_object(key).await
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn concurrent_complete_upload_bounds_in_memory_assembly() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let tracking = Arc::new(TrackingArtifactStore::new(Duration::from_millis(40)));
+        let store: Arc<dyn ArtifactStore> = tracking.clone();
+
+        let owner = "art-mem-owner";
+        let org_id = "art-mem-org";
+        db.user(owner).await?;
+        db.organization(org_id).await?;
+        add_org_member(pool, org_id, owner, "owner").await?;
+        set_organization_artifacts_core(pool, owner, org_id, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let caller = PublishCaller::User(auth_user(owner));
+        let payload_len: usize = 128 * 1024; // 128 KiB per artifact
+        let budget_bytes: usize = 256 * 1024; // At most 2 concurrent completions (256 KiB)
+        let limiter = Arc::new(ArtifactCompletionMemoryLimiter::new(budget_bytes));
+
+        let mut uploads = Vec::new();
+        for idx in 0..8usize {
+            let bytes = vec![(idx as u8).wrapping_add(1); payload_len];
+            let sha = hex_sha256(&bytes);
+            let begin = begin_upload_core(
+                pool,
+                Some(&store),
+                &caller,
+                BeginUploadInput {
+                    org_id: org_id.into(),
+                    artifact_id: String::new(),
+                    filename: format!("mem-{idx}.bin"),
+                    title: format!("Mem {idx}"),
+                    expected_size_bytes: payload_len as i64,
+                    publisher_label: "test".into(),
+                    session_id: String::new(),
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            upload_chunk_core(pool, Some(&store), &caller, &begin.upload_id, 0, bytes)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            uploads.push((begin.upload_id, sha));
+        }
+
+        let mut handles = Vec::new();
+        for (upload_id, sha) in uploads {
+            let pool = pool.clone();
+            let store = store.clone();
+            let limiter = limiter.clone();
+            let caller = caller.clone();
+            handles.push(tokio::spawn(async move {
+                complete_upload_core(
+                    &pool,
+                    Some(&store),
+                    &limiter,
+                    "https://app.codewire.test",
+                    &caller,
+                    &upload_id,
+                    &sha,
+                )
+                .await
+            }));
+        }
+
+        for handle in handles {
+            handle.await?.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+
+        let peak = tracking.peak_bytes();
+        ensure!(
+            peak > 0 && peak <= budget_bytes,
+            "peak concurrent completion bytes ({peak}) must be within budget ({budget_bytes})"
+        );
+
+        // Verify busy timeout returns 503 artifact_completion_busy when budget is saturated.
+        let tight_limiter =
+            ArtifactCompletionMemoryLimiter::with_timeout(128 * 1024, Duration::from_millis(20));
+        let _held = tight_limiter
+            .acquire(128 * 1024)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let busy_err = tight_limiter.acquire(128 * 1024).await.unwrap_err();
+        ensure!(matches!(
+            busy_err,
+            AppError::Coded {
+                code: "artifact_completion_busy",
+                ..
+            }
+        ));
 
         Ok(())
     }

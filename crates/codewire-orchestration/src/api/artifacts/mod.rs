@@ -31,8 +31,9 @@ use crate::api::organizations::resolve_create_organization;
 use crate::worker::loops::Leadership;
 
 use self::classify::{
-    ArtifactRenderKind, ArtifactVisibility, DEFAULT_ORG_QUOTA_BYTES, MAX_ARTIFACT_BYTES,
-    MAX_CHUNK_BYTES, classify_content, sanitize_filename, sanitize_publisher_label, sanitize_title,
+    ArtifactRenderKind, ArtifactVisibility, DEFAULT_COMPLETION_MEMORY_BUDGET_BYTES,
+    DEFAULT_ORG_QUOTA_BYTES, MAX_ARTIFACT_BYTES, MAX_CHUNK_BYTES, MAX_CONCURRENT_ORG_UPLOADS,
+    classify_content, sanitize_filename, sanitize_publisher_label, sanitize_title,
     validate_destination_path,
 };
 use self::storage::ArtifactStore;
@@ -40,6 +41,79 @@ use self::storage::ArtifactStore;
 const DAEMON_WRITE_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const MAX_LIST_LIMIT: i64 = 200;
+const COMPLETION_MEMORY_UNIT_BYTES: usize = 64 * 1024;
+const COMPLETION_MEMORY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Global byte-budget semaphore bounding concurrent in-memory artifact
+/// reassembly across `complete_upload_core` calls on one orchestration
+/// replica.
+pub struct ArtifactCompletionMemoryLimiter {
+    budget_bytes: usize,
+    max_permits: u32,
+    acquire_timeout: std::time::Duration,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ArtifactCompletionMemoryLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_COMPLETION_MEMORY_BUDGET_BYTES)
+    }
+}
+
+impl ArtifactCompletionMemoryLimiter {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self::with_timeout(budget_bytes, COMPLETION_MEMORY_ACQUIRE_TIMEOUT)
+    }
+
+    pub fn with_timeout(budget_bytes: usize, acquire_timeout: std::time::Duration) -> Self {
+        let budget = budget_bytes.max(COMPLETION_MEMORY_UNIT_BYTES);
+        let max_permits = u32::try_from(budget.div_ceil(COMPLETION_MEMORY_UNIT_BYTES))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        Self {
+            budget_bytes: budget,
+            max_permits,
+            acquire_timeout,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(max_permits as usize)),
+        }
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    fn permits_for_bytes(&self, bytes: usize) -> u32 {
+        if bytes == 0 {
+            return 0;
+        }
+        u32::try_from(bytes.div_ceil(COMPLETION_MEMORY_UNIT_BYTES))
+            .unwrap_or(self.max_permits)
+            .clamp(1, self.max_permits)
+    }
+
+    pub async fn acquire(
+        &self,
+        bytes: usize,
+    ) -> AppResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let permits = self.permits_for_bytes(bytes);
+        if permits == 0 {
+            return Ok(None);
+        }
+        let permit = tokio::time::timeout(
+            self.acquire_timeout,
+            Arc::clone(&self.semaphore).acquire_many_owned(permits),
+        )
+        .await
+        .map_err(|_| AppError::Coded {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: "artifact_completion_busy",
+            detail: "artifact completion memory budget is currently saturated; retry shortly"
+                .into(),
+        })?
+        .map_err(|_| AppError::InternalMsg("artifact completion limiter closed".into()))?;
+        Ok(Some(permit))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum PublishCaller {
@@ -228,6 +302,49 @@ async fn verify_session_for_environment(
     Ok(exists.then(|| trimmed.to_owned()))
 }
 
+async fn lock_org_artifact_quota(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('artifacts-quota:' || $1, 0))")
+        .bind(org_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "artifacts: failed to acquire org quota advisory lock");
+            AppError::InternalMsg("failed to serialize organization artifact quota".into())
+        })?;
+    Ok(())
+}
+
+async fn org_artifact_quota_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> AppResult<(i64, i64)> {
+    let row = sqlx::query(
+        r#"SELECT
+               COALESCE(SUM(
+                   CASE
+                       WHEN state = 'uploading' THEN GREATEST(size_bytes, expected_size_bytes)
+                       ELSE size_bytes
+                   END
+               ), 0)::bigint AS reserved_bytes,
+               COUNT(*) FILTER (WHERE state = 'uploading')::bigint AS active_uploads
+           FROM artifact_versions
+           WHERE org_id = $1 AND state IN ('committed', 'uploading')"#,
+    )
+    .bind(org_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "artifacts: failed to calculate org storage usage");
+        AppError::InternalMsg("failed to check organization artifact quota".into())
+    })?;
+    let reserved_bytes: i64 = row.try_get("reserved_bytes").map_err(AppError::from)?;
+    let active_uploads: i64 = row.try_get("active_uploads").map_err(AppError::from)?;
+    Ok((reserved_bytes, active_uploads))
+}
+
 pub async fn begin_upload_core(
     pool: &PgPool,
     store: Option<&Arc<dyn ArtifactStore>>,
@@ -281,30 +398,32 @@ pub async fn begin_upload_core(
             }
         };
 
-    // Enforce organization storage quota across committed + active uploading rows.
-    let used_bytes: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM artifact_versions \
-         WHERE org_id = $1 AND state IN ('committed', 'uploading')",
-    )
-    .bind(&org_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "artifacts: failed to calculate org storage usage");
-        AppError::InternalMsg("failed to check organization artifact quota".into())
+    let mut tx = pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "artifacts: failed to start upload transaction");
+        AppError::InternalMsg("failed to begin artifact upload".into())
     })?;
-    if used_bytes.saturating_add(input.expected_size_bytes) > DEFAULT_ORG_QUOTA_BYTES {
+
+    // Serialize quota admission and active-upload capping per organization
+    // before locking any artifact row so concurrent reservations cannot race.
+    lock_org_artifact_quota(&mut tx, &org_id).await?;
+    let (reserved_bytes, active_uploads) = org_artifact_quota_usage(&mut tx, &org_id).await?;
+    if active_uploads >= MAX_CONCURRENT_ORG_UPLOADS {
+        return Err(AppError::Coded {
+            status: axum::http::StatusCode::TOO_MANY_REQUESTS,
+            code: "artifact_concurrent_uploads_exceeded",
+            detail: format!(
+                "organization already has {MAX_CONCURRENT_ORG_UPLOADS} concurrent artifact uploads in progress"
+            )
+            .into(),
+        });
+    }
+    if reserved_bytes.saturating_add(input.expected_size_bytes) > DEFAULT_ORG_QUOTA_BYTES {
         return Err(AppError::Coded {
             status: axum::http::StatusCode::INSUFFICIENT_STORAGE,
             code: "artifact_quota_exceeded",
             detail: "organization artifact storage quota exceeded".into(),
         });
     }
-
-    let mut tx = pool.begin().await.map_err(|e| {
-        tracing::error!(error = %e, "artifacts: failed to start upload transaction");
-        AppError::InternalMsg("failed to begin artifact upload".into())
-    })?;
 
     let existing_id = input.artifact_id.trim();
     let (artifact_id, version_number) = if existing_id.is_empty() {
@@ -374,15 +493,15 @@ pub async fn begin_upload_core(
     sqlx::query(
         r#"INSERT INTO artifact_versions (
                id, artifact_id, org_id, version_number, state, filename,
-               content_type, render_kind, size_bytes, sha256, object_key,
+               content_type, render_kind, size_bytes, expected_size_bytes, sha256, object_key,
                source_environment_id, source_environment_name, source_session_id,
                publisher_label, created_by_user_id
            )
            VALUES (
                $1, $2, $3, $4, 'uploading', $5,
-               'application/octet-stream', 'download', 0, '', $6,
-               $7, $8, $9,
-               $10, $11
+               'application/octet-stream', 'download', 0, $6, '', $7,
+               $8, $9, $10,
+               $11, $12
            )"#,
     )
     .bind(&upload_id)
@@ -390,6 +509,7 @@ pub async fn begin_upload_core(
     .bind(&org_id)
     .bind(version_number)
     .bind(&filename)
+    .bind(input.expected_size_bytes)
     .bind(&object_key)
     .bind(&source_env_id)
     .bind(&source_env_name)
@@ -437,7 +557,7 @@ pub async fn upload_chunk_core(
     }
 
     let row = sqlx::query(
-        "SELECT org_id, created_by_user_id, state, size_bytes, object_key \
+        "SELECT org_id, created_by_user_id, state, size_bytes, expected_size_bytes, object_key \
          FROM artifact_versions WHERE id = $1",
     )
     .bind(upload_id)
@@ -455,6 +575,7 @@ pub async fn upload_chunk_core(
     let owner_user_id: String = row.try_get("created_by_user_id").map_err(AppError::from)?;
     let state: String = row.try_get("state").map_err(AppError::from)?;
     let current_size: i64 = row.try_get("size_bytes").map_err(AppError::from)?;
+    let expected_size_bytes: i64 = row.try_get("expected_size_bytes").map_err(AppError::from)?;
     let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
 
     if owner_user_id != caller.user_id() {
@@ -490,6 +611,14 @@ pub async fn upload_chunk_core(
             format!("artifact exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes").into(),
         ));
     }
+    if new_size > expected_size_bytes {
+        return Err(AppError::BadRequest(
+            format!(
+                "uploaded bytes ({new_size}) exceed declared expected_size_bytes ({expected_size_bytes})"
+            )
+            .into(),
+        ));
+    }
 
     let part_index = (offset as usize) / MAX_CHUNK_BYTES;
     let part_key = part_object_key(&object_key, part_index);
@@ -500,7 +629,7 @@ pub async fn upload_chunk_core(
 
     let updated = sqlx::query(
         "UPDATE artifact_versions SET size_bytes = $2 \
-         WHERE id = $1 AND state = 'uploading' AND size_bytes = $3",
+         WHERE id = $1 AND state = 'uploading' AND size_bytes = $3 AND $2 <= expected_size_bytes",
     )
     .bind(upload_id)
     .bind(new_size)
@@ -522,6 +651,7 @@ pub async fn upload_chunk_core(
 pub async fn complete_upload_core(
     pool: &PgPool,
     store: Option<&Arc<dyn ArtifactStore>>,
+    completion_limiter: &ArtifactCompletionMemoryLimiter,
     frontend_url: &str,
     caller: &PublishCaller,
     upload_id: &str,
@@ -537,7 +667,7 @@ pub async fn complete_upload_core(
 
     let row = sqlx::query(
         "SELECT artifact_id, org_id, version_number, state, filename, size_bytes, \
-                object_key, created_by_user_id \
+                expected_size_bytes, object_key, created_by_user_id \
          FROM artifact_versions WHERE id = $1",
     )
     .bind(upload_id)
@@ -557,6 +687,7 @@ pub async fn complete_upload_core(
     let state: String = row.try_get("state").map_err(AppError::from)?;
     let filename: String = row.try_get("filename").map_err(AppError::from)?;
     let size_bytes: i64 = row.try_get("size_bytes").map_err(AppError::from)?;
+    let expected_size_bytes: i64 = row.try_get("expected_size_bytes").map_err(AppError::from)?;
     let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
     let owner_user_id: String = row.try_get("created_by_user_id").map_err(AppError::from)?;
 
@@ -580,56 +711,136 @@ pub async fn complete_upload_core(
     if state != "uploading" {
         return Err(AppError::BadRequest("artifact upload is not active".into()));
     }
+    if size_bytes != expected_size_bytes {
+        return Err(AppError::BadRequest(
+            format!(
+                "uploaded size ({size_bytes} bytes) does not match declared expected_size_bytes ({expected_size_bytes} bytes)"
+            )
+            .into(),
+        ));
+    }
 
     let part_count = if size_bytes == 0 {
         0
     } else {
         (size_bytes as usize).div_ceil(MAX_CHUNK_BYTES)
     };
-    let mut assembled = Vec::with_capacity(size_bytes as usize);
-    for idx in 0..part_count {
-        let part_key = part_object_key(&object_key, idx);
-        let Some(chunk) = store.get_object(&part_key).await.map_err(|e| {
-            tracing::error!(error = %e, "artifacts: failed to read staged part");
-            AppError::InternalMsg("failed to read staged artifact part".into())
-        })?
-        else {
-            return Err(AppError::BadRequest(
-                "missing staged artifact chunk; restart upload".into(),
-            ));
+
+    // Hold a byte-budget permit across staged-part reads, reassembly, and
+    // final PUT so concurrent completions cannot OOM this replica.
+    let (actual_sha256, content_type, render_kind) = {
+        let _memory_permit = completion_limiter.acquire(size_bytes as usize).await?;
+        let assembled = if part_count == 0 {
+            Vec::new()
+        } else if part_count == 1 {
+            let part_key = part_object_key(&object_key, 0);
+            store
+                .get_object(&part_key)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "artifacts: failed to read staged part");
+                    AppError::InternalMsg("failed to read staged artifact part".into())
+                })?
+                .ok_or_else(|| {
+                    AppError::BadRequest("missing staged artifact chunk; restart upload".into())
+                })?
+        } else {
+            let mut buf = Vec::with_capacity(size_bytes as usize);
+            for idx in 0..part_count {
+                let part_key = part_object_key(&object_key, idx);
+                let Some(chunk) = store.get_object(&part_key).await.map_err(|e| {
+                    tracing::error!(error = %e, "artifacts: failed to read staged part");
+                    AppError::InternalMsg("failed to read staged artifact part".into())
+                })?
+                else {
+                    return Err(AppError::BadRequest(
+                        "missing staged artifact chunk; restart upload".into(),
+                    ));
+                };
+                buf.extend_from_slice(&chunk);
+            }
+            buf
         };
-        assembled.extend_from_slice(&chunk);
-    }
 
-    if assembled.len() as i64 != size_bytes {
-        return Err(AppError::BadRequest(
-            "uploaded byte length mismatch; restart upload".into(),
-        ));
-    }
+        if assembled.len() as i64 != size_bytes {
+            return Err(AppError::BadRequest(
+                "uploaded byte length mismatch; restart upload".into(),
+            ));
+        }
 
-    let actual_sha256 = hex_sha256(&assembled);
-    if actual_sha256 != expected_sha256 {
-        return Err(AppError::BadRequest(
-            format!("SHA-256 mismatch: expected {expected_sha256}, computed {actual_sha256}")
-                .into(),
-        ));
-    }
+        let actual_sha256 = hex_sha256(&assembled);
+        if actual_sha256 != expected_sha256 {
+            return Err(AppError::BadRequest(
+                format!("SHA-256 mismatch: expected {expected_sha256}, computed {actual_sha256}")
+                    .into(),
+            ));
+        }
 
-    let (content_type, render_kind) = classify_content(&filename, &assembled);
+        let (content_type, render_kind) = classify_content(&filename, &assembled);
 
-    // Durable write to final object_key before committing the DB row.
-    store
-        .put_object(&object_key, assembled)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "artifacts: failed to write final object");
-            AppError::InternalMsg("failed to persist artifact bytes".into())
-        })?;
+        // Durable write to final object_key before committing the DB row.
+        store
+            .put_object(&object_key, assembled)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "artifacts: failed to write final object");
+                AppError::InternalMsg("failed to persist artifact bytes".into())
+            })?;
+
+        (actual_sha256, content_type, render_kind)
+    };
 
     let mut tx = pool.begin().await.map_err(|e| {
         tracing::error!(error = %e, "artifacts: failed to start commit tx");
         AppError::InternalMsg("failed to commit artifact version".into())
     })?;
+
+    // Acquire the org quota advisory lock before locking version/artifact rows
+    // (same lock order as begin_upload_core) and re-verify size and org quota.
+    lock_org_artifact_quota(&mut tx, &org_id).await?;
+
+    let locked = sqlx::query(
+        "SELECT state, size_bytes, expected_size_bytes \
+         FROM artifact_versions WHERE id = $1 FOR UPDATE",
+    )
+    .bind(upload_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "artifacts: failed to lock version row for commit");
+        AppError::InternalMsg("failed to commit artifact version".into())
+    })?;
+    let Some(locked) = locked else {
+        return Err(AppError::NotFound("artifact upload not found".into()));
+    };
+    let tx_state: String = locked.try_get("state").map_err(AppError::from)?;
+    let tx_size_bytes: i64 = locked.try_get("size_bytes").map_err(AppError::from)?;
+    let tx_expected_size_bytes: i64 = locked
+        .try_get("expected_size_bytes")
+        .map_err(AppError::from)?;
+    if tx_state != "uploading" {
+        return Err(AppError::BadRequest(
+            "artifact upload is no longer active".into(),
+        ));
+    }
+    if tx_size_bytes != tx_expected_size_bytes || tx_size_bytes != size_bytes {
+        let _ = tx.rollback().await;
+        let _ = store.delete_object(&object_key).await;
+        return Err(AppError::BadRequest(
+            "uploaded size does not match declared expected_size_bytes".into(),
+        ));
+    }
+
+    let (reserved_bytes, _) = org_artifact_quota_usage(&mut tx, &org_id).await?;
+    if reserved_bytes > DEFAULT_ORG_QUOTA_BYTES {
+        let _ = tx.rollback().await;
+        let _ = store.delete_object(&object_key).await;
+        return Err(AppError::Coded {
+            status: axum::http::StatusCode::INSUFFICIENT_STORAGE,
+            code: "artifact_quota_exceeded",
+            detail: "organization artifact storage quota exceeded".into(),
+        });
+    }
 
     let updated = sqlx::query(
         r#"UPDATE artifact_versions
@@ -638,7 +849,7 @@ pub async fn complete_upload_core(
                render_kind = $3,
                sha256 = $4,
                committed_at = NOW()
-           WHERE id = $1 AND state = 'uploading'"#,
+           WHERE id = $1 AND state = 'uploading' AND size_bytes = expected_size_bytes"#,
     )
     .bind(upload_id)
     .bind(content_type)

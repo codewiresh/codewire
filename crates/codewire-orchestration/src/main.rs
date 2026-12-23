@@ -1074,6 +1074,9 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         agent_mesh_enabled: codewire_server_core::sandbox_api_token::agent_mesh_enabled_from_env(),
         mesh_network_admission,
         artifact_store: artifact_store.clone(),
+        artifact_completion_limiter: Arc::new(
+            codewire_orchestration::api::artifacts::ArtifactCompletionMemoryLimiter::default(),
+        ),
         org_otel_test_rate_limiter: Arc::new(
             codewire_orchestration::api::org_otel::OrgOtelTestRateLimiter::default(),
         ),

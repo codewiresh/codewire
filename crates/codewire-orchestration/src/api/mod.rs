@@ -186,6 +186,9 @@ pub struct ApiState {
     pub mesh_network_admission: Option<create::mesh_admission::MeshNetworkAdmissionClient>,
     /// Optional private S3/R2 object store for Codewire Artifacts (#8074).
     pub artifact_store: Option<Arc<dyn artifacts::storage::ArtifactStore>>,
+    /// Global byte-budget semaphore bounding concurrent in-memory artifact
+    /// reassembly in `complete_upload_core`.
+    pub artifact_completion_limiter: Arc<artifacts::ArtifactCompletionMemoryLimiter>,
     /// Per-org sliding-window rate limiter for `OrgOtelService.TestOrgOtelConnection` (#7761).
     pub org_otel_test_rate_limiter: Arc<org_otel::OrgOtelTestRateLimiter>,
     /// Whether `CODEWIRE_STORAGE_REPLICA_SYNC_URL` is configured on this process.
