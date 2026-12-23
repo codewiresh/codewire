@@ -111,8 +111,13 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
   3. `cw shell std-a`, start `sleep 600`, close the terminal, open
      `cw shell std-a` again: the `sleep` is still listed.
   4. `cw setup ssh`, then `ssh` to the sandbox's host name and run `id`.
+  5. Inside the VM, verify that guest TCP `127.0.0.1:2222` and `172.17.0.1:2222`
+     refuse connections (the hosted daemon serves SSH on its inherited
+     root-only Unix socket from guest PID 1, never on guest TCP `:2222`,
+     `#8544`; not yet observed).
 - **Proof:** the exit code and nonce, the surviving process's PID, and the
-  user `id` prints over SSH.
+  user `id` prints over SSH; in-VM TCP `:2222` refuses connections while
+  authorized SSH over vsock `7782` succeeds (not yet observed).
 - **Observed:** on Dev, 2026-11-26 (`cw v0.4.26`, source `78401cfc72` with
   runtime digest `sha256:a6d8ab5fa9d8d05263fceebc6dcb5256019cde5fc11972e4f0436cd4f4fe7d30`,
   source `f07496877d` with runtime digest

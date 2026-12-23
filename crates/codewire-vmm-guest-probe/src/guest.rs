@@ -1703,6 +1703,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
                         deadline,
                         hosted::workload_listener(),
                         hosted::workload_root_exec_token(),
+                        hosted::workload_ssh_listener(),
                         daemon_scope.as_ref(),
                         None,
                     )
@@ -1724,6 +1725,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
             action,
             channel,
             deadline,
+            None,
             None,
             None,
             daemon_scope.as_ref(),
@@ -2110,6 +2112,7 @@ fn run_workspace_install(
         None,
         None,
         None,
+        None,
         Some(&output_writer),
     )?;
     drop(output_writer);
@@ -2234,6 +2237,7 @@ fn spawn_workspace_process(
     deadline: Instant,
     listener: Option<std::os::fd::RawFd>,
     root_exec_token: Option<std::os::fd::RawFd>,
+    ssh_listener: Option<std::os::fd::RawFd>,
     cgroup_procs: Option<&File>,
     captured_output: Option<&File>,
 ) -> Result<std::process::Child> {
@@ -2326,7 +2330,7 @@ fn spawn_workspace_process(
             {
                 return Err(io::Error::last_os_error());
             }
-            // After 3 and 4 are placed, so 9 and 10 may reuse a source descriptor.
+            // After 3 and 4 are placed, so 9, 10 and 11 may reuse a source descriptor.
             if let Some(descriptor) = listener_fd
                 && (libc::dup2(descriptor, 9) == -1 || libc::fcntl(9, libc::F_SETFD, 0) == -1)
             {
@@ -2336,6 +2340,16 @@ fn spawn_workspace_process(
                 && (libc::dup2(descriptor, codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD) == -1
                     || libc::fcntl(
                         codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD,
+                        libc::F_SETFD,
+                        0,
+                    ) == -1)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(descriptor) = ssh_listener
+                && (libc::dup2(descriptor, crate::hosted_control::HOSTED_SSH_LISTENER_FD) == -1
+                    || libc::fcntl(
+                        crate::hosted_control::HOSTED_SSH_LISTENER_FD,
                         libc::F_SETFD,
                         0,
                     ) == -1)

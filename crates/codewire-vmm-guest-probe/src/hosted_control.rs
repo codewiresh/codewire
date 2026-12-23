@@ -41,6 +41,12 @@ pub const HOSTED_INGRESS_MAX_JOINS: usize = 64;
 /// workload alone, never from the Pod's settings.
 pub const HOSTED_DAEMON_LISTENER_FD_ENV: &str = "CODEWIRE_WORKSPACE_SHIM_LISTEN_FD";
 pub const HOSTED_DAEMON_LISTENER_FD: i32 = 9;
+/// The variable that tells a guest-carried daemon it inherited its root-only
+/// SSH Unix listener, and the descriptor that holds it. Guest PID 1 binds the
+/// socket outside the workspace container's mount namespace so unprivileged
+/// in-VM users and Docker containers cannot connect to it (#8544).
+pub const HOSTED_SSH_LISTENER_FD_ENV: &str = "CODEWIRE_WORKSPACE_SSH_LISTEN_FD";
+pub const HOSTED_SSH_LISTENER_FD: i32 = 11;
 /// A join with no bytes either way for this long is closed.
 pub const HOSTED_INGRESS_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long a join waits to connect to its target.

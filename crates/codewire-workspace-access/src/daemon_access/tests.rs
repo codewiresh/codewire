@@ -1462,5 +1462,129 @@ mod session_attach {
             let kept = store.for_generation(1).unwrap();
             assert_eq!(public_key_line(&kept), expected_pub);
         }
+
+        #[cfg(unix)]
+        async fn spawn_unix_daemon_ssh(
+            allowed_uid: u32,
+        ) -> (
+            tempfile::TempDir,
+            std::path::PathBuf,
+            watch::Sender<bool>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace_root = temp.path().join("workspace");
+            let home_root = temp.path().join("home");
+            std::fs::create_dir_all(&workspace_root).unwrap();
+            std::fs::create_dir_all(&home_root).unwrap();
+            let (connector, local) = local_transport();
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let mut daemon_shutdown = shutdown_rx.clone();
+            let config = Config {
+                interception: None,
+                listen_addr: "in-process".into(),
+                workspace_root,
+                home_root,
+                mount_roots: Vec::new(),
+                file_roots: Vec::new(),
+                auth_token: DaemonAuthToken::new(TEST_DAEMON_TOKEN).unwrap(),
+                process_execution: ProcessExecution::Native,
+                credential_bridge: None,
+                host: None,
+                launch_projection: None,
+                managed_credential_clients: Default::default(),
+                session_working_dir: None,
+                sandbox_server_url: None,
+                cache_env: Vec::new(),
+            };
+            let network = tokio_stream::empty::<io::Result<tokio::net::TcpStream>>();
+            let daemon_task = tokio::spawn(async move {
+                serve_grpc_with_incoming(
+                    config,
+                    with_local_connections(network, local),
+                    async move {
+                        let _ = daemon_shutdown.changed().await;
+                    },
+                )
+                .await
+                .expect("serve in-process daemon");
+            });
+            let daemon = DaemonSessionClient::connect_local(
+                connector,
+                DaemonAuthToken::new(TEST_DAEMON_TOKEN).unwrap(),
+            )
+            .await
+            .unwrap();
+            let store = HostKeyStore::new(temp.path().join("state"));
+            let key = store.for_generation(1).unwrap();
+            let ssh_config = Arc::new(daemon_ssh_server_config(key));
+            let sock_path = temp.path().join("ssh.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let (_access_ready_tx, access_ready) = watch::channel(true);
+            tokio::spawn(serve_unix_ssh_listener_for_uid(
+                listener,
+                allowed_uid,
+                ssh_config,
+                DaemonSshRunners::new(daemon, access_ready, "/bin/sh".into()),
+                shutdown_rx,
+            ));
+            (temp, sock_path, shutdown, daemon_task)
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn unix_ssh_listener_rejects_unauthorized_uid_before_auth_none() {
+            // SAFETY: geteuid has no preconditions.
+            let my_uid = unsafe { libc::geteuid() };
+            let (_temp, sock_path, shutdown, daemon_task) =
+                spawn_unix_daemon_ssh(my_uid.wrapping_add(1)).await;
+            let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                client::connect_stream(Arc::new(client::Config::default()), stream, AcceptAllKeys),
+            )
+            .await
+            .expect("unauthorized Unix peer must fail promptly");
+            assert!(
+                result.is_err(),
+                "unauthorized UID must be rejected before SSH handshake/auth_none succeeds"
+            );
+            let _ = shutdown.send(true);
+            let _ = daemon_task.await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn unix_ssh_listener_admits_authorized_uid_and_runs_exec() {
+            // SAFETY: geteuid has no preconditions.
+            let my_uid = unsafe { libc::geteuid() };
+            let (_temp, sock_path, shutdown, daemon_task) = spawn_unix_daemon_ssh(my_uid).await;
+            let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            let mut handle =
+                client::connect_stream(Arc::new(client::Config::default()), stream, AcceptAllKeys)
+                    .await
+                    .expect("authorized UID must complete SSH handshake");
+            let auth = handle.authenticate_none("codewire").await.unwrap();
+            assert!(matches!(auth, client::AuthResult::Success));
+            let mut channel = handle.channel_open_session().await.unwrap();
+            channel.exec(true, b"printf 'ok'".to_vec()).await.unwrap();
+            let mut stdout = Vec::new();
+            let mut exit = None;
+            timeout(Duration::from_secs(10), async {
+                while let Some(message) = channel.wait().await {
+                    match message {
+                        ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                        ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(stdout, b"ok");
+            assert_eq!(exit, Some(0));
+            let _ = shutdown.send(true);
+            let _ = daemon_task.await;
+        }
     }
 }

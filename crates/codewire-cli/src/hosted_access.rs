@@ -1,12 +1,14 @@
 //! Workspace access served by the bound hosted daemon (#2460).
 //!
-//! After binding, the daemon serves SSH (with SFTP and SCP) itself on
-//! [`WORKSPACE_SSH_PORT`], reaching its own gRPC service in-process. Its SSH
-//! host key is per binding generation and stays in the VM; only the public
-//! line is recorded with orchestration. Access is marked ready once SSH
-//! listens and the key is recorded. Only orchestration can reach the SSH
-//! port (its NetworkPolicy); local processes reaching it gain nothing they do
-//! not already have, because sessions run as the workspace user.
+//! After binding, the daemon serves SSH (with SFTP and SCP) itself, reaching
+//! its own gRPC service in-process. Its SSH host key is per binding generation
+//! and stays in the VM; only the public line is recorded with orchestration.
+//! Access is marked ready once SSH listens and the key is recorded. In hosted
+//! VMs (`standard` and Metal V2), guest PID 1 passes a root-only Unix domain
+//! socket listener (`CODEWIRE_WORKSPACE_SSH_LISTEN_FD`) outside the container's
+//! mount namespace and splices host-CID vsock `7782` to it, so the daemon
+//! never binds guest TCP [`WORKSPACE_SSH_PORT`] and unprivileged in-VM users
+//! and Docker containers cannot reach it (#8544).
 //!
 //! The daemon is also the environment's tailnet peer, started from the
 //! binding's access grant once the host key is recorded, and not part of
@@ -29,6 +31,7 @@ use codewire_workspace_access::daemon::DaemonSessionClient;
 use codewire_workspace_access::daemon_access::{
     AccessControlPlane, ControlPlaneError, DaemonSshRunners, HostKeyStore, PeerRelayAllocation,
     daemon_ssh_server_config, public_key_line, record_host_key_until_accepted, serve_ssh_listener,
+    serve_unix_ssh_listener,
 };
 use codewire_workspace_access::daemon_mesh::{
     self, DaemonMeshConfig, MemberTailnetJoiner, MeshConnectState, MeshControlPlane,
@@ -221,6 +224,17 @@ pub(crate) async fn serve(
             "confidential workspace: Pod-IP SSH listener (:2222) disabled; serving SSH over in-guest tailnet only"
         );
         None
+    } else if let Some(inherited_ssh) = crate::hosted_listener::clone_ssh() {
+        let listener = tokio::net::UnixListener::from_std(inherited_ssh)
+            .context("adopt inherited root-only workspace SSH Unix listener")?;
+        let task = tokio::spawn(serve_unix_ssh_listener(
+            listener,
+            ssh_config.clone(),
+            runners.clone(),
+            shutdown.clone(),
+        ));
+        tracing::info!("workspace SSH listening on inherited root-only Unix socket");
+        Some(task)
     } else {
         let listener = tokio::net::TcpListener::bind(SocketAddr::from((
             Ipv4Addr::UNSPECIFIED,

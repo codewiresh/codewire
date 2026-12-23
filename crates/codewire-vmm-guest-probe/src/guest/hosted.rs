@@ -18,9 +18,10 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener, VsockStream};
 use super::*;
 use crate::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
-    HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, HostedControlKey, HostedEgressMode, HostedMessage,
-    HostedSettings, HostedTokens, HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile,
-    TokensAck, binding_token_sha256_hex, encode_hello, encode_reply, encode_reply_with_ack,
+    HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, HOSTED_SSH_LISTENER_FD,
+    HOSTED_SSH_LISTENER_FD_ENV, HostedControlKey, HostedEgressMode, HostedMessage, HostedSettings,
+    HostedTokens, HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile, TokensAck,
+    binding_token_sha256_hex, encode_hello, encode_reply, encode_reply_with_ack,
 };
 
 pub(super) mod api_relay;
@@ -1208,6 +1209,15 @@ pub(super) fn with_workload(plan: WorkspacePlan) -> Result<(WorkspacePlan, Works
             codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD,
         ));
     }
+    if super::hosted_ingress::container_ssh_listener_fd().is_some() {
+        anyhow::ensure!(
+            !names_ssh_listener_variable(&plan.environment),
+            "{HOSTED_SSH_LISTENER_FD_ENV} is reserved for the hosted daemon's SSH listener"
+        );
+        workload.environment.push(format!(
+            "{HOSTED_SSH_LISTENER_FD_ENV}={HOSTED_SSH_LISTENER_FD}"
+        ));
+    }
     Ok((plan, workload))
 }
 
@@ -1219,6 +1229,19 @@ pub(super) fn workload_listener() -> Option<std::os::fd::RawFd> {
 /// The root-exec token descriptor the hosted workload's spawn passes, and no other.
 pub(super) fn workload_root_exec_token() -> Option<std::os::fd::RawFd> {
     super::hosted_ingress::container_root_exec_token_fd()
+}
+
+/// The root-only SSH Unix listener descriptor the hosted workload's spawn passes, and no other.
+pub(super) fn workload_ssh_listener() -> Option<std::os::fd::RawFd> {
+    super::hosted_ingress::container_ssh_listener_fd()
+}
+
+fn names_ssh_listener_variable(environment: &[String]) -> bool {
+    environment.iter().any(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(name, _)| name == HOSTED_SSH_LISTENER_FD_ENV)
+    })
 }
 
 fn names_root_exec_token_variable(environment: &[String]) -> bool {
@@ -1483,6 +1506,29 @@ mod tests {
             "CODEWIRE_WORKSPACE_SHIM_ADDR=127.0.0.1:17777".to_owned(),
         ];
         assert!(!names_listener_variable(&other));
+    }
+
+    #[test]
+    fn the_image_and_project_may_not_name_the_ssh_listener_variable_or_mount_its_socket() {
+        let named = vec![
+            "PATH=/bin".to_owned(),
+            format!("{HOSTED_SSH_LISTENER_FD_ENV}={HOSTED_SSH_LISTENER_FD}"),
+        ];
+        assert!(names_ssh_listener_variable(&named));
+        let other = vec![
+            "PATH=/bin".to_owned(),
+            format!("{HOSTED_SSH_LISTENER_FD_ENV}_OTHER={HOSTED_SSH_LISTENER_FD}"),
+        ];
+        assert!(!names_ssh_listener_variable(&other));
+        // The root-only SSH socket directory must never be bind-mounted into the container.
+        for mount in container_mounts() {
+            let source = mount["source"].as_str().unwrap_or("");
+            let destination = mount["destination"].as_str().unwrap_or("");
+            assert!(
+                !source.contains("/ssh") && !destination.contains("/ssh"),
+                "unexpected SSH mount in container_mounts: {mount}"
+            );
+        }
     }
 
     #[test]

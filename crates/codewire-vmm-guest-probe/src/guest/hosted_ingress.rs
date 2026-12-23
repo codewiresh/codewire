@@ -1,14 +1,17 @@
 //! A standard Pod's ports in (#5602, cw-security's conditions). The Pod's
-//! 7777 and 2222 reach the guest over two fixed vsock ports, and the guest
-//! joins each connection to one fixed address in the workspace's network
-//! namespace: the hosted daemon's gRPC port and its SSH port. The listeners
-//! exist only in a standard Pod's boot, accept only the host CID, and refuse a
-//! connection over [`HOSTED_INGRESS_MAX_JOINS`] rather than queue it. The
-//! guest's local daemon and its `ForwardTcp`, which refuses the platform's
-//! own listeners, are not involved.
+//! 7777 and 2222 reach the guest over two fixed vsock ports: 7781 joins the
+//! hosted daemon's gRPC port in the workspace's network namespace, and 7782
+//! joins the hosted daemon's SSH Unix socket held by guest PID 1 outside the
+//! workspace container's mount namespace (#8544). The listeners exist only in
+//! a standard Pod's boot, accept only the host CID, and refuse a connection
+//! over [`HOSTED_INGRESS_MAX_JOINS`] rather than queue it. The guest's local
+//! daemon and its `ForwardTcp`, which refuses the platform's own listeners,
+//! are not involved.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -24,21 +27,40 @@ use crate::hosted_control::{
     join_until_idle,
 };
 
-/// Each ingress port and the workspace-namespace port it joins.
-const INGRESS: [(u32, u16); 2] = [
-    (HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_DAEMON_GUEST_PORT),
+/// Root-only directory in guest PID 1's mount namespace holding the hosted
+/// SSH Unix listener (`0700`, owned by root, never bind-mounted into the
+/// workspace container).
+const HOSTED_SSH_DIR: &str = "/run/codewire/hosted/ssh";
+/// Root-only Unix socket spliced from host-CID vsock `7782` to the hosted
+/// daemon's inherited SSH listener (#8544).
+const HOSTED_SSH_SOCKET_PATH: &str = "/run/codewire/hosted/ssh/ssh.sock";
+
+/// Where one hosted vsock ingress port forwards its accepted connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IngressTarget {
+    /// Loopback TCP port inside the workspace container's network namespace.
+    WorkspaceLoopback(u16),
+    /// Root-only Unix socket in guest PID 1's mount namespace.
+    HostedSshUnix,
+}
+
+/// Each ingress port and the target it joins.
+const INGRESS: [(u32, IngressTarget); 2] = [
     (
-        HOSTED_SSH_INGRESS_VSOCK_PORT,
-        codewire_daemon_proto::WORKSPACE_SSH_PORT,
+        HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        IngressTarget::WorkspaceLoopback(HOSTED_DAEMON_GUEST_PORT),
     ),
+    (HOSTED_SSH_INGRESS_VSOCK_PORT, IngressTarget::HostedSshUnix),
 ];
 
 /// Confidential guests expose only the control-plane daemon port over vsock;
-/// SSH vsock ingress (`7782` -> `:2222`) is never bound.
-const CONFIDENTIAL_INGRESS: [(u32, u16); 1] =
-    [(HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_DAEMON_GUEST_PORT)];
+/// SSH vsock ingress (`7782`) is never bound.
+const CONFIDENTIAL_INGRESS: [(u32, IngressTarget); 1] = [(
+    HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+    IngressTarget::WorkspaceLoopback(HOSTED_DAEMON_GUEST_PORT),
+)];
 
-fn ingress_ports(command_line: &str) -> &'static [(u32, u16)] {
+fn ingress_ports(command_line: &str) -> &'static [(u32, IngressTarget)] {
     if super::confidential::is_confidential_cmdline(command_line) {
         &CONFIDENTIAL_INGRESS
     } else {
@@ -99,7 +121,7 @@ pub(super) fn start(command_line: &str) -> Result<()> {
     Ok(())
 }
 
-async fn serve(listener: VsockListener, target: u16) {
+async fn serve(listener: VsockListener, target: IngressTarget) {
     let joins = Arc::new(Semaphore::new(HOSTED_INGRESS_MAX_JOINS));
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
@@ -116,13 +138,30 @@ async fn serve(listener: VsockListener, target: u16) {
         };
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(workspace)) =
-                tokio::time::timeout(HOSTED_INGRESS_CONNECT, connect_in_workspace(target)).await
-            else {
-                return;
-            };
-            // Either side closing, or an idle join, ends it.
-            let _ = join_until_idle(stream, workspace, HOSTED_INGRESS_IDLE).await;
+            match target {
+                IngressTarget::WorkspaceLoopback(port) => {
+                    let Ok(Ok(workspace)) =
+                        tokio::time::timeout(HOSTED_INGRESS_CONNECT, connect_in_workspace(port))
+                            .await
+                    else {
+                        return;
+                    };
+                    // Either side closing, or an idle join, ends it.
+                    let _ = join_until_idle(stream, workspace, HOSTED_INGRESS_IDLE).await;
+                }
+                IngressTarget::HostedSshUnix => {
+                    let Ok(Ok(ssh)) = tokio::time::timeout(
+                        HOSTED_INGRESS_CONNECT,
+                        tokio::net::UnixStream::connect(HOSTED_SSH_SOCKET_PATH),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    // Either side closing, or an idle join, ends it.
+                    let _ = join_until_idle(stream, ssh, HOSTED_INGRESS_IDLE).await;
+                }
+            }
         });
     }
 }
@@ -170,14 +209,52 @@ fn connect_from_workspace_namespace(port: u16) -> std::io::Result<std::net::TcpS
 /// polled: only the daemon, which inherits it, accepts, so no connection
 /// lands anywhere else. A container restart gets this same descriptor.
 static DAEMON_LISTENER: std::sync::OnceLock<std::net::TcpListener> = std::sync::OnceLock::new();
+/// Guest init's own copy of the hosted daemon's SSH listener, bound to a
+/// root-only Unix domain socket outside the workspace container's mount
+/// namespace and held for the guest's whole life (#8544). Only the hosted
+/// daemon inherits it and calls accept; only guest PID 1's vsock ingress
+/// connects to it.
+static SSH_LISTENER: std::sync::OnceLock<std::os::unix::net::UnixListener> =
+    std::sync::OnceLock::new();
 
-/// Binds and holds the daemon's listener in a standard Pod's boot, once, and
-/// the pipe its output leaves the guest by.
+fn bind_root_only_ssh_socket(
+    dir: &Path,
+    socket_path: &Path,
+) -> Result<std::os::unix::net::UnixListener> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create hosted SSH socket directory {}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod hosted SSH socket directory {}", dir.display()))?;
+    match std::fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("remove stale hosted SSH socket {}", socket_path.display())
+            });
+        }
+    }
+    let listener = std::os::unix::net::UnixListener::bind(socket_path)
+        .with_context(|| format!("bind hosted SSH socket {}", socket_path.display()))?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod hosted SSH socket {}", socket_path.display()))?;
+    Ok(listener)
+}
+
+/// Binds and holds the daemon's gRPC and SSH listeners in a standard Pod's
+/// boot, once, and the pipe its output leaves the guest by.
 pub(super) fn hold_daemon_listener(command_line: &str, uid: u32, gid: u32) -> Result<()> {
     if !hosted_guest(command_line) || DAEMON_LISTENER.get().is_some() {
         return Ok(());
     }
     workload_log::hold(command_line)?;
+    if !super::confidential::is_confidential_cmdline(command_line) {
+        let ssh_listener = bind_root_only_ssh_socket(
+            Path::new(HOSTED_SSH_DIR),
+            Path::new(HOSTED_SSH_SOCKET_PATH),
+        )?;
+        let _ = SSH_LISTENER.set(ssh_listener);
+    }
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("codewire-hosted-listener".to_owned())
@@ -205,36 +282,48 @@ pub(super) fn hold_daemon_listener(command_line: &str, uid: u32, gid: u32) -> Re
     verify_unbindable(uid, gid)
 }
 
-/// The held listener's descriptor, which runc passes into the container.
+/// The held daemon gRPC listener's descriptor, which runc passes into the container.
 pub(super) fn daemon_listener_fd() -> Option<std::os::fd::RawFd> {
     DAEMON_LISTENER.get().map(AsRawFd::as_raw_fd)
 }
 
-/// runc's `--preserve-fds`: the readiness channel, and in a standard Pod's
-/// boot the held listener, the log pipe, and the optional root-exec token
-/// pipe, as descriptors 3, 4, 5 and 6.
+/// The held SSH Unix listener's descriptor, which runc passes into the container.
+pub(super) fn ssh_listener_fd() -> Option<std::os::fd::RawFd> {
+    SSH_LISTENER.get().map(AsRawFd::as_raw_fd)
+}
+
+/// runc's `--preserve-fds`: the readiness channel (fd 3), and in a hosted
+/// boot the held gRPC listener (4), log pipe (5), optional root-exec token
+/// pipe (6), and optional SSH Unix listener (7).
 pub(super) fn preserved_fds() -> &'static str {
-    match container_fds() {
-        [Some(_), Some(_), Some(_)] => "4",
-        [Some(_), Some(_), None] => "3",
-        [Some(_), None, None] => "2",
+    preserved_fds_for(container_fds())
+}
+
+fn preserved_fds_for(fds: [Option<std::os::fd::RawFd>; 4]) -> &'static str {
+    match fds.iter().rposition(Option::is_some) {
+        Some(3) => "5",
+        Some(2) => "4",
+        Some(1) => "3",
+        Some(0) => "2",
         _ => "1",
     }
 }
 
 /// The descriptors runc passes after the readiness channel, in order: the
-/// held listener, the log pipe's write end, and the root-exec token pipe.
-pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 3] {
+/// held gRPC listener, the log pipe's write end, the root-exec token pipe,
+/// and the root-only SSH Unix listener.
+pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 4] {
     [
         daemon_listener_fd(),
         workload_log::writer_fd(),
         super::hosted::root_exec_relay::token_pipe_fd(),
+        ssh_listener_fd(),
     ]
 }
 
 /// Between fork and exec of runc: places `fds` as descriptors 4 and on,
 /// inherited. Only dup2 and fcntl, so it is safe there. False on failure.
-pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 3]) -> bool {
+pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 4]) -> bool {
     (4..).zip(fds).all(|(target, fd)| {
         fd.is_none_or(|fd| {
             // SAFETY: dup2 and fcntl on open descriptors, async-signal-safe.
@@ -243,13 +332,16 @@ pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 3]) -> bool 
     })
 }
 
-/// Inside the container: the listener runc passed as descriptor 4, the
-/// log pipe as descriptor 5, and the root-exec token pipe as descriptor 6,
-/// each moved to a close-on-exec descriptor that no process the container
-/// init starts inherits, save the hosted workload.
+/// Inside the container: the gRPC listener runc passed as descriptor 4, the
+/// log pipe as descriptor 5, the root-exec token pipe as descriptor 6, and
+/// the SSH Unix listener as descriptor 7, each moved to a close-on-exec
+/// descriptor that no process the container init starts inherits, save the
+/// hosted workload.
 static CONTAINER_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_LOG: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_ROOT_EXEC_TOKEN: std::sync::OnceLock<std::os::fd::OwnedFd> =
+    std::sync::OnceLock::new();
+static CONTAINER_SSH_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> =
     std::sync::OnceLock::new();
 
 pub(super) fn claim_container_listener() -> Result<bool> {
@@ -267,11 +359,16 @@ pub(super) fn claim_container_listener() -> Result<bool> {
     {
         let _ = CONTAINER_ROOT_EXEC_TOKEN.set(token);
     }
+    if let Some(ssh_listener) =
+        claim_inherited(7).context("move the hosted daemon's SSH Unix listener")?
+    {
+        let _ = CONTAINER_SSH_LISTENER.set(ssh_listener);
+    }
     Ok(true)
 }
 
 /// Descriptor `fd`, if runc passed it, moved to a close-on-exec descriptor
-/// above all fixed workload handoff descriptors (9 and 10).
+/// above all fixed workload handoff descriptors (9, 10 and 11).
 fn claim_inherited(fd: std::os::fd::RawFd) -> Result<Option<std::os::fd::OwnedFd>> {
     // SAFETY: F_GETFD on a descriptor number only reads its flags.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
@@ -299,6 +396,10 @@ pub(super) fn container_listener_fd() -> Option<std::os::fd::RawFd> {
 
 pub(super) fn container_root_exec_token_fd() -> Option<std::os::fd::RawFd> {
     CONTAINER_ROOT_EXEC_TOKEN.get().map(AsRawFd::as_raw_fd)
+}
+
+pub(super) fn container_ssh_listener_fd() -> Option<std::os::fd::RawFd> {
+    CONTAINER_SSH_LISTENER.get().map(AsRawFd::as_raw_fd)
 }
 
 /// The binds a workspace process could try on `address`: plain, with
@@ -421,6 +522,7 @@ mod tests {
     fn a_local_vms_boot_opens_neither_ingress_port() {
         hold_daemon_listener("console=ttyS0 rdinit=/init panic=-1", 1000, 1000).unwrap();
         assert_eq!(daemon_listener_fd(), None);
+        assert_eq!(ssh_listener_fd(), None);
         assert_eq!(preserved_fds(), "1");
         // Without the parameter `start` returns before it binds anything.
         start("console=ttyS0 rdinit=/init panic=-1").unwrap();
@@ -430,7 +532,7 @@ mod tests {
         ] {
             assert!(INGRESS.iter().any(|(ingress, _)| *ingress == port));
         }
-        assert_eq!(INGRESS[1].1, codewire_daemon_proto::WORKSPACE_SSH_PORT);
+        assert_eq!(INGRESS[1].1, IngressTarget::HostedSshUnix);
     }
 
     #[test]
@@ -440,19 +542,55 @@ mod tests {
         assert!(
             standard
                 .iter()
-                .any(|(vsock, _)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT)
+                .any(|(vsock, target)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT
+                    && *target == IngressTarget::HostedSshUnix)
         );
 
         let confidential = ingress_ports("console=ttyS0 codewire.hosted=1 codewire.confidential=1");
         assert_eq!(
             confidential,
-            &[(HOSTED_DAEMON_INGRESS_VSOCK_PORT, HOSTED_DAEMON_GUEST_PORT)]
+            &[(
+                HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+                IngressTarget::WorkspaceLoopback(HOSTED_DAEMON_GUEST_PORT),
+            )]
         );
         assert!(
             !confidential
                 .iter()
-                .any(|(vsock, port)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT
-                    || *port == codewire_daemon_proto::WORKSPACE_SSH_PORT)
+                .any(|(vsock, target)| *vsock == HOSTED_SSH_INGRESS_VSOCK_PORT
+                    || *target == IngressTarget::HostedSshUnix)
         );
+    }
+
+    #[test]
+    fn preserved_fds_handles_sparse_optional_descriptors() {
+        assert_eq!(preserved_fds_for([None, None, None, None]), "1");
+        assert_eq!(preserved_fds_for([Some(10), None, None, None]), "2");
+        assert_eq!(preserved_fds_for([Some(10), Some(11), None, None]), "3");
+        assert_eq!(preserved_fds_for([Some(10), Some(11), Some(12), None]), "4");
+        assert_eq!(preserved_fds_for([Some(10), Some(11), None, Some(13)]), "5");
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), Some(12), Some(13)]),
+            "5"
+        );
+    }
+
+    #[test]
+    fn bind_root_only_ssh_socket_sets_strict_permissions_and_accepts_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("ssh");
+        let sock = dir.join("ssh.sock");
+        let listener = bind_root_only_ssh_socket(&dir, &sock).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        drop(client);
     }
 }

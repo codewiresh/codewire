@@ -14,16 +14,19 @@ use std::sync::Mutex;
 use anyhow::{Context as _, ensure};
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
+    HOSTED_SSH_LISTENER_FD, HOSTED_SSH_LISTENER_FD_ENV,
 };
 
 static INHERITED: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
+static INHERITED_SSH: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
 static ROOT_EXEC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
-/// Takes the inherited listener and optional root-exec token, if the guest
+/// Takes the inherited listeners and optional root-exec token, if the guest
 /// passed them. Call from `main` before any thread starts: it changes the
 /// process environment.
 pub fn take_from_environment() -> anyhow::Result<()> {
     take_root_exec_token_from_environment()?;
+    take_ssh_listener_from_environment()?;
     let Some(value) = std::env::var_os(HOSTED_DAEMON_LISTENER_FD_ENV) else {
         return Ok(());
     };
@@ -67,6 +70,82 @@ pub fn take_before_runtime() {
 /// The inherited listener, once.
 pub fn take() -> Option<std::net::TcpListener> {
     INHERITED.lock().ok()?.take()
+}
+
+/// Clones the inherited root-only SSH Unix listener, if the guest passed one.
+/// Cloned rather than taken so post-hibernate rebind can restart workspace
+/// access on the same inherited listener (#8544).
+pub fn clone_ssh() -> Option<std::os::unix::net::UnixListener> {
+    let guard = INHERITED_SSH.lock().ok()?;
+    let listener = guard.as_ref()?;
+    let cloned = listener.try_clone().ok()?;
+    cloned.set_nonblocking(true).ok()?;
+    Some(cloned)
+}
+
+fn take_ssh_listener_from_environment() -> anyhow::Result<()> {
+    let Some(value) = std::env::var_os(HOSTED_SSH_LISTENER_FD_ENV) else {
+        return Ok(());
+    };
+    // SAFETY: `main` calls this before starting any thread.
+    unsafe { std::env::remove_var(HOSTED_SSH_LISTENER_FD_ENV) };
+    ensure!(
+        value == HOSTED_SSH_LISTENER_FD.to_string().as_str(),
+        "the variable {HOSTED_SSH_LISTENER_FD_ENV} names another descriptor"
+    );
+    // SAFETY: F_GETFD only reads descriptor flags.
+    ensure!(
+        unsafe { libc::fcntl(HOSTED_SSH_LISTENER_FD, libc::F_GETFD) } != -1,
+        "the inherited SSH listener descriptor is not open"
+    );
+    // SAFETY: the guest passed this descriptor to this process alone, and
+    // nothing else in it owns the number.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(HOSTED_SSH_LISTENER_FD) };
+    let listener = admit_ssh_unix(descriptor)?;
+    make_undumpable()?;
+    *INHERITED_SSH
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the inherited SSH listener's lock is poisoned"))? =
+        Some(listener);
+    Ok(())
+}
+
+/// Validates that `descriptor` is a listening `AF_UNIX` `SOCK_STREAM` socket,
+/// marks it close-on-exec, and switches it to nonblocking mode.
+fn admit_ssh_unix(descriptor: OwnedFd) -> anyhow::Result<std::os::unix::net::UnixListener> {
+    let fd = descriptor.as_raw_fd();
+    // SAFETY: setting FD_CLOEXEC on an owned descriptor.
+    ensure!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+        "mark the inherited SSH listener close-on-exec"
+    );
+    let option = |level, name| -> anyhow::Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())?;
+        // SAFETY: a live, correctly sized option buffer for an owned socket.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                name,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut length,
+            )
+        };
+        ensure!(read == 0, "the inherited SSH listener is not a socket");
+        Ok(value)
+    };
+    ensure!(
+        option(libc::SOL_SOCKET, libc::SO_DOMAIN)? == libc::AF_UNIX
+            && option(libc::SOL_SOCKET, libc::SO_TYPE)? == libc::SOCK_STREAM
+            && option(libc::SOL_SOCKET, libc::SO_ACCEPTCONN)? == 1,
+        "the inherited SSH descriptor is not a listening Unix stream socket"
+    );
+    let listener = std::os::unix::net::UnixListener::from(descriptor);
+    listener
+        .set_nonblocking(true)
+        .context("make the inherited SSH listener nonblocking")?;
+    Ok(listener)
 }
 
 /// Takes the inherited listener and attaches any inherited hosted root-exec
@@ -312,5 +391,86 @@ mod tests {
         assert!(admit(OwnedFd::from(stream)).is_err());
         let unbound = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         assert!(admit(OwnedFd::from(unbound)).is_err());
+    }
+
+    const SSH_CHILD_ENV: &str = "CODEWIRE_TEST_HOSTED_SSH_LISTENER_CHILD";
+    const SSH_CHILD_TEST: &str = "hosted_listener::tests::inherited_ssh_listener_child";
+
+    #[test]
+    fn inherited_ssh_listener_child() {
+        if std::env::var_os(SSH_CHILD_ENV).is_none() {
+            return;
+        }
+        take_from_environment().unwrap();
+        assert!(std::env::var_os(HOSTED_SSH_LISTENER_FD_ENV).is_none());
+        // Cloning must succeed repeatedly so post-hibernate rebind can reuse the listener.
+        let first = clone_ssh().expect("first clone of inherited SSH listener");
+        let second = clone_ssh().expect("second clone of inherited SSH listener");
+        drop((first, second));
+        let grandchild = crate::process::command("/bin/sh", &[])
+            .args([
+                "-c",
+                &format!(
+                    "test -e /proc/self/fd/{HOSTED_SSH_LISTENER_FD} && echo HAS_FD; env | grep -c {HOSTED_SSH_LISTENER_FD_ENV} || true"
+                ),
+            ])
+            .output()
+            .unwrap();
+        let seen = String::from_utf8(grandchild.stdout).unwrap();
+        assert_eq!(seen.trim(), "0", "the grandchild saw: {seen}");
+    }
+
+    #[test]
+    fn no_child_of_the_daemon_inherits_the_ssh_listener_or_its_variable() {
+        use std::os::unix::process::CommandExt as _;
+        if std::env::var_os(SSH_CHILD_ENV).is_some() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let sock = temp.path().join("ssh.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let source = listener.as_raw_fd();
+        let mut child = crate::process::command(std::env::current_exe().unwrap(), &[]);
+        child
+            .args([SSH_CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(SSH_CHILD_ENV, "1")
+            .env(
+                HOSTED_SSH_LISTENER_FD_ENV,
+                HOSTED_SSH_LISTENER_FD.to_string(),
+            );
+        // SAFETY: only dup2 and fcntl between fork and exec.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::dup2(source, HOSTED_SSH_LISTENER_FD) == -1
+                    || libc::fcntl(HOSTED_SSH_LISTENER_FD, libc::F_SETFD, 0) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().unwrap();
+        drop(listener);
+        assert!(
+            output.status.success(),
+            "the SSH daemon child failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn only_a_listening_unix_stream_socket_is_admitted_for_ssh() {
+        let temp = tempfile::tempdir().unwrap();
+        let sock = temp.path().join("ssh.sock");
+        let valid = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(admit_ssh_unix(OwnedFd::from(valid)).unwrap());
+
+        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(admit_ssh_unix(OwnedFd::from(tcp)).is_err());
+        let (stream, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(admit_ssh_unix(OwnedFd::from(stream)).is_err());
+        let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(admit_ssh_unix(OwnedFd::from(udp)).is_err());
     }
 }

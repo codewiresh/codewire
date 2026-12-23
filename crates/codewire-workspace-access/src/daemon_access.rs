@@ -442,6 +442,66 @@ pub async fn serve_ssh_listener(
     }
 }
 
+/// Accept SSH connections from a root-only Unix domain socket listener until
+/// shutdown, admitting only peers whose `SO_PEERCRED` UID is `0` (guest PID 1).
+/// Any non-root peer is dropped immediately before SSH handshake (#8544).
+#[cfg(unix)]
+pub async fn serve_unix_ssh_listener(
+    listener: tokio::net::UnixListener,
+    config: Arc<server::Config>,
+    runners: DaemonSshRunners,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    serve_unix_ssh_listener_for_uid(listener, 0, config, runners, shutdown).await
+}
+
+/// Accept SSH connections from a Unix domain socket listener until shutdown,
+/// admitting only peers whose `SO_PEERCRED` UID equals `allowed_uid`.
+#[cfg(unix)]
+pub async fn serve_unix_ssh_listener_for_uid(
+    listener: tokio::net::UnixListener,
+    allowed_uid: u32,
+    config: Arc<server::Config>,
+    runners: DaemonSshRunners,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                let _ = changed;
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let peer_uid = match stream.peer_cred() {
+                    Ok(cred) => cred.uid(),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "rejected workspace SSH Unix peer: could not read SO_PEERCRED"
+                        );
+                        continue;
+                    }
+                };
+                if peer_uid != allowed_uid {
+                    tracing::warn!(
+                        peer_uid,
+                        allowed_uid,
+                        "rejected unauthorized workspace SSH Unix peer"
+                    );
+                    continue;
+                }
+                let config = config.clone();
+                let runners = runners.clone();
+                let peer = format!("unix:uid={peer_uid}");
+                tokio::spawn(async move {
+                    runners.serve_stream(config, stream, &peer).await;
+                });
+            }
+        }
+    }
+}
+
 fn ensure_private_directory(directory: &Path) -> io::Result<()> {
     match fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.is_dir() => {

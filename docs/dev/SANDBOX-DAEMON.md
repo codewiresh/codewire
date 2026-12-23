@@ -182,12 +182,20 @@ authorization; those belong to the Codewire API.
 Once bound, the daemon also serves the workspace's access paths from the
 same process:
 
-- **SSH** on TCP 2222 in the Pod, with SFTP and SCP served internally over
-  the daemon's file RPCs. Only orchestration reaches it: its SSH proxy for
-  `cw ssh` and the setup health check. Its Ed25519 host key is generated per
-  binding generation, never leaves the VM, and only its public line is
-  recorded with orchestration, write-once, through `RecordHostKey`. Clients
-  pin that recorded key.
+- **SSH** on Pod TCP 2222, with SFTP and SCP served internally over
+  the daemon's file RPCs. Only orchestration reaches Pod TCP 2222: its SSH
+  proxy for `cw ssh` and the setup health check. In hosted VMs (`standard`
+  and Metal V2), guest PID 1 binds a root-only Unix domain socket outside the
+  workspace container's mount namespace, passes that listening descriptor
+  exclusively to the undumpable hosted daemon (`CODEWIRE_WORKSPACE_SSH_LISTEN_FD=10`),
+  and splices host-CID vsock `7782` connections to it; the hosted daemon
+  verifies `SO_PEERCRED` (`uid == 0`) and never binds guest TCP `2222`, so
+  unprivileged in-VM users and Docker containers cannot connect or escalate
+  through the workspace SSH port (#8544). Confidential guests omit SSH vsock
+  ingress and `:2222` entirely and serve SSH over the in-guest tailnet only.
+  Its Ed25519 host key is generated per binding generation, never leaves the
+  VM, and only its public line is recorded with orchestration, write-once,
+  through `RecordHostKey`. Clients pin that recorded key.
 - **Tailnet** on UDP 31000: the daemon joins the coordinator as the
   environment's node with the coordinate capability from its binding, and
   serves the same SSH server over tailnet. Outside broker mode—and on
@@ -540,9 +548,18 @@ once, as before this change.
   is actually using the Kata/CoCo runtime class and the Docker daemon is inside
   the guest VM boundary.
 
-The daemon's SSH server uses no SSH client auth: admission happens before
-traffic reaches it, in orchestration's SSH proxy or the tailnet coordinator.
-Never expose 2222 outside that path.
+- The VM is the primary isolation boundary for hosted Sandboxes. Inside a
+  hosted VM (`standard` and Metal V2), the workspace SSH server never listens
+  on guest-reachable TCP `2222` (`127.0.0.1:2222` / `172.17.0.1:2222`): guest
+  PID 1 holds a root-only Unix domain socket outside the workspace container's
+  mount namespace, passes the listening descriptor exclusively to the
+  undumpable hosted daemon, and splices only host-CID vsock `7782` ingress to
+  it, while the daemon additionally requires `SO_PEERCRED` `uid == 0`.
+  Unprivileged Linux users and Docker containers inside the VM therefore
+  cannot reach or escalate through the workspace SSH port (#8544).
+- The daemon's SSH server uses no SSH client auth: admission happens before
+  traffic reaches it, in orchestration's SSH proxy or the tailnet coordinator.
+  Never expose Pod TCP 2222 outside that path.
 
 The SSH server offers russh's default key exchanges, `mlkem768x25519-sha256`
 first, so OpenSSH negotiates a post-quantum exchange. Its larger key-exchange
