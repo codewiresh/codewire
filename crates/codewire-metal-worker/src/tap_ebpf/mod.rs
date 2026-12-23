@@ -440,7 +440,7 @@ impl TapEbpfMetrics {
         .map_err(|err| WorkerError::Overlay(format!("create tap allows metric: {err}")))?;
         let active_programs = IntGauge::with_opts(Opts::new(
             TAP_ACTIVE_PROGRAMS_METRIC,
-            "Active per-VM TAP eBPF TC isolation programs attached on this worker.",
+            "Active per-VM TAP eBPF TC isolation programs attached to kernel TAP interfaces on this worker.",
         ))
         .map_err(|err| WorkerError::Overlay(format!("create tap programs gauge: {err}")))?;
         let conntrack_entries = IntGauge::with_opts(Opts::new(
@@ -564,6 +564,26 @@ struct AttachedVmTap {
     kernel_handles: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
 }
 
+impl AttachedVmTap {
+    fn has_kernel_attachment(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.kernel_handles.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+fn count_kernel_attached_programs(attached: &HashMap<String, AttachedVmTap>) -> usize {
+    attached
+        .values()
+        .filter(|entry| entry.has_kernel_attachment())
+        .count()
+}
+
 /// Per-node TAP eBPF isolation controller managing compiled TC ingress
 /// programs, `BPF_MAP_TYPE_RINGBUF` drop event decoding, structured Loki audit
 /// logs, and Prometheus drop/conntrack metrics.
@@ -640,7 +660,8 @@ impl TapIsolationEnforcer {
                 kernel_handles: None,
             },
         );
-        self.metrics.set_active_programs(guard.len());
+        self.metrics
+            .set_active_programs(count_kernel_attached_programs(&guard));
         Ok(policy)
     }
 
@@ -693,6 +714,8 @@ impl TapIsolationEnforcer {
         })?;
         entry.program = program;
         entry.kernel_handles = Some((prog_fd, link_fd));
+        self.metrics
+            .set_active_programs(count_kernel_attached_programs(&guard));
         Ok(())
     }
 
@@ -754,7 +777,8 @@ impl TapIsolationEnforcer {
     pub fn detach_vm(&self, vm_id: &str) {
         let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
         guard.remove(vm_id);
-        self.metrics.set_active_programs(guard.len());
+        self.metrics
+            .set_active_programs(count_kernel_attached_programs(&guard));
         let total_conntrack: usize = guard.values().map(|v| v.conntrack.len()).sum();
         self.metrics.set_conntrack_entries(total_conntrack);
     }
@@ -960,4 +984,96 @@ fn parse_ipv4_flow_tuple(frame: &[u8]) -> Option<FlowTuple> {
         dst_port,
         proto,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_vm_without_kernel_handles_keeps_active_programs_zero() {
+        let enforcer =
+            TapIsolationEnforcer::new(TapIsolationConfig::for_node("metal-node-test")).unwrap();
+        assert_eq!(enforcer.metrics().active_programs(), 0);
+
+        enforcer
+            .attach_vm(
+                "vm-1",
+                "org-1",
+                100,
+                Ipv4Addr::new(100, 64, 1, 2),
+                Ipv4Addr::new(100, 96, 1, 2),
+            )
+            .unwrap();
+        enforcer
+            .attach_vm(
+                "vm-2",
+                "org-1",
+                100,
+                Ipv4Addr::new(100, 64, 1, 3),
+                Ipv4Addr::new(100, 96, 1, 3),
+            )
+            .unwrap();
+        assert_eq!(enforcer.metrics().active_programs(), 0);
+        let rendered = enforcer.metrics().render_prometheus().unwrap();
+        assert!(
+            rendered.contains(&format!("{TAP_ACTIVE_PROGRAMS_METRIC} 0")),
+            "expected zero active programs gauge:\n{rendered}"
+        );
+
+        enforcer.detach_vm("vm-1");
+        enforcer.detach_vm("vm-2");
+        assert_eq!(enforcer.metrics().active_programs(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_programs_counts_only_entries_with_kernel_handles() {
+        use std::os::fd::OwnedFd;
+
+        let enforcer =
+            TapIsolationEnforcer::new(TapIsolationConfig::for_node("metal-node-test")).unwrap();
+        enforcer
+            .attach_vm(
+                "vm-in-memory",
+                "org-1",
+                100,
+                Ipv4Addr::new(100, 64, 1, 2),
+                Ipv4Addr::new(100, 96, 1, 2),
+            )
+            .unwrap();
+        enforcer
+            .attach_vm(
+                "vm-kernel",
+                "org-1",
+                100,
+                Ipv4Addr::new(100, 64, 1, 3),
+                Ipv4Addr::new(100, 96, 1, 3),
+            )
+            .unwrap();
+        assert_eq!(enforcer.metrics().active_programs(), 0);
+
+        // Simulate kernel TAP attachment on one of the two VMs using real OwnedFds.
+        let prog_fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let link_fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        {
+            let mut guard = enforcer
+                .attached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get_mut("vm-kernel").unwrap().kernel_handles = Some((prog_fd, link_fd));
+            enforcer
+                .metrics
+                .set_active_programs(count_kernel_attached_programs(&guard));
+        }
+        assert_eq!(enforcer.metrics().active_programs(), 1);
+
+        // Detaching the in-memory-only VM leaves the kernel-attached count at 1.
+        enforcer.detach_vm("vm-in-memory");
+        assert_eq!(enforcer.metrics().active_programs(), 1);
+
+        // Detaching the kernel-attached VM drops the gauge back to 0.
+        enforcer.detach_vm("vm-kernel");
+        assert_eq!(enforcer.metrics().active_programs(), 0);
+    }
 }

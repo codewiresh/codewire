@@ -371,7 +371,8 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         confidential: None,
     };
     let record = manager.create_vm(req).await.expect("create vm");
-    assert_eq!(manager.tap_isolation().metrics().active_programs(), 1);
+    assert!(manager.tap_isolation().policy_for_vm("vm-tap-1").is_some());
+    assert_eq!(manager.tap_isolation().metrics().active_programs(), 0);
     let guest_ip: Ipv4Addr = record.guest_ip.parse().unwrap();
 
     // Exercise one allowed cw-egress flow and one blocked metadata probe.
@@ -436,8 +437,8 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         "missing allow metric:\n{text}"
     );
     assert!(
-        text.contains(&format!("{TAP_ACTIVE_PROGRAMS_METRIC} 1")),
-        "missing active programs gauge:\n{text}"
+        text.contains(&format!("{TAP_ACTIVE_PROGRAMS_METRIC} 0")),
+        "missing honest zero active programs gauge:\n{text}"
     );
     assert!(
         text.contains(&format!("{TAP_CONNTRACK_ENTRIES_METRIC} 1")),

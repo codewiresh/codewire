@@ -44,6 +44,7 @@ impl SignalReason {
 /// when it may write again.
 pub(super) struct RefusalSignal {
     generation: u64,
+    vm_id: Option<String>,
     written: BTreeMap<(SignalReason, RefusalTransport), u64>,
     next: Instant,
 }
@@ -52,6 +53,16 @@ impl RefusalSignal {
     pub(super) fn new(generation: u64, now: Instant) -> Self {
         Self {
             generation,
+            vm_id: None,
+            written: BTreeMap::new(),
+            next: now + INTERVAL,
+        }
+    }
+
+    pub(super) fn with_vm_id(generation: u64, vm_id: impl Into<String>, now: Instant) -> Self {
+        Self {
+            generation,
+            vm_id: Some(vm_id.into()),
             written: BTreeMap::new(),
             next: now + INTERVAL,
         }
@@ -73,6 +84,19 @@ impl RefusalSignal {
         }
     }
 
+    /// Emits any refusal totals that grew since the last write regardless of
+    /// [`INTERVAL`], for final drain on VM shutdown.
+    pub(super) fn flush(&mut self, running: &RunningVm) {
+        let broker_totals = running
+            .egress_refusals()
+            .map(|log| log.network_totals())
+            .unwrap_or_default();
+        let worker_totals = running.worker_drop_totals();
+        for line in self.flush_lines(Instant::now(), &broker_totals, &worker_totals) {
+            eprintln!("{line}");
+        }
+    }
+
     /// The lines for the totals that grew since the last were written, or
     /// none before [`INTERVAL`] has passed since then.
     fn lines(
@@ -84,6 +108,15 @@ impl RefusalSignal {
         if now < self.next {
             return Vec::new();
         }
+        self.flush_lines(now, broker_totals, worker_totals)
+    }
+
+    fn flush_lines(
+        &mut self,
+        now: Instant,
+        broker_totals: &[RefusalTotal],
+        worker_totals: &[WorkerDropTotal],
+    ) -> Vec<String> {
         self.next = now + INTERVAL;
         let mut lines = Vec::new();
         for total in broker_totals {
@@ -118,12 +151,26 @@ impl RefusalSignal {
             return;
         }
         *written = total_count;
-        lines.push(format!(
-            "{MARKER}{{\"generation\":{},\"reason\":\"{}\",\"transport\":\"{}\",\"count\":{count}}}",
-            self.generation,
-            reason.code(),
-            transport.code(),
-        ));
+        match self.vm_id.as_deref() {
+            Some(vm_id) => {
+                let encoded_vm_id =
+                    serde_json::to_string(vm_id).unwrap_or_else(|_| "\"\"".to_owned());
+                lines.push(format!(
+                    "{MARKER}{{\"generation\":{},\"reason\":\"{}\",\"transport\":\"{}\",\"count\":{count},\"vm_id\":{encoded_vm_id}}}",
+                    self.generation,
+                    reason.code(),
+                    transport.code(),
+                ));
+            }
+            None => {
+                lines.push(format!(
+                    "{MARKER}{{\"generation\":{},\"reason\":\"{}\",\"transport\":\"{}\",\"count\":{count}}}",
+                    self.generation,
+                    reason.code(),
+                    transport.code(),
+                ));
+            }
+        }
     }
 }
 
@@ -258,5 +305,108 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn with_vm_id_emits_structured_json_matching_standard_runtime_format() {
+        let start = Instant::now();
+        let mut signal = RefusalSignal::with_vm_id(5, "vm-metal-42", start);
+
+        assert!(
+            signal
+                .lines(
+                    start,
+                    &[total(
+                        RefusalReason::ProtectedAddress,
+                        RefusalTransport::Tcp,
+                        2,
+                    )],
+                    &[worker_total(
+                        WorkerDropReason::SpoofedSource,
+                        RefusalTransport::Udp,
+                        1,
+                    )],
+                )
+                .is_empty()
+        );
+
+        let lines = signal.lines(
+            start + INTERVAL,
+            &[total(
+                RefusalReason::ProtectedAddress,
+                RefusalTransport::Tcp,
+                2,
+            )],
+            &[worker_total(
+                WorkerDropReason::SpoofedSource,
+                RefusalTransport::Udp,
+                1,
+            )],
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "standard runtime: egress-refusal {\"generation\":5,\"reason\":\"protected_address\",\"transport\":\"tcp\",\"count\":2,\"vm_id\":\"vm-metal-42\"}",
+                "standard runtime: egress-refusal {\"generation\":5,\"reason\":\"spoofed_source\",\"transport\":\"udp\",\"count\":1,\"vm_id\":\"vm-metal-42\"}",
+            ]
+        );
+        for (line, expected_reason, expected_transport, expected_count) in [
+            (&lines[0], "protected_address", "tcp", 2),
+            (&lines[1], "spoofed_source", "udp", 1),
+        ] {
+            let object = line
+                .strip_prefix(MARKER)
+                .expect("the line starts with the standard runtime marker");
+            let value: serde_json::Value = serde_json::from_str(object).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "generation": 5,
+                    "reason": expected_reason,
+                    "transport": expected_transport,
+                    "count": expected_count,
+                    "vm_id": "vm-metal-42",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn flush_emits_pending_refusals_before_interval_without_double_counting() {
+        let start = Instant::now();
+        let mut signal = RefusalSignal::with_vm_id(3, "vm-metal-short", start);
+        let broker = [total(
+            RefusalReason::AddressNotAllowed,
+            RefusalTransport::Tcp,
+            4,
+        )];
+        let worker = [worker_total(
+            WorkerDropReason::DialLimit,
+            RefusalTransport::Tcp,
+            2,
+        )];
+
+        // Before INTERVAL, lines() suppresses output but flush_lines() drains it.
+        assert!(
+            signal
+                .lines(start + Duration::from_secs(2), &broker, &worker)
+                .is_empty()
+        );
+        let flushed = signal.flush_lines(start + Duration::from_secs(2), &broker, &worker);
+        assert_eq!(flushed.len(), 2);
+        assert!(flushed[0].contains("\"reason\":\"address_not_allowed\",\"transport\":\"tcp\",\"count\":4,\"vm_id\":\"vm-metal-short\""));
+        assert!(flushed[1].contains("\"reason\":\"dial_limit\",\"transport\":\"tcp\",\"count\":2,\"vm_id\":\"vm-metal-short\""));
+
+        // A subsequent tick or flush with unchanged totals emits nothing.
+        assert!(
+            signal
+                .lines(start + Duration::from_secs(2) + INTERVAL, &broker, &worker)
+                .is_empty()
+        );
+        assert!(
+            signal
+                .flush_lines(start + Duration::from_secs(2) + INTERVAL, &broker, &worker)
+                .is_empty()
+        );
     }
 }

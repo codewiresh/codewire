@@ -495,10 +495,18 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         t_restore.elapsed().as_millis(),
     );
 
+    let refusals = std::sync::Mutex::new(
+        crate::pod_runtime::egress_signal::RefusalSignal::with_vm_id(
+            running.generation(),
+            spec.vm_id.clone(),
+            Instant::now(),
+        ),
+    );
     Ok(Some(MetalHostedVm {
         running,
         guest_log_task: Some(log_forwarder.into_task()),
         sleep,
+        refusals,
         tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
     }))
 }

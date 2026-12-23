@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 
 use super::{
     BOOT_TIMEOUT, EgressMode, POD_VM_ID, PodImageSource, PodPaths, PodRuntimeError, PodSettings,
-    VmState, admit_published_image, baked_catalog, boot_request, ensure_private_dir, guest_log,
-    hibernate, hosted, oci_pull,
+    VmState, admit_published_image, baked_catalog, boot_request, egress_signal, ensure_private_dir,
+    guest_log, hibernate, hosted, oci_pull,
 };
 use crate::image_disk::{CustomImageDiskRecord, admit_custom};
 use crate::runner::{CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm};
@@ -283,6 +283,7 @@ pub struct MetalHostedVm {
     running: RunningVm,
     guest_log_task: Option<tokio::task::JoinHandle<()>>,
     sleep: sleep::MetalSleepControl,
+    refusals: Mutex<egress_signal::RefusalSignal>,
     tokens_ack: TokensAck,
 }
 
@@ -318,9 +319,21 @@ impl MetalHostedVm {
         self.sleep.wait_for_hibernate_arm().await;
     }
 
-    /// Emits a periodic `vm-pause-state` line when due.
+    /// Emits a periodic `vm-pause-state` line and any due `egress-refusal`
+    /// lines when their intervals have elapsed.
     pub async fn write_state_when_due(&self) {
         self.sleep.write_state_when_due().await;
+        self.write_refusals_when_due();
+    }
+
+    /// Emits structured `standard runtime: egress-refusal` lines for any
+    /// `__network-worker` or broker refusals whose totals grew since the last
+    /// interval.
+    pub fn write_refusals_when_due(&self) {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_when_due(&self.running);
     }
 
     /// Non-blocking check for VM exit.
@@ -332,6 +345,10 @@ impl MetalHostedVm {
     /// network worker, preserving its on-disk workspace state for a subsequent
     /// start/resume.
     pub async fn stop(mut self) -> Result<(), PodRuntimeError> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(&self.running);
         if let Some(task) = self.guest_log_task.take() {
             task.abort();
         }
@@ -708,10 +725,16 @@ pub async fn activate_metal_hosted_standby_with_records(
         t_activate.elapsed().as_millis(),
     );
 
+    let refusals = Mutex::new(egress_signal::RefusalSignal::with_vm_id(
+        running.generation(),
+        spec.vm_id.clone(),
+        Instant::now(),
+    ));
     Ok(MetalHostedVm {
         running,
         guest_log_task: Some(log_forwarder.into_task()),
         sleep,
+        refusals,
         tokens_ack,
     })
 }
