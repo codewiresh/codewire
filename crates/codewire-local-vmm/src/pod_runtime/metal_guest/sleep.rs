@@ -279,7 +279,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         memory_mib: spec.memory_mib.max(512),
         state_disk_bytes: disk_bytes,
         root_disk_bytes: crate::pod_runtime::settings::DEFAULT_ROOT_DISK_BYTES,
-        docker_disk_bytes: None,
+        docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
         workspace_image,
         image_source,
         platform_peers: cfg.platform_peers.clone(),

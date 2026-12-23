@@ -454,7 +454,7 @@ async fn boot_standby_with_runner(
         memory_mib: spec.memory_mib.max(512),
         state_disk_bytes: disk_bytes,
         root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
-        docker_disk_bytes: None,
+        docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
         workspace_image,
         image_source,
         platform_peers: cfg.platform_peers.clone(),
@@ -964,7 +964,7 @@ pub fn seed_empty_state_disk_from_template(
     Ok(Some((dst, mode.as_str())))
 }
 
-pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 pub const GOLDEN_MANIFEST_FILE: &str = "manifest.json";
 const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v1\0";
 
@@ -1152,6 +1152,10 @@ pub async fn capture_metal_hosted_golden_snapshot(
         move_or_clone_file(&src, &dst, 0o400)?;
     }
     move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
+    let src_docker_disk = vm_dir.join("disks").join("docker.raw");
+    if src_docker_disk.exists() {
+        move_or_clone_file(&src_docker_disk, &out_disks.join("docker.raw"), 0o400)?;
+    }
 
     let workspace_image = spec
         .custom_image
@@ -1278,6 +1282,16 @@ pub fn stage_golden_snapshot_into_engine_root(
     fs::set_permissions(&state_dst, fs::Permissions::from_mode(0o600))?;
     created.push(state_dst);
 
+    let docker_src_path = golden_dir.join("disks").join("docker.raw");
+    if docker_src_path.exists() {
+        let docker_dst = disks_dir.join("docker.raw");
+        let docker_src = File::open(&docker_src_path)?;
+        let (_target, _docker_mode) =
+            crate::fs_clone::clone_or_copy(&docker_src, &docker_dst, |_| Ok(()))?;
+        fs::set_permissions(&docker_dst, fs::Permissions::from_mode(0o600))?;
+        created.push(docker_dst);
+    }
+
     let mut mem_mode = "copy";
     for name in CHECKPOINT_VMM_FILES {
         let src_path = golden_dir.join("vmm").join(name);
@@ -1393,7 +1407,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         memory_mib: spec.memory_mib.max(512),
         state_disk_bytes: disk_bytes,
         root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
-        docker_disk_bytes: None,
+        docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
         workspace_image,
         image_source,
         platform_peers: cfg.platform_peers.clone(),
