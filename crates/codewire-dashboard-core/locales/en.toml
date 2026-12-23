@@ -85,7 +85,7 @@
 "public.log_in" = "Log in"
 "public.sign_up" = "Sign up"
 "public.menu" = "Menu"
-"home.title" = "Codewire — Give every agent its own computer."
+"home.title" = "Codewire — Infrastructure for AI agents and their humans."
 "home.description" = "Run coding agents in isolated Linux VMs with persistent storage, private networking, and keys that never enter the machine. Locally or in the cloud."
 "pricing.title" = "Pricing — Codewire"
 "pricing.description" = "Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level."
@@ -93,7 +93,7 @@
 "terms.title" = "Terms of service — Codewire"
 
 # Home page — Hero & Quickstart
-"home.hero.headline" = "Give every agent its own computer."
+"home.hero.headline" = "Infrastructure for AI agents and their humans."
 "home.hero.sub" = "Run coding agents in isolated Linux VMs with persistent storage, private networking, and keys that never enter the machine. Locally or in the cloud."
 "home.hero.oss" = "Open source (AGPL-3.0)"
 "home.hero.no_account" = "Local VMs need no account"

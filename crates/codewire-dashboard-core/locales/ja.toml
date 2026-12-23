@@ -86,7 +86,7 @@
 "public.log_in" = "ログイン"
 "public.sign_up" = "新規登録"
 "public.menu" = "メニュー"
-"home.title" = "Codewire — すべてのエージェントに専用のコンピュータを。"
+"home.title" = "Codewire — AIエージェントと人間のためのインフラストラクチャ。"
 "home.description" = "永続ストレージ、プライベートネットワーキング、そしてマシン内に入らないキーを備えた隔離されたLinux VMでコーディングエージェントを実行。ローカルでもクラウドでも。"
 "pricing.title" = "料金 — Codewire"
 "pricing.description" = "ローカルVMはずっと無料。クラウドプランには毎月のコンピュート枠、認証情報＋シークレットプロキシ、ネットワークエグレス制御が含まれます。"
@@ -94,7 +94,7 @@
 "terms.title" = "利用規約 — Codewire"
 
 # Home page — Hero & Quickstart
-"home.hero.headline" = "すべてのエージェントに専用のコンピュータを。"
+"home.hero.headline" = "AIエージェントと人間のためのインフラストラクチャ。"
 "home.hero.sub" = "永続ストレージ、プライベートネットワーキング、そしてマシン内に入らないキーを備えた隔離されたLinux VMでコーディングエージェントを実行。ローカルでもクラウドでも。"
 "home.hero.oss" = "オープンソース (AGPL-3.0)"
 "home.hero.no_account" = "ローカルVMはアカウント不要"

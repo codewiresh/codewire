@@ -85,7 +85,7 @@
 "public.log_in" = "登录"
 "public.sign_up" = "注册"
 "public.menu" = "菜单"
-"home.title" = "Codewire — 为每个智能体配备专属计算机。"
+"home.title" = "Codewire — 面向 AI 智能体及其人类协作者的基础设施。"
 "home.description" = "在隔离的 Linux VM 中运行编程智能体，内置持久化存储、私有网络以及永不进入机器的密钥。支持本地或云端运行。"
 "pricing.title" = "定价 — Codewire"
 "pricing.description" = "本地 VM 永久免费。云端方案包含每月计算额度、凭据与密钥代理以及网络出口控制。"
@@ -93,7 +93,7 @@
 "terms.title" = "服务条款 — Codewire"
 
 # Home page — Hero & Quickstart
-"home.hero.headline" = "为每个智能体配备专属计算机。"
+"home.hero.headline" = "面向 AI 智能体及其人类协作者的基础设施。"
 "home.hero.sub" = "在隔离的 Linux VM 中运行编程智能体，内置持久化存储、私有网络以及永不进入机器的密钥。支持本地或云端运行。"
 "home.hero.oss" = "开源 (AGPL-3.0)"
 "home.hero.no_account" = "本地 VM 无需注册账号"
