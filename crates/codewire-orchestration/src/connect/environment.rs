@@ -22,7 +22,7 @@ use super::sandbox_self::{
     resolve_descendant_caller, resolve_self_or_descendant_caller, sandbox_acting_user,
 };
 use crate::api::ApiState;
-use crate::api::create::{CreateEnvironmentBody, create_environment_core};
+use crate::api::create::{CreateEnvironmentBody, create_environment_with_withheld_core};
 use crate::api::env_access::{
     AccessGrant, GrantAccessBody, grant_environment_access_core, list_environment_access_core,
     revoke_environment_access_core,
@@ -292,11 +292,28 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         };
         let (pending_audit, audit_done) = super::audit::pending_created_audit(credential).unzip();
         body.inline_created_audit = pending_audit;
-        let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
-            .await
-            .map_err(|error| {
-                create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
-            })?;
+        let created = Box::pin(create_environment_with_withheld_core(
+            &self.state,
+            &user,
+            &org_id,
+            body,
+        ))
+        .await
+        .map_err(|error| {
+            create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
+        })?;
+        let environment = created.environment;
+        let withheld_credentials = created
+            .withheld_credentials
+            .into_iter()
+            .map(|entry| proto::WithheldCredential {
+                profile_name: entry.profile_name,
+                capability_slot: entry.capability_slot,
+                credential: Some(super::credentials::proto_credential(entry.credential)).into(),
+                ..Default::default()
+            })
+            .collect();
+        let withheld_credentials_checked = created.withheld_credentials_checked;
         let err_org_id = org_id.clone();
         let err_user_id = user.user_id.clone();
         super::audit::spawn_created_if_needed(
@@ -325,6 +342,8 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                 })?,
             )
             .into(),
+            withheld_credentials,
+            withheld_credentials_checked,
             ..Default::default()
         })
     }

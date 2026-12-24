@@ -43,6 +43,39 @@ pub struct EnvironmentClient {
     inner: CodewireClient,
 }
 
+/// Outcome of `CreateEnvironment`, carrying the created environment and
+/// server-evaluated withheld credentials when the server supports them.
+#[derive(Debug)]
+pub struct CreatedEnvironment {
+    pub environment: Environment,
+    /// `Some(entries)` when the server evaluated withheld credentials during
+    /// creation (including empty when all credentials are usable); `None` when
+    /// talking to an older server or replaying an idempotent request so the
+    /// CLI falls back to `GetAccessProfile` + `ListCredentials`.
+    pub withheld_credentials: Option<Vec<rpc::WithheldCredential>>,
+}
+
+fn created_environment_from_response(
+    response: rpc::CreateEnvironmentResponse,
+    org_id: Option<&str>,
+    request: &CreateEnvironmentRequest,
+) -> anyhow::Result<CreatedEnvironment> {
+    let environment = response
+        .environment
+        .into_option()
+        .map(environment_from_proto)
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("CreateEnvironment returned no environment"))?;
+    validate_created_environment(&environment, org_id, request)?;
+    let withheld_credentials = response
+        .withheld_credentials_checked
+        .then_some(response.withheld_credentials);
+    Ok(CreatedEnvironment {
+        environment,
+        withheld_credentials,
+    })
+}
+
 impl EnvironmentClient {
     #[cfg(test)]
     pub(crate) fn for_test(inner: CodewireClient) -> Self {
@@ -145,6 +178,17 @@ impl EnvironmentClient {
         org_id: &str,
         request: &CreateEnvironmentRequest,
     ) -> anyhow::Result<Environment> {
+        Ok(self
+            .create_environment_with_withheld(org_id, request)
+            .await?
+            .environment)
+    }
+
+    pub async fn create_environment_with_withheld(
+        &self,
+        org_id: &str,
+        request: &CreateEnvironmentRequest,
+    ) -> anyhow::Result<CreatedEnvironment> {
         let response = match self
             .inner
             .create_environment(proto_create_environment_request(org_id, request))
@@ -153,23 +197,17 @@ impl EnvironmentClient {
             Ok(response) => response,
             Err(error) => return Err(self.refusal(error, org_id).await),
         };
-        let environment = response
-            .environment
-            .into_option()
-            .map(environment_from_proto)
-            .transpose()?
-            .ok_or_else(|| anyhow::anyhow!("CreateEnvironment returned no environment"))?;
-        validate_created_environment(&environment, Some(org_id), request)?;
-        Ok(environment)
+        created_environment_from_response(response, Some(org_id), request)
     }
 
     /// Creates in the organization the server resolves from `selector`: an ID
-    /// or slug, or when empty the caller's only one (#3747).
-    pub async fn create_environment_resolving_org(
+    /// or slug, or when empty the caller's only one (#3747), returning
+    /// server-evaluated withheld credentials when present.
+    pub async fn create_environment_resolving_org_with_withheld(
         &self,
         selector: &str,
         request: &CreateEnvironmentRequest,
-    ) -> Result<Environment, ResolvingCreateError> {
+    ) -> Result<CreatedEnvironment, ResolvingCreateError> {
         let mut message = proto_create_environment_request("", request);
         message.organization = Some(selector.to_owned());
         let response = match self.inner.create_environment(message).await {
@@ -186,16 +224,10 @@ impl EnvironmentClient {
                     self.refusal(error, selector).await,
                 ));
             }
-            Err(error) => return Err(ResolvingCreateError::from_client(error)),
+            Err(error) => return Err(ResolvingCreateError::from_client(error, request)),
         };
-        let environment = response
-            .environment
-            .into_option()
-            .map(environment_from_proto)
-            .transpose()?
-            .ok_or_else(|| anyhow::anyhow!("CreateEnvironment returned no environment"))?;
-        validate_created_environment(&environment, None, request)?;
-        Ok(environment)
+        created_environment_from_response(response, None, request)
+            .map_err(ResolvingCreateError::Other)
     }
 
     /// One complete selection CAS. Never refetch or retry a conflict: the
@@ -1245,6 +1277,10 @@ pub enum ResolvingCreateError {
     /// A server without the `organization` field refused the empty `org_id`
     /// at its first check, so nothing was created: list, then create by ID.
     OlderServer,
+    /// A server without server-side profile resolution refused a create with a
+    /// credential profile and omitted `expected_profile_revision`, so nothing
+    /// was created: resolve the profile client-side and retry.
+    OlderServerUnresolvedProfile,
     NoOrganizations,
     NoOrganizationSelected,
     OrganizationNotAvailable,
@@ -1252,7 +1288,17 @@ pub enum ResolvingCreateError {
 }
 
 impl ResolvingCreateError {
-    fn from_client(error: ClientError) -> Self {
+    fn from_client(error: ClientError, request: &CreateEnvironmentRequest) -> Self {
+        let unresolved_profile = request.project_spec.credentials.is_some()
+            && request.expected_profile_revision.is_none();
+        if unresolved_profile
+            && error.code() == ErrorCode::InvalidArgument
+            && error
+                .message()
+                .contains("invalid environment source selection")
+        {
+            return Self::OlderServerUnresolvedProfile;
+        }
         match error.reason() {
             Some("ORG_NOT_FOUND") => Self::OlderServer,
             Some("NO_ORGANIZATIONS") => Self::NoOrganizations,
@@ -1276,17 +1322,50 @@ fn validate_created_environment(
     org_id: Option<&str>,
     request: &CreateEnvironmentRequest,
 ) -> anyhow::Result<()> {
+    canonical_selection_id(&environment.id)?;
+    anyhow::ensure!(
+        org_id.is_none_or(|org_id| environment.org_id == org_id) && !environment.org_id.is_empty(),
+        "environment creation returned a different organization or source selection"
+    );
+    if request.project_spec.credentials.is_some() && request.expected_profile_revision.is_none() {
+        let actual = environment.source_selection.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "environment creation returned a different organization or source selection"
+            )
+        })?;
+        validate_source_selection(actual, true)?;
+        let requested_id = request
+            .project_spec
+            .credentials
+            .as_ref()
+            .and_then(|binding| {
+                codewire_project::StorageReference::profile(&binding.profile)
+                    .ok()
+                    .and_then(|reference| reference.selector.strip_prefix("id:").map(str::to_owned))
+            });
+        let id_matches = requested_id.as_deref().is_none_or(|id| {
+            actual
+                .credentials
+                .as_ref()
+                .is_some_and(|binding| binding.profile == format!("platform:id:{id}"))
+        });
+        anyhow::ensure!(
+            actual.secrets == request.project_spec.secrets
+                && actual.credentials.is_some()
+                && actual.profile_revision.is_some()
+                && id_matches,
+            "environment creation returned a different organization or source selection"
+        );
+        return Ok(());
+    }
     let expected = EnvironmentSourceSelection {
         secrets: request.project_spec.secrets.clone(),
         credentials: request.project_spec.credentials.clone(),
         profile_revision: request.expected_profile_revision,
     };
     validate_source_selection(&expected, true)?;
-    canonical_selection_id(&environment.id)?;
     anyhow::ensure!(
-        org_id.is_none_or(|org_id| environment.org_id == org_id)
-            && !environment.org_id.is_empty()
-            && environment.source_selection.as_ref() == Some(&expected),
+        environment.source_selection.as_ref() == Some(&expected),
         "environment creation returned a different organization or source selection"
     );
     Ok(())
@@ -2849,5 +2928,39 @@ credentials: {profile: platform:user/work}
                 "created_at": "2026-01-01T00:00:00Z"
             })
         );
+    }
+
+    #[test]
+    fn validate_created_environment_accepts_server_resolved_profile_and_rejects_tampering() {
+        let mut request = CreateEnvironmentRequest::default();
+        request.project_spec.credentials = Some(codewire_project::CredentialBinding {
+            profile: "dogfood".into(),
+        });
+        request.expected_profile_revision = None;
+
+        let mut env = Environment {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            org_id: "org-123".into(),
+            source_selection: Some(EnvironmentSourceSelection {
+                secrets: Default::default(),
+                credentials: Some(codewire_project::CredentialBinding {
+                    profile: "platform:id:22222222-2222-4222-8222-222222222222".into(),
+                }),
+                profile_revision: Some(4),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_created_environment(&env, None, &request).is_ok());
+
+        // Rejects missing profile revision when server claims no revision.
+        env.source_selection.as_mut().unwrap().profile_revision = None;
+        assert!(validate_created_environment(&env, None, &request).is_err());
+
+        // Rejects mismatched explicit profile ID.
+        env.source_selection.as_mut().unwrap().profile_revision = Some(4);
+        request.project_spec.credentials = Some(codewire_project::CredentialBinding {
+            profile: "platform:id:33333333-3333-4333-8333-333333333333".into(),
+        });
+        assert!(validate_created_environment(&env, None, &request).is_err());
     }
 }

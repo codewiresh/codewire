@@ -3,7 +3,262 @@
 
 use super::*;
 
+/// Result of admitting a pending generation-0 environment's access profile
+/// binding under an already-locked owner and profile. Carries the locked
+/// credential metadata so the caller can insert the binding row in the same
+/// CTE as the environment row and compute withheld-credential notices with no
+/// extra database queries.
+#[derive(Debug)]
+pub struct AdmittedPendingBinding {
+    pub credentials: BTreeMap<CredentialId, CredentialMetadata>,
+    pub github_connection_id: Option<CredentialId>,
+    pub confirmed_by: Option<String>,
+    pub confirmed_by_user_token: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedProfileEntryRow {
+    id: String,
+    name: String,
+    revision: i64,
+    capability_slot: Option<String>,
+    credential_id: Option<String>,
+}
+
+fn assemble_locked_profile(
+    owner: &Owner,
+    expected_id: Option<&AccessProfileId>,
+    rows: Vec<LockedProfileEntryRow>,
+) -> Result<AccessProfile, Error> {
+    let Some(first) = rows.first() else {
+        return Err(Error::NotFound);
+    };
+    let id = match expected_id {
+        Some(id) => id.clone(),
+        None => AccessProfileId::parse(first.id.clone()).map_err(|_| Error::CorruptRecord)?,
+    };
+    let name = AccessProfileName::parse(first.name.clone()).map_err(|_| Error::CorruptRecord)?;
+    let revision = positive(first.revision)?;
+    let mut entry_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        match (row.capability_slot, row.credential_id) {
+            (Some(slot), Some(cred)) => entry_rows.push((slot, cred)),
+            (None, None) => {}
+            _ => return Err(Error::CorruptRecord),
+        }
+    }
+    let (entries, bound_entries) = parse_profile_entry_rows(entry_rows)?;
+    Ok(AccessProfile {
+        id,
+        placement: Placement::Platform,
+        owner: owner.clone(),
+        name,
+        revision,
+        entries,
+        bound_entries,
+    })
+}
+
+async fn lock_credentials_in_order_strict(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &Owner,
+    ids: &[&CredentialId],
+) -> Result<Vec<(CredentialId, CredentialMetadata)>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (user_id, organization_id) = owner_columns(owner);
+    let rows: Vec<OrderedCredentialRow> = sqlx::query_as(LOCK_CREDENTIALS_IN_ORDER)
+        .bind(ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+        .bind(user_id)
+        .bind(organization_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_error)?;
+    let mut rows = rows.into_iter();
+    let mut locked = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let Some(row) = rows.next() else {
+            return Err(Error::DatabaseUnavailable);
+        };
+        if usize::try_from(row.ordinal).ok() != Some(index + 1) {
+            return Err(Error::DatabaseUnavailable);
+        }
+        if row.credential.exists_for_other_owner {
+            return Err(Error::NotFound);
+        }
+        locked.push(((*id).clone(), row.credential.metadata(owner, id)?));
+    }
+    Ok(locked)
+}
+
+async fn lock_profile_credentials_strict(
+    tx: &mut Transaction<'_, Postgres>,
+    profile: &AccessProfile,
+) -> Result<
+    (
+        BTreeMap<CredentialId, CredentialMetadata>,
+        Option<CredentialId>,
+    ),
+    Error,
+> {
+    let ids: Vec<&CredentialId> = profile
+        .entries
+        .values()
+        .chain(profile.bound_entries.values())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut credentials: BTreeMap<_, _> =
+        lock_credentials_in_order_strict(tx, &profile.owner, &ids)
+            .await?
+            .into_iter()
+            .collect();
+    let mut github_connection_id = None;
+    if profile.includes_github()
+        && let Some(id) = crate::store::active_github_connection(&mut **tx, &profile.owner)
+            .await
+            .map_err(credential_error)?
+    {
+        if !credentials.contains_key(&id) {
+            let mut locked = lock_credentials_in_order_strict(tx, &profile.owner, &[&id]).await?;
+            let (locked_id, metadata) = locked.pop().ok_or(Error::NotFound)?;
+            credentials.insert(locked_id, metadata);
+        }
+        github_connection_id = Some(id);
+    }
+    Ok((credentials, github_connection_id))
+}
+
 impl PlatformAccessProfileStore {
+    /// Load and SHARE-lock a profile and its entries in one SQL round-trip
+    /// when the caller already holds the owner lock in `tx`.
+    pub async fn get_locked_owner_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        id: &AccessProfileId,
+        revision: Option<u64>,
+    ) -> Result<AccessProfile, Error> {
+        let (user_id, organization_id) = owner_columns(owner);
+        let requested_revision = revision.map(generation).transpose()?;
+        let rows: Vec<LockedProfileEntryRow> = sqlx::query_as(
+            "WITH locked AS ( \
+                 SELECT name, current_revision \
+                   FROM public.codewire_platform_lock_profile($1::text, $2::text, $3::text) \
+             ), \
+             target AS ( \
+                 SELECT l.name, COALESCE($4::bigint, l.current_revision) AS revision \
+                   FROM locked l \
+             ), \
+             rev AS ( \
+                 SELECT t.name, t.revision \
+                   FROM target t \
+                   JOIN platform_access_profile_revisions r \
+                     ON r.profile_id = $1::text AND r.revision = t.revision \
+             ) \
+             SELECT $1::text AS id, rev.name, rev.revision, e.capability_slot, e.credential_id \
+               FROM rev \
+               LEFT JOIN platform_access_profile_entries e \
+                 ON e.profile_id = $1::text AND e.revision = rev.revision \
+              ORDER BY e.capability_slot",
+        )
+        .bind(id.as_str())
+        .bind(user_id)
+        .bind(organization_id)
+        .bind(requested_revision)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        assemble_locked_profile(owner, Some(id), rows)
+    }
+
+    /// Resolve a profile by name, SHARE-lock it, verify its current revision,
+    /// and load its entries in one SQL round-trip when the caller already
+    /// holds the owner lock in `tx`.
+    pub async fn resolve_locked_owner_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        name: &AccessProfileName,
+    ) -> Result<AccessProfile, Error> {
+        let (user_id, organization_id) = owner_columns(owner);
+        let rows: Vec<LockedProfileEntryRow> = sqlx::query_as(
+            "WITH found AS ( \
+                 SELECT id FROM platform_access_profiles \
+                  WHERE (user_id=$1 OR organization_id=$2) AND lower(name)=lower($3) \
+                  FOR SHARE \
+             ), \
+             locked AS ( \
+                 SELECT f.id, l.name, l.current_revision \
+                   FROM found f \
+                   CROSS JOIN LATERAL public.codewire_platform_lock_profile(f.id, $1::text, $2::text) l \
+             ), \
+             rev AS ( \
+                 SELECT l.id, l.name, l.current_revision AS revision \
+                   FROM locked l \
+                   JOIN platform_access_profile_revisions r \
+                     ON r.profile_id = l.id AND r.revision = l.current_revision \
+             ) \
+             SELECT rev.id, rev.name, rev.revision, e.capability_slot, e.credential_id \
+               FROM rev \
+               LEFT JOIN platform_access_profile_entries e \
+                 ON e.profile_id = rev.id AND e.revision = rev.revision \
+              ORDER BY e.capability_slot",
+        )
+        .bind(user_id)
+        .bind(organization_id)
+        .bind(name.as_str())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        assemble_locked_profile(owner, None, rows)
+    }
+
+    /// Admit credentials and personal confirmation for a newly-inserted
+    /// generation-0 pending environment when the caller already holds the
+    /// owner locks and has already locked `profile` in `tx`.
+    ///
+    /// Uses one batched recursive-CTE query (`LOCK_CREDENTIALS_IN_ORDER`) in
+    /// strict fail-closed mode instead of 2 queries per credential.
+    pub async fn admit_pending_binding_for_locked_profile_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: &GrantContext,
+        profile: &AccessProfile,
+        binding: &EnvironmentAccessBinding,
+        personal_confirmation: &PersonalConfirmation,
+    ) -> Result<AdmittedPendingBinding, Error> {
+        validate_binding(context, binding)?;
+        if context.environment_generation != 0 || context.placement != GrantPlacement::Platform {
+            return Err(Error::InvalidInput);
+        }
+        if context.organization_id.is_none() {
+            return Err(Error::InvalidInput);
+        }
+        if binding.profile_id != profile.id || binding.profile_revision != profile.revision {
+            return Err(Error::InvalidInput);
+        }
+        validate_personal_confirmation(context, profile, personal_confirmation)?;
+        let (credentials, github_connection_id) =
+            lock_profile_credentials_strict(tx, profile).await?;
+        validate_profile_entries(profile, &credentials, &self.catalog).map_err(access_error)?;
+        for credential in credentials.values() {
+            let authorized = context.authorized_credentials.contains(&credential.id)
+                || github_connection_id.as_ref() == Some(&credential.id);
+            if !authorized {
+                return Err(Error::UnsupportedEntry);
+            }
+        }
+        let (confirmed_by, confirmed_by_user_token) = personal_confirmation.columns();
+        Ok(AdmittedPendingBinding {
+            credentials,
+            github_connection_id,
+            confirmed_by: confirmed_by.map(str::to_owned),
+            confirmed_by_user_token: confirmed_by_user_token.map(str::to_owned),
+        })
+    }
+
     /// The context must already authorize this exact environment and selection.
     /// This does not increment or invent an environment operation generation.
     /// Personal confirmation is an explicit per-call choice attributed to the

@@ -1015,10 +1015,19 @@ pub(crate) fn insert_refused(error: sqlx::Error) -> AppError {
     }
 }
 
+/// Outcome of `create_environment_with_withheld_core`, carrying the created
+/// environment and any withheld credentials evaluated during profile admission.
+pub(crate) struct CreateEnvironmentOutcome {
+    pub(crate) environment: Environment,
+    pub(crate) withheld_credentials: Vec<super::environment_sources::WithheldCredentialEntry>,
+    pub(crate) withheld_credentials_checked: bool,
+}
+
 enum InsertEnvironmentAttempt {
     Inserted {
         environment: Box<Environment>,
         prefetch: Option<Box<inline_warm::InlineWarmPrefetch>>,
+        withheld_credentials: Vec<super::environment_sources::WithheldCredentialEntry>,
     },
     RetryWithExclusiveOrgLock,
 }
@@ -1042,7 +1051,11 @@ async fn insert_environment_with_inline_row(
     direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
     metal_v2: Option<&inline_warm::MetalV2InsertPlan>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
-) -> AppResult<(Environment, Option<Box<inline_warm::InlineWarmPrefetch>>)> {
+) -> AppResult<(
+    Environment,
+    Option<Box<inline_warm::InlineWarmPrefetch>>,
+    Vec<super::environment_sources::WithheldCredentialEntry>,
+)> {
     let backend = p.backend();
     let project_spec = serde_json::to_value(&p.body.project_spec).map_err(|error| {
         tracing::error!(%error, "serialize environment project spec");
@@ -1066,7 +1079,7 @@ async fn insert_environment_with_inline_row(
         crate::quota::OrgLockMode::Share
     };
 
-    let (environment, prefetch) = match Box::pin(insert_environment_attempt(
+    let (environment, prefetch, withheld_credentials) = match Box::pin(insert_environment_attempt(
         pool,
         &p,
         &project_spec,
@@ -1081,7 +1094,8 @@ async fn insert_environment_with_inline_row(
         InsertEnvironmentAttempt::Inserted {
             environment,
             prefetch,
-        } => (*environment, prefetch),
+            withheld_credentials,
+        } => (*environment, prefetch, withheld_credentials),
         InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
             let fresh_quota = admission_quota(pool, p.org_id).await?;
             match Box::pin(insert_environment_attempt(
@@ -1099,7 +1113,8 @@ async fn insert_environment_with_inline_row(
                 InsertEnvironmentAttempt::Inserted {
                     environment,
                     prefetch,
-                } => (*environment, prefetch),
+                    withheld_credentials,
+                } => (*environment, prefetch, withheld_credentials),
                 InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
                     unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
                 }
@@ -1109,7 +1124,7 @@ async fn insert_environment_with_inline_row(
     if let Some(snapshot_id) = p.body.source_snapshot_id.as_deref() {
         touch_source_snapshot_last_used(pool, p.org_id, snapshot_id).await;
     }
-    Ok((environment, prefetch))
+    Ok((environment, prefetch, withheld_credentials))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1138,39 +1153,16 @@ async fn insert_environment_attempt(
         && p.body.network.is_none()
         && p.body.network_policy.is_none()
         && p.body.tailscale.is_none();
-    let candidate_generated_name = (plain_create && p.name.as_deref().is_none_or(str::is_empty))
+    let candidate_generated_name = p
+        .name
+        .as_deref()
+        .is_none_or(str::is_empty)
         .then(|| format!("env-{}", generate_short_id()));
     // Pre-generate the environment ID once so sharded-bucket quota admission
     // locks the exact deterministic bucket row (`codewire_org_quota_bucket(id)`)
     // that the `AFTER INSERT` trigger on `environments` will increment.
     let pregenerated_env_id = uuid::Uuid::new_v4().to_string();
 
-    const SQL: &str = r#"WITH env_ins AS (
-            INSERT INTO environments
-                (org_id, created_by, preset_id, type, name,
-                 cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
-                 shutdown_at, project_spec, source_snapshot_id,
-                 runtime_backend, host_id, create_request_id, idle_stop_seconds,
-                 systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
-                 labels, visibility,
-                 parent_environment_id, root_environment_id,
-                 spawn_depth, spawn_max_depth, spawn_max_children,
-                 region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
-                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                 $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
-             RETURNING id
-         ),
-         lease_ins AS (
-             INSERT INTO organization_mutation_leases
-                 (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
-             SELECT $29, $1, 'environment_runtime_dispatch',
-                    NOW() + ($30 * INTERVAL '1 second'), env_ins.id, $31
-               FROM env_ins
-              WHERE $29::text IS NOT NULL
-         )
-         SELECT id FROM env_ins"#;
     let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
         pool.clone(),
         codewire_access::builtin_provider_catalog(),
@@ -1185,7 +1177,7 @@ async fn insert_environment_attempt(
             p.user,
             p.org_id,
             lock_mode,
-            plain_create,
+            true,
             candidate_generated_name.as_deref(),
         )
         .await?;
@@ -1272,7 +1264,7 @@ async fn insert_environment_attempt(
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile, p.isolation_tier)?;
-    let (environment, prefetch) = if plain_create {
+    let (environment, prefetch, withheld_credentials) = if plain_create {
         super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
             p.user,
@@ -1378,7 +1370,7 @@ async fn insert_environment_attempt(
             None
         };
         if let Some((environment, prefetch)) = combined_result {
-            (environment, prefetch)
+            (environment, prefetch, Vec::new())
         } else {
             let name = if candidate_name_locked
                 && let Some(candidate_name) = candidate_generated_name
@@ -1579,12 +1571,89 @@ async fn insert_environment_attempt(
             } else {
                 None
             };
-            (environment, prefetch)
+            (environment, prefetch, Vec::new())
         }
     } else {
-        let name =
-            environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?;
-        let row = sqlx::query(SQL)
+        let mut admitted = p.body.clone();
+        let prepared_sources = super::environment_sources::prepare_create_sources_before_insert_in(
+            &mut transaction,
+            &profiles,
+            p.user,
+            p.org_id,
+            &pregenerated_env_id,
+            &mut admitted,
+            true,
+        )
+        .await?;
+        let admitted_project_spec =
+            serde_json::to_value(&admitted.project_spec).map_err(|error| {
+                tracing::error!(%error, "serialize admitted environment project spec");
+                coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to serialize environment project specification",
+                )
+            })?;
+        let name = if candidate_name_locked
+            && let Some(candidate_name) = candidate_generated_name
+            && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
+        {
+            candidate_name
+        } else {
+            environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?
+        };
+        let profile_binding = prepared_sources.profile_binding.as_ref();
+        let can_skip_select_join = source_snapshot_id.is_none()
+            && p.body.network.is_none()
+            && p.body.network_access.is_none()
+            && p.body.network_policy.is_none()
+            && p.body.tailscale.is_none()
+            && host_id.is_none()
+            && (preset_id.is_none() || p.preset_name.is_some());
+        const NON_PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
+                INSERT INTO environments
+                    (org_id, created_by, preset_id, type, name,
+                     cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                     shutdown_at, project_spec, source_snapshot_id,
+                     runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                     systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                     labels, visibility,
+                     parent_environment_id, root_environment_id,
+                     spawn_depth, spawn_max_depth, spawn_max_children,
+                     region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                     CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
+                     $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                     $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
+                 RETURNING id, state, desired_state, recoverable, state_changed_at,
+                           retry_count, environment_operation_generation, shutdown_at,
+                           total_running_seconds, created_at, protected
+             ),
+             access_ins AS (
+                 INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
+                 SELECT id, $2, 'owner', $2 FROM env_ins
+             ),
+             lease_ins AS (
+                 INSERT INTO organization_mutation_leases
+                     (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+                 SELECT $29, $1, 'environment_runtime_dispatch',
+                        NOW() + ($30 * INTERVAL '1 second'), env_ins.id, $31
+                   FROM env_ins
+                  WHERE $29::text IS NOT NULL
+             ),
+             binding_ins AS (
+                 INSERT INTO platform_environment_access_bindings
+                     (environment_id, profile_id, profile_revision,
+                      personal_owner_confirmed_by, personal_owner_confirmed_by_user_token)
+                 SELECT env_ins.id, $39, $40, $41, $42
+                   FROM env_ins
+                  WHERE $39::text IS NOT NULL
+             )
+             SELECT id, state, desired_state, recoverable, state_changed_at,
+                    retry_count, environment_operation_generation, shutdown_at,
+                    total_running_seconds, created_at, protected
+               FROM env_ins"#;
+        let row = sqlx::query(NON_PLAIN_INSERT_SQL)
             .bind(p.org_id)
             .bind(&p.user.user_id)
             .bind(preset_id)
@@ -1596,7 +1665,7 @@ async fn insert_environment_attempt(
             .bind(p.isolation_tier)
             .bind(p.ttl_seconds)
             .bind(p.ttl_seconds)
-            .bind(project_spec)
+            .bind(&admitted_project_spec)
             .bind(source_snapshot_id)
             .bind(backend.as_str())
             .bind(host_id.as_deref())
@@ -1623,96 +1692,105 @@ async fn insert_environment_attempt(
             .bind(&pregenerated_env_id)
             .bind(p.body.desktop_wallpaper.as_str())
             .bind(p.body.cache_scope.as_deref())
+            .bind(profile_binding.map(|b| b.profile_id.as_str()))
+            .bind(profile_binding.map(|b| b.profile_revision))
+            .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
+            .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
-        let environment_id: String = row.try_get("id")?;
-        if let Some(snapshot_id) = source_snapshot_id {
-            let fork = (p.org_id, snapshot_id, environment_id.as_str());
-            super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork).await?;
-        }
-        let mut admitted = p.body.clone();
-        super::environment_sources::admit_create_sources_for_new_environment_in(
-            &mut transaction,
-            &profiles,
-            p.user,
-            p.org_id,
-            &environment_id,
-            &mut admitted,
-        )
-        .await?;
-        if let Some(network_id) = p.body.network.as_deref() {
-            // The node takes the environment's name, generated or chosen.
-            if !crate::environment_mesh::valid_node_name(&name) {
-                return Err(invalid_node_name());
+        let environment = if can_skip_select_join {
+            build_plain_inserted_environment_with_selection(
+                &row,
+                p,
+                preset_id,
+                name,
+                idle_stop_seconds,
+                idle_suspend_seconds,
+                idle_hibernate_seconds,
+                p.body.dedicated_cpu || p.isolation_tier == "confidential",
+                Some(prepared_sources.selection),
+            )?
+        } else {
+            let environment_id: String = row.try_get("id")?;
+            if let Some(snapshot_id) = source_snapshot_id {
+                let fork = (p.org_id, snapshot_id, environment_id.as_str());
+                super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork)
+                    .await?;
             }
-            if let Some(requested_access) = p.body.network_access.as_deref() {
-                let requested_rank = crate::api::mesh_peer::access_rank(requested_access);
-                if requested_rank == 0 {
-                    return Err(AppError::BadRequest(
-                        "network_access must be ports, managed, or commands".into(),
-                    ));
+            if let Some(network_id) = p.body.network.as_deref() {
+                // The node takes the environment's name, generated or chosen.
+                if !crate::environment_mesh::valid_node_name(&name) {
+                    return Err(invalid_node_name());
                 }
-                let network_policy: Option<String> = sqlx::query_scalar(
-                    "SELECT peer_access FROM mesh_network_policies \
-                     WHERE org_id = $1 AND network_id = $2",
+                if let Some(requested_access) = p.body.network_access.as_deref() {
+                    let requested_rank = crate::api::mesh_peer::access_rank(requested_access);
+                    if requested_rank == 0 {
+                        return Err(AppError::BadRequest(
+                            "network_access must be ports, managed, or commands".into(),
+                        ));
+                    }
+                    let network_policy: Option<String> = sqlx::query_scalar(
+                        "SELECT peer_access FROM mesh_network_policies \
+                         WHERE org_id = $1 AND network_id = $2",
+                    )
+                    .bind(p.org_id)
+                    .bind(network_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                    let effective_network_policy = network_policy.as_deref().unwrap_or("managed");
+                    if requested_rank > crate::api::mesh_peer::access_rank(effective_network_policy)
+                    {
+                        return Err(AppError::BadRequest(format!(
+                            "network_access '{requested_access}' cannot widen above network '{network_id}' policy '{effective_network_policy}'"
+                        ).into()));
+                    }
+                }
+                crate::environment_mesh::insert_attachment_with_access(
+                    &mut transaction,
+                    &environment_id,
+                    &crate::environment_mesh::Attachment {
+                        org_id: p.org_id.to_owned(),
+                        network_id: network_id.to_owned(),
+                        node_name: name.clone(),
+                    },
+                    &p.user.user_id,
+                    p.body.network_access.as_deref(),
                 )
-                .bind(p.org_id)
-                .bind(network_id)
-                .fetch_optional(&mut *transaction)
                 .await?;
-                let effective_network_policy = network_policy.as_deref().unwrap_or("managed");
-                if requested_rank > crate::api::mesh_peer::access_rank(effective_network_policy) {
-                    return Err(AppError::BadRequest(format!(
-                        "network_access '{requested_access}' cannot widen above network '{network_id}' policy '{effective_network_policy}'"
-                    ).into()));
-                }
+            } else if p.body.network_access.is_some() {
+                return Err(AppError::BadRequest(
+                    "network_access requires network to be set".into(),
+                ));
             }
-            crate::environment_mesh::insert_attachment_with_access(
-                &mut transaction,
-                &environment_id,
-                &crate::environment_mesh::Attachment {
-                    org_id: p.org_id.to_owned(),
-                    network_id: network_id.to_owned(),
-                    node_name: name.clone(),
-                },
-                &p.user.user_id,
-                p.body.network_access.as_deref(),
-            )
-            .await?;
-        } else if p.body.network_access.is_some() {
-            return Err(AppError::BadRequest(
-                "network_access requires network to be set".into(),
-            ));
-        }
-        if let Some(reference) = p.body.network_policy.as_deref() {
-            super::network_policies::select_in(
-                &mut transaction,
-                p.org_id,
-                &environment_id,
-                reference,
-            )
-            .await?;
-        }
-        if let Some(tailscale) = p.body.tailscale.as_ref() {
-            super::tailscale_connections::attach_on_create(
-                &mut transaction,
-                p.org_id,
-                &environment_id,
-                tailscale,
-            )
-            .await?;
-        }
-        // Admission has resolved exact source IDs and created the immutable profile
-        // pin. Only this final, same-transaction read describes the published row.
-        let sql = format!(
-            "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(&environment_id)
-            .fetch_one(&mut *transaction)
-            .await?;
-        (scan_environment(&row)?, None)
+            if let Some(reference) = p.body.network_policy.as_deref() {
+                super::network_policies::select_in(
+                    &mut transaction,
+                    p.org_id,
+                    &environment_id,
+                    reference,
+                )
+                .await?;
+            }
+            if let Some(tailscale) = p.body.tailscale.as_ref() {
+                super::tailscale_connections::attach_on_create(
+                    &mut transaction,
+                    p.org_id,
+                    &environment_id,
+                    tailscale,
+                )
+                .await?;
+            }
+            let sql = format!(
+                "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
+            );
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&environment_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+            scan_environment(&row)?
+        };
+        (environment, None, prepared_sources.withheld_credentials)
     };
     if let Some(spec) = p.import_spec {
         super::environment_import::insert_import_in(
@@ -1732,6 +1810,7 @@ async fn insert_environment_attempt(
     Ok(InsertEnvironmentAttempt::Inserted {
         environment: Box::new(environment),
         prefetch,
+        withheld_credentials,
     })
 }
 
@@ -1746,6 +1825,33 @@ fn build_plain_inserted_environment(
     idle_hibernate_seconds: i32,
     dedicated_cpu: bool,
 ) -> Result<Environment, sqlx::Error> {
+    let source_selection =
+        super::environment_sources::selection_from_spec(&p.body.project_spec, None).ok();
+    build_plain_inserted_environment_with_selection(
+        row,
+        p,
+        preset_id,
+        name,
+        idle_stop_seconds,
+        idle_suspend_seconds,
+        idle_hibernate_seconds,
+        dedicated_cpu,
+        source_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plain_inserted_environment_with_selection(
+    row: &sqlx::postgres::PgRow,
+    p: &InsertEnvironmentParams<'_>,
+    preset_id: Option<&str>,
+    name: String,
+    idle_stop_seconds: i32,
+    idle_suspend_seconds: i32,
+    idle_hibernate_seconds: i32,
+    dedicated_cpu: bool,
+    source_selection: Option<super::environment_sources::EnvironmentSourceSelection>,
+) -> Result<Environment, sqlx::Error> {
     let operation_generation = u64::try_from(
         row.try_get::<i64, _>("environment_operation_generation")?,
     )
@@ -1754,8 +1860,6 @@ fn build_plain_inserted_environment(
             std::io::Error::other("invalid stored environment source metadata").into(),
         )
     })?;
-    let source_selection =
-        super::environment_sources::selection_from_spec(&p.body.project_spec, None).ok();
     Ok(Environment {
         id: row.try_get("id")?,
         org_id: p.org_id.to_owned(),
@@ -2053,6 +2157,29 @@ pub(crate) async fn create_environment_core(
     org_id: &str,
     input: CreateEnvironmentBody,
 ) -> AppResult<Environment> {
+    Ok(Box::pin(create_environment_with_withheld_core(
+        state, user, org_id, input,
+    ))
+    .await?
+    .environment)
+}
+
+#[tracing::instrument(
+    level = "info",
+    name = "create_environment",
+    skip(state, user, input),
+    fields(
+        org_id = %org_id,
+        user_id = %user.user_id,
+        environment_id = tracing::field::Empty,
+    )
+)]
+pub(crate) async fn create_environment_with_withheld_core(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    input: CreateEnvironmentBody,
+) -> AppResult<CreateEnvironmentOutcome> {
     let pool = &state.pool;
     let mut body = input;
 
@@ -2068,7 +2195,11 @@ pub(crate) async fn create_environment_core(
             ));
         }
         if let Some(environment) = created_by_request(pool, user, org_id, request_id).await? {
-            return Ok(environment);
+            return Ok(CreateEnvironmentOutcome {
+                environment,
+                withheld_credentials: Vec::new(),
+                withheld_credentials_checked: false,
+            });
         }
     }
     if body.placement_host.as_deref().is_some_and(str::is_empty) {
@@ -2209,7 +2340,7 @@ pub(crate) async fn create_environment_core(
             Box::pin(async move {
                 let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
                 let pool = &state.pool;
-                let result: AppResult<Environment> = async {
+                let result: AppResult<CreateEnvironmentOutcome> = async {
                     let preset = resolve_create_defaults(
                         pool,
                         user,
@@ -2349,7 +2480,7 @@ pub(crate) async fn create_environment_core(
                         None
                     };
 
-                    let (env, prefetch) = insert_environment_with_inline_row(
+                    let (env, prefetch, withheld_credentials) = insert_environment_with_inline_row(
                         pool,
                         InsertEnvironmentParams {
                             credit_enforcement: state.credit_enforcement,
@@ -2394,7 +2525,11 @@ pub(crate) async fn create_environment_core(
                         )
                         .await;
                         if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
-                            return Ok(updated.map(|updated| *updated).unwrap_or(env));
+                            return Ok(CreateEnvironmentOutcome {
+                                environment: updated.map(|updated| *updated).unwrap_or(env),
+                                withheld_credentials,
+                                withheld_credentials_checked: true,
+                            });
                         }
                     }
                     if trigger_environment_for_cell(state, &env.id, &env.cell_id, "create")
@@ -2409,7 +2544,11 @@ pub(crate) async fn create_environment_core(
                         ));
                     }
 
-                    Ok(env)
+                    Ok(CreateEnvironmentOutcome {
+                        environment: env,
+                        withheld_credentials,
+                        withheld_credentials_checked: true,
+                    })
                 }
                 .await;
                 match result {
@@ -5298,7 +5437,7 @@ credentials: {profile: user/work}
             .await
             .unwrap();
         let plan = inline_warm::MetalV2InsertPlan;
-        let (env, prefetch) = insert_environment_with_inline_row(
+        let (env, prefetch, _withheld) = insert_environment_with_inline_row(
             &fixture.pool,
             InsertEnvironmentParams {
                 credit_enforcement: CreditEnforcement::Off,
@@ -5405,7 +5544,7 @@ credentials: {profile: user/work}
         let quota = admission_quota(&fixture.pool, &fixture.org_id)
             .await
             .unwrap();
-        let (env, prefetch) = insert_environment_with_inline_row(
+        let (env, prefetch, _withheld) = insert_environment_with_inline_row(
             &fixture.pool,
             InsertEnvironmentParams {
                 credit_enforcement: CreditEnforcement::Off,
@@ -5480,7 +5619,7 @@ credentials: {profile: user/work}
         let reserved_quota = admission_quota(&fixture.pool, &fixture.org_id)
             .await
             .unwrap();
-        let (reserved_env, reserved_prefetch) = insert_environment_with_inline_row(
+        let (reserved_env, reserved_prefetch, _withheld) = insert_environment_with_inline_row(
             &fixture.pool,
             InsertEnvironmentParams {
                 credit_enforcement: CreditEnforcement::Off,

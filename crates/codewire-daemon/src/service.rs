@@ -876,6 +876,8 @@ impl DaemonService for DaemonServiceImpl {
         self.authorize(&request)?;
         self.require_guest()?;
         self.require_non_confidential_control_plane(&request)?;
+        #[cfg(target_os = "linux")]
+        crate::nss_trust::wait_for_pending_sync().await;
         Ok(Response::new(v1::StartBrowserResponse {
             browser: Some(self.browser.start(request.into_inner()).await?),
         }))

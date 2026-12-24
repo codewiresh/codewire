@@ -347,15 +347,52 @@ pub(super) fn cloud_create_card(
         .with_network(network)
 }
 
+/// Validates a platform credential profile selector locally without making a
+/// network call, returning a display name when the selector names the profile
+/// rather than referencing it by ID.
+fn validate_unresolved_profile_selector(selector: &str) -> anyhow::Result<Option<String>> {
+    let reference = codewire_project::StorageReference::profile(selector)?;
+    anyhow::ensure!(
+        reference.placement != Some(codewire_project::StoragePlacement::Local),
+        "cloud environments cannot use local credential profiles"
+    );
+    if let Some(id) = reference.selector.strip_prefix("id:") {
+        anyhow::ensure!(
+            !id.is_empty() && !id.chars().any(char::is_whitespace),
+            "invalid credential profile id"
+        );
+        return Ok(None);
+    }
+    let name = reference
+        .selector
+        .strip_prefix("user/")
+        .unwrap_or(reference.selector);
+    anyhow::ensure!(
+        !name.contains('/'),
+        "organization credential profile resolution is not supported by the platform metadata API yet"
+    );
+    Ok(Some(name.to_owned()))
+}
+
+pub(super) struct CreateSourcesOptions {
+    pub(super) config_source: Option<String>,
+    pub(super) file_chose_sources: bool,
+    pub(super) guided_flow: bool,
+}
+
 pub(super) async fn prepare_create_sources(
     platform: &config::ResolvedPlatformConfig,
     client: &EnvironmentClient,
     org: &super::CreateOrganization<'_>,
     args: &EnvCreateArgs,
     request: &mut CreateEnvironmentRequest,
-    config_source: Option<String>,
-    file_chose_sources: bool,
+    options: CreateSourcesOptions,
 ) -> anyhow::Result<(super::lifecycle::SourceNames, bool)> {
+    let CreateSourcesOptions {
+        config_source,
+        file_chose_sources,
+        guided_flow,
+    } = options;
     let mut selection = EnvironmentSourceSelection {
         secrets: request.project_spec.secrets.clone(),
         credentials: request.project_spec.credentials.clone(),
@@ -366,19 +403,50 @@ pub(super) async fn prepare_create_sources(
     // order changes nothing today; keep this check first if it moves.
     refuse_org_key_personal_secrets(client, &selection).await?;
     // With no profile named and no --no-profile, the user's default profile.
-    let from_default = select_default_profile(
+    let default_profile_name = select_default_profile(
         client,
         args.no_profile,
         platform.sandbox_api_socket.is_some(),
         &mut selection,
     )
     .await?;
+    let from_default = default_profile_name.is_some();
     if selection.secrets.is_empty() && selection.credentials.is_none() {
         return Ok((Default::default(), false));
     }
-    let org_id = org.id().await?;
-    let names =
-        resolve_platform_sources(platform, client, org_id, &mut selection, true, true).await?;
+    let needs_client_profile_resolution =
+        (file_chose_sources || guided_flow) && selection.profile_revision.is_none();
+    let mut names = if !selection.secrets.project.is_empty() {
+        let org_id = org.id().await?;
+        resolve_platform_sources(
+            platform,
+            client,
+            org_id,
+            &mut selection,
+            true,
+            needs_client_profile_resolution,
+        )
+        .await?
+    } else if needs_client_profile_resolution && selection.credentials.is_some() {
+        resolve_platform_sources(platform, client, "", &mut selection, false, true).await?
+    } else {
+        let spec = codewire_project::ProjectSpec {
+            secrets: selection.secrets.clone(),
+            credentials: selection.credentials.clone(),
+            ..Default::default()
+        };
+        spec.ensure_platform_compatible()?;
+        let mut names = super::lifecycle::SourceNames::default();
+        if selection.profile_revision.is_none()
+            && let Some(credentials) = selection.credentials.as_ref()
+        {
+            names.profile = validate_unresolved_profile_selector(&credentials.profile)?;
+        }
+        names
+    };
+    if names.profile.is_none() {
+        names.profile = default_profile_name;
+    }
     if !file_chose_sources {
         // Every effective source came from CLI flags or the user's standing
         // default profile, so no confirmation is needed (#6291).
@@ -426,25 +494,28 @@ async fn select_default_profile(
     no_profile: bool,
     sandbox_api_socket: bool,
     selection: &mut EnvironmentSourceSelection,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     if no_profile
         || selection.credentials.is_some()
         || sandbox_api_socket
         || client.uses_organization_api_key().await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(default) = client
         .default_credential_profile()
         .await
         .context("read your default credential profile; --no-profile creates without one")?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     selection.credentials = Some(codewire_project::CredentialBinding {
         profile: format!("platform:id:{}", default.id),
     });
-    Ok(true)
+    if default.revision > 0 {
+        selection.profile_revision = Some(default.revision);
+    }
+    Ok(Some(default.name))
 }
 
 /// The exact previewed selection, with consent to exactly what it names.
@@ -742,7 +813,7 @@ mod tests {
         let server = MockServer::start().await;
         let mut selection = EnvironmentSourceSelection::default();
         assert!(
-            !select_default_profile(
+            select_default_profile(
                 &client_with_token(&server, "cw_synthetic_organization_key"),
                 false,
                 false,
@@ -750,6 +821,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .is_none()
         );
         assert!(selection.credentials.is_none());
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -760,9 +832,10 @@ mod tests {
         let server = MockServer::start().await;
         let mut selection = EnvironmentSourceSelection::default();
         assert!(
-            !select_default_profile(&profile_client(&server), false, true, &mut selection)
+            select_default_profile(&profile_client(&server), false, true, &mut selection)
                 .await
                 .unwrap()
+                .is_none()
         );
         assert!(selection.credentials.is_none());
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -818,9 +891,10 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                !select_default_profile(&client, no_profile, false, &mut selection)
+                select_default_profile(&client, no_profile, false, &mut selection)
                     .await
                     .unwrap()
+                    .is_none()
             );
             assert_eq!(selection.credentials, credentials);
         }
@@ -839,15 +913,18 @@ mod tests {
         .await;
         list_page(&server, "next", &[(DEFAULT, true)], "").await;
         let mut selection = EnvironmentSourceSelection::default();
-        assert!(
+        assert_eq!(
             select_default_profile(&profile_client(&server), false, false, &mut selection)
                 .await
                 .unwrap()
+                .as_deref(),
+            Some("synthetic")
         );
         assert_eq!(
             selection.credentials.unwrap().profile,
             format!("platform:id:{DEFAULT}")
         );
+        assert_eq!(selection.profile_revision, Some(1));
     }
 
     #[tokio::test]
@@ -856,9 +933,10 @@ mod tests {
         list_page(&server, "", &[], "").await;
         let mut selection = EnvironmentSourceSelection::default();
         assert!(
-            !select_default_profile(&profile_client(&server), false, false, &mut selection)
+            select_default_profile(&profile_client(&server), false, false, &mut selection)
                 .await
                 .unwrap()
+                .is_none()
         );
         assert!(selection.credentials.is_none());
 
@@ -1307,5 +1385,32 @@ mod tests {
             name: "my-host".into(),
         });
         assert!(!is_live_profile_switch(&env, &profile_a, &profile_b));
+    }
+
+    #[test]
+    fn validate_unresolved_profile_selector_accepts_platform_names_and_ids_and_rejects_local_or_org()
+     {
+        assert_eq!(
+            validate_unresolved_profile_selector("dogfood").unwrap(),
+            Some("dogfood".into())
+        );
+        assert_eq!(
+            validate_unresolved_profile_selector("platform:dogfood").unwrap(),
+            Some("dogfood".into())
+        );
+        assert_eq!(
+            validate_unresolved_profile_selector("platform:user/dogfood").unwrap(),
+            Some("dogfood".into())
+        );
+        assert_eq!(
+            validate_unresolved_profile_selector(
+                "platform:id:22222222-2222-4222-8222-222222222222"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(validate_unresolved_profile_selector("local:dogfood").is_err());
+        assert!(validate_unresolved_profile_selector("platform:org/dogfood").is_err());
+        assert!(validate_unresolved_profile_selector("platform:id:").is_err());
     }
 }

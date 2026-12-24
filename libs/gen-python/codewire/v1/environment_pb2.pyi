@@ -1,4 +1,5 @@
 from codewire.v1 import common_pb2 as _common_pb2
+from codewire.v1 import credential_pb2 as _credential_pb2
 from codewire.v1 import environment_import_pb2 as _environment_import_pb2
 from codewire.v1 import mesh_peer_pb2 as _mesh_peer_pb2
 from codewire.v1 import network_policy_pb2 as _network_policy_pb2
@@ -537,11 +538,25 @@ class UpdateEnvironmentSourcesResponse(_message.Message):
     outcome: EnvironmentSourcesUpdateOutcome
     def __init__(self, environment_id: _Optional[str] = ..., operation_generation: _Optional[int] = ..., selection: _Optional[_Union[EnvironmentSourceSelection, _Mapping]] = ..., outcome: _Optional[_Union[EnvironmentSourcesUpdateOutcome, str]] = ...) -> None: ...
 
+class WithheldCredential(_message.Message):
+    __slots__ = ("profile_name", "capability_slot", "credential")
+    PROFILE_NAME_FIELD_NUMBER: _ClassVar[int]
+    CAPABILITY_SLOT_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    profile_name: str
+    capability_slot: str
+    credential: _credential_pb2.Credential
+    def __init__(self, profile_name: _Optional[str] = ..., capability_slot: _Optional[str] = ..., credential: _Optional[_Union[_credential_pb2.Credential, _Mapping]] = ...) -> None: ...
+
 class CreateEnvironmentResponse(_message.Message):
-    __slots__ = ("environment",)
+    __slots__ = ("environment", "withheld_credentials", "withheld_credentials_checked")
     ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
+    WITHHELD_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
+    WITHHELD_CREDENTIALS_CHECKED_FIELD_NUMBER: _ClassVar[int]
     environment: Environment
-    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ...) -> None: ...
+    withheld_credentials: _containers.RepeatedCompositeFieldContainer[WithheldCredential]
+    withheld_credentials_checked: bool
+    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., withheld_credentials: _Optional[_Iterable[_Union[WithheldCredential, _Mapping]]] = ..., withheld_credentials_checked: bool = ...) -> None: ...
 
 class GetEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")

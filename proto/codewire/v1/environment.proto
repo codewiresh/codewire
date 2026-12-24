@@ -3,6 +3,7 @@ syntax = "proto3";
 package codewire.v1;
 
 import "codewire/v1/common.proto";
+import "codewire/v1/credential.proto";
 import "codewire/v1/environment_import.proto";
 import "codewire/v1/mesh_peer.proto";
 import "codewire/v1/network_policy.proto";
@@ -508,8 +509,26 @@ message UpdateEnvironmentSourcesResponse {
   EnvironmentSourcesUpdateOutcome outcome = 4;
 }
 
+// Non-secret metadata for a credential in a Sandbox's pinned access profile
+// that its agents cannot currently use.
+message WithheldCredential {
+  string profile_name = 1;
+  string capability_slot = 2;
+  Credential credential = 3;
+}
+
 message CreateEnvironmentResponse {
   Environment environment = 1;
+  // Credentials in the environment's pinned access profile that agents cannot
+  // use at creation time (revoked, expired, or refresh_failed), in profile
+  // entry order. Populated when withheld_credentials_checked is true so
+  // clients do not need follow-up GetAccessProfile + ListCredentials calls.
+  repeated WithheldCredential withheld_credentials = 2;
+  // True when the server evaluated withheld_credentials for this response
+  // (including when withheld_credentials is empty because every credential is
+  // usable). Older servers leave this false so clients fall back to
+  // GetAccessProfile + ListCredentials.
+  bool withheld_credentials_checked = 3;
 }
 
 message GetEnvironmentRequest {

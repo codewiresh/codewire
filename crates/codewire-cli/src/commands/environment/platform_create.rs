@@ -101,8 +101,11 @@ pub(super) async fn handle_platform_env_create(
         &org,
         &args,
         &mut request,
-        provenance.card_label(),
-        provenance.file_chose_sources,
+        sources::CreateSourcesOptions {
+            config_source: provenance.card_label(),
+            file_chose_sources: provenance.file_chose_sources,
+            guided_flow,
+        },
     ))
     .await?;
     // Only the guided create reviews, and it already knows its organization.
@@ -125,7 +128,14 @@ pub(super) async fn handle_platform_env_create(
         }
     }
     let began = Instant::now();
-    let environment = Box::pin(create_in_organization(environment_client, &org, &request)).await?;
+    let created = Box::pin(create_in_organization_with_withheld(
+        environment_client,
+        &org,
+        &request,
+    ))
+    .await?;
+    let environment = created.environment;
+    let create_withheld = created.withheld_credentials;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(name) = environment
         .name
@@ -172,9 +182,10 @@ pub(super) async fn handle_platform_env_create(
     match args.output {
         OutputFormat::Json => {
             // The credentials its agents can't use are part of the result (#5594).
-            let withheld = lifecycle::withheld::withheld_credentials(
+            let withheld = lifecycle::withheld::resolve_withheld_credentials(
                 platform,
                 environment.source_selection.as_ref(),
+                create_withheld.as_deref(),
             )
             .await;
             let caps = super::super::lifecycle_output::capabilities(args.output);
@@ -212,9 +223,10 @@ pub(super) async fn handle_platform_env_create(
                 // Inline warm create already proved SSH access, daemon
                 // readiness, and setup completion before returning; skip the
                 // redundant post-create StreamLogs WAN round trip (#6790).
-                lifecycle::withheld::withheld_credentials(
+                lifecycle::withheld::resolve_withheld_credentials(
                     platform,
                     environment.source_selection.as_ref(),
+                    create_withheld.as_deref(),
                 )
                 .await
             } else {
@@ -235,9 +247,10 @@ pub(super) async fn handle_platform_env_create(
                                 &caps,
                                 platform.sandbox_api_socket.is_some(),
                             ),
-                            lifecycle::withheld::withheld_credentials(
+                            lifecycle::withheld::resolve_withheld_credentials(
                                 platform,
                                 environment.source_selection.as_ref(),
+                                create_withheld.as_deref(),
                             ),
                         )
                     }),
@@ -251,9 +264,10 @@ pub(super) async fn handle_platform_env_create(
             print_created_with_withheld(summary, Some(&elapsed), &withheld, &caps);
         }
         OutputFormat::Text => {
-            let withheld = lifecycle::withheld::withheld_credentials(
+            let withheld = lifecycle::withheld::resolve_withheld_credentials(
                 platform,
                 environment.source_selection.as_ref(),
+                create_withheld.as_deref(),
             )
             .await;
             // Readiness was not observed: the result is pending.

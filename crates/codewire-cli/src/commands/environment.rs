@@ -518,27 +518,80 @@ pub(crate) fn create_mesh_needs_organization(
 
 /// Creates by ID if the organization is already known, and otherwise lets the
 /// server resolve it, with the refusals the listing would have given.
+#[cfg(test)]
 pub(crate) async fn create_in_organization(
     client: &EnvironmentClient,
     org: &CreateOrganization<'_>,
     request: &CreateEnvironmentRequest,
 ) -> anyhow::Result<Environment> {
+    Ok(create_in_organization_with_withheld(client, org, request)
+        .await?
+        .environment)
+}
+
+/// Same as [`create_in_organization`], returning server-evaluated withheld
+/// credentials when available and falling back to client-side profile
+/// resolution if an older server requires `expected_profile_revision`.
+pub(crate) async fn create_in_organization_with_withheld(
+    client: &EnvironmentClient,
+    org: &CreateOrganization<'_>,
+    request: &CreateEnvironmentRequest,
+) -> anyhow::Result<crate::environment_client::CreatedEnvironment> {
     if let Some(org_id) = org.id.get() {
-        return client
-            .create_environment(org_id, request)
+        return match client
+            .create_environment_with_withheld(org_id, request)
             .await
-            .map_err(server_errors::create_failed);
+        {
+            Ok(created) => Ok(created),
+            Err(error)
+                if request.project_spec.credentials.is_some()
+                    && request.expected_profile_revision.is_none()
+                    && error
+                        .to_string()
+                        .contains("invalid environment source selection") =>
+            {
+                let resolved = resolve_profile_for_older_server(client, request).await?;
+                client
+                    .create_environment_with_withheld(org_id, &resolved)
+                    .await
+                    .map_err(server_errors::create_failed)
+            }
+            Err(error) => Err(server_errors::create_failed(error)),
+        };
     }
     let selector = org.requested.or_else(|| configured_org(org.platform));
     match client
-        .create_environment_resolving_org(selector.unwrap_or_default(), request)
+        .create_environment_resolving_org_with_withheld(selector.unwrap_or_default(), request)
         .await
     {
-        Ok(environment) => Ok(environment),
-        Err(ResolvingCreateError::OlderServer) => client
-            .create_environment(org.id().await?, request)
-            .await
-            .map_err(server_errors::create_failed),
+        Ok(created) => Ok(created),
+        Err(ResolvingCreateError::OlderServer) => {
+            let org_id = org.id().await?;
+            match client
+                .create_environment_with_withheld(org_id, request)
+                .await
+            {
+                Ok(created) => Ok(created),
+                Err(error)
+                    if request.project_spec.credentials.is_some()
+                        && request.expected_profile_revision.is_none()
+                        && error
+                            .to_string()
+                            .contains("invalid environment source selection") =>
+                {
+                    let resolved = resolve_profile_for_older_server(client, request).await?;
+                    client
+                        .create_environment_with_withheld(org_id, &resolved)
+                        .await
+                        .map_err(server_errors::create_failed)
+                }
+                Err(error) => Err(server_errors::create_failed(error)),
+            }
+        }
+        Err(ResolvingCreateError::OlderServerUnresolvedProfile) => {
+            let resolved = resolve_profile_for_older_server(client, request).await?;
+            Box::pin(create_in_organization_with_withheld(client, org, &resolved)).await
+        }
         Err(ResolvingCreateError::NoOrganizations) => Err(no_organizations_found()),
         Err(ResolvingCreateError::NoOrganizationSelected) => Err(no_org_selected()),
         Err(ResolvingCreateError::OrganizationNotAvailable) => Err(match org.requested {
@@ -547,6 +600,21 @@ pub(crate) async fn create_in_organization(
         }),
         Err(ResolvingCreateError::Other(error)) => Err(server_errors::create_failed(error)),
     }
+}
+
+async fn resolve_profile_for_older_server(
+    client: &EnvironmentClient,
+    request: &CreateEnvironmentRequest,
+) -> anyhow::Result<CreateEnvironmentRequest> {
+    let mut resolved = request.clone();
+    if let Some(credentials) = resolved.project_spec.credentials.as_mut() {
+        let profile = client
+            .resolve_credential_profile(&credentials.profile)
+            .await?;
+        credentials.profile = format!("platform:id:{}", profile.id);
+        resolved.expected_profile_revision = Some(profile.revision);
+    }
+    Ok(resolved)
 }
 
 pub(crate) async fn handle_platform_env_command(

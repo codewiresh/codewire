@@ -28,6 +28,49 @@ pub(crate) async fn withheld_credentials(
         .unwrap_or_default()
 }
 
+/// Uses server-evaluated `withheld_credentials` from `CreateEnvironmentResponse`
+/// when available (`Some`), avoiding extra `GetAccessProfile` + `ListCredentials`
+/// round trips. Falls back to [`withheld_credentials`] on older servers (`None`).
+pub(crate) async fn resolve_withheld_credentials(
+    platform: &ResolvedPlatformConfig,
+    selection: Option<&EnvironmentSourceSelection>,
+    from_create_response: Option<&[rpc::WithheldCredential]>,
+) -> Vec<String> {
+    if let Some(entries) = from_create_response {
+        return withheld_credentials_from_response(entries);
+    }
+    withheld_credentials(platform, selection).await
+}
+
+/// Formats server-returned withheld credentials with the exact same wording
+/// and `--cloud` fix commands as [`withheld_credentials`].
+pub(crate) fn withheld_credentials_from_response(
+    entries: &[rpc::WithheldCredential],
+) -> Vec<String> {
+    let Ok(now) = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+    else {
+        return Vec::new();
+    };
+    lines_from_entries(entries, now)
+}
+
+fn lines_from_entries(entries: &[rpc::WithheldCredential], now: u64) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let credential = entry.credential.as_option()?;
+            withheld_line(
+                &CredentialView::cloud(credential).ok()?,
+                &entry.profile_name,
+                &entry.capability_slot,
+                now,
+            )
+        })
+        .collect()
+}
+
 /// Prints `lines` on stderr, before the result's next step.
 pub(crate) fn print_withheld(lines: &[String], caps: &crate::output::Capabilities) {
     print_withheld_lines(lines, caps);
@@ -155,5 +198,39 @@ mod tests {
             ]
         );
         assert!(lines(&profile, &credentials[2..], 100).is_empty());
+    }
+
+    #[test]
+    fn server_withheld_entries_match_legacy_formatting() {
+        use rpc::CredentialAuthenticationKind as Kind;
+        use rpc::CredentialStatus as Status;
+        let entries = vec![
+            rpc::WithheldCredential {
+                profile_name: "team work".into(),
+                capability_slot: "anthropic".into(),
+                credential: Some(credential(
+                    "sign_in",
+                    "anthropic",
+                    Kind::ClaudeSignIn,
+                    Status::Revoked,
+                ))
+                .into(),
+                ..Default::default()
+            },
+            rpc::WithheldCredential {
+                profile_name: "team work".into(),
+                capability_slot: "openai".into(),
+                credential: Some(credential("key", "openai", Kind::ApiKey, Status::Expired)).into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            lines_from_entries(&entries, 100),
+            [
+                "! Claude (sign-in) 'walk' in profile 'team work' is revoked\n  cw credentials --cloud connect claude --name walk",
+                "! OpenAI API key 'walk' in profile 'team work' has expired\n  cw credentials --cloud --profile 'team work' set openai NAME",
+            ]
+        );
+        assert!(lines_from_entries(&[], 100).is_empty());
     }
 }

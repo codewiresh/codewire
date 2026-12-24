@@ -152,7 +152,7 @@ async fn bounded<T>(
         .map_err(|error| rpc_app_error(&error, ctx))
 }
 
-fn proto_credential(value: codewire_access::CredentialMetadata) -> Credential {
+pub(crate) fn proto_credential(value: codewire_access::CredentialMetadata) -> Credential {
     use codewire_access::{CredentialAuthKind as Kind, CredentialStatus as Status};
     Credential {
         id: value.id.as_str().to_owned(),

@@ -731,7 +731,7 @@ where
         _ => Vec::new(),
     };
     #[cfg(target_os = "linux")]
-    crate::nss_trust::sync_for_config(&hotsync_config);
+    crate::nss_trust::spawn_for_config(&hotsync_config);
     #[cfg(target_os = "linux")]
     crate::java_trust::sync_system_cacerts_for_config(&hotsync_config);
     #[cfg(target_os = "linux")]

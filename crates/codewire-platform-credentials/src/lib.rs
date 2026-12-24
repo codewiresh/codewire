@@ -57,8 +57,8 @@ pub use material_cache::{
 };
 pub use model::{CredentialRecord, CredentialRegistration, CredentialVersion};
 pub use profiles::{
-    AdvancedEnvironmentBinding, ConfirmedWith, PersonalConfirmation, PlatformAccessProfileStore,
-    PlatformBindingMetadata, PlatformProfileError, ProfileEdit,
+    AdmittedPendingBinding, AdvancedEnvironmentBinding, ConfirmedWith, PersonalConfirmation,
+    PlatformAccessProfileStore, PlatformBindingMetadata, PlatformProfileError, ProfileEdit,
 };
 pub use refresh::{
     OAuthKeepAliveCandidate, OAuthKeepAliveForm, OAuthRefreshAttemptInfo, OAuthRefreshState,

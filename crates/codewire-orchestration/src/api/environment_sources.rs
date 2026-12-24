@@ -5,11 +5,12 @@
 //! or creates a second environment operation generation. Runtime delivery uses
 //! the canonical selection captured by the replacement workspace bootstrap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codewire_access::{
-    AccessProfile, AccessProfileId, AccessProfileName, CredentialId, EnvironmentAccessBinding,
-    EnvironmentId, GrantContext, GrantPlacement, Owner, OwnerId,
+    AccessProfile, AccessProfileId, AccessProfileName, CredentialId, CredentialMetadata,
+    CredentialStatus, EnvironmentAccessBinding, EnvironmentId, GrantContext, GrantPlacement, Owner,
+    OwnerId,
 };
 use codewire_platform_credentials::{
     ConfirmedWith, PersonalConfirmation, PlatformAccessProfileStore, PlatformProfileError,
@@ -308,6 +309,146 @@ pub(crate) async fn admit_plain_create_sources_before_insert_in(
     Ok(())
 }
 
+/// Non-secret metadata for a credential in a Sandbox's pinned access profile
+/// that its agents cannot use at creation time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WithheldCredentialEntry {
+    pub(crate) profile_name: String,
+    pub(crate) capability_slot: String,
+    pub(crate) credential: CredentialMetadata,
+}
+
+/// Admitted profile binding row ready to be inserted in the same CTE as the
+/// new environment row.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedProfileBinding {
+    pub(crate) profile_id: String,
+    pub(crate) profile_revision: i64,
+    pub(crate) confirmed_by: Option<String>,
+    pub(crate) confirmed_by_user_token: Option<String>,
+}
+
+/// Source selection, optional profile binding, and withheld-credential notices
+/// admitted before inserting a brand-new environment row.
+#[derive(Debug)]
+pub(crate) struct PreparedCreateSources {
+    pub(crate) selection: EnvironmentSourceSelection,
+    pub(crate) profile_binding: Option<PreparedProfileBinding>,
+    pub(crate) withheld_credentials: Vec<WithheldCredentialEntry>,
+}
+
+/// Computes withheld credentials for `profile` at `now_unix` in profile entry
+/// order (sorted by capability slot), matching the CLI's `withheld_line`
+/// status rules (`revoked`, `expired`, `refresh_failed`, or `active` with
+/// `expires_at_unix <= now_unix`).
+pub(crate) fn compute_withheld_credentials(
+    profile: &AccessProfile,
+    credentials: &BTreeMap<CredentialId, CredentialMetadata>,
+    now_unix: u64,
+) -> Vec<WithheldCredentialEntry> {
+    let profile_name = profile.name.as_str();
+    profile
+        .entries
+        .iter()
+        .filter_map(|(slot, cred_id)| {
+            let metadata = credentials.get(cred_id)?;
+            let withheld = match metadata.status {
+                CredentialStatus::Revoked
+                | CredentialStatus::Expired
+                | CredentialStatus::RefreshFailed => true,
+                CredentialStatus::Active => metadata
+                    .expires_at_unix
+                    .is_some_and(|expiry| expiry <= now_unix),
+            };
+            withheld.then(|| WithheldCredentialEntry {
+                profile_name: profile_name.to_owned(),
+                capability_slot: slot.as_str().to_owned(),
+                credential: metadata.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Batched pre-insert source and profile admission for a brand-new sandbox
+/// when the caller already holds the owner locks in `tx`.
+///
+/// Resolves project secrets and profile metadata before `INSERT INTO
+/// environments` so the environment row is written with canonical IDs on the
+/// first insert (no follow-up `UPDATE`), batches all profile credential locks
+/// into one recursive CTE, and returns withheld credentials with zero extra
+/// queries.
+pub(crate) async fn prepare_create_sources_before_insert_in(
+    tx: &mut Transaction<'_, Postgres>,
+    profiles: &PlatformAccessProfileStore,
+    user: &AuthUser,
+    organization: &str,
+    environment_id: &str,
+    body: &mut CreateEnvironmentBody,
+    member_already_locked: bool,
+) -> AppResult<PreparedCreateSources> {
+    if !member_already_locked {
+        lock_membership_in(tx, user, organization).await?;
+    }
+    let selection = EnvironmentSourceSelection {
+        secrets: body.project_spec.secrets.clone(),
+        credentials: body.project_spec.credentials.clone(),
+        profile_revision: body.expected_profile_revision,
+    };
+    let (selection, profile) =
+        resolve_selection_in(tx, profiles, user, organization, &selection, None, true).await?;
+    confirm_sources(
+        user,
+        &selection,
+        body.confirm_personal_secrets,
+        body.confirm_personal_credentials,
+    )?;
+    let (profile_binding, withheld_credentials) = if let Some(profile) = profile {
+        let ctx = context(user, organization, environment_id, 0, Some(&profile), None)?;
+        let env_binding = binding(&ctx.environment_id, &profile);
+        let confirmation = PersonalConfirmation::by(body.confirmed_with, ctx.user_id.clone());
+        let admitted = profiles
+            .admit_pending_binding_for_locked_profile_in(
+                tx,
+                &ctx,
+                &profile,
+                &env_binding,
+                &confirmation,
+            )
+            .await
+            .map_err(profile_error)?;
+        require_ssh_key_for_ssh_repositories(
+            &body.project_spec,
+            Some(&profile),
+            admitted.github_connection_id.is_some(),
+        )?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| unavailable())?
+            .as_secs();
+        let withheld = compute_withheld_credentials(&profile, &admitted.credentials, now_unix);
+        let profile_revision = i64::try_from(profile.revision).map_err(|_| invalid())?;
+        (
+            Some(PreparedProfileBinding {
+                profile_id: profile.id.as_str().to_owned(),
+                profile_revision,
+                confirmed_by: admitted.confirmed_by,
+                confirmed_by_user_token: admitted.confirmed_by_user_token,
+            }),
+            withheld,
+        )
+    } else {
+        require_ssh_key_for_ssh_repositories(&body.project_spec, None, false)?;
+        (None, Vec::new())
+    };
+    body.project_spec.secrets = selection.secrets.clone();
+    body.project_spec.credentials = selection.credentials.clone();
+    Ok(PreparedCreateSources {
+        selection,
+        profile_binding,
+        withheld_credentials,
+    })
+}
+
 /// Fast path for `insert_environment`, which has already acquired
 /// `lock_source_owners_in` and inserted the pending generation-0 sandbox row
 /// in the same transaction (#7140).
@@ -337,7 +478,7 @@ async fn admit_create_sources_locked_in(
         profile_revision: body.expected_profile_revision,
     };
     let (selection, profile) =
-        resolve_selection_in(tx, profiles, user, organization, &selection, None).await?;
+        resolve_selection_in(tx, profiles, user, organization, &selection, None, false).await?;
     let github = github_connection_in(tx, profile.as_ref()).await?;
     require_ssh_key_for_ssh_repositories(&body.project_spec, profile.as_ref(), github.is_some())?;
     confirm_sources(
@@ -479,6 +620,7 @@ pub async fn replace_environment_sources_in(
         organization,
         &body.replacement,
         Some(&current),
+        false,
     )
     .await?;
     if !matches!(
@@ -805,6 +947,7 @@ async fn resolve_selection_in(
     organization: &str,
     requested: &EnvironmentSourceSelection,
     current: Option<&EnvironmentSourceSelection>,
+    owner_already_locked: bool,
 ) -> AppResult<(EnvironmentSourceSelection, Option<AccessProfile>)> {
     let spec = ProjectSpec {
         secrets: requested.secrets.clone(),
@@ -865,21 +1008,30 @@ async fn resolve_selection_in(
         return Ok((selected, None));
     };
     user.require_account_credential()?;
-    let revision = selected.profile_revision.ok_or_else(invalid)?;
-    positive(revision)?;
+    // Updates (`current.is_some()`) always require an explicit revision CAS.
+    // Creates (`current.is_none()`) may omit `expected_profile_revision` to
+    // resolve the profile's current revision server-side in one round-trip.
+    let requested_revision = match (selected.profile_revision, current.is_some()) {
+        (Some(revision), _) => {
+            positive(revision)?;
+            Some(revision)
+        }
+        (None, true) => return Err(invalid()),
+        (None, false) => None,
+    };
     let owner = Owner::User(OwnerId::parse(&user.user_id).map_err(|_| AppError::Unauthorized)?);
     let reference = credentials.reference().map_err(|_| invalid())?;
     // Existing platform profile CRUD is personal-only. An organization-qualified
     // request must not silently fall back to a same-name personal profile.
     let mut profile = if let Some(id) = reference.selector.strip_prefix("id:") {
-        profiles
-            .get_in(
-                tx,
-                &owner,
-                &AccessProfileId::parse(id).map_err(|_| invalid())?,
-                None,
-            )
-            .await
+        let profile_id = AccessProfileId::parse(id).map_err(|_| invalid())?;
+        if owner_already_locked {
+            profiles
+                .get_locked_owner_in(tx, &owner, &profile_id, None)
+                .await
+        } else {
+            profiles.get_in(tx, &owner, &profile_id, None).await
+        }
     } else {
         let name = reference
             .selector
@@ -888,32 +1040,45 @@ async fn resolve_selection_in(
         if name.contains('/') {
             return Err(not_found());
         }
-        profiles
-            .resolve_in(
-                tx,
-                &owner,
-                &AccessProfileName::parse(name).map_err(|_| invalid())?,
-            )
-            .await
+        let profile_name = AccessProfileName::parse(name).map_err(|_| invalid())?;
+        if owner_already_locked {
+            profiles
+                .resolve_locked_owner_in(tx, &owner, &profile_name)
+                .await
+        } else {
+            profiles.resolve_in(tx, &owner, &profile_name).await
+        }
     }
     .map_err(profile_error)?;
     selected.credentials = Some(CredentialBinding {
         profile: canonical_id(profile.id.as_str()),
     });
-    if profile.revision != revision {
-        // A pinned profile does not silently advance during an application-only
-        // edit. A newly selected/rebound revision must still be current.
-        if current.is_some_and(|current| {
-            current.credentials == selected.credentials
-                && current.profile_revision == Some(revision)
-        }) {
-            profile = profiles
-                .get_in(tx, &owner, &profile.id, Some(revision))
-                .await
-                .map_err(profile_error)?;
-        } else {
-            return Err(profile_error(PlatformProfileError::StaleRevision));
+    match requested_revision {
+        None => {
+            selected.profile_revision = Some(profile.revision);
         }
+        Some(revision) if profile.revision != revision => {
+            // A pinned profile does not silently advance during an application-only
+            // edit. A newly selected/rebound revision must still be current.
+            if current.is_some_and(|current| {
+                current.credentials == selected.credentials
+                    && current.profile_revision == Some(revision)
+            }) {
+                profile = if owner_already_locked {
+                    profiles
+                        .get_locked_owner_in(tx, &owner, &profile.id, Some(revision))
+                        .await
+                } else {
+                    profiles
+                        .get_in(tx, &owner, &profile.id, Some(revision))
+                        .await
+                }
+                .map_err(profile_error)?;
+            } else {
+                return Err(profile_error(PlatformProfileError::StaleRevision));
+            }
+        }
+        Some(_) => {}
     }
     require_canonical(&selected)?;
     Ok((selected, Some(profile)))
@@ -1505,5 +1670,95 @@ mod tests {
             grant_context.authorized_credentials.contains(&registry_id),
             "bound registry credential must be authorized in GrantContext"
         );
+    }
+
+    #[test]
+    fn compute_withheld_credentials_flags_revoked_expired_and_refresh_failed_only() {
+        use codewire_access::{CapabilitySlot, CredentialAuthKind, ProviderId};
+
+        let owner = Owner::User(OwnerId::parse("creator").unwrap());
+        let id_revoked = CredentialId::parse("cred-revoked").unwrap();
+        let id_expired_status = CredentialId::parse("cred-expired-status").unwrap();
+        let id_expired_time = CredentialId::parse("cred-expired-time").unwrap();
+        let id_refresh_failed = CredentialId::parse("cred-refresh-failed").unwrap();
+        let id_active = CredentialId::parse("cred-active").unwrap();
+
+        let make_meta =
+            |id: &CredentialId, status: CredentialStatus, expires_at_unix: Option<u64>| {
+                CredentialMetadata {
+                    id: id.clone(),
+                    placement: codewire_access::Placement::Platform,
+                    owner: owner.clone(),
+                    provider: ProviderId::parse("openai").unwrap(),
+                    authentication_kind: CredentialAuthKind::OAuth,
+                    display_name: id.as_str().to_owned(),
+                    account_hint: None,
+                    ssh_public_key: None,
+                    registry_binding: None,
+                    bound_binding: None,
+                    status,
+                    expires_at_unix,
+                    revocation_generation: 1,
+                }
+            };
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CapabilitySlot::parse("anthropic").unwrap(),
+            id_revoked.clone(),
+        );
+        entries.insert(CapabilitySlot::parse("codex").unwrap(), id_active.clone());
+        entries.insert(
+            CapabilitySlot::parse("google").unwrap(),
+            id_expired_time.clone(),
+        );
+        entries.insert(
+            CapabilitySlot::parse("openai").unwrap(),
+            id_expired_status.clone(),
+        );
+        entries.insert(
+            CapabilitySlot::parse("ssh").unwrap(),
+            id_refresh_failed.clone(),
+        );
+
+        let profile = AccessProfile {
+            id: AccessProfileId::parse("prof-1").unwrap(),
+            placement: codewire_access::Placement::Platform,
+            owner: owner.clone(),
+            name: AccessProfileName::parse("dogfood").unwrap(),
+            revision: 4,
+            entries,
+            bound_entries: BTreeMap::new(),
+        };
+
+        let mut credentials = BTreeMap::new();
+        credentials.insert(
+            id_revoked.clone(),
+            make_meta(&id_revoked, CredentialStatus::Revoked, None),
+        );
+        credentials.insert(
+            id_expired_status.clone(),
+            make_meta(&id_expired_status, CredentialStatus::Expired, None),
+        );
+        credentials.insert(
+            id_expired_time.clone(),
+            make_meta(&id_expired_time, CredentialStatus::Active, Some(100)),
+        );
+        credentials.insert(
+            id_refresh_failed.clone(),
+            make_meta(&id_refresh_failed, CredentialStatus::RefreshFailed, None),
+        );
+        credentials.insert(
+            id_active.clone(),
+            make_meta(&id_active, CredentialStatus::Active, Some(200)),
+        );
+
+        let withheld = compute_withheld_credentials(&profile, &credentials, 100);
+        let slots: Vec<&str> = withheld
+            .iter()
+            .map(|entry| entry.capability_slot.as_str())
+            .collect();
+        assert_eq!(slots, vec!["anthropic", "google", "openai", "ssh"]);
+        assert!(withheld.iter().all(|entry| entry.profile_name == "dogfood"));
     }
 }

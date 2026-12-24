@@ -23,12 +23,16 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use codewire_daemon_proto::HOSTED_EGRESS_TRUST_CA_PATH;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::watch;
 
 use crate::config::Config;
 use crate::execution::ProcessExecution;
+
+static PENDING_SYNC: Mutex<Option<watch::Receiver<bool>>> = Mutex::new(None);
 
 const CERTUTIL: &str = "certutil";
 const NSSDB_RELATIVE: &str = ".pki/nssdb";
@@ -50,22 +54,85 @@ pub(crate) enum SyncOutcome {
 /// Trusted hosts (`config.host.is_some()`) and local VM `runc` daemons
 /// (`ProcessExecution::Runc`) are skipped so this never mutates a host user's
 /// NSS store. Errors are logged and never block daemon startup.
+#[allow(dead_code)]
 pub(crate) fn sync_for_config(config: &Config) {
-    if config.host.is_some() || matches!(config.process_execution, ProcessExecution::Runc(_)) {
+    let Some((home_root, ca_path)) = sync_inputs_for_config(config) else {
         return;
+    };
+    sync_hosted_nss_trust(&home_root, ca_path.as_deref());
+}
+
+/// Schedule `<home_root>/.pki/nssdb` synchronization on Tokio's blocking pool
+/// so spawning `certutil` never sits on the daemon readiness critical path.
+///
+/// System roots, `HOSTED_EGRESS_TRUST_BUNDLE_PATH`, `SSL_CERT_DIR`,
+/// `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and Java `cacerts` are already
+/// synchronously active before readiness, so TLS interception stays fail-closed
+/// even if a client connects immediately. Callers that launch Chromium (such as
+/// `StartBrowser`) call [`wait_for_pending_sync`] before spawning the browser.
+pub(crate) fn spawn_for_config(config: &Config) {
+    let Some((home_root, ca_path)) = sync_inputs_for_config(config) else {
+        return;
+    };
+    spawn_sync_with(home_root, ca_path, PathBuf::from(CERTUTIL));
+}
+
+fn sync_inputs_for_config(config: &Config) -> Option<(PathBuf, Option<PathBuf>)> {
+    if config.host.is_some() || matches!(config.process_execution, ProcessExecution::Runc(_)) {
+        return None;
     }
     let ca_path = config
         .interception
         .as_ref()
         .is_some_and(codewire_access::Interception::hosted_ca_installed)
-        .then(|| Path::new(HOSTED_EGRESS_TRUST_CA_PATH));
-    sync_hosted_nss_trust(&config.home_root, ca_path);
+        .then(|| PathBuf::from(HOSTED_EGRESS_TRUST_CA_PATH));
+    Some((config.home_root.clone(), ca_path))
+}
+
+fn spawn_sync_with(home_root: PathBuf, ca_path: Option<PathBuf>, certutil: PathBuf) {
+    let (tx, rx) = watch::channel(false);
+    {
+        let mut guard = PENDING_SYNC.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(rx);
+    }
+    tokio::task::spawn_blocking(move || {
+        log_sync_outcome(
+            &home_root,
+            sync_nss_db(&home_root, ca_path.as_deref(), &certutil),
+        );
+        let _ = tx.send(true);
+    });
+}
+
+/// Wait for any in-flight deferred NSS trust synchronization started by
+/// [`spawn_for_config`] to finish. Returns immediately if no sync is pending
+/// or if it already completed.
+pub(crate) async fn wait_for_pending_sync() {
+    let rx = {
+        let guard = PENDING_SYNC.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    };
+    let Some(mut rx) = rx else {
+        return;
+    };
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 /// Synchronize `<home_root>/.pki/nssdb` with `ca_path` (or remove stale managed
 /// entries when `ca_path` is `None`). Errors are logged and never fatal.
 pub fn sync_hosted_nss_trust(home_root: &Path, ca_path: Option<&Path>) {
-    match sync_nss_db(home_root, ca_path, Path::new(CERTUTIL)) {
+    log_sync_outcome(
+        home_root,
+        sync_nss_db(home_root, ca_path, Path::new(CERTUTIL)),
+    );
+}
+
+fn log_sync_outcome(home_root: &Path, result: io::Result<SyncOutcome>) {
+    match result {
         Ok(SyncOutcome::Installed) => {
             tracing::info!(
                 nssdb = %home_root.join(NSSDB_RELATIVE).display(),
@@ -371,5 +438,27 @@ mod tests {
             sync_nss_db(&missing_home, None, &certutil).unwrap(),
             SyncOutcome::SkippedNoHome
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_spawn_sync_completes_before_wait_returns() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let ca = temp.path().join("ca.pem");
+        fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nMIIB_DEFERRED_CA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        spawn_sync_with(home.clone(), Some(ca.clone()), fake_certutil());
+        wait_for_pending_sync().await;
+
+        let nssdb = home.join(NSSDB_RELATIVE);
+        assert!(nssdb.join("cert9.db").is_file());
+        let (_, nick) = read_ca_nickname(&ca).unwrap().unwrap();
+        let entries = fs::read_to_string(nssdb.join("entries.txt")).unwrap();
+        assert!(entries.contains(&nick));
     }
 }

@@ -31,6 +31,7 @@ use crate::model::{
     parse_status,
 };
 mod bindings;
+pub use bindings::AdmittedPendingBinding;
 mod bound;
 mod host_runtime;
 mod locks;

@@ -84,8 +84,8 @@ pub use codewire_proto::codewire::v1::{
     UpdateArtifactVisibilityResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
     UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, UploadArtifactChunkRequest,
     UploadArtifactChunkResponse, UploadImportPartRequest, UploadImportPartResponse,
-    WaitMeshEventsRequest, WaitMeshEventsResponse, complete_local_mesh_peer_task_request,
-    local_mesh_peer_task,
+    WaitMeshEventsRequest, WaitMeshEventsResponse, WithheldCredential,
+    complete_local_mesh_peer_task_request, local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
