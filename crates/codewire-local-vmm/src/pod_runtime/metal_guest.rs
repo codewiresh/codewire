@@ -229,7 +229,7 @@ pub struct MetalHostedStandbySpec {
     #[serde(default)]
     pub standby_claim_uid: Option<String>,
     /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
-    /// attached directly with `direct=on,disable_io_uring=off,sparse=on`
+    /// attached directly with `direct=on,sparse=on`
     /// instead of file-backed `state.raw` (#8109 Lever L2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_block_device: Option<PathBuf>,
@@ -262,7 +262,7 @@ pub struct MetalHostedVmSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_binding: Option<SignedInlineBinding>,
     /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
-    /// attached directly with `direct=on,disable_io_uring=off,sparse=on`
+    /// attached directly with `direct=on,sparse=on`
     /// instead of file-backed `state.raw` (#8109 Lever L2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_block_device: Option<PathBuf>,

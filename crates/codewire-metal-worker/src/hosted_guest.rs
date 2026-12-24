@@ -3015,7 +3015,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
         // ColdBoot creates with no existing engine_root / state.raw and when
         // file-backed storage is active (dm-thin LVs boot directly on raw block
-        // devices with `direct=on,disable_io_uring=off`).
+        // devices with `direct=on,sparse=on`).
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()

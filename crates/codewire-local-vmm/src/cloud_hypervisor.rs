@@ -204,8 +204,9 @@ pub struct CloudHypervisorConfig {
     /// When `true`, attach `state_disk` with `direct=on` even when it is a
     /// regular file (e.g. 4 KiB-aligned `state.raw` on XFS/ext4/btrfs; #8109).
     pub state_disk_direct: bool,
-    /// When `true`, explicitly enable Linux `io_uring` (`disable_io_uring=off`)
-    /// on the `cw-state` virtio-blk device (#8109 Lever L2).
+    /// Retained for compatibility; Cloud Hypervisor v55 enables Linux `io_uring`
+    /// by default and rejects `disable_io_uring` as an unknown `--disk` option
+    /// (#8109 Lever L2).
     pub state_disk_io_uring: bool,
     /// Optional custom inline token-bucket rate limiter overriding
     /// [`DEFAULT_DISK_RATE_LIMITER_ARGS`] on hosted guest-writable disks.
@@ -477,8 +478,8 @@ impl CloudHypervisorConfig {
         Ok(self)
     }
 
-    /// Explicitly enable Linux `io_uring` (`disable_io_uring=off`) on the
-    /// `cw-state` disk (#8109 Lever L2).
+    /// Retained for compatibility; Cloud Hypervisor v55 enables Linux `io_uring`
+    /// by default without a `--disk` option (#8109 Lever L2).
     pub fn with_state_disk_io_uring(
         mut self,
         enabled: bool,
@@ -755,15 +756,13 @@ impl CloudHypervisorConfig {
         // Hypervisor advertises `VIRTIO_BLK_F_DISCARD` and forwards guest
         // `FITRIM` as `fallocate(FALLOC_FL_PUNCH_HOLE)` / `BLKDISCARD` to
         // reclaim underlying LVM thin-pool extents.
+        // Cloud Hypervisor v55 enables Linux `io_uring` by default (its
+        // internal `_disable_io_uring` test knob defaults to `false`, and
+        // `disable_io_uring` is rejected as an unknown `--disk` option).
         let state_direct = if self.state_disk_is_block || self.state_disk_direct {
             "on"
         } else {
             "off"
-        };
-        let state_io_uring = if self.state_disk_io_uring {
-            ",disable_io_uring=off"
-        } else {
-            ""
         };
         // Multi-tenant hosted VMs rate-limit guest-writable disks so one
         // noisy sandbox cannot saturate shared NVMe/dm-thin I/O (#7979).
@@ -780,7 +779,7 @@ impl CloudHypervisorConfig {
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct}{state_io_uring},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
+                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -2076,10 +2075,14 @@ mod tests {
             .unwrap();
         assert!(
             disk_arg.contains(
-                "path=/dev/cw-vg/cw-vm-sandbox-1,readonly=off,direct=on,disable_io_uring=off,id=cw-state,serial=CWSTATE1,"
+                "path=/dev/cw-vg/cw-vm-sandbox-1,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
             ) && disk_arg.contains("sparse=on")
                 && disk_arg.contains("bw_size=629145600,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000"),
             "unexpected dm-thin disk arg: {disk_arg}"
+        );
+        assert!(
+            !disk_arg.contains("disable_io_uring"),
+            "cloud-hypervisor v55 rejects disable_io_uring on --disk: {disk_arg}"
         );
 
         // Custom bandwidth override (1 GiB/s, 8000 IOPS).
@@ -2149,10 +2152,21 @@ mod tests {
             .unwrap();
         assert!(
             disk_arg.contains(
-                "path=/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw,readonly=off,direct=on,disable_io_uring=off,id=cw-state,serial=CWSTATE1,"
+                "path=/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
             ) && disk_arg.contains("sparse=on")
                 && disk_arg.contains("bw_size=629145600"),
             "unexpected file-backed direct disk arg: {disk_arg}"
         );
+        for disk_value in command
+            .arguments()
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+        {
+            assert!(
+                !disk_value.contains("disable_io_uring"),
+                "cloud-hypervisor v55 rejects disable_io_uring on --disk: {disk_value}"
+            );
+        }
     }
 }

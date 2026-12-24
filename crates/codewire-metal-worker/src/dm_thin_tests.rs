@@ -341,7 +341,7 @@ fn cloud_hypervisor_args_enable_direct_io_uring_and_600_mib_limiter_for_block_di
         .expect("--disk arg");
     assert!(disk_arg.contains("path=/dev/cw-vg/cw-vm-sbx-dmthin"));
     assert!(disk_arg.contains("direct=on"));
-    assert!(disk_arg.contains("disable_io_uring=off"));
+    assert!(!disk_arg.contains("disable_io_uring"));
     assert!(disk_arg.contains("sparse=on"));
     assert!(disk_arg.contains("bw_size=629145600"));
 

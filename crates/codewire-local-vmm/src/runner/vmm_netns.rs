@@ -39,8 +39,8 @@ impl CloudHypervisorRunner {
         self
     }
 
-    /// Explicitly enable Linux `io_uring` (`disable_io_uring=off`) on the
-    /// `cw-state` virtio-blk device (#8109 Lever L2).
+    /// Retained for compatibility; Cloud Hypervisor v55 enables Linux `io_uring`
+    /// by default without a `--disk` option (#8109 Lever L2).
     pub fn with_state_disk_io_uring(mut self, enabled: bool) -> Self {
         self.state_disk_io_uring = enabled;
         self

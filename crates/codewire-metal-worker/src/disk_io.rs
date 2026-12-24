@@ -8,10 +8,10 @@
 //! 1. Linux `ioctl(FICLONE)` for O(1) CoW disk, snapshot, and warm-base clones,
 //!    falling back to `SEEK_DATA`/`SEEK_HOLE` sparse copies on filesystems
 //!    without reflink support (ext4, tmpfs, cross-device copies).
-//! 2. Cloud Hypervisor `direct=on,disable_io_uring=off,sparse=on` when the
-//!    backing path is either a raw block device or a 4 KiB-aligned regular file
-//!    on an `O_DIRECT`-capable filesystem, cleanly falling back to buffered I/O
-//!    on filesystems that reject `O_DIRECT` (such as `tmpfs`).
+//! 2. Cloud Hypervisor `direct=on,sparse=on` (with default-on `io_uring`) when
+//!    the backing path is either a raw block device or a 4 KiB-aligned regular
+//!    file on an `O_DIRECT`-capable filesystem, cleanly falling back to
+//!    buffered I/O on filesystems that reject `O_DIRECT` (such as `tmpfs`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -29,7 +29,10 @@ pub const DIRECT_IO_ALIGNMENT_BYTES: u64 = 4096;
 
 /// Cloud Hypervisor `--disk` option prefix enabled for raw block devices and
 /// 4 KiB-aligned regular files on `O_DIRECT`-capable filesystems.
-pub const CLOUD_HYPERVISOR_DIRECT_DISK_OPTS: &str = "direct=on,disable_io_uring=off,sparse=on,";
+///
+/// Cloud Hypervisor v55 enables Linux `io_uring` by default and rejects
+/// `disable_io_uring` as an unknown `--disk` option.
+pub const CLOUD_HYPERVISOR_DIRECT_DISK_OPTS: &str = "direct=on,sparse=on,";
 
 /// Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)` = `0x4004_9409`).
 #[cfg(target_os = "linux")]
@@ -298,7 +301,7 @@ fn pread_pwrite_range(src: &File, dst: &File, start: u64, end: u64) -> io::Resul
 }
 
 /// Returns `true` when `disk_path` can be safely attached to Cloud Hypervisor
-/// with `direct=on,disable_io_uring=off,sparse=on`:
+/// with `direct=on,sparse=on`:
 ///
 /// - Raw block devices (`/dev/...` or `S_IFBLK`), such as `dm-thin` LVs.
 /// - Existing regular files whose logical size is non-zero and 4 KiB-aligned

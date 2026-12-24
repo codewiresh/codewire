@@ -4,7 +4,7 @@
 //! When `CW_METAL_DM_THIN_POOL=<vg>/<thinpool>` is configured on a worker node,
 //! VM workspace/state disks are provisioned as LVM thin logical volumes under
 //! `/dev/<vg>/cw-vm-<id>` and attached directly to Cloud Hypervisor with
-//! `direct=on`, `disable_io_uring=off`, `sparse=on`, and a bounded virtio-blk
+//! `direct=on`, `sparse=on`, and a bounded virtio-blk
 //! rate limiter (default 600 MiB/s). Thin snapshots provide O(1) CoW cloning
 //! from pre-formatted templates or captured VM snapshots.
 //!

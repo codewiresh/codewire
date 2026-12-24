@@ -181,7 +181,7 @@ fn direct_io_enables_for_block_and_4k_aligned_files_and_disables_for_unaligned_e
     assert!(!disk_supports_direct_io(&unaligned_file));
 
     // 4. 4 KiB-aligned sparse file on tmpfs (/dev/shm) must fall back to
-    // buffered I/O (no direct=on, no disable_io_uring=off) while keeping the
+    // buffered I/O (no direct=on, never disable_io_uring) while keeping the
     // 600 MiB/s limiter.
     #[cfg(target_os = "linux")]
     if let Ok(shm_dir) = tempfile::tempdir_in("/dev/shm") {
@@ -202,12 +202,14 @@ fn direct_io_enables_for_block_and_4k_aligned_files_and_disables_for_unaligned_e
             .find_map(|w| (w[0] == "--disk").then(|| w[1].as_str()))
             .expect("--disk arg");
         assert!(!disk_arg.contains("direct=on"));
-        assert!(!disk_arg.contains("disable_io_uring=off"));
+        assert!(!disk_arg.contains("disable_io_uring"));
         assert!(disk_arg.contains(DEFAULT_DISK_RATE_LIMITER_ARGS));
     }
 
     // 5. 4 KiB-aligned sparse file on an O_DIRECT-capable filesystem enables
-    // direct=on,disable_io_uring=off,sparse=on with the 600 MiB/s limiter.
+    // direct=on,sparse=on with the 600 MiB/s limiter (and never emits
+    // disable_io_uring, which Cloud Hypervisor v55 rejects).
+    assert!(!CLOUD_HYPERVISOR_DIRECT_DISK_OPTS.contains("disable_io_uring"));
     #[cfg(target_os = "linux")]
     {
         let aligned_disk = test_root.path().join("aligned.raw");
@@ -229,7 +231,8 @@ fn direct_io_enables_for_block_and_4k_aligned_files_and_disables_for_unaligned_e
                 .windows(2)
                 .find_map(|w| (w[0] == "--disk").then(|| w[1].as_str()))
                 .expect("--disk arg");
-            assert!(disk_arg.contains("direct=on,disable_io_uring=off,sparse=on,image_type=raw,"));
+            assert!(disk_arg.contains("direct=on,sparse=on,image_type=raw,"));
+            assert!(!disk_arg.contains("disable_io_uring"));
             assert!(disk_arg.contains("bw_size=629145600"));
             assert!(disk_arg.contains(DEFAULT_DISK_RATE_LIMITER_ARGS));
         }
