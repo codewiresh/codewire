@@ -68,7 +68,9 @@ pub async fn live_pod_uids(pods: &Api<Pod>) -> Result<HashSet<String>, kube::Err
 
 /// Deletes the records of Pods `live` does not name, written before
 /// `listed_at`, the database's time when the list began: a Pod first
-/// admitted after it began may be missing from the list.
+/// admitted after it began may be missing from the list. Live `metal-v2` VMs
+/// do not appear in Kubernetes Pod lists and are kept while their workspace
+/// binding is active.
 pub async fn sweep(
     pool: &PgPool,
     live: &HashSet<String>,
@@ -77,7 +79,15 @@ pub async fn sweep(
     let live: Vec<&str> = live.iter().map(String::as_str).collect();
     Ok(sqlx::query(
         "DELETE FROM sandbox_pod_interception_trust \
-          WHERE recorded_at < $2 AND NOT (pod_uid = ANY($1))",
+          WHERE recorded_at < $2 \
+            AND NOT (pod_uid = ANY($1)) \
+            AND NOT EXISTS ( \
+                SELECT 1 \
+                  FROM sandbox_workspace_bindings w \
+                 WHERE w.pod_uid = sandbox_pod_interception_trust.pod_uid \
+                   AND w.namespace = 'metal-v2' \
+                   AND w.released_at IS NULL \
+            )",
     )
     .bind(&live)
     .bind(listed_at)

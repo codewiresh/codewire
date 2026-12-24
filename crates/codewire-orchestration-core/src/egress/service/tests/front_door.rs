@@ -1184,3 +1184,139 @@ async fn front_door_session_waits_for_late_registering_epoch_on_leader() {
     live.attached().await;
     let _reg = registrar.await.unwrap();
 }
+
+/// Binding store that only matches bindings persisted under `"metal-v2"`
+/// (mirroring `sandbox_workspace_bindings.namespace = 'metal-v2'`).
+struct MetalV2Bound {
+    interception: Option<bool>,
+}
+
+#[async_trait]
+impl BindingStore for MetalV2Bound {
+    async fn live_binding(
+        &self,
+        pod_uid: &str,
+        namespace: &str,
+        pod_name: &str,
+    ) -> Result<Option<LiveBinding>, BindingStoreUnavailable> {
+        let metal_ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+        Ok(
+            (pod_uid == GUEST_UID && namespace == metal_ns && pod_name == GUEST).then(|| {
+                LiveBinding {
+                    environment_id: ENVIRONMENT.into(),
+                    pod_uid: GUEST_UID.into(),
+                    namespace: metal_ns.into(),
+                    pod_name: GUEST.into(),
+                    claim_uid: GUEST_UID.into(),
+                    sandbox_uid: GUEST_UID.into(),
+                    operation_generation: GENERATION,
+                    projection_selection_sha256: Some("ab".repeat(32)),
+                    managed_credential_clients: String::new(),
+                    credential_scope: WorkspaceCredentialScope::Pod,
+                    environment_generation: 1,
+                    isolation_tier: "standard".into(),
+                    working_directory: String::new(),
+                    defaults: None,
+                    interception: self.interception,
+                    bound_hosts: Vec::new(),
+                    has_access_profile_binding: true,
+                    has_network_policy_assignment: true,
+                    has_lockdown_refusal: false,
+                }
+            }),
+        )
+    }
+
+    async fn record_trust(
+        &self,
+        _pod_uid: &str,
+        ca_given: bool,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Ok(ca_given)
+    }
+}
+
+fn metal_v2_cluster() -> Arc<Cluster> {
+    Cluster::healthy().with(|cluster| {
+        cluster.edit_guest(|pod| {
+            let metal_ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+            pod.metadata.namespace = Some(metal_ns.into());
+            pod.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    crate::sandbox::RUNTIME_PROFILE_LABEL.into(),
+                    metal_ns.into(),
+                );
+            pod.spec.as_mut().unwrap().runtime_class_name = Some(metal_ns.into());
+        });
+    })
+}
+
+/// Regression for #8548: `FrontDoorSession` must use the resolved `"metal-v2"`
+/// guest namespace returned by `guest_on_node` when looking up the live
+/// workspace binding, rather than querying the default Kubernetes sandbox
+/// namespace (which previously returned `permission_denied` and stalled
+/// intercepted HTTPS requests like `api.github.com` until `FIRST_SERVE_WAIT`).
+#[tokio::test]
+async fn metal_v2_front_door_session_resolves_metal_namespace_and_attaches() {
+    let cluster = metal_v2_cluster();
+    let front_doors = Arc::new(FrontDoorEpochs::default());
+    let (_epoch, asked) = epoch(&front_doors, key());
+    let (joined, mut upstream) = upstream();
+    serving(asked, joined);
+
+    let app = app_with(
+        &cluster,
+        Arc::new(MetalV2Bound {
+            interception: Some(true),
+        }),
+        Some(Arc::clone(&front_doors)),
+    );
+    let mut live = Live::start(app).await;
+    live.attached().await;
+    live.send_message(&ready()).await;
+    live.send_message(&request("metal-r1")).await;
+    assert_eq!(
+        bounded(upstream.guests.recv()).await.unwrap(),
+        request("metal-r1")
+    );
+}
+
+/// Fail-closed check for #8548: a `metal-v2` VM on another node or with a
+/// mismatched UID is still refused before touching any relay epoch.
+#[tokio::test]
+async fn metal_v2_front_door_session_refuses_other_node_or_mismatched_uid() {
+    let other_node = metal_v2_cluster().with(|cluster| {
+        cluster.edit_guest(|pod| pod.spec.as_mut().unwrap().node_name = Some("runtime-b".into()));
+    });
+    let front_doors = Arc::new(FrontDoorEpochs::default());
+    let (_epoch, mut asked) = epoch(&front_doors, key());
+    let messages = session(
+        app_with(
+            &other_node,
+            Arc::new(MetalV2Bound {
+                interception: Some(true),
+            }),
+            Some(Arc::clone(&front_doors)),
+        ),
+        &[open()],
+    )
+    .await;
+    assert_eq!(refused(&messages), "permission_denied", "{messages:?}");
+    assert!(asked.try_recv().is_err(), "the epoch was never asked");
+
+    let messages = session(
+        app_with(
+            &metal_v2_cluster(),
+            Arc::new(MetalV2Bound {
+                interception: Some(true),
+            }),
+            Some(front_doors),
+        ),
+        &[json!({"open": {"podUid": "1d0c2b9a-0000-4000-8000-000000000000", "podName": GUEST}})],
+    )
+    .await;
+    assert_eq!(refused(&messages), "permission_denied", "{messages:?}");
+    assert!(asked.try_recv().is_err(), "the epoch was never asked");
+}

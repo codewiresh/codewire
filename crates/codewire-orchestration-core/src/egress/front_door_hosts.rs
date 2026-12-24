@@ -8,7 +8,7 @@
 //! serving it may have rolled; the row is deleted only when the API server's
 //! complete list of Pods confirms its Pod gone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use codewire_access::INTERCEPT_PORT;
 use codewire_egress_policy::intercept::InterceptBinding;
@@ -249,6 +249,34 @@ pub async fn refusal(pool: &PgPool, pod_uid: &str) -> Result<Option<RecordedRefu
     .await
 }
 
+/// Deletes front-door host reports of Pods `live` does not name, reported
+/// before `listed_at`. Live `metal-v2` VMs do not appear in Kubernetes Pod
+/// lists and are kept while their workspace binding is active.
+pub async fn sweep(
+    pool: &PgPool,
+    live: &HashSet<String>,
+    listed_at: time::OffsetDateTime,
+) -> Result<u64, sqlx::Error> {
+    let live: Vec<&str> = live.iter().map(String::as_str).collect();
+    Ok(sqlx::query(
+        "DELETE FROM sandbox_pod_front_door_hosts \
+          WHERE reported_at < $2 \
+            AND NOT (pod_uid = ANY($1)) \
+            AND NOT EXISTS ( \
+                SELECT 1 \
+                  FROM sandbox_workspace_bindings w \
+                 WHERE w.pod_uid = sandbox_pod_front_door_hosts.pod_uid \
+                   AND w.namespace = 'metal-v2' \
+                   AND w.released_at IS NULL \
+            )",
+    )
+    .bind(&live)
+    .bind(listed_at)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
 /// One sweep: the database's time, then the complete list, then the delete
 /// of every row for a Pod the list doesn't name, reported before it began.
 /// A list that fails deletes nothing.
@@ -256,16 +284,7 @@ pub async fn sweep_once(pool: &PgPool, pods: &Api<Pod>) -> anyhow::Result<u64> {
     let listed_at: time::OffsetDateTime =
         sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
     let live = live_pod_uids(pods).await?;
-    let live: Vec<&str> = live.iter().map(String::as_str).collect();
-    Ok(sqlx::query(
-        "DELETE FROM sandbox_pod_front_door_hosts \
-          WHERE reported_at < $2 AND NOT (pod_uid = ANY($1))",
-    )
-    .bind(&live)
-    .bind(listed_at)
-    .execute(pool)
-    .await?
-    .rows_affected())
+    Ok(sweep(pool, &live, listed_at).await?)
 }
 
 /// Runs [`sweep_once`] every [`SWEEP_INTERVAL`] over the sandbox namespace.

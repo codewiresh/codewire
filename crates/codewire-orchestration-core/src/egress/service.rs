@@ -150,7 +150,9 @@ enum Assignment {
 }
 
 /// A guest Pod named by name and UID; checked against its live Pod before
-/// any use.
+/// any use. Marked `#[must_use]` so callers never discard the resolved
+/// namespace (e.g. `"metal-v2"`) returned by `guest_on_node`.
+#[must_use]
 #[derive(Debug, Clone)]
 struct GuestPod {
     namespace: String,
@@ -1437,7 +1439,8 @@ impl EgressService for EgressConnectService {
             if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
                 tracing::Span::current().record("pod_uid", tracing::field::display(uid));
             }
-            self.state
+            let guest = self
+                .state
                 .guest_on_node_for_stream(&guest, &node, true)
                 .await?;
             let enforcement = wire::enforcement(&request).ok_or_else(invalid_report)?;
@@ -1477,7 +1480,8 @@ impl EgressService for EgressConnectService {
             if let Ok(uid) = uuid::Uuid::parse_str(&guest.uid) {
                 tracing::Span::current().record("pod_uid", tracing::field::display(uid));
             }
-            self.state
+            let guest = self
+                .state
                 .guest_on_node_for_stream(&guest, &node, true)
                 .await?;
             if request.records.len() > reports::MAX_RECORDS_PER_REPORT {

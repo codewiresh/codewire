@@ -59,7 +59,7 @@ impl EgressServiceState {
             return Err(not_open());
         };
         let guest = self.named_guest(&open.pod_name, &open.pod_uid);
-        self.guest_on_node(&guest, &caller.node).await?;
+        let guest = self.guest_on_node(&guest, &caller.node).await?;
         let binding = self
             .bindings
             .live_binding(&guest.uid, &guest.namespace, &guest.name)
