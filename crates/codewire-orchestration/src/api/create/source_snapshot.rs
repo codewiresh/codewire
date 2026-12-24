@@ -69,6 +69,28 @@ pub(super) async fn source_snapshot_is_systemd(
     .unwrap_or(false))
 }
 
+/// The runtime profile recorded on `snapshot_id`'s source environment
+/// (`environments.runtime_profile`), when the snapshot belongs to `org_id`.
+/// Used to route snapshot restores to the runtime backend that owns the kept
+/// capture (`metal-v2` worker capture vs Kubernetes `VolumeSnapshot`; #8549).
+pub(super) async fn source_snapshot_runtime_profile(
+    pool: &PgPool,
+    org_id: &str,
+    snapshot_id: &str,
+) -> AppResult<Option<String>> {
+    let profile: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT NULLIF(BTRIM(COALESCE(e.runtime_profile, '')), '')
+           FROM hosted_snapshots s
+           LEFT JOIN environments e ON e.id = s.source_environment_id
+          WHERE s.id = $1 AND s.org_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(profile.flatten())
+}
+
 /// The workspace storage layout recorded on `hosted_snapshots` when
 /// `snapshot_id` was captured (#8023). Restoring a `Block` VolumeSnapshot
 /// requires a `Block` PVC (and vice versa for `Filesystem`) regardless of the

@@ -22,6 +22,7 @@ pub(super) struct MetalV2Selection<'a> {
     pub isolation_tier: &'a str,
     pub placed_on_host: bool,
     pub has_source_snapshot: bool,
+    pub source_snapshot_runtime_profile: Option<&'a str>,
     pub requested_runtime_profile: Option<&'a str>,
 }
 
@@ -73,6 +74,19 @@ where
                 "metal-v2 is not supported on enrolled hosts",
             ));
         }
+        if sel.has_source_snapshot
+            && let Some(src_profile) = sel
+                .source_snapshot_runtime_profile
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            && src_profile != RUNTIME_PROFILE_METAL_V2
+        {
+            return Err(coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_runtime_profile",
+                "snapshot was captured on a non-metal-v2 runtime and cannot be restored on metal-v2",
+            ));
+        }
         let Some(runtime) = sel.runtime.filter(|r| r.has_metal_driver()) else {
             return Err(coded(
                 StatusCode::PRECONDITION_FAILED,
@@ -90,11 +104,31 @@ where
         return Ok(true);
     }
 
-    if !matches!(sel.isolation_tier, "standard" | "confidential")
-        || sel.placed_on_host
-        || sel.has_source_snapshot
-    {
+    if !matches!(sel.isolation_tier, "standard" | "confidential") || sel.placed_on_host {
         return Ok(false);
+    }
+
+    if sel.has_source_snapshot {
+        let src_is_metal_v2 =
+            sel.source_snapshot_runtime_profile.map(str::trim) == Some(RUNTIME_PROFILE_METAL_V2);
+        if !src_is_metal_v2 {
+            return Ok(false);
+        }
+        let Some(runtime) = sel.runtime.filter(|r| r.has_metal_driver()) else {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                "metal_v2_not_configured",
+                "metal-v2 runtime is not configured on this deployment",
+            ));
+        };
+        if !runtime.metal_v2_allowed_for_org(sel.org_id) {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                "metal_v2_not_enabled",
+                "metal-v2 runtime is not enabled for this organization",
+            ));
+        }
+        return Ok(true);
     }
 
     if let Some(runtime) = sel.runtime.filter(|r| r.has_metal_driver()) {
@@ -173,6 +207,7 @@ mod tests {
                 isolation_tier: "standard",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: None,
             },
             |_| None,
@@ -191,6 +226,7 @@ mod tests {
                 isolation_tier: "standard",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
             },
             |_| None,
@@ -211,6 +247,7 @@ mod tests {
                 isolation_tier: "standard",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: None,
             },
             |k| env.get(k).cloned(),
@@ -226,6 +263,7 @@ mod tests {
                 isolation_tier: "standard",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: None,
             },
             |k| env.get(k).cloned(),
@@ -246,6 +284,7 @@ mod tests {
                     isolation_tier: "standard",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
                 },
                 |_| None,
@@ -261,6 +300,7 @@ mod tests {
                     isolation_tier: "standard",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: None,
                 },
                 |_| None,
@@ -277,6 +317,7 @@ mod tests {
                     isolation_tier: "standard",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: None,
                 },
                 |_| None,
@@ -292,6 +333,7 @@ mod tests {
                 isolation_tier: "standard",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
             },
             |_| None,
@@ -332,6 +374,7 @@ mod tests {
                     isolation_tier: "confidential",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: None,
                 },
                 |_| None,
@@ -347,6 +390,7 @@ mod tests {
                     isolation_tier: "confidential",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
                 },
                 |_| None,
@@ -363,6 +407,7 @@ mod tests {
                     isolation_tier: "confidential",
                     placed_on_host: false,
                     has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
                     requested_runtime_profile: None,
                 },
                 |_| None,
@@ -376,6 +421,7 @@ mod tests {
                 isolation_tier: "confidential",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
             },
             |_| None,
@@ -394,6 +440,7 @@ mod tests {
                 isolation_tier: "confidential",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: None,
             },
             |k| env.get(k).cloned(),
@@ -409,11 +456,116 @@ mod tests {
                 isolation_tier: "gvisor",
                 placed_on_host: false,
                 has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
                 requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
             },
             |_| None,
         )
         .expect_err("gvisor refused explicit metal-v2");
         assert!(format!("{err:?}").contains("invalid_runtime_profile"));
+    }
+
+    #[test]
+    fn source_snapshot_routes_to_owning_runtime_backend_and_fails_closed_on_mismatch() {
+        let driver = routing_driver("org-metal");
+        let primary = FakeRuntimeDriver::default();
+
+        // Metal V2 snapshot restores onto metal-v2 even without explicit runtime_profile.
+        assert!(
+            resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-metal",
+                    isolation_tier: "standard",
+                    placed_on_host: false,
+                    has_source_snapshot: true,
+                    source_snapshot_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("metal-v2 snapshot must select metal-v2")
+        );
+
+        // Kubernetes standard snapshot stays on Kubernetes even for a metal-v2 org.
+        assert!(
+            !resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-metal",
+                    isolation_tier: "standard",
+                    placed_on_host: false,
+                    has_source_snapshot: true,
+                    source_snapshot_runtime_profile: Some("standard"),
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("k8s snapshot stays on kubernetes")
+        );
+
+        // Missing/unknown snapshot profile stays off metal-v2 so snapshot admission handles 404.
+        assert!(
+            !resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-metal",
+                    isolation_tier: "standard",
+                    placed_on_host: false,
+                    has_source_snapshot: true,
+                    source_snapshot_runtime_profile: None,
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("unknown snapshot profile does not force metal-v2")
+        );
+
+        // Explicit metal-v2 request against a Kubernetes snapshot is refused.
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(driver.as_ref()),
+                org_id: "org-metal",
+                isolation_tier: "standard",
+                placed_on_host: false,
+                has_source_snapshot: true,
+                source_snapshot_runtime_profile: Some("standard"),
+                requested_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+            },
+            |_| None,
+        )
+        .expect_err("k8s snapshot cannot restore on metal-v2");
+        assert!(format!("{err:?}").contains("invalid_runtime_profile"));
+
+        // Metal V2 snapshot fails closed when MetalDriver is absent or org is not allowed.
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(&primary),
+                org_id: "org-metal",
+                isolation_tier: "standard",
+                placed_on_host: false,
+                has_source_snapshot: true,
+                source_snapshot_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+                requested_runtime_profile: None,
+            },
+            |_| None,
+        )
+        .expect_err("metal-v2 snapshot must fail closed without MetalDriver");
+        assert!(format!("{err:?}").contains("metal_v2_not_configured"));
+
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(driver.as_ref()),
+                org_id: "org-standard",
+                isolation_tier: "standard",
+                placed_on_host: false,
+                has_source_snapshot: true,
+                source_snapshot_runtime_profile: Some(RUNTIME_PROFILE_METAL_V2),
+                requested_runtime_profile: None,
+            },
+            |_| None,
+        )
+        .expect_err("metal-v2 snapshot must fail closed for non-opted-in org");
+        assert!(format!("{err:?}").contains("metal_v2_not_enabled"));
     }
 }

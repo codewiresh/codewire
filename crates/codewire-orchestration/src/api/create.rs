@@ -724,12 +724,19 @@ async fn admit_runtime_create(
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
 ) -> AppResult<RecordedRuntime> {
+    let source_snapshot_runtime_profile = match body.source_snapshot_id.as_deref() {
+        Some(snapshot_id) => {
+            source_snapshot_runtime_profile(&state.pool, org_id, snapshot_id).await?
+        }
+        None => None,
+    };
     if metal_v2::resolve_metal_v2_selection(&metal_v2::MetalV2Selection {
         runtime: state.runtime.as_deref(),
         org_id,
         isolation_tier,
         placed_on_host: body.placement_host.is_some(),
         has_source_snapshot: body.source_snapshot_id.is_some(),
+        source_snapshot_runtime_profile: source_snapshot_runtime_profile.as_deref(),
         requested_runtime_profile: body.runtime_profile.as_deref(),
     })? {
         return Ok(RecordedRuntime {
@@ -2121,12 +2128,19 @@ pub(crate) async fn create_environment_core(
         ))
         .await?
     } else {
+        let source_snapshot_runtime_profile = match body.source_snapshot_id.as_deref() {
+            Some(snapshot_id) => {
+                source_snapshot_runtime_profile(&state.pool, org_id, snapshot_id).await?
+            }
+            None => None,
+        };
         let profile = if metal_v2::resolve_metal_v2_selection(&metal_v2::MetalV2Selection {
             runtime: state.runtime.as_deref(),
             org_id,
             isolation_tier,
             placed_on_host: body.placement_host.is_some(),
             has_source_snapshot: body.source_snapshot_id.is_some(),
+            source_snapshot_runtime_profile: source_snapshot_runtime_profile.as_deref(),
             requested_runtime_profile: body.runtime_profile.as_deref(),
         })? {
             crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
@@ -2423,7 +2437,8 @@ pub(crate) use source_snapshot::{
 };
 use source_snapshot::{
     apply_source_snapshot_live_shape, fit_disk_to_source_snapshot, source_snapshot_image,
-    source_snapshot_is_systemd, source_snapshot_storage_layout, validate_source_snapshot_request,
+    source_snapshot_is_systemd, source_snapshot_runtime_profile, source_snapshot_storage_layout,
+    validate_source_snapshot_request,
 };
 
 #[cfg(test)]
