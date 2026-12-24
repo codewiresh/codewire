@@ -35,12 +35,13 @@ readonly CW_RELEASE_TARGET_CACHE_DEFAULT='warm'
 # - aarch64-unknown-linux-gnu builds alone on ci-arm64-builder (cax41: 16 Ampere
 #   vCPUs, 32 GiB RAM; #7845), so it uses all 16 cores.
 # - x86_64-unknown-linux-musl builds on ams3-1-trusted-builder-large-0 (60 vCPU
-#   burst, 20 GiB RAM, max-parallelism 3) without arm64 beside it; at 8 jobs two
-#   compiles together peaked at 8.47 GiB (dry run 18591), so 12 jobs uses 50%
-#   more parallelism while leaving headroom for build-windows (8 jobs) or a
-#   concurrent Dev image step.
+#   burst, 20 GiB RAM, max-parallelism 3), which is shared with build-windows
+#   (8 jobs) and concurrent Dev image builds (TRUSTED_BUILDKIT_CARGO_BUILD_JOBS=8).
+#   At 12 jobs with 32 ThinLTO codegen units, codewire-cli-bin OOM-killed under
+#   signal 9 (cli-release run 133662 job 1046909); 8 jobs matches the builder's
+#   established per-step bound and leaves headroom for concurrent builds.
 # The in-job recovery does not use these: its Cargo takes the runner's default.
-readonly CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT=12
+readonly CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT=8
 readonly CW_RELEASE_ARM64_CARGO_JOBS_DEFAULT=16
 
 die() {

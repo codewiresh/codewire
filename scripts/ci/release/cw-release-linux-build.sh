@@ -33,10 +33,12 @@ esac
 [ -n "${CW_RELEASE_SOURCE_SHA:-}" ] || unset CW_RELEASE_SOURCE_SHA
 [ -n "${CW_RELEASE_TAG_OBJECT_SHA:-}" ] || unset CW_RELEASE_TAG_OBJECT_SHA
 [ -n "${CARGO_BUILD_JOBS:-}" ] || unset CARGO_BUILD_JOBS
-# With thin LTO on 12-16 Cargo jobs, 32 codegen units balances the LLVM ThinLTO
-# backend across worker threads and trims the codewire-cli / codewire-cli-bin
-# straggler tail without disabling thin LTO (#7909).
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-32}"
+# Bound ThinLTO codegen units to 16 (Cargo's release default). Raising this to
+# 32 increased LLVM ThinLTO IR duplication and peak RSS enough to OOM-kill
+# codewire-cli-bin (signal 9) on the shared 20 GiB x86_64 builder (cli-release
+# run 133662 job 1046909); 16 units still saturates 8-16 Cargo jobs without
+# disabling thin LTO.
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 
 # warm: the builder's per-target Cargo target directory, kept between main
 # builds, plus local disk sccache and Zig caches (so mtime touches below never
