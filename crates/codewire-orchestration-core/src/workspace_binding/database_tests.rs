@@ -453,6 +453,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                     namespace: "dev-sandboxes",
                     pod_name: name,
                     pod_ip: "10.244.0.10",
+                    node_name: "",
                     pool_name: "cw-pool-1000m-4096mi-120gi-test",
                     pool_revision: REV,
                     rollout_family: "",
@@ -464,7 +465,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
                 },
             )
             .await?;
-            ensure!(promote_slot_ready(pool, uid, "10.244.0.10").await?);
+            ensure!(promote_slot_ready(pool, uid, "10.244.0.10", "").await?);
         }
 
         // Unparked standard slot (daemon_parked_at IS NULL) must NOT be claimable.
@@ -548,6 +549,7 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
             "",
             "",
             ENV,
+            ORGANIZATION,
         )
         .await?;
         tx.commit().await?;
@@ -597,6 +599,7 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
                     namespace: "dev-sandboxes",
                     pod_name: pod,
                     pod_ip: "",
+                    node_name: "",
                     pool_name,
                     pool_revision: rev,
                     rollout_family: family,
@@ -612,7 +615,7 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
                 },
             )
             .await?;
-            promote_slot_ready(pool, uid, ip).await?;
+            promote_slot_ready(pool, uid, ip, "").await?;
             record_daemon_parked(pool, uid).await?;
             Ok::<(), anyhow::Error>(())
         };
@@ -700,7 +703,15 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
         // 1. First lease for new_rev + family_a MUST prefer the exact new_rev slot.
         let mut tx = pool.begin().await?;
         let first = lease_ready_slot_in_tx(
-            &mut tx, shape, profile, new_pool, new_rev, family_a, "", ENV,
+            &mut tx,
+            shape,
+            profile,
+            new_pool,
+            new_rev,
+            family_a,
+            "",
+            ENV,
+            ORGANIZATION,
         )
         .await?;
         tx.commit().await?;
@@ -721,7 +732,15 @@ async fn db_warm_pool_rollout_family_fallback_and_immutability() -> Result<()> {
         );
         let mut tx = pool.begin().await?;
         let second = lease_ready_slot_in_tx(
-            &mut tx, shape, profile, new_pool, new_rev, family_a, "", env2,
+            &mut tx,
+            shape,
+            profile,
+            new_pool,
+            new_rev,
+            family_a,
+            "",
+            env2,
+            ORGANIZATION,
         )
         .await?;
         tx.commit().await?;
@@ -1003,6 +1022,7 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
                     namespace: "dev-sandboxes",
                     pod_name: pod,
                     pod_ip: "",
+                    node_name: "",
                     pool_name: "cw-pool-1000m-4096mi-120gi-rev3",
                     pool_revision: rev,
                     rollout_family: family,
@@ -1014,7 +1034,7 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
                 },
             )
             .await?;
-            promote_slot_ready(pool, uid, "10.0.2.1").await?;
+            promote_slot_ready(pool, uid, "10.0.2.1", "").await?;
             record_daemon_parked(pool, uid).await?;
             let mut tx = pool.begin().await?;
             let leased = lease_ready_slot_in_tx(
@@ -1026,6 +1046,7 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
                 family,
                 "",
                 env_id,
+                ORGANIZATION,
             )
             .await?;
             ensure!(leased.is_some(), "expected slot to lease for {env_id}");
@@ -1040,6 +1061,229 @@ async fn db_list_destroyed_leased_slots_decodes_rollout_family() -> Result<()> {
         );
         ensure!(destroyed[0].leased_environment_id.as_deref() == Some(destroyed_env));
         ensure!(destroyed[0].rollout_family == family);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn warm_pool_lease_spreads_same_org_across_hosts_and_packs_single_host() -> anyhow::Result<()>
+{
+    use crate::sandbox::direct_pool::store::{
+        NewWarmPoolSlot, insert_warming_slot, lease_ready_slot_in_tx, promote_slot_ready,
+        record_daemon_parked,
+    };
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        db.organization(OTHER_ORGANIZATION).await?;
+        let pool = &db.pool;
+        let shape = "1000m-4096mi-120gi";
+        let profile = "standard";
+        let pool_name = "cw-pool-1000m-4096mi-120gi-spread";
+        let rev = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // Seed a second org with active sandboxes on host-a to verify spreading is
+        // strictly org-scoped (other orgs' load on host-a does not bias ORGANIZATION).
+        for idx in 1..=2 {
+            let env_other = format!("00000000-0000-4000-8000-00000000090{idx}");
+            sqlx::query(
+                "INSERT INTO environments \
+                 (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+                  environment_operation_generation) \
+                 VALUES ($1,$2,$3,$4,'sandbox','running','started', \
+                 '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,1)",
+            )
+            .bind(&env_other)
+            .bind(OTHER_ORGANIZATION)
+            .bind(CREATOR)
+            .bind(PRESET)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO sandbox_environment_backend (environment_id, namespace, node_name) \
+                 VALUES ($1, 'dev-sandboxes', 'host-a')",
+            )
+            .bind(&env_other)
+            .execute(pool)
+            .await?;
+        }
+
+        // Seed 2 slots on host-b FIRST (older daemon_parked_at) and 2 slots on host-a
+        // SECOND (newer daemon_parked_at) so pure LIFO would pile onto host-a.
+        let slots = [
+            (
+                "10000000-0000-4000-8000-000000000101",
+                "20000000-0000-4000-8000-000000000101",
+                "cw-dpool-spread-b1",
+                "host-b",
+                "10.0.10.1",
+                -10_i64,
+            ),
+            (
+                "10000000-0000-4000-8000-000000000102",
+                "20000000-0000-4000-8000-000000000102",
+                "cw-dpool-spread-b2",
+                "host-b",
+                "10.0.10.2",
+                -9_i64,
+            ),
+            (
+                "10000000-0000-4000-8000-000000000103",
+                "20000000-0000-4000-8000-000000000103",
+                "cw-dpool-spread-a1",
+                "host-a",
+                "10.0.10.3",
+                -2_i64,
+            ),
+            (
+                "10000000-0000-4000-8000-000000000104",
+                "20000000-0000-4000-8000-000000000104",
+                "cw-dpool-spread-a2",
+                "host-a",
+                "10.0.10.4",
+                -1_i64,
+            ),
+        ];
+        for (pod_uid, pvc_uid, pod_name, node_name, pod_ip, offset_secs) in slots {
+            insert_warming_slot(
+                pool,
+                &NewWarmPoolSlot {
+                    pod_uid,
+                    namespace: "dev-sandboxes",
+                    pod_name,
+                    pod_ip: "",
+                    node_name: "",
+                    pool_name,
+                    pool_revision: rev,
+                    rollout_family: "",
+                    shape,
+                    runtime_profile: profile,
+                    workspace_pvc_name: &format!("{pod_name}-workspace"),
+                    workspace_pvc_uid: pvc_uid,
+                    storage_layout: "filesystem",
+                },
+            )
+            .await?;
+            ensure!(promote_slot_ready(pool, pod_uid, pod_ip, node_name).await?);
+            record_daemon_parked(pool, pod_uid).await?;
+            sqlx::query(
+                "UPDATE warm_pool_slots \
+                    SET daemon_parked_at = now() + make_interval(secs => $2::double precision) \
+                  WHERE pod_uid = $1",
+            )
+            .bind(pod_uid)
+            .bind(offset_secs)
+            .execute(pool)
+            .await?;
+        }
+
+        // Consecutive leases for ORGANIZATION must alternate host-a, host-b, host-a, host-b.
+        let mut leased_nodes = Vec::new();
+        for idx in 1..=4 {
+            let env_id = format!("30000000-0000-4000-8000-00000000010{idx}");
+            sqlx::query(
+                "INSERT INTO environments \
+                 (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+                  environment_operation_generation) \
+                 VALUES ($1,$2,$3,$4,'sandbox','creating','started', \
+                 '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,1)",
+            )
+            .bind(&env_id)
+            .bind(ORGANIZATION)
+            .bind(CREATOR)
+            .bind(PRESET)
+            .execute(pool)
+            .await?;
+
+            let mut tx = pool.begin().await?;
+            let slot = lease_ready_slot_in_tx(
+                &mut tx,
+                shape,
+                profile,
+                pool_name,
+                rev,
+                "",
+                "",
+                &env_id,
+                ORGANIZATION,
+            )
+            .await?
+            .expect("expected warm slot to lease");
+            sqlx::query(
+                "INSERT INTO sandbox_environment_backend (environment_id, namespace, node_name) \
+                 VALUES ($1, 'dev-sandboxes', NULLIF($2, ''))",
+            )
+            .bind(&env_id)
+            .bind(&slot.node_name)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            leased_nodes.push(slot.node_name);
+        }
+        ensure!(
+            leased_nodes == vec!["host-a", "host-b", "host-a", "host-b"],
+            "expected org-spread alternation across hosts, got {leased_nodes:?}"
+        );
+
+        // Single-host packing: when only host-a has a ready slot, ORGANIZATION still leases it.
+        let extra_pod = "10000000-0000-4000-8000-000000000105";
+        let extra_pvc = "20000000-0000-4000-8000-000000000105";
+        insert_warming_slot(
+            pool,
+            &NewWarmPoolSlot {
+                pod_uid: extra_pod,
+                namespace: "dev-sandboxes",
+                pod_name: "cw-dpool-spread-a3",
+                pod_ip: "",
+                node_name: "",
+                pool_name,
+                pool_revision: rev,
+                rollout_family: "",
+                shape,
+                runtime_profile: profile,
+                workspace_pvc_name: "cw-dpool-spread-a3-workspace",
+                workspace_pvc_uid: extra_pvc,
+                storage_layout: "filesystem",
+            },
+        )
+        .await?;
+        ensure!(promote_slot_ready(pool, extra_pod, "10.0.10.5", "host-a").await?);
+        record_daemon_parked(pool, extra_pod).await?;
+
+        let env5 = "30000000-0000-4000-8000-000000000105";
+        sqlx::query(
+            "INSERT INTO environments \
+             (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
+              environment_operation_generation) \
+             VALUES ($1,$2,$3,$4,'sandbox','creating','started', \
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,1)",
+        )
+        .bind(env5)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(PRESET)
+        .execute(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        let packed = lease_ready_slot_in_tx(
+            &mut tx,
+            shape,
+            profile,
+            pool_name,
+            rev,
+            "",
+            "",
+            env5,
+            ORGANIZATION,
+        )
+        .await?
+        .expect("expected single-host slot to still lease when only host-a has capacity");
+        tx.commit().await?;
+        ensure!(packed.node_name == "host-a");
         Ok(())
     }
     .await;

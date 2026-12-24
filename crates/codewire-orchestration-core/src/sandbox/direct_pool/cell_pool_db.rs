@@ -433,6 +433,13 @@ pub async fn ensure_cell_pool_schema_on_pool(pool: &PgPool) -> anyhow::Result<()
         "v5 (oci_image_cache_entries.storage_node)",
     )
     .await?;
+    apply_cell_pool_migration_if_missing(
+        &mut tx,
+        6,
+        CELL_POOL_SCHEMA_V6_SQL,
+        "v6 (warm_pool_slots.node_name)",
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(())
@@ -685,6 +692,13 @@ ALTER TABLE ONLY public.oci_image_cache_entries
         CHECK (refresh_storage_node IS NULL OR length(btrim(refresh_storage_node)) > 0);
 "#;
 
+/// Schema DDL for `cell-pool-db` migration 6: `warm_pool_slots.node_name`
+/// parity with `0165_org_host_spread_node_name.sql` (#8536).
+pub const CELL_POOL_SCHEMA_V6_SQL: &str = r#"
+ALTER TABLE ONLY public.warm_pool_slots
+    ADD COLUMN IF NOT EXISTS node_name text NOT NULL DEFAULT '';
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,6 +849,7 @@ mod tests {
             CELL_POOL_SCHEMA_V3_SQL,
             CELL_POOL_SCHEMA_V4_SQL,
             CELL_POOL_SCHEMA_V5_SQL,
+            CELL_POOL_SCHEMA_V6_SQL,
         ]
         .join("\n");
 

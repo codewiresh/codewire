@@ -647,6 +647,7 @@ async fn lease_or_resume_direct_slot(
         &target.rollout_family,
         &target.previous_rollout_family,
         env_id,
+        &current_env.org_id,
     )
     .await?
     else {
@@ -673,7 +674,8 @@ async fn lease_or_resume_direct_slot(
                       pod_name = $3,
                       pod_ip = $4,
                       workspace_pvc_name = $5,
-                      workspace_pvc_uid = $6
+                      workspace_pvc_uid = $6,
+                      node_name = NULLIF($13, '')
                 WHERE environment_id IN (SELECT id FROM env_upd)
                RETURNING environment_id
            ),
@@ -705,6 +707,7 @@ async fn lease_or_resume_direct_slot(
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(ACCESS_READY_STARTED_MESSAGE)
     .bind(&slot.storage_layout)
+    .bind(&slot.node_name)
     .fetch_one(&mut *tx)
     .await?;
     anyhow::ensure!(

@@ -1,5 +1,6 @@
 //! Wire protocol and domain types for `cw-metal-worker` and `MetalDriver` (#8109).
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use codewire_vmm_guest_probe::hosted_control::SignedInlineBinding;
@@ -344,6 +345,10 @@ pub struct NodeCapacity {
     /// standby or fast restore affinity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_oci_images: Vec<String>,
+    /// Active VM counts per `organization_id` currently running or launching on
+    /// this node, used by `MetalScheduler` for org-scoped host spreading (#8536).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_vms_by_org: BTreeMap<String, u32>,
 }
 
 /// HTTP Upgrade protocol token used for authenticated `MetalDriver` <->

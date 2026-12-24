@@ -136,9 +136,12 @@ impl MetalDriver {
         req: &CreateVmRequest,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
         let ep = &self.config.endpoints[idx];
-        let receipt = self
-            .scheduler
-            .reserve(idx, req.resources, req.image_ref.as_deref());
+        let receipt = self.scheduler.reserve(
+            idx,
+            &req.organization_id,
+            req.resources,
+            req.image_ref.as_deref(),
+        );
         self.record_vm_endpoint(&req.vm_id, idx);
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
         let resp = match self

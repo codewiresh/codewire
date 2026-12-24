@@ -276,6 +276,7 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
         &target.rollout_family,
         &target.previous_rollout_family,
         &row.id,
+        &row.org_id,
     )
     .await?
     else {
@@ -326,9 +327,9 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
            backend_ins AS (
                INSERT INTO sandbox_environment_backend (
                    environment_id, namespace, sandbox_claim_name, sandbox_claim_uid,
-                   pod_name, pod_ip, workspace_pvc_name, workspace_pvc_uid
+                   pod_name, pod_ip, workspace_pvc_name, workspace_pvc_uid, node_name
                )
-               SELECT id, $4, $5, $6, $7, $8, $9, $10 FROM env_upd
+               SELECT id, $4, $5, $6, $7, $8, $9, $10, NULLIF($21, '') FROM env_upd
                ON CONFLICT (environment_id) DO UPDATE
                   SET namespace = EXCLUDED.namespace,
                       sandbox_claim_name = EXCLUDED.sandbox_claim_name,
@@ -336,7 +337,8 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
                       pod_name = EXCLUDED.pod_name,
                       pod_ip = EXCLUDED.pod_ip,
                       workspace_pvc_name = EXCLUDED.workspace_pvc_name,
-                      workspace_pvc_uid = EXCLUDED.workspace_pvc_uid
+                      workspace_pvc_uid = EXCLUDED.workspace_pvc_uid,
+                      node_name = EXCLUDED.node_name
            ),
            log_ins AS (
                INSERT INTO environment_logs
@@ -384,6 +386,7 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
     .bind(ACCESS_READY_STARTED_MESSAGE)
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(&slot.storage_layout)
+    .bind(&slot.node_name)
     .fetch_one(&mut **tx)
     .await?;
     anyhow::ensure!(

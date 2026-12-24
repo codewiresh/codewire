@@ -340,6 +340,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                     pod_uid,
                     namespace: "dev-sandboxes".into(),
                     pod_ip: "10.92.0.10".into(),
+                    node_name: String::new(),
                     workspace_pvc_name: "cw-dpool-slot-1-workspace".into(),
                     workspace_pvc_uid: pvc_uid,
                     storage_layout: "filesystem".into(),
@@ -571,6 +572,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
                         namespace: "dev-sandboxes",
                         pod_name: &pod_name,
                         pod_ip: &pod_ip,
+                        node_name: "",
                         pool_name: &target.pool_name,
                         pool_revision: &target.pool_revision,
                         rollout_family: &target.rollout_family,
@@ -582,7 +584,7 @@ async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() 
                     },
                 )
                 .await?;
-                promote_slot_ready(&pool, &pod_uid, &pod_ip).await?;
+                promote_slot_ready(&pool, &pod_uid, &pod_ip, "").await?;
                 record_daemon_parked(&pool, &pod_uid).await?;
                 Ok::<_, anyhow::Error>(())
             }
@@ -873,6 +875,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                     pod_uid,
                     namespace: "dev-sandboxes".into(),
                     pod_ip: "10.92.0.70".into(),
+                    node_name: String::new(),
                     workspace_pvc_name: "cw-dpool-tx3-1-workspace".into(),
                     workspace_pvc_uid: pvc_uid,
                     storage_layout: "filesystem".into(),

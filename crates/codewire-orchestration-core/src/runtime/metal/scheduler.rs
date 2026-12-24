@@ -1,6 +1,7 @@
 //! Capacity- and warm-pool-aware multi-node scheduler with automatic
 //! `503`/unreachable failover for [`super::MetalDriver`] (#8109).
 
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,8 @@ enum WarmAffinityTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateScore {
     warm_tier: WarmAffinityTier,
+    /// Higher means fewer active/reserved VMs for the requesting org on this host.
+    org_spread_rank: u32,
     headroom_bps: u64,
     free_memory_mib: u32,
     free_vcpus: u32,
@@ -44,6 +47,7 @@ struct NodeSnapshot {
     reserved_vcpus: u32,
     reserved_memory_mib: u32,
     reserved_vms: u32,
+    reserved_vms_by_org: HashMap<String, u32>,
     unhealthy_until: Option<Instant>,
 }
 
@@ -52,9 +56,10 @@ struct SchedulerState {
     nodes: Vec<NodeSnapshot>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ReservationReceipt {
     idx: usize,
+    org_id: String,
     vcpus: u32,
     memory_mib: u32,
     warm_slot_idx: Option<usize>,
@@ -83,10 +88,12 @@ impl MetalScheduler {
     /// optional `image_ref`. When `require_sev_snp` is `true`, only nodes
     /// advertising `sev_snp_capable == true` are eligible and zero fallback to
     /// non-SEV-SNP nodes is permitted (#8399).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn rank_candidates(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
+        org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
         require_sev_snp: bool,
@@ -102,11 +109,22 @@ impl MetalScheduler {
 
         let refreshed_now = self.refresh_if_stale(client, config, false).await;
 
-        let mut ranked =
-            self.score_eligible(resources, image_ref, require_sev_snp, tie_break_cursor);
+        let mut ranked = self.score_eligible(
+            org_id,
+            resources,
+            image_ref,
+            require_sev_snp,
+            tie_break_cursor,
+        );
         if ranked.is_empty() && !refreshed_now {
             self.refresh_if_stale(client, config, true).await;
-            ranked = self.score_eligible(resources, image_ref, require_sev_snp, tie_break_cursor);
+            ranked = self.score_eligible(
+                org_id,
+                resources,
+                image_ref,
+                require_sev_snp,
+                tie_break_cursor,
+            );
         }
 
         if ranked.is_empty() {
@@ -185,6 +203,7 @@ impl MetalScheduler {
             slot.reserved_vcpus = 0;
             slot.reserved_memory_mib = 0;
             slot.reserved_vms = 0;
+            slot.reserved_vms_by_org.clear();
             match result {
                 Ok(cap) => {
                     slot.capacity = Some(cap);
@@ -214,6 +233,7 @@ impl MetalScheduler {
 
     fn score_eligible(
         &self,
+        org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
         require_sev_snp: bool,
@@ -263,6 +283,19 @@ impl MetalScheduler {
             } else {
                 warm_affinity_tier(cap, resources, image_ref)
             };
+            let org_active_vms = cap
+                .active_vms_by_org
+                .get(org_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(
+                    snapshot
+                        .reserved_vms_by_org
+                        .get(org_id)
+                        .copied()
+                        .unwrap_or(0),
+                );
+            let org_spread_rank = u32::MAX.saturating_sub(org_active_vms);
             let headroom_bps = headroom_score_bps(cap, free_vcpus, free_memory_mib);
             // Reverse distance from rotating cursor so ties spread evenly
             // rather than pinning to node 0.
@@ -271,6 +304,7 @@ impl MetalScheduler {
             scored.push((
                 CandidateScore {
                     warm_tier,
+                    org_spread_rank,
                     headroom_bps,
                     free_memory_mib,
                     free_vcpus,
@@ -287,6 +321,7 @@ impl MetalScheduler {
     pub(super) fn reserve(
         &self,
         idx: usize,
+        org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
     ) -> ReservationReceipt {
@@ -298,6 +333,11 @@ impl MetalScheduler {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(reserved_memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_add(1);
+            let org_reserved = slot
+                .reserved_vms_by_org
+                .entry(org_id.to_owned())
+                .or_insert(0);
+            *org_reserved = org_reserved.saturating_add(1);
             if let Some(cap) = slot.capacity.as_mut()
                 && let Some((pos, hint)) = cap
                     .warm_pool
@@ -311,6 +351,7 @@ impl MetalScheduler {
         }
         ReservationReceipt {
             idx,
+            org_id: org_id.to_owned(),
             vcpus: resources.vcpus,
             memory_mib: reserved_memory_mib,
             warm_slot_idx,
@@ -323,6 +364,12 @@ impl MetalScheduler {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
+            if let Some(org_reserved) = slot.reserved_vms_by_org.get_mut(&receipt.org_id) {
+                *org_reserved = org_reserved.saturating_sub(1);
+                if *org_reserved == 0 {
+                    slot.reserved_vms_by_org.remove(&receipt.org_id);
+                }
+            }
             if let Some(pos) = receipt.warm_slot_idx
                 && let Some(cap) = slot.capacity.as_mut()
                 && let Some(hint) = cap.warm_pool.get_mut(pos)
@@ -454,6 +501,7 @@ impl MetalDriver {
             .rank_candidates(
                 &self.client,
                 &self.config,
+                &req.organization_id,
                 req.resources,
                 req.image_ref.as_deref(),
                 require_sev_snp,
@@ -472,9 +520,12 @@ impl MetalDriver {
 
         for (attempt, idx) in candidates.iter().copied().enumerate() {
             let ep = &self.config.endpoints[idx];
-            let receipt = self
-                .scheduler
-                .reserve(idx, req.resources, req.image_ref.as_deref());
+            let receipt = self.scheduler.reserve(
+                idx,
+                &req.organization_id,
+                req.resources,
+                req.image_ref.as_deref(),
+            );
             // Record the target worker before awaiting `POST /v1/vms` so guest
             // daemon `BindWorkspace` and `EgressService::Admit` attestation
             // calls that arrive while `vmm.launch()` awaits terminal readiness

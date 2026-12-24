@@ -169,6 +169,7 @@ mod tests {
             namespace: "sandboxes".to_owned(),
             pod_name: format!("cw-dpool-{env_id}"),
             pod_ip: "10.103.0.10".to_owned(),
+            node_name: String::new(),
             pool_name: "cw-wpool-default".to_owned(),
             pool_revision: "a".repeat(64),
             rollout_family: String::new(),

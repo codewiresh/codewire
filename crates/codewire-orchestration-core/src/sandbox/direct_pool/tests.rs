@@ -298,6 +298,7 @@ fn ready_direct_slot_fixture(
         namespace: "dev-sandboxes".to_owned(),
         pod_name: objs.slot_name,
         pod_ip: String::new(),
+        node_name: String::new(),
         pool_name: rendered.name,
         pool_revision: rendered.revision,
         rollout_family: String::new(),
@@ -1112,7 +1113,8 @@ fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity
         .is_ok()
     );
 
-    // Per-environment cold-create Pod omits topologySpreadConstraints so PV affinity decides.
+    // Fresh non-snapshot direct cold-create Pod carries soft org-scoped
+    // topologySpreadConstraints (#8536) so VMs for one org spread across hosts.
     let rendered = render_warm_pool("dev-sandboxes", &opts, false).expect("render warm pool");
     let slot = slot_name(&rendered.name, "0123abcd").unwrap();
     let cold = render_direct_cold_slot_objects(
@@ -1128,8 +1130,78 @@ fn direct_warm_pool_pods_spread_across_nodes_while_cold_pods_follow_pvc_affinity
         },
     )
     .unwrap();
+    let cold_constraints = cold
+        .pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.topology_spread_constraints.as_ref())
+        .expect("fresh non-snapshot direct cold Pod should carry org topologySpreadConstraints");
+    assert_eq!(cold_constraints.len(), 1);
+    assert_eq!(cold_constraints[0].max_skew, 1);
+    assert_eq!(cold_constraints[0].topology_key, "kubernetes.io/hostname");
+    assert_eq!(cold_constraints[0].when_unsatisfiable, "ScheduleAnyway");
+    assert_eq!(
+        cold_constraints[0].node_affinity_policy.as_deref(),
+        Some("Honor")
+    );
+    assert_eq!(
+        cold_constraints[0].node_taints_policy.as_deref(),
+        Some("Honor")
+    );
+    assert_eq!(
+        cold_constraints[0]
+            .label_selector
+            .as_ref()
+            .and_then(|s| s.match_labels.as_ref())
+            .and_then(|m| m.get(LABEL_ORG_ID))
+            .map(String::as_str),
+        Some("org-spread")
+    );
+
+    // Start-from-stopped Pod omits topologySpreadConstraints so existing PV affinity decides.
+    let started = render_direct_slot_objects(
+        "dev-sandboxes",
+        &rendered.name,
+        &rendered.revision,
+        &slot,
+        &rendered.template,
+        Some(StartIdentity {
+            environment_id: "11111111-1111-4111-8111-111111111111",
+            organization_id: "org-spread",
+            operation_generation: 2,
+        }),
+    )
+    .unwrap();
     assert!(
-        cold.pod
+        started
+            .pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.topology_spread_constraints.as_ref())
+            .is_none()
+    );
+
+    // Snapshot-restore cold Pod omits topologySpreadConstraints so local snapshot storage affinity decides.
+    let snap_opts = standard_cold_opts("workspace:latest", Some("cw-snap-spread"), Some(1));
+    let snap_rendered =
+        render_warm_pool("dev-sandboxes", &snap_opts, false).expect("render snapshot template");
+    let snap_slot = slot_name(&snap_rendered.name, "0123abcd").unwrap();
+    let snap_cold = render_direct_cold_slot_objects(
+        "dev-sandboxes",
+        &snap_rendered.name,
+        &snap_rendered.revision,
+        &snap_slot,
+        &snap_rendered.template,
+        StartIdentity {
+            environment_id: "22222222-2222-4222-8222-222222222222",
+            organization_id: "org-spread",
+            operation_generation: 1,
+        },
+    )
+    .unwrap();
+    assert!(
+        snap_cold
+            .pod
             .spec
             .as_ref()
             .and_then(|s| s.topology_spread_constraints.as_ref())
@@ -1175,6 +1247,7 @@ fn attest_warming_slot_accepts_seeded_oci_pull_slot_without_pool_revision_env_an
         namespace: "dev-sandboxes".to_owned(),
         pod_name: objs.slot_name.clone(),
         pod_ip: String::new(),
+        node_name: String::new(),
         pool_name: rendered.name.clone(),
         pool_revision: rendered.revision.clone(),
         rollout_family: String::new(),

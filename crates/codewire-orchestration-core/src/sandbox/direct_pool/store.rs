@@ -46,6 +46,7 @@ pub struct WarmPoolSlotRow {
     pub namespace: String,
     pub pod_name: String,
     pub pod_ip: String,
+    pub node_name: String,
     pub pool_name: String,
     pub pool_revision: String,
     pub rollout_family: String,
@@ -76,6 +77,7 @@ pub struct NewWarmPoolSlot<'a> {
     pub namespace: &'a str,
     pub pod_name: &'a str,
     pub pod_ip: &'a str,
+    pub node_name: &'a str,
     pub pool_name: &'a str,
     pub pool_revision: &'a str,
     pub rollout_family: &'a str,
@@ -90,16 +92,17 @@ pub struct NewWarmPoolSlot<'a> {
 pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO warm_pool_slots
-               (pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+               (pod_uid, namespace, pod_name, pod_ip, node_name, pool_name, pool_revision,
                 rollout_family, shape, runtime_profile, workspace_pvc_name,
                 workspace_pvc_uid, storage_layout, state)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'warming')
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'warming')
            ON CONFLICT (pod_uid) DO NOTHING"#,
     )
     .bind(slot.pod_uid)
     .bind(slot.namespace)
     .bind(slot.pod_name)
     .bind(slot.pod_ip)
+    .bind(slot.node_name)
     .bind(slot.pool_name)
     .bind(slot.pool_revision)
     .bind(slot.rollout_family)
@@ -113,21 +116,49 @@ pub async fn insert_warming_slot(pool: &PgPool, slot: &NewWarmPoolSlot<'_>) -> a
     Ok(())
 }
 
-/// Promote a `'warming'` slot to `'ready'` with its live `pod_ip` after the
-/// full pre-ready attestation gate has succeeded. Returns `true` when the row
-/// transitioned from `'warming'` to `'ready'`.
+/// Promote a `'warming'` slot to `'ready'` with its live `pod_ip` and scheduled
+/// `node_name` after the full pre-ready attestation gate has succeeded. Returns
+/// `true` when the row transitioned from `'warming'` to `'ready'`.
 pub async fn promote_slot_ready(
     pool: &PgPool,
     pod_uid: &str,
     pod_ip: &str,
+    node_name: &str,
 ) -> anyhow::Result<bool> {
     let rows = sqlx::query(
         r#"UPDATE warm_pool_slots
-              SET state = 'ready', pod_ip = $2, updated_at = now()
+              SET state = 'ready',
+                  pod_ip = $2,
+                  node_name = COALESCE(NULLIF($3, ''), node_name),
+                  updated_at = now()
             WHERE pod_uid = $1 AND state = 'warming'"#,
     )
     .bind(pod_uid)
     .bind(pod_ip)
+    .bind(node_name)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+/// Backfill `node_name` on an already-`'ready'` slot whose `node_name` was not
+/// yet recorded (e.g. slots created before `0165_org_host_spread_node_name`).
+pub async fn backfill_ready_slot_node_name(
+    pool: &PgPool,
+    pod_uid: &str,
+    node_name: &str,
+) -> anyhow::Result<bool> {
+    if node_name.trim().is_empty() {
+        return Ok(false);
+    }
+    let rows = sqlx::query(
+        r#"UPDATE warm_pool_slots
+              SET node_name = $2, updated_at = now()
+            WHERE pod_uid = $1 AND state = 'ready' AND node_name = ''"#,
+    )
+    .bind(pod_uid)
+    .bind(node_name)
     .execute(pool)
     .await?
     .rows_affected();
@@ -213,7 +244,7 @@ pub async fn list_reconciler_slots(
     namespace: &str,
 ) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, node_name, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
                   workspace_pvc_uid, storage_layout, state, daemon_parked_at,
                   leased_environment_id
@@ -280,9 +311,10 @@ pub async fn has_ready_parked_slot(
 
 /// Atomically lease one ready, parked slot inside the caller's fenced create
 /// transaction using `FOR UPDATE SKIP LOCKED`, preferring exact `(pool_name,
-/// pool_revision)`, then current `rollout_family`, and falling back to
-/// `previous_rollout_family` only when zero newer-family slots are ready
-/// (#7979). Returns `None` on pool miss.
+/// pool_revision)`, then current `rollout_family`, then nodes with the fewest
+/// active creating/starting/running sandboxes for `org_id` (#8536), and
+/// falling back to `previous_rollout_family` only when zero newer-family slots
+/// are ready (#7979). Returns `None` on pool miss.
 #[allow(clippy::too_many_arguments)]
 pub async fn lease_ready_slot_in_tx(
     tx: &mut PgConnection,
@@ -293,28 +325,41 @@ pub async fn lease_ready_slot_in_tx(
     rollout_family: &str,
     previous_rollout_family: &str,
     env_id: &str,
+    org_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let slot = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"WITH candidate AS (
-               SELECT pod_uid
-                 FROM warm_pool_slots
-                WHERE shape = $1
-                  AND runtime_profile = $2
+        r#"WITH org_load AS (
+               SELECT b.node_name, COUNT(*)::bigint AS active_count
+                 FROM sandbox_environment_backend b
+                 JOIN environments e ON e.id = b.environment_id
+                WHERE e.org_id = $8
+                  AND e.state IN ('creating', 'starting', 'running')
+                  AND b.node_name IS NOT NULL
+                  AND length(btrim(b.node_name)) > 0
+                GROUP BY b.node_name
+           ),
+           candidate AS (
+               SELECT w.pod_uid
+                 FROM warm_pool_slots w
+                 LEFT JOIN org_load o ON o.node_name = w.node_name
+                WHERE w.shape = $1
+                  AND w.runtime_profile = $2
                   AND (
-                      (pool_name = $3 AND pool_revision = $4)
-                      OR ($5 <> '' AND rollout_family = $5)
-                      OR ($6 <> '' AND rollout_family = $6)
+                      (w.pool_name = $3 AND w.pool_revision = $4)
+                      OR ($5 <> '' AND w.rollout_family = $5)
+                      OR ($6 <> '' AND w.rollout_family = $6)
                   )
-                  AND state = 'ready'
+                  AND w.state = 'ready'
                   AND (
-                      daemon_parked_at > now() - interval '45 seconds'
-                      OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
+                      w.daemon_parked_at > now() - interval '45 seconds'
+                      OR (w.runtime_profile = 'standard' AND w.daemon_parked_at IS NOT NULL)
                   )
-                ORDER BY (pool_name = $3 AND pool_revision = $4) DESC,
-                         ($5 <> '' AND rollout_family = $5) DESC,
-                         daemon_parked_at DESC
+                ORDER BY (w.pool_name = $3 AND w.pool_revision = $4) DESC,
+                         ($5 <> '' AND w.rollout_family = $5) DESC,
+                         COALESCE(o.active_count, 0) ASC,
+                         w.daemon_parked_at DESC
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF w SKIP LOCKED
            )
            UPDATE warm_pool_slots AS s
               SET state = 'leased',
@@ -322,7 +367,7 @@ pub async fn lease_ready_slot_in_tx(
                   updated_at = now()
              FROM candidate
             WHERE s.pod_uid = candidate.pod_uid
-           RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
+           RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.node_name, s.pool_name,
                      s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                      s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
                      s.state, s.daemon_parked_at, s.leased_environment_id"#,
@@ -334,6 +379,7 @@ pub async fn lease_ready_slot_in_tx(
     .bind(rollout_family)
     .bind(previous_rollout_family)
     .bind(env_id)
+    .bind(org_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -346,7 +392,7 @@ pub async fn load_slot_for_environment_in_tx(
     env_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, node_name, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
                   workspace_pvc_uid, storage_layout, state, daemon_parked_at,
                   leased_environment_id
@@ -365,7 +411,7 @@ pub async fn load_slot_for_environment(
     env_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let row = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, node_name, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
                   workspace_pvc_uid, storage_layout, state, daemon_parked_at,
                   leased_environment_id
@@ -389,7 +435,7 @@ pub async fn list_stale_leased_slots(
 ) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
     let min_age_secs = i64::try_from(min_age.as_secs()).unwrap_or(i64::MAX);
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
+        r#"SELECT pod_uid, namespace, pod_name, pod_ip, node_name, pool_name, pool_revision,
                   rollout_family, shape, runtime_profile, workspace_pvc_name,
                   workspace_pvc_uid, storage_layout, state, daemon_parked_at,
                   leased_environment_id
@@ -419,7 +465,7 @@ pub async fn list_destroyed_leased_slots(
     limit: i64,
 ) -> anyhow::Result<Vec<WarmPoolSlotRow>> {
     let rows = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
+        r#"SELECT s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.node_name, s.pool_name,
                   s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                   s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
                   s.state, s.daemon_parked_at, s.leased_environment_id

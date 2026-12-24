@@ -342,6 +342,11 @@ fn render_direct_slot_objects_inner(
     }
     if start_identity.is_none() && !is_confidential {
         attach_warm_pool_topology_spread(&mut pod_spec, pool_name)?;
+    } else if let Some(id) = start_identity.as_ref()
+        && !force_existing_volume
+        && !is_snapshot_restore_vct(&vct_spec)
+    {
+        attach_org_topology_spread(&mut pod_spec, id.organization_id)?;
     }
 
     let mut labels = BTreeMap::new();
@@ -420,6 +425,35 @@ fn render_direct_slot_objects_inner(
         pvc,
         pod,
     })
+}
+
+fn is_snapshot_restore_vct(vct_spec: &Value) -> bool {
+    vct_spec.get("dataSource").is_some_and(|v| !v.is_null())
+        || vct_spec.get("dataSourceRef").is_some_and(|v| !v.is_null())
+}
+
+fn attach_org_topology_spread(pod_spec: &mut Value, org_id: &str) -> anyhow::Result<()> {
+    let spec = pod_spec
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("direct cold podTemplate.spec is not a JSON object"))?;
+    spec.insert(
+        "topologySpreadConstraints".to_owned(),
+        json!([
+            {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "ScheduleAnyway",
+                "nodeAffinityPolicy": "Honor",
+                "nodeTaintsPolicy": "Honor",
+                "labelSelector": {
+                    "matchLabels": {
+                        LABEL_ORG_ID: org_id,
+                    }
+                }
+            }
+        ]),
+    );
+    Ok(())
 }
 
 fn attach_warm_pool_topology_spread(pod_spec: &mut Value, pool_name: &str) -> anyhow::Result<()> {

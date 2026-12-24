@@ -116,37 +116,55 @@ pub async fn promote_blank_pvc_ready(pool: &PgPool, pvc_uid: &str) -> anyhow::Re
 }
 
 /// Atomically claim one `'ready'` blank PVC matching `(namespace, storage_class,
-/// size_gib)` for `environment_id`. Returns `None` when the pool has no ready
-/// PVC for that size.
+/// size_gib)` for `environment_id`, preferring nodes with the fewest active
+/// creating/starting/running sandboxes for `org_id` (#8536). Returns `None`
+/// when the pool has no ready PVC for that size.
 pub async fn lease_ready_blank_pvc(
     pool: &PgPool,
     namespace: &str,
     storage_class: &str,
     size_gib: i32,
     environment_id: &str,
+    org_id: &str,
 ) -> anyhow::Result<Option<LeasedBlankPvc>> {
     let leased: Option<LeasedBlankPvc> = sqlx::query_as(
-        r#"UPDATE blank_pvc_slots
+        r#"WITH org_load AS (
+               SELECT b.node_name, COUNT(*)::bigint AS active_count
+                 FROM sandbox_environment_backend b
+                 JOIN environments e ON e.id = b.environment_id
+                WHERE e.org_id = $5
+                  AND e.state IN ('creating', 'starting', 'running')
+                  AND b.node_name IS NOT NULL
+                  AND length(btrim(b.node_name)) > 0
+                GROUP BY b.node_name
+           ),
+           candidate AS (
+               SELECT s.pvc_uid
+                 FROM blank_pvc_slots s
+                 LEFT JOIN org_load o ON o.node_name = s.node_name
+                WHERE s.namespace = $1
+                  AND s.storage_class = $2
+                  AND s.size_gib = $3
+                  AND s.state = 'ready'
+                ORDER BY COALESCE(o.active_count, 0) ASC,
+                         s.created_at ASC,
+                         s.pvc_uid ASC
+                FOR UPDATE OF s SKIP LOCKED
+                LIMIT 1
+           )
+           UPDATE blank_pvc_slots AS target
               SET state = 'claimed',
                   claimed_environment_id = $4,
                   updated_at = now()
-            WHERE pvc_uid = (
-                SELECT pvc_uid
-                  FROM blank_pvc_slots
-                 WHERE namespace = $1
-                   AND storage_class = $2
-                   AND size_gib = $3
-                   AND state = 'ready'
-                 ORDER BY created_at ASC, pvc_uid ASC
-                 FOR UPDATE SKIP LOCKED
-                 LIMIT 1
-            )
-           RETURNING pvc_uid, pvc_name, node_name"#,
+             FROM candidate
+            WHERE target.pvc_uid = candidate.pvc_uid
+           RETURNING target.pvc_uid, target.pvc_name, target.node_name"#,
     )
     .bind(namespace)
     .bind(storage_class)
     .bind(size_gib)
     .bind(environment_id)
+    .bind(org_id)
     .fetch_optional(pool)
     .await?;
     Ok(leased)
@@ -317,8 +335,15 @@ mod tests {
                 )
                 .await?;
                 assert!(promote_blank_pvc_ready(&pool, uid).await?);
-                let leased = lease_ready_blank_pvc(&pool, "sandboxes", "linstor-local", 120, env_id)
-                    .await?;
+                let leased = lease_ready_blank_pvc(
+                    &pool,
+                    "sandboxes",
+                    "linstor-local",
+                    120,
+                    env_id,
+                    "o1",
+                )
+                .await?;
                 assert_eq!(leased.as_ref().map(|l| l.pvc_uid.as_str()), Some(uid));
             }
 
@@ -329,6 +354,159 @@ mod tests {
             assert!(!live_row.claimed_environment_terminal);
             assert_eq!(dead_row.claimed_environment_id.as_deref(), Some("env-dead"));
             assert!(dead_row.claimed_environment_terminal);
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{temp_db}\" WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn lease_ready_blank_pvc_spreads_same_org_across_nodes_and_packs_single_node()
+    -> anyhow::Result<()> {
+        let base_url = std::env::var("TEST_DATABASE_URL")?;
+        let mut parsed = url::Url::parse(&base_url)?;
+        let temp_db = format!("cw_bpool_spread_{}", uuid::Uuid::new_v4().simple());
+
+        let admin_pool = PgPool::connect(&base_url).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{temp_db}\""
+        )))
+        .execute(&admin_pool)
+        .await?;
+        parsed.set_path(&format!("/{temp_db}"));
+        let test_url = parsed.to_string();
+
+        let result = async {
+            codewire_server_core::migrate::ensure_schema(&test_url).await?;
+            let pool = PgPool::connect(&test_url).await?;
+
+            sqlx::query("INSERT INTO users (id, email) VALUES ('u1', 'u1@example.test')")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) \
+                 VALUES ('org-spread', 'Org Spread', 'org-spread', 'u1')",
+            )
+            .execute(&pool)
+            .await?;
+
+            // Seed 2 older blank PVCs on node-a (FIFO would take both first) and 2 newer on node-b.
+            let pvcs = [
+                (
+                    "11111111-1111-4111-8111-111111111101",
+                    "cw-bpool-120gi-11111101-workspace",
+                    "node-a",
+                ),
+                (
+                    "11111111-1111-4111-8111-111111111102",
+                    "cw-bpool-120gi-11111102-workspace",
+                    "node-a",
+                ),
+                (
+                    "11111111-1111-4111-8111-111111111103",
+                    "cw-bpool-120gi-11111103-workspace",
+                    "node-b",
+                ),
+                (
+                    "11111111-1111-4111-8111-111111111104",
+                    "cw-bpool-120gi-11111104-workspace",
+                    "node-b",
+                ),
+            ];
+            for (uid, name, node_name) in pvcs {
+                insert_provisioning_pvc(
+                    &pool,
+                    &NewBlankPvcSlot {
+                        pvc_uid: uid,
+                        namespace: "sandboxes",
+                        pvc_name: name,
+                        storage_class: "linstor-local",
+                        size_gib: 120,
+                        node_name,
+                    },
+                )
+                .await?;
+                assert!(promote_blank_pvc_ready(&pool, uid).await?);
+            }
+
+            let mut leased_nodes = Vec::new();
+            for idx in 1..=4 {
+                let env_id = format!("env-cold-{idx}");
+                sqlx::query(
+                    "INSERT INTO environments \
+                     (id, org_id, created_by, name, type, state, desired_state, project_spec, runtime_profile) \
+                     VALUES ($1, 'org-spread', 'u1', $1, 'sandbox', 'creating', 'started', '{}'::jsonb, 'standard')",
+                )
+                .bind(&env_id)
+                .execute(&pool)
+                .await?;
+
+                let leased = lease_ready_blank_pvc(
+                    &pool,
+                    "sandboxes",
+                    "linstor-local",
+                    120,
+                    &env_id,
+                    "org-spread",
+                )
+                .await?
+                .expect("expected blank PVC to lease");
+
+                sqlx::query(
+                    "INSERT INTO sandbox_environment_backend (environment_id, namespace, node_name) \
+                     VALUES ($1, 'sandboxes', $2)",
+                )
+                .bind(&env_id)
+                .bind(&leased.node_name)
+                .execute(&pool)
+                .await?;
+                leased_nodes.push(leased.node_name);
+            }
+            assert_eq!(leased_nodes, vec!["node-a", "node-b", "node-a", "node-b"]);
+
+            // Single-node packing: when only node-a has a ready blank PVC, lease still succeeds.
+            let extra_uid = "11111111-1111-4111-8111-111111111105";
+            insert_provisioning_pvc(
+                &pool,
+                &NewBlankPvcSlot {
+                    pvc_uid: extra_uid,
+                    namespace: "sandboxes",
+                    pvc_name: "cw-bpool-120gi-11111105-workspace",
+                    storage_class: "linstor-local",
+                    size_gib: 120,
+                    node_name: "node-a",
+                },
+            )
+            .await?;
+            assert!(promote_blank_pvc_ready(&pool, extra_uid).await?);
+            sqlx::query(
+                "INSERT INTO environments \
+                 (id, org_id, created_by, name, type, state, desired_state, project_spec, runtime_profile) \
+                 VALUES ('env-cold-5', 'org-spread', 'u1', 'env-cold-5', 'sandbox', 'creating', 'started', '{}'::jsonb, 'standard')",
+            )
+            .execute(&pool)
+            .await?;
+            let packed = lease_ready_blank_pvc(
+                &pool,
+                "sandboxes",
+                "linstor-local",
+                120,
+                "env-cold-5",
+                "org-spread",
+            )
+            .await?
+            .expect("expected single-node blank PVC to lease");
+            assert_eq!(packed.node_name, "node-a");
 
             pool.close().await;
             anyhow::Ok(())

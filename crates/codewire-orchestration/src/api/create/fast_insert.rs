@@ -82,27 +82,39 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                        AND state NOT IN ('destroyed', 'destroying')
                 )
            ),
+           org_load AS (
+               SELECT b.node_name, COUNT(*)::bigint AS active_count
+                 FROM sandbox_environment_backend b
+                 JOIN environments e ON e.id = b.environment_id
+                WHERE e.org_id = $2
+                  AND e.state IN ('creating', 'starting', 'running')
+                  AND b.node_name IS NOT NULL
+                  AND length(btrim(b.node_name)) > 0
+                GROUP BY b.node_name
+           ),
            slot_candidate AS (
-               SELECT pod_uid
-                 FROM warm_pool_slots
-                WHERE shape = $30
-                  AND runtime_profile = $31
+               SELECT w.pod_uid
+                 FROM warm_pool_slots w
+                 LEFT JOIN org_load o ON o.node_name = w.node_name
+                WHERE w.shape = $30
+                  AND w.runtime_profile = $31
                   AND (
-                      (pool_name = $32 AND pool_revision = $33)
-                      OR ($50 <> '' AND rollout_family = $50)
-                      OR ($53 <> '' AND rollout_family = $53)
+                      (w.pool_name = $32 AND w.pool_revision = $33)
+                      OR ($50 <> '' AND w.rollout_family = $50)
+                      OR ($53 <> '' AND w.rollout_family = $53)
                   )
-                  AND state = 'ready'
+                  AND w.state = 'ready'
                   AND EXISTS (SELECT 1 FROM name_free)
                   AND (
-                      daemon_parked_at > now() - interval '45 seconds'
-                      OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
+                      w.daemon_parked_at > now() - interval '45 seconds'
+                      OR (w.runtime_profile = 'standard' AND w.daemon_parked_at IS NOT NULL)
                   )
-                ORDER BY (pool_name = $32 AND pool_revision = $33) DESC,
-                         ($50 <> '' AND rollout_family = $50) DESC,
-                         daemon_parked_at DESC
+                ORDER BY (w.pool_name = $32 AND w.pool_revision = $33) DESC,
+                         ($50 <> '' AND w.rollout_family = $50) DESC,
+                         COALESCE(o.active_count, 0) ASC,
+                         w.daemon_parked_at DESC
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF w SKIP LOCKED
            ),
            leased_slot AS (
                UPDATE warm_pool_slots AS s
@@ -111,7 +123,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                       updated_at = now()
                  FROM slot_candidate
                 WHERE s.pod_uid = slot_candidate.pod_uid
-               RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
+               RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.node_name, s.pool_name,
                          s.pool_revision, s.rollout_family, s.shape, s.runtime_profile,
                          s.workspace_pvc_name, s.workspace_pvc_uid, s.storage_layout,
                          s.state, s.daemon_parked_at, s.leased_environment_id
@@ -193,12 +205,12 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                INSERT INTO sandbox_environment_backend (
                    environment_id, namespace, sandbox_claim_name, sandbox_claim_uid,
                    pod_name, pod_ip, pod_uid, bound_at,
-                   workspace_pvc_name, workspace_pvc_uid
+                   workspace_pvc_name, workspace_pvc_uid, node_name
                )
                SELECT e.id, s.namespace, $38, s.pod_uid, s.pod_name, s.pod_ip,
                       CASE WHEN EXISTS (SELECT 1 FROM binding_ins) THEN s.pod_uid ELSE NULL END,
                       CASE WHEN EXISTS (SELECT 1 FROM binding_ins) THEN now() ELSE NULL END,
-                      s.workspace_pvc_name, s.workspace_pvc_uid
+                      s.workspace_pvc_name, s.workspace_pvc_uid, NULLIF(s.node_name, '')
                  FROM env_ins e
                  JOIN leased_slot s ON true
                ON CONFLICT (environment_id) DO UPDATE
@@ -210,7 +222,8 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                       pod_uid = COALESCE(EXCLUDED.pod_uid, sandbox_environment_backend.pod_uid),
                       bound_at = COALESCE(EXCLUDED.bound_at, sandbox_environment_backend.bound_at),
                       workspace_pvc_name = EXCLUDED.workspace_pvc_name,
-                      workspace_pvc_uid = EXCLUDED.workspace_pvc_uid
+                      workspace_pvc_uid = EXCLUDED.workspace_pvc_uid,
+                      node_name = EXCLUDED.node_name
            ),
            egress_ins AS (
                INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
@@ -258,6 +271,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                   s.namespace AS slot_namespace,
                   s.pod_name AS slot_pod_name,
                   s.pod_ip AS slot_pod_ip,
+                  s.node_name AS slot_node_name,
                   s.pool_name AS slot_pool_name,
                   s.pool_revision AS slot_pool_revision,
                   s.rollout_family AS slot_rollout_family,
@@ -364,6 +378,7 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
             namespace: row.try_get("slot_namespace")?,
             pod_name: row.try_get("slot_pod_name")?,
             pod_ip: row.try_get("slot_pod_ip")?,
+            node_name: row.try_get("slot_node_name")?,
             pool_name: row.try_get("slot_pool_name")?,
             pool_revision: row.try_get("slot_pool_revision")?,
             rollout_family: row.try_get("slot_rollout_family")?,

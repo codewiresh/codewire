@@ -32,9 +32,9 @@ use super::snapshot_prebind::{
     wait_for_snapshot_pvc_bound,
 };
 use super::store::{
-    DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, delete_slot_row, insert_warming_slot,
-    list_destroyed_leased_slots, list_reconciler_slots, list_stale_leased_slots,
-    mark_slot_draining, promote_slot_ready,
+    DirectSlotState, NewWarmPoolSlot, WarmPoolSlotRow, backfill_ready_slot_node_name,
+    delete_slot_row, insert_warming_slot, list_destroyed_leased_slots, list_reconciler_slots,
+    list_stale_leased_slots, mark_slot_draining, promote_slot_ready,
 };
 #[cfg(test)]
 use super::warming_policy::{
@@ -365,11 +365,19 @@ pub async fn reconcile_once(
                             direct_pool_policy_ok,
                         ) {
                             Ok(pod_ip) => {
-                                if promote_slot_ready(pool, &slot.pod_uid, &pod_ip).await? {
+                                let node_name = pod
+                                    .spec
+                                    .as_ref()
+                                    .and_then(|s| s.node_name.as_deref())
+                                    .unwrap_or("");
+                                if promote_slot_ready(pool, &slot.pod_uid, &pod_ip, node_name)
+                                    .await?
+                                {
                                     wrote = true;
                                     tracing::debug!(
                                         slot = %slot.pod_name,
                                         pool = %slot.pool_name,
+                                        node_name,
                                         "direct warm pool: promoted attested slot to ready"
                                     );
                                 }
@@ -441,7 +449,19 @@ pub async fn reconcile_once(
                         wrote = true;
                         to_teardown.push(slot);
                     }
-                } else if wanted_current {
+                    continue;
+                }
+                if slot.node_name.is_empty()
+                    && let Some(node_name) = live_pods
+                        .get(&slot.pod_name)
+                        .and_then(|pod| pod.spec.as_ref())
+                        .and_then(|spec| spec.node_name.as_deref())
+                        .filter(|n| !n.trim().is_empty())
+                    && backfill_ready_slot_node_name(pool, &slot.pod_uid, node_name).await?
+                {
+                    wrote = true;
+                }
+                if wanted_current {
                     if pod_aged_out {
                         aged_ready_uids.insert(slot.pod_uid.as_str());
                     }
@@ -1753,6 +1773,11 @@ async fn create_one_slot(
             namespace,
             pod_name: &objects.slot_name,
             pod_ip: "",
+            node_name: created_pod
+                .spec
+                .as_ref()
+                .and_then(|s| s.node_name.as_deref())
+                .unwrap_or(""),
             pool_name,
             pool_revision,
             rollout_family: &pool_def.rollout_family,
@@ -2125,6 +2150,7 @@ mod tests {
             namespace: "dev-sandboxes".to_owned(),
             pod_name: "cw-dpool-test-aaaa1111".to_owned(),
             pod_ip: "10.244.0.10".to_owned(),
+            node_name: String::new(),
             pool_name: "cw-pool-test".to_owned(),
             pool_revision: "a".repeat(64),
             rollout_family: String::new(),

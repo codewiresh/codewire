@@ -649,3 +649,117 @@ async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallba
     assert_eq!(node_std.manager.capacity().active_vms, 0);
     assert_eq!(node_std_b.manager.capacity().active_vms, 0);
 }
+
+#[tokio::test]
+async fn two_node_scheduler_spreads_same_org_across_hosts_even_when_peer_has_other_org_load() {
+    let token = "sched-org-spread-token";
+    let node_a = spawn_configurable_worker("metal-node-a", token, 32, 32_768, 64).await;
+    let node_b = spawn_configurable_worker("metal-node-b", token, 32, 32_768, 64).await;
+
+    // Load node-a with 3 heavy VMs belonging to a DIFFERENT org so node-a has
+    // lower global headroom than node-b, while node-b holds 1 small VM for
+    // `org-sched` (higher global headroom, higher org-sched concentration).
+    for i in 0..3 {
+        let vm_id = format!("other-org-a-{i}");
+        node_a
+            .manager
+            .create_vm(CreateVmRequest {
+                vm_id: vm_id.clone(),
+                environment_id: vm_id.clone(),
+                organization_id: "org-other".to_owned(),
+                claim_uid: format!("claim-{vm_id}"),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 4,
+                    memory_mib: 4_096,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: format!("cwmv2.daemon.{vm_id}.seed"),
+                egress_token: format!("cwmv2.egress.{vm_id}.seed"),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+            })
+            .await
+            .expect("seed other-org VM on node-a");
+    }
+    seed_vm_directly(&node_b.manager, "org-sched-b-0", 1, 1_024).await;
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // 1. First claim for org-sched MUST land on node-a (0 org-sched VMs vs 1 on node-b)
+    // despite node-b having much more global headroom.
+    driver
+        .claim_with_details(&placement, &claim_opts("env-org-spread-1", 2, 2_048, None))
+        .await
+        .expect("claim spread VM #1");
+    let probe1 = driver
+        .probe(&placement, "env-org-spread-1")
+        .await
+        .expect("probe #1");
+    assert_eq!(probe1.node_name, "metal-node-a");
+
+    // 2. Rapid burst of 2 more claims within the capacity cache TTL must split
+    // 1-and-1 across node-a and node-b via per-org optimistic reservation.
+    let mut burst_a = 0usize;
+    let mut burst_b = 0usize;
+    for i in 2..=3 {
+        let env_id = format!("env-org-spread-{i}");
+        driver
+            .claim_with_details(&placement, &claim_opts(&env_id, 2, 2_048, None))
+            .await
+            .expect("claim spread burst VM");
+        let probe = driver.probe(&placement, &env_id).await.expect("probe");
+        match probe.node_name.as_str() {
+            "metal-node-a" => burst_a += 1,
+            "metal-node-b" => burst_b += 1,
+            other => panic!("unexpected node {other}"),
+        }
+    }
+    assert_eq!(burst_a, 1);
+    assert_eq!(burst_b, 1);
+}
+
+#[tokio::test]
+async fn two_node_scheduler_packs_same_org_onto_single_node_when_peer_is_full() {
+    let token = "sched-org-pack-token";
+    let node_a = spawn_configurable_worker("metal-node-a", token, 16, 16_384, 8).await;
+    let node_b = spawn_configurable_worker("metal-node-b", token, 4, 4_096, 1).await;
+
+    // Fill node-b completely (max_vms=1) and place 1 org-sched VM on node-a.
+    seed_vm_directly(&node_b.manager, "fill-b-0", 2, 2_048).await;
+    seed_vm_directly(&node_a.manager, "existing-a-0", 2, 2_048).await;
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // Both additional org-sched claims must still pack onto node-a.
+    for i in 1..=2 {
+        let env_id = format!("env-org-pack-{i}");
+        driver
+            .claim_with_details(&placement, &claim_opts(&env_id, 2, 2_048, None))
+            .await
+            .expect("claim packed VM");
+        let probe = driver.probe(&placement, &env_id).await.expect("probe");
+        assert_eq!(probe.node_name, "metal-node-a");
+    }
+}

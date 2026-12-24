@@ -3,8 +3,8 @@
 //! Designed for `>500 creates/sec` and `1,000+ VMs/node` with zero Kubernetes
 //! control-plane calls on the create/fork hot path.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::hash::{Hash as _, Hasher as _};
 use std::net::{IpAddr, Ipv4Addr};
@@ -2104,6 +2104,26 @@ impl MetalVmManager {
             .worker_memory_headroom_mib
             .saturating_add(active_memory_mib)
             .saturating_add(warm_pool_memory_mib);
+        let mut active_vms_by_org = BTreeMap::new();
+        for shard in &self.shards {
+            let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in guard.values() {
+                let record = match slot {
+                    ShardSlot::Ready(vm) => &vm.record,
+                    ShardSlot::Launching(vm) => &vm.record,
+                    ShardSlot::Provisioning => continue,
+                };
+                if matches!(
+                    record.phase,
+                    VmPhase::Creating | VmPhase::Running | VmPhase::Paused | VmPhase::Migrating
+                ) {
+                    let count = active_vms_by_org
+                        .entry(record.organization_id.clone())
+                        .or_insert(0_u32);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
@@ -2119,6 +2139,7 @@ impl MetalVmManager {
             custom_kernel_modules: false,
             warm_pool,
             cached_oci_images,
+            active_vms_by_org,
         }
     }
 }
