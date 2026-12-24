@@ -65,8 +65,8 @@ async fn hosted_guest_vmm_backend_counters_polls_real_ch_api_socket() {
             "unexpected CH API request: {req:?}"
         );
         let body = r#"{
-            "net0": {"rx_bytes": 12345, "tx_bytes": 67890, "rx_frames": 100, "tx_frames": 200},
-            "_disk0": {"read_bytes": 40960, "write_bytes": 81920, "read_ops": 10, "write_ops": 20}
+            "net0": {"device_type": "net", "rx_bytes": 12345, "tx_bytes": 67890, "rx_frames": 100, "tx_frames": 200},
+            "_disk0": {"device_type": "block", "read_bytes": 40960, "write_bytes": 81920, "read_ops": 10, "write_ops": 20, "read_latency_avg": 363}
         }"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

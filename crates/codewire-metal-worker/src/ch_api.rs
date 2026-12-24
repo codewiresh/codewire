@@ -187,38 +187,53 @@ pub struct VmCounters {
     pub block_write_ops: u64,
 }
 
+/// Per-device counter entry from Cloud Hypervisor `GET /api/v1/vm.counters`.
+///
+/// Cloud Hypervisor includes non-numeric metadata fields such as
+/// `"device_type": "block"` / `"device_type": "net"` alongside numeric
+/// counters and latency fields, so unknown fields must be ignored.
+#[derive(Default, Deserialize)]
+struct ChDeviceCounters {
+    #[serde(default)]
+    rx_bytes: u64,
+    #[serde(default)]
+    tx_bytes: u64,
+    #[serde(default)]
+    rx_frames: u64,
+    #[serde(default)]
+    tx_frames: u64,
+    #[serde(default)]
+    read_bytes: u64,
+    #[serde(default)]
+    write_bytes: u64,
+    #[serde(default)]
+    read_ops: u64,
+    #[serde(default)]
+    write_ops: u64,
+}
+
 impl VmCounters {
-    /// Aggregate Cloud Hypervisor's per-device counter map (`device_id -> {counter -> u64}`)
-    /// into totals across all attached virtio-net and virtio-block devices.
-    pub fn from_ch_map(devices: &HashMap<String, HashMap<String, u64>>) -> Self {
+    /// Decode and aggregate Cloud Hypervisor's `GET /api/v1/vm.counters` JSON
+    /// payload (`device_id -> {counter/metadata -> value}`) into totals across
+    /// all attached virtio-net and virtio-block devices.
+    pub fn from_ch_json(body: &[u8]) -> Result<Self, WorkerError> {
+        if body.is_empty() {
+            return Ok(Self::default());
+        }
+        let devices: HashMap<String, ChDeviceCounters> = serde_json::from_slice(body)
+            .map_err(|err| WorkerError::Vmm(format!("decode vm.counters JSON: {err}")))?;
         let mut out = Self::default();
         for counters in devices.values() {
-            if let Some(&v) = counters.get("rx_bytes") {
-                out.net_rx_bytes = out.net_rx_bytes.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("tx_bytes") {
-                out.net_tx_bytes = out.net_tx_bytes.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("rx_frames") {
-                out.net_rx_frames = out.net_rx_frames.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("tx_frames") {
-                out.net_tx_frames = out.net_tx_frames.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("read_bytes") {
-                out.block_read_bytes = out.block_read_bytes.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("write_bytes") {
-                out.block_write_bytes = out.block_write_bytes.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("read_ops") {
-                out.block_read_ops = out.block_read_ops.saturating_add(v);
-            }
-            if let Some(&v) = counters.get("write_ops") {
-                out.block_write_ops = out.block_write_ops.saturating_add(v);
-            }
+            out.net_rx_bytes = out.net_rx_bytes.saturating_add(counters.rx_bytes);
+            out.net_tx_bytes = out.net_tx_bytes.saturating_add(counters.tx_bytes);
+            out.net_rx_frames = out.net_rx_frames.saturating_add(counters.rx_frames);
+            out.net_tx_frames = out.net_tx_frames.saturating_add(counters.tx_frames);
+            out.block_read_bytes = out.block_read_bytes.saturating_add(counters.read_bytes);
+            out.block_write_bytes = out.block_write_bytes.saturating_add(counters.write_bytes);
+            out.block_read_ops = out.block_read_ops.saturating_add(counters.read_ops);
+            out.block_write_ops = out.block_write_ops.saturating_add(counters.write_ops);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -226,12 +241,7 @@ impl VmCounters {
 /// Hypervisor VMM (`GET /api/v1/vm.counters`).
 pub async fn vm_counters(api_socket: &Path) -> Result<VmCounters, WorkerError> {
     let body = get_json(api_socket, "/api/v1/vm.counters", DEFAULT_CH_API_TIMEOUT).await?;
-    if body.is_empty() {
-        return Ok(VmCounters::default());
-    }
-    let map: HashMap<String, HashMap<String, u64>> = serde_json::from_slice(&body)
-        .map_err(|err| WorkerError::Vmm(format!("decode vm.counters JSON: {err}")))?;
-    Ok(VmCounters::from_ch_map(&map))
+    VmCounters::from_ch_json(&body)
 }
 
 /// Pause a running Cloud Hypervisor VMM (`PUT /api/v1/vm.pause`).
@@ -940,5 +950,46 @@ mod tests {
         assert_eq!(counters.block_write_bytes, 4096);
         assert_eq!(counters.block_read_ops, 4);
         assert_eq!(counters.block_write_ops, 2);
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_decodes_vm_counters_with_device_type_and_latency_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-counters-real.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        // Mirrors Cloud Hypervisor's real `GET /api/v1/vm.counters` response,
+        // which includes string metadata (`device_type`) and latency fields.
+        let payload = br#"{"cw-image":{"device_type":"block","read_bytes":257283072,"read_ops":982,"read_latency_min":9,"read_latency_avg":363,"read_latency_max":9736,"write_bytes":0,"write_ops":0},"cw-state":{"device_type":"block","read_bytes":414720,"read_ops":102,"write_bytes":210456576,"write_ops":497,"write_latency_min":13,"write_latency_avg":1245,"write_latency_max":21587},"net0":{"device_type":"net","rx_bytes":4096,"tx_bytes":8192,"rx_frames":16,"tx_frames":32}}"#;
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let _ = conn.read(&mut buf).await.expect("read request");
+            let resp = format!(
+                "HTTP/1.1 200 \r\nServer: Cloud Hypervisor API\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            conn.write_all(resp.as_bytes())
+                .await
+                .expect("write headers");
+            conn.write_all(payload).await.expect("write body");
+            conn.flush().await.expect("flush body");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let counters = tokio::time::timeout(Duration::from_secs(2), vm_counters(&sock_path))
+            .await
+            .expect("vm_counters must not block on keep-alive")
+            .expect("vm_counters should decode device_type metadata");
+        server.abort();
+
+        assert_eq!(counters.block_read_bytes, 257_283_072 + 414_720);
+        assert_eq!(counters.block_write_bytes, 210_456_576);
+        assert_eq!(counters.block_read_ops, 982 + 102);
+        assert_eq!(counters.block_write_ops, 497);
+        assert_eq!(counters.net_rx_bytes, 4096);
+        assert_eq!(counters.net_tx_bytes, 8192);
+        assert_eq!(counters.net_rx_frames, 16);
+        assert_eq!(counters.net_tx_frames, 32);
     }
 }

@@ -412,7 +412,7 @@ impl MetalVmManager {
             Ok(stats) => stats,
             Err(err) => {
                 had_error = true;
-                tracing::debug!(
+                tracing::warn!(
                     vm_id = %target.vm_id,
                     error = %err,
                     "failed reading per-VM cgroup v2 telemetry"
@@ -428,7 +428,7 @@ impl MetalVmManager {
                 Ok(c) => c,
                 Err(err) => {
                     had_error = true;
-                    tracing::debug!(
+                    tracing::warn!(
                         vm_id = %target.vm_id,
                         error = %err,
                         "failed polling Cloud Hypervisor vm.counters"
