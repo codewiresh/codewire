@@ -1141,8 +1141,9 @@ impl SessionClient {
     /// Prepare a hosted credential bridge epoch on `metal-v2`, where the VM
     /// has no Kubernetes projected ServiceAccount token file and orchestration
     /// attests the bound VM to `codewire-credential-service` with its relay
-    /// identity. Fails closed if an unexpected workspace token header is
-    /// returned.
+    /// identity. Discards any workspace authorization header echoed by a legacy
+    /// pre-#8558 guest daemon so `metal-v2` works across `pod-runtime` builds
+    /// while never forwarding workspace authorization bytes to the broker.
     pub fn prepare_relay_attested_credential_bridge(
         &self,
         environment_id: Uuid,
@@ -1198,13 +1199,12 @@ impl SessionClient {
                 }
                 let response = client.credential_bridge(request).await?;
                 let workspace_authorization = if relay_attested {
-                    if response
-                        .metadata()
-                        .get_bin(HOSTED_WORKSPACE_AUTHORIZATION)
-                        .is_some()
-                    {
-                        return Err(SessionClientError::InvalidCredential);
-                    }
+                    // Pre-#8558 guest daemons inside older `pod-runtime` images
+                    // ignore the relay-attested header and still echo the
+                    // seeded credential token file in `HOSTED_WORKSPACE_AUTHORIZATION`.
+                    // Ignore any such header here: relay-attested epochs
+                    // authenticate to the broker solely with orchestration's
+                    // relay token and `metal-v2` coordinates.
                     Zeroizing::new(Vec::new())
                 } else {
                     let mut values = response

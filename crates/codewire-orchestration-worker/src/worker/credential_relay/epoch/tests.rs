@@ -44,6 +44,7 @@ struct BrokerCall {
     ready: v1::CredentialBridgeReady,
     relay: String,
     workspace: Vec<u8>,
+    metadata: tonic::metadata::MetadataMap,
     accept: oneshot::Sender<Result<(), Status>>,
 }
 /// One `FrontDoorBridge` the relay opened. `answer` lists the stream's
@@ -118,9 +119,15 @@ macro_rules! daemon_service {
                 })) })).await.unwrap();
                 self.calls.send(DaemonCall { input: request.into_inner(), output, metadata }).await.map_err(|_| Status::cancelled("fixture closed"))?;
                 let mut response = Response::new(ReceiverStream::new(receiver));
-                let mut token = tonic::metadata::MetadataValue::from_bytes(self.workspace_token.lock().await.as_bytes());
-                token.set_sensitive(true);
-                response.metadata_mut().insert_bin(codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION, token);
+                let workspace_token = self.workspace_token.lock().await.clone();
+                if !workspace_token.is_empty() {
+                    let mut token =
+                        tonic::metadata::MetadataValue::from_bytes(workspace_token.as_bytes());
+                    token.set_sensitive(true);
+                    response
+                        .metadata_mut()
+                        .insert_bin(codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION, token);
+                }
                 Ok(response)
             }
             $( async fn $method(&self, _request: Request<$input>) -> Result<Response<$output>, Status> { Err(Status::unimplemented("fixture unused RPC")) } )*
@@ -271,20 +278,17 @@ impl CredentialBrokerService for SyntheticBroker {
         &self,
         request: Request<Streaming<v1::CredentialBridgeGuestMessage>>,
     ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
-        let relay = request
-            .metadata()
+        let metadata = request.metadata().clone();
+        let relay = metadata
             .get("authorization")
             .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
-        let workspace = request
-            .metadata()
+        let workspace = metadata
             .get_bin(codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION)
-            .unwrap()
-            .to_bytes()
-            .unwrap()
-            .to_vec();
+            .map(|value| value.to_bytes().unwrap().to_vec())
+            .unwrap_or_default();
         let mut input = request.into_inner();
         let Some(v1::credential_bridge_guest_message::Payload::Ready(ready)) =
             input.message().await?.unwrap().payload
@@ -300,6 +304,7 @@ impl CredentialBrokerService for SyntheticBroker {
                 ready,
                 relay,
                 workspace,
+                metadata,
                 accept,
             })
             .await
@@ -1382,4 +1387,81 @@ fn an_unadmitted_epoch_names_its_hop() {
         ("broker", "broker_refused")
     );
     assert_eq!(Unadmitted::RelayToken.hop(), "relay");
+}
+
+#[tokio::test]
+async fn metal_v2_epoch_admits_against_legacy_and_modern_guest_daemons_without_forwarding_workspace_auth()
+ {
+    for (case, daemon_workspace_token) in [
+        (
+            "legacy pre-#8558 daemon echoes workspace token header",
+            WORKSPACE_TOKEN,
+        ),
+        ("modern daemon omits workspace token header", ""),
+    ] {
+        let mut fixture = Fixture::new().await;
+        fixture.config.metal_v2 = true;
+        *fixture.workspace_token.lock().await = daemon_workspace_token.to_owned();
+
+        let (cancellation, task) = fixture.epoch();
+        let mut daemon = bounded(fixture.daemon_calls.recv()).await.unwrap();
+        assert_eq!(
+            daemon
+                .metadata
+                .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_RELAY_ATTESTED_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "{case}: metal-v2 relay must advertise relay-attested mode to guest daemon"
+        );
+
+        let broker = bounded(fixture.broker_calls.recv()).await.unwrap();
+        assert_eq!(broker.relay, "Bearer synthetic.relay.one", "{case}");
+        assert!(
+            broker.workspace.is_empty()
+                && broker
+                    .metadata
+                    .get_bin(codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION)
+                    .is_none(),
+            "{case}: metal-v2 relay must never forward workspace authorization to the broker"
+        );
+        assert_eq!(
+            broker
+                .metadata
+                .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_ENVIRONMENT_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(fixture.config.environment_id.to_string().as_str()),
+            "{case}"
+        );
+        assert_eq!(
+            broker
+                .metadata
+                .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_POD_UID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(SYNTHETIC_POD_UID),
+            "{case}"
+        );
+        assert_eq!(
+            broker
+                .metadata
+                .get(codewire_daemon_proto::CREDENTIAL_BRIDGE_METAL_GENERATION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7"),
+            "{case}"
+        );
+
+        broker.accept.send(Ok(())).unwrap();
+        let open = bounded(daemon.input.message()).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                open.payload,
+                Some(v1::credential_bridge_host_message::Payload::Open(_))
+            ),
+            "{case}: admitted metal-v2 epoch must send Open to guest daemon"
+        );
+
+        cancellation.cancel();
+        bounded(task).await.unwrap().unwrap();
+        drop((daemon, broker.input, broker.output));
+        fixture.stop().await;
+    }
 }
