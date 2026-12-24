@@ -41,6 +41,9 @@ set -euo pipefail
 [[ "${HARBOR_PUBLISH_USERNAME:?}" == 'robot$codewire+publisher' ]]
 [[ "$(<"${HARBOR_PUBLISH_PASSWORD_FILE:?}")" == synthetic-harbor-publisher-password ]]
 printf '%s\n' "$*" >>"${FAKE_COPY_LOG:?}"
+if [[ "${FAKE_PRUNE_AUTH_VOLUME:-0}" == 1 ]]; then
+  rm -f "${FAKE_AUTH_MARKER:?}"
+fi
 [[ "${FAKE_COPY_FAILURE:-0}" != 1 ]]
 SH
 cat >"$work/bin/skopeo-runner" <<'SH'
@@ -55,9 +58,16 @@ case "$1" in
     [[ "$credential" == synthetic-harbor-pull-password \
       || "$credential" == synthetic-harbor-publisher-password ]]
     [[ "${!#}" == "${CODEWIRE_IMAGE_REGISTRY:?}" ]]
+    if [[ "$credential" == synthetic-harbor-pull-password ]]; then
+      : >"${FAKE_AUTH_MARKER:?}"
+    fi
     ;;
   inspect)
     [[ "${SKOPEO_AUTH_VOLUME:?}" == fake-volume ]]
+    if [[ "${FAKE_REQUIRE_AUTH:-0}" == 1 && ! -f "${FAKE_AUTH_MARKER:?}" ]]; then
+      echo 'unauthorized: unauthorized to access repository: codewire/workspace, action: pull' >&2
+      exit 1
+    fi
     ref="${!#}"
     ref="${ref#docker://}"
     ref_digest="${ref##*@}"
@@ -112,8 +122,9 @@ export FAKE_SKOPEO_LOG="$work/skopeo.log"
 export FAKE_DOCKER_LOG="$work/docker.log"
 export FAKE_PRESENT_DIR="$work/present"
 export FAKE_INSPECT_COUNT_FILE="$work/inspect.count"
+export FAKE_AUTH_MARKER="$work/auth.present"
 
-reset_logs() { : >"$FAKE_FETCH_LOG"; : >"$FAKE_COPY_LOG"; : >"$FAKE_SKOPEO_LOG"; : >"$FAKE_DOCKER_LOG"; rm -f "$FAKE_INSPECT_COUNT_FILE"; }
+reset_logs() { : >"$FAKE_FETCH_LOG"; : >"$FAKE_COPY_LOG"; : >"$FAKE_SKOPEO_LOG"; : >"$FAKE_DOCKER_LOG"; rm -f "$FAKE_INSPECT_COUNT_FILE" "$FAKE_AUTH_MARKER"; }
 
 bundle="$work/bundle.json"
 python3 "$ROOT/scripts/ci/images/image-bundle.py" create --source-sha "$source_sha" --output "$bundle" \
@@ -279,6 +290,24 @@ FAKE_INSPECT_FAIL_MESSAGE='received unexpected HTTP status: 503 Service Unavaila
   { cat "$work/retry-503.out" >&2; fail 'transient 503 inspect failure did not recover on retry'; }
 [[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 2 ]] ||
   fail 'transient 503 inspect failure did not recover on the second attempt'
+[[ "$(grep -c '^login ' "$FAKE_SKOPEO_LOG")" -eq 1 ]] ||
+  fail 'non-auth 503 retry triggered an unnecessary skopeo login'
+
+# If a shared runner janitor prunes the unattached pull auth volume between the
+# pre-import check and post-copy verification, harbor_digest() restores
+# /auth/auth.json via skopeo login before retrying and succeeds.
+reset_logs
+HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+FAKE_REQUIRE_AUTH=1 \
+FAKE_PRUNE_AUTH_VOLUME=1 \
+  "$PUBLISH" --pinned-defaults >"$work/pruned-auth.out" 2>&1 ||
+  { cat "$work/pruned-auth.out" >&2; fail 'pruned pull auth volume did not recover on retry'; }
+[[ "$(grep -c '^login ' "$FAKE_SKOPEO_LOG")" -eq 2 ]] ||
+  fail 'pruned pull auth volume did not re-authenticate before retrying'
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 3 ]] ||
+  fail 'pruned pull auth volume did not perform import check, failed verify, and recovered verify'
+grep -qF 'Harbor pull identity accepted:' "$work/pruned-auth.out" ||
+  fail 'pruned pull auth volume recovery did not complete pull verification'
 
 # Persistent transient errors still fail closed after 3 attempts.
 reset_logs

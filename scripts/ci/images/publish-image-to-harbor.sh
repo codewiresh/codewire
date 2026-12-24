@@ -216,11 +216,29 @@ new_auth_volume() {
 "$harbor_fetcher" --pull "$work/harbor-pull-username" "$work/harbor-pull-password"
 
 pull_auth_volume="$(new_auth_volume)"
-SKOPEO_AUTH_VOLUME="$pull_auth_volume" \
-  "$skopeo_runner" login --authfile /auth/auth.json \
-  --username "$(<"$work/harbor-pull-username")" --password-stdin \
-  "$HARBOR_HOST" <"$work/harbor-pull-password" >/dev/null
-shred -u "$work/harbor-pull-password" 2>/dev/null || rm -f "$work/harbor-pull-password"
+login_pull_auth_volume() {
+  local lock_fd=''
+  if command -v flock >/dev/null 2>&1; then
+    exec {lock_fd}>"$work/pull-auth.lock"
+    flock "$lock_fd"
+  fi
+  SKOPEO_AUTH_VOLUME="$pull_auth_volume" \
+    "$skopeo_runner" login --authfile /auth/auth.json \
+    --username "$(<"$work/harbor-pull-username")" --password-stdin \
+    "$HARBOR_HOST" <"$work/harbor-pull-password" >/dev/null
+  if [ -n "$lock_fd" ]; then
+    flock -u "$lock_fd"
+    exec {lock_fd}>&-
+  fi
+}
+login_pull_auth_volume
+
+harbor_digest_auth_error() {
+  local err_file="$1"
+  grep -Eiq \
+    '(unauthorized|authorization failed|failed to authorize|status[^[:cntrl:]]*401|http[[:space:]]+401)' \
+    "$err_file"
+}
 
 harbor_digest_transient_error() {
   local err_file="$1"
@@ -262,6 +280,12 @@ harbor_digest() {
       printf '[harbor-digest] transient inspect failure for %s; retrying in %ds (%d/%d)\n' \
         "$ref" "$wait_seconds" "$((attempt + 1))" "$max_attempts" >&2
       [ "$wait_seconds" -gt 0 ] && sleep "$wait_seconds"
+      # An unattached Skopeo auth volume can be pruned by a shared runner's
+      # busy-path janitor between sequential docker run calls; restore
+      # /auth/auth.json immediately before retrying an auth failure.
+      if harbor_digest_auth_error "$stderr_file"; then
+        login_pull_auth_volume
+      fi
       continue
     fi
 
@@ -391,3 +415,6 @@ else
     fi
   done
 fi
+for token_file in "$work/harbor-pull-username" "$work/harbor-pull-password"; do
+  shred -u "$token_file" 2>/dev/null || rm -f "$token_file"
+done
