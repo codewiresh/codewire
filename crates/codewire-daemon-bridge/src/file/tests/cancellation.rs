@@ -170,7 +170,7 @@ async fn canceled_pending_write_settles_before_staging_cleanup() {
 
 #[tokio::test]
 async fn canceled_before_rename_is_issued_preserves_existing_destination() {
-    let gate = FileRpcGate::new(FileRpc::SetStat, FileRpcGatePoint::AfterExecution);
+    let gate = FileRpcGate::new(FileRpc::Write, FileRpcGatePoint::AfterExecution);
     let harness = DaemonHarness::spawn_with_file_gate(Arc::clone(&gate)).await;
     let destination = destination(&harness);
     let mut upload = UploadTask::start(&harness, &destination).await;
@@ -188,7 +188,7 @@ async fn canceled_before_rename_is_issued_preserves_existing_destination() {
     gate.wait_for_removal().await;
     assert!(
         !gate.removed_before_pending_operation_finished(),
-        "cleanup raced an unfinished SetStat"
+        "cleanup raced an unfinished Write"
     );
     assert_no_staging(&harness);
     assert_original(&destination);

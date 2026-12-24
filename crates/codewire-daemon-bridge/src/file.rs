@@ -811,20 +811,6 @@ async fn upload_to_daemon<B: FileBackend>(
         staging.abort().await;
         return Err(upload_canceled());
     }
-    if let Err(error) = upload_mutation(staging.client.set_stat(v1::SetStatRequest {
-        path: staging.path().to_string(),
-        mode: Some(UPLOAD_MODE),
-        ..Default::default()
-    }))
-    .await
-    {
-        staging.abort().await;
-        return Err(backend.daemon_error(error, request_id.as_deref()));
-    }
-    if response.is_closed() {
-        staging.abort().await;
-        return Err(upload_canceled());
-    }
     if let Err(error) = upload_mutation(staging.client.rename(v1::RenameRequest {
         old_path: staging.path().to_string(),
         new_path: destination.clone(),
@@ -868,12 +854,17 @@ async fn upload_part_to_daemon<B: FileBackend>(
     if response.is_closed() {
         return Err(upload_canceled());
     }
-    let mut held = match upload_mutation(daemon.stat_file(part.staging_path.clone(), false)).await {
-        Ok(metadata) if metadata.mode & GO_MODE_NON_REGULAR == 0 => Some(metadata.size),
-        Ok(_) => return Err(backend.invalid_file_type(request_id.as_deref())),
-        Err(DaemonClientError::Status(status)) if status.code() == tonic::Code::NotFound => None,
-        Err(error) => return Err(daemon_error(error)),
-    };
+    let (mut held, needs_mode_fixup) =
+        match upload_mutation(daemon.stat_file(part.staging_path.clone(), false)).await {
+            Ok(metadata) if metadata.mode & GO_MODE_NON_REGULAR == 0 => {
+                (Some(metadata.size), (metadata.mode & 0o777) != UPLOAD_MODE)
+            }
+            Ok(_) => return Err(backend.invalid_file_type(request_id.as_deref())),
+            Err(DaemonClientError::Status(status)) if status.code() == tonic::Code::NotFound => {
+                (None, false)
+            }
+            Err(error) => return Err(daemon_error(error)),
+        };
     if part.offset == 0 {
         remove_expired_parts(&daemon, &part.staging_path).await;
     }
@@ -987,15 +978,17 @@ async fn upload_part_to_daemon<B: FileBackend>(
     if response.is_closed() {
         return Err(upload_canceled());
     }
-    upload_mutation(daemon.set_stat(v1::SetStatRequest {
-        path: part.staging_path.clone(),
-        mode: Some(UPLOAD_MODE),
-        ..Default::default()
-    }))
-    .await
-    .map_err(daemon_error)?;
-    if response.is_closed() {
-        return Err(upload_canceled());
+    if needs_mode_fixup {
+        upload_mutation(daemon.set_stat(v1::SetStatRequest {
+            path: part.staging_path.clone(),
+            mode: Some(UPLOAD_MODE),
+            ..Default::default()
+        }))
+        .await
+        .map_err(daemon_error)?;
+        if response.is_closed() {
+            return Err(upload_canceled());
+        }
     }
     upload_mutation(daemon.rename(v1::RenameRequest {
         old_path: part.staging_path,
@@ -1021,7 +1014,7 @@ async fn create_part_staging(daemon: &DaemonClient, path: &str) -> Result<(), Da
             exclusive: true,
             ..Default::default()
         }),
-        perm: 0o600,
+        perm: UPLOAD_MODE,
     }))
     .await
 }
@@ -1182,7 +1175,7 @@ async fn open_staging_file<B: FileBackend>(
             exclusive: true,
             ..Default::default()
         }),
-        perm: 0o600,
+        perm: UPLOAD_MODE,
     };
     match upload_mutation(daemon.open_file(open_req.clone())).await {
         Ok(()) => Ok(()),

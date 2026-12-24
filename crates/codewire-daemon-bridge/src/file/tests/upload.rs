@@ -176,3 +176,75 @@ async fn upload_creates_missing_nested_parent_and_rejects_file_parent() {
     assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn upload_streams_chunks_below_1mib_immediately_and_publishes_with_final_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = DaemonHarness::spawn().await;
+    let bridge = FileBridge::new(TestBackend {
+        daemon: harness.client().await,
+        deny_authorization: false,
+        restart_deadline: None,
+    });
+    let destination = harness.workspace_root().join("streamed.bin");
+    // 512 KiB first chunk (below the old 1 MiB store-and-forward threshold,
+    // matching `cw cp`'s chunk size) must be written to the staging file while
+    // the upload stream is still open.
+    let first_chunk: Vec<u8> = (0..(512 * 1024))
+        .map(|index| ((index * 13 + 7) % 251) as u8)
+        .collect();
+    let tail_chunk: Vec<u8> = (0..(512 * 1024 + 19))
+        .map(|index| ((index * 29 + 5) % 251) as u8)
+        .collect();
+
+    let (messages, receiver) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        proto::FileService::upload_file(
+            &bridge,
+            RequestContext::default(),
+            Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+        )
+        .await
+    });
+    for request in [header(&destination.to_string_lossy()), chunk(&first_chunk)] {
+        messages
+            .send(Ok(connectrpc::StreamMessage::from_message(&request)))
+            .await
+            .unwrap();
+    }
+    let wait = Instant::now() + Duration::from_secs(5);
+    while staging_entries(harness.workspace_root())
+        .first()
+        .and_then(|staging| std::fs::metadata(staging).ok())
+        .map_or(0, |metadata| metadata.len())
+        != first_chunk.len() as u64
+    {
+        assert!(
+            Instant::now() < wait,
+            "512 KiB chunk stalled in store-and-forward buffer instead of streaming to staging"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    messages
+        .send(Ok(connectrpc::StreamMessage::from_message(&chunk(
+            &tail_chunk,
+        ))))
+        .await
+        .unwrap();
+    drop(messages);
+
+    let uploaded = task.await.expect("upload task").expect("upload").body;
+    let mut expected = first_chunk;
+    expected.extend_from_slice(&tail_chunk);
+    assert_eq!(uploaded.size, i64::try_from(expected.len()).unwrap());
+    assert_eq!(std::fs::read(&destination).unwrap(), expected);
+    let mode = std::fs::metadata(&destination)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, UPLOAD_MODE);
+    assert!(staging_entries(harness.workspace_root()).is_empty());
+    harness.shutdown().await;
+}

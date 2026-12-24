@@ -33,6 +33,8 @@ pub(super) async fn host_daemon_channel(
         // The tunnel's own open bound decides, so a slow host is answered
         // `TimedOut`, not cut off before it.
         .connect_timeout(Duration::from_secs(TUNNEL_OPEN_SECS + 1))
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(32 * 1024 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

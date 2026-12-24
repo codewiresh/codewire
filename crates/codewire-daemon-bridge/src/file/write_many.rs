@@ -23,9 +23,9 @@ use tokio::sync::{Notify, oneshot};
 use super::admission::{BodyCharge, BodyPermit};
 use super::staged::{StagedWrites, UPLOAD_WRITE_BYTES};
 use super::{
-    FileBackend, FileBridge, MAX_UPLOAD_PATH_BYTES, UPLOAD_MODE, UploadStaging,
-    coordinate_violations, open_staging_file, owned_request_id, reserved_upload_path,
-    restart_deadline, staging_path, upload_canceled, upload_mutation, worker_reply,
+    FileBackend, FileBridge, MAX_UPLOAD_PATH_BYTES, UploadStaging, coordinate_violations,
+    open_staging_file, owned_request_id, reserved_upload_path, restart_deadline, staging_path,
+    upload_canceled, upload_mutation, worker_reply,
 };
 use crate::client::{DaemonClient, DaemonClientError, v1};
 use crate::drain::RestartSignal;
@@ -493,13 +493,6 @@ async fn fill_staging<B: FileBackend>(
         return Err(daemon_error(error));
     }
     interrupt.check()?;
-    upload_mutation(staging.client.set_stat(v1::SetStatRequest {
-        path: staging.path().to_owned(),
-        mode: Some(UPLOAD_MODE),
-        ..Default::default()
-    }))
-    .await
-    .map_err(daemon_error)?;
     Ok(writes.written())
 }
 

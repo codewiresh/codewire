@@ -389,7 +389,7 @@ impl EnvironmentDaemonSessionAttachment {
 /// Resolve an authorized environment to the shared host-side daemon client.
 pub(crate) use session_client::{
     connect_environment_daemon_bridge_client, connect_running_environment_daemon_bridge_client,
-    resolve_environment_daemon_target,
+    daemon_pool_endpoint_for_sandbox, resolve_environment_daemon_target,
 };
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
 pub(crate) async fn environment_daemon_bridge_client_core(

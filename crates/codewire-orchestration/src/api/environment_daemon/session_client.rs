@@ -13,24 +13,36 @@ pub(crate) async fn resolve_environment_daemon_target(
     resolve_target(state, user, org_id, environment_id).await
 }
 
+pub(crate) fn daemon_pool_endpoint_for_sandbox(
+    state: &ApiState,
+    namespace: &str,
+    environment_id: &str,
+    pod_ip: &str,
+) -> String {
+    let is_metal_v2 = namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(environment_id)
+            .is_none();
+    if is_metal_v2 {
+        crate::daemon_rpc::metal_daemon_pool_endpoint(namespace, environment_id)
+    } else {
+        state
+            .environment_daemon_endpoints
+            .endpoint_for_pod(namespace, environment_id, Some(pod_ip))
+    }
+}
+
 fn daemon_pool_endpoint_for_target(
     state: &ApiState,
     target: &super::super::proxy::SandboxTarget,
 ) -> String {
-    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
-        && state
-            .environment_daemon_endpoints
-            .override_for(&target.environment_id)
-            .is_none();
-    if is_metal_v2 {
-        crate::daemon_rpc::metal_daemon_pool_endpoint(&target.namespace, &target.environment_id)
-    } else {
-        state.environment_daemon_endpoints.endpoint_for_pod(
-            &target.namespace,
-            &target.environment_id,
-            Some(&target.pod_ip),
-        )
-    }
+    daemon_pool_endpoint_for_sandbox(
+        state,
+        &target.namespace,
+        &target.environment_id,
+        &target.pod_ip,
+    )
 }
 
 pub(crate) async fn connect_environment_daemon_bridge_client(
@@ -38,6 +50,7 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
     target: &super::super::proxy::SandboxTarget,
 ) -> AppResult<DaemonClient> {
     let endpoint = daemon_pool_endpoint_for_target(state, target);
+    let pod_uid = target.daemon_binding.as_ref().map(|(uid, _)| uid.as_str());
     let (channel, token) = daemon_channel_for_target(state, target).await?;
     let client = DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
@@ -46,6 +59,14 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
         &endpoint,
         DaemonRequestBudget::Control,
     ) {
+        if let Some(uid) = pod_uid {
+            crate::daemon_rpc::record_daemon_pod_uid(
+                &target.environment_id,
+                &endpoint,
+                DaemonRequestBudget::Control,
+                uid,
+            );
+        }
         return Ok(client.with_preverified_capabilities(capabilities));
     }
     // On a cache miss (e.g. a replica that did not run CreateEnvironment),
@@ -53,15 +74,37 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
     // channel so subsequent Exec/StreamExec/File calls on this replica skip
     // redundant GetCapabilities round-trips. On error, return the uncached
     // client unchanged so the caller preserves its exact DaemonClientError
-    // mapping.
-    if let Ok(capabilities) = client.require_ready(&[]).await {
-        crate::daemon_rpc::record_daemon_capabilities(
-            &target.environment_id,
-            &endpoint,
-            DaemonRequestBudget::Control,
-            capabilities.clone(),
-        );
-        return Ok(client.with_preverified_capabilities(capabilities));
+    // mapping, evicting any dead pooled channel on transport failure.
+    match client.require_ready(&[]).await {
+        Ok(capabilities) => {
+            crate::daemon_rpc::record_daemon_capabilities(
+                &target.environment_id,
+                &endpoint,
+                DaemonRequestBudget::Control,
+                capabilities.clone(),
+            );
+            if let Some(uid) = pod_uid {
+                crate::daemon_rpc::record_daemon_pod_uid(
+                    &target.environment_id,
+                    &endpoint,
+                    DaemonRequestBudget::Control,
+                    uid,
+                );
+            }
+            return Ok(client.with_preverified_capabilities(capabilities));
+        }
+        Err(codewire_daemon_bridge::client::DaemonClientError::Connect) => {
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
+        }
+        Err(codewire_daemon_bridge::client::DaemonClientError::Status(status))
+            if matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unknown
+            ) =>
+        {
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
+        }
+        Err(_) => {}
     }
     Ok(client)
 }

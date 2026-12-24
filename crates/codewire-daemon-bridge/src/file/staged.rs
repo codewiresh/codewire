@@ -20,11 +20,19 @@ use tokio::task::JoinHandle;
 use super::upload_mutation;
 use crate::client::{DaemonClient, DaemonClientError, v1};
 
-/// The most an upload buffers before it writes to the daemon. The daemon and
-/// the bridge's client both accept messages of a few mebibytes.
-pub(super) const UPLOAD_WRITE_BYTES: usize = 1024 * 1024;
-/// Maximum concurrent 1 MiB daemon writes for whole-file staging (4 MiB bound).
-const UPLOAD_MAX_IN_FLIGHT: usize = 4;
+/// Minimum buffered bytes before dispatching a pipelined daemon write.
+/// Kept at 256 KiB (well below 1 MiB) so multi-MB uploads stream immediately
+/// without a 1 MiB store-and-forward stall while still coalescing small chunks
+/// (#8109).
+pub(super) const UPLOAD_WRITE_BYTES: usize = 256 * 1024;
+/// Maximum payload bytes in a single daemon `WriteRequest` (1 MiB) so large
+/// client chunks (e.g. 512 KiB) dispatch directly without extra splitting while
+/// staying well below gRPC message limits.
+const UPLOAD_MAX_WRITE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent daemon write RPCs per staging file.
+const UPLOAD_MAX_IN_FLIGHT: usize = 16;
+/// Maximum total bytes in flight concurrently per staging file (4 MiB bound).
+const UPLOAD_MAX_IN_FLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 type WriteTask = JoinHandle<Result<i64, DaemonClientError>>;
 
@@ -36,7 +44,8 @@ pub(super) struct StagedWrites {
     next_offset: i64,
     buffer: Vec<u8>,
     max_in_flight: usize,
-    in_flight: VecDeque<(i64, WriteTask)>,
+    in_flight_bytes: usize,
+    in_flight: VecDeque<(i64, usize, WriteTask)>,
 }
 
 impl StagedWrites {
@@ -52,6 +61,7 @@ impl StagedWrites {
             next_offset: written,
             buffer: Vec::new(),
             max_in_flight: max_in_flight.max(1),
+            in_flight_bytes: 0,
             in_flight: VecDeque::with_capacity(max_in_flight.max(1)),
         }
     }
@@ -77,7 +87,9 @@ impl StagedWrites {
         self.next_offset = self.written;
     }
 
-    /// Appends `bytes`, writing each full batch as it fills.
+    /// Appends `bytes`, dispatching writes as soon as `UPLOAD_WRITE_BYTES` are
+    /// buffered (up to `UPLOAD_MAX_WRITE_BYTES` per RPC) without stalling on a
+    /// full 1 MiB store-and-forward buffer.
     pub(super) async fn push(
         &mut self,
         daemon: &DaemonClient,
@@ -85,7 +97,8 @@ impl StagedWrites {
     ) -> Result<(), DaemonClientError> {
         self.buffer.extend_from_slice(bytes);
         while self.buffer.len() >= UPLOAD_WRITE_BYTES {
-            let rest = self.buffer.split_off(UPLOAD_WRITE_BYTES);
+            let batch_len = self.buffer.len().min(UPLOAD_MAX_WRITE_BYTES);
+            let rest = self.buffer.split_off(batch_len);
             let batch = std::mem::replace(&mut self.buffer, rest);
             self.dispatch(daemon, batch).await?;
         }
@@ -94,8 +107,10 @@ impl StagedWrites {
 
     /// Writes whatever is buffered and waits for every in-flight batch to finish.
     pub(super) async fn flush(&mut self, daemon: &DaemonClient) -> Result<(), DaemonClientError> {
-        if !self.buffer.is_empty() {
-            let batch = std::mem::take(&mut self.buffer);
+        while !self.buffer.is_empty() {
+            let batch_len = self.buffer.len().min(UPLOAD_MAX_WRITE_BYTES);
+            let rest = self.buffer.split_off(batch_len);
+            let batch = std::mem::replace(&mut self.buffer, rest);
             self.dispatch(daemon, batch).await?;
         }
         while !self.in_flight.is_empty() {
@@ -112,11 +127,12 @@ impl StagedWrites {
         while self
             .in_flight
             .front()
-            .is_some_and(|(_, handle)| handle.is_finished())
+            .is_some_and(|(_, _, handle)| handle.is_finished())
         {
-            let Some((expected, handle)) = self.in_flight.pop_front() else {
+            let Some((expected, len, handle)) = self.in_flight.pop_front() else {
                 break;
             };
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
             match handle.await {
                 Ok(Ok(written)) if written == expected => {
                     if let Some(next) = self.written.checked_add(written) {
@@ -128,7 +144,8 @@ impl StagedWrites {
                 _ => break,
             }
         }
-        while let Some((_, handle)) = self.in_flight.pop_front() {
+        while let Some((_, len, handle)) = self.in_flight.pop_front() {
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
             handle.abort();
             let _ = handle.await;
         }
@@ -139,8 +156,9 @@ impl StagedWrites {
         daemon: &DaemonClient,
         data: Vec<u8>,
     ) -> Result<(), DaemonClientError> {
-        let expected = i64::try_from(data.len())
-            .map_err(|_| DaemonClientError::InvalidFrame("file write length"))?;
+        let len = data.len();
+        let expected =
+            i64::try_from(len).map_err(|_| DaemonClientError::InvalidFrame("file write length"))?;
         let offset = self.next_offset;
         let next = offset
             .checked_add(expected)
@@ -156,14 +174,18 @@ impl StagedWrites {
             return Ok(());
         }
 
-        while self.in_flight.len() >= self.max_in_flight {
+        while self.in_flight.len() >= self.max_in_flight
+            || (!self.in_flight.is_empty()
+                && self.in_flight_bytes.saturating_add(len) > UPLOAD_MAX_IN_FLIGHT_BYTES)
+        {
             self.await_oldest().await?;
         }
         self.next_offset = next;
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
         let client = daemon.clone();
         let path = self.path.clone();
         let handle = tokio::spawn(write_batch(client, path, offset, data));
-        self.in_flight.push_back((expected, handle));
+        self.in_flight.push_back((expected, len, handle));
         Ok(())
     }
 
@@ -177,13 +199,14 @@ impl StagedWrites {
     /// Cancel-safe: the handle remains in `in_flight` until it completes so
     /// dropping this future in a `tokio::select!` never orphans the write task.
     pub(super) async fn await_oldest(&mut self) -> Result<(), DaemonClientError> {
-        let Some((_, handle)) = self.in_flight.front_mut() else {
+        let Some((_, _, handle)) = self.in_flight.front_mut() else {
             return Ok(());
         };
         let outcome = handle.await;
-        let Some((expected, _)) = self.in_flight.pop_front() else {
+        let Some((expected, len, _)) = self.in_flight.pop_front() else {
             return Ok(());
         };
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
         let written = match outcome {
             Ok(Ok(written)) => written,
             Ok(Err(error)) => {
@@ -209,7 +232,7 @@ impl StagedWrites {
 
 impl Drop for StagedWrites {
     fn drop(&mut self) {
-        while let Some((_, handle)) = self.in_flight.pop_front() {
+        while let Some((_, _, handle)) = self.in_flight.pop_front() {
             handle.abort();
         }
     }

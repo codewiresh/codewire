@@ -300,6 +300,7 @@ pub async fn environment_daemon_status_for_metal_with_token(
     environment_id: &str,
     token: String,
 ) -> AppResult<EnvironmentDaemonStatus> {
+    let pool_endpoint = metal_daemon_pool_endpoint(namespace, environment_id);
     let channel = connect_metal_daemon_channel(
         runtime,
         namespace,
@@ -307,7 +308,29 @@ pub async fn environment_daemon_status_for_metal_with_token(
         DaemonRequestBudget::Control,
     )
     .await?;
-    query_daemon(channel, token, "").await
+    let result = query_daemon(channel, token, "").await;
+    match &result {
+        Ok(status) if status.state == v1::DaemonState::Ready => {
+            daemon_channel_pool().record_capabilities_at(
+                environment_id,
+                &pool_endpoint,
+                DaemonRequestBudget::Control,
+                v1::GetCapabilitiesResponse {
+                    protocol_version: status.protocol_version,
+                    minimum_protocol_version: status.minimum_protocol_version,
+                    daemon_version: status.daemon_version.clone(),
+                    capabilities: status.capabilities.clone(),
+                    state: status.state as i32,
+                    message: status.message.clone(),
+                    ..Default::default()
+                },
+                Instant::now(),
+            );
+        }
+        Err(_) => invalidate_daemon_channels_for_environment(environment_id),
+        Ok(_) => {}
+    }
+    result
 }
 
 /// The CLI's name for a daemon state, as `cw` renders the public
@@ -719,6 +742,7 @@ struct DaemonChannelKey {
 struct CachedDaemonChannel {
     channel: Channel,
     verified_capabilities: Option<v1::GetCapabilitiesResponse>,
+    pod_uid: Option<String>,
     last_used_at: Instant,
 }
 
@@ -800,9 +824,79 @@ impl DaemonChannelPool {
             CachedDaemonChannel {
                 channel,
                 verified_capabilities: None,
+                pod_uid: None,
                 last_used_at: now,
             },
         );
+    }
+
+    fn record_pod_uid_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        pod_uid: &str,
+        now: Instant,
+    ) {
+        if pod_uid.is_empty() {
+            return;
+        }
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.pod_uid = Some(pod_uid.to_owned());
+            entry.last_used_at = now;
+        }
+    }
+
+    fn has_healthy_channel_for_pod_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        pod_uid: &str,
+        now: Instant,
+    ) -> bool {
+        if pod_uid.is_empty() {
+            return false;
+        }
+        let key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get(&key) else {
+            return false;
+        };
+        if now.saturating_duration_since(entry.last_used_at) >= DAEMON_CHANNEL_IDLE_TTL {
+            entries.remove(&key);
+            return false;
+        }
+        if entry.pod_uid.as_deref() != Some(pod_uid) {
+            return false;
+        }
+        let ready = entry.verified_capabilities.as_ref().is_some_and(|caps| {
+            v1::DaemonState::try_from(caps.state).ok() == Some(v1::DaemonState::Ready)
+        });
+        if !ready {
+            return false;
+        }
+        if !channel_is_healthy(&entry.channel) {
+            entries.remove(&key);
+            return false;
+        }
+        true
     }
 
     fn record_capabilities_at(
@@ -891,6 +985,54 @@ pub fn evict_daemon_channels_on_upstream_error<T>(
         invalidate_daemon_channels_for_environment(environment_id);
     }
     result
+}
+
+/// Records the verified live `pod_uid` onto the pooled channel for
+/// `(environment_id, endpoint, budget)` so subsequent target resolution can
+/// confirm the pooled channel still belongs to the exact live Pod incarnation
+/// without a redundant `runtime.probe()` round-trip (#8109).
+pub fn record_daemon_pod_uid(
+    environment_id: &str,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+    pod_uid: &str,
+) {
+    daemon_channel_pool().record_pod_uid_at(
+        environment_id,
+        endpoint,
+        budget,
+        pod_uid,
+        Instant::now(),
+    );
+}
+
+/// Returns `true` when `DaemonChannelPool` holds a live, unexpired,
+/// Ready-verified channel for `(environment_id, endpoint, budget)` whose
+/// attested `pod_uid` matches `pod_uid` and whose transport is healthy (#8109).
+/// Fails closed (`false`) on any miss, mismatch, expiry, or closed transport.
+pub fn has_healthy_daemon_channel_for_pod(
+    environment_id: &str,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+    pod_uid: &str,
+) -> bool {
+    daemon_channel_pool().has_healthy_channel_for_pod_at(
+        environment_id,
+        endpoint,
+        budget,
+        pod_uid,
+        Instant::now(),
+    )
+}
+
+fn channel_is_healthy(channel: &Channel) -> bool {
+    use std::task::{Context, Poll, Waker};
+    use tower::Service as _;
+
+    let mut channel = channel.clone();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    !matches!(channel.poll_ready(&mut cx), Poll::Ready(Err(_)))
 }
 
 /// Returns `true` when `DaemonChannelPool` currently holds a live, unexpired

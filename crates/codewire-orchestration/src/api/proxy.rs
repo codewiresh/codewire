@@ -35,7 +35,7 @@ pub(crate) async fn resolve_running_sandbox_target(
     org_id: &str,
     env_id: &str,
 ) -> Result<SandboxTarget, (StatusCode, &'static str)> {
-    resolve_running_sandbox_target_inner(state, user, org_id, env_id, "operator").await
+    resolve_running_sandbox_target_inner(state, user, org_id, env_id, "operator", true).await
 }
 
 pub(crate) async fn resolve_running_sandbox_target_for_repair(
@@ -44,7 +44,7 @@ pub(crate) async fn resolve_running_sandbox_target_for_repair(
     org_id: &str,
     env_id: &str,
 ) -> Result<SandboxTarget, (StatusCode, &'static str)> {
-    resolve_running_sandbox_target_inner(state, user, org_id, env_id, "operator").await
+    resolve_running_sandbox_target_inner(state, user, org_id, env_id, "operator", false).await
 }
 
 pub(crate) async fn resolve_running_sandbox_target_for_role(
@@ -54,7 +54,7 @@ pub(crate) async fn resolve_running_sandbox_target_for_role(
     env_id: &str,
     required_role: &str,
 ) -> Result<SandboxTarget, (StatusCode, &'static str)> {
-    resolve_running_sandbox_target_inner(state, user, org_id, env_id, required_role).await
+    resolve_running_sandbox_target_inner(state, user, org_id, env_id, required_role, true).await
 }
 
 /// A running environment's daemon: in a sandbox, or on a host (#3609).
@@ -71,7 +71,7 @@ pub(crate) async fn resolve_running_target(
     org_id: &str,
     env_id: &str,
 ) -> Result<RunningTarget, (StatusCode, &'static str)> {
-    resolve_running_target_inner(state, user, org_id, env_id, "operator").await
+    resolve_running_target_inner(state, user, org_id, env_id, "operator", true).await
 }
 
 async fn resolve_running_sandbox_target_inner(
@@ -80,8 +80,18 @@ async fn resolve_running_sandbox_target_inner(
     org_id: &str,
     env_id: &str,
     required_role: &str,
+    allow_cached_channel_fast_path: bool,
 ) -> Result<SandboxTarget, (StatusCode, &'static str)> {
-    match resolve_running_target_inner(state, user, org_id, env_id, required_role).await? {
+    match resolve_running_target_inner(
+        state,
+        user,
+        org_id,
+        env_id,
+        required_role,
+        allow_cached_channel_fast_path,
+    )
+    .await?
+    {
         RunningTarget::Sandbox(target) => Ok(target),
         RunningTarget::Host(_) => Err((
             StatusCode::BAD_REQUEST,
@@ -102,6 +112,7 @@ async fn resolve_running_target_inner(
     org_id: &str,
     env_id: &str,
     required_role: &str,
+    allow_cached_channel_fast_path: bool,
 ) -> Result<RunningTarget, (StatusCode, &'static str)> {
     if !user.permits_organization(org_id) {
         return Err((StatusCode::NOT_FOUND, "organization not found"));
@@ -280,20 +291,20 @@ async fn resolve_running_target_inner(
             daemon_binding,
         }));
     }
-    let probe = runtime.probe(&placement, &id).await.map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "environment runtime is unavailable",
-        )
-    })?;
-    if !runtime_is_current(&pod_name, &pod_ip, &probe) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "environment runtime is not current",
-        ));
-    }
-    let pod_name = probe.pod_name;
-    let pod_ip = probe.pod_ip;
+    let pool_endpoint = super::environment_daemon::daemon_pool_endpoint_for_sandbox(
+        state, &namespace, &id, &pod_ip,
+    );
+    let (pod_name, pod_ip) = resolve_probed_sandbox(
+        allow_cached_channel_fast_path,
+        &id,
+        &pool_endpoint,
+        &pod_name,
+        &pod_ip,
+        &pod_uid,
+        &binding_pod_uid,
+        || runtime.probe(&placement, &id),
+    )
+    .await?;
 
     Ok(RunningTarget::Sandbox(SandboxTarget {
         environment_id: id,
@@ -302,6 +313,63 @@ async fn resolve_running_target_inner(
         pod_ip,
         daemon_binding,
     }))
+}
+
+/// Resolves a non-direct sandbox's `(pod_name, pod_ip)`, skipping the live
+/// `runtime.probe()` round-trip when the process-local daemon channel pool
+/// already holds a healthy, unexpired, Ready-verified channel bound to the
+/// exact live `pod_uid` (with `pod_uid == binding_pod_uid`), and failing closed
+/// to live `runtime.probe()` on any miss, mismatch, or error (#8109).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_probed_sandbox<F, Fut>(
+    allow_fast_path: bool,
+    env_id: &str,
+    pool_endpoint: &str,
+    pod_name: &str,
+    pod_ip: &str,
+    pod_uid: &str,
+    binding_pod_uid: &str,
+    probe_fn: F,
+) -> Result<(String, String), (StatusCode, &'static str)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<RuntimeProbe>>,
+{
+    if allow_fast_path
+        && !pod_name.is_empty()
+        && !pod_ip.is_empty()
+        && !pod_uid.is_empty()
+        && pod_uid == binding_pod_uid
+        && crate::daemon_rpc::has_healthy_daemon_channel_for_pod(
+            env_id,
+            pool_endpoint,
+            crate::daemon_rpc::DaemonRequestBudget::Control,
+            pod_uid,
+        )
+    {
+        return Ok((pod_name.to_owned(), pod_ip.to_owned()));
+    }
+    let probe = probe_fn().await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment runtime is unavailable",
+        )
+    })?;
+    if !runtime_is_current(pod_name, pod_ip, &probe) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "environment runtime is not current",
+        ));
+    }
+    if !probe.pod_uid.is_empty() {
+        crate::daemon_rpc::record_daemon_pod_uid(
+            env_id,
+            pool_endpoint,
+            crate::daemon_rpc::DaemonRequestBudget::Control,
+            &probe.pod_uid,
+        );
+    }
+    Ok((probe.pod_name, probe.pod_ip))
 }
 
 /// Resolves a direct warm-Pod's live `MemberFacts`, reusing a freshly attested
@@ -858,5 +926,174 @@ mod tests {
                 .expect("mismatch must fall back to live observe_member");
         assert_eq!(resolved.uid.as_deref(), Some(uid));
         assert_eq!(rt_stale.observe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_probed_sandbox_skips_probe_on_healthy_matching_channel_and_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let env_id = "env-proxy-probed-fast-path-test";
+        let ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+        let pool_endpoint = crate::daemon_rpc::metal_daemon_pool_endpoint(ns, env_id);
+        let pod_name = "vm-pod-1";
+        let pod_ip = "10.244.0.42";
+        let pod_uid = "uid-1111";
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
+
+        // Seed the global pool via a real local metal tunnel channel so the
+        // fast-path sees a healthy pooled channel.
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let driver = crate::runtime::fake::FakeRuntimeDriver::default();
+        driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(crate::runtime::RuntimeStream::from_stream(client_io));
+        let _ch = crate::daemon_rpc::connect_metal_daemon_channel(
+            &driver,
+            ns,
+            env_id,
+            crate::daemon_rpc::DaemonRequestBudget::Control,
+        )
+        .await
+        .expect("connect pooled channel");
+        crate::daemon_rpc::record_daemon_capabilities(
+            env_id,
+            &pool_endpoint,
+            crate::daemon_rpc::DaemonRequestBudget::Control,
+            codewire_daemon_proto::daemon::v1::GetCapabilitiesResponse {
+                state: codewire_daemon_proto::daemon::v1::DaemonState::Ready as i32,
+                protocol_version: codewire_daemon_proto::DAEMON_PROTOCOL_VERSION,
+                minimum_protocol_version: codewire_daemon_proto::DAEMON_PROTOCOL_VERSION,
+                capabilities: vec![codewire_daemon_proto::DAEMON_CAPABILITY_EXEC.to_owned()],
+                ..Default::default()
+            },
+        );
+        crate::daemon_rpc::record_daemon_pod_uid(
+            env_id,
+            &pool_endpoint,
+            crate::daemon_rpc::DaemonRequestBudget::Control,
+            pod_uid,
+        );
+
+        let make_probe = |uid: &str| RuntimeProbe {
+            claim_exists: true,
+            claim_ready: true,
+            pod_exists: true,
+            pod_phase: "Running".into(),
+            pod_name: pod_name.into(),
+            pod_uid: uid.into(),
+            pod_ip: pod_ip.into(),
+            ..Default::default()
+        };
+
+        // 1. Healthy pooled channel with matching pod_uid skips runtime.probe().
+        let probe_calls = AtomicUsize::new(0);
+        let resolved = resolve_probed_sandbox(
+            true,
+            env_id,
+            &pool_endpoint,
+            pod_name,
+            pod_ip,
+            pod_uid,
+            pod_uid,
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_probe(pod_uid))
+            },
+        )
+        .await
+        .expect("healthy matching channel must fast-path");
+        assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Repair path (allow_fast_path = false) always calls runtime.probe().
+        let probe_calls = AtomicUsize::new(0);
+        let resolved = resolve_probed_sandbox(
+            false,
+            env_id,
+            &pool_endpoint,
+            pod_name,
+            pod_ip,
+            pod_uid,
+            pod_uid,
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_probe(pod_uid))
+            },
+        )
+        .await
+        .expect("repair path must probe");
+        assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Mismatched binding_pod_uid fails closed to runtime.probe().
+        let probe_calls = AtomicUsize::new(0);
+        let resolved = resolve_probed_sandbox(
+            true,
+            env_id,
+            &pool_endpoint,
+            pod_name,
+            pod_ip,
+            pod_uid,
+            "uid-different-binding",
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_probe(pod_uid))
+            },
+        )
+        .await
+        .expect("binding mismatch must fall back to probe");
+        assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Mismatched pod_uid against pooled channel fails closed to probe().
+        let probe_calls = AtomicUsize::new(0);
+        let err = resolve_probed_sandbox(
+            true,
+            env_id,
+            &pool_endpoint,
+            pod_name,
+            pod_ip,
+            "uid-2222",
+            "uid-2222",
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("probe unavailable")
+            },
+        )
+        .await
+        .expect_err("pod_uid mismatch must fail closed to probe");
+        assert_eq!(
+            err,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is unavailable"
+            )
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Evicted channel fails closed to runtime.probe().
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
+        let probe_calls = AtomicUsize::new(0);
+        let resolved = resolve_probed_sandbox(
+            true,
+            env_id,
+            &pool_endpoint,
+            pod_name,
+            pod_ip,
+            pod_uid,
+            pod_uid,
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_probe(pod_uid))
+            },
+        )
+        .await
+        .expect("evicted channel must fall back to probe");
+        assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
     }
 }

@@ -653,9 +653,9 @@ async fn an_organization_holds_at_most_its_share_of_the_body_budget() {
 #[tokio::test]
 async fn a_write_still_running_at_its_deadline_is_abandoned_and_releases_its_hold() {
     tokio::time::timeout(TEST_TIMEOUT, async {
-        // The first file is staged and its mode set, and the daemon holds
+        // The first file's bytes are written to staging, and the daemon holds
         // that reply.
-        let gate = FileRpcGate::new(FileRpc::SetStat, FileRpcGatePoint::AfterExecution);
+        let gate = FileRpcGate::new(FileRpc::Write, FileRpcGatePoint::AfterExecution);
         let harness = DaemonHarness::spawn_with_file_gate(Arc::clone(&gate)).await;
         let bridge =
             bridge(harness.client().await, None).with_write_timeout(Duration::from_millis(500));
@@ -873,7 +873,7 @@ enum Stop {
 /// A call stopped while its first file is being staged leaves neither file
 /// nor staging name, and the existing file it would have replaced is kept.
 async fn stopped_while_staging(stop: Stop) {
-    let gate = FileRpcGate::new(FileRpc::SetStat, FileRpcGatePoint::AfterExecution);
+    let gate = FileRpcGate::new(FileRpc::Write, FileRpcGatePoint::AfterExecution);
     let harness = DaemonHarness::spawn_with_file_gate(Arc::clone(&gate)).await;
     let (deadline, restart_deadline) = tokio::sync::watch::channel(false);
     let bridge = bridge(harness.client().await, Some(restart_deadline));

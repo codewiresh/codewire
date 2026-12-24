@@ -950,7 +950,14 @@ pub fn open_file(
         flags |= OFlags::EXCL;
     }
     let mode = Mode::from_raw_mode(file_mode_or_default(perm, 0o644));
-    let _ = open_confined_target(config, path, flags, mode, !options.exclusive, false)?;
+    let (_target, file) =
+        open_confined_target(config, path, flags, mode, !options.exclusive, false)?;
+    if options.create && options.exclusive && perm != 0 {
+        // Apply the requested mode directly on the newly created fd so staging
+        // uploads created with their final mode never need a second SetStat
+        // round-trip even when the process umask is restrictive.
+        fchmod(&file, mode).map_err(confined_error)?;
+    }
     Ok(())
 }
 

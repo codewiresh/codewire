@@ -1016,3 +1016,98 @@ async fn connect_metal_daemon_channel_pools_channel_and_caches_capabilities_unti
     );
     invalidate_daemon_channels_for_environment(env_id);
 }
+
+#[tokio::test]
+async fn daemon_channel_pool_healthy_pod_uid_fast_path_and_fail_closed() {
+    let pool = DaemonChannelPool::default();
+    let now = Instant::now();
+    let endpoint = "http://10.0.0.42:7777";
+    let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let ready_caps = v1::GetCapabilitiesResponse {
+        state: v1::DaemonState::Ready as i32,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+        capabilities: vec![DAEMON_CAPABILITY_FILES.to_owned()],
+        ..Default::default()
+    };
+
+    // Missing entry fails closed.
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now,
+    ));
+
+    // Entry without Ready capabilities or pod_uid fails closed.
+    pool.insert_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        channel,
+        now,
+    );
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now,
+    ));
+
+    // Ready capabilities alone without attested pod_uid still fails closed.
+    pool.record_capabilities_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        ready_caps,
+        now,
+    );
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now,
+    ));
+
+    // Recording exact pod_uid enables the fast-path only for that pod_uid.
+    pool.record_pod_uid_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now,
+    );
+    assert!(pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now,
+    ));
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-other",
+        now,
+    ));
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "",
+        now,
+    ));
+
+    // Expired TTL fails closed and evicts the entry.
+    assert!(!pool.has_healthy_channel_for_pod_at(
+        "env-1",
+        endpoint,
+        DaemonRequestBudget::Control,
+        "pod-uid-1",
+        now + DAEMON_CHANNEL_IDLE_TTL,
+    ));
+}
