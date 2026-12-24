@@ -41,8 +41,8 @@ use super::super::{JobPayload, WorkerContext};
 use super::{
     DELETED_TIMEOUT, RUNNING_MUTATION_STATES, RUNNING_RUNTIME_RECOVERY_POLL,
     RUNNING_RUNTIME_RECOVERY_TIMEOUT, START_MUTATION_STATES, STOP_MUTATION_STATES,
-    await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, observe_resume_stage,
-    record_environment_error, stage_meta, start_runtime_is_ready,
+    await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, is_post_start_control_loss,
+    observe_resume_stage, record_environment_error, stage_meta, start_runtime_is_ready,
 };
 use crate::lifecycle::{PgLifecycleStore, RestartCause, Service, replacement_fuse_active};
 use crate::runtime::kubernetes::observation::member_facts;
@@ -1310,7 +1310,7 @@ pub(super) async fn start_direct_environment(
             )
             .await
             {
-                if is_lifecycle_control_loss(&error) {
+                if is_post_start_control_loss(&error) {
                     return Err(error);
                 }
                 emit_authoritative_environment_log_for_states(

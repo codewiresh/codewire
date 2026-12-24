@@ -267,13 +267,16 @@ fn access_probe_path(waited: Duration) -> AccessProbePath {
 /// recorded, carrying that Pod's UID so direct-IP hints can be verified
 /// against the host-key record.
 #[derive(Clone)]
-struct PinnedHostKey {
+pub(crate) struct PinnedHostKey {
     pod_uid: Option<String>,
     key: russh::keys::PublicKey,
 }
 
 impl PinnedHostKey {
-    async fn current(env_id: &str, host_keys: &dyn HostKeyStore) -> anyhow::Result<Self> {
+    pub(crate) async fn current(
+        env_id: &str,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<Self> {
         let (_, pod_uid, key) = host_keys
             .current_host_key_with_pod(env_id)
             .await
@@ -660,16 +663,27 @@ impl SandboxClient {
             .await
             .map_err(|e| anyhow::anyhow!("sidecar readiness connect: {e}"))?;
         let (stream, _pf) = stream.into_parts();
-
-        let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
-            .await
-            .map_err(|e| anyhow::anyhow!("sidecar readiness ssh handshake: {e}"))?;
-        login_and_sftp(&mut handle, "sidecar readiness").await?;
-        let _ = handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
-        Ok(())
+        check_sidecar_ready_on_stream_with_key(stream, pinned).await
     }
+}
+
+/// Proves that `stream` serves the bound workspace daemon's SSH server with
+/// `pinned`, completing a none-auth login and SFTP exchange.
+pub(crate) async fn check_sidecar_ready_on_stream_with_key<S>(
+    stream: S,
+    pinned: PinnedHostKey,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
+        .await
+        .map_err(|e| anyhow::anyhow!("sidecar readiness ssh handshake: {e}"))?;
+    login_and_sftp(&mut handle, "sidecar readiness").await?;
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
+    Ok(())
 }
 
 /// Classifies an SSH handshake error so an early proxy disconnect on a
@@ -1026,6 +1040,33 @@ mod tests {
             .check_sidecar_ready(ENVIRONMENT, port, &Recorded(Some(openssh(&host_key(1)))))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_sidecar_ready_on_stream_verifies_pinned_key_and_sftp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        serving_ssh_server(listener, host_key(1));
+
+        let pinned = PinnedHostKey::current(ENVIRONMENT, &Recorded(Some(openssh(&host_key(1)))))
+            .await
+            .unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        check_sidecar_ready_on_stream_with_key(stream, pinned)
+            .await
+            .unwrap();
+
+        let wrong = PinnedHostKey::current(ENVIRONMENT, &Recorded(Some(openssh(&host_key(2)))))
+            .await
+            .unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err = check_sidecar_ready_on_stream_with_key(stream, wrong)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sidecar readiness ssh handshake"),
+            "{err}"
+        );
     }
 
     /// A daemon that completes the key exchange but refuses the login fails

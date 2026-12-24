@@ -1978,13 +1978,19 @@ impl RuntimeAccess for MetalDriver {
 
     async fn ssh_ready(
         &self,
-        placement: &Placement,
+        _placement: &Placement,
         environment_id: &str,
-        _host_keys: &dyn HostKeyStore,
+        host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<()> {
-        let probe = self.probe(placement, environment_id).await?;
-        anyhow::ensure!(probe.claim_ready, "metal VM {environment_id} is not ready");
-        Ok(())
+        let vm_id = Self::vm_id_for_env(environment_id);
+        let (_, rec) = self
+            .find_vm(&vm_id)
+            .await?
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
+        tls::check_metal_ssh_ready(environment_id, &rec, host_keys, || {
+            self.open_vm_tunnel(&vm_id, "ssh")
+        })
+        .await
     }
 
     async fn claim_readiness(

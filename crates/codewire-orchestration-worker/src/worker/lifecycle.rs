@@ -58,6 +58,15 @@ fn is_lifecycle_control_loss(error: &anyhow::Error) -> bool {
         || is_setup_recovery_failed(error)
 }
 
+/// Control loss during post-start configuration after the environment is
+/// already `running`: only authority loss or activity cancellation skips
+/// emitting the terminal `configure_environment` failure row, because
+/// `SetupRecoveryFailed` retries into `skip_start` and would otherwise leave
+/// `cw start` waiting forever for a terminal log row (#8109).
+pub(super) fn is_post_start_control_loss(error: &anyhow::Error) -> bool {
+    is_authority_lost(error) || is_setup_activity_cancelled(error)
+}
+
 async fn await_reconcile_or_cancel<T, F>(
     activity_ctx: &ActivityContext,
     future: F,
@@ -1259,7 +1268,7 @@ pub async fn handle_environment_start(
             )
             .await
             {
-                if is_lifecycle_control_loss(&error) {
+                if is_post_start_control_loss(&error) {
                     return Err(error);
                 }
                 // A retry finds the environment running and skips, so this

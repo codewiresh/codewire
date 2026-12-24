@@ -148,7 +148,7 @@ impl std::error::Error for SetupActivityCancelled {}
 
 #[derive(Debug)]
 pub struct SetupRecoveryFailed {
-    message: String,
+    pub(crate) message: String,
 }
 
 impl std::fmt::Display for SetupRecoveryFailed {
@@ -2080,7 +2080,7 @@ pub(crate) async fn wait_for_sidecar(
         let attempt_timeout = remaining.min(SIDECAR_READY_ATTEMPT_TIMEOUT);
         match tokio::time::timeout(
             attempt_timeout,
-            runtime.ssh_ready(&placement, env_id, &RecordedHostKeys(&ctx.pool)),
+            post_start::check_sidecar_and_metal_daemon_ready(ctx, runtime, &placement, env_id),
         )
         .await
         {
@@ -2097,7 +2097,7 @@ pub(crate) async fn wait_for_sidecar(
                 ));
             }
         }
-        let sleep = jittered_duration(SIDECAR_READY_POLL_INTERVAL);
+        let sleep = jittered_duration(post_start::sidecar_poll_interval(namespace));
         if tokio::time::Instant::now() + sleep >= deadline {
             tokio::time::sleep_until(deadline).await;
             break;

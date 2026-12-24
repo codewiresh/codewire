@@ -156,6 +156,45 @@ pub(super) async fn run_post_start_script(
     .await
 }
 
+/// Faster poll cadence while waiting for a freshly started `metal-v2` VM's
+/// guest daemon to complete `BindWorkspace` and expose SSH + gRPC.
+const METAL_SIDECAR_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+pub(super) fn sidecar_poll_interval(namespace: &str) -> Duration {
+    if namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        METAL_SIDECAR_READY_POLL_INTERVAL
+    } else {
+        SIDECAR_READY_POLL_INTERVAL
+    }
+}
+
+/// Checks guest SSH/SFTP readiness, and on `metal-v2` also verifies that
+/// `cw-daemon` gRPC accepts the current incarnation's Pod-scoped credential
+/// before post-start `workspace_exec` dials the daemon tunnel.
+pub(super) async fn check_sidecar_and_metal_daemon_ready(
+    ctx: &WorkerContext,
+    runtime: &dyn crate::runtime::RuntimeDriver,
+    placement: &Placement,
+    env_id: &str,
+) -> anyhow::Result<()> {
+    runtime
+        .ssh_ready(placement, env_id, &RecordedHostKeys(&ctx.pool))
+        .await?;
+    if placement.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        crate::daemon_rpc::environment_daemon_status_for_worker_at_pod_ip(
+            &ctx.pool,
+            Some(runtime),
+            &ctx.sandbox_cfg.session_secret,
+            &placement.namespace,
+            env_id,
+            None,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("metal-v2 daemon readiness: {error}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "post_start_tests.rs"]
 mod tests;

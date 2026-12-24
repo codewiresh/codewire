@@ -122,3 +122,27 @@ fn classify_direct_running_probe_distinguishes_healthy_wait_failed_replaced_and_
         );
     }
 }
+
+#[test]
+fn post_start_control_loss_excludes_setup_recovery_failed() {
+    use crate::worker::activity_authority::AuthorityLost;
+    use crate::worker::setup::{SetupActivityCancelled, SetupRecoveryFailed};
+
+    assert!(is_post_start_control_loss(&anyhow::Error::new(
+        AuthorityLost
+    )));
+    assert!(is_post_start_control_loss(&anyhow::Error::new(
+        SetupActivityCancelled
+    )));
+    let recovery = anyhow::Error::new(SetupRecoveryFailed {
+        message: "workspace exec attachment timed out".into(),
+    });
+    assert!(is_lifecycle_control_loss(&recovery));
+    assert!(
+        !is_post_start_control_loss(&recovery),
+        "SetupRecoveryFailed must emit configure_environment failed so cw start does not hang"
+    );
+    assert!(!is_post_start_control_loss(&anyhow::anyhow!(
+        "transient exec failure"
+    )));
+}

@@ -193,6 +193,37 @@ where
     }
 }
 
+/// Verifies that a running `metal-v2` VM's guest daemon has completed
+/// `BindWorkspace` (recording its SSH host key) and serves SSH+SFTP over the
+/// vsock SSH tunnel. Confidential VMs disable the host SSH tunnel and pass
+/// once `Running`.
+pub(super) async fn check_metal_ssh_ready<F, Fut>(
+    environment_id: &str,
+    record: &VmRecord,
+    host_keys: &dyn crate::sandbox::host_keys::HostKeyStore,
+    open_ssh_tunnel: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<crate::runtime::RuntimeStream>>,
+{
+    anyhow::ensure!(
+        record.phase == VmPhase::Running,
+        "metal VM {environment_id} is not ready (phase={})",
+        record.phase.as_str()
+    );
+    if record.confidential {
+        return Ok(());
+    }
+    // Fail fast before opening a vsock tunnel when the newly booted guest
+    // has not yet completed `BindWorkspace` and recorded its SSH host key.
+    let pinned = crate::sandbox::sidecar::PinnedHostKey::current(environment_id, host_keys)
+        .await
+        .map_err(|e| anyhow!("sidecar readiness host key: {e}"))?;
+    let stream = open_ssh_tunnel().await?;
+    crate::sandbox::sidecar::check_sidecar_ready_on_stream_with_key(stream, pinned).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -350,5 +381,90 @@ mod tests {
         .await
         .expect_err("stuck Creating must time out");
         assert!(err.to_string().contains("timed out"));
+    }
+
+    struct StaticHostKey(Option<String>);
+
+    #[async_trait::async_trait]
+    impl crate::sandbox::host_keys::HostKeyStore for StaticHostKey {
+        async fn current_host_key(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Option<(i64, String)>, sqlx::Error> {
+            Ok(self.0.clone().map(|key| (1, key)))
+        }
+    }
+
+    #[tokio::test]
+    async fn check_metal_ssh_ready_gates_on_phase_host_key_and_tunnel() {
+        let tunnel_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Creating VM fails before reading host key or opening tunnel.
+        let calls = Arc::clone(&tunnel_calls);
+        let err = check_metal_ssh_ready(
+            "env-poll",
+            &sample_record(VmPhase::Creating),
+            &StaticHostKey(None),
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("should not dial") }
+            },
+        )
+        .await
+        .expect_err("Creating VM must not be ssh_ready");
+        assert!(err.to_string().contains("not ready"));
+        assert_eq!(tunnel_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Running non-confidential VM without a recorded host key fails fast
+        //    before opening the vsock SSH tunnel (prevents premature 6ms
+        //    access_ready before guest BindWorkspace completes, #8109).
+        let calls = Arc::clone(&tunnel_calls);
+        let err = check_metal_ssh_ready(
+            "env-poll",
+            &sample_record(VmPhase::Running),
+            &StaticHostKey(None),
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("should not dial before host key") }
+            },
+        )
+        .await
+        .expect_err("Running VM without recorded host key must not be ssh_ready");
+        assert!(err.to_string().contains("sidecar readiness host key"));
+        assert_eq!(tunnel_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Running non-confidential VM with a recorded host key dials the SSH
+        //    tunnel and propagates tunnel refusal when guest SSH is not up yet.
+        let key = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7_u8; 32]),
+        );
+        let openssh = key.public_key().to_openssh().expect("openssh");
+        let calls = Arc::clone(&tunnel_calls);
+        let err = check_metal_ssh_ready(
+            "env-poll",
+            &sample_record(VmPhase::Running),
+            &StaticHostKey(Some(openssh)),
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("vsock ssh refused") }
+            },
+        )
+        .await
+        .expect_err("refused SSH tunnel must fail ssh_ready");
+        assert!(err.to_string().contains("vsock ssh refused"));
+        assert_eq!(tunnel_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Confidential Running VM passes without opening the disabled host
+        //    SSH tunnel.
+        let mut confidential = sample_record(VmPhase::Running);
+        confidential.confidential = true;
+        let calls = Arc::clone(&tunnel_calls);
+        check_metal_ssh_ready("env-poll", &confidential, &StaticHostKey(None), move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { anyhow::bail!("confidential VM must not dial host SSH tunnel") }
+        })
+        .await
+        .expect("confidential Running VM passes ssh_ready");
+        assert_eq!(tunnel_calls.load(Ordering::SeqCst), 1);
     }
 }
