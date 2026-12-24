@@ -2154,6 +2154,8 @@ run_release() {
   scripts/ci/tests/test-pod-runtime-image-pin.sh
   scripts/ci/tests/test-kvm-device-plugin-image-pin.sh
   scripts/ci/tests/test-fetch-openbao-workspace-pin-bot-token.sh
+  scripts/ci/tests/test-fetch-openbao-git-signing-token.sh
+  python3 -B scripts/ci/tests/test-openbao-ssh-git-signer.py
   python3 -B scripts/ci/tests/test-sdk-release-workflow.py
   python3 -B scripts/ci/tests/test-scorecard-workflow.py
   python3 -B scripts/ci/tests/test-fuzz-workflow.py

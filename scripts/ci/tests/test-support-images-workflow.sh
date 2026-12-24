@@ -753,16 +753,18 @@ pin_job_violation() {
     echo 'the pin proposal holds a capability beyond the workspace-pin bot token'
     return
   fi
-  if [[ "$(grep -c 'fetch-openbao-' <<<"$job")" -ne 1 ]] ||
-      ! grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"' <<<"$job"; then
-    echo 'the pin proposal does not read exactly the workspace-pin bot token'
+  if [[ "$(grep -c 'fetch-openbao-' <<<"$job")" -ne 2 ]] ||
+      ! grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"' <<<"$job" ||
+      ! grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin "$bot_work/git-signing.token"' <<<"$job"; then
+    echo 'the pin proposal does not read exactly the workspace-pin bot token and git-signing token'
     return
   fi
   grep -Fq "trap 'find \"\$bot_work\" -type f -exec shred -u {} +; rm -rf \"\$bot_work\"' EXIT" <<<"$job" ||
     { echo 'the workspace-pin bot token outlives its step'; return; }
   if ! grep -Fq 'WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token"' <<<"$job" ||
+      ! grep -Fq 'GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token"' <<<"$job" ||
       ! grep -Fq 'scripts/ci/images/propose-workspace-image-pin.sh "$WORKSPACE_REF"' <<<"$job"; then
-    echo 'the pin proposal does not run the reviewed proposer with the bot token file'
+    echo 'the pin proposal does not run the reviewed proposer with the bot and git-signing token files'
     return
   fi
   grep -Fq 'WORKSPACE_REF: ${{ needs.publish-support-images.outputs.workspace_ref }}' <<<"$job" ||
@@ -1302,8 +1304,9 @@ fi
 grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$egress_pin_job" ||
   fail 'the cw-egress pin proposal runs on more than main'"'"'s push'
 grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$egress_pin_job" &&
+  grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin' <<<"$egress_pin_job" &&
   grep -Fq 'scripts/ci/images/propose-egress-image-pin.sh' <<<"$egress_pin_job" ||
-  fail 'the cw-egress pin proposal does not run the verifying proposer as the bot'
+  fail 'the cw-egress pin proposal does not run the verifying proposer as the bot with git signing'
 grep -Fq 'persist-credentials: false' <<<"$egress_pin_job" ||
   fail 'the cw-egress pin proposal keeps the job token in its checkout'
 if grep -Eq 'sign-runtime-image-set|egress-image-tag.sh tag|build-push|publish-image' <<<"$egress_pin_job"; then
@@ -1317,8 +1320,9 @@ fi
 grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$metal_worker_pin_job" ||
   fail 'the cw-metal-worker pin proposal runs on more than main'"'"'s push'
 grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$metal_worker_pin_job" &&
+  grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin' <<<"$metal_worker_pin_job" &&
   grep -Fq 'scripts/ci/images/propose-metal-worker-image-pin.sh' <<<"$metal_worker_pin_job" ||
-  fail 'the cw-metal-worker pin proposal does not run the verifying proposer as the bot'
+  fail 'the cw-metal-worker pin proposal does not run the verifying proposer as the bot with git signing'
 grep -Fq 'persist-credentials: false' <<<"$metal_worker_pin_job" ||
   fail 'the cw-metal-worker pin proposal keeps the job token in its checkout'
 # shellcheck disable=SC2016

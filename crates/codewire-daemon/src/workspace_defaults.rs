@@ -24,6 +24,12 @@ use crate::private_files::{ensure_private_directory, write_atomically};
 /// yet, so a stuck `git` must not hold access back.
 const GIT_AUTHOR_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Resolves the first projected SSH public key from `SSH_AUTH_SOCK` when no
+/// explicit `user.signingkey` is set, so `git commit` signs automatically
+/// whenever an SSH key is projected into the workspace.
+const SSH_SIGNING_DEFAULT_KEY_COMMAND: &str =
+    "sh -c 'ssh-add -L 2>/dev/null | sed -n 1s/^/key::/p'";
+
 /// What the binding carries for the daemon to write.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceDefaults {
@@ -91,13 +97,22 @@ async fn apply_in(
         tracing::warn!(kind = ?error.kind(), "workspace defaults: could not write the project defaults");
         return failed("project defaults");
     }
-    if let Some(git) = &defaults.git
-        && let Err(error) =
-            set_git_author(config, &defaults.environment, git, daemon_environment).await
+    let ssh_signing = config
+        .managed_credential_clients
+        .contains(codewire_access::ManagedCredentialClient::Ssh);
+    if (defaults.git.is_some() || ssh_signing)
+        && let Err(error) = set_git_config(
+            config,
+            &defaults.environment,
+            defaults.git.as_ref(),
+            ssh_signing,
+            daemon_environment,
+        )
+        .await
     {
         tracing::warn!(
             reason = error,
-            "workspace defaults: could not set the Git author"
+            "workspace defaults: could not set the Git configuration"
         );
         return failed("Git author");
     }
@@ -128,10 +143,11 @@ fn write_environment(
 /// `git config --global` in the environment a launched session gets, with the
 /// project's values as explicit overrides, as setup's exec launches it: a
 /// project's `HOME`, `GIT_CONFIG_GLOBAL` or `XDG_CONFIG_HOME` is honoured.
-async fn set_git_author(
+async fn set_git_config(
     config: &Config,
     environment: &BTreeMap<String, String>,
-    git: &GitAuthor,
+    git: Option<&GitAuthor>,
+    ssh_signing: bool,
     daemon_environment: impl IntoIterator<Item = (String, String)>,
 ) -> Result<(), &'static str> {
     let extra: Vec<String> = environment
@@ -140,17 +156,33 @@ async fn set_git_author(
         .collect();
     let process = crate::env::build_process_env_in(config, &extra, "", daemon_environment)
         .map_err(|_| "no session environment")?;
-    if try_write_fresh_gitconfig(&process.entries, git) {
+    if try_write_fresh_gitconfig(&process.entries, git, ssh_signing) {
         return Ok(());
     }
+    let script = match (git.is_some(), ssh_signing) {
+        (true, true) => {
+            r#"git config --global user.email "$1" && git config --global user.name "$2" && git config --global gpg.format ssh && git config --global gpg.ssh.defaultKeyCommand "$3" && git config --global commit.gpgsign true"#
+        }
+        (true, false) => {
+            r#"git config --global user.email "$1" && git config --global user.name "$2""#
+        }
+        (false, true) => {
+            r#"git config --global gpg.format ssh && git config --global gpg.ssh.defaultKeyCommand "$3" && git config --global commit.gpgsign true"#
+        }
+        (false, false) => return Ok(()),
+    };
+    let (email, name) = git.map_or(("", ""), |author| {
+        (author.email.as_str(), author.name.as_str())
+    });
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .args([
             "-c",
-            r#"git config --global user.email "$1" && git config --global user.name "$2""#,
+            script,
             "codewire-git-identity",
-            &git.email,
-            &git.name,
+            email,
+            name,
+            SSH_SIGNING_DEFAULT_KEY_COMMAND,
         ])
         .env_clear()
         .envs(
@@ -176,12 +208,18 @@ async fn set_git_author(
 }
 
 /// Fast path for a fresh workspace with no existing global Git config (#6790):
-/// writes `$HOME/.gitconfig` directly instead of spawning `/bin/sh` and two
-/// `git` subprocesses between `BindWorkspace` and SSH readiness. Any existing
-/// config file, `GIT_CONFIG_GLOBAL` override, or value needing Git quoting
-/// falls back to `git config --global`.
-fn try_write_fresh_gitconfig(env_entries: &[String], git: &GitAuthor) -> bool {
-    if !is_plain_git_config_value(&git.email) || !is_plain_git_config_value(&git.name) {
+/// writes `$HOME/.gitconfig` directly instead of spawning `/bin/sh` and `git`
+/// subprocesses between `BindWorkspace` and SSH readiness. Any existing config
+/// file, `GIT_CONFIG_GLOBAL` override, or value needing Git quoting falls back
+/// to `git config --global`.
+fn try_write_fresh_gitconfig(
+    env_entries: &[String],
+    git: Option<&GitAuthor>,
+    ssh_signing: bool,
+) -> bool {
+    if let Some(git) = git
+        && (!is_plain_git_config_value(&git.email) || !is_plain_git_config_value(&git.name))
+    {
         return false;
     }
     let mut home: Option<&str> = None;
@@ -208,7 +246,18 @@ fn try_write_fresh_gitconfig(env_entries: &[String], git: &GitAuthor) -> bool {
     if !path_absent(&xdg_config) || !path_absent(&gitconfig) {
         return false;
     }
-    let contents = format!("[user]\n\temail = {}\n\tname = {}\n", git.email, git.name);
+    let mut contents = String::new();
+    if let Some(git) = git {
+        contents.push_str(&format!(
+            "[user]\n\temail = {}\n\tname = {}\n",
+            git.email, git.name
+        ));
+    }
+    if ssh_signing {
+        contents.push_str(&format!(
+            "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tdefaultKeyCommand = {SSH_SIGNING_DEFAULT_KEY_COMMAND}\n[commit]\n\tgpgsign = true\n"
+        ));
+    }
     write_atomically(&gitconfig, contents.as_bytes(), 0o644).is_ok()
 }
 
@@ -495,5 +544,57 @@ mod tests {
             String::from_utf8(output.stdout).unwrap().trim(),
             "dev@example.invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_credential_client_enables_ssh_commit_signing_in_fresh_and_existing_gitconfig() {
+        let with_ssh = |home: std::path::PathBuf| {
+            let mut cfg = config(home);
+            cfg.managed_credential_clients =
+                codewire_access::ManagedCredentialClients::from_profile_slots(["ssh"]).unwrap();
+            cfg.credential_bridge = Some(crate::CredentialBridgeConfig {
+                transport: crate::CredentialBridgeTransport::Hosted,
+                environment_id: uuid::Uuid::from_u128(29),
+                environment_generation: 7,
+                ingress_socket: "/codewire/run/credentials.sock".into(),
+                ingress_uid: 1000,
+                ingress_gid: 1000,
+            });
+            cfg.launch_projection = Some(crate::LaunchProjectionConfig {
+                selection_sha256: [7; 32],
+                native: None,
+            });
+            cfg
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let cfg = with_ssh(home.clone());
+        let outcome = apply_at(&cfg, 13, &defaults(Some(author()))).await;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert_eq!(git_value(&home, "user.email"), "dev@example.invalid");
+        assert_eq!(git_value(&home, "user.name"), "Synthetic Dev");
+        assert_eq!(git_value(&home, "gpg.format"), "ssh");
+        assert_eq!(
+            git_value(&home, "gpg.ssh.defaultKeyCommand"),
+            SSH_SIGNING_DEFAULT_KEY_COMMAND
+        );
+        assert_eq!(git_value(&home, "commit.gpgsign"), "true");
+
+        // Fallback path with an existing .gitconfig also enables SSH signing
+        // while preserving existing settings.
+        let temp_existing = tempfile::tempdir().unwrap();
+        let existing_home = temp_existing.path().to_path_buf();
+        fs::write(existing_home.join(".gitconfig"), "[core]\n\teditor = vim\n").unwrap();
+        let existing_cfg = with_ssh(existing_home.clone());
+        let outcome = apply_at(&existing_cfg, 14, &defaults(Some(author()))).await;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert_eq!(git_value(&existing_home, "core.editor"), "vim");
+        assert_eq!(git_value(&existing_home, "gpg.format"), "ssh");
+        assert_eq!(
+            git_value(&existing_home, "gpg.ssh.defaultKeyCommand"),
+            SSH_SIGNING_DEFAULT_KEY_COMMAND
+        );
+        assert_eq!(git_value(&existing_home, "commit.gpgsign"), "true");
     }
 }

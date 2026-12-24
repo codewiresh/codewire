@@ -1573,7 +1573,9 @@ jobs:
           bot_work="$(mktemp -d "$RUNNER_TEMP/release-pin-bot.XXXXXX")"
           trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
           scripts/ci/setup/fetch-openbao-release-pin-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh release-pin "$bot_work/git-signing.token"
           RELEASE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
             scripts/ci/release/propose-nix-release-pin.sh "$RELEASE_TAG"
 
   update-homebrew-tap:

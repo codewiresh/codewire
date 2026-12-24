@@ -3012,6 +3012,10 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-kvm-device-plugin-image-pin.sh|\
       scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh|\
       scripts/ci/tests/test-fetch-openbao-workspace-pin-bot-token.sh|\
+      scripts/ci/setup/fetch-openbao-git-signing-token.sh|\
+      scripts/ci/tests/test-fetch-openbao-git-signing-token.sh|\
+      scripts/ci/trust/openbao-ssh-git-signer|\
+      scripts/ci/tests/test-openbao-ssh-git-signer.py|\
       scripts/ci/tests/test-workspace-image-verify-workflow.sh|\
       scripts/ci/tests/test-base-image-source.sh|\
       scripts/ci/tests/test-apt-get-with-retry.sh|\

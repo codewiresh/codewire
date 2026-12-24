@@ -747,10 +747,12 @@ def check(text, ci_text):
     need(not re.search(r"^    if:", nix_pin, re.M), "the Nix pin can be proposed without a publication")
     need("          persist-credentials: false\n" in nix_pin and "GITEA_TOKEN" not in nix_pin,
          "the Nix pin proposal holds the job token")
-    need(nix_pin.count("fetch-openbao-") == 1
+    need(nix_pin.count("fetch-openbao-") == 2
          and 'scripts/ci/setup/fetch-openbao-release-pin-bot-token.sh "$bot_work/token"' in nix_pin
+         and 'scripts/ci/setup/fetch-openbao-git-signing-token.sh release-pin "$bot_work/git-signing.token"' in nix_pin
+         and 'GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token"' in nix_pin
          and 'scripts/ci/release/propose-nix-release-pin.sh "$RELEASE_TAG"' in nix_pin,
-         "the Nix pin proposal does not read exactly the release-pin bot token")
+         "the Nix pin proposal does not read exactly the release-pin bot and git-signing tokens")
     for capability in CAPABILITIES + MACOS_SIGNING:
         if capability not in ("enable-openid-connect", "fetch-openbao-"):
             need(capability not in nix_pin, f"the Nix pin proposal holds capability {capability}")

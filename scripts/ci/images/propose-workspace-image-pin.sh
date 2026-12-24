@@ -18,9 +18,10 @@ readonly PIN='crates/codewire-workspace-image/src/pin.rs'
 readonly PIN_BUNDLE='crates/codewire-workspace-image/pin.sigstore.json'
 readonly TOOL="$ROOT/scripts/ci/images/workspace-image-pin.py"
 readonly PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-support-signing.pub"
+readonly SIGNER="${GIT_SIGNER_PROGRAM:-$ROOT/scripts/ci/trust/openbao-ssh-git-signer}"
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
-readonly BOT_NAME='Codewire'
-readonly BOT_EMAIL='hello@codewire.sh'
+readonly BOT_NAME='Noel Jackson'
+readonly BOT_EMAIL='n@noeljackson.com'
 
 die() {
   printf '[propose-workspace-image-pin] ERROR: %s\n' "$*" >&2
@@ -42,6 +43,12 @@ readonly digest="${BASH_REMATCH[1]}"
 token_file="${WORKSPACE_PIN_BOT_TOKEN_FILE:?the workspace-pin bot token file is required}"
 [[ -f "$token_file" && ! -L "$token_file" && -O "$token_file" && "$(stat -c '%a' "$token_file")" == 600 ]] ||
   die 'the workspace-pin bot token must be a private regular file'
+signing_token_file="${GIT_SIGNING_TOKEN_FILE:?the git-signing token file is required}"
+[[ -f "$signing_token_file" && ! -L "$signing_token_file" && -O "$signing_token_file" && "$(stat -c '%a' "$signing_token_file")" == 600 ]] ||
+  die 'the git-signing token must be a private regular file'
+[[ -s "$signing_token_file" ]] || die 'the git-signing token file is empty'
+[[ -x "$SIGNER" ]] || die 'openbao-ssh-git-signer is missing or not executable'
+readonly openbao_addr="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 token="$(<"$token_file")"
 [[ "$token" =~ ^[A-Za-z0-9_-]{20,255}$ ]] || {
   token=''
@@ -164,9 +171,16 @@ changed_files="$(git status --porcelain | awk '{print $2}' | sort)"
 expected_files="$(printf '%s\n%s\n' "$PIN_BUNDLE" "$PIN" | sort)"
 [[ "$changed_files" == "$expected_files" ]] || die 'the proposal changed more than the pin and its signature bundle'
 git add "$PIN" "$PIN_BUNDLE"
-GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
+OPENBAO_ADDR="$openbao_addr" \
+  OPENBAO_TOKEN_FILE="$signing_token_file" \
+  OPENBAO_GIT_SIGNER_DIRECT=1 \
+  GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
   GIT_COMMITTER_NAME="$BOT_NAME" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
-  git -c commit.gpgsign=false commit -q \
+  git -c gpg.format=ssh \
+    -c "gpg.ssh.program=${SIGNER}" \
+    -c 'user.signingkey=git-signing/keys/commit-signing' \
+    -c commit.gpgsign=true \
+    commit -S -q \
   -m "chore(workspace): pin the workspace image published from ${GITHUB_SHA:0:12}" \
   -m "support-images.yaml published ${digest} from ${GITHUB_SHA}."
 forge_git push -q --force origin "HEAD:refs/heads/${BRANCH}"

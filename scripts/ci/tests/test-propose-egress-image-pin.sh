@@ -19,6 +19,21 @@ trap 'rm -rf "$work"' EXIT
 readonly TOKEN='synthetic-workspace-pin-bot-token-0123456789'
 printf '%s' "$TOKEN" >"$work/bot-token"
 chmod 0600 "$work/bot-token"
+readonly SIGNING_TOKEN='synthetic-git-signing-token-0123456789'
+printf '%s' "$SIGNING_TOKEN" >"$work/signing-token"
+chmod 0600 "$work/signing-token"
+ssh-keygen -q -t ed25519 -N '' -f "$work/signing-key"
+printf 'n@noeljackson.com %s\n' "$(cat "$work/signing-key.pub")" >"$work/allowed_signers"
+mkdir -p "$work/bin"
+cat >"$work/bin/fake-signer" <<SIGNER
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "\${OPENBAO_GIT_SIGNER_DIRECT:-}" == 1 ]]
+[[ -f "\${OPENBAO_TOKEN_FILE:-}" && "\$(<"\$OPENBAO_TOKEN_FILE")" == "$SIGNING_TOKEN" ]]
+file="\${@: -1}"
+exec ssh-keygen -Y sign -n git -f "$work/signing-key" "\$file"
+SIGNER
+chmod 0755 "$work/bin/fake-signer"
 FINGERPRINT="$(printf 'f%.0s' {1..64})"
 OTHER_FINGERPRINT="$(printf 'e%.0s' {1..64})"
 DIGEST="sha256:$(printf 'a%.0s' {1..64})"
@@ -144,6 +159,7 @@ propose() {
   PATH="$work/bin:$PATH" RUNNER_TEMP="$work" \
     GITHUB_SHA="${PROPOSE_SHA:-$main_sha}" GITHUB_REPOSITORY=codewire/codewire \
     GITHUB_SERVER_URL=https://forgejo.invalid WORKSPACE_PIN_BOT_TOKEN_FILE="$work/bot-token" \
+    GIT_SIGNING_TOKEN_FILE="$work/signing-token" GIT_SIGNER_PROGRAM="$work/bin/fake-signer" \
     "$repo/scripts/ci/images/propose-egress-image-pin.sh"
 }
 remote_pin() {
@@ -196,8 +212,12 @@ grep -Fq 'opened proposal #9' "$work/opened.out" || fail 'no proposal was opened
 [[ "$(remote_pin)" == "$DIGEST" ]] || fail 'the proposal does not pin the verified digest'
 changed="$(git -C "$repo" diff --name-only "$main_sha" FETCH_HEAD)"
 [[ "$changed" == deployments/k8s/egress/kustomization.yaml ]] || fail "the proposal changed more than the pin: $changed"
-[[ "$(git -C "$repo" log -1 --format='%an <%ae>' FETCH_HEAD)" == 'Codewire <hello@codewire.sh>' ]] ||
-  fail 'the proposal was not committed as the bot'
+[[ "$(git -C "$repo" log -1 --format='%an <%ae>|%cn <%ce>' FETCH_HEAD)" == \
+  'Noel Jackson <n@noeljackson.com>|Noel Jackson <n@noeljackson.com>' ]] ||
+  fail 'the proposal was not committed as Noel Jackson <n@noeljackson.com>'
+git -C "$repo" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$work/allowed_signers" \
+  verify-commit FETCH_HEAD >/dev/null 2>&1 ||
+  fail 'the proposal commit does not carry a valid SSH signature'
 jq -e --arg digest "$DIGEST" '.head == "automation/egress-image-pin" and .base == "main" and (.body | contains($digest))' \
   "$FAKE_CREATED_BODY" >/dev/null || fail 'the pull request does not name the branch and digest'
 

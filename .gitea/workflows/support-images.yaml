@@ -684,7 +684,9 @@ jobs:
           bot_work="$(mktemp -d "$RUNNER_TEMP/workspace-pin-bot.XXXXXX")"
           trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
           scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin "$bot_work/git-signing.token"
           WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
             scripts/ci/images/propose-workspace-image-pin.sh "$WORKSPACE_REF"
 
   # The cw-egress pin (private-docs designs/hosted-egress.md, "The image and
@@ -717,7 +719,9 @@ jobs:
           bot_work="$(mktemp -d "$RUNNER_TEMP/egress-pin-bot.XXXXXX")"
           trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
           scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin "$bot_work/git-signing.token"
           WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
             scripts/ci/images/propose-egress-image-pin.sh
 
   # The cw-metal-worker pin (#8109). Dev delivery builds, signs, and OS-scans
@@ -750,7 +754,9 @@ jobs:
           bot_work="$(mktemp -d "$RUNNER_TEMP/metal-worker-pin-bot.XXXXXX")"
           trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
           scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin "$bot_work/git-signing.token"
           WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
             scripts/ci/images/propose-metal-worker-image-pin.sh
 
   # A commit whose base and workspace fingerprints equal the published pair's

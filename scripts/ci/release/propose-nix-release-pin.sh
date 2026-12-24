@@ -20,9 +20,10 @@ readonly PIN='nix/release.json'
 readonly SUMS='nix/SHA256SUMS'
 readonly SUMS_SIG='nix/SHA256SUMS.asc'
 readonly TOOL="${NIX_RELEASE_PIN_TOOL:-$ROOT/scripts/ci/release/nix_release_pin.py}"
+readonly SIGNER="${GIT_SIGNER_PROGRAM:-$ROOT/scripts/ci/trust/openbao-ssh-git-signer}"
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
-readonly BOT_NAME='Codewire'
-readonly BOT_EMAIL='hello@codewire.sh'
+readonly BOT_NAME='Noel Jackson'
+readonly BOT_EMAIL='n@noeljackson.com'
 
 die() {
   printf '[propose-nix-release-pin] ERROR: %s\n' "$*" >&2
@@ -42,6 +43,12 @@ readonly tag="$1"
 token_file="${RELEASE_PIN_BOT_TOKEN_FILE:?the release-pin bot token file is required}"
 [[ -f "$token_file" && ! -L "$token_file" && -O "$token_file" && "$(stat -c '%a' "$token_file")" == 600 ]] ||
   die 'the release-pin bot token must be a private regular file'
+signing_token_file="${GIT_SIGNING_TOKEN_FILE:?the git-signing token file is required}"
+[[ -f "$signing_token_file" && ! -L "$signing_token_file" && -O "$signing_token_file" && "$(stat -c '%a' "$signing_token_file")" == 600 ]] ||
+  die 'the git-signing token must be a private regular file'
+[[ -s "$signing_token_file" ]] || die 'the git-signing token file is empty'
+[[ -x "$SIGNER" ]] || die 'openbao-ssh-git-signer is missing or not executable'
+readonly openbao_addr="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 token="$(<"$token_file")"
 [[ "$token" =~ ^[A-Za-z0-9_-]{20,255}$ ]] || {
   token=''
@@ -104,9 +111,16 @@ while IFS= read -r line; do
   esac
 done <<<"$changed"
 git add "$PIN" "$SUMS" "$SUMS_SIG"
-GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
+OPENBAO_ADDR="$openbao_addr" \
+  OPENBAO_TOKEN_FILE="$signing_token_file" \
+  OPENBAO_GIT_SIGNER_DIRECT=1 \
+  GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
   GIT_COMMITTER_NAME="$BOT_NAME" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
-  git -c commit.gpgsign=false commit -q \
+  git -c gpg.format=ssh \
+    -c "gpg.ssh.program=${SIGNER}" \
+    -c 'user.signingkey=git-signing/keys/commit-signing' \
+    -c commit.gpgsign=true \
+    commit -S -q \
   -m "chore(nix): pin the flake to cw ${tag}" \
   -m "nix/release.json now names the executables of the signed release ${tag}; nix/SHA256SUMS and its signature prove it."
 git push -q --force origin "HEAD:refs/heads/${BRANCH}"

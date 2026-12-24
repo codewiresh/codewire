@@ -21,6 +21,21 @@ trap 'rm -rf "$work"' EXIT
 readonly TOKEN='synthetic-release-pin-bot-token-0123456789'
 printf '%s' "$TOKEN" >"$work/bot-token"
 chmod 0600 "$work/bot-token"
+readonly SIGNING_TOKEN='synthetic-git-signing-token-0123456789'
+printf '%s' "$SIGNING_TOKEN" >"$work/signing-token"
+chmod 0600 "$work/signing-token"
+ssh-keygen -q -t ed25519 -N '' -f "$work/signing-key"
+printf 'n@noeljackson.com %s\n' "$(cat "$work/signing-key.pub")" >"$work/allowed_signers"
+mkdir -p "$work/bin"
+cat >"$work/bin/fake-signer" <<SIGNER
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "\${OPENBAO_GIT_SIGNER_DIRECT:-}" == 1 ]]
+[[ -f "\${OPENBAO_TOKEN_FILE:-}" && "\$(<"\$OPENBAO_TOKEN_FILE")" == "$SIGNING_TOKEN" ]]
+file="\${@: -1}"
+exec ssh-keygen -Y sign -n git -f "$work/signing-key" "\$file"
+SIGNER
+chmod 0755 "$work/bin/fake-signer"
 
 pin_json() {
   jq -n --arg tag "$1" --arg hex "$(printf "${2}%.0s" {1..64})" '{
@@ -112,6 +127,8 @@ propose() {
   (
     cd "$repo"
     env -u GITEA_TOKEN PATH="$work/bin:$PATH" RELEASE_PIN_BOT_TOKEN_FILE="$work/bot-token" \
+      GIT_SIGNING_TOKEN_FILE="$work/signing-token" \
+      GIT_SIGNER_PROGRAM="$work/bin/fake-signer" \
       GITHUB_REPOSITORY=codewire/codewire GITHUB_SERVER_URL=https://forgejo.invalid \
       RUNNER_TEMP="$work" FAKE_CURL_CALLS="$work/curl-calls" FAKE_PIN_CALLS="$work/pin-calls" \
       NIX_RELEASE_PIN_TOOL="$work/bin/pin-tool.py" FAKE_PIN="$work/new-pin.json" \
@@ -138,9 +155,12 @@ jq -e '.head == "automation/nix-release-pin" and .base == "main"
   and (.body | startswith("| `x86_64-linux` | ... | exact match |"))
   and (.body | contains("release-pin bot opened this pull request"))' "$work/created-body.json" >/dev/null ||
   fail "the pull request is not the recomputation from the automation branch: $(cat "$work/created-body.json")"
-[[ "$(git -C "$origin" log -1 --format='%an <%ae>|%s' automation/nix-release-pin)" == \
-  'Codewire <hello@codewire.sh>|chore(nix): pin the flake to cw v0.4.25' ]] ||
-  fail 'the proposal commit is not the bot'\''s'
+[[ "$(git -C "$origin" log -1 --format='%an <%ae>|%cn <%ce>|%s' automation/nix-release-pin)" == \
+  'Noel Jackson <n@noeljackson.com>|Noel Jackson <n@noeljackson.com>|chore(nix): pin the flake to cw v0.4.25' ]] ||
+  fail 'the proposal commit is not authored and committed as Noel Jackson <n@noeljackson.com>'
+git -C "$origin" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$work/allowed_signers" \
+  verify-commit automation/nix-release-pin >/dev/null 2>&1 ||
+  fail 'the proposal commit does not carry a valid SSH signature'
 if grep -rqF "$TOKEN" "$work/curl-calls" "$work/propose.out" "$work/created-body.json" "$work/pin-calls"; then
   fail 'the token reached curl arguments, output or the request body'
 fi

@@ -27,9 +27,10 @@ readonly TOOL="$ROOT/scripts/ci/images/metal-worker-image-pin.py"
 readonly TAGS="$ROOT/scripts/ci/images/metal-worker-image-tag.sh"
 readonly VERIFIER="$ROOT/scripts/ci/images/verify-runtime-image-signatures.sh"
 readonly PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-runtime-signing.pub"
+readonly SIGNER="${GIT_SIGNER_PROGRAM:-$ROOT/scripts/ci/trust/openbao-ssh-git-signer}"
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
-readonly BOT_NAME='Codewire'
-readonly BOT_EMAIL='hello@codewire.sh'
+readonly BOT_NAME='Noel Jackson'
+readonly BOT_EMAIL='n@noeljackson.com'
 
 die() {
   printf '[propose-metal-worker-image-pin] ERROR: %s\n' "$*" >&2
@@ -51,6 +52,12 @@ say() {
 token_file="${WORKSPACE_PIN_BOT_TOKEN_FILE:?the workspace-pin bot token file is required}"
 [[ -f "$token_file" && ! -L "$token_file" && -O "$token_file" && "$(stat -c '%a' "$token_file")" == 600 ]] ||
   die 'the workspace-pin bot token must be a private regular file'
+signing_token_file="${GIT_SIGNING_TOKEN_FILE:?the git-signing token file is required}"
+[[ -f "$signing_token_file" && ! -L "$signing_token_file" && -O "$signing_token_file" && "$(stat -c '%a' "$signing_token_file")" == 600 ]] ||
+  die 'the git-signing token must be a private regular file'
+[[ -s "$signing_token_file" ]] || die 'the git-signing token file is empty'
+[[ -x "$SIGNER" ]] || die 'openbao-ssh-git-signer is missing or not executable'
+readonly openbao_addr="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 
 pin() { python3 -B "$TOOL" "$@"; }
 
@@ -134,9 +141,16 @@ pin render --digest "$digest"
 pin check
 [[ "$(git status --porcelain)" == " M $COMPONENT" ]] || die 'the proposal changed more than the pin'
 git add "$COMPONENT"
-GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
+OPENBAO_ADDR="$openbao_addr" \
+  OPENBAO_TOKEN_FILE="$signing_token_file" \
+  OPENBAO_GIT_SIGNER_DIRECT=1 \
+  GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
   GIT_COMMITTER_NAME="$BOT_NAME" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
-  git -c commit.gpgsign=false commit -q \
+  git -c gpg.format=ssh \
+    -c "gpg.ssh.program=${SIGNER}" \
+    -c 'user.signingkey=git-signing/keys/commit-signing' \
+    -c commit.gpgsign=true \
+    commit -S -q \
   -m "chore(metal-worker): pin the cw-metal-worker image signed from ${accepted:0:12}" \
   -m "Dev delivery signed ${digest} (main-CI verified) from ${accepted}, whose metal-worker inputs are main's (fingerprint ${fingerprint})."
 forge_git push -q --force origin "HEAD:refs/heads/${BRANCH}"

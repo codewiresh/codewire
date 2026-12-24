@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""OpenSSH PROTOCOL.sshsig Git signer backed by OpenBao Transit Ed25519.
+
+Implements Git's `gpg.ssh.program` interface for the non-exportable OpenBao
+Transit Ed25519 key (`git-signing/keys/commit-signing`):
+  - `-Y sign -n <git|gitea> -f <pubkey_or_id> [<buffer_file>]`
+  - `-Y verify` / `find-principals` / `match-principals` / `check-novalidate`
+    pass through directly to `ssh-keygen`.
+  - `--forgejo-challenge [TOKEN]`: signs a Forgejo SSH key verification token
+    with namespace `gitea` (`-n gitea`) and prints the PEM-armored signature.
+  - `--print-public-key`: prints the OpenSSH `ssh-ed25519` public key line.
+  - `--daemon`: serves signing requests over a mode-0600 Unix domain socket
+    (`$XDG_RUNTIME_DIR/codewire-git-sign.sock`) holding narrow OpenBao AppRole
+    credentials via systemd `LoadCredential`, so child shells and agent
+    sessions never read OpenBao credentials directly.
+
+Only the 64-byte SHA-512 digest of the Git commit/tag payload leaves the
+machine (wrapped in the deterministic PROTOCOL.sshsig signed-data envelope).
+Commit contents and private keys never traverse the network.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import socketserver
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_OPENBAO_ADDR = "https://openbao.example.invalid"
+DEFAULT_TRANSIT_MOUNT = "git-signing"
+DEFAULT_TRANSIT_KEY = "commit-signing"
+DEFAULT_APPROLE_MOUNT = "git-signing-workstation"
+ALLOWED_NAMESPACES = frozenset({"git", "gitea"})
+SSHSIG_MAGIC = b"SSHSIG"
+SSHSIG_VERSION = 1
+HASH_ALGORITHM = "sha512"
+PEM_BEGIN = "-----BEGIN SSH SIGNATURE-----"
+PEM_END = "-----END SSH SIGNATURE-----"
+PEM_LINE_WIDTH = 70
+MAX_SOCKET_REQUEST_BYTES = 8192
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+
+
+class SignerError(RuntimeError):
+    """Non-secret operational error from openbao-ssh-git-signer."""
+
+
+def ssh_string(data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + data
+
+
+def build_ed25519_pubkey_blob(raw_pubkey: bytes) -> bytes:
+    if len(raw_pubkey) != 32:
+        raise SignerError(f"expected 32-byte Ed25519 public key, got {len(raw_pubkey)}")
+    return ssh_string(b"ssh-ed25519") + ssh_string(raw_pubkey)
+
+
+def format_openssh_pubkey(raw_pubkey: bytes, comment: str = "git-signing/keys/commit-signing") -> str:
+    blob_b64 = base64.b64encode(build_ed25519_pubkey_blob(raw_pubkey)).decode("ascii")
+    return f"ssh-ed25519 {blob_b64} {comment}" if comment else f"ssh-ed25519 {blob_b64}"
+
+
+def parse_openssh_ed25519_pubkey_blob(text: str) -> bytes:
+    cleaned = text.strip()
+    if cleaned.startswith("key::"):
+        cleaned = cleaned[len("key::"):].strip()
+    parts = cleaned.split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        raise SignerError("expected ssh-ed25519 public key")
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError as exc:
+        raise SignerError("invalid base64 in ssh-ed25519 public key") from exc
+    if len(blob) < 4:
+        raise SignerError("truncated ssh-ed25519 public key blob")
+    key_type_len = struct.unpack(">I", blob[:4])[0]
+    key_type = blob[4:4 + key_type_len]
+    if key_type != b"ssh-ed25519":
+        raise SignerError("unexpected SSH public key algorithm")
+    rem = blob[4 + key_type_len:]
+    if len(rem) < 4:
+        raise SignerError("truncated ssh-ed25519 public key bytes")
+    key_len = struct.unpack(">I", rem[:4])[0]
+    if key_len != 32 or len(rem[4:]) != 32:
+        raise SignerError("unexpected Ed25519 public key length")
+    return blob
+
+
+def build_sshsig_signed_data(namespace: str, sha512_digest: bytes) -> bytes:
+    if namespace not in ALLOWED_NAMESPACES:
+        raise SignerError(f"unsupported SSHSIG namespace: {namespace!r}")
+    if len(sha512_digest) != 64:
+        raise SignerError(f"expected 64-byte SHA-512 digest, got {len(sha512_digest)}")
+    return (
+        SSHSIG_MAGIC
+        + ssh_string(namespace.encode("ascii"))
+        + ssh_string(b"")
+        + ssh_string(HASH_ALGORITHM.encode("ascii"))
+        + ssh_string(sha512_digest)
+    )
+
+
+def build_sshsig_armor(raw_pubkey: bytes, namespace: str, raw_signature: bytes) -> str:
+    if namespace not in ALLOWED_NAMESPACES:
+        raise SignerError(f"unsupported SSHSIG namespace: {namespace!r}")
+    if len(raw_signature) != 64:
+        raise SignerError(f"expected 64-byte Ed25519 signature, got {len(raw_signature)}")
+    pubkey_blob = build_ed25519_pubkey_blob(raw_pubkey)
+    sig_blob = ssh_string(b"ssh-ed25519") + ssh_string(raw_signature)
+    outer = (
+        SSHSIG_MAGIC
+        + struct.pack(">I", SSHSIG_VERSION)
+        + ssh_string(pubkey_blob)
+        + ssh_string(namespace.encode("ascii"))
+        + ssh_string(b"")
+        + ssh_string(HASH_ALGORITHM.encode("ascii"))
+        + ssh_string(sig_blob)
+    )
+    encoded = base64.b64encode(outer).decode("ascii")
+    lines = [
+        encoded[i:i + PEM_LINE_WIDTH]
+        for i in range(0, len(encoded), PEM_LINE_WIDTH)
+    ]
+    return "\n".join([PEM_BEGIN, *lines, PEM_END]) + "\n"
+
+
+def default_socket_path() -> Path | None:
+    override = os.environ.get("OPENBAO_GIT_SIGNER_SOCKET")
+    if override:
+        return Path(override)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "codewire-git-sign.sock"
+    return None
+
+
+def validate_openbao_addr(addr: str) -> str:
+    parsed = urllib.parse.urlparse(addr)
+    if parsed.scheme == "https":
+        if not parsed.netloc:
+            raise SignerError("OpenBao address is missing host")
+        return addr.rstrip("/")
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1", "localhost"):
+        return addr.rstrip("/")
+    raise SignerError(f"refusing non-TLS OpenBao address: {addr}")
+
+
+def read_secret_file(path: Path) -> str:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise SignerError(f"could not read credential file: {path}") from exc
+    if not value:
+        raise SignerError(f"empty credential file: {path}")
+    return value
+
+
+class OpenBaoTransitClient:
+    """Minimal stdlib OpenBao Transit Ed25519 client with token or AppRole auth."""
+
+    def __init__(
+        self,
+        addr: str,
+        transit_mount: str = DEFAULT_TRANSIT_MOUNT,
+        key_name: str = DEFAULT_TRANSIT_KEY,
+        *,
+        token: str | None = None,
+        token_file: Path | None = None,
+        approle_mount: str = DEFAULT_APPROLE_MOUNT,
+        role_id_file: Path | None = None,
+        secret_id_file: Path | None = None,
+        cacert: str | None = None,
+        timeout: float = 15.0,
+    ):
+        self.addr = validate_openbao_addr(addr)
+        self.transit_mount = transit_mount.strip("/")
+        self.key_name = key_name.strip("/")
+        self.approle_mount = approle_mount.strip("/")
+        self._static_token = token
+        self._token_file = token_file
+        self._role_id_file = role_id_file
+        self._secret_id_file = secret_id_file
+        self._timeout = timeout
+        self._ssl_ctx = self._build_ssl_context(cacert)
+        self._lock = threading.Lock()
+        self._cached_token: str | None = None
+        self._token_expires_at: float = 0.0
+        self._cached_pubkey: bytes | None = None
+
+    @staticmethod
+    def _build_ssl_context(cacert: str | None) -> ssl.SSLContext:
+        ctx = ssl.create_default_context()
+        if cacert:
+            ctx.load_verify_locations(cafile=cacert)
+        return ctx
+
+    def _http_json(self, method: str, path: str, body: dict | None = None, token: str | None = None) -> dict:
+        url = f"{self.addr}/v1/{path.lstrip('/')}"
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token is not None:
+            headers["X-Vault-Token"] = token
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout, context=self._ssl_ctx) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raise SignerError(f"OpenBao {method} /{path.lstrip('/')} failed with HTTP {exc.code}") from None
+        except urllib.error.URLError as exc:
+            raise SignerError(f"OpenBao request failed: {exc.reason}") from None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise SignerError("OpenBao returned malformed JSON") from exc
+
+    def _login_approle_locked(self) -> str:
+        assert self._role_id_file is not None and self._secret_id_file is not None
+        role_id = read_secret_file(self._role_id_file)
+        secret_id = read_secret_file(self._secret_id_file)
+        resp = self._http_json(
+            "POST",
+            f"auth/{self.approle_mount}/login",
+            {"role_id": role_id, "secret_id": secret_id},
+        )
+        auth = resp.get("auth") or {}
+        client_token = auth.get("client_token")
+        if not isinstance(client_token, str) or not client_token:
+            raise SignerError("OpenBao AppRole login returned no client_token")
+        lease_duration = int(auth.get("lease_duration") or 60)
+        self._cached_token = client_token
+        self._token_expires_at = time.monotonic() + max(15, lease_duration - 30)
+        return client_token
+
+    def _get_token(self, force_refresh: bool = False) -> str:
+        if self._token_file is not None:
+            return read_secret_file(self._token_file)
+        if self._static_token:
+            return self._static_token
+        if self._role_id_file is not None and self._secret_id_file is not None:
+            with self._lock:
+                if not force_refresh and self._cached_token and time.monotonic() < self._token_expires_at:
+                    return self._cached_token
+                return self._login_approle_locked()
+        raise SignerError("no OpenBao authentication configured (set BAO_TOKEN, OPENBAO_TOKEN_FILE, or AppRole credentials)")
+
+    def _request_with_auth(self, method: str, path: str, body: dict | None = None) -> dict:
+        token = self._get_token(force_refresh=False)
+        try:
+            return self._http_json(method, path, body=body, token=token)
+        except SignerError as exc:
+            if "HTTP 403" in str(exc) and self._role_id_file is not None and self._secret_id_file is not None:
+                token = self._get_token(force_refresh=True)
+                return self._http_json(method, path, body=body, token=token)
+            raise
+
+    def get_public_key(self) -> bytes:
+        with self._lock:
+            if self._cached_pubkey is not None:
+                return self._cached_pubkey
+        resp = self._request_with_auth("GET", f"{self.transit_mount}/keys/{self.key_name}")
+        data = resp.get("data") or {}
+        if data.get("type") != "ed25519":
+            raise SignerError(f"unexpected Transit key type: {data.get('type')!r}")
+        latest = str(data.get("latest_version") or "")
+        key_entry = (data.get("keys") or {}).get(latest) or {}
+        pub_b64 = key_entry.get("public_key")
+        if not isinstance(pub_b64, str) or not pub_b64:
+            raise SignerError("Transit key response missing public_key")
+        raw = base64.b64decode(pub_b64, validate=True)
+        if len(raw) != 32:
+            raise SignerError(f"expected 32-byte Ed25519 public key, got {len(raw)}")
+        with self._lock:
+            self._cached_pubkey = raw
+        return raw
+
+    def sign_digest(self, namespace: str, sha512_digest: bytes) -> tuple[bytes, str]:
+        signed_data = build_sshsig_signed_data(namespace, sha512_digest)
+        raw_pubkey = self.get_public_key()
+        resp = self._request_with_auth(
+            "POST",
+            f"{self.transit_mount}/sign/{self.key_name}",
+            {"input": base64.b64encode(signed_data).decode("ascii")},
+        )
+        sig_str = (resp.get("data") or {}).get("signature")
+        if not isinstance(sig_str, str) or not sig_str.startswith("vault:v"):
+            raise SignerError("Transit sign response missing signature")
+        parts = sig_str.split(":", 2)
+        if len(parts) != 3:
+            raise SignerError("malformed Transit signature envelope")
+        raw_sig = base64.b64decode(parts[2], validate=True)
+        armor = build_sshsig_armor(raw_pubkey, namespace, raw_sig)
+        return raw_pubkey, armor
+
+
+def build_direct_client_from_env(
+    role_id_file: Path | None = None,
+    secret_id_file: Path | None = None,
+) -> OpenBaoTransitClient:
+    addr = (
+        os.environ.get("OPENBAO_ADDR")
+        or os.environ.get("BAO_ADDR")
+        or os.environ.get("CODEWIRE_OPENBAO_ADDR")
+        or DEFAULT_OPENBAO_ADDR
+    )
+    mount = os.environ.get("OPENBAO_GIT_SIGNING_MOUNT") or DEFAULT_TRANSIT_MOUNT
+    key = os.environ.get("OPENBAO_GIT_SIGNING_KEY") or DEFAULT_TRANSIT_KEY
+    approle_mount = os.environ.get("OPENBAO_GIT_SIGNING_APPROLE_MOUNT") or DEFAULT_APPROLE_MOUNT
+    cacert = os.environ.get("OPENBAO_CACERT") or os.environ.get("BAO_CACERT") or None
+
+    token = os.environ.get("OPENBAO_TOKEN") or os.environ.get("BAO_TOKEN") or None
+    token_file_env = os.environ.get("OPENBAO_TOKEN_FILE")
+    token_file = Path(token_file_env) if token_file_env else None
+
+    if role_id_file is None and os.environ.get("OPENBAO_APPROLE_ROLE_ID_FILE"):
+        role_id_file = Path(os.environ["OPENBAO_APPROLE_ROLE_ID_FILE"])
+    if secret_id_file is None and os.environ.get("OPENBAO_APPROLE_SECRET_ID_FILE"):
+        secret_id_file = Path(os.environ["OPENBAO_APPROLE_SECRET_ID_FILE"])
+
+    creds_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if creds_dir and role_id_file is None and secret_id_file is None:
+        cand_role = Path(creds_dir) / "role-id"
+        cand_secret = Path(creds_dir) / "secret-id"
+        if cand_role.is_file() and cand_secret.is_file():
+            role_id_file = cand_role
+            secret_id_file = cand_secret
+
+    return OpenBaoTransitClient(
+        addr=addr,
+        transit_mount=mount,
+        key_name=key,
+        token=token,
+        token_file=token_file,
+        approle_mount=approle_mount,
+        role_id_file=role_id_file,
+        secret_id_file=secret_id_file,
+        cacert=cacert,
+    )
+
+
+def socket_rpc(sock_path: Path, request: dict, timeout: float = 15.0) -> dict:
+    payload = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        try:
+            conn.connect(str(sock_path))
+            conn.sendall(payload)
+            conn.shutdown(socket.SHUT_WR)
+            chunks = []
+            total = 0
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SOCKET_REQUEST_BYTES:
+                    raise SignerError("signer daemon response too large")
+                chunks.append(chunk)
+        except OSError as exc:
+            raise SignerError(f"signer daemon socket error ({sock_path}): {exc}") from None
+    try:
+        resp = json.loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise SignerError("signer daemon returned malformed JSON") from exc
+    if not resp.get("ok"):
+        raise SignerError(resp.get("error") or "signer daemon rejected request")
+    return resp
+
+
+def should_use_socket() -> Path | None:
+    if os.environ.get("OPENBAO_GIT_SIGNER_DIRECT") == "1":
+        return None
+    if os.environ.get("OPENBAO_TOKEN") or os.environ.get("BAO_TOKEN") or os.environ.get("OPENBAO_TOKEN_FILE"):
+        if not os.environ.get("OPENBAO_GIT_SIGNER_SOCKET"):
+            return None
+    sock_path = default_socket_path()
+    if sock_path is not None and sock_path.is_socket():
+        return sock_path
+    return None
+
+
+def verify_expected_key_matches(key_arg: str | None, actual_pubkey_openssh: str) -> None:
+    if not key_arg:
+        return
+    if key_arg.startswith("key::"):
+        expected_blob = parse_openssh_ed25519_pubkey_blob(key_arg)
+    else:
+        path = Path(key_arg)
+        if not path.is_file():
+            return
+        text = path.read_text(encoding="utf-8").strip()
+        if not text.startswith("ssh-ed25519 "):
+            return
+        expected_blob = parse_openssh_ed25519_pubkey_blob(text)
+    actual_blob = parse_openssh_ed25519_pubkey_blob(actual_pubkey_openssh)
+    if expected_blob != actual_blob:
+        raise SignerError("configured user.signingkey does not match OpenBao git-signing public key")
+
+
+def sign_payload(namespace: str, payload: bytes, key_arg: str | None = None) -> str:
+    if namespace not in ALLOWED_NAMESPACES:
+        raise SignerError(f"unsupported SSHSIG namespace: {namespace!r}")
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise SignerError("payload exceeds maximum signing size")
+    digest = hashlib.sha512(payload).digest()
+    sock_path = should_use_socket()
+    if sock_path is not None:
+        resp = socket_rpc(
+            sock_path,
+            {
+                "action": "sign",
+                "namespace": namespace,
+                "sha512_b64": base64.b64encode(digest).decode("ascii"),
+            },
+        )
+        pubkey_openssh = resp["public_key_openssh"]
+        verify_expected_key_matches(key_arg, pubkey_openssh)
+        return resp["signature"]
+    client = build_direct_client_from_env()
+    raw_pubkey, armor = client.sign_digest(namespace, digest)
+    verify_expected_key_matches(key_arg, format_openssh_pubkey(raw_pubkey))
+    return armor
+
+
+def get_public_key_openssh() -> str:
+    sock_path = should_use_socket()
+    if sock_path is not None:
+        return socket_rpc(sock_path, {"action": "public-key"})["public_key_openssh"]
+    client = build_direct_client_from_env()
+    return format_openssh_pubkey(client.get_public_key())
+
+
+def run_daemon(sock_path: Path, client: OpenBaoTransitClient) -> int:
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists() or sock_path.is_symlink():
+        if not sock_path.is_socket():
+            raise SignerError(f"refusing to remove non-socket path: {sock_path}")
+        sock_path.unlink()
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            raw = self.rfile.readline(MAX_SOCKET_REQUEST_BYTES + 1)
+            if not raw or len(raw) > MAX_SOCKET_REQUEST_BYTES:
+                self._reply({"ok": False, "error": "request empty or too large"})
+                return
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                if not isinstance(req, dict):
+                    raise SignerError("request must be a JSON object")
+                action = req.get("action")
+                if action == "public-key":
+                    raw_pub = client.get_public_key()
+                    self._reply({
+                        "ok": True,
+                        "public_key_openssh": format_openssh_pubkey(raw_pub),
+                        "public_key_b64": base64.b64encode(raw_pub).decode("ascii"),
+                    })
+                elif action == "sign":
+                    namespace = req.get("namespace")
+                    sha512_b64 = req.get("sha512_b64")
+                    if not isinstance(namespace, str) or not isinstance(sha512_b64, str):
+                        raise SignerError("missing namespace or sha512_b64")
+                    try:
+                        digest = base64.b64decode(sha512_b64, validate=True)
+                    except ValueError as exc:
+                        raise SignerError("invalid sha512_b64") from exc
+                    raw_pub, armor = client.sign_digest(namespace, digest)
+                    self._reply({
+                        "ok": True,
+                        "public_key_openssh": format_openssh_pubkey(raw_pub),
+                        "signature": armor,
+                    })
+                else:
+                    raise SignerError(f"unknown action: {action!r}")
+            except SignerError as exc:
+                self._reply({"ok": False, "error": str(exc)})
+            except Exception:
+                self._reply({"ok": False, "error": "internal signing error"})
+
+        def _reply(self, obj: dict) -> None:
+            self.wfile.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    old_umask = os.umask(0o177)
+    try:
+        server = Server(str(sock_path), Handler)
+        os.chmod(sock_path, 0o600)
+    finally:
+        os.umask(old_umask)
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        if sock_path.is_socket():
+            sock_path.unlink(missing_ok=True)
+    return 0
+
+
+def exec_ssh_keygen(argv: list[str]) -> None:
+    ssh_keygen = os.environ.get("OPENBAO_SSH_KEYGEN") or shutil.which("ssh-keygen") or "/usr/bin/ssh-keygen"
+    os.execv(ssh_keygen, [ssh_keygen, *argv])
+
+
+def handle_ssh_keygen_cli(argv: list[str]) -> int:
+    """Handle Git's `gpg.ssh.program` CLI (`ssh-keygen -Y ...`)."""
+    y_op = None
+    namespace = None
+    key_arg = None
+    positionals: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            positionals.extend(argv[i + 1:])
+            break
+        if arg == "-Y" and i + 1 < len(argv):
+            y_op = argv[i + 1]
+            i += 2
+        elif arg == "-n" and i + 1 < len(argv):
+            namespace = argv[i + 1]
+            i += 2
+        elif arg == "-f" and i + 1 < len(argv):
+            key_arg = argv[i + 1]
+            i += 2
+        elif arg == "-O" and i + 1 < len(argv):
+            i += 2
+        elif arg in ("-q", "-U"):
+            i += 1
+        elif arg.startswith("-"):
+            if y_op != "sign":
+                exec_ssh_keygen(argv)
+            raise SignerError(f"unsupported ssh-keygen signing option: {arg}")
+        else:
+            positionals.append(arg)
+            i += 1
+
+    if y_op != "sign":
+        exec_ssh_keygen(argv)
+
+    if not namespace:
+        raise SignerError("missing -n <namespace>")
+
+    if not positionals:
+        payload = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
+        armor = sign_payload(namespace, payload, key_arg=key_arg)
+        sys.stdout.write(armor)
+        return 0
+
+    for file_arg in positionals:
+        path = Path(file_arg)
+        payload = path.read_bytes()
+        armor = sign_payload(namespace, payload, key_arg=key_arg)
+        sig_path = Path(f"{file_arg}.sig")
+        sig_path.write_text(armor, encoding="ascii")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "usage:\n"
+            "  openbao-ssh-git-signer -Y sign -n git|gitea -f <key> [<file>]\n"
+            "  openbao-ssh-git-signer -Y verify ... (pass-through to ssh-keygen)\n"
+            "  openbao-ssh-git-signer --forgejo-challenge [TOKEN]\n"
+            "  openbao-ssh-git-signer --print-public-key\n"
+            "  openbao-ssh-git-signer --daemon [--socket PATH] [--role-id-file PATH] [--secret-id-file PATH]\n"
+        )
+        return 0
+
+    try:
+        if args[0] == "--print-public-key":
+            sys.stdout.write(get_public_key_openssh() + "\n")
+            return 0
+
+        if args[0] == "--forgejo-challenge":
+            if len(args) > 2:
+                raise SignerError("--forgejo-challenge accepts at most one token argument")
+            if len(args) == 2:
+                payload = args[1].encode("utf-8")
+            else:
+                payload = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
+            armor = sign_payload("gitea", payload)
+            sys.stdout.write(armor)
+            return 0
+
+        if args[0] == "--daemon":
+            sock_path = default_socket_path()
+            role_id_file = None
+            secret_id_file = None
+            i = 1
+            while i < len(args):
+                if args[i] == "--socket" and i + 1 < len(args):
+                    sock_path = Path(args[i + 1])
+                    i += 2
+                elif args[i] == "--role-id-file" and i + 1 < len(args):
+                    role_id_file = Path(args[i + 1])
+                    i += 2
+                elif args[i] == "--secret-id-file" and i + 1 < len(args):
+                    secret_id_file = Path(args[i + 1])
+                    i += 2
+                else:
+                    raise SignerError(f"unknown --daemon option: {args[i]}")
+            if sock_path is None:
+                raise SignerError("missing --socket and XDG_RUNTIME_DIR is unset")
+            client = build_direct_client_from_env(role_id_file=role_id_file, secret_id_file=secret_id_file)
+            return run_daemon(sock_path, client)
+
+        return handle_ssh_keygen_cli(args)
+    except SignerError as exc:
+        sys.stderr.write(f"openbao-ssh-git-signer: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

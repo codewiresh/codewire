@@ -22,17 +22,30 @@ fn unused_heredoc_delimiter(prefix: &str, content: &str) -> String {
     unreachable!("one more delimiter candidate exists than occupied lines")
 }
 
+/// Resolves the first projected SSH public key from `SSH_AUTH_SOCK` when no
+/// explicit `user.signingkey` is set.
+const SSH_SIGNING_DEFAULT_KEY_COMMAND: &str =
+    "sh -c 'ssh-add -L 2>/dev/null | sed -n 1s/^/key::/p'";
+
 /// Set the global Git author in one workspace exec: the email, then the name
-/// only if the email succeeded. Both values travel as positional arguments,
-/// never as shell source.
+/// only if the email succeeded, and SSH commit signing when the hosted SSH
+/// credential bridge socket is projected. Values travel as positional
+/// arguments, never as shell source.
 pub fn build_git_identity_command(email: &str, name: &str) -> Vec<String> {
+    build_git_identity_command_for(email, name, codewire_access::SSH_PLATFORM_AUTH_SOCK)
+}
+
+fn build_git_identity_command_for(email: &str, name: &str, ssh_sock: &str) -> Vec<String> {
     vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
-        r#"git config --global user.email "$1" && git config --global user.name "$2""#.to_string(),
+        r#"git config --global user.email "$1" && git config --global user.name "$2" && { [ "${SSH_AUTH_SOCK:-}" != "$4" ] || [ ! -S "$4" ] || { git config --global gpg.format ssh && git config --global gpg.ssh.defaultKeyCommand "$3" && git config --global commit.gpgsign true; }; }"#
+            .to_string(),
         "codewire-git-identity".to_string(),
         email.to_string(),
         name.to_string(),
+        SSH_SIGNING_DEFAULT_KEY_COMMAND.to_string(),
+        ssh_sock.to_string(),
     ]
 }
 
@@ -84,6 +97,8 @@ fn configure_environment_command_for(
             "  exit \"$cw_status\"\n",
             "fi\n",
             "git config --global user.email \"$1\" && git config --global user.name \"$2\" ",
+            "&& {{ [ \"${{SSH_AUTH_SOCK:-}}\" != \"$4\" ] || [ ! -S \"$4\" ] || ",
+            "{{ git config --global gpg.format ssh && git config --global gpg.ssh.defaultKeyCommand \"$3\" && git config --global commit.gpgsign true; }}; }} ",
             "|| exit {git_failed}\n",
         ),
         defaults = defaults,
@@ -96,6 +111,8 @@ fn configure_environment_command_for(
         "codewire-configure-environment".to_string(),
         email.to_string(),
         name.to_string(),
+        SSH_SIGNING_DEFAULT_KEY_COMMAND.to_string(),
+        codewire_access::SSH_PLATFORM_AUTH_SOCK.to_string(),
     ]
 }
 
@@ -378,6 +395,54 @@ mod tests {
             [
                 format!("[config][--global][user.email][{email}]"),
                 format!("[config][--global][user.name][{name}]"),
+            ]
+        );
+    }
+
+    #[test]
+    fn git_identity_enables_ssh_signing_when_projected_socket_exists() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let sock = root.path().join("ssh-agent.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let git = root.path().join("git");
+        fs::write(
+            &git,
+            "#!/bin/sh\nprintf '[%s]' \"$@\" >> \"$GIT_LOG\"\nprintf '\\n' >> \"$GIT_LOG\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = root.path().join("calls");
+        let sock_str = sock.to_str().unwrap();
+        let command = build_git_identity_command_for("dev@example.test", "Dev", sock_str);
+        let status = Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .env("HOME", root.path())
+            .env("SSH_AUTH_SOCK", sock_str)
+            .env("GIT_LOG", &log)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "[config][--global][user.email][dev@example.test]".to_string(),
+                "[config][--global][user.name][Dev]".to_string(),
+                "[config][--global][gpg.format][ssh]".to_string(),
+                format!(
+                    "[config][--global][gpg.ssh.defaultKeyCommand][{SSH_SIGNING_DEFAULT_KEY_COMMAND}]"
+                ),
+                "[config][--global][commit.gpgsign][true]".to_string(),
             ]
         );
     }
