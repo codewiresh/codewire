@@ -42,6 +42,14 @@ pub const ORCHESTRATION_INTERNAL_TLS_PORT: u16 = 8088;
 pub const WORKSPACE_BINDING_TOKEN_AUDIENCE: &str = "codewire.internal.workspace-binding.v1";
 pub const WORKSPACE_BINDING_TOKEN_MOUNT_PATH: &str = "/var/run/secrets/codewire/workspace-binding";
 pub const WORKSPACE_BINDING_TOKEN_PATH: &str = "/var/run/secrets/codewire/workspace-binding/token";
+/// Host-only projected-token purpose for `cw __pod-runtime` calling
+/// `WorkspaceBindingService.IssueSandboxApiToken` on `:8087` (#8587). Never
+/// forwarded into the guest VM so a compromised guest holding the
+/// workspace-binding token cannot mint raw `cwsb_` tokens directly.
+pub const SANDBOX_API_PROXY_TOKEN_AUDIENCE: &str = "codewire.internal.sandbox-api-proxy.v1";
+pub const SANDBOX_API_PROXY_TOKEN_MOUNT_PATH: &str = "/var/run/secrets/codewire/sandbox-api-proxy";
+pub const SANDBOX_API_PROXY_TOKEN_PATH: &str = "/var/run/secrets/codewire/sandbox-api-proxy/token";
+pub const SANDBOX_API_PROXY_TOKEN_EXPIRATION_SECONDS: i64 = 600;
 /// Read-only mount where a confidential SEV-SNP guest's PID 1 places the
 /// Trustee EAR attestation receipt and sanitized hardware report metadata for
 /// `cw __hosted-daemon` to submit once to `WorkspaceBindingService` (#76, #2321).

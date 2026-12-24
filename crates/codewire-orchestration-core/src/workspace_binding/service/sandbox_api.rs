@@ -1,8 +1,11 @@
-//! `IssueSandboxApiToken` (#6978, `docs/dev/SANDBOX-API-AUTH.md`).
+//! `IssueSandboxApiToken` (#6978, #8587, `docs/dev/SANDBOX-API-AUTH.md`).
 //!
 //! Mints a short-lived `cwsb_` HMAC-signed sandbox API token for the bound
-//! Pod's environment, attested by Kubernetes `TokenReview` + live Pod IP
-//! matching on orchestration's internal workspace-binding listener (`8087`).
+//! Pod's environment, attested strictly by the host-only Sandbox API proxy
+//! credential (`codewire.internal.sandbox-api-proxy.v1` on Kubernetes, or
+//! `cwmv2.sandbox-api.<vm_id>.<secret>` on Metal V2) + live Pod/VM IP matching
+//! on orchestration's internal workspace-binding listener (`8087`).
+//! Guest-mounted workspace-binding tokens are refused.
 
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +28,7 @@ impl WorkspaceBindingState {
         if !self.sandbox_api_auth_enabled {
             return Err(BindError::FailedPrecondition);
         }
-        let bound = self.bound_live(headers, peer).await?;
+        let bound = self.bound_sandbox_api_proxy(headers, peer).await?;
         super::still_valid(&bound.caller.identity)?;
 
         let subject = self

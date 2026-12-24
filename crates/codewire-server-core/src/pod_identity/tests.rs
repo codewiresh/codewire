@@ -9,10 +9,11 @@ use tokio::sync::Notify;
 
 use super::*;
 
-const PURPOSES: [PodIdentityPurpose; 7] = [
+const PURPOSES: [PodIdentityPurpose; 8] = [
     PodIdentityPurpose::CredentialRelay,
     PodIdentityPurpose::CredentialWorkspace,
     PodIdentityPurpose::WorkspaceBinding,
+    PodIdentityPurpose::SandboxApiProxy,
     PodIdentityPurpose::Egress,
     PodIdentityPurpose::EgressNode,
     PodIdentityPurpose::CredentialService,

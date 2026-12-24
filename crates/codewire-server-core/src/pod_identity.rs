@@ -20,7 +20,7 @@ use codewire_daemon_proto::{
     CREDENTIAL_RELAY_TOKEN_AUDIENCE, CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
     CREDENTIAL_SERVICE_TOKEN_AUDIENCE, CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE,
     EGRESS_NODE_SERVICE_ACCOUNT, EGRESS_NODE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE,
-    SANDBOX_SERVICE_ACCOUNT, WORKSPACE_BINDING_TOKEN_AUDIENCE,
+    SANDBOX_API_PROXY_TOKEN_AUDIENCE, SANDBOX_SERVICE_ACCOUNT, WORKSPACE_BINDING_TOKEN_AUDIENCE,
 };
 use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenReviewStatus};
 use kube::api::PostParams;
@@ -49,6 +49,10 @@ pub enum PodIdentityPurpose {
     CredentialRelay,
     CredentialWorkspace,
     WorkspaceBinding,
+    /// Host-side `pod-runtime` / `cw-metal-worker` Sandbox API proxy minting
+    /// short-lived `cwsb_` tokens via `IssueSandboxApiToken` (#8587). Never
+    /// mounted inside the guest VM.
+    SandboxApiProxy,
     /// A broker-mode workspace Pod's egress stream, forwarded by cw-egress
     /// (#4000).
     Egress,
@@ -71,6 +75,7 @@ impl PodIdentityPurpose {
             Self::CredentialRelay => CREDENTIAL_RELAY_TOKEN_AUDIENCE,
             Self::CredentialWorkspace => CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE,
             Self::WorkspaceBinding => WORKSPACE_BINDING_TOKEN_AUDIENCE,
+            Self::SandboxApiProxy => SANDBOX_API_PROXY_TOKEN_AUDIENCE,
             Self::Egress => EGRESS_TOKEN_AUDIENCE,
             Self::EgressNode => EGRESS_NODE_TOKEN_AUDIENCE,
             Self::CredentialService => CREDENTIAL_SERVICE_TOKEN_AUDIENCE,
@@ -84,9 +89,10 @@ impl PodIdentityPurpose {
         // additionally required by the runtime authority. The relay is
         // orchestration itself, under its own account.
         match self {
-            Self::CredentialWorkspace | Self::WorkspaceBinding | Self::Egress => {
-                SANDBOX_SERVICE_ACCOUNT
-            }
+            Self::CredentialWorkspace
+            | Self::WorkspaceBinding
+            | Self::SandboxApiProxy
+            | Self::Egress => SANDBOX_SERVICE_ACCOUNT,
             Self::CredentialRelay => CREDENTIAL_RELAY_SERVICE_ACCOUNT,
             Self::EgressNode => EGRESS_NODE_SERVICE_ACCOUNT,
             Self::CredentialService => CREDENTIAL_SERVICE_SERVICE_ACCOUNT,

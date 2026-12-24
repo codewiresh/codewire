@@ -62,6 +62,7 @@ fn sample_create_req(idx: u32) -> CreateVmRequest {
         },
         daemon_token: format!("daemon-secret-{idx}"),
         egress_token: format!("egress-secret-{idx}"),
+        sandbox_api_token: None,
         image_digest: Some("sha256:deadbeef".into()),
         image_ref: None,
         virtual_ip: None,

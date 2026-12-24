@@ -153,6 +153,7 @@ fn a_standard_workspace_mounts_only_its_claim_its_image_disk_its_tokens_and_root
             "codewire-run",
             "image-disk",
             "orchestration-internal-roots",
+            "sandbox-api-proxy-identity",
             "tmp",
             "workspace-binding-identity",
             "workspace-egress-identity",

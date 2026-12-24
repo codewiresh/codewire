@@ -124,6 +124,7 @@ fn format_metal_v2_token(kind: AttestTokenKind, vm_id: &str) -> String {
     let kind_label = match kind {
         AttestTokenKind::Daemon => "daemon",
         AttestTokenKind::Egress => "egress",
+        AttestTokenKind::SandboxApiProxy => "sandbox-api",
     };
     format!(
         "{METAL_V2_TOKEN_PREFIX}{kind_label}.{vm_id}.{}",
@@ -141,6 +142,7 @@ fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
     let kind = match kind_str {
         "daemon" => AttestTokenKind::Daemon,
         "egress" => AttestTokenKind::Egress,
+        "sandbox-api" => AttestTokenKind::SandboxApiProxy,
         _ => return None,
     };
     Some((kind, vm_id))
@@ -763,6 +765,9 @@ impl RuntimeClaims for MetalDriver {
             .context("allocate stable tenant-scoped virtual IP")?;
         let daemon_token = format_metal_v2_token(AttestTokenKind::Daemon, &vm_id);
         let egress_token = format_metal_v2_token(AttestTokenKind::Egress, &vm_id);
+        let sandbox_api_token = confidential_spec
+            .is_none()
+            .then(|| format_metal_v2_token(AttestTokenKind::SandboxApiProxy, &vm_id));
         let inline_binding = if confidential_spec.is_some() {
             None
         } else {
@@ -813,6 +818,7 @@ impl RuntimeClaims for MetalDriver {
             launch_mode,
             daemon_token,
             egress_token,
+            sandbox_api_token,
             image_digest: None,
             image_ref: if confidential_spec.is_some() {
                 None
@@ -1606,6 +1612,29 @@ impl RuntimeAttestation for MetalDriver {
             resp.record.vm_id,
             pod_uid,
             PodIdentityPurpose::WorkspaceBinding,
+        ))
+    }
+
+    async fn review_sandbox_api_proxy_credential(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError> {
+        let Some(token) = metal_v2_bearer_token(headers) else {
+            return Err(PodIdentityError::Unauthenticated);
+        };
+        let Some((AttestTokenKind::SandboxApiProxy, vm_id)) = parse_metal_v2_token(token) else {
+            return Err(PodIdentityError::Unauthenticated);
+        };
+        let resp = self
+            .attest_vm_token_with_kind(vm_id, token, AttestTokenKind::SandboxApiProxy)
+            .await
+            .map_err(|_| PodIdentityError::Unauthenticated)?;
+        let pod_uid = resp.record.pod_uid().to_owned();
+        Ok(VerifiedPodIdentity::from_attested_metal_vm(
+            RUNTIME_PROFILE_METAL_V2.to_owned(),
+            resp.record.vm_id,
+            pod_uid,
+            PodIdentityPurpose::SandboxApiProxy,
         ))
     }
 

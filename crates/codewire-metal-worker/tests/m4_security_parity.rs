@@ -140,6 +140,7 @@ fn sample_create_request(vm_id: &str, org_id: &str, vip: Ipv4Addr) -> CreateVmRe
         launch_mode: LaunchMode::ColdBoot,
         daemon_token: format!("daemon-token-{vm_id}"),
         egress_token: format!("egress-token-{vm_id}"),
+        sandbox_api_token: None,
         image_digest: Some("sha256:abcdef0123456789".into()),
         image_ref: None,
         virtual_ip: Some(vip),

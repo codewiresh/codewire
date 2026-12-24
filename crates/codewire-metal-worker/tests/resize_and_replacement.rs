@@ -64,6 +64,7 @@ fn create_req(vm_id: &str, vcpus: u32, memory_mib: u32, disk_gib: u32) -> Create
         launch_mode: LaunchMode::ColdBoot,
         daemon_token: "cwmv2.daemon.test.secret1".into(),
         egress_token: "cwmv2.egress.test.secret2".into(),
+        sandbox_api_token: None,
         image_digest: None,
         image_ref: None,
         virtual_ip: None,

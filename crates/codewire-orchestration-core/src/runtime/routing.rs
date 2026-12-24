@@ -835,6 +835,24 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         }
     }
 
+    async fn review_sandbox_api_proxy_credential(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        if metal_v2_bearer_token(headers).is_some() {
+            self.metal
+                .review_sandbox_api_proxy_credential(headers)
+                .await
+        } else {
+            self.primary
+                .review_sandbox_api_proxy_credential(headers)
+                .await
+        }
+    }
+
     async fn attested_member(
         &self,
         identity: &codewire_server_core::pod_identity::VerifiedPodIdentity,

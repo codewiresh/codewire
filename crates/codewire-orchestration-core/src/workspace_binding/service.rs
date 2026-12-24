@@ -27,7 +27,8 @@ use codewire_proto::codewire::internal::v1::{
 use codewire_server_core::bounded_http1::PeerAddr;
 use codewire_server_core::peer_token::{self, PEER_TOKEN_LIFETIME_SECS};
 use codewire_server_core::pod_identity::{
-    PodIdentityError, VerifiedPodIdentity, bearer_token, pre_review_bearer_filter,
+    PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity, bearer_token,
+    pre_review_bearer_filter,
 };
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use tokio::time::Instant;
@@ -188,6 +189,14 @@ pub struct WorkspaceBindingState {
 pub(crate) struct BindHostKey<'a> {
     pub public_key: &'a str,
     pub self_check: Option<&'a [self_check::Probe<'a>]>,
+}
+
+/// Selects whether an RPC accepts the guest-mounted workspace-binding token or
+/// requires the host-only Sandbox API proxy credential (#8587).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingAuthMode {
+    WorkspaceBinding,
+    SandboxApiProxy,
 }
 
 /// A caller authenticated as a live workspace Pod, calling from that Pod's
@@ -417,7 +426,14 @@ impl WorkspaceBindingState {
         if !self.limits.allow_peer(peer) {
             return Err(BindError::ResourceExhausted);
         }
-        self.authenticate_peer(headers, peer, false, true).await
+        self.authenticate_peer(
+            headers,
+            peer,
+            false,
+            true,
+            BindingAuthMode::WorkspaceBinding,
+        )
+        .await
     }
 
     /// Authenticates `headers` from an already rate-checked `peer`. When
@@ -428,16 +444,20 @@ impl WorkspaceBindingState {
         peer: IpAddr,
         live: bool,
         take_pod_slot: bool,
+        auth_mode: BindingAuthMode,
     ) -> Result<Caller, BindError> {
         let raw_token = bearer_token(headers).map_err(identity_error)?;
         let (identity, attested_confidential) = if raw_token
             .starts_with(codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX)
         {
+            if auth_mode == BindingAuthMode::SandboxApiProxy {
+                return Err(BindError::Unauthenticated);
+            }
             let identity = self.verify_attested_confidential(&raw_token).await?;
             (identity, true)
         } else {
             // §4.1: reject garbage before spending a TokenReview slot.
-            // `metal-v2` VMs present scoped `cwmv2.daemon.<vm_id>.<secret>`
+            // `metal-v2` VMs present scoped `cwmv2.<kind>.<vm_id>.<secret>`
             // tokens attested directly against `cw-metal-worker`, not K8s JWSs.
             let is_metal_token = crate::runtime::metal::is_metal_v2_token(&raw_token)
                 && self.runtime().is_ok_and(|r| r.has_metal_driver());
@@ -451,12 +471,19 @@ impl WorkspaceBindingState {
                     .review_slot()
                     .await
                     .ok_or(BindError::Unavailable)?;
-                if live {
-                    self.review_live(headers).await?
-                } else {
-                    self.review(headers).await?
+                match auth_mode {
+                    BindingAuthMode::SandboxApiProxy => {
+                        self.review_sandbox_api_proxy(headers).await?
+                    }
+                    BindingAuthMode::WorkspaceBinding if live => self.review_live(headers).await?,
+                    BindingAuthMode::WorkspaceBinding => self.review(headers).await?,
                 }
             };
+            if auth_mode == BindingAuthMode::SandboxApiProxy
+                && identity.purpose() != PodIdentityPurpose::SandboxApiProxy
+            {
+                return Err(BindError::PermissionDenied);
+            }
             (identity, false)
         };
 
@@ -520,6 +547,18 @@ impl WorkspaceBindingState {
         metrics::observe_token_review();
         self.runtime()?
             .review_member_credential_live(headers)
+            .await
+            .map_err(identity_error)
+    }
+
+    /// Live review of the host-only Sandbox API proxy credential (#8587).
+    async fn review_sandbox_api_proxy(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<VerifiedPodIdentity, BindError> {
+        metrics::observe_token_review();
+        self.runtime()?
+            .review_sandbox_api_proxy_credential(headers)
             .await
             .map_err(identity_error)
     }
@@ -733,7 +772,27 @@ impl WorkspaceBindingState {
         if !self.limits.allow_peer(peer) {
             return Err(BindError::ResourceExhausted);
         }
-        let caller = self.authenticate_peer(headers, peer, true, true).await?;
+        let caller = self
+            .authenticate_peer(headers, peer, true, true, BindingAuthMode::WorkspaceBinding)
+            .await?;
+        self.bound_caller(caller).await
+    }
+
+    /// An already-bound caller authenticated strictly via the host-only Sandbox
+    /// API proxy credential (never the guest-mounted workspace-binding token;
+    /// #8587).
+    async fn bound_sandbox_api_proxy(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Result<BoundCaller, BindError> {
+        let peer = peer.ok_or(BindError::Unavailable)?;
+        if !self.limits.allow_peer(peer) {
+            return Err(BindError::ResourceExhausted);
+        }
+        let caller = self
+            .authenticate_peer(headers, peer, true, true, BindingAuthMode::SandboxApiProxy)
+            .await?;
         self.bound_caller(caller).await
     }
 

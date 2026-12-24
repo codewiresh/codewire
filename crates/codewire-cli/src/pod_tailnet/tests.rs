@@ -184,10 +184,13 @@ fn temp_hosted_paths(dir: &std::path::Path, pki: &SyntheticPki) -> HostedPaths {
     std::fs::copy(&pki.roots, roots_dir.join("ca.crt")).unwrap();
     let token_path = dir.join("token");
     std::fs::write(&token_path, SYNTHETIC_PROJECTED_TOKEN).unwrap();
+    let api_proxy_token_path = dir.join("sandbox-api-proxy-token");
+    std::fs::write(&api_proxy_token_path, SYNTHETIC_PROJECTED_TOKEN).unwrap();
     HostedPaths {
         binding_tls_roots: roots_dir,
         coordinator_extra_roots: dir.join("coordinator-extra-roots"),
         binding_token: token_path,
+        sandbox_api_proxy_token: api_proxy_token_path,
         credential_token: dir.join("absent-credential-token"),
         egress_token: dir.join("absent-egress-token"),
     }
@@ -215,7 +218,8 @@ async fn binding_client_from_hosted_paths_reads_ca_crt_inside_roots_directory() 
     assert!(hosted_paths.binding_tls_roots.is_dir());
     assert!(hosted_paths.binding_tls_roots.join("ca.crt").is_file());
 
-    let client = build_binding_client(&url, &hosted_paths, None).unwrap();
+    let client =
+        build_binding_client(&url, &hosted_paths, &hosted_paths.binding_token, None).unwrap();
     let (env_id, grant) = client
         .fetch_bound_access(SYNTHETIC_POD_UID)
         .await
@@ -244,7 +248,9 @@ async fn wait_for_bound_access_makes_zero_rpcs_before_notify_and_fetches_immedia
 
     let dir = tempfile::tempdir().unwrap();
     let hosted_paths = temp_hosted_paths(dir.path(), &pki);
-    let client = Arc::new(build_binding_client(&url, &hosted_paths, None).unwrap());
+    let client = Arc::new(
+        build_binding_client(&url, &hosted_paths, &hosted_paths.binding_token, None).unwrap(),
+    );
 
     let bound_notify = Arc::new(Notify::new());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);

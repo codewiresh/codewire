@@ -356,6 +356,11 @@
                 "mountPath": "/run/codewire-orchestration-internal-roots",
                 "name": "orchestration-internal-roots",
                 "readOnly": true
+              },
+              {
+                "mountPath": "/var/run/secrets/codewire/sandbox-api-proxy",
+                "name": "sandbox-api-proxy-identity",
+                "readOnly": true
               }
             ]
           }
@@ -463,6 +468,21 @@
               "name": "codewire-orchestration-internal-roots"
             },
             "name": "orchestration-internal-roots"
+          },
+          {
+            "name": "sandbox-api-proxy-identity",
+            "projected": {
+              "defaultMode": 288,
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "codewire.internal.sandbox-api-proxy.v1",
+                    "expirationSeconds": 600,
+                    "path": "token"
+                  }
+                }
+              ]
+            }
           }
         ]
       }

@@ -875,8 +875,7 @@ pub trait RuntimeAttestation: Send + Sync {
     >;
 
     /// Always performs a live `TokenReview` bypassing the short-TTL cache
-    /// (used by credential-minting RPCs such as `IssueIdentityToken` and
-    /// `IssueSandboxApiToken`).
+    /// (used by credential-minting RPCs such as `IssueIdentityToken`).
     async fn review_member_credential_live(
         &self,
         headers: &axum::http::HeaderMap,
@@ -885,6 +884,21 @@ pub trait RuntimeAttestation: Send + Sync {
         codewire_server_core::pod_identity::PodIdentityError,
     > {
         self.review_member_credential(headers).await
+    }
+
+    /// Always performs a live review of the host-only Sandbox API proxy
+    /// credential (`codewire.internal.sandbox-api-proxy.v1` on Kubernetes, or
+    /// `cwmv2.sandbox-api.<vm_id>.<secret>` on Metal V2) for
+    /// `WorkspaceBindingService.IssueSandboxApiToken` (#8587). Rejects
+    /// guest-mounted workspace-binding tokens.
+    async fn review_sandbox_api_proxy_credential(
+        &self,
+        _headers: &axum::http::HeaderMap,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        Err(codewire_server_core::pod_identity::PodIdentityError::Unauthenticated)
     }
 
     /// The incarnation the reviewed identity names, read by its namespace and

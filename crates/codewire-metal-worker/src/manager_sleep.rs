@@ -357,6 +357,7 @@ mod tests {
             launch_mode: crate::types::LaunchMode::ColdBoot,
             daemon_token: "daemon-tok-direct-sleep".into(),
             egress_token: "egress-tok-direct-sleep".into(),
+            sandbox_api_token: None,
             image_digest: None,
             image_ref: None,
             virtual_ip: None,

@@ -71,6 +71,8 @@ pub struct KubernetesDriver {
     network_policy_flight: Arc<network_policy_flight::NetworkPolicyFlight>,
     /// TokenReview at the workspace-binding audience, and nothing else.
     binding_reviewer: KubernetesPodIdentityVerifier,
+    /// TokenReview at the host-only Sandbox API proxy audience (#8587).
+    sandbox_api_proxy_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of cw-egress calling `EgressService` (#4000).
     egress_node_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of a guest's forwarded egress token (#4000).
@@ -95,6 +97,7 @@ impl KubernetesDriver {
         Self {
             rendering: Arc::new(rendering),
             binding_reviewer: reviewer(PodIdentityPurpose::WorkspaceBinding),
+            sandbox_api_proxy_reviewer: reviewer(PodIdentityPurpose::SandboxApiProxy),
             egress_node_reviewer: reviewer(PodIdentityPurpose::EgressNode),
             egress_guest_reviewer: reviewer(PodIdentityPurpose::Egress),
             credential_service_reviewer: reviewer(PodIdentityPurpose::CredentialService),
@@ -266,6 +269,13 @@ impl RuntimeAttestation for KubernetesDriver {
         headers: &axum::http::HeaderMap,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
         self.binding_reviewer.authenticate(headers).await
+    }
+
+    async fn review_sandbox_api_proxy_credential(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError> {
+        self.sandbox_api_proxy_reviewer.authenticate(headers).await
     }
 
     async fn attested_member(

@@ -847,6 +847,14 @@ impl MetalVmManager {
         record.phase = VmPhase::Running;
         record.restore_generation = None;
 
+        let api_proxy = self.spawn_vm_api_proxy(
+            &vm_id,
+            &vm_state_dir,
+            &uid_slot,
+            &credentials,
+            confidential.is_some(),
+        );
+
         let baseline_cpu_quota_us = cgroup.cpu_quota_us;
         let managed = ManagedVm {
             record: record.clone(),
@@ -868,6 +876,7 @@ impl MetalVmManager {
             dedicated_cpu,
             confidential,
             direct_sleep: crate::manager_sleep::DirectSleepTracker::default(),
+            api_proxy,
         };
 
         {
@@ -1094,6 +1103,7 @@ mod tests {
             launch_mode,
             daemon_token: "tok-daemon".into(),
             egress_token: "tok-egress".into(),
+            sandbox_api_token: None,
             image_digest: None,
             image_ref: None,
             virtual_ip: Some(Ipv4Addr::new(100, 96, 0, 10)),

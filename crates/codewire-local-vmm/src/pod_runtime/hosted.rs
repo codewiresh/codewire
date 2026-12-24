@@ -50,6 +50,9 @@ pub struct HostedPaths {
     pub binding_tls_roots: PathBuf,
     pub coordinator_extra_roots: PathBuf,
     pub binding_token: PathBuf,
+    /// Host-only projected token for `IssueSandboxApiToken` (#8587). Never
+    /// sent into the guest VM.
+    pub sandbox_api_proxy_token: PathBuf,
     pub credential_token: PathBuf,
     /// The Pod's `cw-egress` token, read in broker mode only.
     pub egress_token: PathBuf,
@@ -63,6 +66,7 @@ impl Default for HostedPaths {
                 .into(),
             binding_token: Path::new(codewire_daemon_proto::WORKSPACE_BINDING_TOKEN_MOUNT_PATH)
                 .join("token"),
+            sandbox_api_proxy_token: codewire_daemon_proto::SANDBOX_API_PROXY_TOKEN_PATH.into(),
             credential_token: codewire_access::CODEX_PLATFORM_TOKEN_FILE.into(),
             egress_token: codewire_daemon_proto::EGRESS_TOKEN_PATH.into(),
         }
@@ -868,6 +872,7 @@ mod tests {
             binding_tls_roots: roots,
             coordinator_extra_roots: directory.path().join("absent"),
             binding_token: token,
+            sandbox_api_proxy_token: directory.path().join("absent-api-proxy-token"),
             credential_token: directory.path().join("absent-token"),
             egress_token: directory.path().join("absent-egress-token"),
         };
@@ -922,6 +927,7 @@ mod tests {
             binding_tls_roots: directory.path().join("absent"),
             coordinator_extra_roots: directory.path().join("absent"),
             binding_token: binding,
+            sandbox_api_proxy_token: directory.path().join("absent-api-proxy-token"),
             credential_token: directory.path().join("absent-token"),
             egress_token: egress.clone(),
         };
@@ -950,6 +956,7 @@ mod tests {
             binding_tls_roots: directory.path().join("absent"),
             coordinator_extra_roots: directory.path().join("absent"),
             binding_token: directory.path().join("absent-binding"),
+            sandbox_api_proxy_token: directory.path().join("absent-api-proxy-token"),
             credential_token: directory.path().join("absent-credential"),
             egress_token: egress.clone(),
         };

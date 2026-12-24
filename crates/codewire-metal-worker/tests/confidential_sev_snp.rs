@@ -68,6 +68,7 @@ fn confidential_create_req(vm_id: &str) -> CreateVmRequest {
         launch_mode: LaunchMode::ColdBoot,
         daemon_token: "cwmv2.daemon.conf.secret".into(),
         egress_token: "cwmv2.egress.conf.secret".into(),
+        sandbox_api_token: None,
         image_digest: None,
         image_ref: None,
         virtual_ip: None,

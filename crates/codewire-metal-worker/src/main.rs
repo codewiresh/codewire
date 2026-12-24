@@ -625,6 +625,11 @@ async fn async_main() -> anyhow::Result<()> {
     if let Some(peer_tls) = peer_tls_config {
         manager = manager.with_peer_tls(peer_tls);
     }
+    if let Some(api_proxy_cfg) = codewire_metal_worker::api_proxy::MetalApiProxyConfig::from_env()
+        .context("configure host-side vsock:7785 sandbox API proxy")?
+    {
+        manager = manager.with_sandbox_api_proxy(Arc::new(api_proxy_cfg));
+    }
     if let Some(ip) = std::env::var("CW_METAL_WORKER_IP")
         .ok()
         .or_else(|| std::env::var("POD_IP").ok())

@@ -1280,8 +1280,12 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
         std::fs::read_to_string(creds_dir.join("daemon.token")).expect("read daemon.token");
     let egress_token =
         std::fs::read_to_string(creds_dir.join("egress.token")).expect("read egress.token");
+    let sandbox_api_token = std::fs::read_to_string(creds_dir.join("sandbox_api.token"))
+        .expect("read host-only sandbox_api.token");
     assert!(is_metal_v2_token(&daemon_token));
     assert!(is_metal_v2_token(&egress_token));
+    assert!(is_metal_v2_token(&sandbox_api_token));
+    assert!(sandbox_api_token.starts_with("cwmv2.sandbox-api."));
 
     // Daemon token attests via RoutingRuntimeDriver::review_member_credential.
     let mut daemon_headers = HeaderMap::new();
@@ -1301,6 +1305,26 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
         PodIdentityPurpose::WorkspaceBinding
     );
 
+    // Host-only sandbox_api.token attests via review_sandbox_api_proxy_credential.
+    let mut sandbox_api_headers = HeaderMap::new();
+    sandbox_api_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {sandbox_api_token}")
+            .parse()
+            .expect("header"),
+    );
+    let verified_api_proxy = router
+        .review_sandbox_api_proxy_credential(&sandbox_api_headers)
+        .await
+        .expect("attest metal host-only sandbox_api token");
+    assert_eq!(verified_api_proxy.namespace(), "metal-v2");
+    assert_eq!(verified_api_proxy.pod_name(), vm_id);
+    assert_eq!(verified_api_proxy.pod_uid(), created.claim.uid);
+    assert_eq!(
+        verified_api_proxy.purpose(),
+        PodIdentityPurpose::SandboxApiProxy
+    );
+
     // Egress token attests via RoutingRuntimeDriver::review_egress_guest.
     let verified_egress = router
         .review_egress_guest(&egress_token, "dev-sandboxes")
@@ -1310,7 +1334,9 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
     assert_eq!(verified_egress.pod_name(), vm_id);
     assert_eq!(verified_egress.purpose(), PodIdentityPurpose::Egress);
 
-    // Cross-kind token substitution is refused fail-closed.
+    // Cross-kind token substitution is refused fail-closed (#8587):
+    // guest-mounted daemon/egress tokens cannot authenticate IssueSandboxApiToken,
+    // and host-only sandbox_api token cannot authenticate BindWorkspace or Egress.
     let mut egress_as_member = HeaderMap::new();
     egress_as_member.insert(
         axum::http::header::AUTHORIZATION,
@@ -1321,8 +1347,30 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
         Err(PodIdentityError::Unauthenticated)
     );
     assert_eq!(
+        router.review_member_credential(&sandbox_api_headers).await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        router
+            .review_sandbox_api_proxy_credential(&daemon_headers)
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        router
+            .review_sandbox_api_proxy_credential(&egress_as_member)
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
         router
             .review_egress_guest(&daemon_token, "dev-sandboxes")
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        router
+            .review_egress_guest(&sandbox_api_token, "dev-sandboxes")
             .await,
         Err(PodIdentityError::Unauthenticated)
     );

@@ -4,8 +4,10 @@
 use serde_json::{Value, json};
 
 use codewire_daemon_proto::{
-    WORKSPACE_BINDING_TLS_ROOTS_MOUNT_PATH, WORKSPACE_BINDING_TOKEN_AUDIENCE,
-    WORKSPACE_BINDING_TOKEN_EXPIRATION_SECONDS, WORKSPACE_BINDING_TOKEN_MOUNT_PATH,
+    SANDBOX_API_PROXY_TOKEN_AUDIENCE, SANDBOX_API_PROXY_TOKEN_EXPIRATION_SECONDS,
+    SANDBOX_API_PROXY_TOKEN_MOUNT_PATH, WORKSPACE_BINDING_TLS_ROOTS_MOUNT_PATH,
+    WORKSPACE_BINDING_TOKEN_AUDIENCE, WORKSPACE_BINDING_TOKEN_EXPIRATION_SECONDS,
+    WORKSPACE_BINDING_TOKEN_MOUNT_PATH,
 };
 // The binding recorder recognizes a Pod-scope Pod by this exact volume.
 use crate::workspace_binding::WORKSPACE_BINDING_VOLUME;
@@ -98,6 +100,38 @@ fn workspace_binding_token_volume() -> Value {
             }],
         },
     })
+}
+
+/// Host-only projected token volume for `standard` `pod-runtime` calling
+/// `IssueSandboxApiToken` on `:8087` (#8587). Never mounted into guest VMs or
+/// non-`standard` runtimes.
+pub(crate) const SANDBOX_API_PROXY_VOLUME: &str = "sandbox-api-proxy-identity";
+
+/// Mounts the host-only `sandbox-api-proxy-identity` projected token into the
+/// `standard` `pod-runtime` container so `IssueSandboxApiToken` refuses the
+/// guest-mounted `workspace-binding-identity` token (#8587).
+pub(super) fn mount_sandbox_api_proxy(ws: &mut Value, volumes: &mut Vec<Value>) {
+    volumes.push(json!({
+        "name": SANDBOX_API_PROXY_VOLUME,
+        "projected": {
+            "defaultMode": 0o440,
+            "sources": [{
+                "serviceAccountToken": {
+                    "audience": SANDBOX_API_PROXY_TOKEN_AUDIENCE,
+                    "expirationSeconds": SANDBOX_API_PROXY_TOKEN_EXPIRATION_SECONDS,
+                    "path": "token",
+                },
+            }],
+        },
+    }));
+    ws["volumeMounts"]
+        .as_array_mut()
+        .expect("workspace mounts")
+        .push(json!({
+            "name": SANDBOX_API_PROXY_VOLUME,
+            "mountPath": SANDBOX_API_PROXY_TOKEN_MOUNT_PATH,
+            "readOnly": true,
+        }));
 }
 
 /// The volume of the binding listener's public roots.

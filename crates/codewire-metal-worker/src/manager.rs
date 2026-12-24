@@ -128,6 +128,8 @@ pub(crate) struct ManagedVm {
     pub(crate) dedicated_cpu: bool,
     pub(crate) confidential: Option<ConfidentialVmmSpec>,
     pub(crate) direct_sleep: crate::manager_sleep::DirectSleepTracker,
+    /// Active host-side `<vsock_socket>_7785` Sandbox API proxy task (#8587).
+    pub(crate) api_proxy: Option<crate::api_proxy::MetalApiProxyHandle>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -350,6 +352,8 @@ pub struct MetalVmManager {
     pub(crate) disk_io_limits: DiskIoLimits,
     pub(crate) clearing_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub(crate) capture_clearer: Option<Arc<crate::manager_captures::CaptureClearer>>,
+    /// Optional host-side `<vsock_socket>_7785` Sandbox API proxy config (#8587).
+    pub(crate) sandbox_api_proxy: Option<Arc<crate::api_proxy::MetalApiProxyConfig>>,
 }
 
 impl MetalVmManager {
@@ -446,7 +450,68 @@ impl MetalVmManager {
             disk_io_limits: DiskIoLimits::default(),
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
+            sandbox_api_proxy: None,
         })
+    }
+
+    /// Enable the host-side `<vsock_socket>_7785` Sandbox API proxy for
+    /// non-confidential VMs (#8587).
+    pub fn with_sandbox_api_proxy(
+        mut self,
+        config: Arc<crate::api_proxy::MetalApiProxyConfig>,
+    ) -> Self {
+        self.sandbox_api_proxy = Some(config);
+        self
+    }
+
+    pub(crate) fn spawn_vm_api_proxy(
+        &self,
+        vm_id: &str,
+        vm_state_dir: &Path,
+        uid_slot: &UidSlot,
+        credentials: &ScopedVmCredentials,
+        is_confidential: bool,
+    ) -> Option<crate::api_proxy::MetalApiProxyHandle> {
+        if is_confidential {
+            return None;
+        }
+        let config = self.sandbox_api_proxy.as_ref()?;
+        let host_token = match credentials.read_sandbox_api_token() {
+            Ok(Some(token)) => token,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %err,
+                    "failed reading host-only sandbox_api.token; skipping vsock:7785 proxy"
+                );
+                return None;
+            }
+        };
+        let (vsock_socket, owner_uid) = self
+            .vmm
+            .vsock_socket(vm_id)
+            .map(|(sock, _, uid)| (sock, uid))
+            .unwrap_or_else(|| (vm_state_dir.join("vsock.sock"), uid_slot.uid));
+        match crate::api_proxy::spawn_vm_api_proxy(
+            config,
+            vm_id,
+            &vsock_socket,
+            owner_uid,
+            uid_slot.gid,
+            host_token,
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    vsock_socket = %vsock_socket.display(),
+                    error = %format!("{err:#}"),
+                    "failed binding host-side vsock:7785 sandbox API proxy"
+                );
+                None
+            }
+        }
     }
 
     /// Override AMD SEV-SNP capability advertised by `GET /v1/capacity` and
@@ -1036,10 +1101,15 @@ impl MetalVmManager {
         guard.vm_state_dir = Some(vm_state_dir.clone());
         chown_if_root(&vm_state_dir, uid_slot.uid, uid_slot.gid)?;
 
-        let credentials = ScopedVmCredentials::materialize(
+        let credentials = ScopedVmCredentials::materialize_with_sandbox_api_token(
             &vm_state_dir,
             &req.daemon_token,
             &req.egress_token,
+            if req.confidential.is_some() {
+                None
+            } else {
+                req.sandbox_api_token.as_deref()
+            },
             uid_slot.uid,
             uid_slot.gid,
         )?;
@@ -1407,6 +1477,9 @@ impl MetalVmManager {
             return Ok(StopVmAcquisition::AlreadyStopping(vm.record.clone()));
         }
         vm.stopping = true;
+        if let Some(proxy) = vm.api_proxy.take() {
+            proxy.shutdown();
+        }
         if let Some(session) = vm.uffd_session.take() {
             session.cancel_and_abort();
         }
@@ -1706,6 +1779,13 @@ impl MetalVmManager {
                     } else {
                         vm.uffd_session = uffd_session.take();
                         vm.vmm = Some(handle.clone());
+                        vm.api_proxy = self.spawn_vm_api_proxy(
+                            vm_id,
+                            &vm.vm_state_dir,
+                            &vm.uid_slot,
+                            &vm.credentials,
+                            vm.confidential.is_some(),
+                        );
                         vm.record.phase = VmPhase::Running;
                         vm.record.stopped_at = None;
                         vm.record.restore_generation = None;
@@ -2091,9 +2171,12 @@ impl MetalVmManager {
                 None => None,
             }
         };
-        let Some(managed) = managed else {
+        let Some(mut managed) = managed else {
             return Ok(());
         };
+        if let Some(proxy) = managed.api_proxy.take() {
+            proxy.shutdown();
+        }
         if let Some(session) = &managed.uffd_session {
             session.cancel_and_abort();
         }
@@ -2188,6 +2271,9 @@ impl MetalVmManager {
         let valid = match req.token_kind {
             AttestTokenKind::Daemon => credentials.verify_daemon_token(&req.daemon_token),
             AttestTokenKind::Egress => credentials.verify_egress_token(&req.daemon_token),
+            AttestTokenKind::SandboxApiProxy => {
+                credentials.verify_sandbox_api_token(&req.daemon_token)
+            }
         };
         if !valid {
             return Err(WorkerError::Unauthorized);
@@ -2605,6 +2691,7 @@ mod tests {
             launch_mode: LaunchMode::ColdBoot,
             daemon_token: "daemon-tok-valid".into(),
             egress_token: "egress-tok-valid".into(),
+            sandbox_api_token: None,
             image_digest: None,
             image_ref: None,
             virtual_ip: None,
@@ -2726,6 +2813,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "daemon-tok-burst-1".into(),
                 egress_token: "egress-tok-burst-1".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -2763,6 +2851,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "daemon-tok-ded-1".into(),
                 egress_token: "egress-tok-ded-1".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -2896,6 +2985,7 @@ mod tests {
             launch_mode: LaunchMode::ColdBoot,
             daemon_token: "daemon-tok-cancel".into(),
             egress_token: "egress-tok-cancel".into(),
+            sandbox_api_token: None,
             image_digest: None,
             image_ref: Some("ubuntu:24.04".into()),
             virtual_ip: None,
@@ -3050,6 +3140,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "daemon-tok-standby".into(),
                 egress_token: "egress-tok-standby".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3237,6 +3328,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: daemon_tok.into(),
                 egress_token: "cwmv2.egress.sandbox-inline-1.secret".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3276,6 +3368,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: daemon_tok_2.into(),
                 egress_token: "cwmv2.egress.sandbox-inline-2.secret".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3336,6 +3429,7 @@ mod tests {
                     launch_mode: LaunchMode::ColdBoot,
                     daemon_token: format!("cwmv2.daemon.{vm_id}.secret"),
                     egress_token: format!("cwmv2.egress.{vm_id}.secret"),
+                    sandbox_api_token: None,
                     image_digest: None,
                     image_ref: None,
                     virtual_ip: None,
@@ -3389,6 +3483,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "cwmv2.daemon.sandbox-rotate-1.secret".into(),
                 egress_token: "cwmv2.egress.sandbox-rotate-1.secret".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3482,6 +3577,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "cwmv2.daemon.sandbox-stopping-1.secret".into(),
                 egress_token: "cwmv2.egress.sandbox-stopping-1.secret".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3558,6 +3654,7 @@ mod tests {
                 launch_mode: LaunchMode::ColdBoot,
                 daemon_token: "cwmv2.daemon.sandbox-async-stop-1.secret".into(),
                 egress_token: "cwmv2.egress.sandbox-async-stop-1.secret".into(),
+                sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
                 virtual_ip: None,
@@ -3591,5 +3688,237 @@ mod tests {
         }
         assert_eq!(manager.used_vcpus.load(Ordering::Acquire), 0);
         assert_eq!(manager.used_memory_mib.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn metal_v2_vsock_7785_proxy_lifecycle_and_host_only_token_attestation() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+        use axum::routing::post;
+
+        use crate::api_proxy::{
+            IssuedSandboxApiToken, MetalApiProxyConfig, SANDBOX_API_SELF_PATH, SandboxApiMintError,
+            SandboxApiTokenSource,
+        };
+
+        struct StubSource {
+            server_url: String,
+            expected_host_token: String,
+            presented_host_token: zeroize::Zeroizing<String>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxApiTokenSource for StubSource {
+            async fn issue(&self) -> Result<IssuedSandboxApiToken, SandboxApiMintError> {
+                assert_eq!(self.presented_host_token.as_str(), self.expected_host_token);
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                Ok(IssuedSandboxApiToken {
+                    token: zeroize::Zeroizing::new(format!("cwsb_metal_mgr_{n}")),
+                    issued_at: now,
+                    expires_at: now + 300,
+                    environment_id: "env-vsock-7785".into(),
+                    org_id: "org-vsock-7785".into(),
+                    server_url: self.server_url.clone(),
+                    capabilities: vec!["self-read".into()],
+                })
+            }
+        }
+
+        let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sa = Arc::clone(&seen_auth);
+        let upstream_app = Router::new().route(
+            "/codewire.v1.EnvironmentService/GetEnvironment",
+            post(move |headers: HeaderMap| {
+                let sa = Arc::clone(&sa);
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    sa.lock().unwrap().push(auth);
+                    (StatusCode::OK, r#"{"ok":true}"#)
+                }
+            }),
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = tcp.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(tcp, upstream_app).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host_token = "cwmv2.sandbox-api.sandbox-api-proxy-1.secret";
+        let daemon_token = "cwmv2.daemon.sandbox-api-proxy-1.secret";
+        let mint_calls = Arc::new(AtomicUsize::new(0));
+        let server_url = format!("http://127.0.0.1:{}", upstream_addr.port());
+        let calls_ref = Arc::clone(&mint_calls);
+        let expected_tok = host_token.to_owned();
+        let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+            None,
+            None,
+            Arc::new(move |_vm_id, tok| {
+                Ok(Arc::new(StubSource {
+                    server_url: server_url.clone(),
+                    expected_host_token: expected_tok.clone(),
+                    presented_host_token: tok,
+                    calls: Arc::clone(&calls_ref),
+                }))
+            }),
+        ));
+
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-vsock-7785-test".into(),
+                state_root: tmp.path().to_path_buf(),
+                snapshot_root: tmp.path().join("snaps"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 8,
+                total_memory_mib: 16384,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .unwrap()
+        .with_sandbox_api_proxy(proxy_cfg);
+
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-api-proxy-1".into(),
+                environment_id: "env-vsock-7785".into(),
+                organization_id: "org-vsock-7785".into(),
+                claim_uid: "44444444-4444-4444-8444-444444444444".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: daemon_token.into(),
+                egress_token: "cwmv2.egress.sandbox-api-proxy-1.secret".into(),
+                sandbox_api_token: Some(host_token.into()),
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+            })
+            .await
+            .unwrap();
+
+        // 1. Host-only sandbox_api_token attests ONLY for SandboxApiProxy;
+        // guest daemon_token is rejected for SandboxApiProxy.
+        assert!(
+            manager
+                .attest_vm(&AttestRequest {
+                    vm_id: "sandbox-api-proxy-1".into(),
+                    daemon_token: host_token.into(),
+                    token_kind: AttestTokenKind::SandboxApiProxy,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            manager.attest_vm(&AttestRequest {
+                vm_id: "sandbox-api-proxy-1".into(),
+                daemon_token: daemon_token.into(),
+                token_kind: AttestTokenKind::SandboxApiProxy,
+            }),
+            Err(WorkerError::Unauthorized)
+        ));
+        assert!(matches!(
+            manager.attest_vm(&AttestRequest {
+                vm_id: "sandbox-api-proxy-1".into(),
+                daemon_token: host_token.into(),
+                token_kind: AttestTokenKind::Daemon,
+            }),
+            Err(WorkerError::Unauthorized)
+        ));
+
+        // 2. `<vsock_socket>_7785` is bound and serves `/_codewire/sandbox/self`
+        // and `/codewire.v1.*` with host-injected `cwsb_` token.
+        let sock_7785 = tmp
+            .path()
+            .join("vms")
+            .join("sandbox-api-proxy-1")
+            .join("vsock.sock_7785");
+        assert!(
+            sock_7785.exists(),
+            "vsock.sock_7785 must be bound on create"
+        );
+
+        let client = reqwest::Client::builder()
+            .unix_socket(sock_7785.clone())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let self_resp = client
+            .get(format!("http://localhost{SANDBOX_API_SELF_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_resp.status(), StatusCode::OK);
+        let self_json: serde_json::Value = self_resp.json().await.unwrap();
+        assert_eq!(self_json["environment_id"], "env-vsock-7785");
+
+        let rpc_resp = client
+            .post("http://localhost/codewire.v1.EnvironmentService/GetEnvironment")
+            .header("authorization", "Bearer guest-forged")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rpc_resp.status(), StatusCode::OK);
+        assert_eq!(*seen_auth.lock().unwrap(), vec!["Bearer cwsb_metal_mgr_1"]);
+
+        // 3. `stop_vm` tears down `<vsock_socket>_7785`; `start_vm` re-binds it;
+        // `destroy_vm` removes it and wipes `sandbox_api.token`.
+        manager.stop_vm("sandbox-api-proxy-1").await.unwrap();
+        assert!(
+            !sock_7785.exists(),
+            "vsock.sock_7785 must be removed on stop_vm"
+        );
+
+        manager.start_vm("sandbox-api-proxy-1").await.unwrap();
+        assert!(
+            sock_7785.exists(),
+            "vsock.sock_7785 must be re-bound on start_vm"
+        );
+        let fresh_client = reqwest::Client::builder()
+            .unix_socket(sock_7785.clone())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let self_after_start = fresh_client
+            .get(format!("http://localhost{SANDBOX_API_SELF_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_after_start.status(), StatusCode::OK);
+
+        manager.destroy_vm("sandbox-api-proxy-1").await.unwrap();
+        assert!(!sock_7785.exists());
+        assert!(
+            !tmp.path()
+                .join("vms")
+                .join("sandbox-api-proxy-1")
+                .join("credentials")
+                .join("sandbox_api.token")
+                .exists()
+        );
+        upstream_task.abort();
     }
 }

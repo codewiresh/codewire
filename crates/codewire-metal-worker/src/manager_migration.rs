@@ -80,6 +80,7 @@ impl MetalVmManager {
             launch_mode: LaunchMode::ReceiveMigration,
             daemon_token: req.daemon_token,
             egress_token: req.egress_token,
+            sandbox_api_token: None,
             image_digest: req.image_digest,
             image_ref: None,
             virtual_ip: Some(req.virtual_ip),

@@ -295,6 +295,7 @@ async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdow
             launch_mode: LaunchMode::ColdBoot,
             daemon_token: "daemon-tok".to_owned(),
             egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
             image_digest: None,
             image_ref: None,
             virtual_ip: None,

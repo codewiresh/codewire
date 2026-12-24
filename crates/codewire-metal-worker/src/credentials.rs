@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
+use zeroize::Zeroizing;
 
 use crate::error::WorkerError;
 
@@ -22,6 +23,7 @@ pub struct ScopedVmCredentials {
     dir: PathBuf,
     daemon_token_sha256: [u8; 32],
     egress_token_sha256: [u8; 32],
+    sandbox_api_token_sha256: Option<[u8; 32]>,
 }
 
 impl ScopedVmCredentials {
@@ -33,6 +35,27 @@ impl ScopedVmCredentials {
         vm_state_dir: &Path,
         daemon_token: &str,
         egress_token: &str,
+        owner_uid: u32,
+        owner_gid: u32,
+    ) -> Result<Self, WorkerError> {
+        Self::materialize_with_sandbox_api_token(
+            vm_state_dir,
+            daemon_token,
+            egress_token,
+            None,
+            owner_uid,
+            owner_gid,
+        )
+    }
+
+    /// Materialize per-VM `daemon.token`, `egress.token`, and optional
+    /// host-only `sandbox_api.token` (#8587) under `<vm_state_dir>/credentials`
+    /// with strict `0700`/`0600` root-owned permissions.
+    pub fn materialize_with_sandbox_api_token(
+        vm_state_dir: &Path,
+        daemon_token: &str,
+        egress_token: &str,
+        sandbox_api_token: Option<&str>,
         _owner_uid: u32,
         _owner_gid: u32,
     ) -> Result<Self, WorkerError> {
@@ -41,6 +64,7 @@ impl ScopedVmCredentials {
                 "per-VM daemon_token and egress_token must be non-empty".into(),
             ));
         }
+        let sandbox_api_token = sandbox_api_token.map(str::trim).filter(|s| !s.is_empty());
         let dir = vm_state_dir.join("credentials");
         fs::create_dir_all(&dir)
             .map_err(|err| WorkerError::Credentials(format!("create {}: {err}", dir.display())))?;
@@ -52,11 +76,18 @@ impl ScopedVmCredentials {
         let egress_path = dir.join("egress.token");
         write_secret_file(&daemon_path, daemon_token.as_bytes())?;
         write_secret_file(&egress_path, egress_token.as_bytes())?;
+        let sandbox_api_token_sha256 = if let Some(tok) = sandbox_api_token {
+            write_secret_file(&dir.join("sandbox_api.token"), tok.as_bytes())?;
+            Some(sha256_bytes(tok.as_bytes()))
+        } else {
+            None
+        };
 
         Ok(Self {
             dir,
             daemon_token_sha256: sha256_bytes(daemon_token.as_bytes()),
             egress_token_sha256: sha256_bytes(egress_token.as_bytes()),
+            sandbox_api_token_sha256,
         })
     }
 
@@ -74,10 +105,36 @@ impl ScopedVmCredentials {
         bool::from(self.egress_token_sha256.ct_eq(&candidate_hash))
     }
 
+    /// Verify a presented host-only Sandbox API proxy token in constant time
+    /// against this VM's scoped token digest (#8587).
+    pub fn verify_sandbox_api_token(&self, candidate: &str) -> bool {
+        let Some(expected) = self.sandbox_api_token_sha256 else {
+            return false;
+        };
+        let candidate_hash = sha256_bytes(candidate.as_bytes());
+        bool::from(expected.ct_eq(&candidate_hash))
+    }
+
+    /// Reads the root-owned host-only `sandbox_api.token` for `cw-metal-worker`'s
+    /// `<vsock_socket>_7785` proxy (#8587). Never passed into the guest VM.
+    pub fn read_sandbox_api_token(&self) -> Result<Option<Zeroizing<String>>, WorkerError> {
+        if self.sandbox_api_token_sha256.is_none() {
+            return Ok(None);
+        }
+        let path = self.dir.join("sandbox_api.token");
+        let raw = fs::read_to_string(&path)
+            .map_err(|err| WorkerError::Credentials(format!("read {}: {err}", path.display())))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Zeroizing::new(trimmed.to_owned())))
+    }
+
     /// Overwrite and remove the VM's credential files on teardown without
     /// following symlinks.
     pub fn wipe(self) {
-        for name in ["daemon.token", "egress.token"] {
+        for name in ["daemon.token", "egress.token", "sandbox_api.token"] {
             #[cfg(target_os = "linux")]
             {
                 // Best-effort O_NOFOLLOW fd-based overwrite and unlink; refuses

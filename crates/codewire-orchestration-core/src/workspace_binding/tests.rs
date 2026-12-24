@@ -813,6 +813,23 @@ impl BindingStore for FakeStore {
             Ok(super::store::ConfidentialBindingAuth::NotRecordedYet)
         }
     }
+
+    async fn lookup_sandbox_api_subject(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<super::store::SandboxApiSubject>, BindingStoreUnavailable> {
+        if environment_id != ENVIRONMENT_ID {
+            return Ok(None);
+        }
+        Ok(Some(super::store::SandboxApiSubject {
+            environment_id: ENVIRONMENT_ID.to_owned(),
+            org_id: "org-test-1".to_owned(),
+            creator_user_id: "user-test-1".to_owned(),
+            operation_generation: ENVIRONMENT_GENERATION,
+            mesh_peer_access: None,
+            can_spawn: false,
+        }))
+    }
 }
 
 /// The coordinator's disco key lookup: `disco(1)` is the environment's own
@@ -1863,6 +1880,76 @@ async fn a_peer_flood_is_refused_before_any_review() {
     assert_eq!(
         fixture.state.bind(&valid_bearer(), None, 0, None).await,
         Err(BindError::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn issue_sandbox_api_token_rejects_guest_workspace_binding_token_and_accepts_host_proxy_token()
+ {
+    // 1. A guest-mounted workspace-binding token (`codewire.internal.workspace-binding.v1`)
+    // must be rejected by `IssueSandboxApiToken` even when it is valid for `BindWorkspace`.
+    let guest_fixture = fixture_with(
+        FakeCluster::new(
+            review(
+                NAMESPACE,
+                SANDBOX_SERVICE_ACCOUNT,
+                WORKSPACE_BINDING_TOKEN_AUDIENCE,
+            ),
+            vec![Some(workspace_pod())],
+            vec![Some(sandbox())],
+        ),
+        FakeStore::bound(WorkspaceCredentialScope::Pod),
+        |state| {
+            state
+                .with_sandbox_api_auth(true)
+                .with_server_url(COORDINATOR_URL)
+        },
+    );
+    assert_eq!(
+        guest_fixture
+            .state
+            .issue_sandbox_api_token(&valid_bearer(), Some(PEER))
+            .await,
+        Err(BindError::Unauthenticated),
+        "guest-mounted workspace-binding token must never mint a raw cwsb_ token"
+    );
+    assert_eq!(guest_fixture.store.queries(), 0);
+
+    // 2. The host-only projected token (`codewire.internal.sandbox-api-proxy.v1`)
+    // is accepted by `IssueSandboxApiToken` and mints a valid `cwsb_` token.
+    let host_fixture = fixture_with(
+        FakeCluster::new(
+            review(
+                NAMESPACE,
+                SANDBOX_SERVICE_ACCOUNT,
+                codewire_daemon_proto::SANDBOX_API_PROXY_TOKEN_AUDIENCE,
+            ),
+            vec![Some(workspace_pod()), Some(workspace_pod())],
+            vec![Some(sandbox()), Some(sandbox())],
+        ),
+        FakeStore::bound(WorkspaceCredentialScope::Pod),
+        |state| {
+            state
+                .with_sandbox_api_auth(true)
+                .with_server_url(COORDINATOR_URL)
+        },
+    );
+    let minted = host_fixture
+        .state
+        .issue_sandbox_api_token(&valid_bearer(), Some(PEER))
+        .await
+        .expect("host-only sandbox-api-proxy token must mint cwsb_ token");
+    assert!(minted.token.starts_with("cwsb_"));
+    assert_eq!(minted.environment_id, ENVIRONMENT_ID);
+    assert_eq!(minted.org_id, "org-test-1");
+    assert_eq!(minted.server_url, COORDINATOR_URL);
+
+    // 3. Conversely, the host-only sandbox-api-proxy token must not authenticate
+    // `BindWorkspace`.
+    assert_eq!(
+        host_fixture.bind(0).await,
+        Err(BindError::Unauthenticated),
+        "host-only sandbox-api-proxy token must be rejected on BindWorkspace"
     );
 }
 

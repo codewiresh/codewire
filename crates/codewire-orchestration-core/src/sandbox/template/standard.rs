@@ -1087,6 +1087,7 @@ pub(super) fn pod_spec(
         }));
     }
     identity::mount_identity(opts, &mut ws, &mut volumes, hosted_egress::mount_identity);
+    identity::mount_sandbox_api_proxy(&mut ws, &mut volumes);
     ws["env"]
         .as_array_mut()
         .expect("workspace env")

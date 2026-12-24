@@ -156,6 +156,12 @@ pub struct CreateVmRequest {
     pub daemon_token: String,
     /// Per-VM scoped `cw-egress` authentication token (never shared across VMs).
     pub egress_token: String,
+    /// Optional host-only per-VM token used exclusively by `cw-metal-worker`'s
+    /// host-side `vsock:7785` Sandbox API proxy to call
+    /// `WorkspaceBindingService/IssueSandboxApiToken` (#8587). Never passed
+    /// into the guest VM or unprivileged supervisor subprocess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_api_token: Option<String>,
     /// Optional workspace image digest pinned for trust evidence.
     #[serde(default)]
     pub image_digest: Option<String>,
@@ -199,6 +205,10 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("launch_mode", &self.launch_mode)
             .field("daemon_token", &"[REDACTED]")
             .field("egress_token", &"[REDACTED]")
+            .field(
+                "sandbox_api_token",
+                &self.sandbox_api_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("image_digest", &self.image_digest)
             .field("image_ref", &self.image_ref)
             .field("virtual_ip", &self.virtual_ip)
@@ -368,6 +378,10 @@ pub const HOSTED_DAEMON_INGRESS_VSOCK_PORT: u32 = 7_781;
 /// Guest vsock port accepting hosted `sshd` ingress connections
 /// (matches `codewire_vmm_guest_probe::hosted_control::HOSTED_SSH_INGRESS_VSOCK_PORT`).
 pub const HOSTED_SSH_INGRESS_VSOCK_PORT: u32 = 7_782;
+/// Host-side hybrid-vsock port serving the Sandbox API L7 proxy
+/// (`<vsock_socket>_7785`, matches
+/// `codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_VSOCK_PORT`).
+pub const HOSTED_API_PROXY_VSOCK_PORT: u32 = 7_785;
 
 /// Which per-VM scoped credential is being attested on `POST /v1/attest`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +390,8 @@ pub enum AttestTokenKind {
     #[default]
     Daemon,
     Egress,
+    /// Host-only Sandbox API proxy credential (`cwmv2.sandbox-api.<vm_id>.<secret>`, #8587).
+    SandboxApiProxy,
 }
 
 /// Request to set or clear the hibernate restore generation for a stopped VM's
@@ -601,6 +617,7 @@ mod tests {
             launch_mode: LaunchMode::ColdBoot,
             daemon_token: "super-secret-daemon-token".into(),
             egress_token: "super-secret-egress-token".into(),
+            sandbox_api_token: Some("super-secret-sandbox-api-token".into()),
             image_digest: None,
             image_ref: None,
             virtual_ip: None,
@@ -613,6 +630,7 @@ mod tests {
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));
         assert!(!create_dbg.contains("super-secret-egress-token"));
+        assert!(!create_dbg.contains("super-secret-sandbox-api-token"));
         assert!(create_dbg.contains("[REDACTED]"));
 
         let attest = AttestRequest {

@@ -250,6 +250,15 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
     let client = Arc::new(build_binding_client(
         &binding_url,
         &context.hosted_paths,
+        &context.hosted_paths.binding_token,
+        route.clone(),
+    )?);
+    // Dedicated host-only projected token (`codewire.internal.sandbox-api-proxy.v1`)
+    // for `IssueSandboxApiToken` (#8587); never forwarded into the guest VM.
+    let api_proxy_client = Arc::new(build_binding_client(
+        &binding_url,
+        &context.hosted_paths,
+        &context.hosted_paths.sandbox_api_proxy_token,
         route,
     )?);
 
@@ -261,7 +270,7 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
         .and_then(|raw| raw.trim().parse::<SocketAddr>().ok())
         .or_else(|| broker.as_ref().map(|b| SocketAddr::from(b.coordinator())));
     let _api_proxy = AbortOnDrop(tokio::spawn({
-        let client = Arc::clone(&client);
+        let client = Arc::clone(&api_proxy_client);
         let vsock_socket = context.vsock_socket.clone();
         let extra_roots = context.hosted_paths.coordinator_extra_roots.join("ca.crt");
         let api_proxy_preface = context.api_proxy_preface.clone();
@@ -341,13 +350,14 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
 fn build_binding_client(
     binding_url: &str,
     hosted_paths: &codewire_local_vmm::pod_runtime::HostedPaths,
+    token_path: &std::path::Path,
     route: Option<(SocketAddr, codewire_tls::PeerDial)>,
 ) -> anyhow::Result<BindingClient> {
     let roots_file = hosted_paths.binding_tls_roots.join("ca.crt");
     BindingClient::routed(
         binding_url,
         BindingRoots::Mounted(&roots_file),
-        &hosted_paths.binding_token,
+        token_path,
         BindTiming {
             wait_seconds: 0,
             ..BindTiming::default()

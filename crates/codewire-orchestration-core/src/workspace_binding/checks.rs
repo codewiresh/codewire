@@ -382,10 +382,14 @@ struct PoolMemberTokenVolumes<'a> {
 fn pool_member_volumes<'a>(
     spec: &'a Value,
     hosted_egress: bool,
+    is_standard: bool,
     support_image: &str,
     standard_disk: Option<&Value>,
 ) -> Result<PoolMemberTokenVolumes<'a>, String> {
-    use codewire_daemon_proto::{CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE};
+    use codewire_daemon_proto::{
+        CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE,
+        SANDBOX_API_PROXY_TOKEN_AUDIENCE,
+    };
 
     let mut disks = 0;
     let mut workspace_token_volumes = std::collections::BTreeSet::new();
@@ -441,7 +445,9 @@ fn pool_member_volumes<'a>(
                                 token.get("audience").and_then(Value::as_str),
                                 Some(WORKSPACE_BINDING_TOKEN_AUDIENCE)
                                     | Some(CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE)
-                            ) =>
+                            ) || (is_standard
+                                && token.get("audience").and_then(Value::as_str)
+                                    == Some(SANDBOX_API_PROXY_TOKEN_AUDIENCE)) =>
                         {
                             has_workspace_token = true;
                         }
@@ -537,13 +543,19 @@ pub fn pool_member_isolated(
     // `standard` Pod's one image volume is its workspace disk, exactly as
     // configured (#5602); any other Pod's are the support image's.
     let support_image = opts.effective_support_image();
+    let is_standard = profile.profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
     let standard_disk = opts
         .standard_runtime
         .as_ref()
-        .filter(|_| profile.profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD)
+        .filter(|_| is_standard)
         .map(|runtime| runtime.disk_for_or_primary(&opts.image).image_disk_volume());
-    let token_volumes =
-        pool_member_volumes(spec, hosted_egress, support_image, standard_disk.as_ref())?;
+    let token_volumes = pool_member_volumes(
+        spec,
+        hosted_egress,
+        is_standard,
+        support_image,
+        standard_disk.as_ref(),
+    )?;
     // 4. Containers: root only where the rendering grants it, with its image.
     for field in ["initContainers", "containers"] {
         for (index, container) in spec
