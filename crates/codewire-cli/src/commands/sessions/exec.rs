@@ -42,7 +42,8 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
     let mut direct_mux_failure: Option<mux::MuxConnectFailure> = None;
     let mut direct_inproc_attempted = false;
     let mut direct_stream_attempted = false;
-    if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref())? {
+    if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref()).await?
+    {
         if direct::enabled(&args) {
             direct_stream_attempted = true;
             let client = codewire_client(&direct.platform)?;
@@ -225,18 +226,41 @@ fn mux_attempted() -> bool {
     }
 }
 
+async fn no_local_exec_conflict(requested: &str) -> bool {
+    #[cfg(unix)]
+    if host_environment(requested).ok().flatten().is_some() {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        matches!(local_environment_named(requested).await, Ok(false))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = requested;
+        true
+    }
+}
+
 /// Attempts to resolve a cloud `cw exec` target purely from local state
 /// (persisted `cw use` cloud UUID, explicit UUID, or short-lived local name
-/// cache) so warm mux hits skip upfront HTTPS target-resolution RPCs and TLS
-/// setup. Stopped, hibernated, missing, or stale targets fall through to
-/// `resolve_environment_session_target` for exact diagnostics (#4689, #6790).
-fn try_direct_cloud_exec_target(
+/// cache) so warm mux and direct `StreamExec` hits skip upfront HTTPS
+/// target-resolution RPCs and TLS setup. Stopped, hibernated, missing, or
+/// stale targets fall through to `resolve_environment_session_target` for
+/// exact diagnostics (#4689, #6790, #8109).
+async fn try_direct_cloud_exec_target(
     globals: &Globals,
     environment: Option<&str>,
 ) -> anyhow::Result<Option<DirectCloudTarget>> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    try_direct_cloud_exec_target_with(globals, &paths, &env, environment)
+    let no_local_conflict = match (globals.placement, environment.and_then(trimmed_str)) {
+        (Some(EnvironmentPlacement::Platform), _) => true,
+        (Some(EnvironmentPlacement::Local), _) => false,
+        (None, Some(requested)) => no_local_exec_conflict(requested).await,
+        (None, None) => false,
+    };
+    try_direct_cloud_exec_target_with(globals, &paths, &env, environment, no_local_conflict)
 }
 
 fn try_direct_cloud_exec_target_with(
@@ -244,6 +268,7 @@ fn try_direct_cloud_exec_target_with(
     paths: &ResolvePaths,
     env: &impl config::Env,
     environment: Option<&str>,
+    no_local_conflict: bool,
 ) -> anyhow::Result<Option<DirectCloudTarget>> {
     if globals.placement == Some(EnvironmentPlacement::Local) {
         return Ok(None);
@@ -300,6 +325,7 @@ fn try_direct_cloud_exec_target_with(
                 return Ok(None);
             };
             let allow = explicit_cloud
+                || no_local_conflict
                 || config::current_target(&paths.mesh_data_dir)
                     .ok()
                     .is_some_and(|current| {
@@ -320,9 +346,10 @@ fn try_direct_cloud_exec_target_with(
             {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let allow = explicit_cloud
+                    || no_local_conflict
                     || mux::has_warm_socket(&config_dir, &platform, &org_id, &current.target_ref);
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let allow = explicit_cloud;
+                let allow = explicit_cloud || no_local_conflict;
                 if allow {
                     return Ok(Some(DirectCloudTarget {
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -344,6 +371,7 @@ fn try_direct_cloud_exec_target_with(
                     requested,
                 )
                 && (explicit_cloud
+                    || no_local_conflict
                     || mux::has_warm_socket(&config_dir, &platform, &org_id, &environment_id))
             {
                 (org_id, environment_id, Some(requested.to_owned()))
@@ -1224,7 +1252,7 @@ mod tests {
             placement: None,
             org: Some(org_id.into()),
         };
-        let direct = try_direct_cloud_exec_target_with(&unplaced, &paths, &env, None)
+        let direct = try_direct_cloud_exec_target_with(&unplaced, &paths, &env, None, false)
             .unwrap()
             .expect("persisted cloud UUID should take direct fast-path without --cloud");
         assert_eq!(direct.org_id, org_id);
@@ -1237,7 +1265,7 @@ mod tests {
             org: Some(org_id.into()),
         };
         assert!(
-            try_direct_cloud_exec_target_with(&local_globals, &paths, &env, None)
+            try_direct_cloud_exec_target_with(&local_globals, &paths, &env, None, false)
                 .unwrap()
                 .is_none()
         );
@@ -1263,12 +1291,51 @@ mod tests {
             placement: Some(EnvironmentPlacement::Platform),
             org: Some(org_id.into()),
         };
-        let cached =
-            try_direct_cloud_exec_target_with(&cloud_globals, &paths, &env, Some("named-box"))
-                .unwrap()
-                .expect("--cloud with cached name should hit name_cache");
+        let cached = try_direct_cloud_exec_target_with(
+            &cloud_globals,
+            &paths,
+            &env,
+            Some("named-box"),
+            true,
+        )
+        .unwrap()
+        .expect("--cloud with cached name should hit name_cache");
         assert_eq!(cached.org_id, org_id);
         assert_eq!(cached.environment_id, other_id);
         assert_eq!(cached.cached_name.as_deref(), Some("named-box"));
+
+        // Unplaced `cw exec --in NAME` hits `name_cache` when no local conflict exists,
+        // and falls through when a local conflict or unavailable store is reported.
+        let unplaced_cached =
+            try_direct_cloud_exec_target_with(&unplaced, &paths, &env, Some("named-box"), true)
+                .unwrap()
+                .expect("unplaced cached name should hit name_cache when no local conflict exists");
+        assert_eq!(unplaced_cached.org_id, org_id);
+        assert_eq!(unplaced_cached.environment_id, other_id);
+        assert_eq!(unplaced_cached.cached_name.as_deref(), Some("named-box"));
+
+        assert!(
+            try_direct_cloud_exec_target_with(&unplaced, &paths, &env, Some("named-box"), false)
+                .unwrap()
+                .is_none(),
+            "unplaced cached name must fall through when local conflict check is false"
+        );
+
+        // Unplaced `cw exec --in UUID` skips discovery when no local conflict exists,
+        // and falls through when a local conflict or unavailable store is reported.
+        let unplaced_uuid =
+            try_direct_cloud_exec_target_with(&unplaced, &paths, &env, Some(other_id), true)
+                .unwrap()
+                .expect("unplaced UUID should take direct fast-path when no local conflict exists");
+        assert_eq!(unplaced_uuid.org_id, org_id);
+        assert_eq!(unplaced_uuid.environment_id, other_id);
+        assert!(unplaced_uuid.cached_name.is_none());
+
+        assert!(
+            try_direct_cloud_exec_target_with(&unplaced, &paths, &env, Some(other_id), false)
+                .unwrap()
+                .is_none(),
+            "unplaced UUID must fall through when local conflict check is false"
+        );
     }
 }

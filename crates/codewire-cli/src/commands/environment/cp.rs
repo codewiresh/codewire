@@ -257,8 +257,7 @@ async fn resolve_cp_target_with(
     let no_local_conflict = true;
 
     if use_cache && no_local_conflict {
-        if placement == Some(EnvironmentPlacement::Platform)
-            && uuid::Uuid::parse_str(target_ref).is_ok()
+        if uuid::Uuid::parse_str(target_ref).is_ok()
             && let Some(org_id) = direct_org_id(&platform, globals.org.as_deref())
         {
             return Ok(ResolvedCpTarget::Platform {

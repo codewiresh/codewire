@@ -31,18 +31,38 @@ where
     let file = tokio::fs::File::open(source)
         .await
         .context("open local file")?;
-    upload_from_reader(file, send).await
+    let chunk_cap = file
+        .metadata()
+        .await
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .map_or(CHUNK_BYTES, |len| len.clamp(1, CHUNK_BYTES));
+    upload_from_reader_with_cap(file, chunk_cap, send).await
 }
 
 /// A read error drops the call, which aborts the upload so the server keeps
 /// no partial file. Ending the stream instead would commit a short one.
+#[cfg(test)]
 async fn upload_from_reader<R, F, Fut>(reader: R, send: F) -> anyhow::Result<u64>
 where
     R: AsyncRead + Unpin + Send + 'static,
     F: FnOnce(BoxStream<'static, Vec<u8>>) -> Fut,
     Fut: Future<Output = anyhow::Result<u64>>,
 {
-    let (stored, sent) = send_from_reader(reader, send).await?;
+    upload_from_reader_with_cap(reader, CHUNK_BYTES, send).await
+}
+
+async fn upload_from_reader_with_cap<R, F, Fut>(
+    reader: R,
+    chunk_cap: usize,
+    send: F,
+) -> anyhow::Result<u64>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnOnce(BoxStream<'static, Vec<u8>>) -> Fut,
+    Fut: Future<Output = anyhow::Result<u64>>,
+{
+    let (stored, sent) = send_from_reader_with_cap(reader, chunk_cap, send).await?;
     let stored = stored?;
     if stored != sent {
         bail!("the server stored {stored} bytes of the {sent} sent");
@@ -58,9 +78,22 @@ where
     F: FnOnce(BoxStream<'static, Vec<u8>>) -> Fut,
     Fut: Future,
 {
+    send_from_reader_with_cap(reader, CHUNK_BYTES, send).await
+}
+
+async fn send_from_reader_with_cap<R, F, Fut>(
+    reader: R,
+    chunk_cap: usize,
+    send: F,
+) -> anyhow::Result<(Fut::Output, u64)>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnOnce(BoxStream<'static, Vec<u8>>) -> Fut,
+    Fut: Future,
+{
     let (failed, read_failure) = tokio::sync::oneshot::channel();
     let sent = Arc::new(AtomicU64::new(0));
-    let chunks = read_chunks(reader, failed, Arc::clone(&sent)).boxed();
+    let chunks = read_chunks(reader, chunk_cap, failed, Arc::clone(&sent)).boxed();
     let answer = tokio::select! {
         answer = send(chunks) => answer,
         Ok(error) = read_failure => {
@@ -281,21 +314,22 @@ async fn retry_after(attempts: &mut u32, error: anyhow::Error) -> anyhow::Result
     Ok(())
 }
 
-/// The reader's bytes in chunks of up to [`CHUNK_BYTES`]. On a read error it
+/// The reader's bytes in chunks of up to `chunk_cap`. On a read error it
 /// reports the error through `failed` and then never ends.
 fn read_chunks<R>(
     reader: R,
+    chunk_cap: usize,
     failed: tokio::sync::oneshot::Sender<std::io::Error>,
     sent: Arc<AtomicU64>,
 ) -> impl Stream<Item = Vec<u8>> + Send + 'static
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    futures::stream::unfold(Some((reader, failed, sent)), |state| async move {
+    futures::stream::unfold(Some((reader, failed, sent)), move |state| async move {
         let (mut reader, failed, sent) = state?;
-        let mut chunk = vec![0; CHUNK_BYTES];
+        let mut chunk = vec![0; chunk_cap];
         let mut filled = 0;
-        while filled < CHUNK_BYTES {
+        while filled < chunk_cap {
             match reader.read(&mut chunk[filled..]).await {
                 Ok(0) => break,
                 Ok(read) => filled += read,
@@ -364,6 +398,7 @@ where
     E: Into<anyhow::Error>,
 {
     let mut responses = std::pin::pin!(responses);
+    let mut writer = tokio::io::BufWriter::with_capacity(CHUNK_BYTES, file);
     let mut expected = None;
     let mut written = 0_u64;
     while let Some(response) = responses.next().await {
@@ -376,7 +411,7 @@ where
                     Some(u64::try_from(info.size).context("the server sent a negative size")?);
             }
             Some(download_file_response::Payload::Chunk(chunk)) if expected.is_some() => {
-                file.write_all(&chunk).await.context("write local file")?;
+                writer.write_all(&chunk).await.context("write local file")?;
                 written += chunk.len() as u64;
             }
             _ => bail!("the server sent an unexpected download frame"),
@@ -386,8 +421,12 @@ where
     if written != expected {
         bail!("received {written} of the {expected} bytes the server announced");
     }
-    file.flush().await.context("write local file")?;
-    file.sync_all().await.context("write local file")?;
+    writer.flush().await.context("write local file")?;
+    writer
+        .into_inner()
+        .sync_all()
+        .await
+        .context("write local file")?;
     Ok(written)
 }
 

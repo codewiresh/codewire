@@ -149,28 +149,20 @@ async fn sandbox_api_session_with(
     globals: &Globals,
     env: &impl Env,
 ) -> anyhow::Result<Option<(ResolvedPlatformConfig, SandboxSelfContext)>> {
-    let explicit_override = super::servers::has_explicit_platform_override(globals, env);
-    if !explicit_override
-        && let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(env)
-    {
-        let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(&socket).await?;
-        let platform = ResolvedPlatformConfig::static_token(
-            "http://localhost",
-            String::new(),
-            false,
-            Some(self_ctx.org_id.clone()),
-        )
-        .with_sandbox_api_socket(Some(socket));
-        return Ok(Some((platform, self_ctx)));
+    if super::servers::has_explicit_platform_override(globals, env) {
+        return Ok(None);
     }
-    let paths = ResolvePaths::from_env(env)?;
-    let Ok(platform) = resolve_platform(globals, &paths, env) else {
+    let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(env) else {
         return Ok(None);
     };
-    let Some(socket) = platform.sandbox_api_socket.as_deref() else {
-        return Ok(None);
-    };
-    let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
+    let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(&socket).await?;
+    let platform = ResolvedPlatformConfig::static_token(
+        "http://localhost",
+        String::new(),
+        false,
+        Some(self_ctx.org_id.clone()),
+    )
+    .with_sandbox_api_socket(Some(socket));
     Ok(Some((platform, self_ctx)))
 }
 

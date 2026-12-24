@@ -17,6 +17,7 @@ use url::Url;
 #[cfg(unix)]
 pub(crate) mod account;
 mod deployment_ca;
+mod lazy_token;
 mod private_file;
 mod saved_account;
 
@@ -318,10 +319,12 @@ impl ResolvedPlatformConfig {
                         .map_err(|error| error.to_string());
                 }
                 if let Some(path) = &self.oauth_credentials_path {
-                    let client = self.oauth_client().map_err(|error| error.to_string())?;
-                    let provider =
-                        RefreshingTokenProvider::from_store(client, FileCredentialStore::at(path))
-                            .map_err(|error| error.to_string())?;
+                    let provider = lazy_token::LazyRefreshingTokenProvider::from_file(
+                        self.server_url.clone(),
+                        self.deployment_ca.clone(),
+                        path.clone(),
+                    )
+                    .map_err(|error| error.to_string())?;
                     return Ok(Arc::new(provider));
                 }
                 StaticTokenProvider::new(self.session_token.clone())
