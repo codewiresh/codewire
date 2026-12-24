@@ -291,6 +291,10 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         let defaults_generation = defaults
             .as_ref()
             .and_then(codewire_daemon::workspace_defaults::DefaultsOutcome::healthy_generation);
+        // Intercepted sandboxes must never claim daemon readiness in TokensAck
+        // before `check.finish()` receives and installs the per-Pod interception
+        // CA from `cw-egress` (`EgressService::Admit`).
+        let daemon_ready = self_check_ok && !bound.binding.interception();
         write_inline_bind_ack(
             &paths,
             &bound.binding.environment_id().to_string(),
@@ -299,7 +303,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             inline_ack_host_key.as_deref(),
             self_check_ok,
             defaults_generation,
-            self_check_ok,
+            daemon_ready,
         );
     }
     // Nothing serves until the egress self-check has passed (cw-security,

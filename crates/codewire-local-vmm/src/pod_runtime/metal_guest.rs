@@ -706,7 +706,7 @@ pub async fn activate_metal_hosted_standby_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
-        inline_binding: spec.inline_binding.clone(),
+        inline_binding: spec.inline_binding.clone().map(Box::new),
     };
     tokens
         .validate()
@@ -811,7 +811,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
-        inline_binding: spec.inline_binding.clone(),
+        inline_binding: spec.inline_binding.clone().map(Box::new),
     };
     tokens
         .validate()
@@ -1459,7 +1459,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
-        inline_binding: spec.inline_binding.clone(),
+        inline_binding: spec.inline_binding.clone().map(Box::new),
     };
     tokens
         .validate()

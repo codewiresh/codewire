@@ -1357,6 +1357,10 @@ async fn inline_binding_verifies_ed25519_signature_token_fencing_and_fails_close
             working_directory: "/workspace".to_owned(),
             server_url: "https://codewire.test".to_owned(),
             interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
             migration_epoch: 1,
             binding_token_sha256: binding_token_sha256_hex(SYNTHETIC_PROJECTED_TOKEN),
             issued_at_unix_secs: 1_700_000_000,
@@ -1455,16 +1459,58 @@ async fn inline_binding_verifies_ed25519_signature_token_fencing_and_fails_close
     );
     std::fs::write(&token_path, SYNTHETIC_PROJECTED_TOKEN).unwrap();
 
-    // 7. Interception=true is refused on the inline fast path.
+    // 7. Signed interception=true with inline defaults & git identity is
+    // accepted when validly signed, and rejects tampered interception/defaults.
     let mut intercepted = base_inline();
     intercepted.interception = true;
+    intercepted.has_defaults = true;
+    intercepted
+        .defaults_environment
+        .insert("APP_MODE".to_owned(), "fast".to_owned());
+    intercepted.git_email = Some("dev@codewire.test".to_owned());
+    intercepted.git_name = Some("Dev User".to_owned());
     let intercepted = sign(intercepted);
     std::fs::write(&inline_path, serde_json::to_vec(&intercepted).unwrap()).unwrap();
+    let (intercepted_bound, _) =
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap()
+            .expect("valid signed intercepted inline binding");
+    assert!(intercepted_bound.binding.interception());
+    let defaults = intercepted_bound
+        .defaults
+        .as_ref()
+        .expect("inline defaults");
+    assert_eq!(
+        defaults.environment.get("APP_MODE").map(String::as_str),
+        Some("fast")
+    );
+    let git = defaults.git.as_ref().expect("inline git identity");
+    assert_eq!(git.email, "dev@codewire.test");
+    assert_eq!(git.name, "Dev User");
+
+    let mut tampered_interception = intercepted.clone();
+    tampered_interception.interception = false;
+    std::fs::write(
+        &inline_path,
+        serde_json::to_vec(&tampered_interception).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
             .await
             .unwrap_err(),
-        "interception_unsupported"
+        "signature_verification_failed"
+    );
+
+    let mut tampered_git = intercepted;
+    tampered_git.git_email = Some("attacker@evil.test".to_owned());
+    std::fs::write(&inline_path, serde_json::to_vec(&tampered_git).unwrap()).unwrap();
+    assert_eq!(
+        try_verify_inline_binding(&token_path, &config, Some(&pubkey_hex), false, now)
+            .await
+            .unwrap_err(),
+        "signature_verification_failed"
     );
 
     // 8. Pod UID mismatch is refused when adoption is off, and adopted when on.
@@ -1524,6 +1570,10 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
             working_directory: "/workspace".to_owned(),
             server_url: "https://codewire.test".to_owned(),
             interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
             migration_epoch: 1,
             binding_token_sha256: binding_token_sha256_hex(token),
             issued_at_unix_secs: now - 5,

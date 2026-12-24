@@ -819,7 +819,20 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
                RETURNING id
            ),
            notified AS (
-               SELECT pg_notify('environment_logs', id), id FROM env_upd
+               SELECT pg_notify('environment_logs', e.id),
+                      CASE
+                          WHEN EXISTS(
+                              SELECT 1
+                                FROM sandbox_workspace_bindings sb
+                               WHERE sb.environment_id = e.id
+                                 AND sb.pod_uid = $6
+                                 AND sb.released_at IS NULL
+                                 AND sb.projection_selection_sha256 IS NOT NULL
+                          )
+                          THEN pg_notify('credential_relay_bindings', e.id)
+                      END,
+                      e.id
+                 FROM env_upd e
            )
            SELECT u.complete_noop_setup,
                   u.setup_phase,

@@ -1060,9 +1060,6 @@ pub(crate) async fn try_verify_inline_binding(
     let inline: codewire_vmm_guest_probe::hosted_control::SignedInlineBinding =
         serde_json::from_slice(&raw).map_err(|_| "malformed_json")?;
     inline.validate().map_err(|_| "invalid_fields")?;
-    if inline.interception {
-        return Err("interception_unsupported");
-    }
     if now_unix_secs > inline.expires_at_unix_secs
         || now_unix_secs.saturating_add(INLINE_BINDING_CLOCK_SKEW_SECS) < inline.issued_at_unix_secs
     {
@@ -1128,7 +1125,17 @@ pub(crate) async fn try_verify_inline_binding(
             binding,
             access: None,
             #[cfg(unix)]
-            defaults: None,
+            defaults: inline.has_defaults.then(|| {
+                codewire_daemon::workspace_defaults::WorkspaceDefaults {
+                    environment: inline.defaults_environment.clone(),
+                    git: inline.git_email.as_ref().zip(inline.git_name.as_ref()).map(
+                        |(email, name)| codewire_daemon::workspace_defaults::GitAuthor {
+                            email: email.clone(),
+                            name: name.clone(),
+                        },
+                    ),
+                }
+            }),
             #[cfg(target_os = "linux")]
             host_key_recorded: false,
             #[cfg(target_os = "linux")]

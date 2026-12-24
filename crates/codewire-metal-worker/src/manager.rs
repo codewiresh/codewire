@@ -1183,8 +1183,7 @@ impl MetalVmManager {
                     )
                     && inline.environment_id == req.environment_id
                     && inline.pod_uid == req.claim_uid
-                    && inline.operation_generation == req.operation_generation
-                    && !inline.interception;
+                    && inline.operation_generation == req.operation_generation;
                 match (token_ok, &self.epoch_verifier) {
                     (true, Some(verifier))
                         if verifier.verify_inline_binding(&inline, now).is_ok() =>
@@ -3212,6 +3211,10 @@ mod tests {
             working_directory: "/workspace".to_owned(),
             server_url: "https://codewire.example".to_owned(),
             interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
             migration_epoch: 1,
             binding_token_sha256: binding_token_sha256_hex(daemon_tok),
             issued_at_unix_secs: now,

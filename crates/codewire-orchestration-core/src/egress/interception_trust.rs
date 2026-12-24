@@ -51,6 +51,14 @@ pub async fn record(pool: &PgPool, pod_uid: &str, ca_given: bool) -> Result<bool
         .await
 }
 
+/// Reads the recorded `ca_given` decision for `pod_uid`, if any (#8109).
+pub async fn read(pool: &PgPool, pod_uid: &str) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT ca_given FROM sandbox_pod_interception_trust WHERE pod_uid = $1")
+        .bind(pod_uid)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Every Pod UID `pods` holds, from one complete, paged list. A failed page,
 /// an expired continuation included, fails the whole list.
 pub async fn live_pod_uids(pods: &Api<Pod>) -> Result<HashSet<String>, kube::Error> {

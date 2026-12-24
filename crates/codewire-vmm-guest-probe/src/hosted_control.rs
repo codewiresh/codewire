@@ -790,6 +790,14 @@ pub struct SignedInlineBinding {
     pub server_url: String,
     #[serde(default)]
     pub interception: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_defaults: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub defaults_environment: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_name: Option<String>,
     pub migration_epoch: u64,
     /// Lowercase hex SHA-256 of the per-VM `HostedTokens::binding` token.
     pub binding_token_sha256: String,
@@ -817,6 +825,9 @@ impl std::fmt::Debug for SignedInlineBinding {
             .field("working_directory", &self.working_directory)
             .field("server_url", &self.server_url)
             .field("interception", &self.interception)
+            .field("has_defaults", &self.has_defaults)
+            .field("defaults_environment_len", &self.defaults_environment.len())
+            .field("has_git_identity", &self.git_email.is_some())
             .field("migration_epoch", &self.migration_epoch)
             .field("binding_token_sha256", &self.binding_token_sha256)
             .field("issued_at_unix_secs", &self.issued_at_unix_secs)
@@ -874,6 +885,23 @@ impl SignedInlineBinding {
         push_str(&mut buf, &self.binding_token_sha256);
         buf.extend_from_slice(&self.issued_at_unix_secs.to_le_bytes());
         buf.extend_from_slice(&self.expires_at_unix_secs.to_le_bytes());
+        if self.has_defaults {
+            buf.push(1);
+            let env_len = u32::try_from(self.defaults_environment.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&env_len.to_le_bytes());
+            for (key, value) in &self.defaults_environment {
+                push_str(&mut buf, key);
+                push_str(&mut buf, value);
+            }
+            match (&self.git_email, &self.git_name) {
+                (Some(email), Some(name)) => {
+                    buf.push(1);
+                    push_str(&mut buf, email);
+                    push_str(&mut buf, name);
+                }
+                _ => buf.push(0),
+            }
+        }
         buf
     }
 
@@ -932,6 +960,46 @@ impl SignedInlineBinding {
             || self.server_url.bytes().any(|byte| byte.is_ascii_control())
         {
             return Err(bad());
+        }
+        if !self.has_defaults {
+            if !self.defaults_environment.is_empty()
+                || self.git_email.is_some()
+                || self.git_name.is_some()
+            {
+                return Err(bad());
+            }
+        } else {
+            if self.defaults_environment.len() > 256 {
+                return Err(bad());
+            }
+            for (key, value) in &self.defaults_environment {
+                if key.is_empty()
+                    || key.len() > 256
+                    || key == "CODEWIRE_HOME_ROOT"
+                    || key
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control() || byte == b'=')
+                    || value.len() > MAX_VALUE_BYTES
+                    || value.bytes().any(|byte| byte == 0)
+                {
+                    return Err(bad());
+                }
+            }
+            match (&self.git_email, &self.git_name) {
+                (None, None) => {}
+                (Some(email), Some(name)) => {
+                    if email.is_empty()
+                        || email.len() > 256
+                        || email.bytes().any(|byte| byte.is_ascii_control())
+                        || name.is_empty()
+                        || name.len() > 256
+                        || name.bytes().any(|byte| byte.is_ascii_control())
+                    {
+                        return Err(bad());
+                    }
+                }
+                _ => return Err(bad()),
+            }
         }
         if !is_lower_hex(&self.binding_token_sha256, 64) {
             return Err(bad());
@@ -1047,7 +1115,7 @@ pub struct HostedTokens {
     /// claim fast path, #8109). Omitted on the wire when `None` for full
     /// compatibility with older guests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_binding: Option<SignedInlineBinding>,
+    pub inline_binding: Option<Box<SignedInlineBinding>>,
 }
 
 impl HostedSettings {
@@ -1802,6 +1870,10 @@ mod tests {
             working_directory: "/workspace".to_owned(),
             server_url: "https://codewire.example".to_owned(),
             interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
             migration_epoch: 1,
             binding_token_sha256: binding_token_sha256_hex(binding_token),
             issued_at_unix_secs: 1_700_000_000,
@@ -1814,7 +1886,7 @@ mod tests {
     fn signed_inline_binding_round_trips_and_enforces_token_fencing() {
         let challenge = [11_u8; HOSTED_CHALLENGE_LEN];
         let mut with_inline = tokens();
-        with_inline.inline_binding = Some(sample_inline_binding(&with_inline.binding));
+        with_inline.inline_binding = Some(Box::new(sample_inline_binding(&with_inline.binding)));
 
         // Debug redacts daemon_credential.
         let dbg = format!("{:?}", with_inline.inline_binding.as_ref().unwrap());
@@ -1854,6 +1926,77 @@ mod tests {
             .expires_at_unix_secs = 1_700_000_000 + MAX_INLINE_BINDING_TTL_SECS + 1;
         assert_eq!(
             HostedMessage::Tokens(bad_ttl).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+    }
+
+    #[test]
+    fn signed_inline_binding_defaults_git_identity_and_interception_validation_and_redaction() {
+        let challenge = [12_u8; HOSTED_CHALLENGE_LEN];
+        let mut with_inline = tokens();
+        let mut binding = sample_inline_binding(&with_inline.binding);
+        binding.interception = true;
+        binding.has_defaults = true;
+        binding
+            .defaults_environment
+            .insert("APP_ENV".to_owned(), "dev-value-secret-check".to_owned());
+        binding.git_email = Some("author@codewire.test".to_owned());
+        binding.git_name = Some("Author Name".to_owned());
+        with_inline.inline_binding = Some(Box::new(binding.clone()));
+
+        // Debug redacts daemon_credential, git author personal data, and env values (#6006).
+        let dbg = format!("{binding:?}");
+        assert!(!dbg.contains("cwtok.payload.signature"));
+        assert!(!dbg.contains("author@codewire.test"));
+        assert!(!dbg.contains("Author Name"));
+        assert!(!dbg.contains("dev-value-secret-check"));
+        assert!(dbg.contains("has_defaults: true"));
+        assert!(dbg.contains("has_git_identity: true"));
+
+        // Wire round-trip preserves interception, defaults, and git identity.
+        let frame = HostedMessage::Tokens(with_inline.clone())
+            .encode(&key(1), &challenge)
+            .unwrap();
+        let decoded = HostedMessage::decode(&frame, &key(1), &challenge).unwrap();
+        assert_eq!(decoded, HostedMessage::Tokens(with_inline));
+
+        // Canonical signing bytes bind interception, defaults_environment, and git author.
+        let base_bytes = binding.canonical_signing_bytes();
+        let mut diff_interception = binding.clone();
+        diff_interception.interception = false;
+        assert_ne!(base_bytes, diff_interception.canonical_signing_bytes());
+        let mut diff_env = binding.clone();
+        diff_env
+            .defaults_environment
+            .insert("APP_ENV".to_owned(), "other".to_owned());
+        assert_ne!(base_bytes, diff_env.canonical_signing_bytes());
+        let mut diff_git = binding.clone();
+        diff_git.git_email = Some("other@codewire.test".to_owned());
+        assert_ne!(base_bytes, diff_git.canonical_signing_bytes());
+
+        // Reject defaults populated when has_defaults is false.
+        let mut unsigned_defaults = binding.clone();
+        unsigned_defaults.has_defaults = false;
+        assert_eq!(
+            unsigned_defaults.validate(),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // Reject CODEWIRE_HOME_ROOT in defaults_environment.
+        let mut spoofed_home = binding.clone();
+        spoofed_home
+            .defaults_environment
+            .insert("CODEWIRE_HOME_ROOT".to_owned(), "/tmp/spoof".to_owned());
+        assert_eq!(
+            spoofed_home.validate(),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // Reject partial git identity (email without name).
+        let mut partial_git = binding;
+        partial_git.git_name = None;
+        assert_eq!(
+            partial_git.validate(),
             Err(HostedControlError::InvalidContent)
         );
     }

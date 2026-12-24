@@ -142,6 +142,11 @@ pub struct InlineBindingSpec {
     pub managed_credential_clients: String,
     pub working_directory: String,
     pub server_url: String,
+    pub interception: bool,
+    pub has_defaults: bool,
+    pub defaults_environment: std::collections::BTreeMap<String, String>,
+    pub git_email: Option<String>,
+    pub git_name: Option<String>,
 }
 
 impl std::fmt::Debug for InlineBindingSpec {
@@ -159,6 +164,10 @@ impl std::fmt::Debug for InlineBindingSpec {
             )
             .field("working_directory", &self.working_directory)
             .field("server_url", &self.server_url)
+            .field("interception", &self.interception)
+            .field("has_defaults", &self.has_defaults)
+            .field("defaults_environment_len", &self.defaults_environment.len())
+            .field("has_git_identity", &self.git_email.is_some())
             .finish()
     }
 }

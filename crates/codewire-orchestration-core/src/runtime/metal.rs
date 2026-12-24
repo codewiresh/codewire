@@ -781,7 +781,11 @@ impl RuntimeClaims for MetalDriver {
                     managed_credential_clients: spec.managed_credential_clients.clone(),
                     working_directory: spec.working_directory.clone(),
                     server_url: spec.server_url.clone(),
-                    interception: false,
+                    interception: spec.interception,
+                    has_defaults: spec.has_defaults,
+                    defaults_environment: spec.defaults_environment.clone(),
+                    git_email: spec.git_email.clone(),
+                    git_name: spec.git_name.clone(),
                     migration_epoch: INITIAL_MIGRATION_EPOCH,
                     binding_token_sha256:
                         codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(

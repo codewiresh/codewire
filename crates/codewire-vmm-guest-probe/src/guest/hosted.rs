@@ -2377,6 +2377,10 @@ mod tests {
             working_directory: "/workspace".to_owned(),
             server_url: "https://codewire.example".to_owned(),
             interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
             migration_epoch: 1,
             binding_token_sha256: binding_token_sha256_hex(binding_tok),
             issued_at_unix_secs: 1_700_000_000,
@@ -2393,7 +2397,7 @@ mod tests {
                     binding: binding_tok.to_owned(),
                     credential: Some(binding_tok.to_owned()),
                     egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
-                    inline_binding: Some(bad_inline),
+                    inline_binding: Some(Box::new(bad_inline)),
                 }))
                 .is_err()
         );
@@ -2404,7 +2408,7 @@ mod tests {
                 binding: binding_tok.to_owned(),
                 credential: Some(binding_tok.to_owned()),
                 egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
-                inline_binding: Some(inline.clone()),
+                inline_binding: Some(Box::new(inline.clone())),
             }))
             .unwrap();
         let inline_path = layout

@@ -812,14 +812,24 @@ async fn run_epoch_on(
     };
     let result = async {
         let prepare = async {
+            // Overlap the daemon Ready handshake with reading the relay token
+            // and establishing the broker TLS channel so first-epoch admission
+            // never pays those round-trips sequentially (#8109).
+            let (daemon_res, relay_res, broker_res) =
+                tokio::join!(preparation, read_relay_token(&config.relay_token), async {
+                    match &config.broker {
+                        BrokerEndpoint::Tls(endpoint) => endpoint
+                            .connect()
+                            .await
+                            .map_err(|_| Unadmitted::BrokerConnect),
+                        BrokerEndpoint::Preconfigured(channel) => Ok(channel.clone()),
+                    }
+                },);
             // A refused credential is retried: the supervisor replaces this
-            // relay when the binding it was started for changes.
-            let (prepared, output) = preparation
-                .await
-                .map_err(|error| Unadmitted::from_daemon(&error))?;
-            let relay = read_relay_token(&config.relay_token)
-                .await
-                .map_err(|_| Unadmitted::RelayToken)?;
+            // relay when the binding it was started for changes. Preserve
+            // error priority: daemon -> relay token -> broker connect.
+            let (prepared, output) = daemon_res.map_err(|error| Unadmitted::from_daemon(&error))?;
+            let relay = relay_res.map_err(|_| Unadmitted::RelayToken)?;
             let metadata = if config.metal_v2 {
                 metal_credential_metadata(
                     &relay,
@@ -836,13 +846,7 @@ async fn run_epoch_on(
                 )
             }
             .map_err(|_| Unadmitted::RelayToken)?;
-            let channel = match &config.broker {
-                BrokerEndpoint::Tls(endpoint) => endpoint
-                    .connect()
-                    .await
-                    .map_err(|_| Unadmitted::BrokerConnect)?,
-                BrokerEndpoint::Preconfigured(channel) => channel.clone(),
-            };
+            let channel = broker_res?;
             Ok::<_, Unadmitted>((prepared, output, metadata, channel))
         };
         let (prepared, output, metadata, channel) = tokio::select! {

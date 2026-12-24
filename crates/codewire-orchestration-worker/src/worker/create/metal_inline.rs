@@ -76,16 +76,22 @@ pub struct MetalInlineCreateContext<'a> {
 
 /// Pure eligibility gate for the single-pass `metal-v2` inline create path.
 ///
+/// Both plain and credentialed (`project_spec.credentials.is_some()`)
+/// non-confidential `metal-v2` sandboxes take the single-pass path (#8109):
+/// credentialed sandboxes carry `SignedInlineBinding` with `interception` and
+/// workspace defaults/git-identity, keep the guest's `EgressService::Admit`
+/// per-Pod CA handshake gate intact, and verify `ca_given` + front-door host
+/// coverage before TX3 transitions the environment to `running`.
+///
 /// Snapshot restores, forks, confidential sandboxes, and sandboxes carrying
-/// credentials or bound secrets (which require front-door refusal watching)
-/// fall back cleanly to [`handle_environment_create_before_setup`].
+/// application secrets (including host-bound secrets) fall back cleanly to
+/// [`handle_environment_create_before_setup`].
 pub(crate) fn can_single_pass_metal_inline_create(env: &EnvironmentRow) -> bool {
     env.runtime_profile == RUNTIME_PROFILE_METAL_V2
         && env.env_type == "sandbox"
         && env.isolation_tier != "confidential"
         && env.source_snapshot_id.is_none()
         && env.project_spec.secrets.is_empty()
-        && env.project_spec.credentials.is_none()
         && !create_command_cancelled(&env.state, &env.desired_state)
 }
 
@@ -116,21 +122,29 @@ pub async fn try_metal_v2_inline_create(
         return handle_environment_create_before_setup(ctx, payload, authority).await;
     }
 
-    let (image_ref, template_base) = match resolve_environment_template_config_in_memory(
-        ctx.sandbox_cfg.standard_runtime.as_ref(),
-        &row,
-        inline.prefetched_template_config.as_ref(),
-    ) {
-        Some(cfg) => cfg,
-        None => {
-            load_environment_template_config_for_runtime(
-                &ctx.pool,
+    let has_credentials = row.project_spec.credentials.is_some();
+    let wants_interception = has_credentials && ctx.front_doors.is_some();
+    let (template_cfg_res, creator_git_identity) = tokio::join!(
+        async {
+            match resolve_environment_template_config_in_memory(
                 ctx.sandbox_cfg.standard_runtime.as_ref(),
                 &row,
-            )
-            .await?
-        }
-    };
+                inline.prefetched_template_config.as_ref(),
+            ) {
+                Some(cfg) => Ok(cfg),
+                None => {
+                    load_environment_template_config_for_runtime(
+                        &ctx.pool,
+                        ctx.sandbox_cfg.standard_runtime.as_ref(),
+                        &row,
+                    )
+                    .await
+                }
+            }
+        },
+        resolve_creator_git_identity(&ctx.pool, env_id),
+    );
+    let (image_ref, template_base) = template_cfg_res?;
     let intent = environment_rendering_intent(
         &image_ref,
         &template_base,
@@ -147,36 +161,20 @@ pub async fn try_metal_v2_inline_create(
         &row,
         authority.operation_generation(),
     );
-    // Build unsigned plain inline binding inputs so `MetalDriver` can sign a
+    // Build unsigned inline binding inputs so `MetalDriver` can sign a
     // `SignedInlineBinding` (bound to the per-VM `daemon_token`) and deliver
     // it over `HostedMessage::Tokens` on warm claims (#8109).
-    if let Some(pre_captured) = pod_scope_capture(&row) {
-        let pre_claim_uid = uuid::Uuid::new_v4().to_string();
-        if let Ok(daemon_credential) = daemon_credential_for(
-            &ctx.sandbox_cfg.session_secret,
-            env_id,
-            &pre_claim_uid,
-            WorkspaceCredentialScope::Pod,
-        ) {
-            let server_url = std::env::var("CODEWIRE_FRONTEND_URL")
-                .ok()
-                .and_then(|raw| {
-                    codewire_daemon_proto::sandbox_server_origin(&raw).map(str::to_owned)
-                })
-                .unwrap_or_default();
-            let working_directory = row.project_spec.working_directory.clone();
-            claim_opts.inline_binding = Some(crate::sandbox::InlineBindingSpec {
-                pod_uid: pre_claim_uid,
-                daemon_credential,
-                projection_selection_sha256: pre_captured
-                    .projection_selection_sha256
-                    .unwrap_or_default(),
-                managed_credential_clients: pre_captured.managed_credential_clients,
-                working_directory,
-                server_url,
-            });
-        }
-    }
+    let Some(pre_captured) = pod_scope_capture(&row) else {
+        return handle_environment_create_before_setup(ctx, payload, authority).await;
+    };
+    claim_opts.inline_binding = build_metal_inline_binding_spec(
+        &ctx.sandbox_cfg.session_secret,
+        env_id,
+        &row,
+        &pre_captured,
+        wants_interception,
+        creator_git_identity,
+    );
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
     let profile = start_profile(&ctx.sandbox_cfg, &row);
@@ -209,12 +207,18 @@ pub async fn try_metal_v2_inline_create(
         .as_ref()
         .map(|hub| hub.subscribe(env_id));
 
-    // When `inline_bound = true`, `MetalDriver` already delivered the
-    // `SignedInlineBinding` over vsock via `HostedMessage::Tokens`. Skip TX1
-    // and its `pg_notify` completely and fold the workspace-binding, trust,
-    // egress, host-key, and claim rows atomically into TX3 (#8613).
+    // When `inline_bound = true` and plain (`!has_credentials`), `MetalDriver`
+    // already delivered `SignedInlineBinding` over vsock and no `EgressService::Admit`
+    // binding lookup is required before readiness: skip TX1 and fold the
+    // workspace-binding, trust, egress, host-key, and claim rows into TX3 (#8613).
+    //
+    // When `inline_bound = true` and `has_credentials`, commit TX1 now with
+    // `interception = wants_interception` so `EgressService::Admit` sees the live
+    // binding immediately (minting the per-Pod CA on attempt #1) and
+    // `credential_relay_loop` prepares the relay without waiting for the 1s tick (#8109).
     let bind_started = Instant::now();
-    let deferred_metal_binding = if inline_bound {
+    let mut active_managed_clients_encoded = pre_captured.managed_credential_clients.clone();
+    let deferred_metal_binding = if inline_bound && !has_credentials {
         let Some(captured) = pod_scope_capture(&row) else {
             anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
         };
@@ -236,6 +240,31 @@ pub async fn try_metal_v2_inline_create(
             host_public_key_openssh: inline_host_key.clone(),
             bind_duration_ms: duration_ms(bind_started.elapsed()),
         })
+    } else if inline_bound && has_credentials {
+        let (locked_env, captured_clients) = commit_credentialed_inline_tx1(
+            authority,
+            env_id,
+            &vm_id,
+            &claim_uid,
+            wants_interception,
+            inline_host_key.as_deref(),
+            bind_started,
+        )
+        .await?;
+        row = locked_env;
+        active_managed_clients_encoded = captured_clients;
+        if inline_host_key.is_some()
+            && let Some(hub) = &ctx.host_key_notifications
+        {
+            hub.notify(env_id);
+        }
+        observe_create_stage(
+            StartStage::WorkspaceBind,
+            StartPath::Cold,
+            profile,
+            bind_started.elapsed(),
+        );
+        None
     } else {
         // TX1 fallback when the worker did not inline-bind over vsock:
         // re-fence authority, store `(sandbox_claim_name, sandbox_claim_uid)`,
@@ -393,6 +422,23 @@ pub async fn try_metal_v2_inline_create(
         ),
         None => (false, None, None),
     };
+    // Fail closed before transitioning a credentialed intercepted sandbox to
+    // `running`: verify that `EgressService::Admit` actually recorded
+    // `ca_given = true` (proving per-Pod interception CA issuance) and that
+    // the Pod's front door reported every host required by its profile (#8109, #6290).
+    if inline_bound && wants_interception {
+        anyhow::ensure!(
+            daemon_ready,
+            "metal-v2 credentialed inline create: daemon did not become ready after interception CA handshake"
+        );
+        verify_inline_interception_and_front_door(
+            &ctx.pool,
+            env_id,
+            &claim_uid,
+            &active_managed_clients_encoded,
+        )
+        .await?;
+    }
     let (created_audit_event, created_audit_done) = inline
         .created_audit
         .map(InlineCreatedAudit::into_parts)
@@ -455,6 +501,297 @@ pub async fn try_metal_v2_inline_create(
         );
     }
     Ok(Some(handover))
+}
+
+#[derive(sqlx::FromRow)]
+struct CreatorGitIdentityRow {
+    git_name: Option<String>,
+    git_email: Option<String>,
+    name: Option<String>,
+    email: String,
+}
+
+/// Resolves the creator's non-secret Git author `(email, name)` in one indexed
+/// join query so `SignedInlineBinding` can apply Git identity in-guest at bind
+/// time without a 131ms post-create workspace exec (#8109).
+async fn resolve_creator_git_identity(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+) -> Option<(String, String)> {
+    let row: CreatorGitIdentityRow = sqlx::query_as(
+        "SELECT u.git_name, u.git_email, u.name, u.email
+           FROM environments e
+           JOIN users u ON u.id = e.created_by
+          WHERE e.id = $1",
+    )
+    .bind(env_id)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    let resolved_name = crate::workspace_binding::store::resolve_git_field(
+        row.git_name.as_deref(),
+        row.name.as_deref(),
+        &row.email,
+    );
+    let resolved_email = match row.git_email.as_deref() {
+        Some(email) if !email.is_empty() => email.to_owned(),
+        _ => row.email,
+    };
+    if resolved_email.is_empty() || resolved_name.is_empty() {
+        return None;
+    }
+    Some((resolved_email, resolved_name))
+}
+
+/// Builds unsigned inline binding inputs for `MetalDriver::claim_with_details`.
+/// Decodes `WorkspaceBindingClients` to its active-client wire encoding (exact
+/// parity with `WorkspaceBindingService::respond`) and strips `CODEWIRE_HOME_ROOT`
+/// from project defaults so a project can never redirect defaults writes.
+fn build_metal_inline_binding_spec(
+    session_secret: &str,
+    env_id: &str,
+    row: &EnvironmentRow,
+    pre_captured: &super::super::workspace_binding::CapturedBootstrap,
+    wants_interception: bool,
+    creator_git_identity: Option<(String, String)>,
+) -> Option<crate::sandbox::InlineBindingSpec> {
+    let active_managed_clients = if pre_captured.managed_credential_clients.is_empty() {
+        String::new()
+    } else {
+        codewire_access::WorkspaceBindingClients::decode(&pre_captured.managed_credential_clients)
+            .ok()?
+            .active
+            .encode()
+            .to_owned()
+    };
+    let pre_claim_uid = uuid::Uuid::new_v4().to_string();
+    let daemon_credential = daemon_credential_for(
+        session_secret,
+        env_id,
+        &pre_claim_uid,
+        WorkspaceCredentialScope::Pod,
+    )
+    .ok()?;
+    let server_url = std::env::var("CODEWIRE_FRONTEND_URL")
+        .ok()
+        .and_then(|raw| codewire_daemon_proto::sandbox_server_origin(&raw).map(str::to_owned))
+        .unwrap_or_default();
+    let mut defaults_environment = row.project_spec.environment.clone();
+    defaults_environment.remove(codewire_daemon::HOME_ROOT_ENV);
+    let (git_email, git_name) = match creator_git_identity {
+        Some((email, name)) => (Some(email), Some(name)),
+        None => (None, None),
+    };
+    Some(crate::sandbox::InlineBindingSpec {
+        pod_uid: pre_claim_uid,
+        daemon_credential,
+        projection_selection_sha256: pre_captured
+            .projection_selection_sha256
+            .clone()
+            .unwrap_or_default(),
+        managed_credential_clients: active_managed_clients,
+        working_directory: row.project_spec.working_directory.clone(),
+        server_url,
+        interception: wants_interception,
+        has_defaults: true,
+        defaults_environment,
+        git_email,
+        git_name,
+    })
+}
+
+/// Commits the Pod-scoped workspace binding for an inline-bound credentialed
+/// `metal-v2` VM in one Postgres transaction right after `POST /v1/vms` so
+/// `EgressService::Admit` sees the bound `interception` decision on attempt #1
+/// and `credential_relay_loop` prepares the relay immediately (#8109).
+async fn commit_credentialed_inline_tx1(
+    authority: &ActivityAuthority,
+    env_id: &str,
+    vm_id: &str,
+    claim_uid: &str,
+    wants_interception: bool,
+    inline_host_key: Option<&str>,
+    bind_started: Instant,
+) -> anyhow::Result<(EnvironmentRow, String)> {
+    let mut tx = authority.pool().begin().await?;
+    let locked_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
+        .await?;
+    let Some(captured) = pod_scope_capture(&locked_env) else {
+        tx.rollback().await?;
+        anyhow::bail!("metal-v2 credentialed inline create: workspace bootstrap capture missing");
+    };
+    let bind_log_id = uuid::Uuid::new_v4().simple().to_string();
+    let bind_meta = serde_json::json!({
+        "duration_ms": duration_ms(bind_started.elapsed()),
+        "namespace": RUNTIME_PROFILE_METAL_V2,
+        "pod_uid": claim_uid,
+        "inline_bound": true,
+        "interception": wants_interception,
+    });
+    let rows_affected = sqlx::query(
+        r#"WITH trust_ins AS (
+               INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
+               SELECT $1, false
+                WHERE NOT $10::bool
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           binding_ins AS (
+               INSERT INTO sandbox_workspace_bindings
+                   (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                    workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                    managed_credential_clients, credential_scope,
+                    interception, bound_secrets)
+               VALUES ($1, $2, $3, $4, $5, $5, NULL, $6, $7, $8, 'pod', $10, '[]'::jsonb)
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           egress_ins AS (
+               INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+               VALUES ($1, $2, '', 'disconnected')
+               ON CONFLICT (pod_uid) DO UPDATE
+                  SET environment_id = EXCLUDED.environment_id,
+                      lockdown_refusal = CASE
+                          WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                          THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+           ),
+           host_key_ins AS (
+               INSERT INTO sandbox_ssh_host_keys
+                   (environment_id, operation_generation, pod_uid, public_key_openssh)
+               SELECT $2, $6, $1, $9
+                WHERE $9::text IS NOT NULL
+               ON CONFLICT (environment_id, operation_generation) DO NOTHING
+           ),
+           log_ins AS (
+               INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+               VALUES ($11, $2, 'workspace_bind', 'completed', '', $12)
+           ),
+           relay_notify AS (
+               SELECT pg_notify($13, $2)
+           )
+           UPDATE sandbox_environment_backend
+              SET sandbox_claim_name = $4,
+                  sandbox_claim_uid = $5,
+                  pod_uid = $1,
+                  bound_at = now()
+            WHERE environment_id = $2
+              AND namespace = $3"#,
+    )
+    .bind(claim_uid)
+    .bind(env_id)
+    .bind(RUNTIME_PROFILE_METAL_V2)
+    .bind(vm_id)
+    .bind(claim_uid)
+    .bind(captured.operation_generation)
+    .bind(&captured.projection_selection_sha256)
+    .bind(&captured.managed_credential_clients)
+    .bind(inline_host_key)
+    .bind(wants_interception)
+    .bind(&bind_log_id)
+    .bind(&bind_meta)
+    .bind(super::super::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(
+        rows_affected == 1,
+        "sandbox backend row missing during credentialed metal-v2 TX1 binding"
+    );
+    tx.commit().await?;
+    Ok((locked_env, captured.managed_credential_clients))
+}
+
+/// Fail-closed check before TX3 on credentialed inline-bound `metal-v2` VMs:
+/// verifies `EgressService::Admit` recorded `ca_given = true` and reported
+/// front-door hosts covering every provider, registry, and host-bound
+/// credential selected by the profile (#8109, #6290).
+async fn verify_inline_interception_and_front_door(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    pod_uid: &str,
+    managed_credential_clients: &str,
+) -> anyhow::Result<()> {
+    let (ca_given_res, report_res, extra_hosts_res) = tokio::join!(
+        crate::egress::interception_trust::read(pool, pod_uid),
+        crate::egress::front_door_hosts::read(pool, pod_uid),
+        load_profile_bound_hosts(pool, env_id),
+    );
+    if ca_given_res? != Some(true) {
+        anyhow::bail!(
+            "metal-v2 credentialed inline create: interception CA trust not recorded for pod {pod_uid}"
+        );
+    }
+    let Some(report) = report_res? else {
+        anyhow::bail!(
+            "metal-v2 credentialed inline create: front-door host report missing for pod {pod_uid}"
+        );
+    };
+    let extra_hosts = extra_hosts_res?;
+    let missing =
+        missing_inline_front_door_hosts(managed_credential_clients, &report, &extra_hosts)?;
+    if !missing.is_empty() {
+        let _ = crate::egress::front_door_hosts::record_unserved(pool, pod_uid, &missing).await;
+        return Err(super::front_door_hosts::FrontDoorHostsUnserved { hosts: missing }.into());
+    }
+    Ok(())
+}
+
+/// Loads any canonical bound registry or generic host-bound credential hosts
+/// attached to `env_id`'s pinned profile revision.
+async fn load_profile_bound_hosts(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let Ok(parsed_env_id) = codewire_access::EnvironmentId::parse(env_id) else {
+        return Ok(Vec::new());
+    };
+    let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
+        pool.clone(),
+        codewire_access::builtin_provider_catalog(),
+    );
+    let (reg_res, cred_res) = tokio::join!(
+        profiles.bound_registry_bindings(&parsed_env_id),
+        profiles.bound_credential_bindings(&parsed_env_id),
+    );
+    let reserved = codewire_access::ReservedHosts::default();
+    let mut hosts = std::collections::BTreeSet::new();
+    for (_id, stored) in reg_res? {
+        if let Ok(parsed) = stored.parse(&reserved) {
+            for host in parsed.all_bound_hosts() {
+                hosts.insert(host.as_str().to_owned());
+            }
+        }
+    }
+    for (_id, stored) in cred_res? {
+        if let Ok(parsed) = stored.parse(&reserved) {
+            for host in parsed.hosts() {
+                hosts.insert(host.as_str().to_owned());
+            }
+        }
+    }
+    Ok(hosts.into_iter().collect())
+}
+
+/// Pure front-door host coverage check matching `WorkspaceBindingService::front_door_serves_reported`.
+fn missing_inline_front_door_hosts(
+    managed_credential_clients: &str,
+    report: &crate::egress::front_door_hosts::FrontDoorReport,
+    extra_bound_hosts: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let clients = if managed_credential_clients.is_empty() {
+        codewire_access::ManagedCredentialClients::default()
+    } else {
+        codewire_access::WorkspaceBindingClients::decode(managed_credential_clients)
+            .map_err(|_| anyhow::anyhow!("invalid managed_credential_clients encoding"))?
+            .intercepted
+    };
+    let intercepts = crate::egress::assignment::interception_bindings(true, clients)
+        .map_err(|_| anyhow::anyhow!("failed to compute interception bindings"))?;
+    let needed = crate::egress::front_door_hosts::needed(&intercepts);
+    let mut missing = crate::egress::front_door_hosts::missing(&needed, &report.hosts);
+    if !report.bound_routes {
+        missing.extend(extra_bound_hosts.iter().cloned());
+    }
+    Ok(missing)
 }
 
 /// Returns folded daemon readiness directly from `POST /v1/vms` when the guest
@@ -630,6 +967,24 @@ mod tests {
         from_snapshot.source_snapshot_id = Some("snap-1".to_owned());
         assert!(!can_single_pass_metal_inline_create(&from_snapshot));
 
+        let mut with_credentials = sample_metal_row();
+        with_credentials.project_spec.credentials = Some(codewire_project::CredentialBinding {
+            profile: "default".to_owned(),
+        });
+        assert!(can_single_pass_metal_inline_create(&with_credentials));
+
+        let mut confidential_with_credentials = with_credentials.clone();
+        confidential_with_credentials.isolation_tier = "confidential".to_owned();
+        assert!(!can_single_pass_metal_inline_create(
+            &confidential_with_credentials
+        ));
+
+        let mut snapshot_with_credentials = with_credentials;
+        snapshot_with_credentials.source_snapshot_id = Some("snap-1".to_owned());
+        assert!(!can_single_pass_metal_inline_create(
+            &snapshot_with_credentials
+        ));
+
         let mut with_secrets = sample_metal_row();
         with_secrets.project_spec.secrets.project = "proj-1".to_owned();
         assert!(!can_single_pass_metal_inline_create(&with_secrets));
@@ -637,6 +992,115 @@ mod tests {
         let mut cancelled = sample_metal_row();
         cancelled.desired_state = "destroyed".to_owned();
         assert!(!can_single_pass_metal_inline_create(&cancelled));
+    }
+
+    #[test]
+    fn build_metal_inline_binding_spec_decodes_active_clients_strips_home_root_and_sets_interception()
+     {
+        let mut row = sample_metal_row();
+        row.project_spec
+            .environment
+            .insert("FOO".to_owned(), "bar".to_owned());
+        row.project_spec.environment.insert(
+            codewire_daemon::HOME_ROOT_ENV.to_owned(),
+            "/tmp/spoof".to_owned(),
+        );
+        let anthropic =
+            codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic"]).unwrap();
+        let clients = codewire_access::WorkspaceBindingClients {
+            active: anthropic,
+            intercepted: anthropic,
+        };
+        let captured = super::super::super::workspace_binding::CapturedBootstrap {
+            operation_generation: 1,
+            projection_selection_sha256: Some("a".repeat(64)),
+            managed_credential_clients: clients.encode().to_owned(),
+        };
+
+        let spec = build_metal_inline_binding_spec(
+            "synthetic-session-secret-for-test-only",
+            "5f0c6a1e-0000-4000-8000-000000000010",
+            &row,
+            &captured,
+            true,
+            Some(("dev@codewire.test".to_owned(), "Dev User".to_owned())),
+        )
+        .expect("inline binding spec");
+        assert!(spec.interception);
+        assert!(spec.has_defaults);
+        assert_eq!(
+            spec.managed_credential_clients,
+            clients.active.encode(),
+            "guest inline binding must receive active clients encoding"
+        );
+        assert_eq!(
+            spec.defaults_environment.get("FOO").map(String::as_str),
+            Some("bar")
+        );
+        assert!(
+            !spec
+                .defaults_environment
+                .contains_key(codewire_daemon::HOME_ROOT_ENV)
+        );
+        assert_eq!(spec.git_email.as_deref(), Some("dev@codewire.test"));
+        assert_eq!(spec.git_name.as_deref(), Some("Dev User"));
+
+        // Debug redacts daemon_credential and personal git identity.
+        let dbg = format!("{spec:?}");
+        assert!(!dbg.contains("dev@codewire.test"));
+        assert!(!dbg.contains("Dev User"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn missing_inline_front_door_hosts_fails_closed_on_missing_provider_or_bound_routes() {
+        let anthropic =
+            codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic"]).unwrap();
+        let clients = codewire_access::WorkspaceBindingClients {
+            active: anthropic,
+            intercepted: anthropic,
+        };
+        let encoded = clients.encode();
+        let intercepts =
+            crate::egress::assignment::interception_bindings(true, clients.intercepted).unwrap();
+        let needed = crate::egress::front_door_hosts::needed(&intercepts);
+        assert!(!needed.is_empty());
+
+        // Complete report passes.
+        let complete = crate::egress::front_door_hosts::FrontDoorReport {
+            hosts: needed.clone(),
+            bound_routes: true,
+        };
+        assert!(
+            missing_inline_front_door_hosts(&encoded, &complete, &["registry.example".to_owned()])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Missing provider host fails closed.
+        let empty_report = crate::egress::front_door_hosts::FrontDoorReport {
+            hosts: std::collections::BTreeSet::new(),
+            bound_routes: true,
+        };
+        let missing_provider =
+            missing_inline_front_door_hosts(&encoded, &empty_report, &[]).unwrap();
+        assert_eq!(missing_provider, vec!["api.anthropic.com".to_owned()]);
+
+        // Extra bound host without bound_routes fails closed.
+        let no_bound_routes = crate::egress::front_door_hosts::FrontDoorReport {
+            hosts: needed,
+            bound_routes: false,
+        };
+        let missing_bound = missing_inline_front_door_hosts(
+            &encoded,
+            &no_bound_routes,
+            &["api.internal.example".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(missing_bound, vec!["api.internal.example".to_owned()]);
+
+        // Malformed clients encoding fails closed with Err.
+        assert!(missing_inline_front_door_hosts("not-valid-clients", &complete, &[]).is_err());
     }
 
     #[test]
