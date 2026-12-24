@@ -2433,6 +2433,10 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/native-mesh-listener.py|\
       scripts/runtime/dev/reliability-canary.py|\
       scripts/runtime/dev/computesdk-rollout-soak.py|\
+      scripts/runtime/dev/smoke-dev-combinatorial-matrix.sh|\
+      scripts/runtime/dev/smoke-dev-exec-soak.sh|\
+      scripts/runtime/dev/smoke-dev-rollout-under-load.sh|\
+      scripts/runtime/dev/run-prerelease-soak-suite.sh|\
       scripts/runtime/dev/with-dev-smoke-auth.sh|\
       scripts/runtime/prod/provision-prod-smoke-user.sh|\
       scripts/runtime/prod/with-prod-smoke-auth.sh|\
@@ -2467,6 +2471,10 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-native-mesh-listener.py|\
       scripts/runtime/tests/test-reliability-canary.py|\
       scripts/runtime/tests/test-computesdk-rollout-soak.py|\
+      scripts/runtime/tests/test-smoke-dev-combinatorial-matrix.sh|\
+      scripts/runtime/tests/test-smoke-dev-exec-soak.sh|\
+      scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh|\
+      scripts/runtime/tests/test-run-prerelease-soak-suite.sh|\
       scripts/runtime/tests/fixtures/local-platform/__local-credential-authority|\
       scripts/runtime/tests/test-smoke-dev.sh|\
       scripts/runtime/tests/test-smoke-dev-application-secrets.sh|\

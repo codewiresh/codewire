@@ -1704,6 +1704,10 @@ run_dev_smoke_script_tests() {
   python3 -B scripts/runtime/tests/test-native-mesh-listener.py
   python3 -B scripts/runtime/tests/test-reliability-canary.py
   python3 -B scripts/runtime/tests/test-computesdk-rollout-soak.py
+  scripts/runtime/tests/test-smoke-dev-combinatorial-matrix.sh
+  scripts/runtime/tests/test-smoke-dev-exec-soak.sh
+  scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh
+  scripts/runtime/tests/test-run-prerelease-soak-suite.sh
 STEPS
 }
 

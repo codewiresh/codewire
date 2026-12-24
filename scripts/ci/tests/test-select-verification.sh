@@ -1376,6 +1376,10 @@ for ssh_input in scripts/runtime/dev/provider-ssh-smoke.sh scripts/runtime/tests
     scripts/runtime/dev/native-mesh-listener.py scripts/runtime/tests/test-native-mesh-listener.py \
     scripts/runtime/dev/reliability-canary.py scripts/runtime/tests/test-reliability-canary.py \
     scripts/runtime/dev/computesdk-rollout-soak.py scripts/runtime/tests/test-computesdk-rollout-soak.py \
+    scripts/runtime/dev/smoke-dev-combinatorial-matrix.sh scripts/runtime/tests/test-smoke-dev-combinatorial-matrix.sh \
+    scripts/runtime/dev/smoke-dev-exec-soak.sh scripts/runtime/tests/test-smoke-dev-exec-soak.sh \
+    scripts/runtime/dev/smoke-dev-rollout-under-load.sh scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh \
+    scripts/runtime/dev/run-prerelease-soak-suite.sh scripts/runtime/tests/test-run-prerelease-soak-suite.sh \
     scripts/runtime/tests/fixtures/local-platform/__local-credential-authority; do
   run_paths_case provider_ssh_dev_smoke pull_request refs/pull/5017/head false \
     'policy dev_smoke_script_tests security security_js' "$ssh_input"
