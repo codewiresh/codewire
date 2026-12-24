@@ -59,63 +59,66 @@ def trigger(
     api,
     sha: str,
     *,
+    propose_job: str = PROPOSE_JOB,
+    already_handled: tuple[str, ...] = ALREADY_HANDLED,
+    image_label: str = "cw-egress",
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     log: Callable[[str], None] = print,
 ) -> int:
-    """Rerun support-images.yaml's egress pin proposal job if it finished early."""
+    """Rerun support-images.yaml's pin proposal job if it finished early."""
     try:
         runs = verdicts.main_push_runs(api, SUPPORT_WORKFLOW, sha)
         if not runs:
-            log(f"no {SUPPORT_WORKFLOW} push run for {sha}; next main push will propose the cw-egress pin")
+            log(f"no {SUPPORT_WORKFLOW} push run for {sha}; next main push will propose the {image_label} pin")
             return 0
         run_id = max(run["id"] for run in runs)
         deadline = clock() + wait_seconds
         refused = False
         while True:
             jobs = verdicts.jobs_of(api, run_id)
-            if not any(job.get("name") == PROPOSE_JOB for job in jobs):
-                log(f"{SUPPORT_WORKFLOW} run {run_id} has no '{PROPOSE_JOB}' job; skipping")
+            if not any(job.get("name") == propose_job for job in jobs):
+                log(f"{SUPPORT_WORKFLOW} run {run_id} has no '{propose_job}' job; skipping")
                 return 0
-            propose = verdicts.named_job(jobs, PROPOSE_JOB, run_id)
+            propose = verdicts.named_job(jobs, propose_job, run_id)
             job_id = propose["id"]
             state = verdicts.state_of(propose)
             if state in ("skipped", "cancelled"):
-                log(f"{SUPPORT_WORKFLOW} run {run_id}'s '{PROPOSE_JOB}' job {job_id} is {state}; skipping")
+                log(f"{SUPPORT_WORKFLOW} run {run_id}'s '{propose_job}' job {job_id} is {state}; skipping")
                 return 0
             if state == "not-started":
                 log(
-                    f"{SUPPORT_WORKFLOW} run {run_id}'s '{PROPOSE_JOB}' job {job_id} has not started; "
-                    f"it will read the newly signed cw-egress fingerprint tag when it runs"
+                    f"{SUPPORT_WORKFLOW} run {run_id}'s '{propose_job}' job {job_id} has not started; "
+                    f"it will read the newly signed {image_label} fingerprint tag when it runs"
                 )
                 return 0
             if state in ("success", "failure"):
                 text = api.get_text(f"/actions/jobs/{job_id}/logs")
-                if any(line in text for line in ALREADY_HANDLED):
+                if any(line in text for line in already_handled):
                     log(
-                        f"{SUPPORT_WORKFLOW} run {run_id}'s '{PROPOSE_JOB}' job {job_id} "
-                        f"already handled the cw-egress pin for {sha}"
+                        f"{SUPPORT_WORKFLOW} run {run_id}'s '{propose_job}' job {job_id} "
+                        f"already handled the {image_label} pin for {sha}"
                     )
                     return 0
                 if refused:
                     log(
                         f"::warning::Forgejo refused to rerun {SUPPORT_WORKFLOW} run {run_id}'s "
-                        f"'{PROPOSE_JOB}' job {job_id} (HTTP 400); next main push will propose the pin"
+                        f"'{propose_job}' job {job_id} (HTTP 400); next main push will propose the pin"
                     )
                     return 0
                 status = api.post(f"/actions/jobs/{job_id}/rerun")
                 if status in (200, 201, 204):
                     log(
-                        f"reran {SUPPORT_WORKFLOW} run {run_id}'s '{PROPOSE_JOB}' job {job_id} "
-                        f"for {sha} after cw-egress signing completed"
+                        f"reran {SUPPORT_WORKFLOW} run {run_id}'s '{propose_job}' job {job_id} "
+                        f"for {sha} after {image_label} signing completed"
                     )
                     return 0
                 if status != 400:
                     log(
                         f"::warning::Forgejo refused to rerun {SUPPORT_WORKFLOW} run {run_id}'s "
-                        f"'{PROPOSE_JOB}' job {job_id} (HTTP {status}); next main push will propose the pin"
+                        f"'{propose_job}' job {job_id} (HTTP {status}); next main push will propose the pin"
                     )
                     return 0
                 refused = True
@@ -123,13 +126,13 @@ def trigger(
                 refused = False
             if clock() >= deadline:
                 log(
-                    f"::warning::{SUPPORT_WORKFLOW} run {run_id}'s '{PROPOSE_JOB}' job {job_id} was still "
+                    f"::warning::{SUPPORT_WORKFLOW} run {run_id}'s '{propose_job}' job {job_id} was still "
                     f"running after {int(wait_seconds)} s; next main push will propose the pin if needed"
                 )
                 return 0
             sleep(poll_seconds)
     except verdicts.Unproven as exc:
-        log(f"::warning::cannot trigger cw-egress pin proposal for {sha} ({exc}); next main push will propose")
+        log(f"::warning::cannot trigger {image_label} pin proposal for {sha} ({exc}); next main push will propose")
         return 0
 
 
@@ -142,10 +145,17 @@ def seconds(environ: dict[str, str], key: str, default: int) -> int:
     return int(value)
 
 
-def main() -> int:
+def run_main(
+    *,
+    propose_job: str = PROPOSE_JOB,
+    already_handled: tuple[str, ...] = ALREADY_HANDLED,
+    image_label: str = "cw-egress",
+    wait_env: str = "CODEWIRE_EGRESS_PIN_PROPOSE_WAIT_SECONDS",
+    poll_env: str = "CODEWIRE_EGRESS_PIN_PROPOSE_POLL_SECONDS",
+) -> int:
     environ = dict(os.environ)
     if environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") != "refs/heads/main":
-        print("::error::only main's push deploy-dev run triggers cw-egress pin proposal", file=sys.stderr)
+        print(f"::error::only main's push deploy-dev run triggers {image_label} pin proposal", file=sys.stderr)
         return 2
     sha = environ.get("GITHUB_SHA", "")
     if not HEX40_RE.fullmatch(sha):
@@ -154,14 +164,21 @@ def main() -> int:
     try:
         api = verdicts.ForgejoAPI.from_environ(environ)
     except verdicts.Unproven as exc:
-        print(f"::warning::cannot trigger cw-egress pin proposal: Forgejo API unusable ({exc})")
+        print(f"::warning::cannot trigger {image_label} pin proposal: Forgejo API unusable ({exc})")
         return 0
     return trigger(
         api,
         sha,
-        wait_seconds=seconds(environ, "CODEWIRE_EGRESS_PIN_PROPOSE_WAIT_SECONDS", DEFAULT_WAIT_SECONDS),
-        poll_seconds=seconds(environ, "CODEWIRE_EGRESS_PIN_PROPOSE_POLL_SECONDS", DEFAULT_POLL_SECONDS),
+        propose_job=propose_job,
+        already_handled=already_handled,
+        image_label=image_label,
+        wait_seconds=seconds(environ, wait_env, DEFAULT_WAIT_SECONDS),
+        poll_seconds=seconds(environ, poll_env, DEFAULT_POLL_SECONDS),
     )
+
+
+def main() -> int:
+    return run_main()
 
 
 if __name__ == "__main__":

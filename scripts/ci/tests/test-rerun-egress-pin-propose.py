@@ -13,12 +13,13 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts/ci/deploy/rerun-egress-pin-propose.py"
+METAL_WORKER_SCRIPT = ROOT / "scripts/ci/deploy/rerun-metal-worker-pin-propose.py"
 WORKFLOW = ROOT / ".gitea/workflows/deploy-dev.yaml"
 SHA = "426f278a03de913092b12b58f0b43af10fbdcb43"
 
 
-def load_module():
-    spec = importlib.util.spec_from_file_location("codewire_ci_rerun_egress_pin_propose", SCRIPT)
+def load_module(path: Path = SCRIPT, name: str = "codewire_ci_rerun_egress_pin_propose"):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -27,6 +28,7 @@ def load_module():
 
 
 mod = load_module()
+mw_mod = load_module(METAL_WORKER_SCRIPT, "codewire_ci_rerun_metal_worker_pin_propose")
 
 
 class FakeAPI:
@@ -153,6 +155,42 @@ class RerunEgressPinProposeTest(unittest.TestCase):
         self.assertTrue(step.get("continue-on-error"))
         self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
         self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-egress-pin-propose.py")
+
+    def test_metal_worker_reruns_when_propose_finished_before_signing(self) -> None:
+        api = FakeAPI(
+            [support_run()],
+            [[{"id": 968248, "name": mw_mod.PROPOSE_JOB, "status": "completed", "conclusion": "success"}]],
+            logs="metal-worker image pin: no signed image of fingerprint abc yet; Dev delivery signs one after main CI verifies it\n",
+        )
+        messages: list[str] = []
+        rc = mw_mod.trigger(api, SHA, log=messages.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.posts, ["/actions/jobs/968248/rerun"])
+        self.assertTrue(any("cw-metal-worker signing completed" in m for m in messages))
+
+    def test_metal_worker_skips_rerun_when_already_proposed(self) -> None:
+        api = FakeAPI(
+            [support_run()],
+            [[{"id": 968248, "name": mw_mod.PROPOSE_JOB, "status": "completed", "conclusion": "success"}]],
+            logs="metal-worker image pin: opened proposal #12 for sha256:abc\n",
+        )
+        messages: list[str] = []
+        rc = mw_mod.trigger(api, SHA, log=messages.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.posts, [])
+        self.assertTrue(any("already handled" in m for m in messages))
+
+    def test_deploy_dev_workflow_wires_metal_worker_trigger_after_fp_tag(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["sign-metal-worker-image"]["steps"]
+        names = [s.get("name", "") for s in steps]
+        tag_idx = names.index("Publish the metal-worker fingerprint tag")
+        trigger_idx = names.index("Trigger cw-metal-worker image pin proposal")
+        self.assertGreater(trigger_idx, tag_idx)
+        step = steps[trigger_idx]
+        self.assertTrue(step.get("continue-on-error"))
+        self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
+        self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-metal-worker-pin-propose.py")
 
 
 if __name__ == "__main__":

@@ -371,6 +371,9 @@ kind_tool_test_input() {
 # - egress-pin: only deployments/k8s/egress/kustomization.yaml, the single
 #   digest pin for cw-egress. Policy's egress-manifests check and Deploy's
 #   Kustomize rendering cover it without running Go, SDK or JS suites.
+# - metal-worker-pin: only deployments/k8s/metal-worker/kustomization.yaml,
+#   the single digest pin for cw-metal-worker (#8109). Policy and Deploy cover
+#   it without running Go, SDK or JS suites.
 change_class() {
   local list="$1" path class='' count=0
   while IFS= read -r path; do
@@ -385,6 +388,8 @@ change_class() {
         path_class=nix-release-pin ;;
       deployments/k8s/egress/kustomization.yaml)
         path_class=egress-pin ;;
+      deployments/k8s/metal-worker/kustomization.yaml)
+        path_class=metal-worker-pin ;;
       *) printf 'general\n'; return ;;
     esac
     if [ -z "$class" ]; then
@@ -877,6 +882,10 @@ if [ "$event_selected" = false ]; then
       ;;
     egress-pin)
       echo "selector: change class egress-pin; Policy's egress-manifests check and Deploy cover it" >&2
+      select_token deploy
+      ;;
+    metal-worker-pin)
+      echo "selector: change class metal-worker-pin; Policy and Deploy cover it" >&2
       select_token deploy
       ;;
   esac
@@ -2772,6 +2781,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/deploy/rerun-dev-publish.py|\
       scripts/ci/tests/test-rerun-dev-publish.py|\
       scripts/ci/deploy/rerun-egress-pin-propose.py|\
+      scripts/ci/deploy/rerun-metal-worker-pin-propose.py|\
       scripts/ci/tests/test-rerun-egress-pin-propose.py|\
       scripts/ci/deploy/wait-for-dev-delivery-turn.py|\
       scripts/ci/tests/test-wait-for-dev-delivery-turn.py|\
@@ -2983,6 +2993,10 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/egress-image-pin.py|\
       scripts/ci/tests/test-propose-egress-image-pin.sh|\
       scripts/ci/tests/test-egress-image-pin-verify.sh|\
+      scripts/ci/images/propose-metal-worker-image-pin.sh|\
+      scripts/ci/images/metal-worker-image-pin.py|\
+      scripts/ci/tests/test-propose-metal-worker-image-pin.sh|\
+      scripts/ci/tests/test-metal-worker-image-pin-verify.sh|\
       scripts/ci/images/pod-runtime-image-pin.py|\
       scripts/ci/tests/test-pod-runtime-image-pin.sh|\
       scripts/ci/images/kvm-device-plugin-image-pin.py|\

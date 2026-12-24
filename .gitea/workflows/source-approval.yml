@@ -253,6 +253,41 @@ jobs:
           print(f"egress image pin: layout proved ({digest})")
           PY
 
+      # The cw-metal-worker image pin (#8109): a change to deployments/k8s/metal-worker/kustomization.yaml
+      # is verified from protected base as pure data for canonical digest-only pin syntax.
+      - name: Prove the cw-metal-worker image pin layout from protected base
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/.source-approval-base"
+          cand="$GITHUB_WORKSPACE/candidate"
+          pin_rel="deployments/k8s/metal-worker/kustomization.yaml"
+          tool="$base/scripts/ci/images/metal-worker-image-pin.py"
+          if [[ -f "$base/$pin_rel" && -f "$cand/$pin_rel" ]] && cmp -s "$base/$pin_rel" "$cand/$pin_rel"; then
+            echo "metal-worker image pin: unchanged from base; nothing to prove"
+            exit 0
+          fi
+          [[ -f "$tool" && ! -L "$tool" ]] || {
+            echo "protected-base metal-worker pin tool is not a regular file: $tool" >&2
+            exit 65
+          }
+          python3 -I -B - "$cand/$pin_rel" "$tool" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+
+          cand_path, tool_path = Path(sys.argv[1]), Path(sys.argv[2])
+          if not cand_path.is_file() or cand_path.is_symlink():
+              sys.exit("metal-worker image pin: candidate kustomization.yaml is missing or a symlink")
+          spec = importlib.util.spec_from_file_location("metal_worker_pin_base", tool_path)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          digest = mod.pinned(cand_path.read_text(encoding="utf-8"))
+          if not digest:
+              sys.exit("metal-worker image pin: candidate kustomization.yaml pins no digest")
+          print(f"metal-worker image pin: layout proved ({digest})")
+          PY
+
       - name: Verify the mounted advisory bundle
         id: advisories
         shell: bash

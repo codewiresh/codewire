@@ -813,9 +813,10 @@ grep -Fq 'CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.ou
 source_check_line="$(grep -n 'metal-worker-image-tag.sh source-digest' <<<"$metal_worker_sign_job" | cut -d: -f1)"
 sign_line="$(grep -n 'sign-runtime-image-set.sh --metal-worker' <<<"$metal_worker_sign_job" | cut -d: -f1)"
 tag_line="$(grep -n 'metal-worker-image-tag.sh tag' <<<"$metal_worker_sign_job" | cut -d: -f1)"
-[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
-  ((source_check_line < sign_line && sign_line < tag_line)) ||
-  fail 'the metal-worker sign job does not check the source tag, then sign, then tag, in that order'
+trigger_line="$(grep -n 'rerun-metal-worker-pin-propose.py' <<<"$metal_worker_sign_job" | cut -d: -f1)"
+[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" && -n "$trigger_line" ]] &&
+  ((source_check_line < sign_line && sign_line < tag_line && tag_line < trigger_line)) ||
+  fail 'the metal-worker sign job does not check the source tag, then sign, then tag, then trigger pin proposal, in that order'
 # The in-TEE SEV-SNP Trustee custody daemon image (codewire-trustee-custody, #76)
 # is built and signed the same way.
 [[ -n "$trustee_custody_build_job" && -n "$trustee_custody_sign_job" ]] || fail 'the trustee-custody build or sign job is missing'

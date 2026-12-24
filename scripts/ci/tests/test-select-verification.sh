@@ -895,6 +895,7 @@ run_paths_case dev_delivery_trigger push refs/heads/main false \
   scripts/ci/deploy/rerun-dev-publish.py \
   scripts/ci/tests/test-rerun-dev-publish.py \
   scripts/ci/deploy/rerun-egress-pin-propose.py \
+  scripts/ci/deploy/rerun-metal-worker-pin-propose.py \
   scripts/ci/tests/test-rerun-egress-pin-propose.py
 run_paths_case dev_delivery_failure_recovery pull_request refs/pull/6173/head false \
   'deploy policy security security_js' \
@@ -2387,6 +2388,10 @@ run_paths_case workspace_image_pin_proposal pull_request refs/pull/2255/head fal
   scripts/ci/images/egress-image-pin.py \
   scripts/ci/tests/test-propose-egress-image-pin.sh \
   scripts/ci/tests/test-egress-image-pin-verify.sh \
+  scripts/ci/images/propose-metal-worker-image-pin.sh \
+  scripts/ci/images/metal-worker-image-pin.py \
+  scripts/ci/tests/test-propose-metal-worker-image-pin.sh \
+  scripts/ci/tests/test-metal-worker-image-pin-verify.sh \
   scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh \
   scripts/ci/tests/test-fetch-openbao-workspace-pin-bot-token.sh
 # The owner-dispatched SDK releases select the release proofs (#3512); each
@@ -2430,6 +2435,15 @@ run_paths_case egress_pin pull_request refs/pull/6981/head false \
 run_paths_case egress_pin_with_manifest pull_request refs/pull/6981/head false \
   'ci_script_tests confidential_script_tests deploy go_consumer_interop go_support policy release security security_idp_kek security_js' \
   deployments/k8s/egress/kustomization.yaml deployments/k8s/egress/network-policy.yaml
+# The cw-metal-worker digest bump alone is the metal-worker-pin change class
+# (#8109): Policy and Deploy cover it without Go/release/JS suites; mixing with
+# another manifest falls back to general.
+run_paths_case metal_worker_pin pull_request refs/pull/8109/head false \
+  'deploy policy' \
+  deployments/k8s/metal-worker/kustomization.yaml
+run_paths_case metal_worker_pin_with_manifest pull_request refs/pull/8109/head false \
+  'ci_script_tests confidential_script_tests deploy go_consumer_interop go_support policy release security security_idp_kek security_js' \
+  deployments/k8s/metal-worker/kustomization.yaml deployments/k8s/metal-worker/network-policy.yaml
 # Removing the token-based releases needs only the release proofs (#3512).
 run_paths_case retired_sdk_token_releases pull_request refs/pull/3512/head false \
   'confidential_script_tests go_consumer_interop go_support policy release security security_js' \

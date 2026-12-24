@@ -1137,6 +1137,16 @@ jobs:
           set -euo pipefail
           scripts/ci/images/metal-worker-image-tag.sh tag "$CODEWIRE_METAL_WORKER_CANDIDATE" "$CODEWIRE_METAL_WORKER_FINGERPRINT"
 
+      # Trigger support-images.yaml's pin proposal immediately after the
+      # verified fp- tag is published, keeping the bot token bound solely to
+      # support-images.yaml on push to main (zero trust widening).
+      - name: Trigger cw-metal-worker image pin proposal
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ci/deploy/rerun-metal-worker-pin-propose.py
+
   # The in-TEE SEV-SNP Trustee custody daemon image (`codewire-trustee-custody`,
   # #76) is built and signed here and never delivered, exactly as cw-egress,
   # kvm-device-plugin, and metal-worker are: only a pinned digest in the

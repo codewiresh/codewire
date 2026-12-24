@@ -130,7 +130,8 @@ sign_job="$(sed -n '/^  sign-support-images:/,/^  publish-confidential-probe:/p'
 probe_job="$(sed -n '/^  publish-confidential-probe:/,/^  scan-support-images:/p' "$WORKFLOW")"
 scan_job="$(sed -n '/^  scan-support-images:/,/^  propose-workspace-image-pin:/p' "$WORKFLOW")"
 pin_job="$(sed -n '/^  propose-workspace-image-pin:/,/^  # The cw-egress pin/p' "$WORKFLOW")"
-egress_pin_job="$(sed -n '/^  propose-egress-image-pin:/,/^  alias-support-pair:/p' "$WORKFLOW")"
+egress_pin_job="$(sed -n '/^  propose-egress-image-pin:/,/^  # The cw-metal-worker pin/p' "$WORKFLOW")"
+metal_worker_pin_job="$(sed -n '/^  propose-metal-worker-image-pin:/,/^  alias-support-pair:/p' "$WORKFLOW")"
 alias_job="$(sed -n '/^  alias-support-pair:/,$p' "$WORKFLOW")"
 if grep -Fq 'publish-workspace-systemd' "$WORKFLOW" || grep -Fq 'workspace-systemd' "$WORKFLOW"; then
   fail 'retired separate workspace-systemd job must stay removed from support-images.yaml'
@@ -1307,6 +1308,24 @@ grep -Fq 'persist-credentials: false' <<<"$egress_pin_job" ||
   fail 'the cw-egress pin proposal keeps the job token in its checkout'
 if grep -Eq 'sign-runtime-image-set|egress-image-tag.sh tag|build-push|publish-image' <<<"$egress_pin_job"; then
   fail 'the cw-egress pin proposal builds, signs, tags or publishes'
+fi
+
+# The cw-metal-worker pin proposal (#8109) follows the exact same trust
+# boundary as cw-egress: main push only, bot token + Harbor pull only, and
+# proposes only through the verifying script.
+[[ -n "$metal_worker_pin_job" ]] || fail 'the cw-metal-worker pin proposal job is missing'
+grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$metal_worker_pin_job" ||
+  fail 'the cw-metal-worker pin proposal runs on more than main'"'"'s push'
+grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$metal_worker_pin_job" &&
+  grep -Fq 'scripts/ci/images/propose-metal-worker-image-pin.sh' <<<"$metal_worker_pin_job" ||
+  fail 'the cw-metal-worker pin proposal does not run the verifying proposer as the bot'
+grep -Fq 'persist-credentials: false' <<<"$metal_worker_pin_job" ||
+  fail 'the cw-metal-worker pin proposal keeps the job token in its checkout'
+# shellcheck disable=SC2016
+grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" <<<"$metal_worker_pin_job" ||
+  fail 'propose-metal-worker-image-pin does not wire CODEWIRE_REQUIRE_OS_SCAN'
+if grep -Eq 'sign-runtime-image-set|metal-worker-image-tag.sh tag|build-push|publish-image' <<<"$metal_worker_pin_job"; then
+  fail 'the cw-metal-worker pin proposal builds, signs, tags or publishes'
 fi
 
 echo 'support-image workflow contract: OK'

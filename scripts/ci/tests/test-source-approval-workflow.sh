@@ -430,6 +430,13 @@ awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ 
      capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$egress_pin_step"
 [[ -s "$egress_pin_step" ]] || fail 'missing egress image pin proof step in source-approval.yml'
 
+metal_worker_pin_step="$FIXTURE/metal-worker-pin-step.sh"
+awk '/^      - name: Prove the cw-metal-worker image pin layout from protected base$/ { found = 1; next }
+     found && /^        run: \|$/ { capture = 1; next }
+     capture && /^      - name:/ { exit }
+     capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$metal_worker_pin_step"
+[[ -s "$metal_worker_pin_step" ]] || fail 'missing metal-worker image pin proof step in source-approval.yml'
+
 ws_same="$FIXTURE/ws-pin-same"
 mkdir -p "$ws_same/.source-approval-base/crates/codewire-workspace-image/src" \
          "$ws_same/.source-approval-base/scripts/ci/images" \
@@ -730,6 +737,24 @@ printf 'images:\n  - name: git.example.com/codewire/egress\n    newName: evil.ex
   >"$eg_ws/candidate/deployments/k8s/egress/kustomization.yaml"
 if (cd "$eg_ws" && GITHUB_WORKSPACE="$eg_ws" bash -euo pipefail "$egress_pin_step") >"$eg_ws.bad.out" 2>&1; then
   fail 'egress pin with newName was accepted'
+fi
+
+mw_ws="$FIXTURE/metal-worker-pin-test"
+mkdir -p "$mw_ws/.source-approval-base/deployments/k8s/metal-worker" \
+         "$mw_ws/.source-approval-base/scripts/ci/images" \
+         "$mw_ws/candidate/deployments/k8s/metal-worker"
+cp "$ROOT/deployments/k8s/metal-worker/kustomization.yaml" "$mw_ws/.source-approval-base/deployments/k8s/metal-worker/kustomization.yaml"
+cp "$ROOT/scripts/ci/images/egress-image-pin.py" "$mw_ws/.source-approval-base/scripts/ci/images/egress-image-pin.py"
+cp "$ROOT/scripts/ci/images/metal-worker-image-pin.py" "$mw_ws/.source-approval-base/scripts/ci/images/metal-worker-image-pin.py"
+sed 's/sha256:[0-9a-f]\{64\}/sha256:0000000000000000000000000000000000000000000000000000000000000001/' \
+  "$ROOT/deployments/k8s/metal-worker/kustomization.yaml" >"$mw_ws/candidate/deployments/k8s/metal-worker/kustomization.yaml"
+(cd "$mw_ws" && GITHUB_WORKSPACE="$mw_ws" bash -euo pipefail "$metal_worker_pin_step") >"$mw_ws.out" 2>&1 ||
+  fail "valid metal-worker pin layout was refused: $(cat "$mw_ws.out")"
+grep -Fq 'layout proved' "$mw_ws.out" || fail "unexpected metal-worker pin output: $(cat "$mw_ws.out")"
+printf 'images:\n  - name: git.example.com/codewire/metal-worker\n    newName: evil.example/metal-worker\n    digest: sha256:0000000000000000000000000000000000000000000000000000000000000001\n' \
+  >"$mw_ws/candidate/deployments/k8s/metal-worker/kustomization.yaml"
+if (cd "$mw_ws" && GITHUB_WORKSPACE="$mw_ws" bash -euo pipefail "$metal_worker_pin_step") >"$mw_ws.bad.out" 2>&1; then
+  fail 'metal-worker pin with newName was accepted'
 fi
 
 # #6802: source-approval.yml evaluates the candidate's .supplychain/source-policy.json
