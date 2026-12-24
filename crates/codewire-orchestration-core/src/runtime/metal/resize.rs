@@ -322,10 +322,11 @@ impl MetalDriver {
         disk_gb: i32,
     ) -> anyhow::Result<()> {
         let disk_gib = disk_gb_to_gib(disk_gb)?;
+        let vm_id = resolve_volume_vm_id(volume)?;
         let (idx, rec) = self
-            .find_vm(&volume.claim_name)
+            .find_vm(vm_id)
             .await?
-            .ok_or_else(|| anyhow!("metal VM {} not found", volume.claim_name))?;
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
         verify_volume_anchor(volume, &rec)?;
         let ep = &self.config.endpoints[idx];
         let url = format!(
@@ -362,10 +363,11 @@ impl MetalDriver {
         _timeout: Duration,
     ) -> anyhow::Result<VolumeGrowth> {
         let target_gib = disk_gb_to_gib(disk_gb)?;
+        let vm_id = resolve_volume_vm_id(volume)?;
         let (_, rec) = self
-            .find_vm(&volume.claim_name)
+            .find_vm(vm_id)
             .await?
-            .ok_or_else(|| anyhow!("metal VM {} not found", volume.claim_name))?;
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
         verify_volume_anchor(volume, &rec)?;
         if rec.resources.disk_gib >= target_gib {
             return Ok(VolumeGrowth::Applied);
@@ -390,9 +392,10 @@ impl MetalDriver {
         timeout: Duration,
     ) -> anyhow::Result<()> {
         let target_gib = disk_gb_to_gib(disk_gb)?;
+        let vm_id = resolve_volume_vm_id(volume)?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some((_, rec)) = self.find_vm(&volume.claim_name).await? {
+            if let Some((_, rec)) = self.find_vm(vm_id).await? {
                 verify_volume_anchor(volume, &rec)?;
                 if rec.resources.disk_gib >= target_gib {
                     return Ok(());
@@ -400,8 +403,7 @@ impl MetalDriver {
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!(
-                    "timeout waiting for metal VM {} disk capacity to reach {target_gib} GiB",
-                    volume.claim_name
+                    "timeout waiting for metal VM {vm_id} disk capacity to reach {target_gib} GiB"
                 );
             }
             tokio::time::sleep(METAL_POLL_INTERVAL).await;

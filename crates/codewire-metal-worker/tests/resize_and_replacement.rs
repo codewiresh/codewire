@@ -433,3 +433,185 @@ async fn ch_api_vm_resize_omits_unchanged_dimensions() {
     assert!(requests[1].contains("\"desired_ram\":4294967296"));
     assert!(!requests[1].contains("desired_vcpus"));
 }
+
+#[tokio::test]
+async fn warm_pool_claimed_vm_disk_growth_and_async_replacement_preserve_claim_uid() {
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use codewire_metal_worker::ch_api::MigrationTransportUrl;
+    use codewire_metal_worker::vmm::{
+        ClaimUidSelectedCallback, MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchOutcome,
+        VmmLaunchSpec,
+    };
+
+    struct WarmClaimVmm {
+        standby_claim_uid: String,
+        launches: AtomicU32,
+        observed_disk_gibs: Mutex<Vec<u32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VmmBackend for WarmClaimVmm {
+        async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            unreachable!("create_vm and start_vm call launch_with_claim_uid")
+        }
+
+        async fn launch_with_claim_uid(
+            &self,
+            spec: &VmmLaunchSpec,
+            on_claim_uid_selected: Option<ClaimUidSelectedCallback>,
+        ) -> Result<VmmLaunchOutcome, WorkerError> {
+            let launch_num = self.launches.fetch_add(1, Ordering::AcqRel);
+            self.observed_disk_gibs
+                .lock()
+                .unwrap()
+                .push(spec.resources.disk_gib);
+            let claim_uid_override = if launch_num == 0 {
+                if let Some(cb) = on_claim_uid_selected {
+                    cb(&self.standby_claim_uid);
+                }
+                Some(self.standby_claim_uid.clone())
+            } else {
+                None
+            };
+            Ok(VmmLaunchOutcome {
+                handle: VmmHandle {
+                    pid: 20_000 + launch_num,
+                    api_socket: spec.vm_state_dir.join("ch-api.sock"),
+                },
+                claim_uid_override,
+                tokens_ack: Default::default(),
+            })
+        }
+
+        async fn pause(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(&self, _: &str, _: &VmmHandle, _: &Path) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn receive_migration(
+            &self,
+            _: &str,
+            _: &VmmHandle,
+            _: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _: &str,
+            _: &VmmHandle,
+            _: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: true,
+            })
+        }
+        async fn stop(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-warm-replace-node".into(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 64,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let standby_uid = "11111111-2222-3333-4444-555555555555".to_owned();
+    let vmm = Arc::new(WarmClaimVmm {
+        standby_claim_uid: standby_uid.clone(),
+        launches: AtomicU32::new(0),
+        observed_disk_gibs: Mutex::new(Vec::new()),
+    });
+    let cgroups = Arc::new(InMemoryCgroupManager::default());
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::clone(&cgroups) as _,
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&vmm) as _,
+        )
+        .unwrap(),
+    );
+
+    let created = manager
+        .create_vm(create_req("vm-warm-1", 1, 1_024, 120))
+        .await
+        .unwrap();
+    assert_eq!(created.claim_uid, standby_uid);
+    assert_eq!(created.pod_uid(), standby_uid);
+
+    // Stage disk growth anchored to the adopted standby claim_uid.
+    let grow = manager
+        .grow_disk(
+            "vm-warm-1",
+            GrowDiskRequest {
+                disk_gib: 140,
+                expected_claim_uid: Some(standby_uid.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!grow.applied_online);
+    assert_eq!(grow.record.resources.disk_gib, 120);
+    assert_eq!(grow.record.desired_resources.unwrap().disk_gib, 140);
+
+    // Async UID-fenced replacement rotates pod_uid, preserves claim_uid, and
+    // boots the replacement with disk_gib=140 so grow_hosted_disks expands state.raw.
+    let initiated = manager
+        .replace_vm_async(
+            "vm-warm-1",
+            ReplaceVmRequest {
+                expected_incarnation_uid: standby_uid.clone(),
+                support_image: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(initiated.status, ReplaceVmStatus::Replaced);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let replaced = loop {
+        let rec = manager.get_vm("vm-warm-1").unwrap();
+        if rec.phase == VmPhase::Running && rec.pod_uid() != standby_uid {
+            break rec;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for async warm-pool VM replacement"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    assert_eq!(replaced.claim_uid, standby_uid);
+    assert_ne!(replaced.pod_uid(), standby_uid);
+    assert_eq!(replaced.resources.disk_gib, 140);
+    assert!(replaced.desired_resources.is_none());
+    assert_eq!(*vmm.observed_disk_gibs.lock().unwrap(), vec![120, 140]);
+
+    let claim_uid_on_disk =
+        std::fs::read_to_string(dir.path().join("vms/vm-warm-1/claim.uid")).unwrap();
+    assert_eq!(claim_uid_on_disk.trim(), replaced.pod_uid());
+}

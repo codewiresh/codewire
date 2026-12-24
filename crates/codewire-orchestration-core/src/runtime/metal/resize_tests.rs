@@ -307,3 +307,65 @@ async fn metal_driver_disk_growth_and_member_replacement_parity() {
         .expect("stale replace_member");
     assert_eq!(stale_outcome, MemberReplacement::AlreadyReplaced);
 }
+
+#[tokio::test]
+async fn metal_driver_disk_growth_resolves_recorded_pvc_name_fallback() {
+    let token = "test-metal-pvc-fallback-token";
+    let (_dir, url, _vmm) = spawn_resize_test_worker(token, 16, 32_768).await;
+    let driver = make_driver(url, token);
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+
+    let claim = driver
+        .claim(&placement, &claim_opts("env-pvc-fallback"))
+        .await
+        .expect("claim");
+    let before = driver
+        .current_member(&placement, "env-pvc-fallback")
+        .await
+        .expect("current_member")
+        .expect("member exists");
+    let volume = VolumeRef {
+        claim_name: String::new(),
+        claim_uid: String::new(),
+        recorded_pvc_name: Some(claim.name.clone()),
+        recorded_pvc_uid: Some(claim.uid.clone()),
+    };
+
+    let vol_info = driver
+        .check_volume_growth(&placement, &volume, 40)
+        .await
+        .expect("check_volume_growth via recorded_pvc_name");
+    assert_eq!(vol_info.pvc_name, claim.name);
+    assert_eq!(vol_info.pvc_uid, claim.uid);
+
+    driver
+        .grow_volume(&placement, &volume, 40)
+        .await
+        .expect("grow_volume via recorded_pvc_name");
+    let growth = driver
+        .wait_volume_growth(&placement, &volume, 40, Duration::from_secs(5))
+        .await
+        .expect("wait_volume_growth via recorded_pvc_name");
+    assert_eq!(growth, VolumeGrowth::RequiresPodRestart);
+
+    let outcome = driver
+        .replace_member(
+            &placement,
+            "env-pvc-fallback",
+            &before,
+            "ghcr.io/codewire/daemon:v2",
+        )
+        .await
+        .expect("replace_member");
+    assert_eq!(outcome, MemberReplacement::Replaced);
+    let replacement = driver
+        .wait_replacement(&placement, &before, Duration::from_secs(10))
+        .await
+        .expect("wait_replacement");
+    assert_ne!(replacement.uid, before.uid);
+
+    driver
+        .wait_volume_capacity(&placement, &volume, 40, Duration::from_secs(5))
+        .await
+        .expect("wait_volume_capacity via recorded_pvc_name");
+}
