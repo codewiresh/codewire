@@ -293,6 +293,19 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
     Ok(())
 }
 
+/// Whether `facts` belongs to a `metal-v2` VM whose control-plane signed
+/// inline workspace binding explicitly set `interception = false` (#8109).
+pub(crate) fn is_inline_non_intercepting(facts: Option<&MemberFacts>) -> bool {
+    facts.is_some_and(|f| {
+        label(f, crate::sandbox::RUNTIME_PROFILE_LABEL)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+            && f.spec_json
+                .get("inlineInterception")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+    })
+}
+
 /// Fail-closed Phase 1 arbitrary-OCI image-pull admission for `metal-v2` VMs
 /// (#8109): requires an attested non-pooled `metal-v2` workspace VM with
 /// broker egress mode, environment+organization identity labels, and

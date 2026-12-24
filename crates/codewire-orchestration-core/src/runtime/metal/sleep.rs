@@ -53,6 +53,7 @@ impl MetalDriver {
         let status = resp.status();
         if status.is_success() {
             let _: VmRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+            self.invalidate_verified_claim(&vm_id);
             return Ok(DirectVmSleepOutcome::Applied);
         }
         let body = resp.text().await.unwrap_or_default();
@@ -92,7 +93,9 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
-        resp.json().await.with_context(|| format!("decode {url}"))
+        let rec: VmRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+        self.invalidate_verified_claim(vm_id);
+        Ok(rec)
     }
 
     pub(super) async fn set_vm_restore_generation_http(
@@ -120,6 +123,7 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
+        self.invalidate_verified_claim(vm_id);
         Ok(())
     }
 

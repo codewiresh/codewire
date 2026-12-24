@@ -314,6 +314,7 @@ impl MetalDriver {
 
         sm.mark_target_unpaused().context("mark target unpaused")?;
         self.record_vm_endpoint(vm_id, target_idx);
+        self.invalidate_verified_claim(vm_id);
         sm.mark_completed().context("mark migration completed")?;
 
         Ok(LiveMigrationReceipt {

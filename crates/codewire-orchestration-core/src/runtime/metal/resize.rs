@@ -457,6 +457,7 @@ impl MetalDriver {
         }
         let decoded: ReplaceVmResponse =
             resp.json().await.with_context(|| format!("decode {url}"))?;
+        self.invalidate_verified_claim(&vm_id);
         Ok(match decoded.status {
             ReplaceVmStatus::Replaced => MemberReplacement::Replaced,
             ReplaceVmStatus::AlreadyReplaced => MemberReplacement::AlreadyReplaced,

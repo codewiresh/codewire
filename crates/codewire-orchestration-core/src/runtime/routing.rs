@@ -973,10 +973,13 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
 
     fn invalidate_pod_attestation(&self, pod_uid: &str) {
         self.primary.invalidate_pod_attestation(pod_uid);
+        self.metal.invalidate_pod_attestation(pod_uid);
     }
 
     fn invalidate_pod_name_attestation(&self, namespace: &str, pod_name: &str) {
         self.primary
+            .invalidate_pod_name_attestation(namespace, pod_name);
+        self.metal
             .invalidate_pod_name_attestation(namespace, pod_name);
     }
 
@@ -991,6 +994,8 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
 
     fn invalidate_environment_attestation(&self, namespace: Option<&str>, environment_id: &str) {
         self.primary
+            .invalidate_environment_attestation(namespace, environment_id);
+        self.metal
             .invalidate_environment_attestation(namespace, environment_id);
     }
 

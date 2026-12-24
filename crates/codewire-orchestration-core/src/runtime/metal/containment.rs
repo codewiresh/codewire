@@ -138,7 +138,10 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
-        resp.json().await.with_context(|| format!("decode {url}"))
+        let quarantined: QuarantineVmResponse =
+            resp.json().await.with_context(|| format!("decode {url}"))?;
+        self.invalidate_verified_claim(&vm_id);
+        Ok(quarantined)
     }
 
     /// Lift host-enforced quarantine on a `metal-v2` sandbox.
@@ -166,7 +169,10 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
-        resp.json().await.with_context(|| format!("decode {url}"))
+        let unquarantined: QuarantineVmResponse =
+            resp.json().await.with_context(|| format!("decode {url}"))?;
+        self.invalidate_verified_claim(&vm_id);
+        Ok(unquarantined)
     }
 
     /// Score correlated host-side telemetry + egress signals and execute the

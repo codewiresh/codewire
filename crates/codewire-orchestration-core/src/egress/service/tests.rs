@@ -3246,3 +3246,89 @@ async fn metal_v2_lockdown_refusal_accepts_broker_vm_and_refuses_unlabelled_or_m
         Some(lockdown::LockdownRefusal::NotBrokerMode)
     );
 }
+
+#[tokio::test]
+async fn inline_non_intercepting_metal_v2_skips_ensure_interception_ca_while_credentialed_and_bound_intercept()
+ {
+    let cluster = Cluster::healthy();
+    let cas = Arc::new(Cas {
+        certificate: Some(b"synthetic-ca-der".to_vec()),
+        asked: Default::default(),
+    });
+    let mut svc = state(&cluster, Arc::new(Unbound), None);
+    svc.interception = true;
+    svc.interception_cas =
+        Some(Arc::clone(&cas)
+            as Arc<
+                dyn crate::egress::interception_ca::InterceptionCaSource,
+            >);
+
+    let guest = svc.named_guest(GUEST, GUEST_UID);
+    let mut metal_facts = guest_facts(&svc).await;
+    metal_facts.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.into(),
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.into(),
+    );
+    metal_facts.spec_json = json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "inlineInterception": false,
+    });
+
+    // 1. Plain inline-bound metal-v2 VM (`inlineInterception = false`, binding not yet
+    //    committed in deferred TX3): skips EnsureInterceptionCa even when global
+    //    `svc.interception` is true.
+    assert!(!svc.intercepts(Some(&metal_facts), None).unwrap());
+    let ca_plain = svc
+        .interception_ca(&guest, &metal_facts, None)
+        .await
+        .unwrap();
+    assert!(
+        ca_plain.is_empty(),
+        "plain non-intercepting inline metal-v2 VM must not receive an interception CA"
+    );
+    assert_eq!(cas.asked.load(Ordering::SeqCst), 0);
+
+    // 2. Stored binding decision `interception = Some(true)` overrides inline hint
+    //    (fail-closed: never withholds CA when binding recorded interception).
+    let bound_on = decided(Some(true));
+    assert!(svc.intercepts(Some(&metal_facts), Some(&bound_on)).unwrap());
+    let ca_bound = svc
+        .interception_ca(&guest, &metal_facts, Some(&bound_on))
+        .await
+        .unwrap();
+    assert!(!ca_bound.is_empty());
+    assert_eq!(cas.asked.load(Ordering::SeqCst), 1);
+
+    // 3. Credentialed inline metal-v2 VM (`inlineInterception = true`) still intercepts.
+    let mut metal_cred = metal_facts.clone();
+    metal_cred.spec_json = json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "inlineInterception": true,
+    });
+    assert!(svc.intercepts(Some(&metal_cred), None).unwrap());
+    let ca_cred = svc
+        .interception_ca(&guest, &metal_cred, None)
+        .await
+        .unwrap();
+    assert!(!ca_cred.is_empty());
+    assert_eq!(cas.asked.load(Ordering::SeqCst), 2);
+
+    // 4. Non-inline metal-v2 VM (no `inlineInterception` field) defaults fail-closed
+    //    to global `svc.interception`.
+    let mut metal_no_hint = metal_facts.clone();
+    metal_no_hint.spec_json = json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+    });
+    assert!(svc.intercepts(Some(&metal_no_hint), None).unwrap());
+    let ca_no_hint = svc
+        .interception_ca(&guest, &metal_no_hint, None)
+        .await
+        .unwrap();
+    assert!(!ca_no_hint.is_empty());
+    assert_eq!(cas.asked.load(Ordering::SeqCst), 3);
+
+    // 5. Non-metal-v2 Pod carrying `inlineInterception: false` is ignored (fail-closed).
+    let mut k8s_facts = guest_facts(&svc).await;
+    k8s_facts.spec_json = json!({ "inlineInterception": false });
+    assert!(svc.intercepts(Some(&k8s_facts), None).unwrap());
+}

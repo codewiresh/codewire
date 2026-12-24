@@ -750,13 +750,14 @@ impl EgressServiceState {
 
     /// Whether interception is enabled by deployment settings for this Pod's
     /// isolation tier: `confidential` sandboxes default to passthrough (`false`)
-    /// unless explicitly opted in via `confidential_interception`.
+    /// unless explicitly opted in via `confidential_interception`, and
+    /// inline-bound `metal-v2` VMs with `interception = false` skip CA minting.
     fn interception_setting(
         &self,
         facts: Option<&crate::runtime::MemberFacts>,
         binding: Option<&LiveBinding>,
     ) -> bool {
-        if !self.interception {
+        if !self.interception || admission::is_inline_non_intercepting(facts) {
             return false;
         }
         if Self::is_confidential(facts, binding) {

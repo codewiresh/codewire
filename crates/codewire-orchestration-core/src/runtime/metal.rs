@@ -18,8 +18,8 @@ use codewire_metal_worker::overlay::{
 };
 use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{
-    AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity,
-    VmPhase, VmRecord, VmResources,
+    AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
+    VmResources,
 };
 use codewire_server_core::pod_identity::{
     PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity,
@@ -57,6 +57,7 @@ pub use codewire_metal_worker::telemetry::{
 };
 pub use codewire_metal_worker::types::VmPhase as MetalVmPhase;
 mod anti_abuse;
+mod attestation_cache;
 pub use anti_abuse::{
     AbusePolicyMode, AbuseScoreInput, AbuseSignalReason, AbuseVerdict, AntiAbuseScorer,
     ContainmentAction, EgressAbuseSignals, OrgTrustTier,
@@ -90,6 +91,8 @@ pub use uffd_wake::{
     UploadSnapshotR2Response,
 };
 
+#[cfg(test)]
+mod attestation_cache_tests;
 #[cfg(test)]
 mod confidential_tests;
 #[cfg(test)]
@@ -181,6 +184,10 @@ pub struct MetalDriver {
         Mutex<HashMap<String, codewire_metal_worker::confidential::ConfidentialLaunchSpec>>,
     /// Staged capture restore specs recorded by `prepare_cold_claim` keyed by `vm_id`.
     prepared_restores: Mutex<HashMap<String, snapshots::PreparedMetalRestore>>,
+    /// Bounded, short-TTL positive cache of verified local claim state
+    /// (`VmRecord` and inline interception decision) so `attested_pod` avoids
+    /// redundant cross-WAN `GET /v1/vms/{vm_id}` calls (#8109).
+    verified_claims: Mutex<attestation_cache::VerifiedClaimCache>,
 }
 
 /// Prometheus counter name tracking `MetalDriver` creates where orchestration
@@ -276,6 +283,7 @@ impl MetalDriver {
             sessions: Arc::new(SessionRegistry::new()),
             prepared_confidential: Mutex::new(HashMap::new()),
             prepared_restores: Mutex::new(HashMap::new()),
+            verified_claims: Mutex::new(attestation_cache::VerifiedClaimCache::new()),
         })
     }
 
@@ -320,6 +328,7 @@ impl MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        self.invalidate_verified_claim(vm_id);
     }
 
     fn vm_id_for_env(environment_id: &str) -> String {
@@ -437,27 +446,7 @@ impl MetalDriver {
         token: &str,
         token_kind: AttestTokenKind,
     ) -> anyhow::Result<AttestResponse> {
-        let (idx, _) = self
-            .find_vm(vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
-        let url = format!("{}/v1/attest", ep.base_url.trim_end_matches('/'));
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.config.auth_token)
-            .json(&AttestRequest {
-                vm_id: vm_id.to_owned(),
-                daemon_token: token.to_owned(),
-                token_kind,
-            })
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {url} status"))?;
-        resp.json().await.with_context(|| format!("decode {url}"))
+        self.attest_vm_token_direct(vm_id, token, token_kind).await
     }
 
     fn record_to_member(placement: &Placement, rec: &VmRecord) -> RuntimeMember {
@@ -495,6 +484,14 @@ impl MetalDriver {
     }
 
     fn record_to_member_facts(placement: &Placement, rec: &VmRecord) -> MemberFacts {
+        Self::record_to_member_facts_with_inline(placement, rec, None)
+    }
+
+    pub(super) fn record_to_member_facts_with_inline(
+        placement: &Placement,
+        rec: &VmRecord,
+        inline_interception: Option<bool>,
+    ) -> MemberFacts {
         let mut labels = BTreeMap::new();
         labels.insert(
             crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
@@ -535,6 +532,30 @@ impl MetalDriver {
                 ips.push(worker_ip_str);
             }
         }
+        let mut spec_json = serde_json::json!({
+            "runtimeClassName": RUNTIME_PROFILE_METAL_V2,
+            "imageSource": if rec.image_ref.is_some() {
+                codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_OCI_PULL
+            } else {
+                "image-disk"
+            },
+            "sharedMemoryDisabled": rec.shared_memory_disabled,
+            "pagemapVerified": rec.pagemap_verified,
+            "uid": rec.uid,
+            "gid": rec.gid,
+            "cgroupPath": rec.cgroup_path,
+            "netnsName": rec.netns_name,
+            "tenantVni": rec.tenant_vni,
+            "migrationEpoch": rec.migration_epoch,
+            "restoreGeneration": rec.restore_generation,
+            "confidential": rec.confidential,
+        });
+        if let (Some(interception), Some(obj)) = (inline_interception, spec_json.as_object_mut()) {
+            obj.insert(
+                "inlineInterception".to_owned(),
+                serde_json::Value::Bool(interception),
+            );
+        }
         MemberFacts {
             name: Some(rec.vm_id.clone()),
             namespace: Some(placement.namespace.clone()),
@@ -557,24 +578,7 @@ impl MetalDriver {
             ips,
             phase: Some(phase_str.to_owned()),
             node_name: Some(rec.node_name.clone()),
-            spec_json: serde_json::json!({
-                "runtimeClassName": RUNTIME_PROFILE_METAL_V2,
-                "imageSource": if rec.image_ref.is_some() {
-                    codewire_daemon_proto::POD_RUNTIME_IMAGE_SOURCE_OCI_PULL
-                } else {
-                    "image-disk"
-                },
-                "sharedMemoryDisabled": rec.shared_memory_disabled,
-                "pagemapVerified": rec.pagemap_verified,
-                "uid": rec.uid,
-                "gid": rec.gid,
-                "cgroupPath": rec.cgroup_path,
-                "netnsName": rec.netns_name,
-                "tenantVni": rec.tenant_vni,
-                "migrationEpoch": rec.migration_epoch,
-                "restoreGeneration": rec.restore_generation,
-                "confidential": rec.confidential,
-            }),
+            spec_json,
         }
     }
 
@@ -911,6 +915,18 @@ impl RuntimeClaims for MetalDriver {
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);
         self.record_env_vm(&record.environment_id, &record.vm_id);
+        let inline_interception = record
+            .inline_bound
+            .then(|| req.inline_binding.as_ref().map(|b| b.interception))
+            .flatten();
+        self.record_verified_claim(
+            &record,
+            &vm_id,
+            &claim_uid,
+            &claim.environment_id,
+            &claim.org_id,
+            inline_interception,
+        );
         self.prepared_restores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1686,8 +1702,7 @@ impl RuntimeAttestation for MetalDriver {
         &self,
         identity: &VerifiedPodIdentity,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        self.observe_member(&Placement::new(identity.namespace()), identity.pod_name())
-            .await
+        self.attested_member_cached(identity).await
     }
 
     async fn review_egress_node(
@@ -1724,7 +1739,27 @@ impl RuntimeAttestation for MetalDriver {
         namespace: &str,
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        self.observe_member(&Placement::new(namespace), name).await
+        self.attested_pod_cached(namespace, name).await
+    }
+
+    async fn attested_pod_live(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<MemberFacts>> {
+        self.attested_pod_live_impl(namespace, name).await
+    }
+
+    fn invalidate_pod_attestation(&self, pod_uid: &str) {
+        self.invalidate_verified_pod_uid(pod_uid);
+    }
+
+    fn invalidate_pod_name_attestation(&self, _namespace: &str, pod_name: &str) {
+        self.invalidate_verified_claim(pod_name);
+    }
+
+    fn invalidate_environment_attestation(&self, _namespace: Option<&str>, environment_id: &str) {
+        self.invalidate_verified_environment(environment_id);
     }
 
     async fn workspace_network_policies(
