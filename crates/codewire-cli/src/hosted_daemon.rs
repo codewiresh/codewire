@@ -196,9 +196,10 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         (check, pause_unbound)
     };
     #[cfg(not(target_os = "linux"))]
-    let (check, pause_unbound) = (
+    let (check, pause_unbound, standard_guest) = (
         std::future::ready(anyhow::Ok(((), None::<codewire_daemon::PrewarmedBrowser>))),
         None::<UnboundPauseFn>,
+        false,
     );
     #[cfg(target_os = "linux")]
     let (inline_result, check) = bind_with_check_and_pause(
@@ -241,8 +242,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             inline_result.bind_host_key,
         )
     };
-    paths
-        .install_binding(&bound.binding)
+    install_bound_state(&paths, &bound.binding, !standard_guest)
         .context("install hosted daemon binding")?;
     #[cfg(target_os = "linux")]
     let (recorded_host_key, inline_ack_host_key) = if inline_bound {
@@ -1025,6 +1025,22 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
     .await
 }
 
+/// Persists the daemon credential file only on runtimes where local
+/// `kubectl exec` (`cw __hosted-exec`) needs it. On `standard` VM Sandboxes,
+/// host orchestration reaches the daemon over authenticated vsock ingress, so
+/// we write only a secret-free bound marker for restart detection (#8585).
+fn install_bound_state(
+    paths: &codewire_daemon::hosted_state::HostedStatePaths,
+    binding: &codewire_daemon::config::WorkspaceBinding,
+    persist_daemon_credential: bool,
+) -> std::io::Result<()> {
+    if persist_daemon_credential {
+        paths.install_binding(binding)
+    } else {
+        paths.mark_bound()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1379,5 +1395,56 @@ mod tests {
         assert_eq!(pending.finish().await.unwrap(), "trust");
         assert_eq!(pauses.load(Ordering::SeqCst), 2);
         assert_eq!(bind_attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn standard_vm_binding_omits_daemon_credential_file_while_non_vm_pod_keeps_it() {
+        use codewire_daemon::config::{
+            BindResponseFields, HostedDaemonMode, WORKSPACE_BINDING_URL_ENV, WORKSPACE_POD_UID_ENV,
+        };
+        use codewire_daemon::hosted_state::HostedStatePaths;
+
+        const POD: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb52";
+        const ENV_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+        const TOKEN: &str = "synthetic-workspace-daemon-credential";
+
+        let config = match HostedDaemonMode::from_lookup(|name| match name {
+            WORKSPACE_BINDING_URL_ENV => Some("https://binding.test:8087".into()),
+            WORKSPACE_POD_UID_ENV => Some(POD.into()),
+            _ => None,
+        })
+        .unwrap()
+        {
+            HostedDaemonMode::Binding(config) => config,
+            HostedDaemonMode::EnvironmentToken(_) => panic!("binding mode expected"),
+        };
+        let binding = config
+            .validate(&BindResponseFields {
+                environment_id: ENV_ID,
+                pod_uid: POD,
+                operation_generation: 1,
+                daemon_credential: TOKEN,
+                projection_selection_sha256: "",
+                managed_credential_clients: "v1:none",
+                working_directory: "",
+                server_url: "",
+            })
+            .unwrap();
+
+        let vm_root = tempfile::tempdir().unwrap();
+        let vm_paths = HostedStatePaths::under(vm_root.path());
+        super::install_bound_state(&vm_paths, &binding, false).unwrap();
+        assert!(!vm_paths.credential_file.exists());
+        assert!(vm_paths.bound_marker_file().is_file());
+        assert!(vm_paths.has_installed_binding());
+
+        let pod_root = tempfile::tempdir().unwrap();
+        let pod_paths = HostedStatePaths::under(pod_root.path());
+        super::install_bound_state(&pod_paths, &binding, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&pod_paths.credential_file).unwrap(),
+            TOKEN
+        );
+        assert!(pod_paths.has_installed_binding());
     }
 }

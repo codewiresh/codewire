@@ -21,7 +21,8 @@
 //!      egress retry is admitted and completes its self-check, then refreshes
 //!      the guest's front-door CA bundle (or runs guest-carried self-check
 //!      before binding).
-//!    - Installs the new binding (`0400` `/codewire/run/daemon/credential`)
+//!    - Records the secret-free bound marker (`/codewire/run/daemon/bound`)
+//!      without writing a bearer token to `/codewire/run/daemon/credential`,
 //!      and updates `app_ports` while keeping `PlatformQuiet` held.
 //! 4. After `codewire-daemon` rotates the credential bridge and installs the
 //!    new daemon credential (`complete_hosted_rebind`), `on_rebind_serving`
@@ -314,8 +315,8 @@ impl HostedHibernate {
         }
         self.config
             .paths
-            .install_binding(&bound.binding)
-            .map_err(|error| format!("install restored binding: {error:#}"))?;
+            .mark_bound()
+            .map_err(|error| format!("record restored binding marker: {error:#}"))?;
         if bound.binding.projection_selection_sha256().is_some() {
             // A VM that originally booted without a credential profile never
             // created `/codewire/run/processes`; ensure it exists before

@@ -109,7 +109,7 @@ fn apply_hosted_or_local_options(
         configuration["mounts"]
             .as_array_mut()
             .context("workspace mounts")?
-            .extend(super::hosted::container_mounts());
+            .extend(super::hosted::container_mounts(allow_root));
         // Omit the BPF filter on root/systemd containers so `Seccomp: 0`
         // allows CRIU's `PTRACE_O_SUSPEND_SECCOMP` (`docs/dev/SYSTEMD-WORKSPACE.md`).
         if !allow_root {
@@ -373,6 +373,40 @@ mod tests {
         )
         .unwrap();
         assert!(local["linux"].get("seccomp").is_none());
+    }
+
+    #[test]
+    fn hosted_non_root_oci_config_omits_root_exec_mount_and_sets_no_new_privileges() {
+        let plan = super::super::tests::test_workspace_plan();
+        let non_root: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, true, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(non_root["process"]["noNewPrivileges"], true);
+        assert!(non_root["linux"].get("seccomp").is_some());
+        let non_root_mounts = non_root["mounts"].as_array().unwrap();
+        assert!(
+            non_root_mounts.iter().all(|mount| {
+                mount["destination"] != codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+            }),
+            "hosted allow_root=false container must not mount root-exec relay"
+        );
+
+        for (may_become_root, systemd) in [(true, false), (false, true), (true, true)] {
+            let allow_root_cfg: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, may_become_root, true, systemd)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(allow_root_cfg["process"]["noNewPrivileges"], false);
+            let mounts = allow_root_cfg["mounts"].as_array().unwrap();
+            assert!(
+                mounts.iter().any(|mount| {
+                    mount["destination"] == codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+                }),
+                "hosted allow_root=true container must mount root-exec relay (may_become_root={may_become_root}, systemd={systemd})"
+            );
+        }
     }
 
     #[test]

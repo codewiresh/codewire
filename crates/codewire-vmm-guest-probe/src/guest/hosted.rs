@@ -60,6 +60,7 @@ pub(super) const HOSTED_RESTORE_DIR_PATH: &str = "/run/codewire/hosted/restore";
 const RESTORE_SETTINGS_NAME: &str = "settings.json";
 const DAEMON_RUN_SUBDIR: &CStr = c"daemon";
 const CREDENTIAL_FILE_NAME: &CStr = c"credential";
+const BOUND_MARKER_FILE_NAME: &CStr = c"bound";
 const ACCESS_READY_FILE_NAME: &CStr = c"access-ready";
 const INLINE_BIND_ACK_CSTR: &CStr = c"inline-bind-ack.json";
 const MAX_INLINE_BIND_ACK_BYTES: usize = 4 * 1024;
@@ -321,6 +322,8 @@ impl HostedState {
         if let Some(daemon_dir) = open_run_daemon_dir(&self.layout.run_dir)? {
             unlink_at_if_present(&daemon_dir, CREDENTIAL_FILE_NAME)
                 .context("remove the old daemon credential before thaw")?;
+            unlink_at_if_present(&daemon_dir, BOUND_MARKER_FILE_NAME)
+                .context("remove the old daemon bound marker before thaw")?;
             unlink_at_if_present(&daemon_dir, ACCESS_READY_FILE_NAME)
                 .context("remove the old access-ready marker before thaw")?;
             unlink_host_keys_at(&daemon_dir).context("remove old SSH host keys before thaw")?;
@@ -1087,10 +1090,14 @@ const CONTAINER_ENVIRONMENT_PATH: &str = "/run/codewire-hosted/environment.json"
 /// How long the hosted daemon may take to come up once the container runs.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
+fn should_enable_root_exec_relay(allow_root: bool, is_confidential: bool) -> bool {
+    allow_root && !is_confidential
+}
+
 impl HostedState {
     /// Before the workspace container starts: the host's settings and first
     /// tokens, laid out for the workspace user.
-    pub(super) fn prepare(&self, plan: &WorkspacePlan) -> Result<()> {
+    pub(super) fn prepare(&self, plan: &WorkspacePlan, allow_root: bool) -> Result<()> {
         self.wait_for_first();
         super::hosted_ingress::hold_daemon_listener(
             &kernel_command_line()?,
@@ -1100,7 +1107,7 @@ impl HostedState {
         self.publish(plan.identity.uid, plan.identity.gid)?;
         sleep_relay::start(plan.identity.uid, plan.identity.gid)?;
         api_relay::start(plan.identity.uid, plan.identity.gid)?;
-        if !confidential() {
+        if should_enable_root_exec_relay(allow_root, confidential()) {
             root_exec_relay::start(plan.identity.uid, plan.identity.gid)?;
         }
         // Broker mode's egress path exists before the workload's first packet,
@@ -1116,7 +1123,7 @@ impl HostedState {
 
 /// The hosted files' mounts in the workspace container, at the paths a Kata
 /// Pod mounts them. The daemon's state directory is its only writable one.
-pub(super) fn container_mounts() -> Vec<serde_json::Value> {
+pub(super) fn container_mounts(allow_root: bool) -> Vec<serde_json::Value> {
     let token_directory = Path::new(codewire_access::CODEX_PLATFORM_TOKEN_FILE)
         .parent()
         .and_then(Path::to_str)
@@ -1174,7 +1181,10 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
     .into_iter()
     .filter(|(source, ..)| *source != HOSTED_EGRESS_TOKEN_PATH || broker())
     .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || confidential())
-    .filter(|(source, ..)| *source != root_exec_relay::HOSTED_ROOT_EXEC_DIR || !confidential())
+    .filter(|(source, ..)| {
+        *source != root_exec_relay::HOSTED_ROOT_EXEC_DIR
+            || should_enable_root_exec_relay(allow_root, confidential())
+    })
     .map(|(source, destination, access)| {
         serde_json::json!({
             "destination": destination, "type": "none", "source": source,
@@ -1520,7 +1530,7 @@ mod tests {
     /// the container gets the runtime's own `cw` there, read-only.
     #[test]
     fn the_container_has_cw_where_the_launch_projection_runs_it() {
-        let mounts = container_mounts();
+        let mounts = container_mounts(false);
         let cw: Vec<_> = mounts
             .iter()
             .filter(|mount| mount["destination"] == "/codewire/bin/cw")
@@ -1590,7 +1600,7 @@ mod tests {
         ];
         assert!(!names_ssh_listener_variable(&other));
         // The root-only SSH socket directory must never be bind-mounted into the container.
-        for mount in container_mounts() {
+        for mount in container_mounts(true) {
             let source = mount["source"].as_str().unwrap_or("");
             let destination = mount["destination"].as_str().unwrap_or("");
             assert!(
@@ -1610,7 +1620,7 @@ mod tests {
 
     #[test]
     fn hosted_workspace_mounts_sleep_relay_directory_read_only() {
-        let mounts = container_mounts();
+        let mounts = container_mounts(false);
         let sleep: Vec<_> = mounts
             .iter()
             .filter(|mount| mount["destination"] == sleep_relay::CONTAINER_SLEEP_DIR)
@@ -1624,8 +1634,42 @@ mod tests {
     }
 
     #[test]
+    fn root_exec_relay_is_gated_on_allow_root_and_non_confidential() {
+        assert!(!should_enable_root_exec_relay(false, false));
+        assert!(should_enable_root_exec_relay(true, false));
+        assert!(!should_enable_root_exec_relay(true, true));
+        assert!(!should_enable_root_exec_relay(false, true));
+
+        let non_root_mounts = container_mounts(false);
+        assert!(
+            non_root_mounts.iter().all(|mount| {
+                mount["destination"] != codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+                    && mount["source"] != root_exec_relay::HOSTED_ROOT_EXEC_DIR
+            }),
+            "allow_root = false must not mount the root-exec relay directory"
+        );
+
+        let root_mounts = container_mounts(true);
+        let root_exec: Vec<_> = root_mounts
+            .iter()
+            .filter(|mount| {
+                mount["destination"] == codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+            })
+            .collect();
+        assert_eq!(root_exec.len(), 1);
+        assert_eq!(
+            root_exec[0]["source"],
+            root_exec_relay::HOSTED_ROOT_EXEC_DIR
+        );
+        assert_eq!(
+            root_exec[0]["options"],
+            serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
+        );
+    }
+
+    #[test]
     fn hosted_workspace_mounts_api_relay_socket_read_only() {
-        let mounts = container_mounts();
+        let mounts = container_mounts(false);
         let api: Vec<_> = mounts
             .iter()
             .filter(|mount| mount["destination"] == codewire_daemon_proto::HOSTED_API_PROXY_SOCKET)
@@ -1791,7 +1835,7 @@ mod tests {
     /// with or forge them.
     #[test]
     fn restore_settings_mount_is_read_only_and_host_owned() {
-        let mounts = container_mounts();
+        let mounts = container_mounts(false);
         let restore: Vec<_> = mounts
             .iter()
             .filter(|mount| {

@@ -78,6 +78,13 @@ impl HostedStatePaths {
         write_atomically(&self.access_ready_file, b"", READY_MODE)
     }
 
+    /// Secret-free marker recording that a `standard` VM daemon completed
+    /// workspace binding, used for in-place restart detection without writing
+    /// the bearer token to disk (#8585).
+    pub fn bound_marker_file(&self) -> std::path::PathBuf {
+        self.state_directory.join("bound")
+    }
+
     /// Install the bound credential (0400) before the daemon listens.
     pub fn install_binding(&self, binding: &WorkspaceBinding) -> io::Result<()> {
         self.prepare()?;
@@ -88,12 +95,28 @@ impl HostedStatePaths {
         )
     }
 
+    /// Record that this `standard` VM daemon completed binding without writing
+    /// the bearer token to `/codewire/run/daemon/credential`, and remove any
+    /// stale credential file (#8585).
+    pub fn mark_bound(&self) -> io::Result<()> {
+        self.prepare()?;
+        match std::fs::remove_file(&self.credential_file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        write_atomically(&self.bound_marker_file(), b"", READY_MODE)
+    }
+
     /// Whether a previous daemon instance in this same Pod already installed a
-    /// bound credential under `/codewire/run`. `false` on a fresh Pod; `true`
-    /// after an in-place daemon restart inside a running Pod (#6096).
+    /// bound credential or bound marker under `/codewire/run`. `false` on a
+    /// fresh Pod; `true` after an in-place daemon restart inside a running Pod
+    /// (#6096).
     pub fn has_installed_binding(&self) -> bool {
-        std::fs::symlink_metadata(&self.credential_file)
-            .is_ok_and(|metadata| metadata.file_type().is_file())
+        let is_regular = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+        };
+        is_regular(&self.credential_file) || is_regular(&self.bound_marker_file())
     }
 }
 
@@ -214,6 +237,26 @@ mod tests {
     }
 
     #[test]
+    fn mark_bound_records_restart_marker_without_persisting_daemon_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = HostedStatePaths::under(root.path());
+        assert!(!paths.has_installed_binding());
+        paths.mark_bound().unwrap();
+        assert!(paths.has_installed_binding());
+        assert!(!paths.credential_file.exists());
+        assert!(paths.bound_marker_file().is_file());
+        assert_eq!(mode(&paths.bound_marker_file()), 0o600);
+        assert_eq!(fs::read(paths.bound_marker_file()).unwrap(), b"");
+
+        // Any stale credential file is removed when marking a standard VM bound.
+        paths.install_binding(&binding("", "v1:none")).unwrap();
+        assert!(paths.credential_file.exists());
+        paths.mark_bound().unwrap();
+        assert!(!paths.credential_file.exists());
+        assert!(paths.has_installed_binding());
+    }
+
+    #[test]
     fn a_symlinked_state_path_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let paths = HostedStatePaths::under(root.path());
@@ -222,6 +265,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &paths.state_directory).unwrap();
         assert!(paths.mark_ready().is_err());
         assert!(paths.install_binding(&binding("", "v1:none")).is_err());
+        assert!(paths.mark_bound().is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 

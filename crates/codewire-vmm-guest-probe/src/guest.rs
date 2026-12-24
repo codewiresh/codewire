@@ -536,11 +536,8 @@ pub fn run_init() -> Result<()> {
             return Err(error);
         }
     };
-    prepare_workspace_generation(
-        &plan,
-        seed.docker_data_disk() || systemd_init::active(),
-        cw_runtime_catalog.is_some(),
-    )?;
+    let allow_root = seed.docker_data_disk() || systemd_init::active();
+    prepare_workspace_generation(&plan, allow_root, cw_runtime_catalog.is_some())?;
     if hosted.is_some() {
         hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     }
@@ -599,7 +596,7 @@ pub fn run_init() -> Result<()> {
     // final child launcher for a projection. Terminal progress remains after
     // all of that startup and the durable install acknowledgement.
     if let Some(hosted) = &hosted {
-        hosted.prepare(&plan)?;
+        hosted.prepare(&plan, allow_root)?;
     } else {
         hosted::api_relay::start_local(plan.identity.uid, plan.identity.gid)?;
     }
@@ -983,11 +980,8 @@ fn finish_confidential_hosted_boot(
     prepare_gh_projection(&plan.identity, seed)?;
     prepare_docker_runtime(seed, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
-    prepare_workspace_generation(
-        &plan,
-        seed.docker_data_disk() || systemd_init::active(),
-        true,
-    )?;
+    let allow_root = seed.docker_data_disk() || systemd_init::active();
+    prepare_workspace_generation(&plan, allow_root, true)?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
     let docker_active = if seed.docker_data_disk() {
@@ -1011,7 +1005,7 @@ fn finish_confidential_hosted_boot(
     } else {
         None
     };
-    hosted.prepare(&plan)?;
+    hosted.prepare(&plan, allow_root)?;
     systemd_init::prepare_for_boot(true)?;
     zram::configure_default();
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
