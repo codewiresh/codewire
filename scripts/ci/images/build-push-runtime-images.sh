@@ -122,24 +122,30 @@ cleanup() {
 }
 trap cleanup EXIT
 
+builder_ready=0
+ensure_buildx_builder() {
+  [ "$builder_ready" = 0 ] || return 0
+  # Both halves build on the trusted BuildKit builder and its persistent layer
+  # cache; the owner's explicit recovery builds them in this job instead.
+  if trusted_buildkit_in_job; then
+    printf '%s\n' \
+      '[worker.oci]' \
+      '  max-parallelism = 2' >"$buildkit_config"
+    DOCKER_CONFIG="$docker_config" docker buildx create \
+      --name "$builder" \
+      --driver docker-container \
+      --driver-opt "image=$BUILDKIT_IMAGE" \
+      --driver-opt provenance-add-gha=false \
+      --buildkitd-config "$buildkit_config" \
+      --bootstrap >/dev/null
+  else
+    mkdir -m 0700 "$work/trusted-buildkit-tls"
+    trusted_buildkit_attach "$builder" "$docker_config" "$work/trusted-buildkit-tls"
+  fi
+  builder_ready=1
+}
+
 mkdir -m 0700 "$docker_config"
-# Both halves build on the trusted BuildKit builder and its persistent layer
-# cache; the owner's explicit recovery builds them in this job instead.
-if trusted_buildkit_in_job; then
-  printf '%s\n' \
-    '[worker.oci]' \
-    '  max-parallelism = 2' >"$buildkit_config"
-  DOCKER_CONFIG="$docker_config" docker buildx create \
-    --name "$builder" \
-    --driver docker-container \
-    --driver-opt "image=$BUILDKIT_IMAGE" \
-    --driver-opt provenance-add-gha=false \
-    --buildkitd-config "$buildkit_config" \
-    --bootstrap >/dev/null
-else
-  mkdir -m 0700 "$work/trusted-buildkit-tls"
-  trusted_buildkit_attach "$builder" "$docker_config" "$work/trusted-buildkit-tls"
-fi
 
 # The deploy-selection job's trusted planner certifies, per runtime image
 # family, whether the exact canonical head changes that family's inputs
@@ -297,6 +303,7 @@ run_protected_build() {
   local build_runtime_set="$4"
   local context="${5:-.}"
 
+  ensure_buildx_builder
   : >"$output"
   GITHUB_OUTPUT="$output" \
     CODEWIRE_EXTERNAL_BUILDX_BUILDER="$builder" \

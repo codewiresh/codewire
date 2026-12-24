@@ -981,14 +981,16 @@ jobs:
   # deployments/k8s/metal-worker/kustomization.yaml decides what a deployment
   # runs. Its fingerprint is the metal-worker crate's own closure and its
   # Dockerfile, so it builds rarely, and only on the run that holds the
-  # delivery turn, so a deferred or replaced commit never builds.
+  # delivery turn, so a deferred or replaced commit never builds. It consumes
+  # nothing from publish-runtime-images, so it starts in parallel right after
+  # dev-delivery-turn.
   build-metal-worker-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the metal-worker image
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    needs: [deploy-selection, dev-delivery-turn]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.metal_worker_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.metal-worker_candidate_ref }}

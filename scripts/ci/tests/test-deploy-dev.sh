@@ -787,11 +787,13 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
 # The parallel bare-metal Talos worker image (cw-metal-worker, #8109) is built
-# and signed the same way: only on the run that holds the delivery turn, never
-# delivered, and signed only after main CI's verdict, as the build reported it.
+# and signed on the run that holds the delivery turn, never delivered, and
+# signed only after main CI's verdict, as the build reported it. Because it
+# consumes nothing from publish-runtime-images, it starts in parallel right
+# after dev-delivery-turn.
 [[ -n "$metal_worker_build_job" && -n "$metal_worker_sign_job" ]] || fail 'the metal-worker build or sign job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$metal_worker_build_job" ||
-  fail 'the metal-worker build does not wait for the delivery turn and the publish job'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not start right after deploy-selection and dev-delivery-turn'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$metal_worker_build_job" ||
   fail 'the metal-worker build runs on a commit that does not hold the delivery turn'
 grep -Fq "scripts/ci/images/metal-worker-image-tag.sh exists" <<<"$metal_worker_build_job" ||

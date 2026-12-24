@@ -1736,6 +1736,10 @@ class PlannerFixtureTests(unittest.TestCase):
             PRODUCTION_GRAPH["artifacts"]["cw_cli_release_assets"].get("exclude_non_cli_crates"),
             expected_excluded,
         )
+        self.assertEqual(
+            DAEMON_IMAGE_SPEC.get("exclude_non_cli_crates"),
+            expected_excluded,
+        )
         release_ast = ast.parse(release_path.read_text()).body
         target_dirs_decl = next(
             node for node in release_ast

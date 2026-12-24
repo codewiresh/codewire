@@ -348,6 +348,48 @@ class EgressTriggerTests(unittest.TestCase):
         self.assertIn("::error::missed trigger", log)
 
 
+METAL_WORKER_JOB = 606
+
+
+def metal_worker_jobs(state: str | None) -> list[dict]:
+    jobs = dev_jobs("success")
+    if state is not None:
+        jobs.append({"id": METAL_WORKER_JOB, "run_id": DEV_RUN, "attempt": 1,
+                     "name": "Sign the metal-worker image", "status": state})
+    return jobs
+
+
+def metal_worker_forgejo(states, *, sign_log: str = WAITED_LOG, reruns=None) -> fx.FakeForgejo:
+    api = forgejo(states, reruns=None)
+    api.logs[METAL_WORKER_JOB] = sign_log
+    api.reruns[METAL_WORKER_JOB] = reruns or [204]
+    return api
+
+
+class MetalWorkerTriggerTests(unittest.TestCase):
+    def trigger(self, api: fx.FakeForgejo, own_run: int = CI_RUN, wait: float = 60):
+        clock = Clock()
+        lines: list[str] = []
+        status = publish.metal_worker_trigger(
+            api, SHA, TREE, own_run, wait_seconds=wait, poll_seconds=10,
+            sleep=clock.sleep, clock=clock, log=lines.append,
+        )
+        return status, "\n".join(lines), clock
+
+    def test_reruns_metal_worker_sign_job_that_finished_before_verdict(self) -> None:
+        api = metal_worker_forgejo(metal_worker_jobs("success"))
+        status, log, _ = self.trigger(api)
+        self.assertEqual((status, api.posts), (0, [f"/actions/jobs/{METAL_WORKER_JOB}/rerun"]))
+        self.assertIn(f"reran Deploy Dev run {DEV_RUN}'s metal-worker sign job {METAL_WORKER_JOB}", log)
+
+    def test_skips_metal_worker_sign_job_already_signed(self) -> None:
+        line = "Verified and signed the exact metal-worker image in Harbor, verified by ci.yaml run 41"
+        api = metal_worker_forgejo(metal_worker_jobs("success"), sign_log=fx.log_lines(line))
+        status, log, _ = self.trigger(api)
+        self.assertEqual((status, api.posts), (0, []))
+        self.assertIn("already signed", log)
+
+
 class CiWorkflowTests(unittest.TestCase):
     """Only CI's final job, on a push to main after a green verdict, reruns."""
 
@@ -429,7 +471,8 @@ class ContractTests(unittest.TestCase):
     def test_job_names_are_deploy_devs_own(self) -> None:
         workflow = yaml.safe_load((ROOT / ".gitea/workflows/deploy-dev.yaml").read_text())
         names = {job["name"] for job in workflow["jobs"].values()}
-        for name in (publish.SELECTION_JOB, *publish.BUILD_JOBS, publish.PUBLISH_JOB):
+        for name in (publish.SELECTION_JOB, *publish.BUILD_JOBS, publish.PUBLISH_JOB,
+                     publish.EGRESS_SIGN_JOB, publish.METAL_WORKER_SIGN_JOB):
             self.assertIn(name, names)
         publish_job = next(job for job in workflow["jobs"].values() if job["name"] == publish.PUBLISH_JOB)
         self.assertEqual(
