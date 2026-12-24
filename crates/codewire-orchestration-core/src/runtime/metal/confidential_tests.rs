@@ -333,6 +333,36 @@ async fn confidential_rendering_fails_closed_without_config_and_matches_b2c_life
     assert!(snp_vms[0].confidential);
     assert_eq!(snp_vms[0].vm_id, created.claim.name);
 
+    // Observed MemberFacts must advertise `codewire.sh/isolation-tier=confidential`
+    // so WorkspaceBindingService (BindWorkspace + ReportConfidentialAttestation)
+    // and EgressService enforce confidential auth and passthrough defaults (#8399).
+    let conf_facts = MetalDriver::record_to_member_facts(&placement, &snp_vms[0]);
+    assert_eq!(
+        conf_facts
+            .labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str),
+        Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL),
+    );
+    assert_eq!(
+        conf_facts.spec_json["confidential"],
+        serde_json::json!(true)
+    );
+
+    let mut non_conf_rec = snp_vms[0].clone();
+    non_conf_rec.confidential = false;
+    let non_conf_facts = MetalDriver::record_to_member_facts(&placement, &non_conf_rec);
+    assert!(
+        !non_conf_facts
+            .labels
+            .contains_key(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL),
+        "non-confidential metal-v2 VM must not carry isolation-tier=confidential"
+    );
+    assert_eq!(
+        non_conf_facts.spec_json["confidential"],
+        serde_json::json!(false)
+    );
+
     // publish_measured_runtime + wait_measured_runtime + refresh_bootstrap honor B2c.
     let published = driver
         .publish_measured_runtime(

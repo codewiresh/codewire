@@ -506,6 +506,12 @@ impl MetalDriver {
             crate::sandbox::LABEL_ORG_ID.to_owned(),
             rec.organization_id.clone(),
         );
+        if rec.confidential {
+            labels.insert(
+                crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.to_owned(),
+                crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.to_owned(),
+            );
+        }
         let phase_str = match rec.phase {
             VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => "Running",
             VmPhase::Creating => "Pending",

@@ -40,6 +40,7 @@ pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Er
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
            WHERE e.idle_hibernate_seconds > 0 AND e.runtime_profile IN ($1, $2)
+             AND e.isolation_tier <> 'confidential'
              AND e.desired_state = 'started' AND e.state = 'running'
              AND COALESCE(b.sandbox_claim_name, '') NOT LIKE 'direct-%'
              AND COALESCE(e.last_activity_at, e.started_at, e.created_at)

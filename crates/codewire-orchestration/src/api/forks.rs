@@ -556,7 +556,11 @@ pub(crate) async fn admit_fork_environment(
         runtime_profile: None,
         import_spec: None,
     };
-    timeouts::validate(&synthetic_create_body, &source.runtime_profile)?;
+    timeouts::validate(
+        &synthetic_create_body,
+        &source.runtime_profile,
+        &source.isolation_tier,
+    )?;
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) = timeouts::resolve(
         &synthetic_create_body,
         SnapshotTimeouts {
@@ -565,6 +569,7 @@ pub(crate) async fn admit_fork_environment(
             idle_hibernate_seconds: Some(source.idle_hibernate_seconds),
         },
         &source.runtime_profile,
+        &source.isolation_tier,
     )?;
 
     let requested_name = input

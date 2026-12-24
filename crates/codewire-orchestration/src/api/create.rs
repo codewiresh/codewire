@@ -1271,7 +1271,7 @@ async fn insert_environment_attempt(
         ),
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
-        timeouts::resolve(p.body, snapshot, &p.runtime.profile)?;
+        timeouts::resolve(p.body, snapshot, &p.runtime.profile, p.isolation_tier)?;
     let (environment, prefetch) = if plain_create {
         super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
@@ -2187,7 +2187,7 @@ pub(crate) async fn create_environment_core(
     // `resolve_create_defaults` populates the default workspace image and
     // recomputes `runtime.profile` (#6647).
     if had_image {
-        timeouts::validate(&body, &runtime.profile)?;
+        timeouts::validate(&body, &runtime.profile, isolation_tier)?;
     } else {
         timeouts::validate_bounds(&body)?;
     }
@@ -2231,7 +2231,7 @@ pub(crate) async fn create_environment_core(
                             )
                             .await?;
                         }
-                        timeouts::validate(&body, &runtime.profile)?;
+                        timeouts::validate(&body, &runtime.profile, isolation_tier)?;
                     }
                     body.project_spec.validate().map_err(invalid_project_spec)?;
                     if body.cache_scope.is_none() {

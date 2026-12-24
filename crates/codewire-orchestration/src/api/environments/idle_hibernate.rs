@@ -38,13 +38,23 @@ pub(crate) fn validate_idle_hibernate_after_suspend(
 }
 
 /// Refuses a timeout or manual hibernate for a Sandbox whose recorded runtime
-/// profile does not support VM hibernate (`standard` or `metal-v2`).
+/// profile and isolation tier do not support VM hibernate (non-confidential
+/// `standard` or `metal-v2`).
 pub(crate) fn require_standard_for_idle_hibernate(
     runtime_profile: &str,
+    isolation_tier: &str,
     seconds: i32,
 ) -> AppResult<()> {
-    if seconds == 0 || crate::sandbox::template::supports_vm_sleep(runtime_profile) {
+    if seconds == 0 || crate::sandbox::template::supports_vm_sleep(runtime_profile, isolation_tier)
+    {
         return Ok(());
+    }
+    if isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            "idle_hibernate_unsupported",
+            "confidential sandboxes do not support hibernate",
+        ));
     }
     Err(coded_owned(
         StatusCode::PRECONDITION_FAILED,
@@ -73,21 +83,21 @@ pub(crate) async fn set_environment_idle_hibernate_core(
     require_org_member(&state.pool, user, org_id).await?;
     require_environment_access(&state.pool, user, env_id, org_id, "owner", "access denied").await?;
     validate_idle_hibernate_seconds(seconds)?;
-    let row: Option<(String, i32)> = sqlx::query_as(
-        "SELECT runtime_profile, idle_suspend_seconds FROM environments WHERE id = $1 AND org_id = $2",
+    let row: Option<(String, String, i32)> = sqlx::query_as(
+        "SELECT runtime_profile, isolation_tier, idle_suspend_seconds FROM environments WHERE id = $1 AND org_id = $2",
     )
     .bind(env_id)
     .bind(org_id)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((profile, idle_suspend_seconds)) = row else {
+    let Some((profile, isolation_tier, idle_suspend_seconds)) = row else {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "invalid_state",
             "environment is already destroyed or not found",
         ));
     };
-    require_standard_for_idle_hibernate(&profile, seconds)?;
+    require_standard_for_idle_hibernate(&profile, &isolation_tier, seconds)?;
     validate_idle_hibernate_after_suspend(idle_suspend_seconds, seconds)?;
 
     run_organization_database_mutation(&state.pool, org_id, async {
@@ -123,21 +133,21 @@ pub(crate) async fn hibernate_environment_core(
     require_org_member(&state.pool, user, org_id).await?;
     require_environment_access(&state.pool, user, env_id, org_id, "owner", "access denied").await?;
 
-    let row: Option<(String, String, Option<time::OffsetDateTime>)> = sqlx::query_as(
-        "SELECT state, runtime_profile, hibernated_at FROM environments WHERE id = $1 AND org_id = $2",
+    let row: Option<(String, String, String, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT state, runtime_profile, isolation_tier, hibernated_at FROM environments WHERE id = $1 AND org_id = $2",
     )
     .bind(env_id)
     .bind(org_id)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((env_state, runtime_profile, hibernated_at)) = row else {
+    let Some((env_state, runtime_profile, isolation_tier, hibernated_at)) = row else {
         return Err(coded(
             StatusCode::NOT_FOUND,
             "env_not_found",
             "environment not found",
         ));
     };
-    require_standard_for_idle_hibernate(&runtime_profile, 1)?;
+    require_standard_for_idle_hibernate(&runtime_profile, &isolation_tier, 1)?;
 
     if env_state == "stopped" && hibernated_at.is_some() {
         return Ok(StatusResponse {
@@ -203,14 +213,20 @@ mod tests {
 
     #[test]
     fn only_standard_takes_a_timeout_and_off_is_always_accepted() {
-        assert!(require_standard_for_idle_hibernate("standard", 21_600).is_ok());
-        assert!(require_standard_for_idle_hibernate("metal-v2", 21_600).is_ok());
+        assert!(require_standard_for_idle_hibernate("standard", "standard", 21_600).is_ok());
+        assert!(require_standard_for_idle_hibernate("metal-v2", "standard", 21_600).is_ok());
+        // Confidential metal-v2 must refuse hibernate while allowing 0 (off).
+        assert!(require_standard_for_idle_hibernate("metal-v2", "confidential", 0).is_ok());
+        let conf_err =
+            require_standard_for_idle_hibernate("metal-v2", "confidential", 21_600).unwrap_err();
+        assert!(format!("{conf_err:?}").contains("idle_hibernate_unsupported"));
         for profile in ["commodity", "confidential", "runc", "none", ""] {
             assert!(
-                require_standard_for_idle_hibernate(profile, 0).is_ok(),
+                require_standard_for_idle_hibernate(profile, "standard", 0).is_ok(),
                 "{profile}"
             );
-            let error = require_standard_for_idle_hibernate(profile, 21_600).unwrap_err();
+            let error =
+                require_standard_for_idle_hibernate(profile, "standard", 21_600).unwrap_err();
             let text = format!("{error:?}");
             assert!(
                 text.contains("idle_hibernate_unsupported"),

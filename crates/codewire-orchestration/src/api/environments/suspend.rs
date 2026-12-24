@@ -38,6 +38,7 @@ const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 struct SuspendTarget {
     state: String,
     runtime_profile: String,
+    isolation_tier: String,
     suspended_at: Option<time::OffsetDateTime>,
     namespace: Option<String>,
 }
@@ -54,9 +55,20 @@ enum ResumeCheck {
     Ready,
 }
 
-fn require_standard_runtime(runtime_profile: &str, action: &str) -> AppResult<()> {
-    if supports_vm_sleep(runtime_profile) {
+fn require_standard_runtime(
+    runtime_profile: &str,
+    isolation_tier: &str,
+    action: &str,
+) -> AppResult<()> {
+    if supports_vm_sleep(runtime_profile, isolation_tier) {
         return Ok(());
+    }
+    if isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
+        return Err(coded_owned(
+            StatusCode::PRECONDITION_FAILED,
+            "suspend_unsupported",
+            format!("confidential sandboxes do not support {action}"),
+        ));
     }
     let profile = if runtime_profile.is_empty() {
         "none"
@@ -73,7 +85,7 @@ fn require_standard_runtime(runtime_profile: &str, action: &str) -> AppResult<()
 }
 
 fn check_suspend_target(target: &SuspendTarget) -> AppResult<SuspendCheck> {
-    require_standard_runtime(&target.runtime_profile, "suspend")?;
+    require_standard_runtime(&target.runtime_profile, &target.isolation_tier, "suspend")?;
     if target.state != "running" {
         return Err(coded(
             StatusCode::BAD_REQUEST,
@@ -102,7 +114,7 @@ fn check_resume_target(target: &SuspendTarget) -> AppResult<ResumeCheck> {
             "environment must be running to resume",
         ));
     }
-    require_standard_runtime(&target.runtime_profile, "resume")?;
+    require_standard_runtime(&target.runtime_profile, &target.isolation_tier, "resume")?;
     if target.suspended_at.is_none() {
         return Ok(ResumeCheck::AlreadyRunning);
     }
@@ -115,7 +127,7 @@ async fn fetch_suspend_target(
     env_id: &str,
 ) -> AppResult<SuspendTarget> {
     let target: Option<SuspendTarget> = sqlx::query_as(
-        "SELECT e.state, e.runtime_profile, e.suspended_at, b.namespace \
+        "SELECT e.state, e.runtime_profile, e.isolation_tier, e.suspended_at, b.namespace \
          FROM environments e \
          LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id \
          WHERE e.id = $1 AND e.org_id = $2",
@@ -500,6 +512,7 @@ mod tests {
         SuspendTarget {
             state: state.to_owned(),
             runtime_profile: runtime_profile.to_owned(),
+            isolation_tier: "standard".to_owned(),
             suspended_at: suspended.then(time::OffsetDateTime::now_utc),
             namespace: Some("dev-sandboxes".to_owned()),
         }
@@ -522,6 +535,19 @@ mod tests {
         assert_eq!(
             check_suspend_target(&target("running", "metal-v2", true)).unwrap(),
             SuspendCheck::AlreadySuspended
+        );
+        // Confidential metal-v2 must fail closed for suspend and resume.
+        let mut conf_metal = target("running", "metal-v2", false);
+        conf_metal.isolation_tier = "confidential".to_owned();
+        let err = check_suspend_target(&conf_metal).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("suspend_unsupported"),
+            "{err:?}"
+        );
+        let err = check_resume_target(&conf_metal).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("suspend_unsupported"),
+            "{err:?}"
         );
         for profile in ["commodity", "confidential", "runc", ""] {
             let err = check_suspend_target(&target("running", profile, false)).unwrap_err();

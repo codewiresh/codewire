@@ -13,10 +13,10 @@ use codewire_server_core::auth::AuthUser;
 use sqlx::Row;
 
 use crate::sandbox::template::{
-    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
-    RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
-    RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD,
-    is_commodity_runtime_class, runtime_profile_spec,
+    RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_METAL_V2, RUNTIME_CLASS_RUNC,
+    RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL,
+    RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_NONE, RUNTIME_PROFILE_RUNC,
+    RUNTIME_PROFILE_STANDARD, is_commodity_runtime_class, runtime_profile_spec,
 };
 
 use super::ApiState;
@@ -186,8 +186,9 @@ pub(crate) async fn get_environment_trust_report_core(
         .or_else(|| row.observed_runtime_class.as_deref().and_then(non_empty))
         .unwrap_or_default()
         .to_string();
-    let runtime = runtime_from_class(&runtime_class);
-    let confidential = runtime.profile == RUNTIME_PROFILE_CONFIDENTIAL;
+    let mut runtime = runtime_from_class(&runtime_class);
+    let confidential = is_confidential_runtime(&runtime, &row.isolation_tier);
+    runtime.confidential = confidential;
     let persisted = if confidential {
         match row.pod_uid.as_deref().and_then(non_empty) {
             Some(pod_uid) => load_pod_attestation(state, &row.id, pod_uid).await?,
@@ -415,6 +416,12 @@ fn apply_evidence(observation: &mut LiveObservation, evidence: MemberEvidence) {
     };
 }
 
+fn is_confidential_runtime(runtime: &TrustReportRuntime, isolation_tier: &str) -> bool {
+    runtime.profile == RUNTIME_PROFILE_CONFIDENTIAL
+        || (runtime.profile == RUNTIME_PROFILE_METAL_V2
+            && isolation_tier == RUNTIME_PROFILE_CONFIDENTIAL)
+}
+
 fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
     let observed = runtime_class.trim();
     let profile = match observed {
@@ -423,6 +430,7 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
         class if is_commodity_runtime_class(class) => RUNTIME_PROFILE_COMMODITY,
         RUNTIME_CLASS_CONFIDENTIAL => RUNTIME_PROFILE_CONFIDENTIAL,
         RUNTIME_CLASS_STANDARD => RUNTIME_PROFILE_STANDARD,
+        RUNTIME_CLASS_METAL_V2 => RUNTIME_PROFILE_METAL_V2,
         RUNTIME_CLASS_GVISOR => RUNTIME_PROFILE_GVISOR,
         other => other,
     };
@@ -437,6 +445,7 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
     let handler = match runtime_class.as_str() {
         class if is_commodity_runtime_class(class) => "kata-clh",
         RUNTIME_CLASS_GVISOR => "runsc",
+        RUNTIME_CLASS_METAL_V2 => "cloud-hypervisor",
         // The node's ordinary handler; Codewire's runtime starts the VM.
         RUNTIME_CLASS_RUNC | RUNTIME_CLASS_STANDARD | RUNTIME_CLASS_CONFIDENTIAL => "runc",
         "" => "unknown",
@@ -618,6 +627,7 @@ fn trust_sections(
         profile,
         RUNTIME_PROFILE_COMMODITY
             | RUNTIME_PROFILE_STANDARD
+            | RUNTIME_PROFILE_METAL_V2
             | RUNTIME_PROFILE_GVISOR
             | RUNTIME_PROFILE_RUNC
     ) {
@@ -629,6 +639,8 @@ fn trust_sections(
         "Commodity runtime has a Kata VM boundary but does not make a TEE attestation claim."
     } else if profile == RUNTIME_PROFILE_STANDARD {
         "Standard runtime has a VM boundary, started by Codewire's runtime inside the Pod, but does not make a TEE attestation claim."
+    } else if profile == RUNTIME_PROFILE_METAL_V2 {
+        "Metal V2 runtime has a Cloud Hypervisor VM boundary on bare metal, but does not make a TEE attestation claim."
     } else if profile == RUNTIME_PROFILE_GVISOR {
         "gVisor runtime uses a user-space Sentry kernel (runsc) without a hardware VM or TEE attestation claim."
     } else if profile == RUNTIME_PROFILE_RUNC {
@@ -848,6 +860,21 @@ mod tests {
         assert!(!standard.confidential);
         let (_, _, summary) = trust_sections(false, "standard", None, None);
         assert_eq!(summary.trust_level, "not_confidential");
+
+        let metal = runtime_from_class("metal-v2");
+        assert_eq!(metal.profile, "metal-v2");
+        assert_eq!(metal.runtime_class, "metal-v2");
+        assert_eq!(metal.handler, "cloud-hypervisor");
+        assert!(!metal.confidential);
+        assert!(!is_confidential_runtime(&metal, "standard"));
+        assert!(is_confidential_runtime(&metal, "confidential"));
+        let (_, _, metal_summary) = trust_sections(false, "metal-v2", None, None);
+        assert_eq!(metal_summary.trust_level, "not_confidential");
+        let (conf_att, conf_trustee, conf_summary) = trust_sections(true, "metal-v2", None, None);
+        assert_eq!(conf_att.tee, "sev-snp");
+        assert_eq!(conf_att.status, "unverified");
+        assert_eq!(conf_trustee.status, "unverified");
+        assert_eq!(conf_summary.trust_level, "unverified");
     }
 
     #[test]

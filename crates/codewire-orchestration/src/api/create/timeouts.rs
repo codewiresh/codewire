@@ -25,33 +25,48 @@ pub(super) fn validate_bounds(body: &CreateEnvironmentBody) -> AppResult<()> {
 }
 
 /// Refuses a timeout out of range, an idle suspend or hibernate on a Sandbox
-/// whose recorded runtime profile isn't `standard`, or an idle hibernate that
-/// isn't strictly greater than idle suspend when both are set explicitly.
-pub(crate) fn validate(body: &CreateEnvironmentBody, runtime_profile: &str) -> AppResult<()> {
+/// whose recorded runtime profile/isolation tier doesn't support VM sleep, or
+/// an idle hibernate that isn't strictly greater than idle suspend when both
+/// are set explicitly.
+pub(crate) fn validate(
+    body: &CreateEnvironmentBody,
+    runtime_profile: &str,
+    isolation_tier: &str,
+) -> AppResult<()> {
     validate_bounds(body)?;
     if let Some(seconds) = body.idle_suspend_seconds {
-        super::super::environments::require_standard_for_idle_suspend(runtime_profile, seconds)?;
+        super::super::environments::require_standard_for_idle_suspend(
+            runtime_profile,
+            isolation_tier,
+            seconds,
+        )?;
     }
     if let Some(seconds) = body.idle_hibernate_seconds {
-        super::super::environments::require_standard_for_idle_hibernate(runtime_profile, seconds)?;
+        super::super::environments::require_standard_for_idle_hibernate(
+            runtime_profile,
+            isolation_tier,
+            seconds,
+        )?;
     }
     Ok(())
 }
 
 /// The create's own, else its snapshot's, else off (owner, 2026-11-19: "not
 /// on by default"). A snapshot's suspend or hibernate carries only onto a fork
-/// that runs on `standard`, and cross-field ordering (`idle_hibernate >
+/// that supports VM sleep, and cross-field ordering (`idle_hibernate >
 /// idle_suspend`) is checked on the resolved pair.
 pub(crate) fn resolve(
     body: &CreateEnvironmentBody,
     snapshot: SnapshotTimeouts,
     runtime_profile: &str,
+    isolation_tier: &str,
 ) -> AppResult<(i32, i32, i32)> {
     let idle_stop = body
         .idle_stop_seconds
         .or(snapshot.idle_stop_seconds)
         .unwrap_or(0);
-    let supports_sleep = crate::sandbox::template::supports_vm_sleep(runtime_profile);
+    let supports_sleep =
+        crate::sandbox::template::supports_vm_sleep(runtime_profile, isolation_tier);
     let idle_suspend = body.idle_suspend_seconds.unwrap_or_else(|| {
         snapshot
             .idle_suspend_seconds
@@ -92,16 +107,23 @@ mod tests {
         let body = CreateEnvironmentBody::default();
         let from = snapshot(Some(21_600), Some(900), Some(21_600));
         assert_eq!(
-            resolve(&body, from, "standard").unwrap(),
+            resolve(&body, from, "standard", "standard").unwrap(),
             (21_600, 900, 21_600)
         );
         assert_eq!(
-            resolve(&body, from, "metal-v2").unwrap(),
+            resolve(&body, from, "metal-v2", "standard").unwrap(),
             (21_600, 900, 21_600)
         );
-        assert_eq!(resolve(&body, from, "commodity").unwrap(), (21_600, 0, 0));
         assert_eq!(
-            resolve(&body, SnapshotTimeouts::default(), "standard").unwrap(),
+            resolve(&body, from, "metal-v2", "confidential").unwrap(),
+            (21_600, 0, 0)
+        );
+        assert_eq!(
+            resolve(&body, from, "commodity", "standard").unwrap(),
+            (21_600, 0, 0)
+        );
+        assert_eq!(
+            resolve(&body, SnapshotTimeouts::default(), "standard", "standard").unwrap(),
             (0, 0, 0)
         );
         let own = CreateEnvironmentBody {
@@ -110,7 +132,10 @@ mod tests {
             idle_hibernate_seconds: Some(7200),
             ..Default::default()
         };
-        assert_eq!(resolve(&own, from, "standard").unwrap(), (0, 1800, 7200));
+        assert_eq!(
+            resolve(&own, from, "standard", "standard").unwrap(),
+            (0, 1800, 7200)
+        );
     }
 
     #[test]
@@ -119,27 +144,32 @@ mod tests {
             idle_suspend_seconds: Some(seconds),
             ..Default::default()
         };
-        assert!(validate(&suspend(900), "standard").is_ok());
-        assert!(validate(&suspend(900), "metal-v2").is_ok());
-        assert!(validate(&suspend(900), "commodity").is_err());
-        assert!(validate(&suspend(0), "commodity").is_ok());
-        assert!(validate(&suspend(60), "standard").is_err());
+        assert!(validate(&suspend(900), "standard", "standard").is_ok());
+        assert!(validate(&suspend(900), "metal-v2", "standard").is_ok());
+        assert!(validate(&suspend(900), "metal-v2", "confidential").is_err());
+        assert!(validate(&suspend(0), "metal-v2", "confidential").is_ok());
+        assert!(validate(&suspend(900), "commodity", "standard").is_err());
+        assert!(validate(&suspend(0), "commodity", "standard").is_ok());
+        assert!(validate(&suspend(60), "standard", "standard").is_err());
 
         let hibernate = |seconds| CreateEnvironmentBody {
             idle_hibernate_seconds: Some(seconds),
             ..Default::default()
         };
-        assert!(validate(&hibernate(21_600), "standard").is_ok());
-        assert!(validate(&hibernate(21_600), "commodity").is_err());
-        assert!(validate(&hibernate(0), "commodity").is_ok());
-        assert!(validate(&hibernate(60), "standard").is_err());
+        assert!(validate(&hibernate(21_600), "standard", "standard").is_ok());
+        assert!(validate(&hibernate(21_600), "metal-v2", "standard").is_ok());
+        assert!(validate(&hibernate(21_600), "metal-v2", "confidential").is_err());
+        assert!(validate(&hibernate(0), "metal-v2", "confidential").is_ok());
+        assert!(validate(&hibernate(21_600), "commodity", "standard").is_err());
+        assert!(validate(&hibernate(0), "commodity", "standard").is_ok());
+        assert!(validate(&hibernate(60), "standard", "standard").is_err());
 
         let inverted = CreateEnvironmentBody {
             idle_suspend_seconds: Some(3600),
             idle_hibernate_seconds: Some(3600),
             ..Default::default()
         };
-        assert!(validate(&inverted, "standard").is_err());
+        assert!(validate(&inverted, "standard", "standard").is_err());
 
         // Default-image creates omit `image`, so early validation checks
         // range and ordering via `validate_bounds` before preset resolution,
@@ -150,7 +180,7 @@ mod tests {
         assert!(validate_bounds(&suspend(60)).is_err());
         assert!(validate_bounds(&hibernate(60)).is_err());
         assert!(validate_bounds(&inverted).is_err());
-        assert!(validate(&hibernate(300), "standard").is_ok());
-        assert!(validate(&hibernate(300), "commodity").is_err());
+        assert!(validate(&hibernate(300), "standard", "standard").is_ok());
+        assert!(validate(&hibernate(300), "commodity", "standard").is_err());
     }
 }

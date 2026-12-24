@@ -188,7 +188,7 @@ pub(super) async fn arm_pre_stop_hibernate(
     pod_name_hint: &str,
     stop_reason: Option<&str>,
 ) -> ArmHibernateOutcome {
-    if !supports_vm_sleep(&env.runtime_profile) {
+    if !supports_vm_sleep(&env.runtime_profile, &env.isolation_tier) {
         return ArmHibernateOutcome::NotRequested;
     }
     let Some(reason) = hibernate_reason_for_stop(stop_reason) else {
@@ -790,11 +790,12 @@ pub(crate) enum StartRestorePlan {
 
 pub(crate) fn plan_start_restore(
     runtime_profile: &str,
+    isolation_tier: &str,
     state: &StoredHibernateState,
     current_runtime_image_digest: Option<&str>,
     now: OffsetDateTime,
 ) -> StartRestorePlan {
-    if !supports_vm_sleep(runtime_profile) {
+    if !supports_vm_sleep(runtime_profile, isolation_tier) {
         return StartRestorePlan::ColdStart;
     }
     let Some(hibernated_at) = state.hibernated_at else {
@@ -992,30 +993,41 @@ mod tests {
             hibernate_record: Some(sample_record(7)),
         };
         assert_eq!(
-            plan_start_restore("standard", &fresh, Some(&current_digest), now),
+            plan_start_restore("standard", "standard", &fresh, Some(&current_digest), now),
             StartRestorePlan::Restore {
                 restore_generation: 7,
                 ram_blob: None,
             }
         );
         assert_eq!(
-            plan_start_restore("standard", &fresh, None, now),
+            plan_start_restore("standard", "standard", &fresh, None, now),
             StartRestorePlan::Restore {
                 restore_generation: 7,
                 ram_blob: None,
             }
+        );
+        // Confidential metal-v2 must never restore a hibernate snapshot (#8399).
+        assert_eq!(
+            plan_start_restore(
+                "metal-v2",
+                "confidential",
+                &fresh,
+                Some(&current_digest),
+                now
+            ),
+            StartRestorePlan::ColdStart
         );
         // When the cluster's current pod-runtime digest advances past the
         // hibernate record's digest, fall back to a cold boot on the current
         // runtime instead of restoring the stale snapshot (#7066).
         assert_eq!(
-            plan_start_restore("standard", &fresh, Some(&newer_digest), now),
+            plan_start_restore("standard", "standard", &fresh, Some(&newer_digest), now),
             StartRestorePlan::ExpiredFallback {
                 reason: "runtime-image-digest-mismatch"
             }
         );
         assert_eq!(
-            plan_start_restore("commodity", &fresh, Some(&current_digest), now),
+            plan_start_restore("commodity", "standard", &fresh, Some(&current_digest), now),
             StartRestorePlan::ColdStart
         );
 
@@ -1024,7 +1036,7 @@ mod tests {
             ..fresh.clone()
         };
         assert_eq!(
-            plan_start_restore("standard", &expired, Some(&current_digest), now),
+            plan_start_restore("standard", "standard", &expired, Some(&current_digest), now),
             StartRestorePlan::ExpiredFallback {
                 reason: "runtime-image-expired"
             }
@@ -1035,7 +1047,7 @@ mod tests {
             ..fresh
         };
         assert_eq!(
-            plan_start_restore("standard", &corrupt, Some(&current_digest), now),
+            plan_start_restore("standard", "standard", &corrupt, Some(&current_digest), now),
             StartRestorePlan::ExpiredFallback {
                 reason: "damaged-memory-file"
             }

@@ -831,6 +831,7 @@ pub async fn handle_environment_start(
                 .flatten();
             hibernate::plan_start_restore(
                 &env.runtime_profile,
+                &env.isolation_tier,
                 &stored,
                 current_runtime_image_digest,
                 time::OffsetDateTime::now_utc(),
@@ -1162,7 +1163,7 @@ pub async fn handle_environment_start(
         authority.ensure().await?;
         tracing::warn!(environment_id = env_id, error = %e, "environment.start: mark started failed");
     }
-    if crate::sandbox::template::supports_vm_sleep(&env.runtime_profile) {
+    if crate::sandbox::template::supports_vm_sleep(&env.runtime_profile, &env.isolation_tier) {
         hibernate::finalize_start_restore(
             &ctx.pool,
             runtime,

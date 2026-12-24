@@ -422,6 +422,7 @@ impl<'a> Phase1MigrationBackend<'a> {
                 .map_err(|e| format!("load hibernate state for suspended env: {e}"))?;
             let plan = hibernate::plan_start_restore(
                 &env_snap.runtime_profile,
+                &env_snap.isolation_tier,
                 &stored,
                 self.ctx
                     .sandbox_cfg
@@ -462,6 +463,7 @@ impl<'a> Phase1MigrationBackend<'a> {
             .map_err(|e| format!("load hibernate state after stop: {e}"))?;
         let plan = hibernate::plan_start_restore(
             &env.runtime_profile,
+            &env.isolation_tier,
             &stored,
             self.ctx
                 .sandbox_cfg
