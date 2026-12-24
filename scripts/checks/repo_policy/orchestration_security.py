@@ -1,4 +1,5 @@
 from .shared import *
+from .chart_deletion_guard import RENDER_SETS as HELM_RENDER_SETS
 from .credential_security import assert_credential_service, credential_service_self_test
 from .kubernetes import (
     compact,
@@ -2009,6 +2010,442 @@ def check_warm_member_bridge(self_test: bool, manifests: list[str]) -> list[str]
     return failures
 
 
+HELM_CODEWIRE_CHART = "deployments/helm/codewire"
+HELM_VAP_TEMPLATES = (
+    "templates/orchestration-direct-warm-pool-authz.yaml",
+    "templates/orchestration-warm-pool-authz.yaml",
+)
+SANDBOX_BUILDER_ROOT = "crates/codewire-orchestration-core/src/sandbox"
+PROJECTED_VOLUME_CONST_SOURCES = (
+    "crates/codewire-daemon-proto/src/lib.rs",
+    "crates/codewire-orchestration-core/src/workspace_binding/mod.rs",
+)
+PROJECTED_VAP_POLICIES = (DIRECT_WARM_POOL_POLICY, WARM_POOL_TEMPLATE_POLICY)
+
+
+def _strip_rust_comments_and_tests(source: str) -> str:
+    """Drop #[cfg(test)] tail modules and line comments so static builder scans
+    read only production Pod/template code."""
+    test_mod = re.search(r"^\s*#\[cfg\(test\)\]\s*\n\s*mod\s+", source, re.MULTILINE)
+    if test_mod:
+        source = source[: test_mod.start()]
+    return re.sub(r"//[^\n]*", "", source)
+
+
+def _extract_rust_str_constants(sources: dict[str, str]) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    pattern = re.compile(
+        r'(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
+    )
+    for text in sources.values():
+        for name, value in pattern.findall(text):
+            constants[name] = value
+    return constants
+
+
+def _resolve_rust_str_expr(expr: str, constants: dict[str, str]) -> str | None:
+    expr = expr.strip()
+    if len(expr) >= 2 and expr[0] == '"' and expr[-1] == '"':
+        return expr[1:-1]
+    ident = expr.rsplit("::", 1)[-1]
+    return constants.get(ident)
+
+
+def _extract_balanced_block(text: str, open_index: int, open_ch: str, close_ch: str) -> str | None:
+    depth = 0
+    in_string: str | None = None
+    escaped = False
+    for idx in range(open_index, len(text)):
+        ch = text[idx]
+        if in_string is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_string == '"':
+                escaped = True
+            elif ch == in_string:
+                if in_string == "'" and idx + 1 < len(text) and text[idx + 1] == "'":
+                    escaped = True
+                else:
+                    in_string = None
+            continue
+        if ch in ('"', "'"):
+            in_string = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[open_index + 1 : idx]
+    return None
+
+
+def _extract_projected_volumes_from_rust(
+    builder_sources: dict[str, str],
+    constants: dict[str, str],
+) -> tuple[set[tuple[str, str]], list[str]]:
+    emitted: set[tuple[str, str]] = set()
+    failures: list[str] = []
+    helper_fn_re = re.compile(
+        r"fn\s+([a-z_][a-z0-9_]*)\s*\(\s*([a-z_][a-z0-9_]*)\s*:\s*&str\s*,\s*([a-z_][a-z0-9_]*)\s*:\s*&str\s*\)\s*->\s*Value\s*\{"
+    )
+    projected_key_re = re.compile(r'"projected"\s*:|\bProjectedVolumeSource\b')
+    name_field_re = re.compile(r'"name"\s*:\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)')
+    audience_field_re = re.compile(r'"audience"\s*:\s*("[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)')
+
+    for rel, raw in sorted(builder_sources.items()):
+        text = _strip_rust_comments_and_tests(raw)
+        helper_ranges: list[tuple[int, int]] = []
+        for fn_match in helper_fn_re.finditer(text):
+            body_open = fn_match.end() - 1
+            body = _extract_balanced_block(text, body_open, "{", "}")
+            if body is None or '"projected"' not in body or '"serviceAccountToken"' not in body:
+                continue
+            fn_name = fn_match.group(1)
+            helper_ranges.append((fn_match.start(), body_open + len(body) + 2))
+            call_re = re.compile(
+                rf"\b{re.escape(fn_name)}\s*\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,?\s*\)"
+            )
+            calls = 0
+            for call in call_re.finditer(text):
+                if fn_match.start() <= call.start() < body_open + len(body) + 2:
+                    continue
+                calls += 1
+                vol_name = _resolve_rust_str_expr(call.group(1), constants)
+                audience = _resolve_rust_str_expr(call.group(2), constants)
+                if vol_name is None or audience is None:
+                    failures.append(
+                        f"{rel}:{line_number(text, call.start())}: could not resolve projected volume "
+                        f"helper {fn_name}({call.group(1).strip()}, {call.group(2).strip()})"
+                    )
+                else:
+                    emitted.add((vol_name, audience))
+            if calls == 0:
+                failures.append(f"{rel}:{line_number(text, fn_match.start())}: unused projected helper {fn_name}")
+
+        for match in projected_key_re.finditer(text):
+            if any(start <= match.start() < end for start, end in helper_ranges):
+                continue
+            # Find the innermost enclosing `{ ... }` of this volume literal.
+            brace_open = None
+            depth = 0
+            for idx in range(match.start() - 1, -1, -1):
+                ch = text[idx]
+                if ch == "}":
+                    depth += 1
+                elif ch == "{":
+                    if depth == 0:
+                        brace_open = idx
+                        break
+                    depth -= 1
+            block = _extract_balanced_block(text, brace_open, "{", "}") if brace_open is not None else None
+            if block is None:
+                failures.append(
+                    f"{rel}:{line_number(text, match.start())}: unrecognized projected volume construction"
+                )
+                continue
+            name_match = name_field_re.search(block)
+            aud_match = audience_field_re.search(block)
+            vol_name = _resolve_rust_str_expr(name_match.group(1), constants) if name_match else None
+            audience = _resolve_rust_str_expr(aud_match.group(1), constants) if aud_match else None
+            if vol_name is None or audience is None:
+                failures.append(
+                    f"{rel}:{line_number(text, match.start())}: could not resolve projected volume name/audience"
+                )
+            else:
+                emitted.add((vol_name, audience))
+    return emitted, failures
+
+
+def _extract_projected_volumes_from_goldens(golden_dir: Path) -> tuple[set[tuple[str, str]], list[str]]:
+    emitted: set[tuple[str, str]] = set()
+    failures: list[str] = []
+    for path in sorted(golden_dir.glob("*.golden.json")):
+        rel = str(path.relative_to(ROOT))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            failures.append(f"{rel}: unreadable ({error})")
+            continue
+        if not isinstance(data, dict):
+            continue
+        volumes = data.get("spec", {}).get("podTemplate", {}).get("spec", {}).get("volumes", [])
+        if not isinstance(volumes, list):
+            continue
+        for volume in volumes:
+            if not isinstance(volume, dict) or "projected" not in volume:
+                continue
+            vol_name = volume.get("name")
+            sources = volume.get("projected", {}).get("sources", [])
+            if not isinstance(vol_name, str) or not isinstance(sources, list) or not sources:
+                failures.append(f"{rel}: malformed projected volume {volume!r}")
+                continue
+            for source in sources:
+                sat = source.get("serviceAccountToken") if isinstance(source, dict) else None
+                audience = sat.get("audience") if isinstance(sat, dict) else None
+                if not isinstance(audience, str) or not audience:
+                    failures.append(f"{rel}: projected volume {vol_name!r} missing serviceAccountToken.audience")
+                else:
+                    emitted.add((vol_name, audience))
+    return emitted, failures
+
+
+def _split_cel_top_level_or(expr: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_string: str | None = None
+    start = 0
+    idx = 0
+    while idx < len(expr):
+        ch = expr[idx]
+        if in_string is not None:
+            if ch == "\\" and in_string == '"':
+                idx += 2
+                continue
+            if ch == in_string:
+                if in_string == "'" and idx + 1 < len(expr) and expr[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_string = None
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            in_string = ch
+        elif ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth -= 1
+        elif depth == 0 and expr[idx : idx + 2] == "||":
+            parts.append(expr[start:idx].strip())
+            start = idx + 2
+            idx += 2
+            continue
+        idx += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _strip_outer_parens(expr: str) -> str:
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        inner = _extract_balanced_block(expr, 0, "(", ")")
+        if inner is not None and len(inner) == len(expr) - 2:
+            expr = inner.strip()
+        else:
+            break
+    return expr
+
+
+def _parse_cel_string_list(expr: str) -> list[str]:
+    return re.findall(r"'([^']*)'", expr)
+
+
+def _vap_projected_clause(policy: str) -> str | None:
+    marker = "(!has(v.projected) ||"
+    for item in policy_items(policy, "validations"):
+        expr = item.get("expression", "")
+        pos = expr.find(marker)
+        if pos != -1:
+            inner = _extract_balanced_block(expr, pos, "(", ")")
+            if inner is not None:
+                return inner[len("!has(v.projected) ||") :].strip()
+    return None
+
+
+def _cel_volume_name_guard_matches(expr: str, volume_name: str) -> bool:
+    for required in re.findall(r"v\.name\s*==\s*'([^']+)'", expr):
+        if volume_name != required:
+            return False
+    for forbidden in re.findall(r"v\.name\s*!=\s*'([^']+)'", expr):
+        if volume_name == forbidden:
+            return False
+    return True
+
+
+def vap_permits_projected_volume(policy: str, volume_name: str, audience: str) -> bool:
+    """Return True iff the VAP's `(!has(v.projected) || ...)` volume allowlist
+    explicitly permits a projected serviceAccountToken volume with the given
+    volume name and audience."""
+    variables = {item["name"]: item["expression"] for item in policy_items(policy, "variables")}
+    audiences = set(_parse_cel_string_list(variables.get("audiences", "")))
+    broker_audiences = set(_parse_cel_string_list(variables.get("brokerAudiences", "")))
+    projected_clause = _vap_projected_clause(policy)
+    if not projected_clause:
+        return False
+    projected_clause = _strip_outer_parens(projected_clause)
+    sources_marker = "v.projected.sources.all("
+    for branch in _split_cel_top_level_or(projected_clause):
+        branch = _strip_outer_parens(branch)
+        marker_pos = branch.find(sources_marker)
+        if marker_pos == -1:
+            continue
+        outer_guard = branch[:marker_pos]
+        if not _cel_volume_name_guard_matches(outer_guard, volume_name):
+            continue
+        paren_pos = marker_pos + len("v.projected.sources.all")
+        all_args = _extract_balanced_block(branch, paren_pos, "(", ")")
+        if all_args is None or "," not in all_args:
+            continue
+        _, sources_body = all_args.split(",", 1)
+        for arm in _split_cel_top_level_or(_strip_outer_parens(sources_body)):
+            arm = _strip_outer_parens(arm)
+            if not _cel_volume_name_guard_matches(arm, volume_name):
+                continue
+            if f"s.serviceAccountToken.audience == '{audience}'" in arm:
+                return True
+            if "s.serviceAccountToken.audience in variables.audiences" in arm and audience in audiences:
+                return True
+            if "s.serviceAccountToken.audience in variables.brokerAudiences" in arm and audience in broker_audiences:
+                return True
+    return False
+
+
+def helm_render_vap_manifests() -> list[str]:
+    command = ["helm", "template", "vap-guard-check", HELM_CODEWIRE_CHART]
+    for setting in HELM_RENDER_SETS[HELM_CODEWIRE_CHART]:
+        command += ["--set", setting]
+    for template in HELM_VAP_TEMPLATES:
+        command += ["--show-only", template]
+    return documents(run(command).stdout)
+
+
+def projected_volume_vap_violations(
+    emitted: set[tuple[str, str]],
+    vap_sources: list[tuple[str, list[str]]],
+) -> list[str]:
+    failures: list[str] = []
+    if not emitted:
+        return ["no projected volumes discovered from Pod builders or golden fixtures"]
+    for source_label, resources in vap_sources:
+        for policy_name in PROJECTED_VAP_POLICIES:
+            policy = exactly_one(resources, "ValidatingAdmissionPolicy", policy_name, source_label, failures)
+            if not policy:
+                continue
+            for volume_name, audience in sorted(emitted):
+                if not vap_permits_projected_volume(policy, volume_name, audience):
+                    failures.append(
+                        f"{source_label}: {policy_name} does not permit projected volume "
+                        f"{volume_name!r} with audience {audience!r}"
+                    )
+    return failures
+
+
+def projected_volume_guard_self_test(
+    emitted: set[tuple[str, str]],
+    kustomize_resources: list[str],
+    helm_resources: list[str],
+) -> None:
+    vap_sources = [
+        ("kustomize (self-test)", kustomize_resources),
+        ("helm (self-test)", helm_resources),
+    ]
+    baseline = projected_volume_vap_violations(emitted, vap_sources)
+    if baseline:
+        raise RuntimeError(f"projected volume guard baseline failed: {baseline}")
+
+    # 1. A brand-new projected volume emitted by a Pod builder must fail every VAP.
+    new_vol = ("unpermitted-token-identity", "codewire.internal.unpermitted.v1")
+    unpermitted = projected_volume_vap_violations(emitted | {new_vol}, vap_sources)
+    if len(unpermitted) != len(vap_sources) * len(PROJECTED_VAP_POLICIES):
+        raise RuntimeError(
+            f"projected volume guard must reject an unpermitted volume across all 4 VAPs, got: {unpermitted}"
+        )
+
+    # 2. Renaming workspace-egress-identity must fail direct-warm-pool (Kustomize + Helm).
+    renamed_egress = ("renamed-egress-identity", "codewire.internal.egress.v1")
+    renamed_failures = projected_volume_vap_violations({renamed_egress}, vap_sources)
+    if len(renamed_failures) != 2 or not all(DIRECT_WARM_POOL_POLICY in f for f in renamed_failures):
+        raise RuntimeError(
+            f"projected volume guard must reject renamed egress volume in Kustomize & Helm direct-warm-pool: {renamed_failures}"
+        )
+
+    # 3. Wrong audience on sandbox-api-proxy-identity must fail all 4 VAPs (no fallback to audiences).
+    wrong_aud = ("sandbox-api-proxy-identity", "codewire.internal.workspace-binding.v1")
+    wrong_aud_failures = projected_volume_vap_violations({wrong_aud}, vap_sources)
+    if len(wrong_aud_failures) != len(vap_sources) * len(PROJECTED_VAP_POLICIES):
+        raise RuntimeError(
+            f"projected volume guard must reject wrong audience on sandbox-api-proxy-identity: {wrong_aud_failures}"
+        )
+
+    # 4. Dropping sandbox-api-proxy-identity from any single VAP (Kustomize or Helm) must fail.
+    for source_idx, (source_label, base_resources) in enumerate(vap_sources):
+        for policy_name in PROJECTED_VAP_POLICIES:
+            mutated = [
+                resource.replace("codewire.internal.sandbox-api-proxy.v1", "codewire.internal.other.v1")
+                if top_level_field(resource, "kind") == "ValidatingAdmissionPolicy"
+                and metadata_field(resource, "name") == policy_name
+                else resource
+                for resource in base_resources
+            ]
+            if mutated == base_resources:
+                raise RuntimeError(f"projected volume self-test edit matched nothing in {source_label}/{policy_name}")
+            mutated_sources = list(vap_sources)
+            mutated_sources[source_idx] = (source_label, mutated)
+            if not projected_volume_vap_violations(emitted, mutated_sources):
+                raise RuntimeError(
+                    f"projected volume guard accepted {source_label}/{policy_name} missing sandbox-api-proxy-identity"
+                )
+
+    # 5. Dropping a standard audience from Helm direct-warm-pool must fail.
+    mutated_helm = [
+        resource.replace("codewire.internal.workspace-binding.v1", "codewire.internal.removed.v1")
+        if top_level_field(resource, "kind") == "ValidatingAdmissionPolicy"
+        and metadata_field(resource, "name") == DIRECT_WARM_POOL_POLICY
+        else resource
+        for resource in helm_resources
+    ]
+    if not projected_volume_vap_violations(emitted, [("helm (self-test)", mutated_helm)]):
+        raise RuntimeError("projected volume guard accepted Helm direct-warm-pool missing workspace-binding audience")
+
+    # 6. Static Rust scanner fails closed on an unresolvable projected volume construction.
+    _, parse_failures = _extract_projected_volumes_from_rust(
+        {"synthetic.rs": 'fn bad() -> Value { json!({ "name": dynamic_name(), "projected": { "sources": [] } }) }'},
+        {},
+    )
+    if not parse_failures:
+        raise RuntimeError("projected volume Rust scanner accepted an unresolvable projected volume")
+
+
+def check_projected_volumes_against_vaps(
+    self_test: bool,
+    kustomize_renders: dict[str, list[str]],
+) -> list[str]:
+    failures: list[str] = []
+    builder_sources: dict[str, str] = {}
+    for path in sorted((ROOT / SANDBOX_BUILDER_ROOT).rglob("*.rs")):
+        name = path.name
+        if name == "tests.rs" or name.endswith("_tests.rs"):
+            continue
+        builder_sources[str(path.relative_to(ROOT))] = path.read_text(encoding="utf-8")
+    const_sources = dict(builder_sources)
+    for rel in PROJECTED_VOLUME_CONST_SOURCES:
+        const_sources[rel] = read_text(rel)
+    constants = _extract_rust_str_constants(const_sources)
+
+    rust_emitted, rust_failures = _extract_projected_volumes_from_rust(builder_sources, constants)
+    failures.extend(rust_failures)
+    golden_emitted, golden_failures = _extract_projected_volumes_from_goldens(ROOT / WARM_BRIDGE_FIXTURE_DIR)
+    failures.extend(golden_failures)
+    emitted = rust_emitted | golden_emitted
+
+    helm_resources = helm_render_vap_manifests()
+    vap_sources: list[tuple[str, list[str]]] = [
+        (f"{path} (rendered)", resources) for path, resources in kustomize_renders.items()
+    ]
+    vap_sources.append((f"{HELM_CODEWIRE_CHART} (helm rendered)", helm_resources))
+    failures.extend(projected_volume_vap_violations(emitted, vap_sources))
+
+    if self_test:
+        try:
+            projected_volume_guard_self_test(
+                emitted,
+                kustomize_renders["deployments/k8s/orchestration"],
+                helm_resources,
+            )
+        except (RuntimeError, KeyError, IndexError, TypeError, ValueError) as error:
+            failures.append(f"projected volume VAP guard self-test: {error!r}")
+    return failures
+
+
 def check_orchestration_authz(args: argparse.Namespace) -> int:
     orchestration = "codewire-orchestration"
     token_request_name = "codewire-orchestration-tokenrequest"
@@ -3131,6 +3568,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 + ", ".join(sorted(unexpected - RELAY_ALLOCATOR_LEAVES))
             )
         failures.extend(check_warm_member_bridge(args.self_test, manifests))
+        failures.extend(check_projected_volumes_against_vaps(args.self_test, renders))
         if args.self_test:
             self_test()
             credential_service_self_test(credential_resources, credential_target)

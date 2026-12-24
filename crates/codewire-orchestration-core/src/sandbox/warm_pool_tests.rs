@@ -1248,3 +1248,482 @@ fn pool_rollout_family_matches_rendered_standard_template_and_v0498_transition()
         ""
     );
 }
+
+fn extract_balanced_parens(text: &str, open_idx: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut idx = open_idx;
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if let Some(q) = in_quote {
+            if ch == b'\\' && q == b'"' {
+                idx += 2;
+                continue;
+            }
+            if ch == q {
+                if q == b'\'' && bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match ch {
+            b'\'' | b'"' => in_quote = Some(ch),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[open_idx + 1..idx]);
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn split_cel_top_level_or(expr: &str) -> Vec<&str> {
+    let bytes = expr.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if let Some(q) = in_quote {
+            if ch == b'\\' && q == b'"' {
+                idx += 2;
+                continue;
+            }
+            if ch == q {
+                if q == b'\'' && bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 2;
+                    continue;
+                }
+                in_quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match ch {
+            b'\'' | b'"' => in_quote = Some(ch),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && bytes.get(idx + 1) == Some(&b'|') => {
+                parts.push(expr[start..idx].trim());
+                start = idx + 2;
+                idx += 2;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    parts.push(expr[start..].trim());
+    parts
+}
+
+fn strip_outer_parens(mut expr: &str) -> &str {
+    expr = expr.trim();
+    while expr.starts_with('(') && expr.ends_with(')') {
+        if let Some(inner) = extract_balanced_parens(expr, 0)
+            && inner.len() == expr.len() - 2
+        {
+            expr = inner.trim();
+            continue;
+        }
+        break;
+    }
+    expr
+}
+
+fn cel_variable_string_list(manifest: &str, var_name: &str) -> Vec<String> {
+    let marker = format!("- name: {var_name}");
+    let Some(pos) = manifest.find(&marker) else {
+        return Vec::new();
+    };
+    let tail = &manifest[pos + marker.len()..];
+    let expr_line = tail
+        .lines()
+        .find(|line| line.trim_start().starts_with("expression:"))
+        .unwrap_or("");
+    let mut items = Vec::new();
+    let mut rest = expr_line;
+    while let Some(start) = rest.find('\'') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        items.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    items
+}
+
+fn cel_volume_name_guard_matches(expr: &str, volume_name: &str) -> bool {
+    for (op, expected_match) in [("v.name == '", true), ("v.name != '", false)] {
+        let mut rest = expr;
+        while let Some(pos) = rest.find(op) {
+            rest = &rest[pos + op.len()..];
+            let Some(end) = rest.find('\'') else {
+                break;
+            };
+            let literal = &rest[..end];
+            if (volume_name == literal) != expected_match {
+                return false;
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    true
+}
+
+fn vap_manifest_permits_projected_volume(
+    manifest: &str,
+    volume_name: &str,
+    audience: &str,
+) -> bool {
+    let compacted = manifest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let audiences = cel_variable_string_list(manifest, "audiences");
+    let broker_audiences = cel_variable_string_list(manifest, "brokerAudiences");
+    let marker = "(!has(v.projected) ||";
+    let Some(pos) = compacted.find(marker) else {
+        return false;
+    };
+    let Some(inner) = extract_balanced_parens(&compacted, pos) else {
+        return false;
+    };
+    let projected_clause =
+        strip_outer_parens(inner.strip_prefix("!has(v.projected) ||").unwrap_or(""));
+    let sources_marker = "v.projected.sources.all(";
+    for branch in split_cel_top_level_or(projected_clause) {
+        let branch = strip_outer_parens(branch);
+        let Some(marker_pos) = branch.find(sources_marker) else {
+            continue;
+        };
+        if !cel_volume_name_guard_matches(&branch[..marker_pos], volume_name) {
+            continue;
+        }
+        let paren_pos = marker_pos + "v.projected.sources.all".len();
+        let Some(all_args) = extract_balanced_parens(branch, paren_pos) else {
+            continue;
+        };
+        let Some((_, sources_body)) = all_args.split_once(',') else {
+            continue;
+        };
+        for arm in split_cel_top_level_or(strip_outer_parens(sources_body)) {
+            let arm = strip_outer_parens(arm);
+            if !cel_volume_name_guard_matches(arm, volume_name) {
+                continue;
+            }
+            if arm.contains(&format!("s.serviceAccountToken.audience == '{audience}'")) {
+                return true;
+            }
+            if arm.contains("s.serviceAccountToken.audience in variables.audiences")
+                && audiences.iter().any(|item| item == audience)
+            {
+                return true;
+            }
+            if arm.contains("s.serviceAccountToken.audience in variables.brokerAudiences")
+                && broker_audiences.iter().any(|item| item == audience)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_projected_volumes(pod_spec: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for volume in pod_spec["volumes"].as_array().into_iter().flatten() {
+        if volume.get("projected").is_none() {
+            continue;
+        }
+        let name = volume["name"].as_str().expect("projected volume name");
+        for source in volume["projected"]["sources"]
+            .as_array()
+            .expect("projected sources")
+        {
+            let audience = source["serviceAccountToken"]["audience"]
+                .as_str()
+                .expect("serviceAccountToken audience");
+            out.push((name.to_string(), audience.to_string()));
+        }
+    }
+    out
+}
+
+const VAP_MANIFEST_PATHS: [(&str, &str); 4] = [
+    (
+        "kustomize direct-warm-pool",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deployments/k8s/orchestration/direct-warm-pool-authz.yaml"
+        ),
+    ),
+    (
+        "kustomize warm-pool-template",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deployments/k8s/orchestration/warm-pool-authz.yaml"
+        ),
+    ),
+    (
+        "helm direct-warm-pool",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deployments/helm/codewire/templates/orchestration-direct-warm-pool-authz.yaml"
+        ),
+    ),
+    (
+        "helm warm-pool-template",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deployments/helm/codewire/templates/orchestration-warm-pool-authz.yaml"
+        ),
+    ),
+];
+
+/// Structural CI guard (#8587 / follow-up to #8669 & #8678): every projected
+/// volume name & audience emitted by standard, warm-pool, and direct-pool
+/// (warm and cold `cw-dpool-*`) Pod builders must be explicitly permitted by
+/// BOTH Kustomize and Helm `codewire-orchestration-direct-warm-pool` and
+/// `codewire-orchestration-warm-pool-template` VAP manifests.
+#[test]
+fn every_emitted_projected_volume_is_admitted_by_kustomize_and_helm_vaps() {
+    use crate::sandbox::direct_pool::{
+        StartIdentity, cold_pool_name, render_direct_cold_slot_objects, render_direct_slot_objects,
+        slot_name,
+    };
+    use crate::sandbox::template::{RUNTIME_PROFILE_GVISOR, render_sandbox_template};
+
+    crate::egress::gateway_check::assume_verified();
+    let egress = HostedEgressTemplate {
+        stream_addr: "10.44.0.89:8089".into(),
+        binding_addr: "10.44.0.87:8087".into(),
+        fence_revision: "2".into(),
+        gateway: GatewayPeer {
+            namespace: "gateway-proxies".into(),
+            gateway_name: "public".into(),
+            gateway_namespace: "gateway".into(),
+            port: 10443,
+        },
+        derp_tls_port: 8443,
+        gateway_addr: "10.44.0.43:443".into(),
+        derp_addr: "derp.example.invalid=10.44.0.84:8443".into(),
+        cluster_dns_ip: "10.44.0.10".into(),
+        udp_relay_peers: vec!["198.51.100.35:41641".into()],
+        oci_mirror_addr: None,
+    };
+    let standard_runtime = StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    )
+    .unwrap()
+    .unwrap();
+    let standard_opts = TemplateOpts {
+        image: "registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555".into(),
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        standard_runtime: Some(standard_runtime.clone()),
+        hosted_egress: Some(egress.clone()),
+        ..pool_opts()
+    };
+    let standard_oci_opts = TemplateOpts {
+        image: "registry.example.invalid/codewire/custom@sha256:6666666666666666666666666666666666666666666666666666666666666666".into(),
+        ..standard_opts.clone()
+    };
+    let gvisor_opts = TemplateOpts {
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
+        hosted_egress: Some(egress.clone()),
+        ..pool_opts()
+    };
+    let commodity_opts = TemplateOpts {
+        hosted_egress: Some(egress.clone()),
+        ..pool_opts()
+    };
+    let test_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    let confidential_opts = TemplateOpts {
+        runtime_profile: RUNTIME_PROFILE_CONFIDENTIAL.into(),
+        environment_id: "11111111-1111-4111-8111-111111111111".into(),
+        confidential_storage_manifest_uri:
+            "kbs:///codewire/env/11111111-1111-4111-8111-111111111111/storage-manifest".into(),
+        measured_binding_roots: test_pem.into(),
+        standard_runtime: Some(standard_runtime),
+        hosted_egress: Some(egress),
+        kata_coco_kbs_url: "https://kbs.codewire-trustee.svc.cluster.local:8080".into(),
+        kata_coco_kbs_ca_pem: test_pem.into(),
+        ..pool_opts()
+    };
+
+    let identity = StartIdentity {
+        environment_id: "11111111-1111-4111-8111-111111111111",
+        organization_id: "org-1",
+        operation_generation: 1,
+    };
+
+    let mut rendered_specs: Vec<(&str, serde_json::Value)> = Vec::new();
+    for (label, opts) in [
+        ("standard env template", &standard_opts),
+        ("standard oci-pull template", &standard_oci_opts),
+        ("commodity template", &commodity_opts),
+        ("gvisor template", &gvisor_opts),
+        ("confidential template", &confidential_opts),
+    ] {
+        let tpl = render_sandbox_template(NAMESPACE, opts);
+        rendered_specs.push((label, tpl["spec"]["podTemplate"]["spec"].clone()));
+    }
+
+    let std_pool = render(&standard_opts);
+    rendered_specs.push((
+        "standard warm-pool template",
+        std_pool.template["spec"]["podTemplate"]["spec"].clone(),
+    ));
+    let std_warm_slot = slot_name(&std_pool.name, "a1b2c3d4").unwrap();
+    let std_warm_pod = render_direct_slot_objects(
+        NAMESPACE,
+        &std_pool.name,
+        &std_pool.revision,
+        &std_warm_slot,
+        &std_pool.template,
+        None,
+    )
+    .unwrap();
+    rendered_specs.push((
+        "standard direct-pool warm Pod",
+        serde_json::to_value(&std_warm_pod.pod.spec).unwrap(),
+    ));
+
+    let std_cold_tpl = render_sandbox_template(NAMESPACE, &standard_opts);
+    let std_cold_rev = pool_revision(&std_cold_tpl["spec"]);
+    let std_cold_pool = cold_pool_name(WorkspaceShape::of(&standard_opts), &std_cold_rev).unwrap();
+    let std_cold_slot = slot_name(&std_cold_pool, "deadbeef").unwrap();
+    let std_cold_pod = render_direct_cold_slot_objects(
+        NAMESPACE,
+        &std_cold_pool,
+        &std_cold_rev,
+        &std_cold_slot,
+        &std_cold_tpl,
+        identity.clone(),
+    )
+    .unwrap();
+    rendered_specs.push((
+        "standard direct-cold Pod",
+        serde_json::to_value(&std_cold_pod.pod.spec).unwrap(),
+    ));
+
+    let oci_cold_tpl = render_sandbox_template(NAMESPACE, &standard_oci_opts);
+    let oci_cold_rev = pool_revision(&oci_cold_tpl["spec"]);
+    let oci_cold_pool =
+        cold_pool_name(WorkspaceShape::of(&standard_oci_opts), &oci_cold_rev).unwrap();
+    let oci_cold_slot = slot_name(&oci_cold_pool, "cafebabe").unwrap();
+    let oci_cold_pod = render_direct_cold_slot_objects(
+        NAMESPACE,
+        &oci_cold_pool,
+        &oci_cold_rev,
+        &oci_cold_slot,
+        &oci_cold_tpl,
+        identity,
+    )
+    .unwrap();
+    rendered_specs.push((
+        "standard oci-pull direct-cold Pod",
+        serde_json::to_value(&oci_cold_pod.pod.spec).unwrap(),
+    ));
+
+    let gvisor_pool = render(&gvisor_opts);
+    let gvisor_slot = slot_name(&gvisor_pool.name, "12345678").unwrap();
+    let gvisor_pod = render_direct_slot_objects(
+        NAMESPACE,
+        &gvisor_pool.name,
+        &gvisor_pool.revision,
+        &gvisor_slot,
+        &gvisor_pool.template,
+        None,
+    )
+    .unwrap();
+    rendered_specs.push((
+        "gvisor direct-pool warm Pod",
+        serde_json::to_value(&gvisor_pod.pod.spec).unwrap(),
+    ));
+
+    let manifests: Vec<(&str, String)> = VAP_MANIFEST_PATHS
+        .iter()
+        .map(|(label, path)| (*label, std::fs::read_to_string(path).expect(label)))
+        .collect();
+
+    let mut seen_sandbox_api_proxy = false;
+    for (builder_label, spec) in &rendered_specs {
+        let projected = collect_projected_volumes(spec);
+        for (vol_name, audience) in &projected {
+            if vol_name == "sandbox-api-proxy-identity" {
+                seen_sandbox_api_proxy = true;
+            }
+            for (vap_label, manifest) in &manifests {
+                assert!(
+                    vap_manifest_permits_projected_volume(manifest, vol_name, audience),
+                    "{vap_label} does not permit projected volume {vol_name:?} (audience {audience:?}) emitted by {builder_label}"
+                );
+            }
+        }
+    }
+    assert!(
+        seen_sandbox_api_proxy,
+        "test must exercise standard Pods emitting sandbox-api-proxy-identity"
+    );
+}
+
+#[test]
+fn vap_projected_volume_checker_rejects_unpermitted_volume_or_audience() {
+    for (vap_label, path) in VAP_MANIFEST_PATHS {
+        let manifest = std::fs::read_to_string(path).expect(vap_label);
+        assert!(
+            !vap_manifest_permits_projected_volume(
+                &manifest,
+                "unpermitted-token-identity",
+                "codewire.internal.unpermitted.v1"
+            ),
+            "{vap_label} must reject an unpermitted projected volume"
+        );
+        assert!(
+            !vap_manifest_permits_projected_volume(
+                &manifest,
+                "sandbox-api-proxy-identity",
+                "codewire.internal.workspace-binding.v1"
+            ),
+            "{vap_label} must reject wrong audience on sandbox-api-proxy-identity"
+        );
+        if vap_label.contains("direct-warm-pool") {
+            assert!(
+                !vap_manifest_permits_projected_volume(
+                    &manifest,
+                    "renamed-egress-identity",
+                    "codewire.internal.egress.v1"
+                ),
+                "{vap_label} must reject renamed egress projected volume"
+            );
+        }
+        let broken = manifest.replace(
+            "codewire.internal.sandbox-api-proxy.v1",
+            "codewire.internal.other.v1",
+        );
+        assert_ne!(broken, manifest);
+        assert!(
+            !vap_manifest_permits_projected_volume(
+                &broken,
+                "sandbox-api-proxy-identity",
+                "codewire.internal.sandbox-api-proxy.v1"
+            ),
+            "{vap_label} with sandbox-api-proxy audience removed must fail"
+        );
+    }
+}
