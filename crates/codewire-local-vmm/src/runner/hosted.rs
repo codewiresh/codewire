@@ -11,6 +11,7 @@ use codewire_vmm_guest_probe::hosted_control::{
     HostedControlError, HostedControlKey, HostedMessage, HostedSettings, TokensAck, decode_hello,
     decode_reply, decode_reply_with_ack, reply_ack_payload_len,
 };
+use codewire_vmm_guest_probe::vsock_auth::VsockRelayPreface;
 use codewire_vmm_guest_probe::{
     CHECKPOINT_HOST_ENTROPY_LEN, CheckpointAction, CheckpointRequest, CheckpointStatus,
     GUEST_CHECKPOINT_ABI,
@@ -83,6 +84,14 @@ impl RunningVm {
             message,
         )
         .await
+    }
+
+    /// Derives the per-boot capability preface required on host-facing
+    /// `AF_VSOCK` port `port` (e.g., `7784` sleep control or `7785` sandbox
+    /// API proxy) (#8584).
+    pub fn vsock_relay_preface(&self, port: u32) -> Result<VsockRelayPreface, HostedSendError> {
+        VsockRelayPreface::derive(&self.token, self.vm_id(), self.generation(), port)
+            .map_err(HostedSendError::from)
     }
 
     /// What a standard Pod's runtime needs to suspend, capture a live snapshot

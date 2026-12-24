@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use codewire_daemon_proto::SANDBOX_API_SELF_PATH;
 use codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_MAX_CONNS;
+use codewire_vmm_guest_probe::vsock_auth::{VsockRelayPreface, verify_stream_preface};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -43,6 +44,9 @@ const DISABLED_BACKOFF: Duration = Duration::from_secs(5);
 /// Upstream HTTP request timeout for unary/short Connect calls (matches
 /// Envoy's 15s `requestTimeout` so 10s `GetMeshMessage` long-polls never race).
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for guest PID 1's API relay to write its 40-byte
+/// capability preface before closing an unauthenticated stream (#8584).
+const PREFACE_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ProxyBody = Full<Bytes>;
 
@@ -231,17 +235,30 @@ impl ProxyState {
 
 /// Runs the host-side sandbox API proxy inside `cw __pod-runtime` until
 /// `shutdown` becomes `true`.
+///
+/// Every accepted hybrid-vsock connection must begin with `expected_preface`
+/// (#8584) so unprivileged guest processes dialing `VMADDR_CID_HOST:7785`
+/// directly are rejected before HTTP parsing or token minting.
 pub(crate) async fn run_host_api_proxy(
     client: Arc<BindingClient>,
     vsock_socket: PathBuf,
     api_addr: Option<SocketAddr>,
     extra_roots_path: PathBuf,
+    expected_preface: VsockRelayPreface,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = codewire_local_vmm::pod_runtime::bind_host_api_proxy_listener(&vsock_socket)
         .context("bind pod-runtime sandbox API proxy vsock listener")?;
     let extra_roots_pem = read_optional_roots(&extra_roots_path)?;
-    serve_listener(listener, client, api_addr, extra_roots_pem, shutdown).await;
+    serve_listener(
+        listener,
+        client,
+        api_addr,
+        extra_roots_pem,
+        Some(expected_preface),
+        shutdown,
+    )
+    .await;
     Ok(())
 }
 
@@ -259,17 +276,19 @@ pub(crate) async fn serve_listener(
     source: Arc<dyn SandboxApiTokenSource>,
     api_addr: Option<SocketAddr>,
     extra_roots_pem: Option<Vec<u8>>,
+    expected_preface: Option<VsockRelayPreface>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let state = Arc::new(ProxyState::new(source, api_addr, extra_roots_pem));
     let permits = Arc::new(Semaphore::new(HOSTED_API_PROXY_MAX_CONNS));
+    let expected_preface = expected_preface.map(Arc::new);
 
     loop {
         let accepted = tokio::select! {
             _ = shutdown.wait_for(|stopped| *stopped) => break,
             res = listener.accept() => res,
         };
-        let Ok((stream, _)) = accepted else {
+        let Ok((mut stream, _)) = accepted else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -278,9 +297,15 @@ pub(crate) async fn serve_listener(
             continue;
         };
         let state = Arc::clone(&state);
+        let expected_preface = expected_preface.clone();
         let mut conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            if let Some(expected) = expected_preface.as_deref()
+                && !verify_stream_preface(&mut stream, expected, PREFACE_VERIFY_TIMEOUT).await
+            {
+                return;
+            }
             let io = TokioIo::new(stream);
             let builder = auto::Builder::new(TokioExecutor::new());
             let service = service_fn(move |req: Request<Incoming>| {
@@ -699,7 +724,7 @@ mod tests {
             calls: Arc::clone(&mint_calls),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let proxy_task = tokio::spawn(serve_listener(uds, source, None, None, shutdown_rx));
+        let proxy_task = tokio::spawn(serve_listener(uds, source, None, None, None, shutdown_rx));
 
         let client = reqwest::Client::builder()
             .unix_socket(sock_path)
@@ -751,5 +776,123 @@ mod tests {
         let _ = shutdown_tx.send(true);
         proxy_task.await.expect("proxy shutdown");
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_unauthorized_direct_vsock_7785_and_accepts_authenticated_relay() {
+        use codewire_vmm_guest_probe::hosted_control::{
+            HOSTED_API_PROXY_VSOCK_PORT, HOSTED_SUSPEND_VSOCK_PORT,
+        };
+        use codewire_vmm_guest_probe::vsock_auth::write_preface;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixStream;
+        use uuid::Uuid;
+
+        let expected = VsockRelayPreface::derive(
+            &"p".repeat(64),
+            Uuid::from_u128(7785),
+            1,
+            HOSTED_API_PROXY_VSOCK_PORT,
+        )
+        .expect("derive expected preface");
+        let wrong_token = VsockRelayPreface::derive(
+            &"q".repeat(64),
+            Uuid::from_u128(7785),
+            1,
+            HOSTED_API_PROXY_VSOCK_PORT,
+        )
+        .expect("derive wrong token preface");
+        let wrong_port = VsockRelayPreface::derive(
+            &"p".repeat(64),
+            Uuid::from_u128(7785),
+            1,
+            HOSTED_SUSPEND_VSOCK_PORT,
+        )
+        .expect("derive wrong port preface");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host_sock = dir.path().join("vsock.sock_7785");
+        let uds = UnixListener::bind(&host_sock).expect("bind host 7785");
+        let mint_calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(CountingSource {
+            server_url: "http://127.0.0.1:9".into(),
+            calls: Arc::clone(&mint_calls),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let proxy_task = tokio::spawn(serve_listener(
+            uds,
+            source,
+            None,
+            None,
+            Some(expected.clone()),
+            shutdown_rx,
+        ));
+
+        let raw_http = format!(
+            "GET {SANDBOX_API_SELF_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+
+        // 1. Unauthenticated direct HTTP request without capability preface is
+        //    closed with zero response bytes and zero token mints.
+        {
+            let mut stream = UnixStream::connect(&host_sock).await.expect("connect raw");
+            let _ = stream.write_all(raw_http.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let mut resp = Vec::new();
+            match stream.read_to_end(&mut resp).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("unexpected read error on unauthenticated dial: {error}"),
+            }
+            assert!(
+                resp.is_empty(),
+                "unauthenticated direct dial must be closed unanswered"
+            );
+        }
+
+        // 2. Direct connections with wrong token or wrong port (7784) preface
+        //    are closed with zero response bytes and zero token mints.
+        for bad in [&wrong_token, &wrong_port] {
+            let mut stream = UnixStream::connect(&host_sock).await.expect("connect bad");
+            let _ = write_preface(&mut stream, bad).await;
+            let _ = stream.write_all(raw_http.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let mut resp = Vec::new();
+            match stream.read_to_end(&mut resp).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("unexpected read error on bad preface: {error}"),
+            }
+            assert!(
+                resp.is_empty(),
+                "wrong capability preface must be closed unanswered"
+            );
+        }
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Authorized relay connection prepending the valid per-boot preface
+        //    succeeds and serves `/_codewire/sandbox/self`.
+        {
+            let mut stream = UnixStream::connect(&host_sock).await.expect("connect ok");
+            write_preface(&mut stream, &expected)
+                .await
+                .expect("write valid preface");
+            stream
+                .write_all(raw_http.as_bytes())
+                .await
+                .expect("write http");
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.expect("read ok");
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK\r\n"),
+                "expected 200 OK, got: {text}"
+            );
+            assert!(text.contains("\"environment_id\":\"env-self-1\""));
+        }
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 1);
+
+        let _ = shutdown_tx.send(true);
+        proxy_task.await.expect("proxy shutdown");
     }
 }

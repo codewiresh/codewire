@@ -116,11 +116,15 @@ impl MetalSleepControl {
             )
             .with_snapshot_capture(snapshot_ctx),
         );
+        let suspend_preface = running.vsock_relay_preface(
+            codewire_vmm_guest_probe::hosted_control::HOSTED_SUSPEND_VSOCK_PORT,
+        )?;
         let suspend_listener = suspend::listen(
             &running.paths().vsock_socket,
             Arc::clone(&suspender),
             Arc::clone(&hibernate_control),
             None,
+            suspend_preface,
         )?;
         Ok(Self {
             suspender,

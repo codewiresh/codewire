@@ -7,6 +7,7 @@
 mod checkpoint_protocol;
 pub mod confidential;
 pub mod hosted_control;
+pub mod vsock_auth;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod direct_share;

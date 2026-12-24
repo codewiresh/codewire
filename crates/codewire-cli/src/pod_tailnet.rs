@@ -264,6 +264,7 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
         let client = Arc::clone(&client);
         let vsock_socket = context.vsock_socket.clone();
         let extra_roots = context.hosted_paths.coordinator_extra_roots.join("ca.crt");
+        let api_proxy_preface = context.api_proxy_preface.clone();
         let shutdown = context.shutdown.clone();
         async move {
             if let Err(error) = crate::pod_api_proxy::run_host_api_proxy(
@@ -271,6 +272,7 @@ async fn run_host_tailnet(context: HostTailnetContext) -> anyhow::Result<()> {
                 vsock_socket,
                 api_addr,
                 extra_roots,
+                api_proxy_preface,
                 shutdown,
             )
             .await

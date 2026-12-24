@@ -19,6 +19,7 @@ use std::sync::Arc;
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_INGRESS_CONNECT, HOSTED_SSH_INGRESS_VSOCK_PORT,
 };
+use codewire_vmm_guest_probe::vsock_auth::VsockRelayPreface;
 use tokio::sync::{Notify, watch};
 
 use super::HostedPaths;
@@ -53,6 +54,10 @@ pub struct HostTailnetContext {
     /// Notified on guest `bound`/`rebind-ok` or Pod published-port (`7777`/`2222`)
     /// ingress so the host tailnet queries `BindWorkspace` only once bound.
     pub bound_notify: Arc<Notify>,
+    /// Per-boot capability preface required on host-facing `vsock:7785`
+    /// (`<vsock_socket>_7785`) so direct unprivileged guest dials bypassing
+    /// `/codewire/run/cw-api.sock` are rejected (#8584).
+    pub api_proxy_preface: VsockRelayPreface,
     /// Signals `true` when the VM exits, hibernates, or falls back from restore.
     pub shutdown: watch::Receiver<bool>,
 }
@@ -86,6 +91,7 @@ impl HostTailnetGuard {
         hosted_paths: &HostedPaths,
         suspender: Arc<Suspender<V>>,
         bound_notify: Arc<Notify>,
+        api_proxy_preface: VsockRelayPreface,
     ) -> Self {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let wake_vm: WakeVmFn = Arc::new(move |opened_epoch| {
@@ -110,6 +116,7 @@ impl HostTailnetGuard {
             hosted_paths: hosted_paths.clone(),
             wake_vm,
             bound_notify,
+            api_proxy_preface,
             shutdown: shutdown_rx,
         };
         let task = tokio::spawn(runtime.launcher.launch(context));

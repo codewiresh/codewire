@@ -28,6 +28,7 @@ use crate::hosted_control::{
     HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED,
     HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT,
 };
+use crate::vsock_auth::{VsockRelayPreface, write_preface};
 
 /// Guest-side directory holding the sleep-control relay socket, owned by the
 /// workspace user (`0700`) and bind-mounted read-only into the container.
@@ -105,10 +106,28 @@ async fn serve(listener: UnixListener) {
         let peer_frozen = peer_in_frozen_workload(&stream);
         let _ = tokio::time::timeout(
             HOSTED_SUSPEND_EXCHANGE,
-            forward_sleep_request(stream, peer_frozen, dial_host_suspend),
+            forward_sleep_request(
+                stream,
+                peer_frozen,
+                current_sleep_preface,
+                dial_host_suspend,
+            ),
         )
         .await;
     }
+}
+
+fn current_sleep_preface() -> io::Result<VsockRelayPreface> {
+    crate::guest::checkpoint::with_identity(|identity| {
+        VsockRelayPreface::derive(
+            &identity.token,
+            identity.vm_id,
+            identity.generation,
+            HOSTED_SUSPEND_VSOCK_PORT,
+        )
+        .map_err(|error| io::Error::other(format!("derive sleep relay preface: {error}")))
+    })
+    .map_err(|error| io::Error::other(format!("read boot identity for sleep relay: {error:#}")))?
 }
 
 /// Checks via `SO_PEERCRED` whether the connecting peer process sits inside
@@ -222,14 +241,16 @@ where
 /// `bound\n`) are refused locally with `no\n` (without dialing the host) unless
 /// the peer is verified in root-namespace `/workload`. Any unknown or overlong
 /// input closes unanswered without ever dialing the host.
-async fn forward_sleep_request<C, H, F, Fut>(
+async fn forward_sleep_request<C, H, P, F, Fut>(
     mut client: C,
     peer_frozen: bool,
+    preface: P,
     dial_host: F,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     H: AsyncRead + AsyncWrite + Unpin,
+    P: FnOnce() -> io::Result<VsockRelayPreface>,
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = io::Result<H>>,
 {
@@ -256,7 +277,9 @@ where
             bytes
         }
     };
+    let capability = preface()?;
     let mut host = dial_host().await?;
+    write_preface(&mut host, &capability).await?;
     host.write_all(forward_bytes).await?;
     host.flush().await?;
     let mut answer = [0_u8; HOSTED_SUSPEND_ACCEPTED.len()];
@@ -277,7 +300,20 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use uuid::Uuid;
+
     use super::*;
+    use crate::vsock_auth::verify_stream_preface;
+
+    fn test_preface() -> VsockRelayPreface {
+        VsockRelayPreface::derive(
+            &"s".repeat(64),
+            Uuid::from_u128(77),
+            1,
+            HOSTED_SUSPEND_VSOCK_PORT,
+        )
+        .expect("derive test preface")
+    }
 
     #[test]
     fn relay_forwards_all_allowed_sleep_requests_and_replies() {
@@ -295,14 +331,25 @@ mod tests {
         for command in commands {
             for expected_reply in [HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_REFUSED] {
                 runtime.block_on(async move {
-                    let (mut client, relay_client) = tokio::io::duplex(64);
-                    let (relay_host, mut host) = tokio::io::duplex(64);
+                    let expected_preface = test_preface();
+                    let client_preface = expected_preface.clone();
+                    let (mut client, relay_client) = tokio::io::duplex(128);
+                    let (relay_host, mut host) = tokio::io::duplex(128);
                     let relay = tokio::spawn(forward_sleep_request(
                         relay_client,
                         true,
+                        move || Ok(client_preface),
                         move || async move { Ok(relay_host) },
                     ));
                     let host_task = tokio::spawn(async move {
+                        assert!(
+                            verify_stream_preface(
+                                &mut host,
+                                &expected_preface,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                        );
                         let mut got = vec![0_u8; command.len()];
                         host.read_exact(&mut got).await.unwrap();
                         assert_eq!(got.as_slice(), command);
@@ -338,6 +385,7 @@ mod tests {
                 let relay = tokio::spawn(forward_sleep_request(
                     relay_client,
                     peer_frozen,
+                    || Ok(test_preface()),
                     move || async move {
                         dialed_flag.store(true, Ordering::SeqCst);
                         let (a, _b) = tokio::io::duplex(16);
@@ -374,6 +422,7 @@ mod tests {
                 let relay = tokio::spawn(forward_sleep_request(
                     relay_client,
                     false,
+                    || Ok(test_preface()),
                     move || async move {
                         dialed_flag.store(true, Ordering::SeqCst);
                         let (a, _b) = tokio::io::duplex(16);
@@ -449,6 +498,7 @@ mod tests {
                 let relay = tokio::spawn(forward_sleep_request(
                     relay_client,
                     true,
+                    || Ok(test_preface()),
                     move || async move {
                         dialed_flag.store(true, Ordering::SeqCst);
                         let (a, _b) = tokio::io::duplex(16);
@@ -474,14 +524,21 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (mut client, relay_client) = tokio::io::duplex(64);
-            let (relay_host, mut host) = tokio::io::duplex(64);
+            let expected_preface = test_preface();
+            let client_preface = expected_preface.clone();
+            let (mut client, relay_client) = tokio::io::duplex(128);
+            let (relay_host, mut host) = tokio::io::duplex(128);
             let relay = tokio::spawn(forward_sleep_request(
                 relay_client,
                 true,
+                move || Ok(client_preface),
                 move || async move { Ok(relay_host) },
             ));
             let host_task = tokio::spawn(async move {
+                assert!(
+                    verify_stream_preface(&mut host, &expected_preface, Duration::from_secs(5))
+                        .await
+                );
                 let mut got = [0_u8; HOSTED_SUSPEND_REQUEST.len()];
                 host.read_exact(&mut got).await.unwrap();
                 host.write_all(b"??\n").await.unwrap();

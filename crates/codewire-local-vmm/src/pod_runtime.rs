@@ -1434,11 +1434,22 @@ async fn restore_and_wait(
         }
     };
     let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
+    let suspend_preface = match running
+        .vsock_relay_preface(codewire_vmm_guest_probe::hosted_control::HOSTED_SUSPEND_VSOCK_PORT)
+    {
+        Ok(preface) => preface,
+        Err(error) => {
+            eprintln!("standard runtime: restored VM suspend preface failed: {error}");
+            let _ = running.stop_discarding_guest_state().await;
+            return RestoreOutcome::Fallback(hibernate::FallbackReason::RestoreFailed);
+        }
+    };
     let control_tasks = match hosted::open_control_channels(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
         bound_notify.clone(),
+        suspend_preface,
     ) {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -1513,6 +1524,19 @@ async fn restore_and_wait(
     suspender
         .spawn_restore_checkpoint_cleanup(engine_root.to_path_buf())
         .await;
+    let api_proxy_preface = running
+        .vsock_relay_preface(codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_VSOCK_PORT)
+        .map_err(PodRuntimeError::from);
+    let api_proxy_preface = match api_proxy_preface {
+        Ok(preface) => preface,
+        Err(error) => {
+            for task in control_tasks.into_iter().chain(published_tasks) {
+                task.abort();
+            }
+            let _ = running.stop().await;
+            return RestoreOutcome::Finished(Err(error));
+        }
+    };
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
         // The restored daemon already signalled `rebind-ok\n`, so the host
         // tailnet can immediately query the post-restore binding and grant.
@@ -1523,6 +1547,7 @@ async fn restore_and_wait(
             &paths.hosted,
             Arc::clone(&suspender),
             notify,
+            api_proxy_preface,
         )
     });
     eprintln!("{}", restore_kind.format_restored_line(restore_generation));
@@ -1641,6 +1666,9 @@ async fn boot_and_wait(
     .await?;
     running.confirm_cw_runtime_moved()?;
     mark_ready(&paths.run_directory)?;
+    let api_proxy_preface = running.vsock_relay_preface(
+        codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_VSOCK_PORT,
+    )?;
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
         tailnet::HostTailnetGuard::spawn(
             runtime,
@@ -1648,6 +1676,7 @@ async fn boot_and_wait(
             &paths.hosted,
             Arc::clone(&suspender),
             notify,
+            api_proxy_preface,
         )
     });
     eprintln!(

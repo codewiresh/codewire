@@ -1,6 +1,20 @@
 use std::sync::Mutex;
 
+use codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_VSOCK_PORT;
+use codewire_vmm_guest_probe::vsock_auth::{VsockRelayPreface, write_preface};
+use uuid::Uuid;
+
 use super::*;
+
+fn test_suspend_preface() -> VsockRelayPreface {
+    VsockRelayPreface::derive(
+        &"s".repeat(64),
+        Uuid::from_u128(7784),
+        7,
+        HOSTED_SUSPEND_VSOCK_PORT,
+    )
+    .expect("derive test suspend preface")
+}
 
 /// Every await in these tests is bounded by this.
 const BOUND: Duration = Duration::from_secs(30);
@@ -140,11 +154,14 @@ fn suspender(vm: &FakeVm, current: &Current, records: &Records) -> Suspender<Fak
     )
 }
 
-/// Sends `request` as the guest would and returns the host's answer.
+/// Sends `request` as guest PID 1's authenticated relay would and returns the
+/// host's answer.
 async fn ask(suspender: &Suspender<FakeVm>, request: &[u8]) -> Vec<u8> {
-    let (mut guest, host) = tokio::io::duplex(64);
+    let preface = test_suspend_preface();
+    let (mut guest, host) = tokio::io::duplex(128);
+    write_preface(&mut guest, &preface).await.unwrap();
     guest.write_all(request).await.unwrap();
-    let answered = tokio::time::timeout(BOUND, answer(host, suspender));
+    let answered = tokio::time::timeout(BOUND, answer(host, suspender, &preface));
     let (result, reply) = tokio::join!(answered, async {
         let mut reply = Vec::new();
         let _ = tokio::time::timeout(BOUND, guest.read_to_end(&mut reply)).await;
@@ -429,19 +446,23 @@ async fn requests_are_answered_at_most_once_a_second() {
     let vsock_socket = directory.path().join("vsock");
     let (vm, current, records) = parts();
     let suspender = Arc::new(suspender(&vm, &current, &records));
+    let preface = test_suspend_preface();
     let listening = listen(
         &vsock_socket,
         Arc::clone(&suspender),
         Arc::new(HibernateControl::normal()),
         None,
+        preface.clone(),
     )
     .unwrap();
     let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
 
     let mut answered = Vec::new();
     for _ in 0..3 {
+        let preface = preface.clone();
         let asked = async {
             let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            write_preface(&mut stream, &preface).await.unwrap();
             stream.write_all(HOSTED_SUSPEND_REQUEST).await.unwrap();
             let mut reply = Vec::new();
             stream.read_to_end(&mut reply).await.unwrap();
@@ -554,11 +575,13 @@ async fn ask_with_hibernate(
     bound_notify: Option<&tokio::sync::Notify>,
     request: &[u8],
 ) -> Vec<u8> {
-    let (mut guest, host) = tokio::io::duplex(64);
+    let preface = test_suspend_preface();
+    let (mut guest, host) = tokio::io::duplex(128);
+    write_preface(&mut guest, &preface).await.unwrap();
     guest.write_all(request).await.unwrap();
     let answered = tokio::time::timeout(
         BOUND,
-        answer_with_hibernate(host, suspender, hibernate, bound_notify),
+        answer_with_hibernate(host, suspender, hibernate, bound_notify, &preface),
     );
     let (result, reply) = tokio::join!(answered, async {
         let mut reply = Vec::new();
@@ -646,11 +669,13 @@ async fn vsock_7784_bound_request_notifies_host_tailnet_including_stored_permit_
     let suspender = Arc::new(suspender(&vm, &current, &records));
     let hibernate = Arc::new(HibernateControl::normal());
     let bound_notify = Arc::new(tokio::sync::Notify::new());
+    let preface = test_suspend_preface();
     let listening = listen(
         &vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate),
         Some(Arc::clone(&bound_notify)),
+        preface.clone(),
     )
     .unwrap();
     let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
@@ -659,6 +684,7 @@ async fn vsock_7784_bound_request_notifies_host_tailnet_including_stored_permit_
     // `bound_notify.notified().await` (matching a cold boot where the guest
     // finishes `BindWorkspace` before `HostTailnetGuard::spawn` runs).
     let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_preface(&mut stream, &preface).await.unwrap();
     stream.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
     let mut reply = Vec::new();
     tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut reply))
@@ -684,6 +710,7 @@ async fn vsock_7784_bound_request_notifies_host_tailnet_including_stored_permit_
     });
     tokio::task::yield_now().await;
     let mut stream_2 = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_preface(&mut stream_2, &preface).await.unwrap();
     stream_2.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
     let mut reply_2 = Vec::new();
     tokio::time::timeout(HANG_GUARD, stream_2.read_to_end(&mut reply_2))
@@ -1607,16 +1634,19 @@ async fn first_bound_notification_does_not_stall_immediate_suspend_behind_answer
     let (vm, current, records) = parts();
     let suspender = Arc::new(suspender(&vm, &current, &records));
     let bound_notify = Arc::new(tokio::sync::Notify::new());
+    let preface = test_suspend_preface();
     let listening = listen(
         &vsock_socket,
         Arc::clone(&suspender),
         Arc::new(HibernateControl::normal()),
         Some(Arc::clone(&bound_notify)),
+        preface.clone(),
     )
     .unwrap();
     let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
 
     let mut bound_stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_preface(&mut bound_stream, &preface).await.unwrap();
     bound_stream.write_all(HOSTED_BOUND_REQUEST).await.unwrap();
     let mut bound_reply = Vec::new();
     tokio::time::timeout(BOUND, bound_stream.read_to_end(&mut bound_reply))
@@ -1627,6 +1657,7 @@ async fn first_bound_notification_does_not_stall_immediate_suspend_behind_answer
 
     let started = std::time::Instant::now();
     let mut suspend_stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_preface(&mut suspend_stream, &preface).await.unwrap();
     suspend_stream
         .write_all(HOSTED_SUSPEND_REQUEST)
         .await
@@ -1834,4 +1865,112 @@ async fn raw_block_snapshot_capture_uploads_ram_blob_and_fails_closed_without_gr
         "expected fail-closed capture-failed line, got: {}",
         lines[1]
     );
+}
+
+#[tokio::test]
+async fn vsock_7784_rejects_unauthorized_direct_connections_and_accepts_authenticated_relay() {
+    let directory = tempfile::tempdir().unwrap();
+    let vsock_socket = directory.path().join("vsock");
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    let hibernate = Arc::new(HibernateControl::normal());
+    let expected = test_suspend_preface();
+    let wrong_token = VsockRelayPreface::derive(
+        &"x".repeat(64),
+        Uuid::from_u128(7784),
+        7,
+        HOSTED_SUSPEND_VSOCK_PORT,
+    )
+    .unwrap();
+    let wrong_port = VsockRelayPreface::derive(
+        &"s".repeat(64),
+        Uuid::from_u128(7784),
+        7,
+        HOSTED_API_PROXY_VSOCK_PORT,
+    )
+    .unwrap();
+    let wrong_gen = VsockRelayPreface::derive(
+        &"s".repeat(64),
+        Uuid::from_u128(7784),
+        8,
+        HOSTED_SUSPEND_VSOCK_PORT,
+    )
+    .unwrap();
+
+    // 1. Direct unauthenticated connection sending `suspend\n` or `hibernate\n`
+    //    without a capability preface is rejected unanswered with zero side effects.
+    for raw_command in [
+        HOSTED_SUSPEND_REQUEST.as_slice(),
+        HOSTED_HIBERNATE_REQUEST.as_slice(),
+    ] {
+        let (mut guest, host) = tokio::io::duplex(128);
+        guest.write_all(raw_command).await.unwrap();
+        guest.shutdown().await.unwrap();
+        let (res, reply) = tokio::join!(
+            tokio::time::timeout(
+                BOUND,
+                answer_with_hibernate(host, &suspender, &hibernate, None, &expected),
+            ),
+            async {
+                let mut reply = Vec::new();
+                let _ = tokio::time::timeout(BOUND, guest.read_to_end(&mut reply)).await;
+                reply
+            }
+        );
+        res.expect("unauthenticated answer hung").unwrap();
+        assert!(
+            reply.is_empty(),
+            "unauthenticated direct dial must get no reply"
+        );
+    }
+
+    // 2. Connections carrying wrong token, wrong port, or wrong boot generation
+    //    preface are rejected unanswered.
+    for bad in [&wrong_token, &wrong_port, &wrong_gen] {
+        let (mut guest, host) = tokio::io::duplex(128);
+        write_preface(&mut guest, bad).await.unwrap();
+        guest.write_all(HOSTED_SUSPEND_REQUEST).await.unwrap();
+        guest.shutdown().await.unwrap();
+        let (res, reply) = tokio::join!(
+            tokio::time::timeout(
+                BOUND,
+                answer_with_hibernate(host, &suspender, &hibernate, None, &expected),
+            ),
+            async {
+                let mut reply = Vec::new();
+                let _ = tokio::time::timeout(BOUND, guest.read_to_end(&mut reply)).await;
+                reply
+            }
+        );
+        res.expect("wrong-preface answer hung").unwrap();
+        assert!(reply.is_empty(), "wrong preface must get no reply");
+    }
+    assert!(vm.calls().is_empty());
+    assert!(!suspender.is_paused().await);
+    assert!(!hibernate.is_armed());
+
+    // 3. Authorized relay connection on `<vsock_socket>_7784` with the valid
+    //    per-boot preface succeeds.
+    let listening = listen(
+        &vsock_socket,
+        Arc::clone(&suspender),
+        Arc::clone(&hibernate),
+        None,
+        expected.clone(),
+    )
+    .unwrap();
+    let path = super::super::guest_log::host_socket(&vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    write_preface(&mut stream, &expected).await.unwrap();
+    stream.write_all(HOSTED_SUSPEND_REQUEST).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(BOUND, stream.read_to_end(&mut reply))
+        .await
+        .expect("authorized suspend hung")
+        .unwrap();
+    listening.abort();
+
+    assert_eq!(reply, b"ok\n");
+    assert!(suspender.is_paused().await);
+    assert_eq!(vm.calls(), ["pause"]);
 }

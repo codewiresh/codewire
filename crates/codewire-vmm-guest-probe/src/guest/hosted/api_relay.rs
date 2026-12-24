@@ -26,6 +26,9 @@ use crate::hosted_control::{
     HOSTED_API_PROXY_MAX_CONNS, HOSTED_API_PROXY_VSOCK_PORT, HOSTED_INGRESS_CONNECT,
     HOSTED_INGRESS_IDLE, join_until_idle,
 };
+use crate::vsock_auth::{VsockRelayPreface, write_preface};
+
+type PrefaceProvider = Arc<dyn Fn() -> io::Result<VsockRelayPreface> + Send + Sync>;
 
 /// Guest-side directory holding the API proxy socket (`0700`, owned by the
 /// workspace user).
@@ -46,7 +49,12 @@ const CONTAINER_RUN_MOUNTPOINT_NAME: &str = "cw-api.sock";
 pub(super) fn start(uid: u32, gid: u32) -> Result<()> {
     create_owned_dir(Path::new(HOSTED_API_DIR), uid, gid)?;
     ensure_mountpoint_file(Path::new(HOSTED_RUN_PATH).join(CONTAINER_RUN_MOUNTPOINT_NAME))?;
-    start_relay_at(HOSTED_API_SOCKET_PATH, uid, gid)
+    start_relay_at(
+        HOSTED_API_SOCKET_PATH,
+        uid,
+        gid,
+        Some(Arc::new(current_api_proxy_preface)),
+    )
 }
 
 /// Starts the API proxy relay thread for a Local VM or BYOM Host VM inside
@@ -58,10 +66,30 @@ pub(crate) fn start_local(uid: u32, gid: u32) -> Result<()> {
         .with_context(|| format!("create local API relay dir {}", local_dir.display()))?;
     fs::set_permissions(local_dir, fs::Permissions::from_mode(0o755))
         .with_context(|| format!("set local API relay dir mode {}", local_dir.display()))?;
-    start_relay_at(LOCAL_API_SOCKET_PATH, uid, gid)
+    start_relay_at(LOCAL_API_SOCKET_PATH, uid, gid, None)
 }
 
-fn start_relay_at(socket_path: &'static str, uid: u32, gid: u32) -> Result<()> {
+fn current_api_proxy_preface() -> io::Result<VsockRelayPreface> {
+    crate::guest::checkpoint::with_identity(|identity| {
+        VsockRelayPreface::derive(
+            &identity.token,
+            identity.vm_id,
+            identity.generation,
+            HOSTED_API_PROXY_VSOCK_PORT,
+        )
+        .map_err(|error| io::Error::other(format!("derive API proxy relay preface: {error}")))
+    })
+    .map_err(|error| {
+        io::Error::other(format!("read boot identity for API proxy relay: {error:#}"))
+    })?
+}
+
+fn start_relay_at(
+    socket_path: &'static str,
+    uid: u32,
+    gid: u32,
+    preface: Option<PrefaceProvider>,
+) -> Result<()> {
     match fs::remove_file(socket_path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(error)
@@ -95,7 +123,13 @@ fn start_relay_at(socket_path: &'static str, uid: u32, gid: u32) -> Result<()> {
                 };
                 // The receiver waits for exactly this one message.
                 let _ = ready_tx.send(Ok(()));
-                serve(listener, HOSTED_API_PROXY_MAX_CONNS, dial_host_api_proxy).await;
+                serve(
+                    listener,
+                    HOSTED_API_PROXY_MAX_CONNS,
+                    preface,
+                    dial_host_api_proxy,
+                )
+                .await;
             });
         })
         .context("spawn the API proxy relay")?;
@@ -142,8 +176,12 @@ async fn dial_host_api_proxy() -> io::Result<VsockStream> {
     VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, HOSTED_API_PROXY_VSOCK_PORT)).await
 }
 
-async fn serve<D, F, S>(listener: UnixListener, max_conns: usize, dial: D)
-where
+async fn serve<D, F, S>(
+    listener: UnixListener,
+    max_conns: usize,
+    preface: Option<PrefaceProvider>,
+    dial: D,
+) where
     D: Fn() -> F + Send + Sync + 'static,
     F: std::future::Future<Output = io::Result<S>> + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -162,12 +200,29 @@ where
             continue;
         };
         let dial = Arc::clone(&dial);
+        let preface = preface.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(upstream)) = tokio::time::timeout(HOSTED_INGRESS_CONNECT, dial()).await
+            let capability = match preface {
+                Some(make_preface) => match make_preface() {
+                    Ok(cap) => Some(cap),
+                    Err(_) => return,
+                },
+                None => None,
+            };
+            let Ok(Ok(mut upstream)) = tokio::time::timeout(HOSTED_INGRESS_CONNECT, dial()).await
             else {
                 return;
             };
+            if let Some(cap) = capability.as_ref()
+                && !matches!(
+                    tokio::time::timeout(HOSTED_INGRESS_CONNECT, write_preface(&mut upstream, cap))
+                        .await,
+                    Ok(Ok(()))
+                )
+            {
+                return;
+            }
             // Connection close or idle timeout ends the relay cleanly.
             let _ = join_until_idle(stream, upstream, HOSTED_INGRESS_IDLE).await;
         });
@@ -198,7 +253,7 @@ mod tests {
 
         let relay_listener = UnixListener::bind(&client_sock).expect("bind relay");
         let target = upstream_sock.clone();
-        let relay_task = tokio::spawn(serve(relay_listener, 4, move || {
+        let relay_task = tokio::spawn(serve(relay_listener, 4, None, move || {
             let target = target.clone();
             async move { UnixStream::connect(target).await }
         }));
@@ -209,6 +264,59 @@ mod tests {
         let mut echoed = Vec::new();
         client.read_to_end(&mut echoed).await.expect("read");
         assert_eq!(echoed, b"hello-vsock-7785");
+
+        echo_task.await.expect("echo task");
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_api_relay_prepends_capability_preface_before_splicing() {
+        use uuid::Uuid;
+
+        use crate::vsock_auth::verify_stream_preface;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client_sock = dir.path().join("cw-api.sock");
+        let upstream_sock = dir.path().join("host-7785.sock");
+        let expected_preface = VsockRelayPreface::derive(
+            &"k".repeat(64),
+            Uuid::from_u128(88),
+            2,
+            HOSTED_API_PROXY_VSOCK_PORT,
+        )
+        .expect("derive preface");
+
+        let upstream_listener = UnixListener::bind(&upstream_sock).expect("bind upstream");
+        let host_preface = expected_preface.clone();
+        let echo_task = tokio::spawn(async move {
+            let (mut conn, _) = upstream_listener.accept().await.expect("accept upstream");
+            assert!(
+                verify_stream_preface(&mut conn, &host_preface, Duration::from_secs(5)).await,
+                "relay must prepend valid per-boot capability preface"
+            );
+            let mut buf = [0u8; 64];
+            let n = conn.read(&mut buf).await.expect("read upstream");
+            conn.write_all(&buf[..n]).await.expect("write upstream");
+            conn.shutdown().await.expect("shutdown upstream");
+        });
+
+        let relay_listener = UnixListener::bind(&client_sock).expect("bind relay");
+        let target = upstream_sock.clone();
+        let relay_preface: PrefaceProvider = Arc::new(move || Ok(expected_preface.clone()));
+        let relay_task = tokio::spawn(serve(relay_listener, 4, Some(relay_preface), move || {
+            let target = target.clone();
+            async move { UnixStream::connect(target).await }
+        }));
+
+        let mut client = UnixStream::connect(&client_sock).await.expect("connect");
+        client
+            .write_all(b"GET /_codewire/sandbox/self")
+            .await
+            .expect("write");
+        client.shutdown().await.expect("shutdown");
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await.expect("read");
+        assert_eq!(echoed, b"GET /_codewire/sandbox/self");
 
         echo_task.await.expect("echo task");
         relay_task.abort();

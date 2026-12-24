@@ -24,6 +24,7 @@ use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT, HostedMessage,
     HostedTokens,
 };
+use codewire_vmm_guest_probe::vsock_auth::{VsockRelayPreface, verify_stream_preface};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use uuid::Uuid;
@@ -979,11 +980,16 @@ pub(super) async fn stop_awake<V: PausableVm, T>(
 /// Listens for the guest's suspend, live snapshot pause (`snapshot\n`),
 /// hibernate, restore re-bind completion, and bind-completion (`bound\n`)
 /// requests on vsock 7784 until the Pod ends (#5529, #6647, #6836, #7242).
+///
+/// Every connection must start with `expected_preface` (#8584) so direct
+/// unprivileged guest `AF_VSOCK` connections bypassing guest PID 1's `0600`
+/// Unix socket relay are rejected fail-closed.
 pub(super) fn listen<V: PausableVm>(
     vsock_socket: &Path,
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
     bound_notify: Option<Arc<tokio::sync::Notify>>,
+    expected_preface: VsockRelayPreface,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let path = super::guest_log::host_socket(vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
     // A socket left by this Pod's last boot would refuse the bind.
@@ -998,6 +1004,7 @@ pub(super) fn listen<V: PausableVm>(
         suspender,
         hibernate,
         bound_notify,
+        expected_preface,
     )))
 }
 
@@ -1018,6 +1025,7 @@ async fn serve<V: PausableVm>(
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
     bound_notify: Option<Arc<tokio::sync::Notify>>,
+    expected_preface: VsockRelayPreface,
 ) {
     let mut next = tokio::time::Instant::now();
     let mut unpaced_bound_used = false;
@@ -1035,6 +1043,7 @@ async fn serve<V: PausableVm>(
             &hibernate,
             bound_notify.as_deref(),
             Some(inbound_seq),
+            &expected_preface,
         )
         .await
         {
@@ -1057,15 +1066,27 @@ async fn serve<V: PausableVm>(
 }
 
 #[cfg(test)]
-async fn answer<V, S>(stream: S, suspender: &Suspender<V>) -> Result<(), PodRuntimeError>
+async fn answer<V, S>(
+    stream: S,
+    suspender: &Suspender<V>,
+    expected_preface: &VsockRelayPreface,
+) -> Result<(), PodRuntimeError>
 where
     V: PausableVm,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    answer_with_hibernate(stream, suspender, &HibernateControl::normal(), None).await
+    answer_with_hibernate(
+        stream,
+        suspender,
+        &HibernateControl::normal(),
+        None,
+        expected_preface,
+    )
+    .await
 }
 
-/// Reads one newline-terminated request line (at most 16 bytes):
+/// Reads one newline-terminated request line (at most 16 bytes) after verifying
+/// the per-boot capability preface (#8584):
 /// - `suspend\n`: pauses the VM (refused if hibernate is already armed).
 /// - `snapshot\n`: pauses the VM and captures a live Cloud Hypervisor
 ///   `vm.snapshot` into `checkpoints/snapshot` (refused if hibernate is armed
@@ -1076,21 +1097,29 @@ where
 /// - `bound\n`: notifies `bound_notify` (storing a permit if not yet awaited)
 ///   so host-terminated tailnet fetches the bound access grant immediately.
 ///
-/// Anything else is closed unanswered.
+/// Anything else (including a missing or invalid preface) is closed unanswered.
 #[cfg(test)]
 pub(super) async fn answer_with_hibernate<V, S>(
     stream: S,
     suspender: &Suspender<V>,
     hibernate: &HibernateControl,
     bound_notify: Option<&tokio::sync::Notify>,
+    expected_preface: &VsockRelayPreface,
 ) -> Result<(), PodRuntimeError>
 where
     V: PausableVm,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    answer_control(stream, suspender, hibernate, bound_notify, None)
-        .await
-        .map(drop)
+    answer_control(
+        stream,
+        suspender,
+        hibernate,
+        bound_notify,
+        None,
+        expected_preface,
+    )
+    .await
+    .map(drop)
 }
 
 async fn answer_control<V, S>(
@@ -1099,11 +1128,15 @@ async fn answer_control<V, S>(
     hibernate: &HibernateControl,
     bound_notify: Option<&tokio::sync::Notify>,
     woken_since: Option<u64>,
+    expected_preface: &VsockRelayPreface,
 ) -> Result<ControlPace, PodRuntimeError>
 where
     V: PausableVm,
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if !verify_stream_preface(&mut stream, expected_preface, HOSTED_SUSPEND_EXCHANGE).await {
+        return Ok(ControlPace::Paced);
+    }
     let Some(line) = read_control_line(&mut stream).await else {
         return Ok(ControlPace::Paced);
     };

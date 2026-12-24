@@ -562,7 +562,8 @@ fn spawn_host_mesh_and_api_proxy(
             }
         };
         let source = Arc::new(plane::HostSandboxApiTokenSource::new(link, vm));
-        crate::pod_api_proxy::serve_listener(listener, source, None, extra_roots_pem, stop).await;
+        crate::pod_api_proxy::serve_listener(listener, source, None, extra_roots_pem, None, stop)
+            .await;
     });
 }
 

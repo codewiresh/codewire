@@ -478,9 +478,17 @@ pub(super) fn open_control_channels<V: PausableVm>(
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
     bound_notify: Option<Arc<tokio::sync::Notify>>,
+    suspend_preface: codewire_vmm_guest_probe::vsock_auth::VsockRelayPreface,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
     let guest_log = super::guest_log::forward(vsock_socket)?;
-    open_control_channels_with_log(vsock_socket, suspender, hibernate, bound_notify, guest_log)
+    open_control_channels_with_log(
+        vsock_socket,
+        suspender,
+        hibernate,
+        bound_notify,
+        suspend_preface,
+        guest_log,
+    )
 }
 
 /// Opens the suspend control channel and pairs it with a guest-log forwarder
@@ -490,9 +498,16 @@ pub(super) fn open_control_channels_with_log<V: PausableVm>(
     suspender: Arc<Suspender<V>>,
     hibernate: Arc<HibernateControl>,
     bound_notify: Option<Arc<tokio::sync::Notify>>,
+    suspend_preface: codewire_vmm_guest_probe::vsock_auth::VsockRelayPreface,
     guest_log: super::guest_log::GuestLogForwarder,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
-    let suspend = match super::suspend::listen(vsock_socket, suspender, hibernate, bound_notify) {
+    let suspend = match super::suspend::listen(
+        vsock_socket,
+        suspender,
+        hibernate,
+        bound_notify,
+        suspend_preface,
+    ) {
         Ok(task) => task,
         Err(error) => {
             guest_log.abort();
@@ -607,11 +622,20 @@ where
     {
         return Err(finish_failed_boot(running, guest_log, Vec::new(), error.into()).await);
     }
+    let suspend_preface = match running
+        .vsock_relay_preface(codewire_vmm_guest_probe::hosted_control::HOSTED_SUSPEND_VSOCK_PORT)
+    {
+        Ok(preface) => preface,
+        Err(error) => {
+            return Err(finish_failed_boot(running, guest_log, Vec::new(), error.into()).await);
+        }
+    };
     let suspend_task = match super::suspend::listen(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
         bound_notify.clone(),
+        suspend_preface,
     ) {
         Ok(task) => task,
         Err(error) => {

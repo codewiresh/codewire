@@ -409,11 +409,26 @@ pub(super) async fn receive_and_wait(
         }
     };
     let bound_notify = host_tailnet.map(|_| Arc::new(tokio::sync::Notify::new()));
+    let suspend_preface = match running
+        .vsock_relay_preface(codewire_vmm_guest_probe::hosted_control::HOSTED_SUSPEND_VSOCK_PORT)
+    {
+        Ok(preface) => preface,
+        Err(error) => {
+            // Best effort: terminate target VMM when preface derivation fails.
+            let _ = running.stop_discarding_guest_state().await;
+            eprintln!(
+                "{}",
+                format_receive_failed_line(operation_generation, "control-channels-failed")
+            );
+            return Err(error.into());
+        }
+    };
     let control_tasks = match hosted::open_control_channels(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
         Arc::clone(&hibernate_control),
         bound_notify.clone(),
+        suspend_preface,
     ) {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -506,6 +521,9 @@ pub(super) async fn receive_and_wait(
         );
         return Err(error.into());
     }
+    let api_proxy_preface = running.vsock_relay_preface(
+        codewire_vmm_guest_probe::hosted_control::HOSTED_API_PROXY_VSOCK_PORT,
+    )?;
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
         notify.notify_one();
         tailnet::HostTailnetGuard::spawn(
@@ -514,6 +532,7 @@ pub(super) async fn receive_and_wait(
             &paths.hosted,
             Arc::clone(&suspender),
             notify,
+            api_proxy_preface,
         )
     });
     eprintln!("{}", format_received_line(operation_generation, stats));

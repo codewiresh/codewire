@@ -91,6 +91,7 @@ mod shutdown;
 mod systemd_init;
 pub mod trim;
 mod vm_only;
+mod vsock_isolation;
 mod workload_execution;
 mod workspace_failure;
 mod workspace_tmp;
@@ -4438,6 +4439,11 @@ impl Drop for GuestNetworkAgent {
 fn spawn_boot_network() -> Result<GuestNetworkAgent> {
     if hosted::broker() {
         let agent = spawn_guest_network_agent_at(PLATFORM_NETWORK_NAMESPACE_PATH)?;
+        // Enable vsock child netns isolation after `/run/codewire/netns/platform`
+        // so `network-agent` keeps host AF_VSOCK reachability while
+        // `/run/codewire/netns/workspace` (and nested namespaces) cannot dial
+        // VMADDR_CID_HOST (#8584, #8581).
+        vsock_isolation::enable_child_netns_isolation();
         create_isolated_workspace_network_namespace()?;
         Ok(agent)
     } else {
