@@ -607,6 +607,7 @@ async fn async_main() -> anyhow::Result<()> {
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend {
         hosted.set_memory_budget(manager.memory_budget());
+        hosted.set_warm_pool_metrics(manager.warm_pool_metrics());
         hosted.start_warm_pool();
     }
     let manager = Arc::new(manager);

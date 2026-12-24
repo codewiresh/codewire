@@ -1660,6 +1660,7 @@ run_dev_smoke_script_tests() {
   # straggler tail under run_side_by_side (infra#1534).
   run_side_by_side <<'STEPS'
   scripts/runtime/tests/test-smoke-dev.sh
+  python3 -B scripts/ci/tests/test-check-metal-worker-warm-pool.py
   python3 -B scripts/runtime/tests/test-hosted-checkout-fixture.py
   scripts/runtime/tests/test-local-platform-sources-smoke.sh
   scripts/runtime/tests/test-vm-death-recovery-proof.sh

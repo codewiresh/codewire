@@ -938,6 +938,7 @@ pub struct HostedGuestVmmBackend {
     engine_roots: Mutex<HashMap<String, (PathBuf, u32)>>,
     runtime_logs: Arc<RuntimeLogStore>,
     warm_pool: Option<WarmPoolState>,
+    warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
     oci_image_cache: OciImageCacheState,
@@ -1091,6 +1092,7 @@ impl HostedGuestVmmBackend {
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
+            warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots,
             oci_image_cache,
@@ -1106,6 +1108,63 @@ impl HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner) = Some(budget);
         if let Some(pool) = &self.warm_pool {
             pool.refill_notify.notify_one();
+        }
+    }
+
+    /// Attach the worker's warm-pool Prometheus/readiness metrics so `:9461`
+    /// and `/v1/readyz` reflect live standby boot outcomes (#8109).
+    pub fn set_warm_pool_metrics(&self, metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>) {
+        let target_total = self.warm_pool.as_ref().map_or(0_u64, |pool| {
+            pool.targets
+                .iter()
+                .map(|t| u64::try_from(t.count).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add)
+        });
+        metrics.set_target_total(target_total);
+        if let Some(pool) = &self.warm_pool {
+            let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let total_ready = ready
+                .values()
+                .map(|q| u64::try_from(q.len()).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add);
+            metrics.set_standby_ready(total_ready);
+        }
+        *self
+            .warm_pool_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(metrics);
+    }
+
+    fn sync_warm_pool_ready_gauge(
+        &self,
+        ready: &HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>,
+    ) {
+        let metrics = self
+            .warm_pool_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(metrics) = metrics {
+            let total_ready = ready
+                .values()
+                .map(|q| u64::try_from(q.len()).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add);
+            metrics.set_standby_ready(total_ready);
+        }
+    }
+
+    fn record_warm_pool_boot_outcome(&self, succeeded: bool) {
+        let metrics = self
+            .warm_pool_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(metrics) = metrics {
+            if succeeded {
+                metrics.record_boot_success();
+            } else {
+                metrics.record_boot_failure();
+            }
         }
     }
 
@@ -2029,6 +2088,9 @@ impl HostedGuestVmmBackend {
                     to_stop.extend(queue);
                 }
             }
+            if !to_stop.is_empty() {
+                self.sync_warm_pool_ready_gauge(&ready);
+            }
             to_stop
         };
         if !evicted.is_empty() {
@@ -2062,6 +2124,9 @@ impl HostedGuestVmmBackend {
                     if let Some(queue) = ready.remove(&key) {
                         to_stop.extend(queue);
                     }
+                }
+                if !to_stop.is_empty() {
+                    self.sync_warm_pool_ready_gauge(&ready);
                 }
                 to_stop
             }
@@ -2157,6 +2222,7 @@ impl HostedGuestVmmBackend {
                 InFlightStandbyMemGuard::acquire(&pool.in_flight_memory_mib, standby_footprint);
             match self.spawn_standby_supervisor(shape, custom.as_ref()).await {
                 Ok(standby) => {
+                    self.record_warm_pool_boot_outcome(true);
                     let keep = match &custom {
                         Some(img) => pool
                             .oci_targets
@@ -2169,6 +2235,7 @@ impl HostedGuestVmmBackend {
                     if keep {
                         let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.entry(key).or_default().push_back(standby);
+                        self.sync_warm_pool_ready_gauge(&guard);
                         in_flight_guard.release_now();
                     } else {
                         stop_supervisor_child(standby.child).await;
@@ -2178,6 +2245,7 @@ impl HostedGuestVmmBackend {
                 }
                 Err(err) => {
                     drop(in_flight_guard);
+                    self.record_warm_pool_boot_outcome(false);
                     tracing::warn!(
                         error = %err,
                         ?shape,
@@ -2423,7 +2491,11 @@ impl HostedGuestVmmBackend {
         loop {
             let next = {
                 let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.get_mut(key).and_then(VecDeque::pop_front)
+                let item = guard.get_mut(key).and_then(VecDeque::pop_front);
+                if item.is_some() {
+                    self.sync_warm_pool_ready_gauge(&guard);
+                }
+                item
             };
             let Some(mut standby) = next else {
                 break;
@@ -3701,6 +3773,7 @@ mod tests {
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
+            warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
                 state_root.join("golden"),

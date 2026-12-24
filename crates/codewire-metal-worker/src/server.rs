@@ -188,10 +188,11 @@ pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Rout
             authorizer,
             require_peer_or_control_mtls,
         ))
-        .with_state(state);
+        .with_state(state.clone());
 
     Router::new()
         .route("/v1/healthz", get(healthz))
+        .route("/v1/readyz", get(readyz).with_state(state))
         .merge(control_plane)
         .merge(peer_snapshot)
 }
@@ -239,11 +240,15 @@ pub fn build_metrics_router(state: ServerState) -> Router {
 /// Build the `cw-metal-worker` plaintext control API router (dev/test only).
 /// `GET /metrics` is served separately via [`build_metrics_router`].
 pub fn build_router(state: ServerState) -> Router {
-    Router::new().route("/v1/healthz", get(healthz)).merge(
-        build_control_plane_routes()
-            .merge(build_peer_snapshot_routes())
-            .with_state(state),
-    )
+    let readyz_state = state.clone();
+    Router::new()
+        .route("/v1/healthz", get(healthz))
+        .route("/v1/readyz", get(readyz).with_state(readyz_state))
+        .merge(
+            build_control_plane_routes()
+                .merge(build_peer_snapshot_routes())
+                .with_state(state),
+        )
 }
 
 fn require_auth(headers: &HeaderMap, expected: &str) -> Result<(), WorkerError> {
@@ -262,6 +267,16 @@ fn require_auth(headers: &HeaderMap, expected: &str) -> Result<(), WorkerError> 
 
 async fn healthz() -> StatusCode {
     StatusCode::OK
+}
+
+async fn readyz(State(state): State<ServerState>) -> Response {
+    let readiness = state.manager.warm_pool_readiness();
+    let status = if readiness.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(readiness)).into_response()
 }
 
 async fn metrics(State(state): State<ServerState>) -> Result<Response, WorkerError> {

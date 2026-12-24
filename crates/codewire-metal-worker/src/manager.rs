@@ -242,6 +242,7 @@ pub struct MetalVmManager {
     pub(crate) admission: Arc<VmAdmissionGate>,
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
+    pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
     pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
@@ -334,6 +335,7 @@ impl MetalVmManager {
             &config.node_name,
         ))?);
         let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
+        let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let effective_total_memory_mib =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
@@ -355,6 +357,7 @@ impl MetalVmManager {
             admission,
             tap_ebpf,
             telemetry_metrics,
+            warm_pool_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
@@ -521,15 +524,25 @@ impl MetalVmManager {
     }
 
     /// Encode Prometheus telemetry registered on this worker (admission gate,
-    /// TAP eBPF isolation counters/conntrack gauges, and host-side VM cgroup
-    /// v2/PSI/vm.counters aggregates).
+    /// TAP eBPF isolation counters/conntrack gauges, host-side VM cgroup
+    /// v2/PSI/vm.counters aggregates, and warm-pool standby readiness metrics).
     pub fn render_metrics(&self) -> Result<String, WorkerError> {
         let mut out = self.admission.metrics().render_prometheus()?;
         let tap_metrics = self.tap_ebpf.metrics().render_prometheus()?;
         out.push_str(&tap_metrics);
         let host_metrics = self.telemetry_metrics.render_prometheus()?;
         out.push_str(&host_metrics);
+        let warm_pool_metrics = self.warm_pool_metrics.render_prometheus()?;
+        out.push_str(&warm_pool_metrics);
         Ok(out)
+    }
+
+    pub fn warm_pool_metrics(&self) -> Arc<crate::warm_pool_metrics::WarmPoolMetrics> {
+        Arc::clone(&self.warm_pool_metrics)
+    }
+
+    pub fn warm_pool_readiness(&self) -> crate::warm_pool_metrics::WarmPoolReadiness {
+        self.warm_pool_metrics.readiness()
     }
 
     /// Record this worker's pod/host IPv4 address on created [`VmRecord`]s so

@@ -39,6 +39,13 @@ SMOKE_TAILNET_PEER_RELAY_WAIT="${SMOKE_TAILNET_PEER_RELAY_WAIT:-30s}"
 SMOKE_TAILNET_PEER_TIMEOUT="${SMOKE_TAILNET_PEER_TIMEOUT:-30s}"
 SMOKE_TAILNET_DOCTOR_TIMEOUT="${SMOKE_TAILNET_DOCTOR_TIMEOUT:-180}"
 SMOKE_SSH_CONNECT_TIMEOUT="${SMOKE_SSH_CONNECT_TIMEOUT:-60}"
+CW_METAL_WORKER_METRICS_URL="${CW_METAL_WORKER_METRICS_URL:-}"
+CW_METAL_WORKER_METRICS_FILE="${CW_METAL_WORKER_METRICS_FILE:-}"
+CW_METAL_WORKER_READYZ_URL="${CW_METAL_WORKER_READYZ_URL:-}"
+CW_METAL_WORKER_CA_CERT="${CW_METAL_WORKER_CA_CERT:-}"
+CW_METAL_WORKER_MIN_STANDBY_READY="${CW_METAL_WORKER_MIN_STANDBY_READY:-1}"
+CW_METAL_WORKER_MAX_CONSECUTIVE_FAILURES="${CW_METAL_WORKER_MAX_CONSECUTIVE_FAILURES:-0}"
+CW_METAL_WORKER_WAIT_SECONDS="${CW_METAL_WORKER_WAIT_SECONDS:-0}"
 
 previous_arg=""
 for arg in "$@"; do
@@ -219,6 +226,22 @@ if [[ "$timeout_arg_seen" == "0" ]]; then
   cmd+=(--timeout-seconds "$SMOKE_TIMEOUT_SECONDS")
 fi
 cmd+=("$@")
+
+if [[ -n "$CW_METAL_WORKER_METRICS_URL" || -n "$CW_METAL_WORKER_METRICS_FILE" || -n "$CW_METAL_WORKER_READYZ_URL" ]]; then
+  command -v python3 >/dev/null 2>&1 || die "missing required command: python3"
+  metal_gate_cmd=(
+    python3 "$ROOT/scripts/ci/verify/check-metal-worker-warm-pool.py"
+    --min-standby-ready "$CW_METAL_WORKER_MIN_STANDBY_READY"
+    --max-consecutive-failures "$CW_METAL_WORKER_MAX_CONSECUTIVE_FAILURES"
+    --wait-seconds "$CW_METAL_WORKER_WAIT_SECONDS"
+  )
+  [[ -z "$CW_METAL_WORKER_METRICS_URL" ]] || metal_gate_cmd+=(--metrics-url "$CW_METAL_WORKER_METRICS_URL")
+  [[ -z "$CW_METAL_WORKER_METRICS_FILE" ]] || metal_gate_cmd+=(--metrics-file "$CW_METAL_WORKER_METRICS_FILE")
+  [[ -z "$CW_METAL_WORKER_READYZ_URL" ]] || metal_gate_cmd+=(--readyz-url "$CW_METAL_WORKER_READYZ_URL")
+  [[ -z "$CW_METAL_WORKER_CA_CERT" ]] || metal_gate_cmd+=(--ca-cert "$CW_METAL_WORKER_CA_CERT")
+  log "checking cw-metal-worker warm-pool readiness gate"
+  "${metal_gate_cmd[@]}" || die "cw-metal-worker warm-pool readiness gate failed"
+fi
 
 if [[ "$SMOKE_SKIP_KUBE" == "1" ]]; then
   log "running application-only commodity smoke against $CODEWIRE_SERVER_URL"

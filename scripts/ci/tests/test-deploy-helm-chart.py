@@ -1403,6 +1403,14 @@ class ChartEquivalence(unittest.TestCase):
         self.assertEqual(sc["seccompProfile"], {"type": "RuntimeDefault"})
         self.assertIn("ALL", sc["capabilities"]["drop"])
         self.assertNotIn("SYS_MODULE", sc["capabilities"]["add"])
+        self.assertEqual(
+            pod_spec["containers"][0]["readinessProbe"]["httpGet"]["path"],
+            "/v1/readyz",
+        )
+        self.assertEqual(
+            pod_spec["containers"][0]["livenessProbe"]["httpGet"]["path"],
+            "/v1/healthz",
+        )
 
     def test_metal_worker_kustomize_component_is_dormant_and_matches_guardrail_2(self) -> None:
         """Guardrail #2 (#8109): deployments/k8s/metal-worker is a dormant

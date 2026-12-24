@@ -2461,6 +2461,8 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-smoke-dev.sh|\
       scripts/runtime/tests/test-smoke-dev-application-secrets.sh|\
       scripts/ci/verify/runtime-dev-smoke.sh|\
+      scripts/ci/verify/check-metal-worker-warm-pool.py|\
+      scripts/ci/tests/test-check-metal-worker-warm-pool.py|\
       scripts/ci/verify/smoke-prod.sh|scripts/runtime/tests/test-smoke-prod.sh|\
       scripts/runtime/dev/smoke-dev-transport-matrix.sh|\
       scripts/runtime/dev/smoke-dev-candidate.sh|\

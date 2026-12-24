@@ -484,3 +484,110 @@ async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdow
     assert!(!unquarantine.tap_locked);
     assert_eq!(unquarantine.phase, VmPhase::Running);
 }
+
+#[tokio::test]
+async fn readyz_fails_closed_until_warm_pool_boots_and_exports_metrics() {
+    use crate::warm_pool_metrics::{
+        WARM_POOL_BOOT_FAILURES_METRIC, WARM_POOL_BOOT_SUCCESSES_METRIC,
+        WARM_POOL_CONSECUTIVE_BOOT_FAILURES_METRIC, WARM_POOL_STANDBY_READY_METRIC,
+        WARM_POOL_TARGET_TOTAL_METRIC, WarmPoolReadiness, WarmPoolReadinessReason,
+    };
+
+    let (state, _dir) = test_state();
+    let warm = state.manager.warm_pool_metrics();
+    let mtls = build_mtls_router(state.clone(), MtlsAuthorizer::default_control_plane());
+    let metrics_router = build_metrics_router(state.clone());
+
+    // 1. Warm pool disabled -> /v1/readyz is 200 OK without client cert.
+    let resp = mtls
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let ready: WarmPoolReadiness = serde_json::from_slice(&body).unwrap();
+    assert!(ready.ready);
+    assert_eq!(ready.reason, WarmPoolReadinessReason::WarmPoolDisabled);
+
+    // 2. Warm pool configured but failing boots (SELinux EACCES regression) -> 503.
+    warm.set_target_total(8);
+    warm.record_boot_failure();
+    let resp = mtls
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let unready: WarmPoolReadiness = serde_json::from_slice(&body).unwrap();
+    assert!(!unready.ready);
+    assert_eq!(unready.consecutive_boot_failures, 1);
+    assert_eq!(unready.reason, WarmPoolReadinessReason::WarmPoolBootFailing);
+
+    // /v1/healthz stays 200 OK for liveness even while warm pool is failing.
+    let health = mtls
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 3. Standby boots cleanly -> /v1/readyz returns 200 OK and /metrics exports all 5 gauges/counters.
+    warm.record_boot_success();
+    warm.set_standby_ready(2);
+    let resp = mtls
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let metrics_resp = metrics_router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = axum::body::to_bytes(metrics_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(metrics_body.to_vec()).unwrap();
+    assert!(text.contains(&format!("{WARM_POOL_TARGET_TOTAL_METRIC} 8")));
+    assert!(text.contains(&format!("{WARM_POOL_STANDBY_READY_METRIC} 2")));
+    assert!(text.contains(&format!("{WARM_POOL_BOOT_SUCCESSES_METRIC} 1")));
+    assert!(text.contains(&format!("{WARM_POOL_BOOT_FAILURES_METRIC} 1")));
+    assert!(text.contains(&format!("{WARM_POOL_CONSECUTIVE_BOOT_FAILURES_METRIC} 0")));
+}

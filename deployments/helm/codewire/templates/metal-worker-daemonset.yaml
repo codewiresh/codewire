@@ -180,7 +180,7 @@ spec:
                 - SYS_ADMIN
           readinessProbe:
             httpGet:
-              path: /v1/healthz
+              path: /v1/readyz
               port: control
             initialDelaySeconds: 2
             periodSeconds: 5
