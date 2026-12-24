@@ -21,6 +21,7 @@ for directory in /opt/codewire/rust/bin /opt/codewire/rust/cargo/bin; do
   [[ "$(stat -c %u:%g "$directory")" = 0:0 && ! -w "$directory" ]]
 done
 [[ -w /opt/codewire/rust/rustup ]]
+[[ -z "$(find /opt/codewire/rust -xdev \( -type f -o -type d \) -perm /022 -print -quit)" ]]
 
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT

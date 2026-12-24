@@ -21,6 +21,8 @@ system_bin_root="${CODEWIRE_SYSTEM_BIN_ROOT:-/usr/bin}"
 interactive_shell="${CODEWIRE_INTERACTIVE_SHELL:-/bin/bash}"
 agents_root="${CODEWIRE_AGENTS_ROOT:-/opt/codewire/agents}"
 upgrade_root="${CODEWIRE_AGENT_UPGRADE_ROOT:-$agents_root/upgrade}"
+rust_root="${CODEWIRE_RUST_ROOT:-/opt/codewire/rust}"
+writable_check_roots="${CODEWIRE_WRITABLE_CHECK_ROOTS:-}"
 desktop_root="${CODEWIRE_DESKTOP_ROOT:-/opt/codewire/desktop}"
 proc_root="${CODEWIRE_PROC_ROOT:-/proc}"
 x11_socket_root="${CODEWIRE_X11_SOCKET_ROOT:-/tmp/.X11-unix}"
@@ -335,10 +337,42 @@ check_version cargo cargo --version
 check_version rustc rustc --version
 check_version rustfmt rustfmt --version
 check_version cargo cargo clippy --version
+invalid_rust="$(find "$rust_root" -xdev \( -type f -o -type d \) -perm /022 -print -quit)"
+if [ -n "$invalid_rust" ]; then
+  printf 'workspace image verification: Rust toolchain is group- or world-writable: %s\n' "$invalid_rust" >&2
+  exit 1
+fi
 
 if [ "$mode" = mounted-home-agents ]; then
   printf 'workspace image verification: fresh-home six-agent contract passed\n'
   exit 0
+fi
+
+# No directory, executable, or shared library on default PATH or toolchain
+# prefixes may be world-writable.
+writable_roots=()
+writable_seen=:
+if [ -n "$writable_check_roots" ]; then
+  IFS=: read -r -a writable_candidates <<<"$writable_check_roots"
+else
+  IFS=: read -r -a path_candidates <<<"$PATH"
+  writable_candidates=("${path_candidates[@]}" "$rust_root" /opt/protoc /usr/local/go /usr/local/lib /usr/lib)
+fi
+for dir in "${writable_candidates[@]}"; do
+  [ -n "$dir" ] && [ -d "$dir" ] || continue
+  resolved="$(readlink -f "$dir")" || continue
+  case "$writable_seen" in *:"$resolved":*) continue ;; esac
+  writable_seen="${writable_seen}${resolved}:"
+  writable_roots+=("$resolved")
+done
+if [ "${#writable_roots[@]}" -gt 0 ]; then
+  world_writable="$(find "${writable_roots[@]}" -xdev \
+    \( -type d -perm -0002 -o -type f -perm -0002 \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) \) \
+    -print -quit)"
+  if [ -n "$world_writable" ]; then
+    printf 'workspace image verification: world-writable PATH or toolchain entry: %s\n' "$world_writable" >&2
+    exit 1
+  fi
 fi
 
 # The SSH acceptance target is an inert, immutable image artifact, not a system

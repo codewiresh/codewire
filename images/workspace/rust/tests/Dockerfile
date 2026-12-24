@@ -14,7 +14,7 @@ RUN for proxy in /opt/codewire/rust/cargo/bin/*; do \
       name="${proxy##*/}"; \
       [ "$name" = rustup ] || ln -s rustup "/opt/codewire/rust/bin/$name"; \
     done && \
-    chmod -R go-w /opt/codewire/rust/cargo /opt/codewire/rust/bin
+    chmod -R go-w /opt/codewire/rust/cargo /opt/codewire/rust/bin /opt/codewire/rust/rustup
 COPY --chown=0:0 --chmod=0755 images/workspace/rust/tests/verify.sh /usr/local/bin/verify-rust
 ENV HOME=/home/codewire CARGO_HOME=/home/codewire/.cargo
 # The official Rust parent sets RUSTUP_HOME; env -u below removes that inherited

@@ -10,7 +10,19 @@ work="$(mktemp -d "$ROOT/.tmp/workspace-agent-contract-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/cgroup" "$work/ssh/usr/sbin" "$work/system-sbin" \
   "$work/agents/npm/bin" "$work/agents/upgrade" \
-  "$work/p10k/gitstatus/usrbin" "$work/zsh-config"
+  "$work/p10k/gitstatus/usrbin" "$work/zsh-config" \
+  "$work/rust-tree/rustup/toolchains/1.100.0/bin" \
+  "$work/rust-tree/rustup/toolchains/1.100.0/lib" \
+  "$work/toolchain/bin" "$work/toolchain/lib"
+touch "$work/rust-tree/rustup/settings.toml" \
+  "$work/rust-tree/rustup/toolchains/1.100.0/bin/rustc" \
+  "$work/rust-tree/rustup/toolchains/1.100.0/lib/libstd.so" \
+  "$work/toolchain/bin/tool" "$work/toolchain/lib/libfoo.so" "$work/toolchain/lib/libfoo.so.1"
+chmod 0755 "$work/rust-tree/rustup/toolchains/1.100.0/bin/rustc" "$work/toolchain/bin/tool"
+chmod 0644 "$work/rust-tree/rustup/settings.toml" \
+  "$work/rust-tree/rustup/toolchains/1.100.0/lib/libstd.so" \
+  "$work/toolchain/lib/libfoo.so" "$work/toolchain/lib/libfoo.so.1"
+chmod -R go-w "$work/rust-tree" "$work/toolchain"
 case "$(uname -m)" in
   x86_64) multiarch=x86_64-linux-gnu ;;
   aarch64) multiarch=aarch64-linux-gnu ;;
@@ -149,8 +161,8 @@ case "$1" in
   "$FAKE_AGENTS_ROOT") expected_uid="${FAKE_AGENTS_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
   "$FAKE_P10K_ROOT") expected_uid="${FAKE_P10K_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
   "$FAKE_DESKTOP_ROOT") expected_uid="${FAKE_DESKTOP_EXPECTED_UID:-$FAKE_FIXTURE_UID}" ;;
-  # The setuid search is real: the test makes the helper it looks for.
-  "$FAKE_CHROMIUM_ROOT") exec /usr/bin/find "$@" ;;
+  # The setuid and permission searches are real: tests mutate the fixture modes.
+  "$FAKE_CHROMIUM_ROOT"|"$FAKE_RUST_ROOT"|"$FAKE_TOOLCHAIN_ROOT") exec /usr/bin/find "$@" ;;
   *) exit 99 ;;
 esac
 # Host tests cannot chown files to root. Translate only the expected uid in the
@@ -394,6 +406,10 @@ run_contract() {
     FAKE_P10K_ROOT="$work/p10k" \
     FAKE_P10K_EXPECTED_UID="${FAKE_P10K_EXPECTED_UID:-$fixture_uid}" \
     CODEWIRE_AGENTS_ROOT="$work/agents" \
+    CODEWIRE_RUST_ROOT="$work/rust-tree" \
+    CODEWIRE_WRITABLE_CHECK_ROOTS="$work/rust-tree:$work/toolchain" \
+    FAKE_RUST_ROOT="$work/rust-tree" \
+    FAKE_TOOLCHAIN_ROOT="$work/toolchain" \
     CODEWIRE_DESKTOP_ROOT="$work/desktop" \
     CODEWIRE_PROC_ROOT="$work/proc" \
     CODEWIRE_X11_SOCKET_ROOT="$work/x11" \
@@ -504,6 +520,39 @@ for bin_failure in wrong-uid wrong-gid group-write other-write symlink stat-erro
     mv "$work/bin.real" "$work/bin"
   fi
   chmod go-w "$work/bin"
+done
+
+for rust_perm_failure in group-write-file world-write-file world-write-dir; do
+  (
+    case "$rust_perm_failure" in
+      group-write-file) chmod g+w "$work/rust-tree/rustup/toolchains/1.100.0/lib/libstd.so" ;;
+      world-write-file) chmod o+w "$work/rust-tree/rustup/toolchains/1.100.0/bin/rustc" ;;
+      world-write-dir) chmod o+w "$work/rust-tree/rustup/toolchains/1.100.0/lib" ;;
+    esac
+    if run_contract >"$work/rust-perm.out" 2>"$work/rust-perm.err"; then
+      fail "writable Rust toolchain was accepted: $rust_perm_failure"
+    fi
+    grep -Fq 'workspace image verification: Rust toolchain is group- or world-writable: ' "$work/rust-perm.err" ||
+      fail "writable Rust toolchain $rust_perm_failure was not reported"
+  )
+  chmod -R go-w "$work/rust-tree"
+done
+
+for ww_failure in world-write-dir world-write-exec world-write-so world-write-so-versioned; do
+  (
+    case "$ww_failure" in
+      world-write-dir) chmod o+w "$work/toolchain/bin" ;;
+      world-write-exec) chmod o+w "$work/toolchain/bin/tool" ;;
+      world-write-so) chmod o+w "$work/toolchain/lib/libfoo.so" ;;
+      world-write-so-versioned) chmod o+w "$work/toolchain/lib/libfoo.so.1" ;;
+    esac
+    if run_contract >"$work/ww.out" 2>"$work/ww.err"; then
+      fail "world-writable PATH or toolchain entry was accepted: $ww_failure"
+    fi
+    grep -Fq 'workspace image verification: world-writable PATH or toolchain entry: ' "$work/ww.err" ||
+      fail "world-writable PATH or toolchain entry $ww_failure was not reported"
+  )
+  chmod -R go-w "$work/toolchain"
 done
 
 for apt_failure in snapshot-in-ubuntu-sources snapshot-in-extra-file legacy-sources-list \

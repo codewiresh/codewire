@@ -340,7 +340,7 @@ RUN for proxy in /opt/codewire/rust/cargo/bin/*; do \
       name="${proxy##*/}"; \
       [ "$name" = rustup ] || ln -s rustup "/opt/codewire/rust/bin/$name"; \
     done && \
-    chmod -R go-w /opt/codewire/rust/cargo /opt/codewire/rust/bin
+    chmod -R go-w /opt/codewire/rust/cargo /opt/codewire/rust/bin /opt/codewire/rust/rustup
 
 # The package managers are exact pins: npm also installs the shipped agents
 # below. Bun is an exact, checksum-verified release: 1.4.4 fixes the Brotli
@@ -664,5 +664,29 @@ RUN set -eu; \
 COPY --from=cw-builder --chown=0:0 --chmod=0555 /out/cw /usr/local/bin/cw
 COPY --from=cw-builder --chown=0:0 /out/provenance/ /usr/local/share/codewire/cw-runtime/
 RUN /usr/local/bin/cw --version
+
+# Fail the build if /opt/codewire/rust has any group/world-writable entry or if
+# any directory, executable, or shared library on default PATH or toolchain
+# prefixes is world-writable.
+RUN set -euo pipefail; \
+    bad_rust="$(find /opt/codewire/rust -xdev \( -type f -o -type d \) -perm /022 -print -quit)"; \
+    if [ -n "$bad_rust" ]; then \
+      echo "unexpected group/world-writable Rust toolchain path: $bad_rust" >&2; \
+      exit 1; \
+    fi; \
+    roots=(); seen=:; \
+    IFS=: read -r -a path_dirs <<<"$PATH"; \
+    for dir in "${path_dirs[@]}" /opt/codewire/rust /opt/protoc /usr/local/go /usr/local/lib /usr/lib; do \
+      [ -n "$dir" ] && [ -d "$dir" ] || continue; \
+      resolved="$(readlink -f "$dir")"; \
+      case "$seen" in *:"$resolved":*) continue ;; esac; \
+      seen="${seen}${resolved}:"; \
+      roots+=("$resolved"); \
+    done; \
+    bad_ww="$(find "${roots[@]}" -xdev \( -type d -perm -0002 -o -type f -perm -0002 \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) \) -print -quit)"; \
+    if [ -n "$bad_ww" ]; then \
+      echo "unexpected world-writable PATH or toolchain entry: $bad_ww" >&2; \
+      exit 1; \
+    fi
 
 USER codewire
