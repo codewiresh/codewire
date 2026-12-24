@@ -219,6 +219,10 @@ const NETWORK_AGENT_READY_FD: RawFd = 3;
 const NETWORK_AGENT_READY: &[u8] = b"CWNETG1 namespace-ready\n";
 const NETWORK_AGENT_HOST_READY: &[u8] = b"CWNETG1 host-ready\n";
 const NETWORK_NAMESPACE_PATH: &str = "/run/codewire/netns/workspace";
+/// Private platform-peer network namespace in broker-mode hosted Sandbox VMs
+/// (`codewire.hosted_broker=1`), holding `eth0` outside the workspace container
+/// (#8581).
+const PLATFORM_NETWORK_NAMESPACE_PATH: &str = "/run/codewire/netns/platform";
 const NETWORK_NAMESPACE_DIRECTORY: &str = "/run/codewire/netns";
 const NETWORK_INTERFACE: &str = "cw0";
 const NETWORK_GUEST_ADDRESS: &str = "192.0.2.2/30";
@@ -525,7 +529,7 @@ pub fn run_init() -> Result<()> {
     prepare_gh_projection(&plan.identity, &seed)?;
     prepare_docker_runtime(&seed, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
-    let mut network = match spawn_guest_network_agent() {
+    let mut network = match spawn_boot_network() {
         Ok(network) => network,
         Err(error) => {
             record_network_agent_failure(NETWORK_AGENT_GENERIC_FAILURE_STAGE)?;
@@ -1710,6 +1714,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
                         hosted::workload_listener(),
                         hosted::workload_root_exec_token(),
                         hosted::workload_ssh_listener(),
+                        hosted::workload_platform_dial(),
                         daemon_scope.as_ref(),
                         None,
                     )
@@ -1731,6 +1736,7 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
             action,
             channel,
             deadline,
+            None,
             None,
             None,
             None,
@@ -2099,6 +2105,7 @@ fn run_workspace_install(
         None,
         None,
         None,
+        None,
         Some(&output_writer),
     )?;
     drop(output_writer);
@@ -2224,6 +2231,7 @@ fn spawn_workspace_process(
     listener: Option<std::os::fd::RawFd>,
     root_exec_token: Option<std::os::fd::RawFd>,
     ssh_listener: Option<std::os::fd::RawFd>,
+    platform_dial: Option<std::os::fd::RawFd>,
     cgroup_procs: Option<&File>,
     captured_output: Option<&File>,
 ) -> Result<std::process::Child> {
@@ -2336,6 +2344,16 @@ fn spawn_workspace_process(
                 && (libc::dup2(descriptor, crate::hosted_control::HOSTED_SSH_LISTENER_FD) == -1
                     || libc::fcntl(
                         crate::hosted_control::HOSTED_SSH_LISTENER_FD,
+                        libc::F_SETFD,
+                        0,
+                    ) == -1)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(descriptor) = platform_dial
+                && (libc::dup2(descriptor, crate::hosted_control::HOSTED_PLATFORM_DIAL_FD) == -1
+                    || libc::fcntl(
+                        crate::hosted_control::HOSTED_PLATFORM_DIAL_FD,
                         libc::F_SETFD,
                         0,
                     ) == -1)
@@ -4418,9 +4436,28 @@ impl Drop for GuestNetworkAgent {
     }
 }
 
+/// Sets up the guest network namespace(s) for a workspace boot. In broker-mode
+/// hosted Sandbox VMs (`codewire.hosted_broker=1`), `network-agent` (`eth0`) is
+/// isolated in `/run/codewire/netns/platform` and a distinct fresh namespace is
+/// pinned at `/run/codewire/netns/workspace` for `cwegress0` and workloads
+/// (#8581). All other boots keep the single shared workspace namespace.
+fn spawn_boot_network() -> Result<GuestNetworkAgent> {
+    if hosted::broker() {
+        let agent = spawn_guest_network_agent_at(PLATFORM_NETWORK_NAMESPACE_PATH)?;
+        create_isolated_workspace_network_namespace()?;
+        Ok(agent)
+    } else {
+        spawn_guest_network_agent()
+    }
+}
+
 fn spawn_guest_network_agent() -> Result<GuestNetworkAgent> {
+    spawn_guest_network_agent_at(NETWORK_NAMESPACE_PATH)
+}
+
+fn spawn_guest_network_agent_at(namespace_path: &str) -> Result<GuestNetworkAgent> {
     create_dir(Path::new(NETWORK_NAMESPACE_DIRECTORY), 0o700)?;
-    let namespace = Path::new(NETWORK_NAMESPACE_PATH);
+    let namespace = Path::new(namespace_path);
     let mut options = OpenOptions::new();
     options
         .write(true)
@@ -4496,8 +4533,8 @@ fn spawn_guest_network_agent() -> Result<GuestNetworkAgent> {
         link.as_os_str().as_bytes().starts_with(b"net:["),
         "guest network agent namespace identity is invalid"
     );
-    mount_fs(&source, NETWORK_NAMESPACE_PATH, "none", libc::MS_BIND, "")
-        .context("pin workspace network namespace")?;
+    mount_fs(&source, namespace_path, "none", libc::MS_BIND, "")
+        .context("pin guest network namespace")?;
     validate_network_namespace_mount(namespace)?;
     wait_for_network_agent_message(
         &mut agent.readiness,
@@ -4505,6 +4542,58 @@ fn spawn_guest_network_agent() -> Result<GuestNetworkAgent> {
         NETWORK_AGENT_START_TIMEOUT,
     )?;
     Ok(agent)
+}
+
+/// Creates a fresh Linux network namespace with only loopback up and pins it
+/// at [`NETWORK_NAMESPACE_PATH`] so broker-mode workloads never share a
+/// network namespace with `eth0` (#8581).
+fn create_isolated_workspace_network_namespace() -> Result<()> {
+    create_dir(Path::new(NETWORK_NAMESPACE_DIRECTORY), 0o700)?;
+    let namespace = Path::new(NETWORK_NAMESPACE_PATH);
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let namespace_file = options
+        .open(namespace)
+        .context("create isolated workspace network namespace mountpoint")?;
+    namespace_file
+        .sync_all()
+        .context("sync isolated workspace network namespace mountpoint")?;
+    drop(namespace_file);
+
+    let (sent, received) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    std::thread::Builder::new()
+        .name("codewire-workspace-netns".to_owned())
+        .spawn(move || {
+            let outcome = (|| -> Result<()> {
+                // SAFETY: unshare(CLONE_NEWNET) affects only this dedicated
+                // short-lived thread, which exits immediately after pinning.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                    return Err(io::Error::last_os_error())
+                        .context("unshare isolated workspace network namespace");
+                }
+                run_fixed_busybox(&["ip", "link", "set", "dev", "lo", "up"])
+                    .context("bring up loopback in isolated workspace network namespace")?;
+                mount_fs(
+                    "/proc/thread-self/ns/net",
+                    NETWORK_NAMESPACE_PATH,
+                    "none",
+                    libc::MS_BIND,
+                    "",
+                )
+                .context("pin isolated workspace network namespace")?;
+                validate_network_namespace_mount(Path::new(NETWORK_NAMESPACE_PATH))
+            })();
+            // The receiver waits for exactly this one message.
+            let _ = sent.send(outcome);
+        })
+        .context("spawn isolated workspace netns helper thread")?;
+    received
+        .recv_timeout(NETWORK_AGENT_START_TIMEOUT)
+        .context("wait for isolated workspace network namespace creation")?
 }
 
 fn validate_network_namespace_mount(path: &Path) -> Result<()> {

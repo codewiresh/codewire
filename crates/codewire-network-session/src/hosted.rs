@@ -10,6 +10,8 @@ use std::net::Ipv4Addr;
 pub mod hello;
 pub mod key;
 #[cfg(target_os = "linux")]
+pub mod platform_dial;
+#[cfg(target_os = "linux")]
 pub mod pod_interface;
 #[cfg(all(target_os = "linux", feature = "hosted-routing"))]
 pub mod routing;

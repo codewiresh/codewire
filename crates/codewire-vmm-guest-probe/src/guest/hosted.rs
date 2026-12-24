@@ -18,14 +18,16 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener, VsockStream};
 use super::*;
 use crate::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
-    HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, HOSTED_SSH_LISTENER_FD,
-    HOSTED_SSH_LISTENER_FD_ENV, HostedControlKey, HostedEgressMode, HostedMessage, HostedSettings,
-    HostedTokens, HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile, TokensAck,
+    HOSTED_HELLO_LEN, HOSTED_PLATFORM_DIAL_FD, HOSTED_PLATFORM_DIAL_FD_ENV,
+    HOSTED_REQUEST_HEADER_LEN, HOSTED_SSH_LISTENER_FD, HOSTED_SSH_LISTENER_FD_ENV,
+    HostedControlKey, HostedEgressMode, HostedMessage, HostedSettings, HostedTokens,
+    HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile, TokensAck,
     binding_token_sha256_hex, encode_hello, encode_reply, encode_reply_with_ack,
 };
 
 pub(super) mod api_relay;
 pub(super) mod broker;
+pub(super) mod platform_dial_relay;
 pub(super) mod root_exec_relay;
 mod sleep_relay;
 
@@ -1101,9 +1103,12 @@ impl HostedState {
         if !confidential() {
             root_exec_relay::start(plan.identity.uid, plan.identity.gid)?;
         }
-        // Broker mode's egress path exists before the workload's first packet.
+        // Broker mode's egress path exists before the workload's first packet,
+        // and its platform-dial relay runs inside `/run/codewire/netns/platform`
+        // so `eth0` stays isolated from `/run/codewire/netns/workspace` (#8581).
         if broker() {
             broker::make_egress_path(plan.identity.uid)?;
+            platform_dial_relay::start()?;
         }
         Ok(())
     }
@@ -1245,6 +1250,15 @@ pub(super) fn with_workload(plan: WorkspacePlan) -> Result<(WorkspacePlan, Works
             "{HOSTED_SSH_LISTENER_FD_ENV}={HOSTED_SSH_LISTENER_FD}"
         ));
     }
+    if super::hosted_ingress::container_platform_dial_fd().is_some() {
+        anyhow::ensure!(
+            !names_platform_dial_variable(&plan.environment),
+            "{HOSTED_PLATFORM_DIAL_FD_ENV} is reserved for the hosted daemon's platform-dial channel"
+        );
+        workload.environment.push(format!(
+            "{HOSTED_PLATFORM_DIAL_FD_ENV}={HOSTED_PLATFORM_DIAL_FD}"
+        ));
+    }
     Ok((plan, workload))
 }
 
@@ -1261,6 +1275,20 @@ pub(super) fn workload_root_exec_token() -> Option<std::os::fd::RawFd> {
 /// The root-only SSH Unix listener descriptor the hosted workload's spawn passes, and no other.
 pub(super) fn workload_ssh_listener() -> Option<std::os::fd::RawFd> {
     super::hosted_ingress::container_ssh_listener_fd()
+}
+
+/// The broker-mode platform-dial control descriptor the hosted workload's spawn
+/// passes, and no other (#8581).
+pub(super) fn workload_platform_dial() -> Option<std::os::fd::RawFd> {
+    super::hosted_ingress::container_platform_dial_fd()
+}
+
+fn names_platform_dial_variable(environment: &[String]) -> bool {
+    environment.iter().any(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(name, _)| name == HOSTED_PLATFORM_DIAL_FD_ENV)
+    })
 }
 
 fn names_ssh_listener_variable(environment: &[String]) -> bool {
@@ -1533,6 +1561,20 @@ mod tests {
             "CODEWIRE_WORKSPACE_SHIM_ADDR=127.0.0.1:17777".to_owned(),
         ];
         assert!(!names_listener_variable(&other));
+    }
+
+    #[test]
+    fn the_image_and_project_may_not_name_the_platform_dial_variable() {
+        let named = vec![
+            "PATH=/bin".to_owned(),
+            format!("{HOSTED_PLATFORM_DIAL_FD_ENV}={HOSTED_PLATFORM_DIAL_FD}"),
+        ];
+        assert!(names_platform_dial_variable(&named));
+        let other = vec![
+            "PATH=/bin".to_owned(),
+            format!("{HOSTED_PLATFORM_DIAL_FD_ENV}_OTHER={HOSTED_PLATFORM_DIAL_FD}"),
+        ];
+        assert!(!names_platform_dial_variable(&other));
     }
 
     #[test]

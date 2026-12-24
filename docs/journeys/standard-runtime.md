@@ -785,3 +785,22 @@ Contract: `scripts/ci/verify/linux-vmm-kernel/{x86_64,arm64}.config`, `crates/co
   3. Remove the scratch sandbox with `cw rm --yes std-zram`.
 - **Proof:** `uname -r` prints `6.18.48-codewire7`, `swapon --show` reports active `/dev/zram0`, `/sys/block/zram0/mm_stat` records compressed pages during the burst, and the workload completes without OOM.
 - **Observed:** not yet observed (`#8533`).
+
+## `standard-broker-eth0-isolation`: workload processes cannot reach platform peers via `eth0` in broker-mode Sandboxes
+
+Contract: [`docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`](../dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md), "Broker-mode `standard` and `confidential` VM network-namespace isolation (#8581)".
+
+- **Entry points:** `cw --cloud create --isolation standard` (locked and domain-restricted egress policies, warm-pool claim and cold create), `cw exec`, `cw doctor tailnet <env> --direct-wait 20s --expect direct_udp --output json`, and `cw hibernate` / `cw start`.
+- **States to exercise:**
+  - inside the workspace network namespace (`/run/codewire/netns/workspace`), `ip link show` lists `lo` and `cwegress0` (and optional `docker0`), with no `eth0`, no `192.0.2.6` address, and no routing table `1000` or policy rules `1000..=1002`;
+  - an unprivileged workload process attempting `bind(("192.0.2.6", 0))` and connecting to platform peers (`CODEWIRE_API_ADDR:443`, `CODEWIRE_DERP_ADDR:8443`, `:8087`, `:8089`) fails with `EADDRNOTAVAIL` / policy denial via `cwegress0`;
+  - a `CAP_NET_ADMIN` workload root process attempting to add routes or policy rules out `eth0` fails because `eth0` does not exist in `/run/codewire/netns/workspace`;
+  - `cw __hosted-daemon` retains authenticated platform-peer connectivity for warm-pool binding, `cw-egress` stream framing, tailnet coordinator/DERP/direct UDP (`#6836`), and post-hibernate rebind.
+- **Driving it:**
+  1. Create a locked-egress `standard` Sandbox (`cw --cloud create --name std-iso --isolation standard --egress-policy locked`).
+  2. Run `cw exec --in std-iso -- ip link show` and `ip rule show` and confirm `eth0`, `192.0.2.6`, and table `1000` rules are absent.
+  3. Attempt to bind `192.0.2.6` and dial platform peer addresses from both an unprivileged workload process and a root-exec shell (`CAP_NET_ADMIN`); confirm every attempt fails closed.
+  4. Verify `cw doctor tailnet std-iso --direct-wait 20s --expect direct_udp --output json` succeeds over direct UDP (`#6836`), then hibernate and resume `std-iso` and confirm `cw exec --in std-iso -- true` still succeeds.
+  5. Remove the scratch sandbox with `cw rm --yes std-iso`.
+- **Proof:** `eth0` and table `1000` are absent from `/run/codewire/netns/workspace`, both unprivileged and `CAP_NET_ADMIN` root platform-peer dial attempts fail closed, `cw doctor tailnet` reports `direct_udp`, and post-hibernate rebind succeeds.
+- **Observed:** not yet observed (`#8581`).

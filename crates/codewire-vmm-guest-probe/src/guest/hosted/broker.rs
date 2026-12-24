@@ -14,36 +14,53 @@ use super::*;
 /// How long the TUN and routing may take, beyond the routing's own bound.
 const MAKE_BOUND: Duration = Duration::from_secs(10);
 
-/// Makes `cwegress0` and its routing in the workspace's network namespace,
-/// owned by `uid`, and waits until both are made or one fails.
+/// Makes `cwegress0` and isolated workspace routing (no `eth0`, no table `1000`
+/// rules or routes, #8581) in `/run/codewire/netns/workspace`, owned by `uid`,
+/// and waits until both are made or one fails.
 pub(in crate::guest) fn make_egress_path(uid: u32) -> Result<()> {
+    run_in_workspace_namespace(move || {
+        crate::tun::create_persistent(codewire_network_session::hosted::HOSTED_TUN_NAME, uid)
+            .context("create the egress TUN")?;
+        codewire_network_session::hosted::routing::configure_isolated_workspace()
+            .context("make the isolated workspace egress routing")
+    })
+}
+
+/// Makes `cwegress0` and shared-namespace routing (with `eth0` in the same
+/// namespace) for Phase 1 OCI pull VMs that run no user workload.
+pub(in crate::guest) fn make_shared_egress_path(uid: u32) -> Result<()> {
+    run_in_workspace_namespace(move || {
+        crate::tun::create_persistent(codewire_network_session::hosted::HOSTED_TUN_NAME, uid)
+            .context("create the egress TUN")?;
+        codewire_network_session::hosted::routing::configure().context("make the egress routing")
+    })
+}
+
+fn run_in_workspace_namespace(
+    configure: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("codewire-hosted-egress-path".to_owned())
         .spawn(move || {
+            let result = (|| {
+                let namespace = std::fs::File::open(super::super::NETWORK_NAMESPACE_PATH)
+                    .context("open the workspace network namespace")?;
+                // SAFETY: setns on this thread alone, with a descriptor this thread
+                // owns; the thread does nothing else after it.
+                if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("join the workspace network namespace");
+                }
+                configure()
+            })();
             // The receiver waits for exactly this one message.
-            let _ = sent.send(in_workspace_namespace(uid));
+            let _ = sent.send(result);
         })
         .context("spawn the hosted egress path thread")?;
     received
         .recv_timeout(MAKE_BOUND)
         .context("wait for the hosted egress path")?
-}
-
-/// On this thread only: join the workspace's network namespace, then make the
-/// TUN and the routing there.
-fn in_workspace_namespace(uid: u32) -> Result<()> {
-    let namespace = std::fs::File::open(super::super::NETWORK_NAMESPACE_PATH)
-        .context("open the workspace network namespace")?;
-    // SAFETY: setns on this thread alone, with a descriptor this thread
-    // owns; the thread does nothing else after it.
-    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("join the workspace network namespace");
-    }
-    crate::tun::create_persistent(codewire_network_session::hosted::HOSTED_TUN_NAME, uid)
-        .context("create the egress TUN")?;
-    codewire_network_session::hosted::routing::configure().context("make the egress routing")
 }
 
 #[cfg(test)]

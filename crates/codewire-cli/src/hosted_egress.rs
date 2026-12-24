@@ -115,13 +115,24 @@ fn pod_dial() -> codewire_tls::PeerDial {
     })
 }
 
-/// A platform connection can be bound to the Pod interface as this uid.
-/// Called once at a broker-mode start, before any platform dial: a refused
-/// bind fails the start, rather than leaving every platform connection to
-/// fail later.
+/// A platform connection can reach the Pod's platform interface as this uid
+/// (via the authenticated guest platform-dial relay in isolated broker-mode
+/// VMs, or directly bound to `eth0` otherwise). Called once at a broker-mode
+/// start, before any platform dial: a refusal fails the start immediately.
 pub fn prove_pod_interface() -> anyhow::Result<()> {
-    drop(pod_interface::tcp_socket()?);
+    pod_interface::prove()?;
     Ok(())
+}
+
+/// Verifies the guest's egress routing: isolated workspace routing (no `eth0`,
+/// no table `1000` rules/routes, #8581) when the authenticated platform-dial
+/// relay is active, or shared-namespace Pod-table routing otherwise.
+fn verify_routing() -> Result<(), routing::RoutingError> {
+    if codewire_network_session::hosted::platform_dial::is_installed() {
+        routing::verify_isolated_workspace()
+    } else {
+        routing::verify()
+    }
 }
 
 /// The kernel command line this daemon's kernel booted with.
@@ -382,7 +393,7 @@ impl EgressHandle {
             run_with_local(
                 &config,
                 &connector,
-                || after_routing(routing::verify, &routing_log, pod_probes(dns)),
+                || after_routing(verify_routing, &routing_log, pod_probes(dns)),
                 tun,
                 Some(local_bridge),
                 &mut events,
@@ -473,7 +484,7 @@ pub(crate) async fn start_with_inline_activation(
         // routing/probe checks or the cw-egress Admit RTT on plain creates.
         let mut preboot_ok = false;
         if tokio::fs::try_exists(token_path).await.ok() == Some(false) {
-            match after_routing(routing::verify, &routing_log, pod_probes(dns)).await {
+            match after_routing(verify_routing, &routing_log, pod_probes(dns)).await {
                 SelfCheck::Passed => {
                     preboot_ok = true;
                     self_check_passed.store(true, std::sync::atomic::Ordering::Release);
@@ -589,7 +600,7 @@ pub(crate) async fn start_image_pull(
         run(
             &config,
             &connector,
-            || after_routing(routing::verify, &routing_log, pod_probes(cluster_dns)),
+            || after_routing(verify_routing, &routing_log, pod_probes(cluster_dns)),
             tun_task,
             &mut events,
         )

@@ -135,9 +135,15 @@ impl PodConnector {
                 .to_owned(),
         );
         let nonce = random_nonce()?;
-        let mut stream = pod_interface::connect_tcp_by(self.stream_addr, self.interface)
-            .await
-            .map_err(ConnectError::Dial)?;
+        let mut stream = if self.interface == HOSTED_POD_INTERFACE {
+            pod_interface::connect_tcp(self.stream_addr)
+                .await
+                .map_err(ConnectError::Dial)?
+        } else {
+            pod_interface::connect_tcp_by(self.stream_addr, self.interface)
+                .await
+                .map_err(ConnectError::Dial)?
+        };
         // Each frame carries whole packets; Nagle would only delay them. A
         // refusal leaves a working, slower stream.
         let _ = stream.set_nodelay(true);

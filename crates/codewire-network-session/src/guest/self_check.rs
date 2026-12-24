@@ -96,6 +96,16 @@ impl InterfaceProbes {
     }
 
     async fn dial(&self) -> Result<(), ProbeError> {
+        #[cfg(target_os = "linux")]
+        if self.interface == DEFAULT_POD_INTERFACE && crate::hosted::platform_dial::is_installed() {
+            let SocketAddr::V4(target) = self.dial_target else {
+                return Err(ProbeError::Setup);
+            };
+            return crate::hosted::platform_dial::connect_tcp(target)
+                .await
+                .map(drop)
+                .map_err(ProbeError::Network);
+        }
         let socket = match self.dial_target {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
             SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -119,6 +129,36 @@ impl InterfaceProbes {
     }
 
     async fn query(&self) -> Result<(), ProbeError> {
+        #[cfg(target_os = "linux")]
+        let socket = if self.interface == DEFAULT_POD_INTERFACE
+            && crate::hosted::platform_dial::is_installed()
+        {
+            let SocketAddr::V4(resolver) = self.resolver else {
+                return Err(ProbeError::Setup);
+            };
+            crate::hosted::platform_dial::connect_dns_udp(resolver)
+                .await
+                .map_err(ProbeError::Network)?
+        } else {
+            self.bind_and_connect_udp().await?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let socket = self.bind_and_connect_udp().await?;
+        let query = dns_query(DNS_PROBE_ID, DNS_PROBE_NAME);
+        socket.send(&query).await.map_err(ProbeError::Network)?;
+        let mut answer = [0_u8; 512];
+        loop {
+            let len = socket
+                .recv(&mut answer)
+                .await
+                .map_err(ProbeError::Network)?;
+            if answers_query(&answer[..len], DNS_PROBE_ID) {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn bind_and_connect_udp(&self) -> Result<UdpSocket, ProbeError> {
         let local: SocketAddr = match self.resolver {
             SocketAddr::V4(_) => (
                 interface_ipv4(&self.interface).unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -141,18 +181,7 @@ impl InterfaceProbes {
             .connect(self.resolver)
             .await
             .map_err(ProbeError::Network)?;
-        let query = dns_query(DNS_PROBE_ID, DNS_PROBE_NAME);
-        socket.send(&query).await.map_err(ProbeError::Network)?;
-        let mut answer = [0_u8; 512];
-        loop {
-            let len = socket
-                .recv(&mut answer)
-                .await
-                .map_err(ProbeError::Network)?;
-            if answers_query(&answer[..len], DNS_PROBE_ID) {
-                return Ok(());
-            }
-        }
+        Ok(socket)
     }
 }
 

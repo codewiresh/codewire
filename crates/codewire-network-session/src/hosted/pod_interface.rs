@@ -19,10 +19,15 @@ use std::net::SocketAddrV4;
 
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
-use super::HOSTED_POD_INTERFACE;
+use super::{HOSTED_POD_INTERFACE, platform_dial};
 
-/// Connect to a platform peer by the Pod's interface.
+/// Connect to a platform peer by the Pod's interface, or through the
+/// authenticated guest platform-dial relay when `eth0` lives in a separate
+/// platform network namespace (#8581).
 pub async fn connect_tcp(peer: SocketAddrV4) -> io::Result<TcpStream> {
+    if platform_dial::is_installed() {
+        return platform_dial::connect_tcp(peer).await;
+    }
     connect_tcp_by(peer, HOSTED_POD_INTERFACE).await
 }
 
@@ -30,6 +35,17 @@ pub async fn connect_tcp(peer: SocketAddrV4) -> io::Result<TcpStream> {
 /// sets its own options before it connects.
 pub fn tcp_socket() -> io::Result<TcpSocket> {
     tcp_socket_by(HOSTED_POD_INTERFACE)
+}
+
+/// Proves the Pod's platform-dial path works: pings the inherited guest
+/// platform-dial relay when installed (#8581), or binds a TCP socket to `eth0`
+/// when `eth0` is present in this network namespace.
+pub fn prove() -> io::Result<()> {
+    if platform_dial::is_installed() {
+        return platform_dial::ping();
+    }
+    drop(tcp_socket()?);
+    Ok(())
 }
 
 /// A UDP socket at `local`, bound to the Pod's interface.

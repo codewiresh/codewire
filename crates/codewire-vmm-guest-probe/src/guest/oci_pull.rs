@@ -136,7 +136,7 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
     // Bring up the isolated network namespace (eth0 over vsock to host worker)
     // and configure cwegress0 + broker routing inside it.
     let _network_agent = spawn_guest_network_agent()?;
-    hosted::broker::make_egress_path(0)?;
+    hosted::broker::make_shared_egress_path(0)?;
 
     create_dir(Path::new("/etc"), 0o755)?;
     write_durable(

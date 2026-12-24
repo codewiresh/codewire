@@ -311,3 +311,59 @@ fn a_broker_mode_standard_guests_workload_leaves_by_the_tun() {
         HOSTED_POD_INTERFACE
     );
 }
+
+#[test]
+fn isolated_workspace_routing_accepts_only_cwegress0_and_refuses_pod_table_rules_or_routes() {
+    let tun = 7;
+    let pod = 2;
+    let clean_routes = vec![default_route(MAIN_TABLE, HOSTED_GATEWAY, tun, false)];
+    assert!(check_isolated_workspace(&[], &clean_routes, tun).is_ok());
+
+    // Any Pod-table policy rule (sport 31000, oif eth0, or from 192.0.2.6) must be refused.
+    let plan = standard_broker_plan(
+        super::super::HOSTED_BROKER_POD_ADDRESS,
+        super::super::HOSTED_BROKER_POD_GATEWAY,
+    );
+    for (priority, selectors, _) in rule_selectors(&plan) {
+        let leaked_rule = vec![rule(priority, selectors)];
+        assert!(
+            matches!(
+                check_isolated_workspace(&leaked_rule, &clean_routes, tun),
+                Err(RoutingError::Readback(
+                    "no policy rules into the Pod table in the isolated workspace namespace"
+                ))
+            ),
+            "rule at priority {priority} must be rejected in isolated workspace"
+        );
+    }
+
+    // Any route in table 1000 must be refused.
+    let mut leaked_table_routes = clean_routes.clone();
+    leaked_table_routes.push(default_route(
+        HOSTED_POD_ROUTE_TABLE,
+        plan.pod_gateway,
+        pod,
+        true,
+    ));
+    assert!(matches!(
+        check_isolated_workspace(&[], &leaked_table_routes, tun),
+        Err(RoutingError::Readback(
+            "no Pod-table routes in the isolated workspace namespace"
+        ))
+    ));
+
+    // Missing or redirected main default route must be refused.
+    assert!(matches!(
+        check_isolated_workspace(&[], &[], tun),
+        Err(RoutingError::Readback(
+            "the main table's one default into the TUN"
+        ))
+    ));
+    let hijacked_default = vec![default_route(MAIN_TABLE, plan.pod_gateway, pod, false)];
+    assert!(matches!(
+        check_isolated_workspace(&[], &hijacked_default, tun),
+        Err(RoutingError::Readback(
+            "the main table's one default into the TUN"
+        ))
+    ));
+}

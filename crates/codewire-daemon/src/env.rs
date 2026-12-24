@@ -804,6 +804,7 @@ pub fn is_internal_environment_name(name: &str) -> bool {
         DAEMON_AUTH_TOKEN_ENV
             | MANAGED_CREDENTIAL_CLIENTS_ENV
             | codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV
+            | "CODEWIRE_HOSTED_PLATFORM_DIAL_FD"
     )
 }
 

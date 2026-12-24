@@ -47,6 +47,12 @@ pub const HOSTED_DAEMON_LISTENER_FD: i32 = 9;
 /// in-VM users and Docker containers cannot connect to it (#8544).
 pub const HOSTED_SSH_LISTENER_FD_ENV: &str = "CODEWIRE_WORKSPACE_SSH_LISTEN_FD";
 pub const HOSTED_SSH_LISTENER_FD: i32 = 11;
+/// The variable that tells a broker-mode hosted daemon it inherited the
+/// authenticated platform-dial control channel into guest PID 1's isolated
+/// `/run/codewire/netns/platform` namespace, and the descriptor holding it
+/// (#8581).
+pub const HOSTED_PLATFORM_DIAL_FD_ENV: &str = "CODEWIRE_HOSTED_PLATFORM_DIAL_FD";
+pub const HOSTED_PLATFORM_DIAL_FD: i32 = 12;
 /// A join with no bytes either way for this long is closed.
 pub const HOSTED_INGRESS_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long a join waits to connect to its target.

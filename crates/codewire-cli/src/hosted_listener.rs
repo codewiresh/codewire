@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use anyhow::{Context as _, ensure};
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_DAEMON_GUEST_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
-    HOSTED_SSH_LISTENER_FD, HOSTED_SSH_LISTENER_FD_ENV,
+    HOSTED_PLATFORM_DIAL_FD, HOSTED_PLATFORM_DIAL_FD_ENV, HOSTED_SSH_LISTENER_FD,
+    HOSTED_SSH_LISTENER_FD_ENV,
 };
 
 static INHERITED: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
@@ -27,6 +28,7 @@ static ROOT_EXEC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 pub fn take_from_environment() -> anyhow::Result<()> {
     take_root_exec_token_from_environment()?;
     take_ssh_listener_from_environment()?;
+    take_platform_dial_from_environment()?;
     let Some(value) = std::env::var_os(HOSTED_DAEMON_LISTENER_FD_ENV) else {
         return Ok(());
     };
@@ -148,6 +150,56 @@ fn admit_ssh_unix(descriptor: OwnedFd) -> anyhow::Result<std::os::unix::net::Uni
         .set_nonblocking(true)
         .context("make the inherited SSH listener nonblocking")?;
     Ok(listener)
+}
+
+fn take_platform_dial_from_environment() -> anyhow::Result<()> {
+    let Some(value) = std::env::var_os(HOSTED_PLATFORM_DIAL_FD_ENV) else {
+        return Ok(());
+    };
+    // SAFETY: `main` calls this before starting any thread.
+    unsafe { std::env::remove_var(HOSTED_PLATFORM_DIAL_FD_ENV) };
+    ensure!(
+        value == HOSTED_PLATFORM_DIAL_FD.to_string().as_str(),
+        "the variable {HOSTED_PLATFORM_DIAL_FD_ENV} names another descriptor"
+    );
+    // SAFETY: F_GETFD only reads descriptor flags.
+    ensure!(
+        unsafe { libc::fcntl(HOSTED_PLATFORM_DIAL_FD, libc::F_GETFD) } != -1,
+        "the inherited platform-dial descriptor is not open"
+    );
+    // SAFETY: the guest passed this descriptor to this process alone, and
+    // nothing else in it owns the number.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(HOSTED_PLATFORM_DIAL_FD) };
+    let fd = descriptor.as_raw_fd();
+    // SAFETY: setting FD_CLOEXEC on an owned descriptor.
+    ensure!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+        "mark the inherited platform-dial descriptor close-on-exec"
+    );
+    let option = |level, name| -> anyhow::Result<libc::c_int> {
+        let mut val: libc::c_int = 0;
+        let mut length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())?;
+        // SAFETY: a live, correctly sized option buffer for an owned socket.
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                name,
+                std::ptr::from_mut(&mut val).cast(),
+                &mut length,
+            )
+        };
+        ensure!(read == 0, "the inherited platform-dial fd is not a socket");
+        Ok(val)
+    };
+    ensure!(
+        option(libc::SOL_SOCKET, libc::SO_DOMAIN)? == libc::AF_UNIX
+            && option(libc::SOL_SOCKET, libc::SO_TYPE)? == libc::SOCK_SEQPACKET,
+        "the inherited platform-dial descriptor is not a Unix seqpacket socket"
+    );
+    make_undumpable()?;
+    codewire_network_session::hosted::platform_dial::install_inherited_client(descriptor)
+        .context("install inherited platform-dial channel")
 }
 
 /// Takes the inherited listener and attaches any inherited hosted root-exec
@@ -474,5 +526,72 @@ mod tests {
         assert!(admit_ssh_unix(OwnedFd::from(stream)).is_err());
         let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         assert!(admit_ssh_unix(OwnedFd::from(udp)).is_err());
+    }
+
+    const PLATFORM_DIAL_CHILD_ENV: &str = "CODEWIRE_TEST_HOSTED_PLATFORM_DIAL_CHILD";
+    const PLATFORM_DIAL_CHILD_TEST: &str = "hosted_listener::tests::inherited_platform_dial_child";
+
+    #[test]
+    fn inherited_platform_dial_child() {
+        if std::env::var_os(PLATFORM_DIAL_CHILD_ENV).is_none() {
+            return;
+        }
+        take_from_environment().unwrap();
+        assert!(std::env::var_os(HOSTED_PLATFORM_DIAL_FD_ENV).is_none());
+        assert!(codewire_network_session::hosted::platform_dial::is_installed());
+        let grandchild = crate::process::command("/bin/sh", &[])
+            .args([
+                "-c",
+                &format!(
+                    "test -e /proc/self/fd/{HOSTED_PLATFORM_DIAL_FD} && echo HAS_FD; env | grep -c {HOSTED_PLATFORM_DIAL_FD_ENV} || true"
+                ),
+            ])
+            .output()
+            .unwrap();
+        let seen = String::from_utf8(grandchild.stdout).unwrap();
+        assert_eq!(seen.trim(), "0", "the grandchild saw: {seen}");
+    }
+
+    #[test]
+    fn no_child_of_the_daemon_inherits_the_platform_dial_fd_or_its_variable() {
+        use std::os::unix::process::CommandExt as _;
+        if std::env::var_os(PLATFORM_DIAL_CHILD_ENV).is_some() {
+            return;
+        }
+        let (_server, client) =
+            codewire_network_session::hosted::platform_dial::create_control_pair().unwrap();
+        let source = client.as_raw_fd();
+        let mut child = crate::process::command(std::env::current_exe().unwrap(), &[]);
+        child
+            .args([
+                PLATFORM_DIAL_CHILD_TEST,
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PLATFORM_DIAL_CHILD_ENV, "1")
+            .env(
+                HOSTED_PLATFORM_DIAL_FD_ENV,
+                HOSTED_PLATFORM_DIAL_FD.to_string(),
+            );
+        // SAFETY: only dup2 and fcntl between fork and exec.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::dup2(source, HOSTED_PLATFORM_DIAL_FD) == -1
+                    || libc::fcntl(HOSTED_PLATFORM_DIAL_FD, libc::F_SETFD, 0) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().unwrap();
+        drop(client);
+        assert!(
+            output.status.success(),
+            "the platform-dial daemon child failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }

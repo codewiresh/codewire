@@ -157,6 +157,39 @@ guest before the workload starts, by one init container, `hosted-egress-tun`.
   daemon's uid. What a Sandbox can reach is still decided outside the guest,
   by `cw-egress` and the cluster's fence.
 
+### Broker-mode `standard` and `confidential` VM network-namespace isolation (#8581)
+
+In broker-mode hosted Sandbox VMs (`codewire.hosted_broker=1`), guest PID 1
+enforces a hard Linux network-namespace boundary between the guest's
+platform-peer interface (`eth0`) and the workload's network namespace:
+
+- **Platform network namespace (`/run/codewire/netns/platform`):** owned by
+  guest PID 1 and its `network-agent` child, never mounted into or joined by
+  the `runc` workspace container, guest `dockerd`, or any workload process.
+  Holds `eth0` (`192.0.2.6/30`, gateway `192.0.2.5`) bridged over `AF_VSOCK`
+  to the host-side `NetworkWorkerProcess` (`CompiledPolicy::locked_with_platform_peers`).
+  Confidential boots also run Trustee KBS attestation inside this namespace.
+- **Workspace network namespace (`/run/codewire/netns/workspace`):** a distinct
+  fresh `CLONE_NEWNET` joined by the workspace container and guest `dockerd`.
+  Holds only `lo` and `cwegress0` (`192.0.2.2/30`, MTU `65000`, main default
+  route via `192.0.2.1 dev cwegress0`, IPv6 disabled). Neither `eth0`,
+  `192.0.2.6`, routing table `1000`, nor policy-routing rules `1000..=1002`
+  exist in `/run/codewire/netns/workspace`, so neither unprivileged processes
+  binding `192.0.2.6` nor `CAP_NET_ADMIN` workload root can route packets out
+  `eth0` to platform peers (`CODEWIRE_API_ADDR:443`, `CODEWIRE_DERP_ADDR:8443`,
+  `:8087`, `:8089`).
+- **Authenticated daemon platform-dial channel:** guest PID 1 runs a bounded
+  platform-dial relay thread inside `/run/codewire/netns/platform` and passes
+  one `AF_UNIX` `SOCK_SEQPACKET` client descriptor exclusively to
+  `cw __hosted-daemon` via `runc --preserve-fds` (`CODEWIRE_HOSTED_PLATFORM_DIAL_FD`,
+  fd `12`). `cw __hosted-daemon` claims the descriptor before starting its
+  runtime, sets `FD_CLOEXEC`, removes the environment variable, and marks
+  itself undumpable (`PR_SET_DUMPABLE=0`). Platform TCP dials (`cw-egress`,
+  workspace binding, coordinator, Mesh, DERP) and egress lockdown self-check
+  probes return connected descriptors from `/run/codewire/netns/platform` over
+  `SCM_RIGHTS` with zero user-space data-plane proxying. Direct UDP (`:31000`)
+  remains terminated in `pod-runtime` outside the guest VM (#6836).
+
 ## Confidential Key Broker & Measured Init Data
 
 Legacy Kata agent policy and Kata CoCo confidential fallback flags

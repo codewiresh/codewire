@@ -294,13 +294,15 @@ pub(super) fn ssh_listener_fd() -> Option<std::os::fd::RawFd> {
 
 /// runc's `--preserve-fds`: the readiness channel (fd 3), and in a hosted
 /// boot the held gRPC listener (4), log pipe (5), optional root-exec token
-/// pipe (6), and optional SSH Unix listener (7).
+/// pipe (6), optional SSH Unix listener (7), and optional broker-mode
+/// platform-dial control channel (8, #8581).
 pub(super) fn preserved_fds() -> &'static str {
     preserved_fds_for(container_fds())
 }
 
-fn preserved_fds_for(fds: [Option<std::os::fd::RawFd>; 4]) -> &'static str {
+fn preserved_fds_for(fds: [Option<std::os::fd::RawFd>; 5]) -> &'static str {
     match fds.iter().rposition(Option::is_some) {
+        Some(4) => "6",
         Some(3) => "5",
         Some(2) => "4",
         Some(1) => "3",
@@ -311,25 +313,26 @@ fn preserved_fds_for(fds: [Option<std::os::fd::RawFd>; 4]) -> &'static str {
 
 /// The descriptors runc passes after the readiness channel, in order: the
 /// held gRPC listener, the log pipe's write end, the root-exec token pipe,
-/// and the root-only SSH Unix listener.
-pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 4] {
+/// the root-only SSH Unix listener, and the broker-mode platform-dial client.
+pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 5] {
     [
         daemon_listener_fd(),
         workload_log::writer_fd(),
         super::hosted::root_exec_relay::token_pipe_fd(),
         ssh_listener_fd(),
+        super::hosted::platform_dial_relay::client_fd(),
     ]
 }
 
-/// Between fork and exec of runc: places `fds` as descriptors 4..=7,
+/// Between fork and exec of runc: places `fds` as descriptors 4..=8,
 /// inherited, and closes any `None` slot so sparse `--preserve-fds` ranges
 /// never leak an unrelated guest PID 1 descriptor into the container.
-/// Relocates any source descriptor in 4..=7 first so an earlier `dup2` cannot
+/// Relocates any source descriptor in 4..=8 first so an earlier `dup2` cannot
 /// clobber a later source descriptor. Only async-signal-safe syscalls are
 /// used. False on failure.
-pub(super) fn place_container_fds(mut fds: [Option<std::os::fd::RawFd>; 4]) -> bool {
+pub(super) fn place_container_fds(mut fds: [Option<std::os::fd::RawFd>; 5]) -> bool {
     const FIRST_TARGET: libc::c_int = 4;
-    const AFTER_TARGETS: libc::c_int = FIRST_TARGET + 4;
+    const AFTER_TARGETS: libc::c_int = FIRST_TARGET + 5;
     for slot in &mut fds {
         if let Some(fd) = *slot
             && (FIRST_TARGET..AFTER_TARGETS).contains(&fd)
@@ -358,15 +361,17 @@ pub(super) fn place_container_fds(mut fds: [Option<std::os::fd::RawFd>; 4]) -> b
 }
 
 /// Inside the container: the gRPC listener runc passed as descriptor 4, the
-/// log pipe as descriptor 5, the root-exec token pipe as descriptor 6, and
-/// the SSH Unix listener as descriptor 7, each moved to a close-on-exec
-/// descriptor that no process the container init starts inherits, save the
-/// hosted workload.
+/// log pipe as descriptor 5, the root-exec token pipe as descriptor 6, the
+/// SSH Unix listener as descriptor 7, and the platform-dial channel as
+/// descriptor 8, each moved to a close-on-exec descriptor that no process
+/// the container init starts inherits, save the hosted workload.
 static CONTAINER_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_LOG: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_ROOT_EXEC_TOKEN: std::sync::OnceLock<std::os::fd::OwnedFd> =
     std::sync::OnceLock::new();
 static CONTAINER_SSH_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> =
+    std::sync::OnceLock::new();
+static CONTAINER_PLATFORM_DIAL: std::sync::OnceLock<std::os::fd::OwnedFd> =
     std::sync::OnceLock::new();
 
 pub(super) fn claim_container_listener() -> Result<bool> {
@@ -389,11 +394,16 @@ pub(super) fn claim_container_listener() -> Result<bool> {
     {
         let _ = CONTAINER_SSH_LISTENER.set(ssh_listener);
     }
+    if let Some(platform_dial) =
+        claim_inherited(8).context("move the hosted daemon's platform-dial channel")?
+    {
+        let _ = CONTAINER_PLATFORM_DIAL.set(platform_dial);
+    }
     Ok(true)
 }
 
 /// Descriptor `fd`, if runc passed it, moved to a close-on-exec descriptor
-/// above all fixed workload handoff descriptors (9, 10 and 11).
+/// above all fixed workload handoff descriptors (9, 10, 11 and 12).
 fn claim_inherited(fd: std::os::fd::RawFd) -> Result<Option<std::os::fd::OwnedFd>> {
     // SAFETY: F_GETFD on a descriptor number only reads its flags.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
@@ -401,7 +411,7 @@ fn claim_inherited(fd: std::os::fd::RawFd) -> Result<Option<std::os::fd::OwnedFd
     }
     // SAFETY: `fd` is open, and runc passed it to this PID 1 alone.
     let inherited = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-    let moved = rustix::io::fcntl_dupfd_cloexec(&inherited, 12)?;
+    let moved = rustix::io::fcntl_dupfd_cloexec(&inherited, 13)?;
     drop(inherited);
     Ok(Some(moved))
 }
@@ -425,6 +435,10 @@ pub(super) fn container_root_exec_token_fd() -> Option<std::os::fd::RawFd> {
 
 pub(super) fn container_ssh_listener_fd() -> Option<std::os::fd::RawFd> {
     CONTAINER_SSH_LISTENER.get().map(AsRawFd::as_raw_fd)
+}
+
+pub(super) fn container_platform_dial_fd() -> Option<std::os::fd::RawFd> {
+    CONTAINER_PLATFORM_DIAL.get().map(AsRawFd::as_raw_fd)
 }
 
 /// The binds a workspace process could try on `address`: plain, with
@@ -589,14 +603,31 @@ mod tests {
 
     #[test]
     fn preserved_fds_handles_sparse_optional_descriptors() {
-        assert_eq!(preserved_fds_for([None, None, None, None]), "1");
-        assert_eq!(preserved_fds_for([Some(10), None, None, None]), "2");
-        assert_eq!(preserved_fds_for([Some(10), Some(11), None, None]), "3");
-        assert_eq!(preserved_fds_for([Some(10), Some(11), Some(12), None]), "4");
-        assert_eq!(preserved_fds_for([Some(10), Some(11), None, Some(13)]), "5");
+        assert_eq!(preserved_fds_for([None, None, None, None, None]), "1");
+        assert_eq!(preserved_fds_for([Some(10), None, None, None, None]), "2");
         assert_eq!(
-            preserved_fds_for([Some(10), Some(11), Some(12), Some(13)]),
+            preserved_fds_for([Some(10), Some(11), None, None, None]),
+            "3"
+        );
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), Some(12), None, None]),
+            "4"
+        );
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), None, Some(13), None]),
             "5"
+        );
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), Some(12), Some(13), None]),
+            "5"
+        );
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), None, None, Some(14)]),
+            "6"
+        );
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), Some(12), Some(13), Some(14)]),
+            "6"
         );
     }
 
@@ -670,7 +701,7 @@ mod tests {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if !place_container_fds([Some(5), Some(4), None, Some(7)]) {
+                if !place_container_fds([Some(5), Some(4), None, Some(7), None]) {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

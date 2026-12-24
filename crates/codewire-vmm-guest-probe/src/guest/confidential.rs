@@ -34,13 +34,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
-    NETWORK_NAMESPACE_PATH, SEED_DISK_SERIAL, STATE_MOUNT_PATH, SYS_BLOCK_PATH, WORKSPACE_PATH,
-    create_dir, create_state_layout, finish_confidential_hosted_boot, hosted, hosted_oci,
-    image_attach, initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
+    NETWORK_NAMESPACE_PATH, PLATFORM_NETWORK_NAMESPACE_PATH, SEED_DISK_SERIAL, STATE_MOUNT_PATH,
+    SYS_BLOCK_PATH, WORKSPACE_PATH, create_dir, create_state_layout,
+    finish_confidential_hosted_boot, hosted, hosted_oci, image_attach,
+    initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
     mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
-    read_seed_file, record_boot_stage, root_lower_path, spawn_guest_network_agent,
-    start_boot_progress, systemd_init, validate_block_device, wait_for_disk_by_serial,
-    write_durable,
+    read_seed_file, record_boot_stage, root_lower_path, spawn_boot_network, start_boot_progress,
+    systemd_init, validate_block_device, wait_for_disk_by_serial, write_durable,
 };
 use crate::confidential::dm_ioctl::DmControl;
 use crate::confidential::init_data::{
@@ -364,7 +364,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
 
     create_dir(Path::new("/run/codewire"), 0o700)?;
     start_boot_progress(&seed, GuestBootStage::ConfidentialInitVerified)?;
-    let mut network_agent = spawn_guest_network_agent()?;
+    let mut network_agent = spawn_boot_network()?;
     network_agent
         .wait_for_host()
         .context("wait for host network worker before confidential KBS attestation")?;
@@ -378,10 +378,15 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     .context("publish confidential guest resolver configuration")?;
 
     record_boot_stage("confidential-kbs-attesting")?;
+    let kbs_netns = if hosted::broker() {
+        PLATFORM_NETWORK_NAMESPACE_PATH
+    } else {
+        NETWORK_NAMESPACE_PATH
+    };
     let transport = CliKbsTransport::new_in_netns(
         cw_binary,
         init_data.kbs_ca_pem.clone(),
-        PathBuf::from(NETWORK_NAMESPACE_PATH),
+        PathBuf::from(kbs_netns),
     );
     let mut kbs = KbsSession::attest_snp(transport, &init_data, |report_data| {
         fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))

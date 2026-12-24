@@ -155,6 +155,30 @@ pub fn verify() -> Result<(), RoutingError> {
     read_back(&mut socket, &plan)
 }
 
+/// Configure an isolated broker-mode workspace network namespace where `eth0`
+/// resides in a separate platform network namespace (#8581;
+/// `docs/journeys/standard-runtime.md`, `standard-broker-eth0-isolation`):
+/// IPv6 off, `cwegress0` addressed and up, the main table's sole default into
+/// `cwegress0`, no `eth0` link, and no table `1000` routes or policy rules.
+pub fn configure_isolated_workspace() -> Result<(), RoutingError> {
+    disable_ipv6()?;
+    let mut socket = RouteSocket::open(Instant::now() + CONFIGURE_BOUND)?;
+    let tun = isolated_workspace_tun(&mut socket)?;
+    address_and_link_tun(&mut socket, tun)?;
+    main_default_into_tun_index(&mut socket, tun)?;
+    read_back_isolated_workspace(&mut socket, tun)?;
+    ipv6_off()
+}
+
+/// Verify an isolated broker-mode workspace network namespace is still as
+/// [`configure_isolated_workspace`] made it (#8581).
+pub fn verify_isolated_workspace() -> Result<(), RoutingError> {
+    ipv6_off()?;
+    let mut socket = RouteSocket::open(Instant::now() + VERIFY_BOUND)?;
+    let tun = isolated_workspace_tun(&mut socket)?;
+    read_back_isolated_workspace(&mut socket, tun)
+}
+
 fn disable_ipv6() -> Result<(), RoutingError> {
     for path in IPV6_DISABLED {
         match std::fs::write(path, b"1") {
@@ -261,11 +285,41 @@ fn pod_gateway(routes: &[RouteMessage], pod: u32) -> Result<Ipv4Addr, RoutingErr
         ))
 }
 
+fn isolated_workspace_tun(socket: &mut RouteSocket) -> Result<u32, RoutingError> {
+    let links = socket.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
+    let index = |name: &str| {
+        links.iter().find_map(|message| match message {
+            RouteNetlinkMessage::NewLink(link)
+                if link.attributes.iter().any(
+                    |attribute| matches!(attribute, LinkAttribute::IfName(n) if n == name),
+                ) =>
+            {
+                Some(link.header.index)
+            }
+            _ => None,
+        })
+    };
+    if index(HOSTED_POD_INTERFACE).is_some() {
+        return Err(RoutingError::PodInterface(
+            HOSTED_POD_INTERFACE,
+            "present in the isolated workspace namespace",
+        ));
+    }
+    index(HOSTED_TUN_NAME).ok_or(RoutingError::PodInterface(
+        HOSTED_TUN_NAME,
+        "not been created",
+    ))
+}
+
 fn address_and_link(socket: &mut RouteSocket, plan: &Plan) -> Result<(), RoutingError> {
+    address_and_link_tun(socket, plan.tun)
+}
+
+fn address_and_link_tun(socket: &mut RouteSocket, tun: u32) -> Result<(), RoutingError> {
     let mut address = AddressMessage::default();
     address.header.family = AddressFamily::Inet;
     address.header.prefix_len = HOSTED_PREFIX_LEN;
-    address.header.index = plan.tun;
+    address.header.index = tun;
     address.attributes = vec![
         AddressAttribute::Local(IpAddr::V4(HOSTED_GUEST_ADDRESS)),
         AddressAttribute::Address(IpAddr::V4(HOSTED_GUEST_ADDRESS)),
@@ -276,7 +330,7 @@ fn address_and_link(socket: &mut RouteSocket, plan: &Plan) -> Result<(), Routing
         NLM_F_CREATE | NLM_F_REPLACE,
     )?;
     let mut link = LinkMessage::default();
-    link.header.index = plan.tun;
+    link.header.index = tun;
     link.header.flags = LinkFlags::Up;
     link.header.change_mask = LinkFlags::Up;
     link.attributes = vec![LinkAttribute::Mtu(
@@ -353,8 +407,12 @@ fn ensure_rule(
 
 /// The main table's default goes into the TUN, and no other default stays.
 fn main_default_into_tun(socket: &mut RouteSocket, plan: &Plan) -> Result<(), RoutingError> {
+    main_default_into_tun_index(socket, plan.tun)
+}
+
+fn main_default_into_tun_index(socket: &mut RouteSocket, tun: u32) -> Result<(), RoutingError> {
     for route in routes(socket)? {
-        if is_default_in(&route, MAIN_TABLE) && oif(&route) != Some(plan.tun) {
+        if is_default_in(&route, MAIN_TABLE) && oif(&route) != Some(tun) {
             socket.request(
                 "remove the Pod's own default route from the main table",
                 RouteNetlinkMessage::DelRoute(route),
@@ -364,7 +422,7 @@ fn main_default_into_tun(socket: &mut RouteSocket, plan: &Plan) -> Result<(), Ro
     }
     socket.request(
         "make the TUN the default route",
-        RouteNetlinkMessage::NewRoute(default_route(MAIN_TABLE, HOSTED_GATEWAY, plan.tun, false)),
+        RouteNetlinkMessage::NewRoute(default_route(MAIN_TABLE, HOSTED_GATEWAY, tun, false)),
         NLM_F_CREATE | NLM_F_REPLACE,
     )
 }
@@ -373,6 +431,49 @@ fn read_back(socket: &mut RouteSocket, plan: &Plan) -> Result<(), RoutingError> 
     let rules = rules(socket)?;
     let routes = routes(socket)?;
     check(&rules, &routes, plan)
+}
+
+fn read_back_isolated_workspace(socket: &mut RouteSocket, tun: u32) -> Result<(), RoutingError> {
+    let rules = rules(socket)?;
+    let routes = routes(socket)?;
+    check_isolated_workspace(&rules, &routes, tun)
+}
+
+/// An isolated broker-mode workspace namespace must have no rules or routes
+/// targeting the Pod table (`1000`), and its main table must have exactly one
+/// default route into `cwegress0` (#8581).
+fn check_isolated_workspace(
+    rules: &[RuleMessage],
+    routes: &[RouteMessage],
+    tun: u32,
+) -> Result<(), RoutingError> {
+    if rules
+        .iter()
+        .any(|rule| rule_table(rule) == HOSTED_POD_ROUTE_TABLE)
+    {
+        return Err(RoutingError::Readback(
+            "no policy rules into the Pod table in the isolated workspace namespace",
+        ));
+    }
+    if routes
+        .iter()
+        .any(|route| route_table(route) == HOSTED_POD_ROUTE_TABLE)
+    {
+        return Err(RoutingError::Readback(
+            "no Pod-table routes in the isolated workspace namespace",
+        ));
+    }
+    let main: Vec<&RouteMessage> = routes
+        .iter()
+        .filter(|route| is_default_in(route, MAIN_TABLE))
+        .collect();
+    if !matches!(main.as_slice(), [route] if oif(route) == Some(tun) && gateway(route) == Some(HOSTED_GATEWAY))
+    {
+        return Err(RoutingError::Readback(
+            "the main table's one default into the TUN",
+        ));
+    }
+    Ok(())
 }
 
 /// The dumped rules and routes are exactly the routing `plan` describes.

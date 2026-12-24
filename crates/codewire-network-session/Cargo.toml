@@ -23,6 +23,7 @@ zeroize = { workspace = true }
 netlink-packet-core = { workspace = true, optional = true }
 netlink-packet-route = { workspace = true, optional = true }
 netlink-sys = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["net"] }
 
 [features]
 # A hosted Sandbox's egress loop and its connector to cw-egress (#4000): off
