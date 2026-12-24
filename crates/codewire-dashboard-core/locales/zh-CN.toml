@@ -60,6 +60,7 @@
 "nav.docs" = "文档"
 "nav.pricing" = "定价"
 "nav.clusters" = "集群"
+"nav.fleet" = "集群与健康"
 "nav.accounts" = "账号"
 "nav.organizations" = "组织"
 "nav.rate_limits" = "速率限制"

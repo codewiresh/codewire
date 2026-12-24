@@ -41,6 +41,7 @@ pub(super) mod account_list;
 #[cfg(test)]
 mod billing_tests;
 pub(super) mod feedback;
+pub(super) mod fleet;
 pub(crate) mod notices;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;

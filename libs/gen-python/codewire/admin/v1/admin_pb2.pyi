@@ -624,17 +624,23 @@ class GetClusterCapacityRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class GetClusterCapacityResponse(_message.Message):
-    __slots__ = ("nodes", "unplaced_sandboxes", "prometheus_configured")
+    __slots__ = ("nodes", "unplaced_sandboxes", "prometheus_configured", "hibernated_sandboxes", "stopped_sandboxes", "subsystems")
     NODES_FIELD_NUMBER: _ClassVar[int]
     UNPLACED_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
     PROMETHEUS_CONFIGURED_FIELD_NUMBER: _ClassVar[int]
+    HIBERNATED_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    STOPPED_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    SUBSYSTEMS_FIELD_NUMBER: _ClassVar[int]
     nodes: _containers.RepeatedCompositeFieldContainer[NodeCapacity]
     unplaced_sandboxes: int
     prometheus_configured: bool
-    def __init__(self, nodes: _Optional[_Iterable[_Union[NodeCapacity, _Mapping]]] = ..., unplaced_sandboxes: _Optional[int] = ..., prometheus_configured: bool = ...) -> None: ...
+    hibernated_sandboxes: int
+    stopped_sandboxes: int
+    subsystems: FleetSubsystemHealth
+    def __init__(self, nodes: _Optional[_Iterable[_Union[NodeCapacity, _Mapping]]] = ..., unplaced_sandboxes: _Optional[int] = ..., prometheus_configured: bool = ..., hibernated_sandboxes: _Optional[int] = ..., stopped_sandboxes: _Optional[int] = ..., subsystems: _Optional[_Union[FleetSubsystemHealth, _Mapping]] = ...) -> None: ...
 
 class NodeCapacity(_message.Message):
-    __slots__ = ("name", "schedulable", "allocatable_cpu_millicores", "allocatable_memory_bytes", "allocatable_pods", "reserved", "used", "sandboxes", "idle_warm_members", "fits")
+    __slots__ = ("name", "schedulable", "allocatable_cpu_millicores", "allocatable_memory_bytes", "allocatable_pods", "reserved", "used", "sandboxes", "idle_warm_members", "fits", "telemetry", "capabilities")
     NAME_FIELD_NUMBER: _ClassVar[int]
     SCHEDULABLE_FIELD_NUMBER: _ClassVar[int]
     ALLOCATABLE_CPU_MILLICORES_FIELD_NUMBER: _ClassVar[int]
@@ -645,6 +651,8 @@ class NodeCapacity(_message.Message):
     SANDBOXES_FIELD_NUMBER: _ClassVar[int]
     IDLE_WARM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
     FITS_FIELD_NUMBER: _ClassVar[int]
+    TELEMETRY_FIELD_NUMBER: _ClassVar[int]
+    CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
     name: str
     schedulable: bool
     allocatable_cpu_millicores: int
@@ -655,7 +663,51 @@ class NodeCapacity(_message.Message):
     sandboxes: int
     idle_warm_members: int
     fits: _containers.RepeatedCompositeFieldContainer[ShapeFit]
-    def __init__(self, name: _Optional[str] = ..., schedulable: bool = ..., allocatable_cpu_millicores: _Optional[int] = ..., allocatable_memory_bytes: _Optional[int] = ..., allocatable_pods: _Optional[int] = ..., reserved: _Optional[_Union[NodeReservedCapacity, _Mapping]] = ..., used: _Optional[_Union[NodeUsedCapacity, _Mapping]] = ..., sandboxes: _Optional[int] = ..., idle_warm_members: _Optional[int] = ..., fits: _Optional[_Iterable[_Union[ShapeFit, _Mapping]]] = ...) -> None: ...
+    telemetry: NodeHealthTelemetry
+    capabilities: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, name: _Optional[str] = ..., schedulable: bool = ..., allocatable_cpu_millicores: _Optional[int] = ..., allocatable_memory_bytes: _Optional[int] = ..., allocatable_pods: _Optional[int] = ..., reserved: _Optional[_Union[NodeReservedCapacity, _Mapping]] = ..., used: _Optional[_Union[NodeUsedCapacity, _Mapping]] = ..., sandboxes: _Optional[int] = ..., idle_warm_members: _Optional[int] = ..., fits: _Optional[_Iterable[_Union[ShapeFit, _Mapping]]] = ..., telemetry: _Optional[_Union[NodeHealthTelemetry, _Mapping]] = ..., capabilities: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class NodeHealthTelemetry(_message.Message):
+    __slots__ = ("psi_cpu_waiting_pct", "psi_memory_waiting_pct", "psi_io_waiting_pct", "nvme_disk_used_pct", "nvme_io_mbps", "nvme_queue_depth", "nvme_wear_pct")
+    PSI_CPU_WAITING_PCT_FIELD_NUMBER: _ClassVar[int]
+    PSI_MEMORY_WAITING_PCT_FIELD_NUMBER: _ClassVar[int]
+    PSI_IO_WAITING_PCT_FIELD_NUMBER: _ClassVar[int]
+    NVME_DISK_USED_PCT_FIELD_NUMBER: _ClassVar[int]
+    NVME_IO_MBPS_FIELD_NUMBER: _ClassVar[int]
+    NVME_QUEUE_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    NVME_WEAR_PCT_FIELD_NUMBER: _ClassVar[int]
+    psi_cpu_waiting_pct: float
+    psi_memory_waiting_pct: float
+    psi_io_waiting_pct: float
+    nvme_disk_used_pct: float
+    nvme_io_mbps: float
+    nvme_queue_depth: float
+    nvme_wear_pct: float
+    def __init__(self, psi_cpu_waiting_pct: _Optional[float] = ..., psi_memory_waiting_pct: _Optional[float] = ..., psi_io_waiting_pct: _Optional[float] = ..., nvme_disk_used_pct: _Optional[float] = ..., nvme_io_mbps: _Optional[float] = ..., nvme_queue_depth: _Optional[float] = ..., nvme_wear_pct: _Optional[float] = ...) -> None: ...
+
+class FleetSubsystemHealth(_message.Message):
+    __slots__ = ("warm_pool_hit_rate_pct", "warm_pool_controller_ready", "networkpolicy_canary_ready", "networkpolicy_canary_desired", "networkpolicy_canary_age_seconds", "sandbox_floor_canary_ready", "sandbox_floor_canary_total", "cilium_drops_per_second", "cilium_bpf_map_pressure_pct", "tap_ebpf_drops_5m")
+    WARM_POOL_HIT_RATE_PCT_FIELD_NUMBER: _ClassVar[int]
+    WARM_POOL_CONTROLLER_READY_FIELD_NUMBER: _ClassVar[int]
+    NETWORKPOLICY_CANARY_READY_FIELD_NUMBER: _ClassVar[int]
+    NETWORKPOLICY_CANARY_DESIRED_FIELD_NUMBER: _ClassVar[int]
+    NETWORKPOLICY_CANARY_AGE_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    SANDBOX_FLOOR_CANARY_READY_FIELD_NUMBER: _ClassVar[int]
+    SANDBOX_FLOOR_CANARY_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    CILIUM_DROPS_PER_SECOND_FIELD_NUMBER: _ClassVar[int]
+    CILIUM_BPF_MAP_PRESSURE_PCT_FIELD_NUMBER: _ClassVar[int]
+    TAP_EBPF_DROPS_5M_FIELD_NUMBER: _ClassVar[int]
+    warm_pool_hit_rate_pct: float
+    warm_pool_controller_ready: bool
+    networkpolicy_canary_ready: int
+    networkpolicy_canary_desired: int
+    networkpolicy_canary_age_seconds: int
+    sandbox_floor_canary_ready: int
+    sandbox_floor_canary_total: int
+    cilium_drops_per_second: float
+    cilium_bpf_map_pressure_pct: float
+    tap_ebpf_drops_5m: float
+    def __init__(self, warm_pool_hit_rate_pct: _Optional[float] = ..., warm_pool_controller_ready: bool = ..., networkpolicy_canary_ready: _Optional[int] = ..., networkpolicy_canary_desired: _Optional[int] = ..., networkpolicy_canary_age_seconds: _Optional[int] = ..., sandbox_floor_canary_ready: _Optional[int] = ..., sandbox_floor_canary_total: _Optional[int] = ..., cilium_drops_per_second: _Optional[float] = ..., cilium_bpf_map_pressure_pct: _Optional[float] = ..., tap_ebpf_drops_5m: _Optional[float] = ...) -> None: ...
 
 class NodeReservedCapacity(_message.Message):
     __slots__ = ("cpu_millicores", "memory_bytes", "pods", "read_at")

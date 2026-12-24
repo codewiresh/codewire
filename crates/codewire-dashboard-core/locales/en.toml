@@ -60,6 +60,7 @@
 "nav.docs" = "Docs"
 "nav.pricing" = "Pricing"
 "nav.clusters" = "Clusters"
+"nav.fleet" = "Fleet & health"
 "nav.accounts" = "Accounts"
 "nav.organizations" = "Organizations"
 "nav.rate_limits" = "Rate limits"

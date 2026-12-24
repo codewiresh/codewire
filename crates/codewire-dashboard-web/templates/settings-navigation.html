@@ -33,6 +33,7 @@
   <h3 id="settings-admin-title" class="cw-section-label">{{ view.i18n.t("common.admin") }}</h3>
   <ul aria-labelledby="settings-admin-title">
     <li><a class="cw-nav-link" href="/admin/"{% if settings_scope == "admin" && settings_section == "overview" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.overview") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/fleet/"{% if settings_scope == "admin" && settings_section == "fleet" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.fleet") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/accounts/"{% if settings_scope == "admin" && settings_section == "accounts" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.accounts") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/organizations/"{% if settings_scope == "admin" && settings_section == "organizations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.organizations") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/rate-limits/"{% if settings_scope == "admin" && settings_section == "rate-limits" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.rate_limits") }}</a></li>

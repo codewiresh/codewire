@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>Fleet &amp; Node Health · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/billing-admin-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/admin-fleet-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="admin">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = "admin" %}{% let crumb_page = "fleet" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
+        <div class="cw-context-layout">
+          {% let admin_section = "fleet" %}{% include "admin-nav.html" %}
+          <div class="cw-context-main cw-context-main--wide cw-admin-stack">
+            <header class="cw-fleet-header">
+              <div class="cw-fleet-header-copy">
+                <div class="cw-fleet-title-row">
+                  <h1 class="cw-page-title">Fleet &amp; Node Health</h1>
+                  <span class="cw-status cw-status--pill" data-tone="{{ fleet.overall_tone }}">{{ fleet.overall_status }}</span>
+                </div>
+                <p class="cw-fleet-subtitle">Live VM density, node saturation, storage wear, pressure stalls, and control-plane canaries across {{ fleet.ready_nodes }} of {{ fleet.total_nodes }} runtime nodes.</p>
+              </div>
+              <div class="cw-fleet-header-actions">
+                <span class="cw-fleet-freshness">{{ fleet.freshness }}</span>
+                {% if let Some(url) = fleet.grafana_url.as_deref() %}
+                <a class="cw-button cw-button--outline cw-button--small" href="{{ url }}" target="_blank" rel="noopener noreferrer">Open Grafana</a>
+                {% endif %}
+                <a class="cw-button cw-button--outline cw-button--small" href="/admin/fleet/">Refresh</a>
+              </div>
+            </header>
+
+            {% if !fleet.attention_items.is_empty() %}
+            <div class="cw-alert cw-alert--warning" role="status">
+              <div>
+                <strong>Attention required</strong>
+                <ul class="cw-fleet-attention-list">
+                  {% for item in fleet.attention_items %}
+                  <li>{{ item }}</li>
+                  {% endfor %}
+                </ul>
+              </div>
+            </div>
+            {% endif %}
+
+            <section class="cw-fleet-kpi-grid" aria-label="Fleet capacity summary">
+              <article class="cw-fleet-kpi">
+                <span class="cw-fleet-kpi-label">Running VMs</span>
+                <strong class="cw-fleet-kpi-value">{{ fleet.total_running_vms }}</strong>
+                <p class="cw-fleet-kpi-meta">{{ fleet.ready_nodes }}/{{ fleet.total_nodes }} nodes schedulable</p>
+              </article>
+              <article class="cw-fleet-kpi">
+                <span class="cw-fleet-kpi-label">Hibernated VMs</span>
+                <strong class="cw-fleet-kpi-value">{% if let Some(h) = fleet.total_hibernated_vms %}{{ h }}{% else %}—{% endif %}</strong>
+                <p class="cw-fleet-kpi-meta">Ready for instant resume</p>
+              </article>
+              <article class="cw-fleet-kpi">
+                <span class="cw-fleet-kpi-label">Warm Pool</span>
+                <strong class="cw-fleet-kpi-value">{{ fleet.total_warm_ready }}</strong>
+                <p class="cw-fleet-kpi-meta">Idle standby slots ready</p>
+              </article>
+              <article class="cw-fleet-kpi">
+                <span class="cw-fleet-kpi-label">Fleet CPU</span>
+                <strong class="cw-fleet-kpi-value">{{ fleet.fleet_cpu_used_label }}</strong>
+                {% if let Some(pct) = fleet.fleet_cpu_used_pct %}
+                <progress class="cw-fleet-meter" value="{{ pct }}" max="100" data-tone="{{ fleet.fleet_cpu_tone }}" aria-label="Fleet CPU usage {{ pct }} percent"></progress>
+                {% endif %}
+                <p class="cw-fleet-kpi-meta">{{ fleet.fleet_cpu_overcommit }}</p>
+              </article>
+              <article class="cw-fleet-kpi">
+                <span class="cw-fleet-kpi-label">Fleet Memory</span>
+                <strong class="cw-fleet-kpi-value">{{ fleet.fleet_ram_used_label }}</strong>
+                {% if let Some(pct) = fleet.fleet_ram_used_pct %}
+                <progress class="cw-fleet-meter" value="{{ pct }}" max="100" data-tone="{{ fleet.fleet_ram_tone }}" aria-label="Fleet memory usage {{ pct }} percent"></progress>
+                {% endif %}
+                <p class="cw-fleet-kpi-meta">{{ fleet.fleet_ram_overcommit }}</p>
+              </article>
+            </section>
+
+            <section class="cw-fleet-subsystems" aria-label="Subsystem health">
+              {% for sub in fleet.subsystems %}
+              <article class="cw-fleet-subsystem" data-tone="{{ sub.tone }}">
+                <div class="cw-fleet-subsystem-head">
+                  <h2>{{ sub.title }}</h2>
+                  <span class="cw-status cw-status--pill" data-tone="{{ sub.tone }}">{{ sub.status }}</span>
+                </div>
+                <dl class="cw-fleet-facts">
+                  {% for fact in sub.facts %}
+                  <div class="cw-fleet-fact">
+                    <dt>{{ fact.0 }}</dt>
+                    <dd>{{ fact.1 }}</dd>
+                  </div>
+                  {% endfor %}
+                </dl>
+              </article>
+              {% endfor %}
+            </section>
+
+            <section class="cw-admin-section" aria-labelledby="fleet-nodes-heading">
+              <div class="cw-fleet-section-head">
+                <h2 id="fleet-nodes-heading">Runtime Nodes</h2>
+                <p class="cw-fleet-section-meta">Headroom: {{ fleet.headroom_summary }}</p>
+              </div>
+              {% if fleet.nodes.is_empty() %}
+              <div class="cw-empty">
+                <h3 class="cw-empty-title">No runtime nodes registered</h3>
+                <p class="cw-empty-copy">Kubernetes returned zero schedulable sandbox runtime nodes for this cluster.</p>
+              </div>
+              {% else %}
+              <div class="cw-table-shell">
+                <div class="cw-table-wrap">
+                  <table class="cw-table cw-fleet-node-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Node</th>
+                        <th scope="col">VMs (R/H/W)</th>
+                        <th scope="col">CPU</th>
+                        <th scope="col">RAM</th>
+                        <th scope="col">NVMe</th>
+                        <th scope="col">PSI &amp; Fit</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for node in fleet.nodes %}
+                      <tr class="cw-fleet-node-row" data-state="{{ node.row_state }}">
+                        <th scope="row">
+                          <div class="cw-fleet-node-cell">
+                            <div class="cw-fleet-node-name-row">
+                              <span class="cw-fleet-node-name">{{ node.name }}</span>
+                              <span class="cw-status" data-tone="{{ node.status_tone }}">{{ node.status_label }}</span>
+                            </div>
+                            <div class="cw-fleet-node-tags">
+                              {% for tag in node.tags %}
+                              <span class="cw-badge">{{ tag }}</span>
+                              {% endfor %}
+                            </div>
+                          </div>
+                        </th>
+                        <td>
+                          <div class="cw-fleet-metric-cell">
+                            <div class="cw-fleet-vm-trio">
+                              <span class="cw-fleet-tone" data-tone="success">{{ node.running_vms }}</span>
+                              <span class="cw-fleet-tone" data-tone="muted">/</span>
+                              <span class="cw-fleet-tone" data-tone="info">{{ node.hibernated_vms }}</span>
+                              <span class="cw-fleet-tone" data-tone="muted">/</span>
+                              <span>{{ node.warm_vms }}</span>
+                            </div>
+                            <span class="cw-fleet-metric-sub">{{ node.vm_cap_label }}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div class="cw-fleet-metric-cell">
+                            <div class="cw-fleet-metric-primary">
+                              <span class="cw-fleet-tone" data-tone="{{ node.cpu_tone }}">{{ node.cpu_pct_label }}</span>
+                            </div>
+                            {% if let Some(pct) = node.cpu_pct %}
+                            <progress class="cw-fleet-meter" value="{{ pct }}" max="100" data-tone="{{ node.cpu_tone }}" aria-label="{{ node.name }} CPU {{ pct }} percent"></progress>
+                            {% endif %}
+                            <span class="cw-fleet-metric-sub">{{ node.cpu_detail }}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div class="cw-fleet-metric-cell">
+                            <div class="cw-fleet-metric-primary">
+                              <span class="cw-fleet-tone" data-tone="{{ node.ram_tone }}">{{ node.ram_pct_label }}</span>
+                            </div>
+                            {% if let Some(pct) = node.ram_pct %}
+                            <progress class="cw-fleet-meter" value="{{ pct }}" max="100" data-tone="{{ node.ram_tone }}" aria-label="{{ node.name }} memory {{ pct }} percent"></progress>
+                            {% endif %}
+                            <span class="cw-fleet-metric-sub">{{ node.ram_detail }}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div class="cw-fleet-metric-cell">
+                            <span class="cw-fleet-tone" data-tone="{{ node.nvme_tone }}">{{ node.nvme_primary }}</span>
+                            <span class="cw-fleet-metric-sub">{{ node.nvme_detail }}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div class="cw-fleet-metric-cell">
+                            <div class="cw-fleet-psi-row">
+                              <span class="cw-fleet-tone" data-tone="{{ node.psi_cpu_tone }}">{{ node.psi_cpu }}</span>
+                              <span class="cw-fleet-tone" data-tone="muted">·</span>
+                              <span class="cw-fleet-tone" data-tone="{{ node.psi_mem_tone }}">{{ node.psi_mem }}</span>
+                              <span class="cw-fleet-tone" data-tone="muted">·</span>
+                              <span class="cw-fleet-tone" data-tone="{{ node.psi_io_tone }}">{{ node.psi_io }}</span>
+                            </div>
+                            <span class="cw-fleet-metric-sub">{{ node.headroom_primary }} · {{ node.headroom_detail }}</span>
+                          </div>
+                        </td>
+                      </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              {% endif %}
+            </section>
+
+            <footer class="cw-fleet-provenance">
+              <span>Sources: Orchestration API · Kubernetes · Prometheus · cw-metal-worker telemetry</span>
+              <div class="cw-fleet-provenance-links">
+                <a href="/admin/">Admin Overview</a>
+                <a href="/admin/organizations/">Organizations</a>
+              </div>
+            </footer>
+          </div>
+        </div>
+      </div></main>
+    </div>
+  </body>
+</html>

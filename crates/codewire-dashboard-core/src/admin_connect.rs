@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod billing_catalog;
+pub mod fleet;
 pub mod pricing;
 pub mod rate_limits;
 

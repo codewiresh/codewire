@@ -274,6 +274,8 @@ fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/admin", get(slash_redirect))
         .route("/admin/", get(admin::overview))
+        .route("/admin/fleet", get(slash_redirect))
+        .route("/admin/fleet/", get(admin::fleet::page))
         .route("/admin/accounts", get(slash_redirect))
         .route("/admin/accounts/", get(admin::account_list::list))
         .route(

@@ -1,0 +1,371 @@
+/* Admin Fleet & Node Health dashboard (/admin/fleet/).
+   Tokens only; every color, radius, border, font and spacing value comes from
+   styles.css. Primitives (.cw-context-layout, .cw-badge, .cw-status,
+   .cw-table-shell, .cw-alert) own their own visuals. */
+
+.cw-fleet-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-4);
+}
+
+.cw-fleet-header-copy {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cw-fleet-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.cw-fleet-subtitle {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+}
+
+.cw-fleet-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
+.cw-fleet-freshness {
+  color: var(--fg-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Attention banner list when any degraded condition is active. */
+.cw-fleet-attention-list {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-1-5) 0 0;
+  padding-inline-start: var(--space-4);
+}
+
+.cw-fleet-attention-list li {
+  font-size: var(--text-small);
+}
+
+/* Row 1: Five fleet-wide KPI cards. */
+.cw-fleet-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.cw-fleet-kpi {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1-5);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.cw-fleet-kpi-label {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+}
+
+.cw-fleet-kpi-value {
+  margin: 0;
+  color: var(--fg-heading);
+  font-family: var(--font-mono);
+  font-size: var(--text-page);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-tight);
+}
+
+.cw-fleet-kpi-meta {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Semantic inline progress meters for CPU, RAM, disk, and pool utilization. */
+.cw-fleet-meter {
+  display: block;
+  width: 100%;
+  height: var(--meter-inline-height);
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  appearance: none;
+}
+
+.cw-fleet-meter::-webkit-progress-bar {
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+.cw-fleet-meter::-webkit-progress-value {
+  border-radius: var(--radius-pill);
+  background: var(--fg-primary);
+}
+
+.cw-fleet-meter::-moz-progress-bar {
+  border-radius: var(--radius-pill);
+  background: var(--fg-primary);
+}
+
+.cw-fleet-meter[data-tone="success"]::-webkit-progress-value { background: var(--success); }
+.cw-fleet-meter[data-tone="success"]::-moz-progress-bar { background: var(--success); }
+.cw-fleet-meter[data-tone="warning"]::-webkit-progress-value { background: var(--warning); }
+.cw-fleet-meter[data-tone="warning"]::-moz-progress-bar { background: var(--warning); }
+.cw-fleet-meter[data-tone="danger"]::-webkit-progress-value { background: var(--destructive); }
+.cw-fleet-meter[data-tone="danger"]::-moz-progress-bar { background: var(--destructive); }
+.cw-fleet-meter[data-tone="info"]::-webkit-progress-value { background: var(--info); }
+.cw-fleet-meter[data-tone="info"]::-moz-progress-bar { background: var(--info); }
+
+/* Row 2: Two-by-two subsystem health cards (Warm Pool, Canaries, Cilium & Egress, Scheduling). */
+.cw-fleet-subsystems {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.cw-fleet-subsystem {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+.cw-fleet-subsystem[data-tone="warning"] {
+  border-color: var(--warning-border);
+}
+
+.cw-fleet-subsystem[data-tone="danger"] {
+  border-color: var(--destructive-border);
+}
+
+.cw-fleet-subsystem-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cw-fleet-subsystem-head h2 {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+}
+
+.cw-fleet-facts {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+}
+
+.cw-fleet-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-small);
+}
+
+.cw-fleet-fact dt {
+  color: var(--fg-tertiary);
+}
+
+.cw-fleet-fact dd {
+  margin: 0;
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+/* Row 3: Per-node health & VM density table. */
+.cw-fleet-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+
+.cw-fleet-section-head h2 {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+}
+
+.cw-fleet-section-meta {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+}
+
+.cw-fleet-node-table {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.cw-fleet-node-table th,
+.cw-fleet-node-table td {
+  padding: var(--space-2) var(--space-3);
+}
+
+.cw-fleet-node-cell {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cw-fleet-node-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cw-fleet-node-name {
+  color: var(--fg-heading);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.cw-fleet-node-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.cw-fleet-metric-cell {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cw-fleet-metric-primary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--fg-heading);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.cw-fleet-metric-sub {
+  color: var(--fg-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.cw-fleet-vm-trio {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.cw-fleet-psi-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1-5);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  white-space: nowrap;
+}
+
+.cw-fleet-tone[data-tone="success"] { color: var(--success); }
+.cw-fleet-tone[data-tone="warning"] { color: var(--warning); font-weight: var(--weight-semibold); }
+.cw-fleet-tone[data-tone="danger"] { color: var(--destructive); font-weight: var(--weight-semibold); }
+.cw-fleet-tone[data-tone="info"] { color: var(--info); }
+.cw-fleet-tone[data-tone="muted"] { color: var(--fg-tertiary); }
+
+.cw-fleet-node-row[data-state="degraded"] {
+  background: var(--warning-muted);
+}
+
+.cw-fleet-node-row[data-state="critical"] {
+  background: var(--destructive-muted);
+}
+
+.cw-fleet-provenance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding-top: var(--space-2);
+  border-top: var(--border-width) solid var(--border-subtle);
+  color: var(--fg-tertiary);
+  font-size: var(--text-micro);
+}
+
+.cw-fleet-provenance-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.cw-fleet-provenance-links a {
+  color: var(--fg-secondary);
+  text-decoration: underline;
+  text-decoration-color: var(--border-hover);
+  text-underline-offset: var(--space-0-5);
+}
+
+.cw-fleet-provenance-links a:hover {
+  color: var(--fg-heading);
+}
+
+@media (max-width: 64rem) {
+  .cw-fleet-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .cw-fleet-subsystems {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 48rem) {
+  .cw-fleet-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cw-fleet-subsystems {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cw-fleet-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

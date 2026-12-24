@@ -1787,6 +1787,7 @@ if [ "$event_selected" = false ]; then
     case "$path" in
       apps/dashboard/e2e/ssr-dashboard.account-dialogs.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.account-home.ssr.ts|\
+      apps/dashboard/e2e/ssr-dashboard.admin-fleet.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.admin-pricing.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.admin-rate-limits.ssr.ts|\
       apps/dashboard/e2e/ssr-dashboard.admin-tables.ssr.ts|\

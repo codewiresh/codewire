@@ -759,6 +759,13 @@ message GetClusterCapacityResponse {
   int64 unplaced_sandboxes = 2;
   // Whether this deployment names a Prometheus at all.
   bool prometheus_configured = 3;
+  // Hibernated sandboxes stored in the orchestration database, ready to resume.
+  optional int64 hibernated_sandboxes = 4;
+  // Non-hibernated stopped sandboxes stored in the orchestration database.
+  optional int64 stopped_sandboxes = 5;
+  // Cluster-wide subsystem health (warm pool, canaries, Cilium/egress), absent
+  // when Prometheus is unconfigured or unreachable.
+  FleetSubsystemHealth subsystems = 6;
 }
 
 message NodeCapacity {
@@ -776,6 +783,33 @@ message NodeCapacity {
   // Warm pool members no sandbox has claimed yet.
   int64 idle_warm_members = 9;
   repeated ShapeFit fits = 10;
+  // Host-level PSI and NVMe storage telemetry from Prometheus, absent when not read.
+  NodeHealthTelemetry telemetry = 11;
+  // Runtime capability tags derived from node labels (e.g. metal-v2, SEV-SNP, UFFD).
+  repeated string capabilities = 12;
+}
+
+message NodeHealthTelemetry {
+  optional double psi_cpu_waiting_pct = 1;
+  optional double psi_memory_waiting_pct = 2;
+  optional double psi_io_waiting_pct = 3;
+  optional double nvme_disk_used_pct = 4;
+  optional double nvme_io_mbps = 5;
+  optional double nvme_queue_depth = 6;
+  optional double nvme_wear_pct = 7;
+}
+
+message FleetSubsystemHealth {
+  optional double warm_pool_hit_rate_pct = 1;
+  optional bool warm_pool_controller_ready = 2;
+  optional int64 networkpolicy_canary_ready = 3;
+  optional int64 networkpolicy_canary_desired = 4;
+  optional int64 networkpolicy_canary_age_seconds = 5;
+  optional int64 sandbox_floor_canary_ready = 6;
+  optional int64 sandbox_floor_canary_total = 7;
+  optional double cilium_drops_per_second = 8;
+  optional double cilium_bpf_map_pressure_pct = 9;
+  optional double tap_ebpf_drops_5m = 10;
 }
 
 message NodeReservedCapacity {

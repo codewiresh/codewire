@@ -1326,11 +1326,47 @@ fn proto_cluster_capacity(
                         ..Default::default()
                     })
                     .collect(),
+                telemetry: node
+                    .telemetry
+                    .map(
+                        |t| codewire_admin_proto::codewire::admin::v1::NodeHealthTelemetry {
+                            psi_cpu_waiting_pct: t.psi_cpu_waiting_pct,
+                            psi_memory_waiting_pct: t.psi_memory_waiting_pct,
+                            psi_io_waiting_pct: t.psi_io_waiting_pct,
+                            nvme_disk_used_pct: t.nvme_disk_used_pct,
+                            nvme_io_mbps: t.nvme_io_mbps,
+                            nvme_queue_depth: t.nvme_queue_depth,
+                            nvme_wear_pct: t.nvme_wear_pct,
+                            ..Default::default()
+                        },
+                    )
+                    .into(),
+                capabilities: node.capabilities,
                 ..Default::default()
             })
             .collect(),
         unplaced_sandboxes: capacity.unplaced_sandboxes,
         prometheus_configured: capacity.prometheus_configured,
+        hibernated_sandboxes: capacity.hibernated_sandboxes,
+        stopped_sandboxes: capacity.stopped_sandboxes,
+        subsystems: capacity
+            .subsystems
+            .map(
+                |s| codewire_admin_proto::codewire::admin::v1::FleetSubsystemHealth {
+                    warm_pool_hit_rate_pct: s.warm_pool_hit_rate_pct,
+                    warm_pool_controller_ready: s.warm_pool_controller_ready,
+                    networkpolicy_canary_ready: s.networkpolicy_canary_ready,
+                    networkpolicy_canary_desired: s.networkpolicy_canary_desired,
+                    networkpolicy_canary_age_seconds: s.networkpolicy_canary_age_seconds,
+                    sandbox_floor_canary_ready: s.sandbox_floor_canary_ready,
+                    sandbox_floor_canary_total: s.sandbox_floor_canary_total,
+                    cilium_drops_per_second: s.cilium_drops_per_second,
+                    cilium_bpf_map_pressure_pct: s.cilium_bpf_map_pressure_pct,
+                    tap_ebpf_drops_5m: s.tap_ebpf_drops_5m,
+                    ..Default::default()
+                },
+            )
+            .into(),
         ..Default::default()
     }
 }

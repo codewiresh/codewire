@@ -7,6 +7,7 @@ use crate::admin_connect::FeedbackFilter;
 use crate::admin_connect::FeedbackRow;
 use crate::admin_connect::FeedbackSenderView;
 use crate::admin_connect::QuotaView;
+use crate::admin_connect::fleet::FleetHealthView;
 use crate::admin_connect::pricing::PricingPageView;
 use crate::admin_connect::rate_limits::RateLimitsPageView;
 use crate::admin_organization_deletion::AdminOrganizationDeletionView;
@@ -24,6 +25,13 @@ use askama::Template;
 pub(crate) struct AdminOverviewTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) stats: &'a AdminStatsView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-fleet.html")]
+pub(crate) struct AdminFleetTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) fleet: &'a FleetHealthView,
 }
 
 #[derive(Clone, Debug, Default)]

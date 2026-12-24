@@ -5,6 +5,7 @@
 export const designFixtureSpecs = [
   "ssr-dashboard.account-dialogs.ssr.ts",
   "ssr-dashboard.account-home.ssr.ts",
+  "ssr-dashboard.admin-fleet.ssr.ts",
   "ssr-dashboard.admin-pricing.ssr.ts",
   "ssr-dashboard.admin-rate-limits.ssr.ts",
   "ssr-dashboard.admin-tables.ssr.ts",

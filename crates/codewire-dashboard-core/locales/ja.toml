@@ -61,6 +61,7 @@
 "nav.docs" = "ドキュメント"
 "nav.pricing" = "料金"
 "nav.clusters" = "クラスター"
+"nav.fleet" = "フリートと健全性"
 "nav.accounts" = "アカウント"
 "nav.organizations" = "組織"
 "nav.rate_limits" = "レート制限"

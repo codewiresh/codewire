@@ -45,6 +45,7 @@ pub(crate) const SECRET_MANAGEMENT_STYLE_PATH: &str =
 pub(crate) const ENVIRONMENTS_STYLE_PATH: &str = "/assets/codewire/routes/environments-v3.css";
 pub(crate) const TERMINAL_STYLE_PATH: &str = "/assets/codewire/routes/terminal-v8.css";
 pub(crate) const BILLING_ADMIN_STYLE_PATH: &str = "/assets/codewire/routes/billing-admin-v1.css";
+pub(crate) const ADMIN_FLEET_STYLE_PATH: &str = "/assets/codewire/routes/admin-fleet-v1.css";
 pub(crate) const OVERVIEW_STYLE_PATH: &str = "/assets/codewire/routes/overview-v1.css";
 pub(crate) const UPDATES_STYLE_PATH: &str = "/assets/codewire/routes/updates-v1.css";
 pub(crate) const XTERM_STYLE_PATH: &str = "/assets/codewire/xterm-6.0.0.css";
@@ -161,6 +162,8 @@ const ENVIRONMENTS_STYLES: &str =
 const TERMINAL_STYLES: &str = include_str!("../../../packages/codewire-design/routes/terminal.css");
 const BILLING_ADMIN_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/billing-admin.css");
+const ADMIN_FLEET_STYLES: &str =
+    include_str!("../../../packages/codewire-design/routes/admin-fleet.css");
 const OVERVIEW_STYLES: &str = include_str!("../../../packages/codewire-design/routes/overview.css");
 const UPDATES_STYLES: &str = include_str!("../../../packages/codewire-design/routes/updates.css");
 const XTERM_STYLES: &str = include_str!("../assets/xterm/xterm-6.0.0.css");
@@ -333,6 +336,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         CSS,
         BILLING_ADMIN_STYLES.as_bytes(),
     ),
+    (ADMIN_FLEET_STYLE_PATH, CSS, ADMIN_FLEET_STYLES.as_bytes()),
     (OVERVIEW_STYLE_PATH, CSS, OVERVIEW_STYLES.as_bytes()),
     (UPDATES_STYLE_PATH, CSS, UPDATES_STYLES.as_bytes()),
     (XTERM_STYLE_PATH, CSS, XTERM_STYLES.as_bytes()),
