@@ -73,14 +73,12 @@ impl ReceivingVm {
                 guest_abi,
             )
             .await?;
-            hosted::send_hosted_target(
+            hosted::send_restore_settings_target(
                 &hybrid,
                 &self.prepared.token,
                 self.prepared.request.vm_id,
                 self.prepared.request.generation,
-                &codewire_vmm_guest_probe::hosted_control::HostedMessage::RestoreSettings(
-                    restore_settings,
-                ),
+                restore_settings,
             )
             .await
             .map_err(|_| {

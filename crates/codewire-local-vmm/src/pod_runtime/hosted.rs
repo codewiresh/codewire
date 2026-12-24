@@ -290,24 +290,118 @@ fn interface_addresses() -> io::Result<Vec<Ipv4Addr>> {
     Ok(addresses)
 }
 
+/// Outcome of attempting to deliver `preboot_without_tokens = true` standby
+/// settings to a newly booted warm standby VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrebootSettingsOutcome {
+    /// Guest accepted `preboot_without_tokens = true` and is starting
+    /// `systemd` + unbound `cw-daemon`.
+    Accepted,
+    /// Guest initramfs predates `preboot_without_tokens` /
+    /// `CODEWIRE_PREBOOT_STANDBY`, rejected the frame before mutating state,
+    /// and closed the vsock stream (`early eof`). The VM remains alive at the
+    /// pre-handover gate and can serve as a pre-handover warm standby.
+    UnsupportedByGuest,
+}
+
 /// Sends only the initial [`HostedSettings`] over vsock, retrying until the
 /// guest's control listener answers or [`HAND_OVER_TIMEOUT`] passes.
+///
+/// Rolling-upgrade compatibility: if `settings.environment` carries
+/// `CODEWIRE_INLINE_BINDING_PUBKEY` and an older guest initramfs rejects the
+/// unknown variable name (closing the vsock stream before replying), retries
+/// once with `CODEWIRE_INLINE_BINDING_PUBKEY` stripped.
 pub(super) async fn send_settings_only(
     running: &RunningVm,
     settings: HostedSettings,
 ) -> Result<(), PodRuntimeError> {
-    let settings = HostedMessage::Settings(settings);
-    let deadline = tokio::time::Instant::now() + HAND_OVER_TIMEOUT;
+    send_settings_with_retry(
+        settings,
+        HAND_OVER_TIMEOUT,
+        HAND_OVER_RETRY,
+        |message| async move { running.send_hosted(&message).await },
+    )
+    .await
+}
+
+/// Attempts to deliver `preboot_without_tokens = true` settings to a warm
+/// standby VM and wait for its unbound daemon terminal stage. When an older
+/// guest initramfs rejects the pre-boot fields while the VM remains running,
+/// returns `Ok(PrebootSettingsOutcome::UnsupportedByGuest)` so the caller keeps
+/// the VM as a pre-handover warm standby instead of tearing it down in a retry
+/// loop.
+pub(super) async fn preboot_standby_guest(
+    running: &mut RunningVm,
+    settings: HostedSettings,
+    timeout: Duration,
+) -> Result<PrebootSettingsOutcome, PodRuntimeError> {
+    let outcome = try_send_preboot_settings(running, settings).await?;
+    if outcome == PrebootSettingsOutcome::Accepted {
+        let stage = running.authenticated_guest_terminal_stage(timeout).await?;
+        if stage.is_failure() {
+            return Err(PodRuntimeError::GuestFailed(guest_failure_stage_text(
+                stage,
+            )));
+        }
+    }
+    Ok(outcome)
+}
+
+async fn try_send_preboot_settings(
+    running: &mut RunningVm,
+    settings: HostedSettings,
+) -> Result<PrebootSettingsOutcome, PodRuntimeError> {
+    let result = send_settings_only(running, settings).await;
+    classify_preboot_settings_result(result, || running.try_exit())
+}
+
+async fn send_settings_with_retry<F, Fut>(
+    mut settings: HostedSettings,
+    timeout: Duration,
+    retry_delay: Duration,
+    mut send: F,
+) -> Result<(), PodRuntimeError>
+where
+    F: FnMut(HostedMessage) -> Fut,
+    Fut: std::future::Future<Output = Result<(), crate::runner::HostedSendError>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match running.send_hosted(&settings).await {
+        match send(HostedMessage::Settings(settings.clone())).await {
             Ok(()) => return Ok(()),
             Err(crate::runner::HostedSendError::Connect(_))
                 if tokio::time::Instant::now() < deadline =>
             {
-                tokio::time::sleep(HAND_OVER_RETRY).await;
+                tokio::time::sleep(retry_delay).await;
+            }
+            Err(ref error)
+                if error.is_settings_rejected()
+                    && settings
+                        .environment
+                        .remove(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+                        .is_some() =>
+            {
+                continue;
             }
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+fn classify_preboot_settings_result(
+    result: Result<(), PodRuntimeError>,
+    check_exit: impl FnOnce() -> Result<crate::runner::ExitClass, crate::RunnerError>,
+) -> Result<PrebootSettingsOutcome, PodRuntimeError> {
+    match result {
+        Ok(()) => Ok(PrebootSettingsOutcome::Accepted),
+        Err(PodRuntimeError::Hosted(error)) if error.is_settings_rejected() => {
+            if matches!(check_exit(), Ok(crate::runner::ExitClass::StillRunning)) {
+                Ok(PrebootSettingsOutcome::UnsupportedByGuest)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -904,5 +998,129 @@ mod tests {
             2
         );
         assert!(parse_platform_peers("").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_settings_retries_without_inline_pubkey_on_legacy_guest_early_eof() {
+        let mut env = BTreeMap::new();
+        env.insert("CODEWIRE_POD_UID".to_owned(), "pod-1".to_owned());
+        env.insert(
+            codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV.to_owned(),
+            "b".repeat(64),
+        );
+        let settings = HostedSettings {
+            environment: env,
+            binding_tls_roots: BTreeMap::new(),
+            coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: false,
+        };
+        let mut attempts = Vec::new();
+        send_settings_with_retry(
+            settings,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            |message| {
+                let has_pubkey = match message {
+                    HostedMessage::Settings(s) => s
+                        .environment
+                        .contains_key(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV),
+                    other => panic!("unexpected message: {other:?}"),
+                };
+                attempts.push(has_pubkey);
+                let attempt_number = attempts.len();
+                async move {
+                    if attempt_number == 1 {
+                        // First attempt simulates vsock listener not bound yet.
+                        Err(crate::runner::HostedSendError::Connect(
+                            crate::hybrid_vsock::HybridVsockError::InvalidAcknowledgement,
+                        ))
+                    } else if has_pubkey {
+                        // Older initramfs rejects CODEWIRE_INLINE_BINDING_PUBKEY and closes stream.
+                        Err(crate::runner::HostedSendError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "early eof",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("send_settings must retry connect and strip inline pubkey on early eof");
+        assert_eq!(attempts, vec![true, true, false]);
+    }
+
+    #[tokio::test]
+    async fn preboot_settings_falls_back_to_pre_handover_only_when_vm_stays_running() {
+        let mut env = BTreeMap::new();
+        env.insert("CODEWIRE_POD_UID".to_owned(), "standby-1".to_owned());
+        env.insert(
+            codewire_daemon_proto::PREBOOT_STANDBY_ENV.to_owned(),
+            "true".to_owned(),
+        );
+        env.insert(
+            codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV.to_owned(),
+            "c".repeat(64),
+        );
+        let settings = HostedSettings {
+            environment: env,
+            binding_tls_roots: BTreeMap::new(),
+            coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: true,
+        };
+
+        // Pre-#8441 guest rejects both pubkey and preboot_without_tokens with early eof.
+        let mut seen = Vec::new();
+        let res = send_settings_with_retry(
+            settings.clone(),
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            |message| {
+                let HostedMessage::Settings(s) = message else {
+                    panic!("expected Settings");
+                };
+                seen.push((
+                    s.preboot_without_tokens,
+                    s.environment
+                        .contains_key(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV),
+                ));
+                async {
+                    Err(crate::runner::HostedSendError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "early eof",
+                    )))
+                }
+            },
+        )
+        .await;
+        assert_eq!(seen, vec![(true, true), (true, false)]);
+        assert_eq!(
+            classify_preboot_settings_result(res, || Ok(crate::runner::ExitClass::StillRunning))
+                .expect("still-running legacy guest must fall back to pre-handover standby"),
+            PrebootSettingsOutcome::UnsupportedByGuest
+        );
+
+        // If the VM crashed/exited during the exchange, never classify as fallback.
+        let crashed_res = Err(PodRuntimeError::Hosted(crate::runner::HostedSendError::Io(
+            io::Error::new(io::ErrorKind::UnexpectedEof, "early eof"),
+        )));
+        assert!(
+            classify_preboot_settings_result(crashed_res, || Ok(
+                crate::runner::ExitClass::GuestShutdown
+            ))
+            .is_err()
+        );
+
+        // Timeout is not treated as an unsupported-guest fallback.
+        let timeout_res = Err(PodRuntimeError::Hosted(
+            crate::runner::HostedSendError::Timeout,
+        ));
+        assert!(
+            classify_preboot_settings_result(timeout_res, || {
+                Ok(crate::runner::ExitClass::StillRunning)
+            })
+            .is_err()
+        );
     }
 }

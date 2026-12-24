@@ -43,8 +43,8 @@ use tokio::sync::Notify;
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::hosted_guest_launcher::{
-    SupervisorChild, spawn_unprivileged_supervisor as spawn_supervisor_pair,
-    stop_supervisor_child_with_timeout,
+    SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
+    spawn_unprivileged_supervisor as spawn_supervisor_pair, stop_supervisor_child_with_timeout,
 };
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
@@ -163,6 +163,8 @@ struct HostedSupervisorActivate {
 pub(crate) enum HostedSupervisorReply {
     Standby {
         pid: u32,
+        #[serde(default)]
+        prebooted: bool,
     },
     Captured {
         key: String,
@@ -316,6 +318,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
             };
             write_supervisor_reply(&HostedSupervisorReply::Standby {
                 pid: standby_vm.pid(),
+                prebooted: standby_vm.is_prebooted(),
             })?;
 
             let mut activate_line = String::new();
@@ -512,7 +515,7 @@ struct StandbySupervisor {
     stdout: BufReader<ChildStdout>,
     engine_root: PathBuf,
     uid: u32,
-    claim_uid: String,
+    claim_uid: Option<String>,
     custom_image: Option<MetalCustomOciImage>,
 }
 
@@ -2451,13 +2454,14 @@ impl HostedGuestVmmBackend {
         };
 
         match reply {
-            HostedSupervisorReply::Standby { pid } => {
+            HostedSupervisorReply::Standby { pid, prebooted } => {
                 tracing::info!(
                     pid,
+                    prebooted,
                     ?shape,
                     oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
                     engine_root = %engine_root.display(),
-                    "warm-pool standby VM ready (pre-booted + unbound cw-daemon)"
+                    "warm-pool standby VM ready"
                 );
                 Ok(StandbySupervisor {
                     child,
@@ -2465,7 +2469,7 @@ impl HostedGuestVmmBackend {
                     stdout: reader,
                     engine_root,
                     uid,
-                    claim_uid: standby_claim_uid,
+                    claim_uid: prebooted.then_some(standby_claim_uid),
                     custom_image,
                 })
             }
@@ -2911,15 +2915,13 @@ impl VmmBackend for HostedGuestVmmBackend {
                 None => WarmPoolKey::default_image(shape),
             };
             if let Some(standby) = self.take_warm_standby(&warm_key) {
-                let standby_claim_uid = standby.claim_uid.clone();
-                let activate_claim_uid = if spec.inline_binding.is_some() {
-                    claim_uid.as_str()
-                } else {
-                    if let Some(cb) = &on_claim_uid_selected {
-                        cb(&standby_claim_uid);
-                    }
-                    standby_claim_uid.as_str()
-                };
+                let prebooted_claim_uid = standby.claim_uid.clone();
+                let activate_claim_uid = select_standby_activate_claim_uid(
+                    prebooted_claim_uid.as_deref(),
+                    claim_uid.as_str(),
+                    spec.inline_binding.is_some(),
+                    on_claim_uid_selected.as_ref(),
+                );
                 match self
                     .activate_standby(
                         standby,
@@ -2964,14 +2966,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                             stdout,
                             Arc::clone(&self.runtime_logs),
                         );
-                        let claim_uid_override = if tokens_ack.inline_bound {
-                            None
-                        } else {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&standby_claim_uid);
-                            }
-                            Some(standby_claim_uid.clone())
-                        };
+                        let claim_uid_override = finalize_standby_claim_uid_override(
+                            prebooted_claim_uid,
+                            tokens_ack.inline_bound,
+                            on_claim_uid_selected.as_ref(),
+                        );
                         let effective_claim_uid =
                             claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
                         let handle = VmmHandle { pid, api_socket };

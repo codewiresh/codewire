@@ -857,14 +857,12 @@ impl CloudHypervisorRunner {
                                     abi,
                                 )
                                 .await?;
-                                hosted::send_hosted_target(
+                                hosted::send_restore_settings_target(
                                     &hybrid,
                                     &prepared.token,
                                     prepared.request.vm_id,
                                     prepared.request.generation,
-                                    &codewire_vmm_guest_probe::hosted_control::HostedMessage::RestoreSettings(
-                                        restore_settings,
-                                    ),
+                                    restore_settings,
                                 )
                                 .await
                                 .map_err(|_| {

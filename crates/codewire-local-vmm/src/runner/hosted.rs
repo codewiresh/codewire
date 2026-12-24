@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REPLY_ACK_HEADER_LEN, HOSTED_REPLY_LEN,
-    HostedControlError, HostedControlKey, HostedMessage, TokensAck, decode_hello, decode_reply,
-    decode_reply_with_ack, reply_ack_payload_len,
+    HostedControlError, HostedControlKey, HostedMessage, HostedSettings, TokensAck, decode_hello,
+    decode_reply, decode_reply_with_ack, reply_ack_payload_len,
 };
 use codewire_vmm_guest_probe::{
     CHECKPOINT_HOST_ENTROPY_LEN, CheckpointAction, CheckpointRequest, CheckpointStatus,
@@ -42,6 +42,17 @@ pub enum HostedSendError {
     Protocol(#[from] HostedControlError),
     #[error("the guest did not apply the hosted message")]
     NotApplied,
+}
+
+impl HostedSendError {
+    /// Whether this error indicates the guest rejected or closed the exchange
+    /// after receiving an unsupported settings field or environment variable
+    /// (for example, an older initramfs with `deny_unknown_fields` or an older
+    /// `HOSTED_ENVIRONMENT_NAMES` allowlist closing the vsock stream before
+    /// replying, which surfaces as `UnexpectedEof` / `"early eof"`).
+    pub(crate) fn is_settings_rejected(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Protocol(_) | Self::NotApplied)
+    }
 }
 
 impl RunningVm {
@@ -373,6 +384,44 @@ pub(super) async fn send_hosted_target(
         .map_err(|_| HostedSendError::Timeout)?
 }
 
+/// Sends `HostedMessage::RestoreSettings` over `hybrid`, retrying once without
+/// `CODEWIRE_INLINE_BINDING_PUBKEY` if an older guest initramfs rejects it.
+pub(super) async fn send_restore_settings_target(
+    hybrid: &HybridVsockTarget,
+    token: &str,
+    vm_id: Uuid,
+    generation: u64,
+    settings: HostedSettings,
+) -> Result<(), HostedSendError> {
+    send_restore_settings_with(settings, |message| async move {
+        send_hosted_target(hybrid, token, vm_id, generation, &message).await
+    })
+    .await
+}
+
+async fn send_restore_settings_with<F, Fut>(
+    mut settings: HostedSettings,
+    mut send: F,
+) -> Result<(), HostedSendError>
+where
+    F: FnMut(HostedMessage) -> Fut,
+    Fut: std::future::Future<Output = Result<(), HostedSendError>>,
+{
+    match send(HostedMessage::RestoreSettings(settings.clone())).await {
+        Ok(()) => Ok(()),
+        Err(ref error)
+            if error.is_settings_rejected()
+                && settings
+                    .environment
+                    .remove(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+                    .is_some() =>
+        {
+            send(HostedMessage::RestoreSettings(settings)).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// One hosted control exchange with the guest of boot `vm_id`/`generation`
 /// over its hybrid vsock `socket`, keyed by the boot's daemon `token`.
 pub(super) async fn send_hosted_to(
@@ -400,4 +449,86 @@ pub(super) async fn send_hosted_to(
     tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
         .await
         .map_err(|_| HostedSendError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{Error as IoError, ErrorKind};
+
+    use super::*;
+
+    fn settings_with_inline_pubkey() -> HostedSettings {
+        let mut environment = BTreeMap::new();
+        environment.insert("CODEWIRE_POD_UID".to_owned(), "pod-uid-1".to_owned());
+        environment.insert(
+            codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV.to_owned(),
+            "a".repeat(64),
+        );
+        HostedSettings {
+            environment,
+            binding_tls_roots: BTreeMap::new(),
+            coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_settings_strips_inline_pubkey_on_legacy_guest_early_eof() {
+        let mut seen_keys = Vec::new();
+        send_restore_settings_with(settings_with_inline_pubkey(), |message| {
+            let has_pubkey = match message {
+                HostedMessage::RestoreSettings(settings) => settings
+                    .environment
+                    .contains_key(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV),
+                other => panic!("unexpected message: {other:?}"),
+            };
+            seen_keys.push(has_pubkey);
+            async move {
+                if has_pubkey {
+                    Err(HostedSendError::Io(IoError::new(
+                        ErrorKind::UnexpectedEof,
+                        "early eof",
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .expect("retry without CODEWIRE_INLINE_BINDING_PUBKEY must succeed");
+        assert_eq!(seen_keys, vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn restore_settings_does_not_retry_timeout_or_without_inline_pubkey() {
+        let mut attempts = 0usize;
+        let err = send_restore_settings_with(settings_with_inline_pubkey(), |_| {
+            attempts += 1;
+            async { Err(HostedSendError::Timeout) }
+        })
+        .await
+        .expect_err("timeout must not trigger pubkey stripping");
+        assert!(matches!(err, HostedSendError::Timeout));
+        assert_eq!(attempts, 1);
+
+        let mut plain = settings_with_inline_pubkey();
+        plain
+            .environment
+            .remove(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV);
+        let mut plain_attempts = 0usize;
+        let err = send_restore_settings_with(plain, |_| {
+            plain_attempts += 1;
+            async {
+                Err(HostedSendError::Io(IoError::new(
+                    ErrorKind::UnexpectedEof,
+                    "early eof",
+                )))
+            }
+        })
+        .await
+        .expect_err("early eof without inline pubkey must fail immediately");
+        assert!(matches!(err, HostedSendError::Io(_)));
+        assert_eq!(plain_attempts, 1);
+    }
 }

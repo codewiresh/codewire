@@ -271,9 +271,20 @@ impl MetalHostedStandbyVm {
         self.running.process_identity().pid
     }
 
+    pub fn is_prebooted(&self) -> bool {
+        self.prebooted_claim_uid.is_some()
+    }
+
     pub async fn stop(mut self) -> Result<(), PodRuntimeError> {
         self.log_forwarder.abort();
-        let _ = self.running.stop().await?;
+        // Pre-handover standbys have no tenant workload or daemon listening
+        // for graceful gRPC poweroff, so discard immediately instead of
+        // waiting on `GUEST_POWEROFF_TIMEOUT`.
+        let _ = if self.prebooted_claim_uid.is_some() {
+            self.running.stop().await?
+        } else {
+            self.running.stop_discarding_guest_state().await?
+        };
         Ok(())
     }
 }
@@ -567,39 +578,36 @@ async fn boot_standby_with_runner(
         .await
     {
         log_forwarder.abort();
-        let _ = running.stop().await;
+        let _ = running.stop_discarding_guest_state().await;
         return Err(error.into());
     }
     let network_worker_ms = t_net.elapsed().as_millis();
-    let prebooted_claim_uid = if let Some(standby_uid) = spec.standby_claim_uid.as_deref() {
+    let (phase, preboot_ms, prebooted_claim_uid) = if let Some(standby_uid) =
+        spec.standby_claim_uid.as_deref()
+    {
         let t_preboot = Instant::now();
         let standby_settings = build_hosted_settings_for_claim_uid(cfg, standby_uid, true)?;
-        if let Err(error) = hosted::send_settings_only(&running, standby_settings).await {
-            log_forwarder.abort();
-            let _ = running.stop().await;
-            return Err(error);
-        }
-        let stage = match running
-            .authenticated_guest_terminal_stage(BOOT_TIMEOUT)
-            .await
-        {
-            Ok(stage) => stage,
+        match hosted::preboot_standby_guest(&mut running, standby_settings, BOOT_TIMEOUT).await {
+            Ok(hosted::PrebootSettingsOutcome::Accepted) => (
+                "standby-preboot",
+                Some(t_preboot.elapsed().as_millis()),
+                Some(standby_uid.to_owned()),
+            ),
+            Ok(hosted::PrebootSettingsOutcome::UnsupportedByGuest) => {
+                ("standby-preboot-fallback", None, None)
+            }
             Err(error) => {
                 log_forwarder.abort();
-                let _ = running.stop().await;
-                return Err(error.into());
+                let _ = running.stop_discarding_guest_state().await;
+                return Err(error);
             }
-        };
-        if stage.is_failure() {
-            log_forwarder.abort();
-            let _ = running.stop().await;
-            return Err(PodRuntimeError::GuestFailed(
-                hosted::guest_failure_stage_text(stage),
-            ));
         }
-        let preboot_ms = t_preboot.elapsed().as_millis();
+    } else {
+        ("standby", None, None)
+    };
+    if let Some(preboot_ms) = preboot_ms {
         eprintln!(
-            "metal-hosted-timing: phase=standby-preboot vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} preboot_ms={} standby_total_ms={}",
+            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} preboot_ms={} standby_total_ms={}",
             spec.vcpus,
             spec.memory_mib,
             spec.disk_gib,
@@ -610,10 +618,9 @@ async fn boot_standby_with_runner(
             preboot_ms,
             t_boot.elapsed().as_millis(),
         );
-        Some(standby_uid.to_owned())
     } else {
         eprintln!(
-            "metal-hosted-timing: phase=standby vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
+            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
             spec.vcpus,
             spec.memory_mib,
             spec.disk_gib,
@@ -623,8 +630,7 @@ async fn boot_standby_with_runner(
             network_worker_ms,
             t_boot.elapsed().as_millis(),
         );
-        None
-    };
+    }
 
     Ok((
         runner,

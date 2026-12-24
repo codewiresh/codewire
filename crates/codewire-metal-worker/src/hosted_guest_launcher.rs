@@ -263,3 +263,107 @@ async fn reap_launcher(launcher: &mut Child) {
         let _ = launcher.wait().await;
     }
 }
+
+/// Select the `claim_uid` sent to `activate_standby` and notify
+/// `on_claim_uid_selected` only when a pre-booted standby's UID must be
+/// adopted before tenant tokens enter the guest. Pre-handover standbys
+/// (`prebooted_claim_uid == None`) receive the tenant's own `claim_uid`.
+pub(crate) fn select_standby_activate_claim_uid<'a>(
+    prebooted_claim_uid: Option<&'a str>,
+    tenant_claim_uid: &'a str,
+    has_inline_binding: bool,
+    on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
+) -> &'a str {
+    match (prebooted_claim_uid, has_inline_binding) {
+        (Some(standby_uid), false) => {
+            if let Some(cb) = on_claim_uid_selected {
+                cb(standby_uid);
+            }
+            standby_uid
+        }
+        _ => tenant_claim_uid,
+    }
+}
+
+/// Resolve the post-activation `claim_uid_override`: only a pre-booted standby
+/// whose guest daemon did not complete inline binding adopts its standby UID.
+pub(crate) fn finalize_standby_claim_uid_override(
+    prebooted_claim_uid: Option<String>,
+    inline_bound: bool,
+    on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
+) -> Option<String> {
+    if inline_bound {
+        return None;
+    }
+    let standby_uid = prebooted_claim_uid?;
+    if let Some(cb) = on_claim_uid_selected {
+        cb(&standby_uid);
+    }
+    Some(standby_uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn standby_claim_uid_selection_covers_prebooted_and_pre_handover_modes() {
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec = Arc::clone(&recorded);
+        let cb: crate::vmm::ClaimUidSelectedCallback = Arc::new(move |uid| {
+            rec.lock().unwrap().push(uid.to_owned());
+        });
+
+        // Pre-handover standby (fallback on older initramfs): always uses tenant claim_uid.
+        assert_eq!(
+            select_standby_activate_claim_uid(None, "tenant-uid", false, Some(&cb)),
+            "tenant-uid"
+        );
+        assert_eq!(
+            select_standby_activate_claim_uid(None, "tenant-uid", true, Some(&cb)),
+            "tenant-uid"
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+        assert_eq!(
+            finalize_standby_claim_uid_override(None, false, Some(&cb)),
+            None
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Pre-booted standby without inline binding: adopts standby_uid up front and on finalize.
+        assert_eq!(
+            select_standby_activate_claim_uid(Some("standby-uid"), "tenant-uid", false, Some(&cb)),
+            "standby-uid"
+        );
+        assert_eq!(
+            finalize_standby_claim_uid_override(Some("standby-uid".into()), false, Some(&cb)),
+            Some("standby-uid".into())
+        );
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["standby-uid".to_owned(), "standby-uid".to_owned()]
+        );
+
+        // Pre-booted standby with inline binding: sends tenant_uid; keeps tenant_uid if inline_bound.
+        recorded.lock().unwrap().clear();
+        assert_eq!(
+            select_standby_activate_claim_uid(Some("standby-uid"), "tenant-uid", true, Some(&cb)),
+            "tenant-uid"
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+        assert_eq!(
+            finalize_standby_claim_uid_override(Some("standby-uid".into()), true, Some(&cb)),
+            None
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Pre-booted standby with inline binding fallback (`inline_bound == false`): adopts standby_uid.
+        assert_eq!(
+            finalize_standby_claim_uid_override(Some("standby-uid".into()), false, Some(&cb)),
+            Some("standby-uid".into())
+        );
+        assert_eq!(*recorded.lock().unwrap(), vec!["standby-uid".to_owned()]);
+    }
+}
