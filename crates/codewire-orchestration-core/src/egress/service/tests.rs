@@ -150,6 +150,9 @@ fn pod(
 /// The API server: a review per audience, and Pods by namespace and name.
 struct Cluster {
     reviews: HashMap<&'static str, TokenReviewStatus>,
+    /// Optional per-token overrides for guest `TokenReview` responses, used to
+    /// test multiple VMs sharing one peer IP or invalid-token floods.
+    guest_token_reviews: HashMap<String, TokenReviewStatus>,
     pods: Mutex<HashMap<String, Pod>>,
     /// Pod reads still to fail with a server error, as an API blip.
     failing_reads: AtomicUsize,
@@ -223,6 +226,7 @@ impl Cluster {
                     ),
                 ),
             ]),
+            guest_token_reviews: HashMap::new(),
             pods: Mutex::new(HashMap::from([
                 (format!("/api/v1/namespaces/{SERVER}/pods/{CALLER}"), caller),
                 (
@@ -274,11 +278,18 @@ impl Cluster {
                             ));
                         }
                     }
-                    let status = cluster
-                        .reviews
-                        .get(audience.as_str())
-                        .cloned()
-                        .unwrap_or_default();
+                    let status = if audience == EGRESS_TOKEN_AUDIENCE
+                        && let Some(override_status) =
+                            cluster.guest_token_reviews.get(asked.spec.token.as_str())
+                    {
+                        override_status.clone()
+                    } else {
+                        cluster
+                            .reviews
+                            .get(audience.as_str())
+                            .cloned()
+                            .unwrap_or_default()
+                    };
                     json_response(
                         StatusCode::CREATED,
                         serde_json::to_value(TokenReview {
@@ -1325,7 +1336,7 @@ async fn a_watch_rides_out_a_few_failed_kubernetes_reads_but_not_more() {
 }
 
 #[tokio::test]
-async fn admits_from_one_peer_are_limited_before_any_guest_review_is_spent() {
+async fn admits_from_one_vm_are_limited_before_any_guest_review_is_spent() {
     let cluster = Cluster::healthy();
     let app = app(&cluster);
     let call_with_guest_token = |app: axum::Router, guest_token: String| async move {
@@ -1351,17 +1362,167 @@ async fn admits_from_one_peer_are_limited_before_any_guest_review_is_spent() {
         1,
         "repeated admits for the same valid guest token reuse the short-TTL positive review cache"
     );
-    // An over-limit start carrying a brand-new uncached guest token must still
-    // be refused before touching TokenReview.
-    let uncached_token = format!("{guest_tok}extra");
+    // Retrying with the same VM's token past the limit must be refused before
+    // spending any guest review.
     assert_eq!(
-        call_with_guest_token(app.clone(), uncached_token).await,
+        call_with_guest_token(app.clone(), guest_tok.clone()).await,
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(
         cluster.guest_reviews.load(Ordering::SeqCst),
         1,
-        "the limited start spent no guest review"
+        "the limited retry for the same token spent no guest review"
+    );
+    // A brand-new rotated token that attests to the SAME VM identity is also
+    // refused by that VM's per-VM limit, and subsequent retries with it spend
+    // no further guest reviews.
+    let rotated_token = format!("{guest_tok}extra");
+    assert_eq!(
+        call_with_guest_token(app.clone(), rotated_token.clone()).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(cluster.guest_reviews.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        call_with_guest_token(app.clone(), rotated_token).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        cluster.guest_reviews.load(Ordering::SeqCst),
+        2,
+        "subsequent retries with the rotated token are fast-rejected without TokenReview"
+    );
+}
+
+#[tokio::test]
+async fn admits_keyed_by_authenticated_vm_isolate_siblings_sharing_one_peer_ip() {
+    const GUEST_B: &str = "workspace-b";
+    const GUEST_B_UID: &str = "11111111-1111-4111-8111-111111111111";
+    let tok_a = format!("{}a", token());
+    let tok_b = format!("{}b", token());
+    let cluster = Cluster::healthy().with(|cluster| {
+        let mut guest_b = pod(
+            SANDBOXES,
+            GUEST_B,
+            GUEST_B_UID,
+            SANDBOX_SERVICE_ACCOUNT,
+            NODE,
+            &[
+                (LABEL_TYPE, "workspace"),
+                (EGRESS_MODE_LABEL, EGRESS_MODE_BROKER),
+            ],
+        );
+        guest_b.metadata.owner_references = Some(vec![
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                api_version: "agents.x-k8s.io/v1beta1".into(),
+                kind: "Sandbox".into(),
+                name: GUEST_SANDBOX.into(),
+                uid: GUEST_SANDBOX_UID.into(),
+                controller: Some(true),
+                ..Default::default()
+            },
+        ]);
+        cluster.pods.get_mut().unwrap().insert(
+            format!("/api/v1/namespaces/{SANDBOXES}/pods/{GUEST_B}"),
+            guest_b,
+        );
+        cluster.guest_token_reviews.insert(
+            tok_a.clone(),
+            review(
+                SANDBOXES,
+                SANDBOX_SERVICE_ACCOUNT,
+                EGRESS_TOKEN_AUDIENCE,
+                GUEST,
+                GUEST_UID,
+            ),
+        );
+        cluster.guest_token_reviews.insert(
+            tok_b.clone(),
+            review(
+                SANDBOXES,
+                SANDBOX_SERVICE_ACCOUNT,
+                EGRESS_TOKEN_AUDIENCE,
+                GUEST_B,
+                GUEST_B_UID,
+            ),
+        );
+    });
+    let app = app(&cluster);
+    let call_with_guest_token = |app: axum::Router, guest_token: String| async move {
+        let mut body = admit_body();
+        body["guestToken"] = json!(guest_token);
+        let request = Request::post("/codewire.internal.v1.EgressService/Admit")
+            .header("content-type", "application/json")
+            .header(AUTHORIZATION, format!("Bearer {}", token()))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    };
+
+    let limit = codewire_egress_node::replacement::STARTS_PER_WINDOW;
+    for _ in 0..limit {
+        assert_eq!(
+            call_with_guest_token(app.clone(), tok_a.clone()).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call_with_guest_token(app.clone(), tok_a.clone()).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Sibling VM B shares the exact same peerIp (admit_body's GUEST_IP), yet
+    // its starts are completely isolated from VM A's exhausted budget.
+    for _ in 0..limit {
+        assert_eq!(
+            call_with_guest_token(app.clone(), tok_b.clone()).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call_with_guest_token(app.clone(), tok_b).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_admit_flood_is_limited_before_spending_more_reviews() {
+    let cluster = Cluster::healthy().with(|cluster| {
+        cluster.reviews.insert(
+            EGRESS_TOKEN_AUDIENCE,
+            TokenReviewStatus {
+                authenticated: Some(false),
+                ..Default::default()
+            },
+        );
+    });
+    let app = app(&cluster);
+    let call_with_guest_token = |app: axum::Router, guest_token: String| async move {
+        let mut body = admit_body();
+        body["guestToken"] = json!(guest_token);
+        let request = Request::post("/codewire.internal.v1.EgressService/Admit")
+            .header("content-type", "application/json")
+            .header(AUTHORIZATION, format!("Bearer {}", token()))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    };
+
+    let limit = codewire_egress_node::replacement::STARTS_PER_WINDOW;
+    for idx in 0..limit {
+        assert_eq!(
+            call_with_guest_token(app.clone(), format!("bad-token-{idx}")).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(cluster.guest_reviews.load(Ordering::SeqCst), limit);
+    assert_eq!(
+        call_with_guest_token(app.clone(), "bad-token-next".into()).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        cluster.guest_reviews.load(Ordering::SeqCst),
+        limit,
+        "over-limit unauthenticated flood spent no further guest reviews"
     );
 }
 

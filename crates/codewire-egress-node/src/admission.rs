@@ -4,8 +4,11 @@
 //! version cw-egress does not accept gets the one constant version answer;
 //! every other refusal is a close with no answer.
 //!
-//! A start counts against the limit for its peer before anything is read, so
-//! a flapping guest costs neither a token review nor an orchestration call.
+//! Authenticated starts count against a per-VM limit keyed by the attested
+//! Pod/VM UID (`claim_uid` on Metal V2, Pod UID on Kubernetes), so sibling VMs
+//! sharing a host worker's Pod IP have independent budgets (#8577). Refused
+//! unauthenticated attempts are limited per peer IP so an invalid-token flood
+//! stops reaching orchestration.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -25,7 +28,7 @@ use uuid::Uuid;
 
 use crate::admitted::AdmittedStream;
 use crate::orchestration::{Admitted, Assignment, AssignmentError, CallError, Orchestration};
-use crate::replacement::StartLimiter;
+use crate::replacement::AdmissionLimiter;
 use crate::reporter::Reporter;
 
 /// How long a guest has to send its hello, and cw-egress to answer it.
@@ -84,7 +87,7 @@ pub async fn serve<A: Admits>(
     admitted: mpsc::Sender<AdmittedStream>,
     stop: CancellationToken,
 ) {
-    let limiter = Arc::new(Mutex::new(StartLimiter::with_limit(
+    let limiter = Arc::new(Mutex::new(AdmissionLimiter::<Uuid>::with_limit(
         crate::replacement::starts_per_window_from_env(),
     )));
     loop {
@@ -99,18 +102,11 @@ pub async fn serve<A: Admits>(
                         continue;
                     }
                 };
-                let started = limiter
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .allow(peer.ip(), std::time::Instant::now());
-                if !started {
-                    tracing::info!(%peer, "a guest stream was refused by the start limit");
-                    continue;
-                }
                 tokio::spawn(admit_one(
                     stream,
                     peer,
                     Arc::clone(&admits),
+                    Arc::clone(&limiter),
                     reporter.clone(),
                     admitted.clone(),
                 ));
@@ -123,6 +119,7 @@ async fn admit_one<A: Admits>(
     mut stream: TcpStream,
     peer: SocketAddr,
     admits: Arc<A>,
+    limiter: Arc<Mutex<AdmissionLimiter<Uuid>>>,
     reporter: Reporter,
     admitted: mpsc::Sender<AdmittedStream>,
 ) {
@@ -159,31 +156,16 @@ async fn admit_one<A: Admits>(
             StreamPurpose::ImagePull => "image_pull",
         };
         tracing::Span::current().record("purpose", purpose);
-        let admission = match admits.admit(&hello.token, peer.ip(), hello.purpose).await {
-            Ok(admission) => admission,
-            Err(error) => {
-                tracing::Span::current().record("outcome", "refused");
-                tracing::info!(%peer, %error, "orchestration did not admit a guest stream");
-                return;
-            }
+        let Some(verified) = admit_with_limit(peer, &hello, admits.as_ref(), &limiter).await else {
+            return;
         };
-        let (assignment, pod_uid) = match (admission.assignment, Uuid::parse_str(&admission.pod_uid)) {
-            (Ok(assignment), Ok(pod_uid)) => (assignment, pod_uid),
-            (Err(error), _) => {
-                tracing::Span::current().record("outcome", "invalid_assignment");
-                tracing::warn!(%peer, pod = %admission.pod_uid, %error, "an admitted Pod's assignment does not parse");
-                return;
-            }
-            (_, Err(_)) => {
-                tracing::Span::current().record("outcome", "missing_pod_uid");
-                tracing::warn!(%peer, "orchestration admitted a stream without a Pod UID");
-                return;
-            }
-        };
-        tracing::Span::current().record("pod_uid", tracing::field::display(pod_uid));
-        if let Assignment::Bound { environment_id, .. } = &assignment {
-            tracing::Span::current().record("environment_id", environment_id.as_str());
-        }
+        let VerifiedAdmission {
+            pod_uid,
+            pod_uid_str,
+            pod_name,
+            assignment,
+            trust,
+        } = verified;
         // An ImagePull hello may only carry an ImagePull assignment, and a Workload
         // hello must never carry an ImagePull assignment.
         let purpose_matches = matches!(
@@ -228,21 +210,21 @@ async fn admit_one<A: Admits>(
         let (changes, assignment_changes) = watch::channel(Ok(assignment.clone()));
         tokio::spawn(follow_assignment(
             admits,
-            admission.pod_uid,
-            admission.pod_name.clone(),
+            pod_uid_str,
+            pod_name.clone(),
             hello.purpose,
             changes,
         ));
-        let events = reporter.admit(pod_uid, admission.pod_name.clone());
+        let events = reporter.admit(pod_uid, pod_name.clone());
         let trace_context = codewire_server_core::obs::TraceContext::current();
         let stream_admitted = AdmittedStream {
             pod_uid,
-            pod_name: admission.pod_name,
+            pod_name,
             peer,
             stream,
             key,
             assignment,
-            trust: admission.trust,
+            trust,
             changes: assignment_changes,
             events,
             trace_context,
@@ -252,6 +234,86 @@ async fn admit_one<A: Admits>(
     }
     .instrument(span)
     .await
+}
+
+struct VerifiedAdmission {
+    pod_uid: Uuid,
+    pod_uid_str: String,
+    pod_name: String,
+    assignment: Assignment,
+    trust: codewire_network_session::EgressTrust,
+}
+
+async fn admit_with_limit<A: Admits>(
+    peer: SocketAddr,
+    hello: &GuestHello,
+    admits: &A,
+    limiter: &Mutex<AdmissionLimiter<Uuid>>,
+) -> Option<VerifiedAdmission> {
+    if !limiter
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pre_admit_allow(peer.ip(), &hello.token, std::time::Instant::now())
+    {
+        tracing::Span::current().record("outcome", "rate_limited");
+        tracing::info!(%peer, "a guest stream was refused by the start limit");
+        return None;
+    }
+    let admission = match admits.admit(&hello.token, peer.ip(), hello.purpose).await {
+        Ok(admission) => admission,
+        Err(CallError::Refused) => {
+            limiter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_unauthenticated_failure(peer.ip(), &hello.token, std::time::Instant::now());
+            tracing::Span::current().record("outcome", "refused");
+            tracing::info!(%peer, error = %CallError::Refused, "orchestration did not admit a guest stream");
+            return None;
+        }
+        Err(CallError::Limited) => {
+            tracing::Span::current().record("outcome", "rate_limited");
+            tracing::info!(%peer, "orchestration limited a guest stream start");
+            return None;
+        }
+        Err(error) => {
+            tracing::Span::current().record("outcome", "refused");
+            tracing::info!(%peer, %error, "orchestration did not admit a guest stream");
+            return None;
+        }
+    };
+    let (assignment, pod_uid) = match (admission.assignment, Uuid::parse_str(&admission.pod_uid)) {
+        (Ok(assignment), Ok(pod_uid)) => (assignment, pod_uid),
+        (Err(error), _) => {
+            tracing::Span::current().record("outcome", "invalid_assignment");
+            tracing::warn!(%peer, pod = %admission.pod_uid, %error, "an admitted Pod's assignment does not parse");
+            return None;
+        }
+        (_, Err(_)) => {
+            tracing::Span::current().record("outcome", "missing_pod_uid");
+            tracing::warn!(%peer, "orchestration admitted a stream without a Pod UID");
+            return None;
+        }
+    };
+    tracing::Span::current().record("pod_uid", tracing::field::display(pod_uid));
+    if let Assignment::Bound { environment_id, .. } = &assignment {
+        tracing::Span::current().record("environment_id", environment_id.as_str());
+    }
+    if !limiter
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .allow_authenticated(pod_uid, &hello.token, std::time::Instant::now())
+    {
+        tracing::Span::current().record("outcome", "rate_limited");
+        tracing::info!(%peer, %pod_uid, "a guest stream was refused by the start limit");
+        return None;
+    }
+    Some(VerifiedAdmission {
+        pod_uid,
+        pod_uid_str: admission.pod_uid,
+        pod_name: admission.pod_name,
+        assignment,
+        trust: admission.trust,
+    })
 }
 
 /// Reads the prefix alone before deciding on the version, so a version

@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::PoisonError;
 use std::time::Duration;
 
 use codewire_access::WorkspaceBindingClients;
@@ -25,7 +24,7 @@ use connectrpc::{
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
-use codewire_egress_node::replacement::StartLimiter;
+use codewire_egress_node::replacement::AdmissionLimiter;
 
 use super::admission::{self, CallerUse, Reviewed};
 use super::assignment::{
@@ -86,11 +85,11 @@ pub struct EgressServiceState {
     /// sandboxes. Defaults to `false` (passthrough) even when `interception`
     /// is `true`.
     pub confidential_interception: bool,
-    /// Admissions per caller node and stream peer, counted before the
-    /// guest's token is reviewed, so a guest flooding a cw-egress costs
-    /// orchestration no review (#4000). cw-egress applies the same limit on
-    /// its side before it calls.
-    pub starts: std::sync::Mutex<HashMap<String, StartLimiter>>,
+    /// Admissions per caller node, keyed by authenticated VM/Pod identity
+    /// (`pod_uid` / `claim_uid`) with separate per-peer unauthenticated
+    /// failure limiting (#4000, #8577). cw-egress applies the same limit on
+    /// its side.
+    pub starts: std::sync::Mutex<HashMap<String, AdmissionLimiter<String>>>,
     /// The credential relay's admitted epochs on this process (#4001).
     /// `None` while hosted interception is off: `FrontDoorSession` answers
     /// UNIMPLEMENTED to an authenticated caller.
@@ -119,6 +118,7 @@ pub struct EgressServiceState {
 
 mod front_door;
 mod leaves;
+mod start_limit;
 #[cfg(test)]
 mod tests;
 
@@ -334,16 +334,6 @@ impl EgressServiceState {
                 denied()
             },
         )
-    }
-
-    fn allow_start(&self, node: &str, peer: IpAddr) -> bool {
-        let limit = codewire_egress_node::replacement::starts_per_window_from_env();
-        self.starts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(node.to_owned())
-            .or_insert_with(|| StartLimiter::with_limit(limit))
-            .allow(peer, std::time::Instant::now())
     }
 
     /// A guest Pod as a request names it, in the sandbox namespace.
@@ -1252,27 +1242,10 @@ impl EgressService for EgressConnectService {
             let node = self.state.caller_node(&ctx, CallerUse::NewStream).await?;
             let request = request.view();
             let peer: IpAddr = request.peer_ip.parse().map_err(|_| denied())?;
-            if !self.state.allow_start(&node, peer) {
-                tracing::info!(%peer, %node, "egress stream starts limited");
-                return Err(ConnectError::resource_exhausted(
-                    "egress stream starts are limited; retry shortly",
-                ));
-            }
-            let identity = self
+            let guest = self
                 .state
-                .attestation
-                .review_egress_guest(request.guest_token, &self.state.sandbox_namespace)
-                .await
-                .map_err(|error| match error {
-                    PodIdentityError::Unavailable => unavailable("review the guest", "TokenReview"),
-                    _ => denied(),
-                })?;
-            let guest = GuestPod {
-                namespace: identity.namespace().to_owned(),
-                name: identity.pod_name().to_owned(),
-                uid: identity.pod_uid().to_owned(),
-            };
-            tracing::Span::current().record("pod_uid", guest.uid.as_str());
+                .review_and_rate_limit_guest(&node, peer, request.guest_token)
+                .await?;
             let facts = self
                 .state
                 .attestation

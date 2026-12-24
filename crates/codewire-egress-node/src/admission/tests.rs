@@ -10,7 +10,10 @@ use super::*;
 use crate::reporter::Reports;
 
 const POD: Uuid = Uuid::from_u128(0x0b8f_6a52_0f6c_4a59_9f43_1b1f_0c3a_9e01);
+const POD_B: Uuid = Uuid::from_u128(0x1c9f_7b63_107d_5b6a_af54_2c20_1d4b_af02);
 const TOKEN: &str = "guest-egress-token-0123456789abcdef";
+const TOKEN_ROTATED: &str = "guest-egress-token-rotated-01234567";
+const TOKEN_B: &str = "guest-egress-token-sibling-vm-b-0123";
 
 /// Orchestration as the tests need it: admits or refuses every stream, and
 /// answers each watch from a script.
@@ -45,9 +48,14 @@ impl Admits for Fake {
         purpose: StreamPurpose,
     ) -> impl Future<Output = Result<Admitted, CallError>> + Send {
         self.admits.fetch_add(1, Ordering::SeqCst);
-        let answer = if self.refuse || guest_token != TOKEN {
+        let admitted_pod = match guest_token {
+            TOKEN | TOKEN_ROTATED => Some((POD, "workspace")),
+            TOKEN_B => Some((POD_B, "workspace-b")),
+            _ => None,
+        };
+        let answer = if self.refuse {
             Err(CallError::Refused)
-        } else {
+        } else if let Some((pod_uid, pod_name)) = admitted_pod {
             let assignment = match purpose {
                 StreamPurpose::Workload => Ok(Assignment::Unbound {
                     platform: Vec::new(),
@@ -63,10 +71,12 @@ impl Admits for Fake {
             };
             Ok(Admitted {
                 trust: codewire_network_session::EgressTrust::None,
-                pod_uid: POD.to_string(),
-                pod_name: "workspace".into(),
+                pod_uid: pod_uid.to_string(),
+                pod_name: pod_name.into(),
                 assignment,
             })
+        } else {
+            Err(CallError::Refused)
         };
         std::future::ready(answer)
     }
@@ -491,24 +501,81 @@ async fn a_stream_that_is_not_an_egress_hello_never_reaches_orchestration() {
 async fn starts_past_the_limit_are_refused_before_orchestration_is_asked() {
     let fake = Fake::admitting();
     let running = running(&fake).await;
-    let mut guests = Vec::new();
     for _ in 0..crate::replacement::STARTS_PER_WINDOW + 3 {
         let mut guest = TcpStream::connect(running.address).await.unwrap();
-        // A wrong token is refused by orchestration, so only the limit
-        // decides whether orchestration was asked.
+        // A wrong token is refused by orchestration, so once the peer's
+        // unauthenticated failure budget is spent, orchestration is no longer
+        // asked.
         guest
             .write_all(&guest_hello("not-the-token-0123456789"))
             .await
             .unwrap();
-        guests.push(guest);
-    }
-    for guest in &mut guests {
-        assert!(closed_without_answer(guest).await);
+        assert!(closed_without_answer(&mut guest).await);
     }
     assert_eq!(
         fake.admits.load(Ordering::SeqCst),
         crate::replacement::STARTS_PER_WINDOW
     );
+    running.stop.cancel();
+}
+
+#[tokio::test]
+async fn per_vm_start_limit_isolates_sibling_vms_sharing_one_peer_ip() {
+    let fake = Fake::admitting();
+    let mut running = running(&fake).await;
+    let limit = crate::replacement::STARTS_PER_WINDOW;
+
+    // VM A exhausts its per-VM start window from 127.0.0.1.
+    for _ in 0..limit {
+        let mut guest = TcpStream::connect(running.address).await.unwrap();
+        guest.write_all(&guest_hello(TOKEN)).await.unwrap();
+        let Answer::Admitted { .. } = read_answer(&mut guest).await else {
+            panic!("expected VM A stream within window to be admitted");
+        };
+        let stream = running.admitted.recv().await.unwrap();
+        assert_eq!(stream.pod_uid, POD);
+    }
+    assert_eq!(fake.admits.load(Ordering::SeqCst), limit);
+
+    // VM A's next start with the same token is rejected before orchestration.
+    let mut extra_a = TcpStream::connect(running.address).await.unwrap();
+    extra_a.write_all(&guest_hello(TOKEN)).await.unwrap();
+    assert!(closed_without_answer(&mut extra_a).await);
+    assert_eq!(
+        fake.admits.load(Ordering::SeqCst),
+        limit,
+        "already-limited VM retry must not call orchestration"
+    );
+
+    // Even with a rotated token for the same VM identity, VM A is still
+    // limited after authentication.
+    let mut rotated_a = TcpStream::connect(running.address).await.unwrap();
+    rotated_a
+        .write_all(&guest_hello(TOKEN_ROTATED))
+        .await
+        .unwrap();
+    assert!(closed_without_answer(&mut rotated_a).await);
+    assert_eq!(fake.admits.load(Ordering::SeqCst), limit + 1);
+
+    // Sibling VM B connecting from the exact same peer IP (127.0.0.1) still
+    // has its full independent start budget.
+    for _ in 0..limit {
+        let mut guest_b = TcpStream::connect(running.address).await.unwrap();
+        guest_b.write_all(&guest_hello(TOKEN_B)).await.unwrap();
+        let Answer::Admitted { .. } = read_answer(&mut guest_b).await else {
+            panic!("expected sibling VM B stream to be admitted independently");
+        };
+        let stream = running.admitted.recv().await.unwrap();
+        assert_eq!(stream.pod_uid, POD_B);
+    }
+    assert_eq!(fake.admits.load(Ordering::SeqCst), limit * 2 + 1);
+
+    // VM B's own over-limit retry is rejected before orchestration.
+    let mut extra_b = TcpStream::connect(running.address).await.unwrap();
+    extra_b.write_all(&guest_hello(TOKEN_B)).await.unwrap();
+    assert!(closed_without_answer(&mut extra_b).await);
+    assert_eq!(fake.admits.load(Ordering::SeqCst), limit * 2 + 1);
+
     running.stop.cancel();
 }
 
