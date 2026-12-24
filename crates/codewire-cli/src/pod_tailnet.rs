@@ -59,6 +59,16 @@ const BIND_BURST_WINDOW: Duration = Duration::from_secs(30);
 /// `standard` Pods, or disabled (`None`) when `CODEWIRE_VM_CONFIDENTIAL` is set
 /// so WireGuard terminates strictly inside the AMD SEV-SNP guest (`For #76`).
 pub(crate) async fn run_pod_runtime() -> anyhow::Result<()> {
+    // Emit host-side tailnet, vsock, and API-proxy warnings/errors to stderr
+    // so Pod logs surface failures instead of silently dropping tracing events.
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .try_init();
     let confidential =
         codewire_local_vmm::pod_runtime::confidential::PodConfidentialSettings::from_environment(
             |name| std::env::var(name).ok(),

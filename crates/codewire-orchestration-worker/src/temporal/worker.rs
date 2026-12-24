@@ -27,6 +27,33 @@ use crate::worker::WorkerContext;
 const TEMPORAL_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Spawns the Temporal worker on a dedicated thread with its own
+/// Handle for the background Temporal worker OS thread, carrying a
+/// `force_abort` token so shutdown can drop in-flight activities on the
+/// worker's private Tokio runtime before the main runtime tears down shared
+/// clients (such as `kube::Client`'s `tower::buffer::Buffer` worker).
+pub struct TemporalWorkerHandle {
+    join: std::thread::JoinHandle<()>,
+    force_abort: CancellationToken,
+}
+
+impl TemporalWorkerHandle {
+    /// Construct a handle from an existing thread and abort token.
+    pub fn from_parts(join: std::thread::JoinHandle<()>, force_abort: CancellationToken) -> Self {
+        Self { join, force_abort }
+    }
+
+    /// Signal the worker thread's runtime to drop in-flight work immediately.
+    pub fn abort(&self) {
+        self.force_abort.cancel();
+    }
+
+    /// Decompose into the underlying thread join handle and abort token.
+    pub fn into_parts(self) -> (std::thread::JoinHandle<()>, CancellationToken) {
+        (self.join, self.force_abort)
+    }
+}
+
+/// Spawn the Temporal worker on a dedicated OS thread with its own Tokio
 /// runtime — `Worker::run`'s future is !Send, so it cannot ride the
 /// main multi-threaded runtime via `tokio::spawn`. Retries with
 /// backoff (server restarts, network partitions) until `draining`
@@ -37,7 +64,7 @@ pub fn spawn_temporal_worker(
     namespace: String,
     task_queue: String,
     draining: CancellationToken,
-) -> std::thread::JoinHandle<()> {
+) -> TemporalWorkerHandle {
     let cell_role = wctx.cell_role;
     spawn_temporal_worker_for_role(wctx, host_port, namespace, task_queue, cell_role, draining)
 }
@@ -52,8 +79,10 @@ pub fn spawn_temporal_worker_for_role(
     task_queue: String,
     cell_role: codewire_orchestration_core::cell_control::CellRole,
     draining: CancellationToken,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
+) -> TemporalWorkerHandle {
+    let force_abort = CancellationToken::new();
+    let thread_abort = force_abort.clone();
+    let join = std::thread::Builder::new()
         .name("temporal-worker".into())
         .stack_size(TEMPORAL_WORKER_STACK_BYTES)
         .spawn(move || {
@@ -62,35 +91,45 @@ pub fn spawn_temporal_worker_for_role(
                 .build()
                 .expect("temporal worker runtime");
             rt.block_on(async move {
-                let mut backoff = Duration::from_secs(2);
-                while !draining.is_cancelled() {
-                    match run_temporal_worker_for_role(
-                        wctx.clone(),
-                        &host_port,
-                        &namespace,
-                        &task_queue,
-                        cell_role,
-                        draining.cancelled(),
-                    )
-                    .await
-                    {
-                        Ok(()) => break,
-                        Err(e) if draining.is_cancelled() => {
-                            tracing::warn!(error = %e, "temporal worker stopped while draining");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, backoff = ?backoff, "temporal worker failed; retrying");
-                            tokio::select! {
-                                () = draining.cancelled() => {}
-                                () = tokio::time::sleep(backoff) => {}
+                let worker_loop = async move {
+                    let mut backoff = Duration::from_secs(2);
+                    while !draining.is_cancelled() {
+                        match run_temporal_worker_for_role(
+                            wctx.clone(),
+                            &host_port,
+                            &namespace,
+                            &task_queue,
+                            cell_role,
+                            draining.cancelled(),
+                        )
+                        .await
+                        {
+                            Ok(()) => break,
+                            Err(e) if draining.is_cancelled() => {
+                                tracing::warn!(error = %e, "temporal worker stopped while draining");
                             }
-                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                            Err(e) => {
+                                tracing::error!(error = %e, backoff = ?backoff, "temporal worker failed; retrying");
+                                tokio::select! {
+                                    () = draining.cancelled() => {}
+                                    () = tokio::time::sleep(backoff) => {}
+                                }
+                                backoff = (backoff * 2).min(Duration::from_secs(60));
+                            }
                         }
                     }
+                };
+                tokio::select! {
+                    biased;
+                    () = thread_abort.cancelled() => {
+                        tracing::warn!("temporal worker force-aborted after shutdown grace");
+                    }
+                    () = worker_loop => {}
                 }
             });
         })
-        .expect("spawn temporal worker thread")
+        .expect("spawn temporal worker thread");
+    TemporalWorkerHandle::from_parts(join, force_abort)
 }
 
 /// Connects and runs the Temporal worker until failure or `shutdown`, which

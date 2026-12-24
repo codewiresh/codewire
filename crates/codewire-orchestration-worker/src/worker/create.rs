@@ -1496,6 +1496,14 @@ async fn run_environment_create(
                             {
                                 return Ok(None);
                             }
+                            if is_kube_buffer_closed_error(&e) {
+                                tracing::warn!(
+                                    environment_id = env_id,
+                                    error = %format!("{e:#}"),
+                                    "direct cold create interrupted by closed kube client buffer; deferring to Temporal retry"
+                                );
+                                return Err(e);
+                            }
                             record_error(
                                 ctx,
                                 &svc,
@@ -2996,6 +3004,21 @@ pub(super) async fn refuse_for_no_capacity(
     ctx.temporal_trigger
         .trigger_environment(env_id, "reconcile")
         .await
+}
+
+/// Returns `true` when `error` was caused by a `kube::Client`'s internal
+/// `tower::buffer::Buffer` worker closing (e.g. during graceful shutdown of
+/// the main Tokio runtime). Such errors are transient process-lifecycle faults
+/// that Temporal should retry on a healthy replica rather than recording as
+/// environment creation failures.
+fn is_kube_buffer_closed_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<kube::Error>(),
+            Some(kube::Error::Service(inner))
+                if inner.to_string().contains("buffer's worker closed unexpectedly")
+        )
+    })
 }
 
 async fn record_error(
@@ -4633,5 +4656,22 @@ mod tests {
         assert_eq!(parse_stun_port(""), 3478);
         assert_eq!(parse_stun_port("-1"), 3478);
         assert_eq!(parse_stun_port("19302"), 19302);
+    }
+
+    #[test]
+    fn kube_buffer_closed_error_detection_matches_tower_buffer_closed() {
+        let closed = anyhow::Error::new(kube::Error::Service(Box::new(std::io::Error::other(
+            "buffer's worker closed unexpectedly",
+        ))))
+        .context("claiming standby PVC");
+        assert!(is_kube_buffer_closed_error(&closed));
+
+        let other_service = anyhow::Error::new(kube::Error::Service(Box::new(
+            std::io::Error::other("connection refused"),
+        )));
+        assert!(!is_kube_buffer_closed_error(&other_service));
+
+        let plain = anyhow::anyhow!("buffer's worker closed unexpectedly");
+        assert!(!is_kube_buffer_closed_error(&plain));
     }
 }

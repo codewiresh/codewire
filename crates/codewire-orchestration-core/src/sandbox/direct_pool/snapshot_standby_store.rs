@@ -250,6 +250,37 @@ pub async fn count_active_standby_pvcs(
     Ok((total, for_snapshot))
 }
 
+/// Count currently active (`warming` or `ready`) standby PVCs in `namespace`,
+/// both globally and for the exact `(snapshot_id, pool_name, pool_revision)`
+/// variant so cold-boot (`--profile`) and live-restore variants do not starve
+/// each other during staging or replenishment.
+pub async fn count_active_standby_pvcs_for_pool(
+    pool: &PgPool,
+    namespace: &str,
+    snapshot_id: &str,
+    pool_name: &str,
+    pool_revision: &str,
+) -> anyhow::Result<(i64, i64)> {
+    let (total, for_pool): (i64, i64) = sqlx::query_as(
+        r#"SELECT COUNT(*) FILTER (WHERE state IN ('warming', 'ready'))::bigint,
+                  COUNT(*) FILTER (
+                      WHERE snapshot_id = $2
+                        AND pool_name = $3
+                        AND pool_revision = $4
+                        AND state IN ('warming', 'ready')
+                  )::bigint
+             FROM snapshot_standby_pvcs
+            WHERE namespace = $1"#,
+    )
+    .bind(namespace)
+    .bind(snapshot_id)
+    .bind(pool_name)
+    .bind(pool_revision)
+    .fetch_one(pool)
+    .await?;
+    Ok((total, for_pool))
+}
+
 /// List standby PVC rows in `namespace` that require leader reconciliation:
 /// all non-leased rows plus any `'leased'` rows older than 60s that were never
 /// recorded on `sandbox_environment_backend` (e.g. crash between lease and

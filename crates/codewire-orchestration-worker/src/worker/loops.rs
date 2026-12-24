@@ -78,11 +78,19 @@ pub struct BackgroundDrainOutcome {
     pub temporal_drained: bool,
 }
 
+/// Extra bounded wait after cancelling `force_abort` so the Temporal worker
+/// thread finishes dropping its runtime before the main Tokio runtime exits.
+const TEMPORAL_FORCE_ABORT_JOIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Awaits `leader_handle` and `temporal_handle` concurrently up to `grace` so
 /// in-flight Temporal activities and leader advisory-lock step-down finish
 /// cleanly before the orchestration process exits.
+///
+/// If the Temporal worker exceeds `grace`, its `force_abort` token is
+/// cancelled and the thread is given a brief bounded window to drop in-flight
+/// activities before the main Tokio runtime tears down shared clients.
 pub async fn drain_background_workers(
-    temporal_handle: Option<std::thread::JoinHandle<()>>,
+    temporal_handle: Option<crate::temporal::TemporalWorkerHandle>,
     leader_handle: Option<tokio::task::JoinHandle<()>>,
     grace: Duration,
 ) -> BackgroundDrainOutcome {
@@ -116,8 +124,9 @@ pub async fn drain_background_workers(
         let Some(handle) = temporal_handle else {
             return true;
         };
-        let join = tokio::task::spawn_blocking(move || handle.join());
-        match tokio::time::timeout_at(deadline, join).await {
+        let (thread_handle, force_abort) = handle.into_parts();
+        let mut join = tokio::task::spawn_blocking(move || thread_handle.join());
+        match tokio::time::timeout_at(deadline, &mut join).await {
             Ok(Ok(Ok(()))) => {
                 tracing::info!("temporal worker drained cleanly");
                 true
@@ -133,8 +142,26 @@ pub async fn drain_background_workers(
             Err(_) => {
                 tracing::warn!(
                     grace = ?grace,
-                    "temporal worker did not finish within shutdown grace; exiting"
+                    "temporal worker did not finish within shutdown grace; aborting in-flight activities"
                 );
+                force_abort.cancel();
+                match tokio::time::timeout(TEMPORAL_FORCE_ABORT_JOIN_GRACE, &mut join).await {
+                    Ok(Ok(Ok(()))) => {
+                        tracing::info!("temporal worker thread exited after force abort");
+                    }
+                    Ok(Ok(Err(_panic))) => {
+                        tracing::warn!("temporal worker thread panicked during force abort");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "temporal worker join task failed after force abort");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            grace = ?TEMPORAL_FORCE_ABORT_JOIN_GRACE,
+                            "temporal worker thread did not exit after force abort; exiting"
+                        );
+                    }
+                }
                 false
             }
         }
@@ -2443,10 +2470,13 @@ mod tests {
         });
 
         let temporal_flag = temporal_done.clone();
-        let temporal_handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            temporal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let temporal_handle = crate::temporal::TemporalWorkerHandle::from_parts(
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                temporal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            CancellationToken::new(),
+        );
 
         let outcome = drain_background_workers(
             Some(temporal_handle),
@@ -2471,10 +2501,28 @@ mod tests {
         let hung_leader = tokio::spawn(async {
             std::future::pending::<()>().await;
         });
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let hung_temporal = std::thread::spawn(move || {
-            let _ = release_rx.recv();
-        });
+        let force_abort = CancellationToken::new();
+        let thread_abort = force_abort.clone();
+        let exited_on_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exited_flag = exited_on_abort.clone();
+        let hung_temporal = crate::temporal::TemporalWorkerHandle::from_parts(
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    tokio::select! {
+                        biased;
+                        () = thread_abort.cancelled() => {
+                            exited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        () = std::future::pending::<()>() => {}
+                    }
+                });
+            }),
+            force_abort,
+        );
 
         let started = std::time::Instant::now();
         let outcome = drain_background_workers(
@@ -2485,14 +2533,16 @@ mod tests {
         .await;
         let elapsed = started.elapsed();
 
-        let _ = release_tx.send(());
-
         assert_eq!(
             outcome,
             BackgroundDrainOutcome {
                 leader_drained: false,
                 temporal_drained: false,
             }
+        );
+        assert!(
+            exited_on_abort.load(std::sync::atomic::Ordering::SeqCst),
+            "force_abort must stop the temporal worker thread before drain returns"
         );
         assert!(
             elapsed < Duration::from_secs(1),

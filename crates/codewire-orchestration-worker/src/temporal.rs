@@ -76,7 +76,7 @@ pub use snapshot::{
     SnapshotDeleteWorkflow, snapshot_capture_workflow_id, snapshot_delete_workflow_id,
 };
 pub use worker::{
-    run_temporal_worker, run_temporal_worker_for_role, spawn_temporal_worker,
+    TemporalWorkerHandle, run_temporal_worker, run_temporal_worker_for_role, spawn_temporal_worker,
     spawn_temporal_worker_for_role,
 };
 

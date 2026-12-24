@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use super::snapshot_prebind::annotate_pvc_selected_node;
 use super::snapshot_standby_store::{
     NewSnapshotStandbyPvc, SnapshotStandbyPvcRow, SnapshotStandbyPvcState,
-    count_active_standby_pvcs, delete_standby_pvc_row, insert_warming_standby_pvc,
+    count_active_standby_pvcs_for_pool, delete_standby_pvc_row, insert_warming_standby_pvc,
     list_reconciler_standby_pvcs, mark_standby_pvc_draining,
     mark_standby_pvcs_draining_for_snapshot, promote_standby_pvc_ready, refresh_standby_pvcs_ttl,
     snapshot_is_ready,
@@ -51,17 +51,20 @@ const MAX_TEARDOWNS_PER_PASS: usize = 16;
 /// loop so a continuous burst cannot starve a single background task.
 const MAX_REPLENISH_PASSES: usize = 4;
 
-/// Per-`(namespace, snapshot_id)` singleflight map preventing concurrent burst
-/// leases from overshooting `members_per_snapshot` or `max_total`. Value is
-/// `true` when another caller requested a follow-up check while a pass is in
-/// flight.
+type ReplenishKey = (String, String, String, String);
+
+/// Per-`(namespace, snapshot_id, pool_name, pool_revision)` singleflight map
+/// preventing concurrent burst leases from overshooting `members_per_snapshot`
+/// or `max_total`, while keeping live-restore and cold-boot (`--profile`)
+/// replenishment independent. Value is `true` when another caller requested a
+/// follow-up check while a pass is in flight.
 #[derive(Default)]
 struct ReplenishCoalescer {
-    in_flight: Mutex<HashMap<(String, String), bool>>,
+    in_flight: Mutex<HashMap<ReplenishKey, bool>>,
 }
 
 impl ReplenishCoalescer {
-    fn try_acquire(&self, key: (String, String)) -> Option<ReplenishGuard<'_>> {
+    fn try_acquire(&self, key: ReplenishKey) -> Option<ReplenishGuard<'_>> {
         let mut map = self
             .in_flight
             .lock()
@@ -77,7 +80,7 @@ impl ReplenishCoalescer {
         })
     }
 
-    fn take_recheck(&self, key: &(String, String)) -> bool {
+    fn take_recheck(&self, key: &ReplenishKey) -> bool {
         let mut map = self
             .in_flight
             .lock()
@@ -91,7 +94,7 @@ impl ReplenishCoalescer {
         }
     }
 
-    fn release(&self, key: &(String, String)) {
+    fn release(&self, key: &ReplenishKey) {
         let mut map = self
             .in_flight
             .lock()
@@ -102,7 +105,7 @@ impl ReplenishCoalescer {
 
 struct ReplenishGuard<'a> {
     coalescer: &'a ReplenishCoalescer,
-    key: (String, String),
+    key: ReplenishKey,
 }
 
 impl ReplenishGuard<'_> {
@@ -122,18 +125,39 @@ fn replenish_coalescer() -> &'static ReplenishCoalescer {
     COALESCER.get_or_init(ReplenishCoalescer::default)
 }
 
-/// Compute how many standby PVCs to create given current active counts and
-/// configured caps (`members_per_snapshot` and `max_total`).
-pub(crate) fn standby_pvcs_needed(
-    cfg: SnapshotStandbyPvcConfig,
+/// Split `members_per_snapshot` between `(live_restore_target, cold_boot_target)`
+/// when a snapshot has a live checkpoint. Credential-projected (`--profile` /
+/// `--secrets`) snapshot creates intentionally cold-boot (`vm_restore_generation
+/// = None`), producing a distinct `(pool_name, pool_revision)`. Reserving a
+/// share of the per-snapshot budget for the cold-boot variant ensures the first
+/// `--profile` create also hits a pre-Bound standby PVC.
+pub(crate) fn standby_variant_budgets(
+    members_per_snapshot: usize,
+    has_live_checkpoint: bool,
+) -> (usize, usize) {
+    if !has_live_checkpoint {
+        return (0, members_per_snapshot);
+    }
+    if members_per_snapshot < 2 {
+        return (members_per_snapshot, 0);
+    }
+    let cold_target = (members_per_snapshot / 3).max(1);
+    (members_per_snapshot - cold_target, cold_target)
+}
+
+/// Compute how many standby PVCs to create given current active counts,
+/// per-variant target, and global cap (`max_total`).
+pub(crate) fn standby_pvcs_needed_for_target(
+    max_total: usize,
+    target_for_pool: usize,
     total_active: i64,
-    for_snapshot: i64,
+    for_pool: i64,
 ) -> usize {
     let total_active = usize::try_from(total_active.max(0)).unwrap_or(usize::MAX);
-    let for_snapshot = usize::try_from(for_snapshot.max(0)).unwrap_or(usize::MAX);
-    let remaining_global = cfg.max_total.saturating_sub(total_active);
-    cfg.members_per_snapshot
-        .saturating_sub(for_snapshot)
+    let for_pool = usize::try_from(for_pool.max(0)).unwrap_or(usize::MAX);
+    let remaining_global = max_total.saturating_sub(total_active);
+    target_for_pool
+        .saturating_sub(for_pool)
         .min(remaining_global)
 }
 
@@ -235,6 +259,11 @@ pub struct ReplenishSnapshotStandbyInput {
 
 /// Immediately stage up to `cfg.members_per_snapshot` standby CoW PVCs for a
 /// newly-ready live `standard` snapshot, respecting `cfg.max_total`.
+///
+/// When `input.vm_restore_generation.is_some()`, splits the per-snapshot budget
+/// between live-restore and cold-boot (`vm_restore_generation = None`) variants
+/// so credential-projected (`--profile` / `--secrets`) snapshot creates also
+/// lease a pre-Bound standby PVC instead of falling back to a fresh CSI clone.
 pub async fn stage_standby_pvcs_for_snapshot(
     kube: &kube::Client,
     pool: &PgPool,
@@ -249,40 +278,57 @@ pub async fn stage_standby_pvcs_for_snapshot(
     }
 
     let render_cfg = KubernetesRenderConfig::from(worker_cfg);
-    let opts = render_cfg.snapshot_standby_pvc_opts(
-        &input.image,
-        input.shape,
-        &input.snapshot_id,
-        input.restore_size_gib,
-        input.vm_restore_generation,
-        input.systemd_workspace,
-        input.dedicated_cpu,
-        input.storage_layout,
-    )?;
-    let template = render_sandbox_template(&input.namespace, &opts);
-    let revision = pool_revision(&template["spec"]);
-    let pool_name = cold_pool_name(input.shape, &revision)?;
     let size_gib =
         i32::try_from(input.restore_size_gib.max(input.shape.disk_gib)).unwrap_or(i32::MAX);
+    let (live_target, cold_target) = standby_variant_budgets(
+        standby_cfg.members_per_snapshot,
+        input.vm_restore_generation.is_some(),
+    );
 
-    let replenish = ReplenishSnapshotStandbyInput {
-        namespace: input.namespace.clone(),
-        org_id: input.org_id.clone(),
-        snapshot_id: input.snapshot_id.clone(),
-        storage_node: input.storage_node.clone(),
-        pool_name,
-        pool_revision: revision,
-        size_gib,
-        template,
-    };
-    stage_standby_pvcs_from_template(kube, pool, standby_cfg, &replenish).await
+    let mut total_staged = 0usize;
+    for (vm_gen, target) in [
+        (input.vm_restore_generation, live_target),
+        (None, cold_target),
+    ] {
+        if target == 0 {
+            continue;
+        }
+        let opts = render_cfg.snapshot_standby_pvc_opts(
+            &input.image,
+            input.shape,
+            &input.snapshot_id,
+            input.restore_size_gib,
+            vm_gen,
+            input.systemd_workspace,
+            input.dedicated_cpu,
+            input.storage_layout,
+        )?;
+        let template = render_sandbox_template(&input.namespace, &opts);
+        let revision = pool_revision(&template["spec"]);
+        let pool_name = cold_pool_name(input.shape, &revision)?;
+        let replenish = ReplenishSnapshotStandbyInput {
+            namespace: input.namespace.clone(),
+            org_id: input.org_id.clone(),
+            snapshot_id: input.snapshot_id.clone(),
+            storage_node: input.storage_node.clone(),
+            pool_name,
+            pool_revision: revision,
+            size_gib,
+            template,
+        };
+        total_staged +=
+            stage_standby_pvcs_from_template(kube, pool, standby_cfg, target, &replenish).await?;
+    }
+    Ok(total_staged)
 }
 
 /// Asynchronously refresh TTL on active standby PVCs for `input.snapshot_id`
 /// and replenish up to `cfg.members_per_snapshot` (bounded by `cfg.max_total`).
 ///
-/// Coalesced per `(namespace, snapshot_id)` so concurrent burst leases never
-/// overshoot the configured per-snapshot or global caps.
+/// Coalesced per `(namespace, snapshot_id, pool_name, pool_revision)` so
+/// concurrent burst leases never overshoot the configured per-variant or global
+/// caps while keeping live-restore and `--profile` cold-boot variants
+/// independent.
 pub async fn replenish_standby_pvcs_for_snapshot(
     kube: &kube::Client,
     pool: &PgPool,
@@ -314,7 +360,12 @@ pub async fn replenish_standby_pvcs_for_snapshot(
         );
     }
 
-    let key = (input.namespace.clone(), input.snapshot_id.clone());
+    let key = (
+        input.namespace.clone(),
+        input.snapshot_id.clone(),
+        input.pool_name.clone(),
+        input.pool_revision.clone(),
+    );
     let Some(guard) = replenish_coalescer().try_acquire(key) else {
         return Ok(0);
     };
@@ -324,7 +375,14 @@ pub async fn replenish_standby_pvcs_for_snapshot(
         if pass > 0 && !snapshot_is_ready(pool, &input.org_id, &input.snapshot_id).await? {
             break;
         }
-        total_staged += stage_standby_pvcs_from_template(kube, pool, standby_cfg, input).await?;
+        total_staged += stage_standby_pvcs_from_template(
+            kube,
+            pool,
+            standby_cfg,
+            standby_cfg.members_per_snapshot,
+            input,
+        )
+        .await?;
         if !guard.take_recheck() {
             break;
         }
@@ -336,11 +394,23 @@ async fn stage_standby_pvcs_from_template(
     kube: &kube::Client,
     pool: &PgPool,
     standby_cfg: SnapshotStandbyPvcConfig,
+    target_for_pool: usize,
     input: &ReplenishSnapshotStandbyInput,
 ) -> anyhow::Result<usize> {
-    let (total_active, for_snapshot) =
-        count_active_standby_pvcs(pool, &input.namespace, &input.snapshot_id).await?;
-    let needed = standby_pvcs_needed(standby_cfg, total_active, for_snapshot);
+    let (total_active, for_pool) = count_active_standby_pvcs_for_pool(
+        pool,
+        &input.namespace,
+        &input.snapshot_id,
+        &input.pool_name,
+        &input.pool_revision,
+    )
+    .await?;
+    let needed = standby_pvcs_needed_for_target(
+        standby_cfg.max_total,
+        target_for_pool,
+        total_active,
+        for_pool,
+    );
     if needed == 0 {
         return Ok(0);
     }
@@ -606,41 +676,78 @@ mod tests {
             ttl_seconds: 600,
             max_total: 16,
         };
-        assert_eq!(standby_pvcs_needed(cfg, 0, 0), 5);
-        assert_eq!(standby_pvcs_needed(cfg, 4, 4), 1);
-        assert_eq!(standby_pvcs_needed(cfg, 5, 5), 0);
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 0, 0),
+            5
+        );
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 4, 4),
+            1
+        );
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 5, 5),
+            0
+        );
         // Global max_total caps replenishment even when snapshot has < members.
-        assert_eq!(standby_pvcs_needed(cfg, 14, 1), 2);
-        assert_eq!(standby_pvcs_needed(cfg, 16, 0), 0);
-        assert_eq!(standby_pvcs_needed(cfg, 20, 0), 0);
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 14, 1),
+            2
+        );
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 16, 0),
+            0
+        );
+        assert_eq!(
+            standby_pvcs_needed_for_target(cfg.max_total, cfg.members_per_snapshot, 20, 0),
+            0
+        );
+    }
+
+    #[test]
+    fn standby_variant_budgets_reserves_cold_boot_share_for_live_snapshots() {
+        assert_eq!(standby_variant_budgets(5, true), (4, 1));
+        assert_eq!(standby_variant_budgets(6, true), (4, 2));
+        assert_eq!(standby_variant_budgets(2, true), (1, 1));
+        assert_eq!(standby_variant_budgets(1, true), (1, 0));
+        assert_eq!(standby_variant_budgets(5, false), (0, 5));
     }
 
     #[test]
     fn replenish_coalescer_deduplicates_concurrent_keys_and_tracks_recheck() {
         let coalescer = ReplenishCoalescer::default();
-        let key_a = ("sandboxes".to_owned(), "snap-a".to_owned());
-        let key_b = ("sandboxes".to_owned(), "snap-b".to_owned());
+        let key_live = (
+            "sandboxes".to_owned(),
+            "snap-a".to_owned(),
+            "cw-pool-live".to_owned(),
+            "rev-live".to_owned(),
+        );
+        let key_cold = (
+            "sandboxes".to_owned(),
+            "snap-a".to_owned(),
+            "cw-pool-cold".to_owned(),
+            "rev-cold".to_owned(),
+        );
 
-        let guard_a = coalescer
-            .try_acquire(key_a.clone())
+        let guard_live = coalescer
+            .try_acquire(key_live.clone())
             .expect("first acquire succeeds");
-        assert!(!guard_a.take_recheck());
+        assert!(!guard_live.take_recheck());
 
-        // Different snapshot can replenish concurrently.
-        let guard_b = coalescer
-            .try_acquire(key_b.clone())
-            .expect("independent snapshot acquires concurrently");
-        drop(guard_b);
+        // Cold-boot (--profile) variant for the same snapshot can replenish concurrently.
+        let guard_cold = coalescer
+            .try_acquire(key_cold)
+            .expect("independent variant acquires concurrently");
+        drop(guard_cold);
 
-        // Concurrent request for same snapshot coalesces into a single recheck.
-        assert!(coalescer.try_acquire(key_a.clone()).is_none());
-        assert!(coalescer.try_acquire(key_a.clone()).is_none());
-        assert!(guard_a.take_recheck());
-        assert!(!guard_a.take_recheck());
+        // Concurrent request for same variant coalesces into a single recheck.
+        assert!(coalescer.try_acquire(key_live.clone()).is_none());
+        assert!(coalescer.try_acquire(key_live.clone()).is_none());
+        assert!(guard_live.take_recheck());
+        assert!(!guard_live.take_recheck());
 
-        drop(guard_a);
+        drop(guard_live);
         assert!(
-            coalescer.try_acquire(key_a).is_some(),
+            coalescer.try_acquire(key_live).is_some(),
             "key must be released on drop"
         );
     }
