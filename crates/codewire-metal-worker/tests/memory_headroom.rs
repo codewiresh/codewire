@@ -217,3 +217,61 @@ async fn worker_base_and_vmm_overhead_prevent_full_cgroup_packing_even_without_w
         StatusCode::CREATED
     );
 }
+
+#[tokio::test]
+async fn large_shape_warm_standby_is_admitted_without_double_counting_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    // 32 GiB node with 1 ready 8c/16G warm standby (16,512 MiB) already resident.
+    vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 8,
+            memory_mib: 16_384,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 1,
+        }],
+        Vec::new(),
+    );
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-32gi-multishape".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 32_768,
+                max_vms: 32,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::with_memory_limit_mib(32_768)),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap(),
+    );
+    let app = build_router(ServerState {
+        manager,
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    });
+
+    // Claiming the ready 8c/16G warm standby transfers its already-accounted
+    // 16,512 MiB from warm_pool to active instead of double-counting (which
+    // would exceed 32,768 - 512 = 32,256 MiB and falsely return 503).
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-8c-16g-warm", 8, 16_384)).await,
+        StatusCode::CREATED
+    );
+
+    // Clear the warm standby hint to reflect the standby having been popped.
+    vmm.set_scheduler_hints(Vec::new(), Vec::new());
+
+    // A second 8c/16G cold boot exceeds 32,256 MiB (16,512 + 16,512 = 33,024)
+    // and must still fail closed with 503.
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-8c-16g-second", 8, 16_384)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

@@ -224,8 +224,8 @@ pub struct MetalHostedStandbySpec {
     #[serde(default)]
     pub custom_image: Option<MetalCustomOciImage>,
     /// Optional fresh random claim UID used to pre-boot `systemd` + unbound
-    /// zero-secret `cw-daemon` inside a warm standby before tenant claim
-    /// (#8109). Must remain `None` for golden snapshot capture (pre-handover).
+    /// zero-secret `cw-daemon` inside a warm standby or post-systemd golden
+    /// snapshot before tenant claim (#8109).
     #[serde(default)]
     pub standby_claim_uid: Option<String>,
     /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
@@ -1048,14 +1048,14 @@ pub fn seed_empty_state_disk_from_template(
     Ok(Some((dst, mode.as_str())))
 }
 
-pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+pub const GOLDEN_SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 pub const GOLDEN_MANIFEST_FILE: &str = "manifest.json";
-const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v2\0";
+const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v3\0";
 
-/// Serializable metadata for a content-addressed pre-handover golden snapshot
-/// captured right after kernel + initrd + network readiness and strictly before
-/// `hosted::hand_over` or `systemd` starts (zero tenant state, zero machine-id,
-/// zero SSH host keys, zero tailnet identity).
+/// Serializable metadata for a content-addressed golden snapshot captured
+/// post-systemd/post-boot (when supported by the guest initramfs, with
+/// `preboot_without_tokens = true`, zero secrets/tokens/keys on disk, and
+/// machine-id + CRNG reset on restore/activate) or pre-handover fallback.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoldenSnapshotManifest {
@@ -1077,6 +1077,12 @@ pub struct GoldenSnapshotManifest {
     pub cw_runtime_catalog_generation: Option<String>,
     pub daemon_vsock_port: u32,
     pub image_disk: Option<CheckpointImageDisk>,
+    /// When `Some`, the golden snapshot was captured post-systemd/post-boot
+    /// (`preboot_without_tokens = true`) with zero secrets/tokens/keys and
+    /// `systemd` + unbound `cw-daemon` already running under this ephemeral
+    /// standby claim UID (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prebooted_claim_uid: Option<String>,
 }
 
 impl GoldenSnapshotManifest {
@@ -1085,6 +1091,7 @@ impl GoldenSnapshotManifest {
         spec: &MetalHostedStandbySpec,
         workspace_image: &str,
         restore: &RestoreBoot,
+        prebooted_claim_uid: Option<String>,
     ) -> Self {
         Self {
             schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
@@ -1105,6 +1112,7 @@ impl GoldenSnapshotManifest {
             cw_runtime_catalog_generation: restore.cw_runtime_catalog_generation.clone(),
             daemon_vsock_port: restore.daemon_vsock_port,
             image_disk: restore.image_disk.clone(),
+            prebooted_claim_uid,
         }
     }
 
@@ -1199,8 +1207,9 @@ pub fn compute_golden_snapshot_key_for_image(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Boot a clean unclaimed standby VM, pause + snapshot it right before
-/// `hosted::hand_over` (zero tenant state / machine-id / SSH keys), stop the
+/// Boot a clean unclaimed standby VM (post-systemd/post-boot when
+/// `spec.standby_claim_uid` is `Some` and supported by the guest initramfs,
+/// with zero secrets/tokens/keys on disk), pause + snapshot it, stop the
 /// template VMM so 0 idle RAM remains, and write the self-contained golden
 /// bundle into `output_dir` (`manifest.json`, `vmm/*`, `disks/state.raw`).
 pub async fn capture_metal_hosted_golden_snapshot(
@@ -1211,6 +1220,7 @@ pub async fn capture_metal_hosted_golden_snapshot(
 ) -> Result<GoldenSnapshotManifest, PodRuntimeError> {
     let t_capture = Instant::now();
     let (runner, mut standby) = boot_standby_with_runner(cfg, spec).await?;
+    let prebooted_claim_uid = standby.prebooted_claim_uid.clone();
     let op_id = uuid::Uuid::new_v4();
     let hibernation = match runner.hibernate(&mut standby.running, op_id).await {
         Ok(hibernation) => hibernation,
@@ -1246,8 +1256,13 @@ pub async fn capture_metal_hosted_golden_snapshot(
         .as_ref()
         .map(|custom| custom.image_ref.as_str())
         .unwrap_or(cfg.workspace_image.as_str());
-    let manifest =
-        GoldenSnapshotManifest::from_restore(key, spec, workspace_image, &hibernation.restore);
+    let manifest = GoldenSnapshotManifest::from_restore(
+        key,
+        spec,
+        workspace_image,
+        &hibernation.restore,
+        prebooted_claim_uid,
+    );
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|_| PodRuntimeError::Setting("encode golden snapshot manifest"))?;
     let manifest_path = out_root.join(GOLDEN_MANIFEST_FILE);
@@ -1257,8 +1272,9 @@ pub async fn capture_metal_hosted_golden_snapshot(
     file.set_permissions(fs::Permissions::from_mode(0o400))?;
 
     eprintln!(
-        "metal-hosted-timing: phase=golden-capture key={} vcpus={} memory_mib={} disk_gib={} memory_write_ms={} capture_total_ms={}",
+        "metal-hosted-timing: phase=golden-capture key={} post_systemd={} vcpus={} memory_mib={} disk_gib={} memory_write_ms={} capture_total_ms={}",
         &manifest.key[..12.min(manifest.key.len())],
+        manifest.prebooted_claim_uid.is_some(),
         spec.vcpus,
         spec.memory_mib,
         spec.disk_gib,
@@ -1579,7 +1595,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         MetalHostedStandbyVm {
             running,
             log_forwarder,
-            prebooted_claim_uid: None,
+            prebooted_claim_uid: manifest.prebooted_claim_uid.clone(),
             boot: sleep::MetalVmBootContext {
                 runner: Some(runner),
                 engine_root,
@@ -1595,9 +1611,10 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     .await?;
 
     eprintln!(
-        "metal-hosted-timing: phase=golden-restore vm_id={} key={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
+        "metal-hosted-timing: phase=golden-restore vm_id={} key={} post_systemd={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
         spec.vm_id,
         &manifest.key[..12.min(manifest.key.len())],
+        manifest.prebooted_claim_uid.is_some(),
         runner_init_ms,
         prepare_ms,
         admit_ms,
@@ -1861,6 +1878,7 @@ mod tests {
                 image_disk_id: "1".repeat(64),
                 build_id: "2".repeat(32),
             }),
+            prebooted_claim_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
         };
         fs::write(
             active_dir.join(GOLDEN_MANIFEST_FILE),
@@ -1929,6 +1947,7 @@ mod tests {
             cw_runtime_catalog_generation: Some("f".repeat(64)),
             daemon_vsock_port: 7777,
             image_disk: None,
+            prebooted_claim_uid: None,
         };
         fs::write(
             golden_dir.join(GOLDEN_MANIFEST_FILE),

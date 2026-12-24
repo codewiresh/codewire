@@ -270,19 +270,26 @@ impl MetalScheduler {
             let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
             let required_memory_mib =
                 vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
-
-            if free_vcpus < resources.vcpus
-                || free_memory_mib < required_memory_mib
-                || free_vm_slots == 0
-            {
-                continue;
-            }
-
             let warm_tier = if require_sev_snp {
                 WarmAffinityTier::Cold
             } else {
                 warm_affinity_tier(cap, resources, image_ref)
             };
+            // A ready matching warm standby's memory is already accounted inside
+            // `cap.used_memory_mib`; claiming it transfers that standby from
+            // warm_pool to active with 0 net additional RAM (#8109 L10).
+            let effective_free_memory_mib = if warm_tier == WarmAffinityTier::WarmStandby {
+                free_memory_mib.saturating_add(required_memory_mib)
+            } else {
+                free_memory_mib
+            };
+
+            if free_vcpus < resources.vcpus
+                || effective_free_memory_mib < required_memory_mib
+                || free_vm_slots == 0
+            {
+                continue;
+            }
             let org_active_vms = cap
                 .active_vms_by_org
                 .get(org_id)
@@ -329,9 +336,9 @@ impl MetalScheduler {
         let reserved_memory_mib =
             vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
         let mut warm_slot_idx = None;
+        let mut charged_memory_mib = reserved_memory_mib;
         if let Some(slot) = state.nodes.get_mut(idx) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
-            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(reserved_memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_add(1);
             let org_reserved = slot
                 .reserved_vms_by_org
@@ -347,13 +354,18 @@ impl MetalScheduler {
             {
                 hint.ready_count = hint.ready_count.saturating_sub(1);
                 warm_slot_idx = Some(pos);
+                // Claiming a ready warm standby reuses its already-accounted
+                // memory inside `cap.used_memory_mib`, so do not double-charge
+                // `slot.reserved_memory_mib` within the capacity cache TTL.
+                charged_memory_mib = 0;
             }
+            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(charged_memory_mib);
         }
         ReservationReceipt {
             idx,
             org_id: org_id.to_owned(),
             vcpus: resources.vcpus,
-            memory_mib: reserved_memory_mib,
+            memory_mib: charged_memory_mib,
             warm_slot_idx,
         }
     }

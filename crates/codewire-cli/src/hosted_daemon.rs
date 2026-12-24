@@ -125,8 +125,6 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     #[cfg(target_os = "linux")]
     let measured = config.measured().is_some();
     #[cfg(target_os = "linux")]
-    let bind_host_key = prepare_bind_host_key(&paths, &client);
-    #[cfg(target_os = "linux")]
     let inline_binding_pubkey = std::env::var(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
         .ok()
         .map(|v| v.trim().to_owned())
@@ -210,6 +208,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                 &config,
                 inline_binding_pubkey.as_deref(),
                 preboot_standby,
+                || prepare_bind_host_key(&paths, &client),
             )
         },
         check,
@@ -228,14 +227,19 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     )
     .await?;
     #[cfg(target_os = "linux")]
-    let (config, bound, inline_bound) = {
+    let (config, bound, inline_bound, bind_host_key) = {
         let mut cfg = config;
         if let Some(adopted_uid) = inline_result.adopted_pod_uid {
             cfg = cfg
                 .for_restored_pod(adopted_uid, None)
                 .context("adopt verified inline binding pod_uid")?;
         }
-        (cfg, inline_result.bound, inline_result.from_inline)
+        (
+            cfg,
+            inline_result.bound,
+            inline_result.from_inline,
+            inline_result.bind_host_key,
+        )
     };
     paths
         .install_binding(&bound.binding)

@@ -74,14 +74,23 @@ pub const CW_METAL_PLATFORM_PEERS_ENV: &str = "CW_METAL_PLATFORM_PEERS";
 /// Directory containing internal TLS roots for workspace binding.
 pub const CW_METAL_BINDING_TLS_ROOTS_DIR_ENV: &str = "CW_METAL_BINDING_TLS_ROOTS_DIR";
 /// Optional comma-separated list of local warm-pool shapes
-/// (`count:vcpus:memory_mib:disk_gib`, e.g. `2:1:1024:120,1:2:8192:120`).
+/// (`count:vcpus:memory_mib:disk_gib`, e.g.
+/// `4:1:1024:120,2:2:8192:120,2:4:8192:120,1:8:16384:120`).
 /// Each standby VM boots full `HostedWorkspaceInit::Systemd` with zero tenant
-/// state and waits at the vsock `hosted::hand_over` gate.
+/// state and waits for tenant tokens on activate.
 pub const CW_METAL_WARM_POOL_SHAPES_ENV: &str = "CW_METAL_WARM_POOL_SHAPES";
+/// Optional explicit per-node memory ceiling (MiB, `>= 512`) for resident and
+/// booting warm-pool standbys (#8109 L10).
+pub const CW_METAL_WARM_POOL_MAX_MEMORY_MIB_ENV: &str = "CW_METAL_WARM_POOL_MAX_MEMORY_MIB";
+/// Optional percentage (`1..=80`) of node allocatable memory that warm-pool
+/// standbys may occupy (#8109 L10). When both MiB and percent caps are set,
+/// the stricter limit applies.
+pub const CW_METAL_WARM_POOL_MAX_MEMORY_PERCENT_ENV: &str = "CW_METAL_WARM_POOL_MAX_MEMORY_PERCENT";
 /// Opt-in flag (`true`/`1`/`yes`) enabling automatic content-addressed
-/// pre-handover golden snapshots (`vm.snapshot` + `vm.restore` with
-/// `memory_restore_mode=copyonwrite`) to eliminate the ~2.9s kernel+initrd
-/// cold boot with 0 idle RAM.
+/// post-systemd/post-boot golden snapshots (`vm.snapshot` + `vm.restore` with
+/// `memory_restore_mode=copyonwrite`, zero secrets/tokens/keys, machine-id and
+/// CRNG reset on activate) to eliminate both kernel+initrd and pre-systemd
+/// boot tax with 0 idle RAM.
 pub const CW_METAL_AUTO_GOLDEN_SNAPSHOT_ENV: &str = "CW_METAL_AUTO_GOLDEN_SNAPSHOT";
 /// Maximum number of recently used custom OCI images that keep 1 pre-booted
 /// zero-secret warm standby (LRU-evicted, default `1`, max `4`, `0` disables).
@@ -451,6 +460,7 @@ pub struct WarmPoolTarget {
 /// Parse `CW_METAL_WARM_POOL_SHAPES` (`count:vcpus:memory_mib:disk_gib,...`).
 pub fn parse_warm_pool_shapes(raw: &str) -> anyhow::Result<Vec<WarmPoolTarget>> {
     let mut targets = Vec::new();
+    let mut seen_shapes = HashSet::new();
     let mut total = 0usize;
     for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let parts: Vec<&str> = entry.split(':').collect();
@@ -471,22 +481,24 @@ pub fn parse_warm_pool_shapes(raw: &str) -> anyhow::Result<Vec<WarmPoolTarget>> 
             format!("{CW_METAL_WARM_POOL_SHAPES_ENV}: invalid disk_gib in {entry:?}")
         })?;
         anyhow::ensure!(
-            count > 0 && vcpus > 0 && memory_mib >= 512 && disk_gib >= 2,
+            count > 0 && (1..=64).contains(&vcpus) && memory_mib >= 512 && disk_gib >= 2,
             "{CW_METAL_WARM_POOL_SHAPES_ENV}: out-of-range values in {entry:?}"
+        );
+        let shape = WarmPoolShape {
+            vcpus,
+            memory_mib,
+            disk_gib,
+        };
+        anyhow::ensure!(
+            seen_shapes.insert(shape),
+            "{CW_METAL_WARM_POOL_SHAPES_ENV}: duplicate shape {vcpus}c/{memory_mib}MiB/{disk_gib}GiB in {entry:?}"
         );
         total = total.saturating_add(count);
         anyhow::ensure!(
             total <= MAX_WARM_POOL_TOTAL,
             "{CW_METAL_WARM_POOL_SHAPES_ENV}: total standby count {total} exceeds max {MAX_WARM_POOL_TOTAL}"
         );
-        targets.push(WarmPoolTarget {
-            count,
-            shape: WarmPoolShape {
-                vcpus,
-                memory_mib,
-                disk_gib,
-            },
-        });
+        targets.push(WarmPoolTarget { count, shape });
     }
     Ok(targets)
 }
@@ -534,6 +546,7 @@ struct StandbySupervisor {
 
 struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
+    memory_cap: crate::memory_budget::WarmPoolMemoryCap,
     /// Lock ordering invariant: whenever both `oci_targets` and `ready` are
     /// acquired together, ALWAYS lock `oci_targets` before `ready`.
     ready: Mutex<HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>>,
@@ -1074,6 +1087,32 @@ impl HostedGuestVmmBackend {
                 if targets.is_empty() {
                     None
                 } else {
+                    let max_memory_mib = match std::env::var(CW_METAL_WARM_POOL_MAX_MEMORY_MIB_ENV)
+                    {
+                        Ok(raw) => {
+                            crate::memory_budget::WarmPoolMemoryCap::parse_max_memory_mib(&raw)
+                                .map_err(|msg| {
+                                    anyhow!("{CW_METAL_WARM_POOL_MAX_MEMORY_MIB_ENV}: {msg}")
+                                })?
+                        }
+                        Err(_) => None,
+                    };
+                    let max_memory_percent =
+                        match std::env::var(CW_METAL_WARM_POOL_MAX_MEMORY_PERCENT_ENV) {
+                            Ok(raw) => {
+                                crate::memory_budget::WarmPoolMemoryCap::parse_max_memory_percent(
+                                    &raw,
+                                )
+                                .map_err(|msg| {
+                                    anyhow!("{CW_METAL_WARM_POOL_MAX_MEMORY_PERCENT_ENV}: {msg}")
+                                })?
+                            }
+                            Err(_) => None,
+                        };
+                    let memory_cap = crate::memory_budget::WarmPoolMemoryCap {
+                        max_memory_mib,
+                        max_memory_percent,
+                    };
                     let oci_lru_max = std::env::var(CW_METAL_OCI_WARM_STANDBY_MAX_ENV)
                         .ok()
                         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1086,6 +1125,7 @@ impl HostedGuestVmmBackend {
                         .clamp(10, MAX_OCI_WARM_STANDBY_TTL_SECS);
                     Some(WarmPoolState {
                         targets,
+                        memory_cap,
                         ready: Mutex::new(HashMap::new()),
                         in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
                         oci_lru_max,
@@ -1200,6 +1240,11 @@ impl HostedGuestVmmBackend {
     }
 
     fn can_admit_standby(&self, guest_memory_mib: u32) -> bool {
+        let cap = self
+            .warm_pool
+            .as_ref()
+            .map(|pool| pool.memory_cap)
+            .unwrap_or_default();
         let budget = self
             .memory_budget
             .lock()
@@ -1208,7 +1253,7 @@ impl HostedGuestVmmBackend {
         match budget {
             Some(budget) => {
                 let warm_mib = self.warm_pool_memory_mib(budget.per_vm_overhead_mib());
-                budget.can_admit(guest_memory_mib, warm_mib)
+                budget.can_admit_warm_standby(guest_memory_mib, warm_mib, cap)
             }
             None => true,
         }
@@ -1439,7 +1484,7 @@ impl HostedGuestVmmBackend {
                 memory_mib: shape.memory_mib,
                 disk_gib: shape.disk_gib,
                 custom_image,
-                standby_claim_uid: None,
+                standby_claim_uid: Some(uuid::Uuid::new_v4().to_string()),
                 workspace_block_device: None,
             },
             output_dir: tmp_out.clone(),
@@ -1852,7 +1897,8 @@ impl HostedGuestVmmBackend {
         daemon_token: &str,
         egress_token: &str,
         custom: Option<&CachedOciImage>,
-    ) -> Option<Result<VmmHandle, WorkerError>> {
+        on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
+    ) -> Option<Result<crate::vmm::VmmLaunchOutcome, WorkerError>> {
         let golden = self.golden_snapshots.as_ref()?;
         let shape = WarmPoolShape {
             vcpus: spec.resources.vcpus,
@@ -1933,10 +1979,17 @@ impl HostedGuestVmmBackend {
         }
         let stage_ms = t_stage.elapsed().as_millis();
 
+        let prebooted_claim_uid = manifest.prebooted_claim_uid.clone();
+        let activate_claim_uid = select_standby_activate_claim_uid(
+            prebooted_claim_uid.as_deref(),
+            claim_uid,
+            spec.inline_binding.is_some(),
+            on_claim_uid_selected,
+        );
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
             vm_id: spec.vm_id.clone(),
-            claim_uid: claim_uid.to_owned(),
+            claim_uid: activate_claim_uid.to_owned(),
             vcpus: spec.resources.vcpus,
             memory_mib: spec.resources.memory_mib,
             disk_gib: spec.resources.disk_gib,
@@ -2024,13 +2077,13 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        let (pid, api_socket, vsock_socket) = match reply {
+        let (pid, api_socket, vsock_socket, tokens_ack) = match reply {
             HostedSupervisorReply::Ready {
                 pid,
                 api_socket,
                 vsock_socket,
-                ..
-            } => (pid, api_socket, vsock_socket),
+                tokens_ack,
+            } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
                 let _ = fs::remove_dir_all(&engine_root);
@@ -2070,6 +2123,11 @@ impl HostedGuestVmmBackend {
             reader,
             Arc::clone(&self.runtime_logs),
         );
+        let claim_uid_override = finalize_standby_claim_uid_override(
+            prebooted_claim_uid,
+            tokens_ack.inline_bound,
+            on_claim_uid_selected,
+        );
         let handle = VmmHandle { pid, api_socket };
         self.engine_roots
             .lock()
@@ -2092,11 +2150,17 @@ impl HostedGuestVmmBackend {
             vm_id = %spec.vm_id,
             ?shape,
             key = %&key[..12.min(key.len())],
+            post_systemd = claim_uid_override.is_some() || tokens_ack.inline_bound,
+            inline_bound = tokens_ack.inline_bound,
             mem_mode,
             stage_ms,
             "restored VM from content-addressed golden snapshot"
         );
-        Some(Ok(handle))
+        Some(Ok(crate::vmm::VmmLaunchOutcome {
+            handle,
+            claim_uid_override,
+            tokens_ack,
+        }))
     }
 
     fn record_oci_warm_target(&self, shape: WarmPoolShape, image: &CachedOciImage) {
@@ -2180,8 +2244,7 @@ impl HostedGuestVmmBackend {
         };
         loop {
             self.reap_expired_oci_warm_targets().await;
-            let mut needed: Option<(WarmPoolShape, Option<CachedOciImage>)> = None;
-            {
+            let (needed, had_unadmittable_deficit) = {
                 // Lock ordering invariant: acquire `oci_targets` before `ready`
                 // (matching `record_oci_warm_target` and
                 // `reap_expired_oci_warm_targets`) to prevent AB-BA deadlock.
@@ -2190,26 +2253,49 @@ impl HostedGuestVmmBackend {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                for target in &pool.targets {
-                    let key = WarmPoolKey::default_image(target.shape);
-                    let current = guard.get(&key).map_or(0, VecDeque::len);
-                    if current < target.count {
-                        needed = Some((target.shape, None));
-                        break;
-                    }
-                }
-                if needed.is_none() && pool.oci_lru_max > 0 {
-                    for target in oci_targets.iter().rev() {
-                        let key = WarmPoolKey::oci(target.shape, &target.image.build_id);
-                        let current = guard.get(&key).map_or(0, VecDeque::len);
-                        if current < 1 {
-                            needed = Some((target.shape, Some(target.image.clone())));
-                            break;
+                let ready_counts: HashMap<WarmPoolKey, usize> =
+                    guard.iter().map(|(k, q)| (k.clone(), q.len())).collect();
+                let budget = self
+                    .memory_budget
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let warm_mib = budget.as_ref().map_or(0, |b| {
+                    let ready_mib = guard.iter().fold(0_u32, |acc, (key, queue)| {
+                        let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+                        let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                            key.shape.memory_mib,
+                            b.per_vm_overhead_mib(),
+                        );
+                        acc.saturating_add(count.saturating_mul(per_vm))
+                    });
+                    ready_mib.saturating_add(pool.in_flight_memory_mib.load(Ordering::Acquire))
+                });
+                select_next_warm_pool_refill(
+                    &pool.targets,
+                    &oci_targets,
+                    pool.oci_lru_max,
+                    &ready_counts,
+                    |guest_memory_mib| match &budget {
+                        Some(b) => {
+                            b.can_admit_warm_standby(guest_memory_mib, warm_mib, pool.memory_cap)
                         }
-                    }
-                }
-            }
+                        None => true,
+                    },
+                )
+            };
             let Some((shape, custom)) = needed else {
+                if had_unadmittable_deficit {
+                    tracing::warn!(
+                        "deferring warm-pool standby refill: no deficit shape fits within node memory cap/headroom"
+                    );
+                    let _ = tokio::time::timeout(
+                        WARM_POOL_RETRY_BACKOFF,
+                        pool.refill_notify.notified(),
+                    )
+                    .await;
+                    continue;
+                }
                 let next_ttl_wait = {
                     let oci_targets = pool
                         .oci_targets
@@ -3050,9 +3136,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                 }
             }
 
-            // Fast path 2: restore from a content-addressed pre-handover golden
-            // snapshot (0 idle RAM, eliminates ~2.9s kernel+initrd boot). Works
-            // for both the baked systemd image and cached custom OCI images.
+            // Fast path 2: restore from a content-addressed post-systemd golden
+            // snapshot (0 idle RAM, eliminates both kernel+initrd and
+            // pre-systemd boot tax). Works for both the baked systemd image and
+            // cached custom OCI images.
             if let Some(res) = self
                 .try_restore_golden_snapshot(
                     spec,
@@ -3060,19 +3147,18 @@ impl VmmBackend for HostedGuestVmmBackend {
                     &daemon_token,
                     &egress_token,
                     cached_oci.as_ref(),
+                    on_claim_uid_selected.as_ref(),
                 )
                 .await
             {
                 match res {
-                    Ok(handle) => {
-                        return Ok(crate::vmm::VmmLaunchOutcome {
-                            handle,
-                            claim_uid_override: None,
-                            tokens_ack:
-                                codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
-                        });
+                    Ok(outcome) => {
+                        return Ok(outcome);
                     }
                     Err(err) => {
+                        if let Some(cb) = &on_claim_uid_selected {
+                            cb(&claim_uid);
+                        }
                         tracing::warn!(
                             vm_id = %spec.vm_id,
                             error = %err,
@@ -3724,6 +3810,77 @@ fn drain_expired_oci_warm_targets(
     expired
 }
 
+/// Select the next deficit warm-pool shape to refill, prioritizing the lowest
+/// fill ratio (`ready / target_count`) among shapes that fit within the node's
+/// bounded warm-pool memory cap and available headroom. Skipping unfit shapes
+/// prevents a large shape (e.g. `8c/16G`) from head-of-line blocking smaller
+/// shapes (`4c/8G`, `2c/8G`, `1c/1G`), while lowest-fill-ratio selection
+/// ensures larger shapes are not starved behind smaller shapes filling all of
+/// their slots first (#8109 L10).
+///
+/// Returns `(selected_candidate, had_unadmittable_deficit)`.
+fn select_next_warm_pool_refill<F>(
+    targets: &[WarmPoolTarget],
+    oci_targets: &VecDeque<OciWarmTarget>,
+    oci_lru_max: usize,
+    ready_counts: &HashMap<WarmPoolKey, usize>,
+    mut can_admit: F,
+) -> (Option<(WarmPoolShape, Option<CachedOciImage>)>, bool)
+where
+    F: FnMut(u32) -> bool,
+{
+    let mut best: Option<(usize, usize, WarmPoolShape)> = None;
+    let mut had_unadmittable_deficit = false;
+    for target in targets {
+        if target.count == 0 {
+            continue;
+        }
+        let key = WarmPoolKey::default_image(target.shape);
+        let current = ready_counts.get(&key).copied().unwrap_or(0);
+        if current >= target.count {
+            continue;
+        }
+        if !can_admit(target.shape.memory_mib) {
+            had_unadmittable_deficit = true;
+            continue;
+        }
+        // Compare fill ratios `current / target.count` using exact integer
+        // cross-multiplication (`current * best_target < best_current * target.count`)
+        // so ties preserve configured target order.
+        let is_better = match best {
+            None => true,
+            Some((best_cur, best_target, _)) => {
+                (current as u128).saturating_mul(best_target as u128)
+                    < (best_cur as u128).saturating_mul(target.count as u128)
+            }
+        };
+        if is_better {
+            best = Some((current, target.count, target.shape));
+        }
+    }
+    if let Some((_, _, shape)) = best {
+        return (Some((shape, None)), had_unadmittable_deficit);
+    }
+    if oci_lru_max > 0 {
+        for target in oci_targets.iter().rev() {
+            let key = WarmPoolKey::oci(target.shape, &target.image.build_id);
+            let current = ready_counts.get(&key).copied().unwrap_or(0);
+            if current >= 1 {
+                continue;
+            }
+            if !can_admit(target.shape.memory_mib) {
+                had_unadmittable_deficit = true;
+                continue;
+            }
+            return (
+                Some((target.shape, Some(target.image.clone()))),
+                had_unadmittable_deficit,
+            );
+        }
+    }
+    (None, had_unadmittable_deficit)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -3757,9 +3914,138 @@ mod tests {
         );
         assert!(parse_warm_pool_shapes("0:1:1024:120").is_err());
         assert!(parse_warm_pool_shapes("1:0:1024:120").is_err());
+        assert!(parse_warm_pool_shapes("1:65:1024:120").is_err());
         assert!(parse_warm_pool_shapes("1:1:256:120").is_err());
         assert!(parse_warm_pool_shapes("17:1:1024:120").is_err());
         assert!(parse_warm_pool_shapes("bad-format").is_err());
+        // Duplicate shapes must be rejected fail-closed.
+        assert!(parse_warm_pool_shapes("1:4:8192:120,2:4:8192:120").is_err());
+
+        // Multi-shape 1c/1G, 2c/8G, 4c/8G, 8c/16G config parses cleanly.
+        let multishape =
+            parse_warm_pool_shapes("4:1:1024:120,2:2:8192:120,2:4:8192:120,1:8:16384:120").unwrap();
+        assert_eq!(multishape.len(), 4);
+        assert_eq!(multishape[3].shape.vcpus, 8);
+        assert_eq!(multishape[3].shape.memory_mib, 16_384);
+    }
+
+    #[test]
+    fn multishape_refill_fairly_populates_large_shapes_and_skips_unfit_under_memory_cap() {
+        let s1 = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+        };
+        let s2 = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let s4 = WarmPoolShape {
+            vcpus: 4,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let s8 = WarmPoolShape {
+            vcpus: 8,
+            memory_mib: 16_384,
+            disk_gib: 120,
+        };
+        let targets = vec![
+            WarmPoolTarget {
+                count: 4,
+                shape: s1,
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: s2,
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: s4,
+            },
+            WarmPoolTarget {
+                count: 1,
+                shape: s8,
+            },
+        ];
+        let oci_targets = VecDeque::new();
+        let mut ready: HashMap<WarmPoolKey, usize> = HashMap::new();
+
+        // With 64 GiB node and 40 GiB warm-pool cap, all four shapes get at
+        // least 1 standby in the first 4 refills (larger shapes are NOT
+        // starved behind 1c/1G filling all 4 of its slots first).
+        let active = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let budget = crate::memory_budget::WorkerMemoryBudget::new(
+            65_536,
+            crate::memory_budget::DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+            crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+            active,
+        );
+        let cap = crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: Some(40_960),
+            max_memory_percent: None,
+        };
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let warm_mib = ready.iter().fold(0_u32, |acc, (k, &c)| {
+                let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                    k.shape.memory_mib,
+                    crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+                );
+                acc.saturating_add((c as u32).saturating_mul(per_vm))
+            });
+            let (next, _) =
+                select_next_warm_pool_refill(&targets, &oci_targets, 0, &ready, |mem| {
+                    budget.can_admit_warm_standby(mem, warm_mib, cap)
+                });
+            let (shape, _) = next.expect("shape should fit under 40 GiB cap");
+            *ready.entry(WarmPoolKey::default_image(shape)).or_insert(0) += 1;
+            picked.push(shape);
+        }
+        assert_eq!(picked, vec![s1, s2, s4, s8]);
+
+        // Under a tight 12 GiB cap (cannot fit 8c/16G = 16,512 MiB), 8c/16G is
+        // skipped without head-of-line blocking 4c/8G or 1c/1G.
+        let tight_cap = crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: Some(12_288),
+            max_memory_percent: None,
+        };
+        let mut tight_ready: HashMap<WarmPoolKey, usize> = HashMap::new();
+        let tight_targets = vec![
+            WarmPoolTarget {
+                count: 1,
+                shape: s8,
+            },
+            WarmPoolTarget {
+                count: 1,
+                shape: s4,
+            },
+            WarmPoolTarget {
+                count: 1,
+                shape: s1,
+            },
+        ];
+        let (first, had_unfit) =
+            select_next_warm_pool_refill(&tight_targets, &oci_targets, 0, &tight_ready, |mem| {
+                budget.can_admit_warm_standby(mem, 0, tight_cap)
+            });
+        assert!(
+            had_unfit,
+            "8c/16G should be skipped as unfit under 12 GiB cap"
+        );
+        assert_eq!(first.map(|(s, _)| s), Some(s4));
+        tight_ready.insert(WarmPoolKey::default_image(s4), 1);
+
+        let used_after_s4 = crate::memory_budget::vm_memory_footprint_mib(
+            s4.memory_mib,
+            crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+        );
+        let (second, _) =
+            select_next_warm_pool_refill(&tight_targets, &oci_targets, 0, &tight_ready, |mem| {
+                budget.can_admit_warm_standby(mem, used_after_s4, tight_cap)
+            });
+        assert_eq!(second.map(|(s, _)| s), Some(s1));
     }
 
     #[test]
@@ -3943,7 +4229,7 @@ mod tests {
         };
         assert!(
             backend
-                .try_restore_golden_snapshot(&spec, "uid", "daemon-tok", "egress-tok", None)
+                .try_restore_golden_snapshot(&spec, "uid", "daemon-tok", "egress-tok", None, None)
                 .await
                 .is_none(),
             "golden snapshot restore must be skipped when state.raw exists"

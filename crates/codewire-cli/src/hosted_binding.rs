@@ -975,13 +975,16 @@ const INLINE_BINDING_CLOCK_SKEW_SECS: i64 = 60;
 /// Result of binding either via verified inline vsock payload (`from_inline = true`)
 /// or via the standard `BindWorkspace` HTTPS RPC (`from_inline = false`).
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
 pub(crate) struct InlineBindResult {
     pub bound: BoundWorkspace,
     /// When a pre-booted warm standby adopted orchestration's `claim_uid` from
     /// a verified `SignedInlineBinding`, carries the adopted Pod UID.
     pub adopted_pod_uid: Option<String>,
     pub from_inline: bool,
+    /// SSH host key generated strictly after projected tenant tokens arrived on
+    /// disk (post-CRNG reseed on golden snapshot restore) so pre-booted golden
+    /// snapshots never freeze a shared host private key in RAM (#8109).
+    pub bind_host_key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1139,22 +1142,34 @@ pub(crate) async fn try_verify_inline_binding(
 /// carried over `HostedMessage::Tokens` before dialing `BindWorkspace` over
 /// HTTPS (#8109). Falls back cleanly to `BindWorkspace` if no inline binding is
 /// present or if verification fails.
+///
+/// `prepare_host_key` is invoked at most once, strictly AFTER the projected
+/// binding token file appears on disk, so pre-booted warm standbys and
+/// post-systemd golden snapshots never generate or freeze an SSH host private
+/// key in RAM before tenant activation and CRNG reseed.
 #[cfg(target_os = "linux")]
 pub(crate) async fn bind_until_accepted_with_inline(
     client: &BindingClient,
     config: &WorkspaceBindingConfig,
     pubkey_hex: Option<&str>,
     allow_pod_uid_adoption: bool,
+    mut prepare_host_key: impl FnMut()
+        -> Option<codewire_workspace_access::daemon_access::PendingHostKey>,
 ) -> InlineBindResult {
     let timing = client.timing;
     let mut backoff = timing.initial_backoff;
     let mut attempts = 0_u64;
     let mut logged_waiting_for_token = false;
     let mut inline_checked_failed = false;
+    let mut host_key_prepared = false;
+    let mut bind_host_key = None;
     loop {
-        if !inline_checked_failed
-            && tokio::fs::try_exists(&client.token_path).await.ok() == Some(true)
-        {
+        let token_present = tokio::fs::try_exists(&client.token_path).await.ok() == Some(true);
+        if token_present && !host_key_prepared {
+            bind_host_key = prepare_host_key();
+            host_key_prepared = true;
+        }
+        if !inline_checked_failed && token_present {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
@@ -1178,6 +1193,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
                         bound,
                         adopted_pod_uid,
                         from_inline: true,
+                        bind_host_key,
                     };
                 }
                 Ok(None) => {
@@ -1206,6 +1222,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
                     bound,
                     adopted_pod_uid: None,
                     from_inline: false,
+                    bind_host_key,
                 };
             }
             Err(error) => error,

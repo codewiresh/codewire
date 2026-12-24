@@ -398,6 +398,7 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     let pre_handover_standby = REKEY_TARGETS.get().is_none()
         && super::hosted::active()
         && !super::hosted::has_received_first();
+    let prebooted_standby = super::hosted::active() && super::hosted::is_prebooted_standby();
     let (daemon, network) = if let Some(&(daemon, network)) = REKEY_TARGETS.get() {
         (Some(daemon), network)
     } else if pre_handover_standby {
@@ -420,12 +421,14 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     let skew_ms = step_clock(request.host_time_ns, max_skew())?;
 
     let fork = request.vm_id != current.0;
-    // Lock a post-handover hosted guest into a non-thawable restoring phase
-    // BEFORE rotating IDENTITY, so any failure below (egress trust, rekey, or
-    // prepare_restore) fails closed and never allows a subsequent Thaw under
-    // the new key (#6647). Pre-handover standby snapshots have zero tenant
-    // state and stay in RestorePhase::Idle to receive their first handover.
-    if super::hosted::active() && !pre_handover_standby {
+    let skip_hosted_restore = pre_handover_standby || prebooted_standby;
+    // Lock a post-handover tenant hosted guest into a non-thawable restoring
+    // phase BEFORE rotating IDENTITY, so any failure below (egress trust,
+    // rekey, or prepare_restore) fails closed and never allows a subsequent
+    // Thaw under the new key (#6647). Pre-handover and prebooted zero-secret
+    // golden snapshots have zero tenant state and stay in RestorePhase::Idle
+    // to receive their first tenant handover/tokens on activate.
+    if super::hosted::active() && !skip_hosted_restore {
         super::hosted::begin_restore()
             .context("lock the hosted workspace before rotating boot identity")?;
     }
@@ -446,13 +449,26 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     drop(seed);
     if fork {
         rewrite_container_identity(request.vm_id, request.generation)?;
+    } else if prebooted_standby {
+        // Post-systemd golden snapshots share `POD_VM_ID` across restores;
+        // mint a fresh per-VM machine-id from the freshly-reseeded CRNG and
+        // clear any stale systemd random-seed before `/workload` thaws.
+        let fresh_machine_id = Uuid::new_v4();
+        rewrite_container_identity_with_machine_id(
+            request.vm_id,
+            request.generation,
+            fresh_machine_id,
+        )?;
+        clear_stale_systemd_random_seed(Path::new(super::ROOT_MERGED_PATH));
     }
     let mut removed_logins = false;
-    if let Some(daemon) = daemon {
+    if let Some(daemon) = daemon
+        && !prebooted_standby
+    {
         removed_logins |= rekey(DAEMON_ACK, daemon, request.vm_id, request.generation)?;
     }
     removed_logins |= rekey(NETWORK_ACK, network, request.vm_id, request.generation)?;
-    if super::hosted::active() && !pre_handover_standby {
+    if super::hosted::active() && !skip_hosted_restore {
         super::hosted::prepare_restore(request.generation)
             .context("prepare the hosted workspace for restore")?;
     }
@@ -576,11 +592,24 @@ fn step_clock(host_time_ns: u64, max_skew: Duration) -> Result<i64> {
 /// Rewrites the machine-id and the container's identity record in place:
 /// the workspace sees each through a read-only bind of that same inode.
 fn rewrite_container_identity(vm_id: Uuid, generation: u64) -> Result<()> {
+    rewrite_container_identity_with_machine_id(vm_id, generation, vm_id)
+}
+
+fn rewrite_container_identity_with_machine_id(
+    vm_id: Uuid,
+    generation: u64,
+    machine_id_uuid: Uuid,
+) -> Result<()> {
     let identity = super::GuestIdentity { vm_id, generation };
     identity.validate()?;
+    let machine_identity = super::GuestIdentity {
+        vm_id: machine_id_uuid,
+        generation,
+    };
+    machine_identity.validate()?;
     overwrite_in_place(
         Path::new(super::CONTAINER_MACHINE_ID_PATH),
-        identity.machine_id().as_bytes(),
+        machine_identity.machine_id().as_bytes(),
     )
     .context("rewrite the machine-id")?;
     overwrite_in_place(
@@ -588,6 +617,19 @@ fn rewrite_container_identity(vm_id: Uuid, generation: u64) -> Result<()> {
         &serde_json::to_vec(&identity).context("encode the guest identity record")?,
     )
     .context("rewrite the guest identity record")
+}
+
+/// Best-effort removal of any persisted systemd random-seed inside a restored
+/// post-systemd golden snapshot rootfs so no seed file is reused across VMs.
+fn clear_stale_systemd_random_seed(rootfs: &Path) {
+    let path = rootfs.join("var/lib/systemd/random-seed");
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_file()
+    {
+        // Best-effort cleanup of optional systemd random-seed file; CRNG is
+        // already reseeded unconditionally via RNDADDENTROPY + RNDRESEEDCRNG.
+        let _ = fs::remove_file(&path);
+    }
 }
 
 fn overwrite_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1026,5 +1068,25 @@ mod tests {
         let missing = Path::new("/nonexistent-codewire-optional-mount-for-test");
         assert!(sync_filesystem_for_freeze(missing, false).is_ok());
         assert!(sync_filesystem_for_freeze(missing, true).is_err());
+    }
+
+    #[test]
+    fn clear_stale_systemd_random_seed_removes_regular_file_and_ignores_missing_or_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_dir = dir.path().join("var/lib/systemd");
+        fs::create_dir_all(&seed_dir).unwrap();
+        let seed_file = seed_dir.join("random-seed");
+        fs::write(&seed_file, b"stale-seed-bytes").unwrap();
+
+        clear_stale_systemd_random_seed(dir.path());
+        assert!(!seed_file.exists());
+
+        clear_stale_systemd_random_seed(dir.path());
+
+        let target = dir.path().join("outside-target");
+        fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, &seed_file).unwrap();
+        clear_stale_systemd_random_seed(dir.path());
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
     }
 }

@@ -1487,3 +1487,180 @@ async fn inline_binding_verifies_ed25519_signature_token_fencing_and_fails_close
         ENVIRONMENT
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arrive_and_generates_distinct_keys()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codewire_vmm_guest_probe::hosted_control::{SignedInlineBinding, binding_token_sha256_hex};
+    use codewire_workspace_access::daemon_access::PendingHostKey;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let signing_key = SigningKey::from_bytes(&[0x5a_u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+
+    let sign_inline = |pod_uid: &str, token: &str| {
+        let mut binding = SignedInlineBinding {
+            environment_id: ENVIRONMENT.to_owned(),
+            pod_uid: pod_uid.to_owned(),
+            operation_generation: 1,
+            daemon_credential: SYNTHETIC_CREDENTIAL.to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: "v1:none".to_owned(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.test".to_owned(),
+            interception: false,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(token),
+            issued_at_unix_secs: now - 5,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        let sig = signing_key.sign(&binding.canonical_signing_bytes());
+        binding.signature_hex = sig.to_bytes().iter().map(|x| format!("{x:02x}")).collect();
+        binding
+    };
+
+    let make_standby_client = |dir: &Path| {
+        let token_dir = dir.join("binding-token");
+        std::fs::create_dir_all(&token_dir).unwrap();
+        let token_path = token_dir.join("token");
+        let roots_path = dir.join("roots.pem");
+        let pki = SyntheticPki::new("localhost");
+        std::fs::copy(&pki.roots, &roots_path).unwrap();
+        let values = [
+            (
+                WORKSPACE_BINDING_URL_ENV,
+                "https://binding.internal:8087".to_owned(),
+            ),
+            (WORKSPACE_POD_UID_ENV, OTHER_POD.to_owned()),
+        ];
+        let HostedDaemonMode::Binding(config) = HostedDaemonMode::from_lookup(|name| {
+            values
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(v))
+        })
+        .unwrap() else {
+            panic!("binding mode expected");
+        };
+        let config = config
+            .with_token_path(&token_path)
+            .with_tls_roots_file(&roots_path);
+        let client = Arc::new(
+            BindingClient::new(
+                config.binding_url(),
+                BindingRoots::Mounted(&roots_path),
+                config.token_path(),
+                timing(),
+            )
+            .unwrap(),
+        );
+        (token_dir, token_path, config, client)
+    };
+
+    // Phase 1 (golden snapshot capture): while zero tenant tokens exist on disk,
+    // `bind_until_accepted_with_inline` must NEVER generate an SSH host key.
+    let capture_dir = tempfile::tempdir().unwrap();
+    let (_capture_token_dir, _capture_token_path, capture_cfg, capture_client) =
+        make_standby_client(capture_dir.path());
+    let capture_calls = Arc::new(AtomicUsize::new(0));
+    let capture_calls_ref = Arc::clone(&capture_calls);
+    let capture_client_for_cb = Arc::clone(&capture_client);
+    let wait_res = tokio::time::timeout(
+        Duration::from_millis(80),
+        bind_until_accepted_with_inline(
+            &capture_client,
+            &capture_cfg,
+            Some(&pubkey_hex),
+            true,
+            move || {
+                capture_calls_ref.fetch_add(1, Ordering::SeqCst);
+                let key = PendingHostKey::generate();
+                capture_client_for_cb.set_bind_host_key(key.public_key_line());
+                Some(key)
+            },
+        ),
+    )
+    .await;
+    assert!(
+        wait_res.is_err(),
+        "preboot standby must stay waiting while token file is absent"
+    );
+    assert_eq!(
+        capture_calls.load(Ordering::SeqCst),
+        0,
+        "golden snapshot capture must not pre-generate an SSH host key before tenant tokens arrive"
+    );
+    assert!(
+        capture_client.bind_host_key.lock().unwrap().is_none(),
+        "BindingClient must not hold a pre-generated SSH host key before tenant tokens arrive"
+    );
+
+    // Phase 2 (two restored tenant VMs post-CRNG reseed): each tenant triggers
+    // host key generation only after its tokens arrive and produces a distinct
+    // Ed25519 SSH host key.
+    let mut public_keys = Vec::new();
+    for (idx, tenant_token) in ["tenant-a-token", "tenant-b-token"].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (token_dir, token_path, cfg, client) = make_standby_client(dir.path());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let token_path_writer = token_path.clone();
+        let inline_path_writer = token_dir.join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+        let inline_bytes = serde_json::to_vec(&sign_inline(POD, tenant_token)).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::write(&inline_path_writer, &inline_bytes).unwrap();
+            std::fs::write(&token_path_writer, tenant_token).unwrap();
+        });
+
+        let client_for_cb = Arc::clone(&client);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            bind_until_accepted_with_inline(&client, &cfg, Some(&pubkey_hex), true, move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let key = PendingHostKey::generate();
+                client_for_cb.set_bind_host_key(key.public_key_line());
+                Some(key)
+            }),
+        )
+        .await
+        .expect("restored tenant should bind inline once tokens arrive");
+        assert!(result.from_inline);
+        assert_eq!(result.adopted_pod_uid.as_deref(), Some(POD));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "tenant {idx} must generate SSH host key exactly once after tokens arrive"
+        );
+        let key = result
+            .bind_host_key
+            .expect("restored tenant must receive freshly generated SSH host key");
+        assert_eq!(
+            client.bind_host_key.lock().unwrap().as_deref(),
+            Some(key.public_key_line().as_str())
+        );
+        public_keys.push(key.public_key_line());
+    }
+
+    assert_ne!(
+        public_keys[0], public_keys[1],
+        "each tenant restored from a post-systemd golden snapshot must generate a distinct SSH host key"
+    );
+}

@@ -149,6 +149,14 @@ pub(crate) enum ShardSlot {
     Ready(Box<ManagedVm>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarmStandbyCreditKey {
+    vcpus: u32,
+    memory_mib: u32,
+    disk_gib: u32,
+    image_ref: Option<String>,
+}
+
 /// RAII rollback guard for `MetalVmManager::create_vm` / `provision_vm`.
 ///
 /// Guarantees that every resource reserved during provisioning (shard slot,
@@ -161,6 +169,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) vm_id: String,
     pub(crate) slot_reserved: bool,
     pub(crate) capacity_reserved: Option<crate::types::VmResources>,
+    pub(crate) warm_standby_credit: Option<(WarmStandbyCreditKey, u32)>,
     pub(crate) uid_slot: Option<UidSlot>,
     pub(crate) vm_state_dir: Option<PathBuf>,
     pub(crate) credentials: Option<ScopedVmCredentials>,
@@ -178,6 +187,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             vm_id,
             slot_reserved: true,
             capacity_reserved: None,
+            warm_standby_credit: None,
             uid_slot: None,
             vm_state_dir: None,
             credentials: None,
@@ -190,6 +200,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
     }
 
     pub(crate) fn defuse(mut self) {
+        if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
+            self.manager
+                .borrow()
+                .release_warm_standby_credit(&key, credit_mib);
+        }
         self.slot_reserved = false;
         self.capacity_reserved = None;
         self.uid_slot = None;
@@ -206,6 +221,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
 impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
+        if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
+            manager.release_warm_standby_credit(&key, credit_mib);
+        }
         if self.tap_attached {
             manager.tap_ebpf.detach_vm(&self.vm_id);
         }
@@ -316,6 +334,12 @@ pub struct MetalVmManager {
     active_vms: AtomicU32,
     pub(crate) used_vcpus: AtomicU32,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
+    /// In-flight warm-standby claim credits held between `reserve_compute` and
+    /// `vmm.launch()` completion so claiming a ready standby transfers its
+    /// already-accounted memory from `warm_pool` to `active` without double-
+    /// counting or racing concurrent creates (#8109 L10).
+    in_flight_warm_credits: Mutex<HashMap<WarmStandbyCreditKey, u32>>,
+    in_flight_warm_credit_mib: AtomicU32,
     pagemap_verified: bool,
     uffd_available: bool,
     sev_snp_capable: bool,
@@ -412,6 +436,8 @@ impl MetalVmManager {
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib,
+            in_flight_warm_credits: Mutex::new(HashMap::new()),
+            in_flight_warm_credit_mib: AtomicU32::new(0),
             pagemap_verified,
             uffd_available,
             sev_snp_capable,
@@ -714,6 +740,67 @@ impl MetalVmManager {
     }
 
     fn reserve_compute(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
+        self.reserve_compute_with_warm_credit(vcpus, memory_mib, None)
+            .map(|_| ())
+    }
+
+    fn try_acquire_warm_standby_credit(
+        &self,
+        key: &WarmStandbyCreditKey,
+        required_mib: u32,
+    ) -> Option<u32> {
+        let (hints, _) = self.vmm.scheduler_hints();
+        let ready_count: u32 = hints
+            .iter()
+            .filter(|h| {
+                h.vcpus == key.vcpus
+                    && h.memory_mib == key.memory_mib
+                    && h.disk_gib == key.disk_gib
+                    && h.image_ref == key.image_ref
+            })
+            .map(|h| h.ready_count)
+            .fold(0_u32, u32::saturating_add);
+        if ready_count == 0 {
+            return None;
+        }
+        let mut credits = self
+            .in_flight_warm_credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let in_flight = credits.entry(key.clone()).or_insert(0);
+        if *in_flight >= ready_count {
+            return None;
+        }
+        *in_flight = in_flight.saturating_add(1);
+        self.in_flight_warm_credit_mib
+            .fetch_add(required_mib, Ordering::AcqRel);
+        Some(required_mib)
+    }
+
+    pub(crate) fn release_warm_standby_credit(&self, key: &WarmStandbyCreditKey, credit_mib: u32) {
+        let mut credits = self
+            .in_flight_warm_credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = credits.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                credits.remove(key);
+            }
+        }
+        let _ =
+            self.in_flight_warm_credit_mib
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(credit_mib))
+                });
+    }
+
+    fn reserve_compute_with_warm_credit(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        warm_credit_key: Option<WarmStandbyCreditKey>,
+    ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
         let prev_vcpus = self.used_vcpus.fetch_add(vcpus, Ordering::AcqRel);
         if prev_vcpus.saturating_add(vcpus) > self.config.total_vcpus {
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
@@ -723,12 +810,18 @@ impl MetalVmManager {
             )));
         }
         let required_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        let acquired_credit = warm_credit_key.and_then(|key| {
+            self.try_acquire_warm_standby_credit(&key, required_mib)
+                .map(|credit_mib| (key, credit_mib))
+        });
         let warm_pool_mib = self
             .vmm
             .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+        let in_flight_credit_mib = self.in_flight_warm_credit_mib.load(Ordering::Acquire);
+        let effective_warm_pool_mib = warm_pool_mib.saturating_sub(in_flight_credit_mib);
         let reserved_base_mib = self
             .worker_memory_headroom_mib
-            .saturating_add(warm_pool_mib);
+            .saturating_add(effective_warm_pool_mib);
         let allocatable_for_active_mib = self
             .effective_total_memory_mib
             .saturating_sub(reserved_base_mib);
@@ -740,6 +833,9 @@ impl MetalVmManager {
                 (next <= allocatable_for_active_mib).then_some(next)
             });
         if update.is_err() {
+            if let Some((ref key, credit_mib)) = acquired_credit {
+                self.release_warm_standby_credit(key, credit_mib);
+            }
             let active_mib = self.used_memory_mib.load(Ordering::Acquire);
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
             return Err(WorkerError::CapacityExhausted(format!(
@@ -750,11 +846,11 @@ impl MetalVmManager {
                 memory_mib,
                 self.per_vm_memory_overhead_mib,
                 active_mib,
-                warm_pool_mib,
+                effective_warm_pool_mib,
                 self.worker_memory_headroom_mib,
             )));
         }
-        Ok(())
+        Ok(acquired_credit)
     }
 
     pub(crate) fn release_compute(&self, vcpus: u32, memory_mib: u32) {
@@ -772,7 +868,12 @@ impl MetalVmManager {
         self.vmm.notify_capacity_available();
     }
 
-    fn reserve_capacity(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
+    fn reserve_capacity_with_warm_credit(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        warm_credit_key: Option<WarmStandbyCreditKey>,
+    ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
         let prev_vms = self.active_vms.fetch_add(1, Ordering::AcqRel);
         if prev_vms >= self.config.max_vms {
             self.active_vms.fetch_sub(1, Ordering::AcqRel);
@@ -781,11 +882,13 @@ impl MetalVmManager {
                 self.config.max_vms, self.config.node_name
             )));
         }
-        if let Err(err) = self.reserve_compute(vcpus, memory_mib) {
-            self.active_vms.fetch_sub(1, Ordering::AcqRel);
-            return Err(err);
+        match self.reserve_compute_with_warm_credit(vcpus, memory_mib, warm_credit_key) {
+            Ok(credit) => Ok(credit),
+            Err(err) => {
+                self.active_vms.fetch_sub(1, Ordering::AcqRel);
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32) {
@@ -871,8 +974,34 @@ impl MetalVmManager {
 
         let mut guard = make_guard(req.vm_id.clone());
 
-        self.reserve_capacity(req.resources.vcpus, req.resources.memory_mib)?;
+        let warm_credit_key = (matches!(req.launch_mode, LaunchMode::ColdBoot)
+            && req.confidential.is_none())
+        .then(|| {
+            let effective_vcpus = Self::effective_burst_vcpus(
+                req.resources.vcpus,
+                req.dedicated_cpu,
+                self.cpu_burst_max_vcpus,
+                self.config.total_vcpus,
+            );
+            WarmStandbyCreditKey {
+                vcpus: effective_vcpus,
+                memory_mib: req.resources.memory_mib,
+                disk_gib: req.resources.disk_gib,
+                image_ref: req
+                    .image_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            }
+        });
+        let warm_credit = self.reserve_capacity_with_warm_credit(
+            req.resources.vcpus,
+            req.resources.memory_mib,
+            warm_credit_key,
+        )?;
         guard.capacity_reserved = Some(req.resources);
+        guard.warm_standby_credit = warm_credit;
 
         let uid_slot = self.uid_pool.allocate()?;
         guard.uid_slot = Some(uid_slot);

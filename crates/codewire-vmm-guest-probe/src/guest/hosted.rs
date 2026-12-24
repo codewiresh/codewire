@@ -281,6 +281,18 @@ impl HostedState {
         received.settings.is_some() || received.tokens.is_some()
     }
 
+    /// Returns whether the guest is a pre-booted unbound standby (`systemd` +
+    /// `cw-daemon` started via `preboot_without_tokens = true`, with zero
+    /// tenant tokens delivered yet).
+    fn is_prebooted_standby(&self) -> bool {
+        let received = self.lock();
+        received
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.preboot_without_tokens)
+            && received.tokens.is_none()
+    }
+
     /// Returns whether workspace ownership has been published (i.e. the
     /// workspace container is already started, as in a pre-booted warm standby).
     fn has_owner(&self) -> bool {
@@ -468,6 +480,14 @@ pub(super) fn has_received_first() -> bool {
     HOSTED_STATE
         .get()
         .is_some_and(|state| state.has_received_first())
+}
+
+/// Returns whether the hosted guest is currently a pre-booted unbound standby
+/// (`preboot_without_tokens = true` with zero tenant tokens delivered yet).
+pub(super) fn is_prebooted_standby() -> bool {
+    HOSTED_STATE
+        .get()
+        .is_some_and(|state| state.is_prebooted_standby())
 }
 
 /// Lock the hosted guest into `RestorePhase::Resuming` before `checkpoint::resume`
@@ -2261,10 +2281,12 @@ mod tests {
 
         let received = state.wait_for_first();
         assert!(received.preboot_without_tokens);
+        assert!(state.is_prebooted_standby());
 
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         state.publish(uid, gid).unwrap();
+        assert!(state.is_prebooted_standby());
 
         // Empty token mount directories exist, with zero token files on disk.
         assert!(layout.binding_token_dir.is_dir());
@@ -2283,6 +2305,7 @@ mod tests {
                 inline_binding: None,
             }))
             .unwrap();
+        assert!(!state.is_prebooted_standby());
         assert_eq!(
             fs::read_to_string(layout.binding_token_dir.join(TOKEN_NAME)).unwrap(),
             "tenant-binding-tok"
