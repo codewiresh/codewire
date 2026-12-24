@@ -102,6 +102,58 @@ async fn hosted_guest_vmm_backend_counters_polls_real_ch_api_socket() {
 }
 
 #[tokio::test]
+async fn hosted_guest_vmm_backend_wires_external_uffd_restore_to_ch_api() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_path = tmp.path().join("ch-uffd-api.sock");
+    let snap_dir = tmp.path().join("snap-1");
+    let uffd_sock = tmp.path().join("uffd.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+    let expected_source_url = format!("file://{}", snap_dir.display());
+    let expected_uffd_sock = uffd_sock.display().to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut req_buf = [0u8; 2048];
+        let n = stream.read(&mut req_buf).await.expect("read request");
+        let req = String::from_utf8_lossy(&req_buf[..n]);
+        assert!(
+            req.starts_with("PUT /api/v1/vm.restore HTTP/1.1"),
+            "unexpected CH API request: {req:?}"
+        );
+        let body_start = req.find("\r\n\r\n").expect("http header separator") + 4;
+        let payload: serde_json::Value =
+            serde_json::from_str(&req[body_start..]).expect("parse vm.restore JSON");
+        assert_eq!(payload["source_url"], expected_source_url);
+        assert_eq!(payload["prefault"], false);
+        assert_eq!(payload["memory_restore_mode"], "ExternalUffd");
+        assert_eq!(payload["uffd_socket"], expected_uffd_sock);
+        assert_eq!(payload["resume"], true);
+
+        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream
+            .write_all(resp.as_bytes())
+            .await
+            .expect("write response");
+    });
+
+    let backend = test_hosted_backend(tmp.path());
+    assert!(
+        backend.supports_external_uffd_restore(),
+        "HostedGuestVmmBackend must advertise external UFFD restore support"
+    );
+
+    let handle = VmmHandle {
+        pid: 4243,
+        api_socket: sock_path,
+    };
+    backend
+        .restore_uffd("vm-hosted-uffd", &handle, &snap_dir, &uffd_sock)
+        .await
+        .expect("restore_uffd should succeed");
+    server.await.expect("mock CH server task");
+}
+
+#[tokio::test]
 async fn hosted_guest_vmm_backend_counters_fails_when_api_socket_missing() {
     let tmp = TempDir::new().expect("tempdir");
     let backend = test_hosted_backend(tmp.path());

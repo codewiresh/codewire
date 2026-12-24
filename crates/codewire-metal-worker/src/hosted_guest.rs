@@ -3480,6 +3480,27 @@ impl VmmBackend for HostedGuestVmmBackend {
         ch_api::vm_counters(&handle.api_socket).await
     }
 
+    fn supports_external_uffd_restore(&self) -> bool {
+        true
+    }
+
+    async fn restore_uffd(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        source_dir: &Path,
+        uffd_socket: &Path,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_restore_with_uffd(
+            &handle.api_socket,
+            source_dir,
+            uffd_socket,
+            true,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await
+    }
+
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
         Ok(fs::metadata("/proc/self/pagemap").is_ok())
     }

@@ -41,6 +41,11 @@ pub const CW_METAL_ALLOW_INSECURE_HTTP_ENV: &str = "CW_METAL_ALLOW_INSECURE_HTTP
 /// confidential SEV-SNP `CreateVmRequest`s. When unset, each worker uses its
 /// own admitted `stage0.igvm`.
 pub const CW_METAL_DEFAULT_IGVM_PATH_ENV: &str = "CW_METAL_DEFAULT_IGVM_PATH";
+/// Optional internal R2 HTTP gateway base URL (`https://...` or dev-only
+/// `http://...`) enabling AEAD UFFD snapshot upload (`POST /v1/snapshots/{id}/upload-r2`)
+/// and cold R2 UFFD lazy wakes. Unset or blank keeps R2 UFFD strictly disabled
+/// (fail-closed).
+pub const CW_METAL_R2_GATEWAY_URL_ENV: &str = "CW_METAL_R2_GATEWAY_URL";
 
 const DEFAULT_METAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -69,6 +74,9 @@ pub struct MetalDriverConfig {
     /// Optional default node-local IGVM firmware path (`stage0.igvm`) for
     /// confidential SEV-SNP launches.
     pub default_igvm_path: Option<String>,
+    /// Optional internal R2 HTTP gateway base URL for AEAD UFFD snapshot
+    /// uploads and cold lazy wakes (`CW_METAL_R2_GATEWAY_URL`).
+    pub r2_gateway_url: Option<String>,
     /// Optional deployment confidential rendering config used to render
     /// measured `init_data.toml` payloads with Kubernetes parity.
     pub confidential_render: Option<crate::runtime::kubernetes::rendering::KubernetesRenderConfig>,
@@ -168,6 +176,12 @@ impl MetalDriverConfig {
         let default_igvm_path = get(CW_METAL_DEFAULT_IGVM_PATH_ENV)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
+        let r2_gateway_url = parse_r2_gateway_url(
+            get(CW_METAL_R2_GATEWAY_URL_ENV).as_deref(),
+            require_tls,
+            tls.is_some(),
+            allow_insecure_http,
+        )?;
         Ok(Some(Self {
             endpoints,
             auth_token,
@@ -177,6 +191,7 @@ impl MetalDriverConfig {
             tls,
             epoch_authority,
             default_igvm_path,
+            r2_gateway_url,
             confidential_render: None,
         }))
     }
@@ -231,6 +246,43 @@ where
     }
 
     Ok(None)
+}
+
+fn parse_r2_gateway_url(
+    raw: Option<&str>,
+    require_tls: bool,
+    tls_configured: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("{CW_METAL_R2_GATEWAY_URL_ENV}: invalid URL {trimmed:?}"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "{CW_METAL_R2_GATEWAY_URL_ENV}: URL {trimmed:?} must use http or https"
+    );
+    anyhow::ensure!(
+        parsed.host_str().is_some(),
+        "{CW_METAL_R2_GATEWAY_URL_ENV}: URL {trimmed:?} has no host"
+    );
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "{CW_METAL_R2_GATEWAY_URL_ENV}: URL must not embed credentials"
+    );
+    if parsed.scheme() != "https" {
+        if require_tls || tls_configured {
+            bail!(
+                "{CW_METAL_R2_GATEWAY_URL_ENV}: plaintext http:// URL {trimmed:?} is forbidden when TLS/mTLS is configured"
+            );
+        }
+        anyhow::ensure!(
+            allow_insecure_http,
+            "{CW_METAL_R2_GATEWAY_URL_ENV}: plaintext http:// URL {trimmed:?} is forbidden unless dev-only {CW_METAL_ALLOW_INSECURE_HTTP_ENV}=true is explicitly set"
+        );
+    }
+    Ok(Some(trimmed.trim_end_matches('/').to_owned()))
 }
 
 fn parse_metal_worker_endpoints(raw: &str) -> anyhow::Result<Vec<MetalWorkerEndpoint>> {
@@ -288,6 +340,7 @@ impl std::fmt::Debug for MetalDriverConfig {
             .field("tls", &self.tls)
             .field("epoch_authority", &self.epoch_authority)
             .field("default_igvm_path", &self.default_igvm_path)
+            .field("r2_gateway_url", &self.r2_gateway_url)
             .field(
                 "has_confidential_render",
                 &self.confidential_render.is_some(),

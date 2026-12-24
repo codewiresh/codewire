@@ -216,6 +216,7 @@ fn build_driver(
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: render,
     })
     .expect("construct MetalDriver")

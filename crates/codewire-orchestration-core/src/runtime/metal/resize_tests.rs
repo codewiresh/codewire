@@ -66,6 +66,7 @@ fn make_driver(base_url: String, auth_token: &str) -> MetalDriver {
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     };
     MetalDriver::new(cfg).expect("MetalDriver")

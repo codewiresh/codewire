@@ -24,6 +24,7 @@ fn routing_driver(allowed_orgs: &str) -> std::sync::Arc<dyn RuntimeDriver> {
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     };
     build_runtime_driver(Some(primary), Some(cfg))

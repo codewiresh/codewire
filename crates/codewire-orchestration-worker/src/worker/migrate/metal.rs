@@ -560,6 +560,7 @@ mod tests {
                 tls: None,
                 epoch_authority: Some(authority),
                 default_igvm_path: None,
+                r2_gateway_url: None,
                 confidential_render: None,
             })
             .expect("MetalDriver"),

@@ -176,6 +176,7 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("MetalDriver");
@@ -329,6 +330,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
         }),
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("authorized mTLS driver");
@@ -373,6 +375,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
         }),
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("peer mTLS driver");
@@ -425,6 +428,7 @@ async fn pooled_h2_tunnel_reconnects_cleanly_after_worker_restart() {
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("MetalDriver");
@@ -515,6 +519,7 @@ async fn multi_worker_fresh_create_skips_pre_post_find_vm_scans() {
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("MetalDriver");

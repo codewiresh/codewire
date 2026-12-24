@@ -273,6 +273,24 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.metal_v2_allowed_for_org(organization_id)
     }
 
+    fn metal_r2_uffd_enabled(&self) -> bool {
+        self.metal.metal_r2_uffd_enabled()
+    }
+
+    async fn upload_metal_snapshot_to_r2(
+        &self,
+        req: super::metal::UploadSnapshotR2Params,
+    ) -> anyhow::Result<super::metal::UploadSnapshotR2Response> {
+        self.metal.upload_metal_snapshot_to_r2(req).await
+    }
+
+    async fn uffd_lazy_wake_metal_vm(
+        &self,
+        req: super::metal::UffdLazyWakeRequest,
+    ) -> anyhow::Result<super::metal::UffdLazyWakeReceipt> {
+        self.metal.uffd_lazy_wake_metal_vm(req).await
+    }
+
     async fn live_migrate_metal_vm(
         &self,
         vm_id: &str,
@@ -1875,6 +1893,7 @@ mod tests {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         };
         let driver = build_runtime_driver(Some(primary.clone()), Some(metal_cfg))
@@ -1975,6 +1994,7 @@ mod tests {
                 tls: None,
                 epoch_authority: None,
                 default_igvm_path: None,
+                r2_gateway_url: None,
                 confidential_render: None,
             };
             build_runtime_driver(Some(primary), Some(metal_cfg))

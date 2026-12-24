@@ -366,6 +366,38 @@ pub trait RuntimeLifecycle: Send + Sync {
         false
     }
 
+    /// Whether R2 UFFD snapshot upload and cold lazy wake are configured on
+    /// this runtime driver (`CW_METAL_R2_GATEWAY_URL`, #8538/#8539).
+    fn metal_r2_uffd_enabled(&self) -> bool {
+        false
+    }
+
+    /// Stream an indexed `metal-v2` snapshot's AEAD-encrypted RAM chunks to the
+    /// configured R2 gateway (`POST /v1/snapshots/{id}/upload-r2`). Non-metal
+    /// drivers and unconfigured gateways fail closed.
+    async fn upload_metal_snapshot_to_r2(
+        &self,
+        req: metal::UploadSnapshotR2Params,
+    ) -> anyhow::Result<metal::UploadSnapshotR2Response> {
+        let _ = req;
+        anyhow::bail!(
+            "metal-v2 R2 snapshot upload requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Launch a `metal-v2` VM via `userfaultfd` lazy memory paging from a peer
+    /// worker or configured R2 gateway (#8538/#8539/#8540). Non-metal drivers
+    /// fail closed.
+    async fn uffd_lazy_wake_metal_vm(
+        &self,
+        req: metal::UffdLazyWakeRequest,
+    ) -> anyhow::Result<metal::UffdLazyWakeReceipt> {
+        let _ = req;
+        anyhow::bail!(
+            "metal-v2 UFFD lazy wake requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
     /// Execute a cryptographically epoch-fenced live migration of a `metal-v2`
     /// VM onto `target_node` (#8109 M2). Non-metal drivers fail closed.
     async fn live_migrate_metal_vm(

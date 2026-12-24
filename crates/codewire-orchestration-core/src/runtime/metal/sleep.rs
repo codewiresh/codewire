@@ -347,6 +347,7 @@ mod tests {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         })
         .unwrap();
@@ -470,6 +471,7 @@ mod tests {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         })
         .unwrap();
@@ -684,6 +686,7 @@ mod tests {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         })
         .unwrap();

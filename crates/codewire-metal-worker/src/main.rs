@@ -18,6 +18,7 @@ use codewire_metal_worker::mtls::{
     CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV, MtlsAuthorizer,
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
+use codewire_metal_worker::nvme_cache::NvmeChunkCache;
 use codewire_metal_worker::server::{
     ServerState, build_metrics_router, build_mtls_router, build_router, resolve_control_listen_addr,
 };
@@ -31,6 +32,10 @@ use codewire_metal_worker::vmm::CloudHypervisorBackend;
 use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener, TlsPeer};
 
 const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:9461";
+const CW_METAL_R2_AUTH_TOKEN_ENV: &str = "CW_METAL_R2_AUTH_TOKEN";
+const CW_METAL_NVME_CACHE_DIR_ENV: &str = "CW_METAL_NVME_CACHE_DIR";
+const CW_METAL_NVME_CACHE_MAX_BYTES_ENV: &str = "CW_METAL_NVME_CACHE_MAX_BYTES";
+const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(name = "cw-metal-worker")]
@@ -133,6 +138,21 @@ struct Cli {
     /// Inclusive end of TCP port range for `cwmig://` listeners (default 9460).
     #[arg(long)]
     migration_port_end: Option<u16>,
+
+    /// Optional bearer token for authenticating against the internal R2 HTTP
+    /// gateway during AEAD UFFD snapshot uploads and lazy wakes.
+    #[arg(long)]
+    r2_auth_token: Option<String>,
+
+    /// Optional local directory for the bounded LRU NVMe UFFD chunk cache.
+    #[arg(long)]
+    nvme_cache_dir: Option<PathBuf>,
+
+    /// Maximum size in bytes for the bounded LRU NVMe UFFD chunk cache
+    /// (defaults to 16 GiB when `--nvme-cache-dir` / `CW_METAL_NVME_CACHE_DIR`
+    /// is configured).
+    #[arg(long)]
+    nvme_cache_max_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -170,6 +190,12 @@ impl std::fmt::Debug for Cli {
             .field("tls_allowed_peer_sans", &self.tls_allowed_peer_sans)
             .field("migration_port_start", &self.migration_port_start)
             .field("migration_port_end", &self.migration_port_end)
+            .field(
+                "r2_auth_token",
+                &self.r2_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("nvme_cache_dir", &self.nvme_cache_dir)
+            .field("nvme_cache_max_bytes", &self.nvme_cache_max_bytes)
             .finish()
     }
 }
@@ -431,6 +457,12 @@ async fn async_main() -> anyhow::Result<()> {
         auth_token.clone(),
         |s| Ok(s.to_owned()),
     )?;
+    let uffd_storage = resolve_uffd_storage_config(
+        cli.r2_auth_token,
+        cli.nvme_cache_dir,
+        cli.nvme_cache_max_bytes,
+        |key| std::env::var(key).ok(),
+    )?;
 
     let tls_cert_path = opt_env_path(cli.tls_cert_path, "CW_METAL_TLS_CERT_PATH");
     let tls_key_path = opt_env_path(cli.tls_key_path, "CW_METAL_TLS_KEY_PATH");
@@ -576,6 +608,20 @@ async fn async_main() -> anyhow::Result<()> {
     if let Some(pool) = dm_thin_pool.clone() {
         manager = manager.with_dm_thin_pool(pool);
     }
+    let r2_auth_configured = uffd_storage.r2_auth_token.is_some();
+    if let Some(r2_token) = uffd_storage.r2_auth_token {
+        manager = manager.with_r2_auth_token(r2_token);
+    }
+    let nvme_cache_max_bytes = uffd_storage.nvme_cache.as_ref().map(|(_, cap)| *cap);
+    if let Some((cache_dir, max_bytes)) = uffd_storage.nvme_cache {
+        let cache = NvmeChunkCache::new(cache_dir.clone(), max_bytes).with_context(|| {
+            format!(
+                "initialize NVMe UFFD chunk cache at {}",
+                cache_dir.display()
+            )
+        })?;
+        manager = manager.with_nvme_cache(Arc::new(cache));
+    }
     if let Some(peer_tls) = peer_tls_config {
         manager = manager.with_peer_tls(peer_tls);
     }
@@ -661,6 +707,9 @@ async fn async_main() -> anyhow::Result<()> {
         migration_port_start,
         migration_port_end,
         dm_thin_enabled = dm_thin_pool.is_some(),
+        r2_auth_configured,
+        nvme_cache_enabled = nvme_cache_max_bytes.is_some(),
+        nvme_cache_max_bytes = nvme_cache_max_bytes.unwrap_or(0),
         disk_max_bw_mib_per_sec = disk_io_limits.max_bw_bytes_per_sec / (1024 * 1024),
         disk_max_iops = disk_io_limits.max_iops,
         "cw-metal-worker ready"
@@ -760,6 +809,67 @@ fn opt_env_string(cli_value: Option<String>, env_key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+struct UffdStorageConfig {
+    r2_auth_token: Option<String>,
+    nvme_cache: Option<(PathBuf, u64)>,
+}
+
+fn resolve_uffd_storage_config<F>(
+    cli_r2_auth_token: Option<String>,
+    cli_nvme_cache_dir: Option<PathBuf>,
+    cli_nvme_cache_max_bytes: Option<u64>,
+    get_env: F,
+) -> anyhow::Result<UffdStorageConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let r2_auth_token = cli_r2_auth_token
+        .or_else(|| get_env(CW_METAL_R2_AUTH_TOKEN_ENV))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref token) = r2_auth_token {
+        anyhow::ensure!(
+            !token.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+            "{CW_METAL_R2_AUTH_TOKEN_ENV} contains disallowed control characters"
+        );
+    }
+
+    let nvme_cache_max_bytes = match cli_nvme_cache_max_bytes {
+        Some(v) => Some(v),
+        None => match get_env(CW_METAL_NVME_CACHE_MAX_BYTES_ENV) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed: u64 = raw
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("parse {CW_METAL_NVME_CACHE_MAX_BYTES_ENV}"))?;
+                Some(parsed)
+            }
+            _ => None,
+        },
+    };
+    if nvme_cache_max_bytes == Some(0) {
+        anyhow::bail!("{CW_METAL_NVME_CACHE_MAX_BYTES_ENV} must be greater than zero");
+    }
+
+    let nvme_cache_dir = cli_nvme_cache_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            get_env(CW_METAL_NVME_CACHE_DIR_ENV)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    let nvme_cache = nvme_cache_dir.map(|dir| {
+        let max_bytes = nvme_cache_max_bytes.unwrap_or(DEFAULT_NVME_CACHE_MAX_BYTES);
+        (dir, max_bytes)
+    });
+
+    Ok(UffdStorageConfig {
+        r2_auth_token,
+        nvme_cache,
+    })
+}
+
 async fn shutdown_signal() {
     // Ctrl-C listener returns Err only if signal handler registration fails.
     let _ = tokio::signal::ctrl_c().await;
@@ -837,12 +947,22 @@ fn parse_proc_stat_reparented_zombie(stat: &str) -> Option<libc::pid_t> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use super::parse_proc_stat_reparented_zombie;
+    use std::path::PathBuf;
 
+    use clap::Parser as _;
+
+    use super::{
+        CW_METAL_NVME_CACHE_DIR_ENV, CW_METAL_NVME_CACHE_MAX_BYTES_ENV, CW_METAL_R2_AUTH_TOKEN_ENV,
+        Cli, DEFAULT_NVME_CACHE_MAX_BYTES, resolve_uffd_storage_config,
+    };
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn reaps_only_reparented_non_supervisor_zombies() {
+        use super::parse_proc_stat_reparented_zombie;
+
         assert_eq!(
             parse_proc_stat_reparented_zombie("4242 (cloud-hyperviso) Z 1 42 42 0 -1"),
             Some(4242)
@@ -863,5 +983,115 @@ mod tests {
             parse_proc_stat_reparented_zombie("4246 (cloud-hyperviso) Z 99 42 42 0 -1"),
             None
         );
+    }
+
+    #[test]
+    fn uffd_storage_config_defaults_to_disabled_when_unset() {
+        let cfg = resolve_uffd_storage_config(None, None, None, |_| None).expect("default config");
+        assert!(cfg.r2_auth_token.is_none());
+        assert!(cfg.nvme_cache.is_none());
+    }
+
+    #[test]
+    fn uffd_storage_config_parses_env_vars_and_default_cap() {
+        let cfg = resolve_uffd_storage_config(None, None, None, |key| match key {
+            CW_METAL_R2_AUTH_TOKEN_ENV => Some("  r2-token-123  ".into()),
+            CW_METAL_NVME_CACHE_DIR_ENV => Some(" /var/cache/cw-nvme ".into()),
+            _ => None,
+        })
+        .expect("parse env config");
+        assert_eq!(cfg.r2_auth_token.as_deref(), Some("r2-token-123"));
+        assert_eq!(
+            cfg.nvme_cache,
+            Some((
+                PathBuf::from("/var/cache/cw-nvme"),
+                DEFAULT_NVME_CACHE_MAX_BYTES
+            ))
+        );
+
+        let bounded = resolve_uffd_storage_config(None, None, None, |key| match key {
+            CW_METAL_NVME_CACHE_DIR_ENV => Some("/var/cache/cw-nvme".into()),
+            CW_METAL_NVME_CACHE_MAX_BYTES_ENV => Some("2147483648".into()),
+            _ => None,
+        })
+        .expect("parse bounded env config");
+        assert_eq!(
+            bounded.nvme_cache,
+            Some((PathBuf::from("/var/cache/cw-nvme"), 2_147_483_648))
+        );
+    }
+
+    #[test]
+    fn uffd_storage_config_cli_overrides_env_and_fails_closed_on_invalid_values() {
+        let cfg = resolve_uffd_storage_config(
+            Some("cli-r2-token".into()),
+            Some(PathBuf::from("/mnt/nvme/cache")),
+            Some(4096),
+            |key| match key {
+                CW_METAL_R2_AUTH_TOKEN_ENV => Some("env-r2-token".into()),
+                CW_METAL_NVME_CACHE_DIR_ENV => Some("/var/cache/other".into()),
+                CW_METAL_NVME_CACHE_MAX_BYTES_ENV => Some("8192".into()),
+                _ => None,
+            },
+        )
+        .expect("cli overrides env");
+        assert_eq!(cfg.r2_auth_token.as_deref(), Some("cli-r2-token"));
+        assert_eq!(
+            cfg.nvme_cache,
+            Some((PathBuf::from("/mnt/nvme/cache"), 4096))
+        );
+
+        let zero_err = resolve_uffd_storage_config(None, None, None, |key| match key {
+            CW_METAL_NVME_CACHE_DIR_ENV => Some("/var/cache/cw-nvme".into()),
+            CW_METAL_NVME_CACHE_MAX_BYTES_ENV => Some("0".into()),
+            _ => None,
+        })
+        .err()
+        .expect("zero max bytes must fail closed");
+        assert!(
+            zero_err
+                .to_string()
+                .contains(CW_METAL_NVME_CACHE_MAX_BYTES_ENV)
+        );
+
+        let bad_int = resolve_uffd_storage_config(None, None, None, |key| match key {
+            CW_METAL_NVME_CACHE_MAX_BYTES_ENV => Some("not-a-number".into()),
+            _ => None,
+        })
+        .err()
+        .expect("non-integer max bytes must fail closed");
+        assert!(
+            bad_int
+                .to_string()
+                .contains(CW_METAL_NVME_CACHE_MAX_BYTES_ENV)
+        );
+
+        let bad_token = resolve_uffd_storage_config(None, None, None, |key| match key {
+            CW_METAL_R2_AUTH_TOKEN_ENV => Some("bad\ntoken".into()),
+            _ => None,
+        })
+        .err()
+        .expect("control chars in r2 auth token must fail closed");
+        assert!(bad_token.to_string().contains(CW_METAL_R2_AUTH_TOKEN_ENV));
+    }
+
+    #[test]
+    fn cli_debug_redacts_r2_auth_token() {
+        let cli = Cli::try_parse_from([
+            "cw-metal-worker",
+            "--r2-auth-token",
+            "super-secret-r2-token",
+            "--nvme-cache-dir",
+            "/var/cache/nvme",
+            "--nvme-cache-max-bytes",
+            "1048576",
+        ])
+        .expect("parse cli");
+        let rendered = format!("{cli:?}");
+        assert!(
+            !rendered.contains("super-secret-r2-token"),
+            "Debug output must redact r2_auth_token: {rendered}"
+        );
+        assert!(rendered.contains("r2_auth_token: Some(\"[REDACTED]\")"));
     }
 }

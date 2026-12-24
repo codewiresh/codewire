@@ -68,8 +68,9 @@ pub use config::{
     CW_METAL_ALLOW_INSECURE_HTTP_ENV, CW_METAL_AUTH_TOKEN_ENV,
     CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV, CW_METAL_DEFAULT_IGVM_PATH_ENV,
     CW_METAL_EPOCH_AUTHORITY_SEED_FILE_ENV, CW_METAL_EPOCH_AUTHORITY_SEED_HEX_ENV,
-    CW_METAL_REQUEST_TIMEOUT_SECS_ENV, CW_METAL_REQUIRE_TLS_ENV, CW_METAL_V2_ALLOWED_ORGS_ENV,
-    CW_METAL_WORKER_ENDPOINTS_ENV, MetalDriverConfig, MetalWorkerEndpoint,
+    CW_METAL_R2_GATEWAY_URL_ENV, CW_METAL_REQUEST_TIMEOUT_SECS_ENV, CW_METAL_REQUIRE_TLS_ENV,
+    CW_METAL_V2_ALLOWED_ORGS_ENV, CW_METAL_WORKER_ENDPOINTS_ENV, MetalDriverConfig,
+    MetalWorkerEndpoint,
 };
 mod migration;
 pub use migration::LiveMigrationReceipt;
@@ -84,7 +85,10 @@ pub use tls::{
 };
 mod tunnel;
 mod uffd_wake;
-pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
+pub use uffd_wake::{
+    R2WakeSource, UffdLazyWakeReceipt, UffdLazyWakeRequest, UploadSnapshotR2Params,
+    UploadSnapshotR2Response,
+};
 
 #[cfg(test)]
 mod confidential_tests;
@@ -885,6 +889,24 @@ impl RuntimeLifecycle for MetalDriver {
 
     fn metal_v2_allowed_for_org(&self, organization_id: &str) -> bool {
         self.config.org_gate.is_allowed(organization_id)
+    }
+
+    fn metal_r2_uffd_enabled(&self) -> bool {
+        self.r2_uffd_enabled()
+    }
+
+    async fn upload_metal_snapshot_to_r2(
+        &self,
+        req: UploadSnapshotR2Params,
+    ) -> anyhow::Result<UploadSnapshotR2Response> {
+        self.upload_snapshot_to_r2(req).await
+    }
+
+    async fn uffd_lazy_wake_metal_vm(
+        &self,
+        req: UffdLazyWakeRequest,
+    ) -> anyhow::Result<UffdLazyWakeReceipt> {
+        self.uffd_lazy_wake_vm(req).await
     }
 
     async fn live_migrate_metal_vm(

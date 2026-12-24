@@ -111,6 +111,7 @@ async fn metal_driver_enforces_org_gate_and_drives_full_runtime_driver_lifecycle
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("construct MetalDriver");
@@ -304,6 +305,7 @@ async fn metal_driver_live_migrates_vm_preserving_stable_vip_and_enforcing_epoch
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         },
         authority,
@@ -457,6 +459,7 @@ async fn metal_driver_rolls_back_cleanly_when_transfer_fails_before_fencing() {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         },
         authority,
@@ -534,6 +537,7 @@ async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         },
         authority,
@@ -699,6 +703,7 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
                 tls: None,
                 epoch_authority: None,
                 default_igvm_path: None,
+                r2_gateway_url: None,
                 confidential_render: None,
             },
             authority,
@@ -871,6 +876,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         },
         authority,
@@ -1148,6 +1154,7 @@ async fn metal_driver_vsock_tunnels_splice_daemon_and_ssh_streams_without_banner
         tls: None,
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("construct MetalDriver");
@@ -1254,6 +1261,7 @@ async fn metal_driver_and_routing_attest_scoped_daemon_and_egress_tokens() {
             tls: None,
             epoch_authority: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
         })
         .expect("construct MetalDriver"),
@@ -1468,6 +1476,7 @@ async fn metal_driver_fetches_telemetry_and_enforces_anti_abuse_containment_end_
         request_timeout: Duration::from_secs(5),
         default_golden_snapshot_id: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
         epoch_authority: None,
         tls: None,
@@ -1655,6 +1664,7 @@ async fn metal_driver_mtls_enforces_pinned_ca_and_caller_san_roles() {
         }),
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("construct authorized mTLS MetalDriver");
@@ -1684,6 +1694,7 @@ async fn metal_driver_mtls_enforces_pinned_ca_and_caller_san_roles() {
         }),
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("construct wrong-CA driver");
@@ -1715,6 +1726,7 @@ async fn metal_driver_mtls_enforces_pinned_ca_and_caller_san_roles() {
         }),
         epoch_authority: None,
         default_igvm_path: None,
+        r2_gateway_url: None,
         confidential_render: None,
     })
     .expect("construct peer-SAN driver");
@@ -1763,6 +1775,7 @@ async fn routing_runtime_driver_delegates_metal_telemetry_and_non_metal_fails_cl
             request_timeout: Duration::from_secs(2),
             default_golden_snapshot_id: None,
             default_igvm_path: None,
+            r2_gateway_url: None,
             confidential_render: None,
             epoch_authority: None,
             tls: None,

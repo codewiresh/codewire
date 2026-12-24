@@ -14,16 +14,46 @@
 
 use std::net::Ipv4Addr;
 
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, anyhow, bail};
 use codewire_metal_worker::migration::INITIAL_MIGRATION_EPOCH;
 use codewire_metal_worker::overlay::derive_tenant_vni;
 use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmRecord, VmResources};
-use codewire_metal_worker::uffd::UffdPagerStats;
+use codewire_metal_worker::uffd::{SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use codewire_metal_worker::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
-use codewire_metal_worker::uffd_r2::R2WakeSource;
+use codewire_metal_worker::uffd_r2::UploadSnapshotR2Request;
+pub use codewire_metal_worker::uffd_r2::{R2WakeSource, UploadSnapshotR2Response};
 use uuid::Uuid;
 
 use super::MetalDriver;
+use super::config::CW_METAL_R2_GATEWAY_URL_ENV;
+
+/// Parameters for streaming an indexed worker snapshot's AEAD-encrypted chunks
+/// to the configured internal R2 gateway via
+/// `POST /v1/snapshots/{snapshot_id}/upload-r2`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadSnapshotR2Params {
+    pub organization_id: String,
+    pub snapshot_id: String,
+    /// Optional worker node holding the local snapshot. When `None`, probes
+    /// configured workers for the snapshot manifest.
+    pub source_node_name: Option<String>,
+    /// Bucket/key prefix under which tenant chunks are stored.
+    pub key_prefix: String,
+    /// 64-character hex-encoded AES-256-GCM DEK (redacted in `Debug`).
+    pub dek_hex: String,
+}
+
+impl std::fmt::Debug for UploadSnapshotR2Params {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadSnapshotR2Params")
+            .field("organization_id", &self.organization_id)
+            .field("snapshot_id", &self.snapshot_id)
+            .field("source_node_name", &self.source_node_name)
+            .field("key_prefix", &self.key_prefix)
+            .field("dek_hex", &"[REDACTED]")
+            .finish()
+    }
+}
 
 /// Parameters for launching a cross-node UFFD lazy fork or cold wake via
 /// [`MetalDriver::uffd_lazy_wake_vm`].
@@ -66,6 +96,137 @@ pub struct UffdLazyWakeReceipt {
 }
 
 impl MetalDriver {
+    /// Configured internal R2 UFFD gateway base URL (`CW_METAL_R2_GATEWAY_URL`),
+    /// if enabled.
+    pub fn r2_gateway_url(&self) -> Option<&str> {
+        self.config.r2_gateway_url.as_deref()
+    }
+
+    /// Whether R2 UFFD snapshot upload and cold lazy wake are enabled on this
+    /// driver.
+    pub fn r2_uffd_enabled(&self) -> bool {
+        self.config.r2_gateway_url.is_some()
+    }
+
+    /// Construct an [`R2WakeSource`] pinned to this driver's configured
+    /// `CW_METAL_R2_GATEWAY_URL` from a completed [`UploadSnapshotR2Response`].
+    /// Fails closed when `CW_METAL_R2_GATEWAY_URL` is unconfigured.
+    pub fn build_r2_wake_source(
+        &self,
+        upload: &UploadSnapshotR2Response,
+        dek_hex: impl Into<String>,
+    ) -> anyhow::Result<R2WakeSource> {
+        let r2_gateway_url = self.config.r2_gateway_url.clone().ok_or_else(|| {
+            anyhow!("R2 UFFD wake is disabled: {CW_METAL_R2_GATEWAY_URL_ENV} is not configured")
+        })?;
+        Ok(R2WakeSource {
+            r2_gateway_url,
+            key_prefix: upload.key_prefix.clone(),
+            manifest: upload.manifest.clone(),
+            dek_hex: dek_hex.into(),
+        })
+    }
+
+    /// Stream an indexed worker snapshot's AEAD-encrypted RAM chunks to the
+    /// configured R2 gateway (`POST /v1/snapshots/{snapshot_id}/upload-r2`).
+    ///
+    /// Enforces `MetalV2OrgGate` and fails closed when
+    /// `CW_METAL_R2_GATEWAY_URL` is unconfigured.
+    pub async fn upload_snapshot_to_r2(
+        &self,
+        req: UploadSnapshotR2Params,
+    ) -> anyhow::Result<UploadSnapshotR2Response> {
+        self.require_org_allowed(&req.organization_id)?;
+        let r2_gateway_url = self
+            .config
+            .r2_gateway_url
+            .clone()
+            .ok_or_else(|| {
+                anyhow!(
+                    "R2 UFFD snapshot upload is disabled: {CW_METAL_R2_GATEWAY_URL_ENV} is not configured"
+                )
+            })?;
+        anyhow::ensure!(
+            !req.snapshot_id.trim().is_empty(),
+            "snapshot_id must be non-empty"
+        );
+        anyhow::ensure!(
+            !req.key_prefix.trim().is_empty(),
+            "key_prefix must be non-empty"
+        );
+        anyhow::ensure!(!req.dek_hex.trim().is_empty(), "dek_hex must be non-empty");
+
+        let source_idx = match req.source_node_name.as_deref() {
+            Some(name) => self
+                .config
+                .endpoints
+                .iter()
+                .position(|ep| ep.node_name == name)
+                .ok_or_else(|| anyhow!("source metal worker node {name:?} not found"))?,
+            None => self
+                .find_snapshot_endpoint(&req.organization_id, &req.snapshot_id)
+                .await?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "snapshot {:?} for org {:?} not found on any metal worker",
+                        req.snapshot_id,
+                        req.organization_id
+                    )
+                })?,
+        };
+
+        let ep = &self.config.endpoints[source_idx];
+        let url = format!(
+            "{}/v1/snapshots/{}/upload-r2",
+            ep.base_url.trim_end_matches('/'),
+            req.snapshot_id
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .header(SNAPSHOT_ORG_HEADER, &req.organization_id)
+            .json(&UploadSnapshotR2Request {
+                r2_gateway_url,
+                key_prefix: req.key_prefix,
+                dek_hex: req.dek_hex,
+            })
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?;
+        resp.json().await.with_context(|| format!("decode {url}"))
+    }
+
+    async fn find_snapshot_endpoint(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+    ) -> anyhow::Result<Option<usize>> {
+        for (idx, ep) in self.config.endpoints.iter().enumerate() {
+            let url = format!(
+                "{}/v1/snapshots/{snapshot_id}/manifest",
+                ep.base_url.trim_end_matches('/')
+            );
+            let resp = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.config.auth_token)
+                .header(SNAPSHOT_ORG_HEADER, organization_id)
+                .send()
+                .await
+                .with_context(|| format!("GET {url}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            resp.error_for_status()
+                .with_context(|| format!("GET {url} status"))?;
+            return Ok(Some(idx));
+        }
+        Ok(None)
+    }
+
     /// Launch a confined `metal-v2` VM using `userfaultfd` lazy memory paging
     /// from a peer `cw-metal-worker` (cross-node fork) or local/R2 chunk store
     /// (cold wake), strictly gated behind [`MetalV2OrgGate`].
@@ -77,6 +238,28 @@ impl MetalDriver {
         req.resources
             .validate()
             .map_err(|msg| anyhow!("invalid UFFD lazy wake resources: {msg}"))?;
+
+        let resolved_r2_source = match req.r2_source {
+            Some(mut r2) => {
+                let configured = self.config.r2_gateway_url.as_deref().ok_or_else(|| {
+                    anyhow!(
+                        "R2 UFFD wake is disabled: {CW_METAL_R2_GATEWAY_URL_ENV} is not configured"
+                    )
+                })?;
+                let requested = r2.r2_gateway_url.trim().trim_end_matches('/');
+                if requested.is_empty() {
+                    r2.r2_gateway_url = configured.to_owned();
+                } else if requested != configured {
+                    bail!(
+                        "R2 UFFD wake gateway URL {requested:?} does not match configured {CW_METAL_R2_GATEWAY_URL_ENV} {configured:?}"
+                    );
+                } else {
+                    r2.r2_gateway_url = configured.to_owned();
+                }
+                Some(Box::new(r2))
+            }
+            None => None,
+        };
 
         let source_idx = match &req.source_node_name {
             Some(name) => Some(
@@ -125,7 +308,7 @@ impl MetalDriver {
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: req.snapshot_id.clone(),
                 peer_worker_url: peer_worker_url.clone(),
-                r2_source: req.r2_source.clone().map(Box::new),
+                r2_source: resolved_r2_source,
             },
             daemon_token: Uuid::new_v4().to_string(),
             egress_token: Uuid::new_v4().to_string(),
@@ -273,3 +456,7 @@ impl MetalDriver {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "uffd_wake_tests.rs"]
+mod tests;
