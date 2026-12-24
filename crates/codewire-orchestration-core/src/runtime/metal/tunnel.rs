@@ -5,8 +5,9 @@
 //! worker's persistent mTLS HTTP/2 connection instead of spending a fresh
 //! TCP+mTLS handshake on an unpooled HTTP/1.1 `Upgrade` per RPC. Retries once
 //! on stale-connection transport errors so worker restarts reconnect cleanly,
-//! and falls back to the legacy HTTP/1.1 `Upgrade` route only when talking to
-//! an older worker (`405`/`501`).
+//! and falls back to the legacy HTTP/1.1 `Upgrade` route when talking to an
+//! older worker (`405`/`501`, or a non-JSON route `404` when the worker lacks
+//! the `/tunnel/{target}` route during a rolling upgrade).
 
 use anyhow::{Context as _, anyhow, bail};
 use codewire_metal_worker::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
@@ -22,6 +23,30 @@ use crate::runtime::RuntimeStream;
 const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 32;
 const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 64 * 1024;
 const H2_TUNNEL_CHUNK_BYTES: usize = 16 * 1024;
+
+#[derive(serde::Deserialize)]
+struct WorkerErrorBody {
+    error: String,
+}
+
+fn classify_h2_tunnel_not_found(content_type: Option<&str>, body: &str) -> H2TunnelOutcome {
+    // `cw-metal-worker` serializes `WorkerError::NotFound` as `axum::Json`
+    // (`application/json`, `{"error":"VM ... not found"}`). An older worker
+    // without the `POST /v1/vms/{vm_id}/tunnel/{target}` route returns Axum's
+    // bare 404 (no JSON error envelope), which must fall back to `/connect/`.
+    let is_json = content_type.is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if is_json
+        && let Ok(parsed) = serde_json::from_str::<WorkerErrorBody>(body)
+        && !parsed.error.trim().is_empty()
+    {
+        return H2TunnelOutcome::VmNotFound;
+    }
+    H2TunnelOutcome::UnsupportedRoute
+}
 
 enum H2TunnelOutcome {
     Opened(RuntimeStream),
@@ -162,7 +187,16 @@ impl MetalDriver {
                 )));
             }
             if status == StatusCode::NOT_FOUND {
-                return Ok(H2TunnelOutcome::VmNotFound);
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body_text = resp.text().await.unwrap_or_default();
+                return Ok(classify_h2_tunnel_not_found(
+                    content_type.as_deref(),
+                    &body_text,
+                ));
             }
             if matches!(
                 status,

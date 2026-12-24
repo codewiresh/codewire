@@ -558,3 +558,201 @@ async fn multi_worker_fresh_create_skips_pre_post_find_vm_scans() {
         s.abort();
     }
 }
+
+#[test]
+fn classify_h2_tunnel_not_found_distinguishes_route_404_from_worker_json_vm_not_found() {
+    use super::{H2TunnelOutcome, classify_h2_tunnel_not_found};
+
+    assert!(matches!(
+        classify_h2_tunnel_not_found(None, ""),
+        H2TunnelOutcome::UnsupportedRoute
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(Some("text/plain; charset=utf-8"), "404 Not Found"),
+        H2TunnelOutcome::UnsupportedRoute
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(Some("application/json"), ""),
+        H2TunnelOutcome::UnsupportedRoute
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(Some("application/json"), "{}"),
+        H2TunnelOutcome::UnsupportedRoute
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(Some("application/json"), r#"{"error":"   "}"#),
+        H2TunnelOutcome::UnsupportedRoute
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(
+            Some("application/json"),
+            r#"{"error":"VM vm-123 not found"}"#
+        ),
+        H2TunnelOutcome::VmNotFound
+    ));
+    assert!(matches!(
+        classify_h2_tunnel_not_found(
+            Some("application/json; charset=utf-8"),
+            r#"{"error":"VM vm-123 not found"}"#
+        ),
+        H2TunnelOutcome::VmNotFound
+    ));
+}
+
+#[tokio::test]
+async fn route_404_from_older_worker_falls_back_to_legacy_connect_upgrade() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = build_test_manager(&dir, "metal-legacy-404");
+    let legacy_connect_hits = Arc::new(AtomicUsize::new(0));
+    let h2_tunnel_hits = Arc::new(AtomicUsize::new(0));
+
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("legacy-tok".into()),
+    };
+    let legacy_hits_layer = Arc::clone(&legacy_connect_hits);
+    let h2_hits_layer = Arc::clone(&h2_tunnel_hits);
+    // Simulate an older `cw-metal-worker` pod that has not registered
+    // `POST /v1/vms/{vm_id}/tunnel/{target}` yet: Axum returns a bare empty 404.
+    let router = build_router(state).layer(middleware::from_fn(move |req: Request, next: Next| {
+        let legacy_hits = Arc::clone(&legacy_hits_layer);
+        let h2_hits = Arc::clone(&h2_hits_layer);
+        async move {
+            let path = req.uri().path();
+            if req.method() == axum::http::Method::POST && path.contains("/tunnel/") {
+                h2_hits.fetch_add(1, Ordering::SeqCst);
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if req.method() == axum::http::Method::GET && path.contains("/connect/") {
+                legacy_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req).await
+        }
+    }));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, router).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-legacy-404".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "legacy-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-legacy-404").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(
+            &placement,
+            &sample_claim("org-legacy-404", "env-legacy-404"),
+        )
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name;
+    let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 1);
+
+    let mut stream = driver
+        .daemon_stream(&placement, "env-legacy-404")
+        .await
+        .expect("route-404 must fall back to legacy /connect/ upgrade");
+    stream.write_all(b"fallback").await.expect("write");
+    let mut reply = [0_u8; 32];
+    let n = stream.read(&mut reply).await.expect("read");
+    assert_eq!(&reply[..n], b"daemon:fallback");
+
+    assert_eq!(h2_tunnel_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(legacy_connect_hits.load(Ordering::SeqCst), 1);
+
+    vsock_server.await.expect("vsock server");
+    server.abort();
+}
+
+#[tokio::test]
+async fn json_vm_not_found_404_does_not_fall_back_to_legacy_connect() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = build_test_manager(&dir, "metal-missing-vm");
+    let legacy_connect_hits = Arc::new(AtomicUsize::new(0));
+    let h2_tunnel_hits = Arc::new(AtomicUsize::new(0));
+
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("missing-tok".into()),
+    };
+    let legacy_hits_layer = Arc::clone(&legacy_connect_hits);
+    let h2_hits_layer = Arc::clone(&h2_tunnel_hits);
+    let router = build_router(state).layer(middleware::from_fn(move |req: Request, next: Next| {
+        let legacy_hits = Arc::clone(&legacy_hits_layer);
+        let h2_hits = Arc::clone(&h2_hits_layer);
+        async move {
+            let path = req.uri().path();
+            if req.method() == axum::http::Method::POST && path.contains("/tunnel/") {
+                h2_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            if req.method() == axum::http::Method::GET && path.contains("/connect/") {
+                legacy_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req).await
+        }
+    }));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, router).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-missing-vm".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "missing-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-missing-vm").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    // Pre-populate placement_index for a VM that does not exist on the worker
+    // so `open_vm_tunnel` hits `POST /v1/vms/vm-missing/tunnel/daemon` directly.
+    driver.record_vm_endpoint("vm-missing", 0);
+    let err = driver
+        .open_vm_tunnel("vm-missing", "daemon")
+        .await
+        .err()
+        .expect("missing VM must return not-found error");
+    assert!(
+        err.to_string().contains("not found"),
+        "expected not-found error, got: {err}"
+    );
+    assert_eq!(h2_tunnel_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        legacy_connect_hits.load(Ordering::SeqCst),
+        0,
+        "genuine JSON VM-not-found 404 must not fall back to legacy /connect/"
+    );
+
+    server.abort();
+}
