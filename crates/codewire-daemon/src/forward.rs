@@ -20,6 +20,7 @@
 //!   `end` (or the request stream's end) half-closes as TCP does, and the
 //!   RPC ends once both directions are done.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +28,7 @@ use std::time::Duration;
 use codewire_daemon_proto::daemon::v1;
 use codewire_daemon_proto::platform_listeners;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, Streaming};
@@ -117,6 +118,60 @@ impl WorkloadSockets {
                 "a connection to {target} did not complete within {} s",
                 FORWARD_CONNECT_TIMEOUT.as_secs()
             ))),
+        }
+    }
+
+    /// Bind a listening TCP socket at `addr` inside the workload's network
+    /// namespace.
+    pub(crate) async fn bind(
+        &self,
+        config: &Config,
+        addr: SocketAddr,
+    ) -> Result<TcpListener, io::Error> {
+        let socket = match &config.process_execution {
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
+                if addr.is_ipv4() {
+                    TcpSocket::new_v4()?
+                } else {
+                    TcpSocket::new_v6()?
+                }
+            }
+            ProcessExecution::Runc(execution) => {
+                let thread = self
+                    .thread
+                    .get_or_try_init(|| namespace::SocketThread::start(execution))
+                    .await
+                    .map_err(io::Error::other)?;
+                thread
+                    .socket(addr)
+                    .await
+                    .map_err(|status| io::Error::other(status.message().to_owned()))?
+            }
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        socket.listen(128)
+    }
+
+    /// Open a `NETLINK_SOCK_DIAG` socket inside the workload's network
+    /// namespace so loopback TCP peer UIDs can be verified in that namespace.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_sock_diag(
+        &self,
+        config: &Config,
+    ) -> Result<std::os::fd::OwnedFd, io::Error> {
+        match &config.process_execution {
+            ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => {
+                crate::loopback_peer::open_sock_diag()
+            }
+            ProcessExecution::Runc(execution) => {
+                let thread = self
+                    .thread
+                    .get_or_try_init(|| namespace::SocketThread::start(execution))
+                    .await
+                    .map_err(io::Error::other)?;
+                thread.open_sock_diag().await
+            }
         }
     }
 }
@@ -260,8 +315,13 @@ mod namespace {
 
     use crate::execution::RuncExecution;
 
+    enum RequestKind {
+        Tcp(libc::c_int),
+        SockDiag,
+    }
+
     struct Request {
-        domain: libc::c_int,
+        kind: RequestKind,
         reply: oneshot::Sender<io::Result<OwnedFd>>,
     }
 
@@ -298,7 +358,11 @@ mod namespace {
                     let _ = ready.send(entered);
                     if ok {
                         for request in incoming {
-                            let _ = request.reply.send(new_socket(request.domain));
+                            let fd = match request.kind {
+                                RequestKind::Tcp(domain) => new_socket(domain),
+                                RequestKind::SockDiag => crate::loopback_peer::open_sock_diag(),
+                            };
+                            let _ = request.reply.send(fd);
                         }
                     }
                 })?;
@@ -317,7 +381,10 @@ mod namespace {
             };
             let (reply, socket) = oneshot::channel();
             self.requests
-                .send(Request { domain, reply })
+                .send(Request {
+                    kind: RequestKind::Tcp(domain),
+                    reply,
+                })
                 .map_err(|_| Status::unavailable("the forward socket thread exited"))?;
             let fd = socket
                 .await
@@ -325,6 +392,20 @@ mod namespace {
                 .map_err(|error| Status::internal(format!("create a forward socket: {error}")))?;
             // The socket was created non-blocking, as Tokio requires.
             Ok(TcpSocket::from_std_stream(std::net::TcpStream::from(fd)))
+        }
+
+        /// A `NETLINK_SOCK_DIAG` socket in the workload's network namespace.
+        pub(super) async fn open_sock_diag(&self) -> io::Result<OwnedFd> {
+            let (reply, socket) = oneshot::channel();
+            self.requests
+                .send(Request {
+                    kind: RequestKind::SockDiag,
+                    reply,
+                })
+                .map_err(|_| io::Error::other("the forward socket thread exited"))?;
+            socket
+                .await
+                .map_err(|_| io::Error::other("the forward socket thread exited"))?
         }
     }
 

@@ -50,18 +50,22 @@ headless=''
 width=''
 height=''
 port=''
+bind_addr=''
 proxy=''
-IFS=$'\t' read -r -t 10 headless width height port proxy || true
+IFS=$'\t' read -r -t 10 headless width height port bind_addr proxy || true
 if [[ "$headless" != 0 && "$headless" != 1 ]] || [[ ! "$width" =~ ^[0-9]+$ ]] || [[ ! "$height" =~ ^[0-9]+$ ]] || [[ ! "$port" =~ ^[0-9]+$ ]]; then
   echo 'codewire-browser: invalid launch config on standard input' >&2
   exit 1
+fi
+if [[ -z "$bind_addr" ]]; then
+  bind_addr='127.0.0.1'
 fi
 runtime_dir=$(mktemp -d /tmp/codewire-browser.XXXXXX)
 readonly runtime_dir
 readonly with_launcher=(setpriv --pdeathsig TERM)
 args=(
   "--remote-debugging-port=$port"
-  "--remote-debugging-address=127.0.0.1"
+  "--remote-debugging-address=$bind_addr"
   "--user-data-dir=$runtime_dir/profile"
   "--window-size=${width},${height}"
   "--disable-dev-shm-usage"
@@ -168,11 +172,11 @@ impl LaunchOptions {
         })
     }
 
-    fn stdin_line(&self, port: u16) -> Vec<u8> {
+    fn stdin_line(&self, port: u16, bind_addr: &str) -> Vec<u8> {
         let headless_flag = u8::from(self.headless);
         let proxy = self.proxy_server.as_deref().unwrap_or("");
         format!(
-            "{headless_flag}\t{}\t{}\t{port}\t{proxy}\n",
+            "{headless_flag}\t{}\t{}\t{port}\t{bind_addr}\t{proxy}\n",
             self.viewport_width, self.viewport_height
         )
         .into_bytes()
@@ -184,6 +188,7 @@ struct Running {
     headless: bool,
     viewport_width: u32,
     viewport_height: u32,
+    _cdp_proxy: Option<cdp_proxy::CdpLoopbackProxy>,
 }
 
 /// An unbound headless Chromium pre-warmed before a `preload: "browser"`
@@ -198,6 +203,7 @@ pub struct PrewarmedBrowser {
     port: u16,
     viewport_width: u32,
     viewport_height: u32,
+    _cdp_proxy: Option<cdp_proxy::CdpLoopbackProxy>,
     _cancel_on_drop: tokio_util::sync::DropGuard,
 }
 
@@ -219,12 +225,13 @@ impl PrewarmedBrowser {
         let launcher = Browser::new(config, engine.clone(), WorkloadSockets::default(), layout);
         match launcher.start(v1::StartBrowserRequest::default()).await {
             Ok(started) => {
-                let session_id = {
-                    let slot = launcher.inner.slot.lock().await;
-                    slot.current
-                        .as_ref()
-                        .map(|running| running.session_id.clone())
-                        .ok_or_else(|| Status::internal("pre-warmed browser missing session id"))?
+                let (session_id, cdp_proxy) = {
+                    let mut slot = launcher.inner.slot.lock().await;
+                    let running = slot
+                        .current
+                        .take()
+                        .ok_or_else(|| Status::internal("pre-warmed browser missing session id"))?;
+                    (running.session_id, running._cdp_proxy)
                 };
                 let running = started.running.unwrap_or_default();
                 Ok(Self {
@@ -233,6 +240,7 @@ impl PrewarmedBrowser {
                     port,
                     viewport_width: running.viewport_width,
                     viewport_height: running.viewport_height,
+                    _cdp_proxy: cdp_proxy,
                     _cancel_on_drop: cancel_on_drop,
                 })
             }
@@ -522,10 +530,37 @@ impl Browser {
     }
 
     async fn launch(&self, options: &LaunchOptions) -> Result<(Running, v1::Browser), Status> {
+        let allowed_uid = match &self.inner.config.process_execution {
+            crate::execution::ProcessExecution::Runc(runc) => runc.uid,
+            _ => crate::loopback_peer::current_euid(),
+        };
+        let cdp_proxy = match cdp_proxy::CdpLoopbackProxy::try_start_ipv4_to_ipv6(
+            &self.inner.config,
+            &self.inner.sockets,
+            self.inner.layout.port,
+            allowed_uid,
+        )
+        .await
+        {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    port = self.inner.layout.port,
+                    "failed to start peer-UID CDP loopback proxy; falling back to direct loopback"
+                );
+                None
+            }
+        };
+        let bind_addr = if cdp_proxy.is_some() {
+            "::1"
+        } else {
+            "127.0.0.1"
+        };
         let session = self.launch_session().await?;
         let session_id = session.session_id.clone();
         let started = async {
-            let line = options.stdin_line(self.inner.layout.port);
+            let line = options.stdin_line(self.inner.layout.port, bind_addr);
             self.inner
                 .engine
                 .browser_input(&session_id, line)
@@ -541,11 +576,13 @@ impl Browser {
                     headless: options.headless,
                     viewport_width: options.viewport_width,
                     viewport_height: options.viewport_height,
+                    _cdp_proxy: cdp_proxy,
                 };
                 let view = self.running_view(&session, &running);
                 Ok((running, view))
             }
             Err(refusal) => {
+                drop(cdp_proxy);
                 // Best effort: the refusal is what the caller needs, and a
                 // launcher that already ended has nothing left to stop.
                 let _ = self.end(&session_id).await;
@@ -920,6 +957,7 @@ fn unfinished(error: tokio::task::JoinError) -> Status {
     Status::internal(format!("the browser's task did not finish: {error}"))
 }
 
+mod cdp_proxy;
 mod cdp_resize;
 #[cfg(test)]
 mod lifecycle_tests;

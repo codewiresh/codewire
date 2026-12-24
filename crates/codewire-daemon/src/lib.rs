@@ -58,6 +58,8 @@ pub mod login_cleanup;
 #[cfg(target_os = "linux")]
 mod login_hotsync;
 pub mod login_readiness;
+#[cfg(unix)]
+pub(crate) mod loopback_peer;
 pub mod mesh_mailbox;
 pub mod metrics;
 #[cfg(target_os = "linux")]

@@ -503,6 +503,23 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_launcher_enforces_xauthority_on_xvnc() {
+        const LAUNCHER: &str = include_str!("../../../images/workspace/desktop/start");
+        assert!(
+            LAUNCHER.contains("-auth \"$xauth_file\""),
+            "Xvnc must enforce -auth against a per-session Xauthority file"
+        );
+        assert!(
+            LAUNCHER.contains("chmod 0600"),
+            "Xauthority file must be restricted to 0600"
+        );
+        assert!(
+            !LAUNCHER.contains("-SecurityTypes None"),
+            "Xvnc must not disable VNC authentication"
+        );
+    }
+
+    #[test]
     fn a_viewer_password_is_eight_characters_the_launcher_accepts_and_differs_each_time() {
         let passwords: Vec<String> = (0..64).map(|_| viewer_password()).collect();
         for password in &passwords {

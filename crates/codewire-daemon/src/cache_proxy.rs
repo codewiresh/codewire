@@ -23,7 +23,8 @@ use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use subtle::ConstantTimeEq as _;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -50,6 +51,10 @@ pub struct CacheProxyConfig {
     /// Ordered active read scopes for session environment inspection
     /// (`CODEWIRE_CACHE_READ_SCOPES`).
     pub active_read_scopes: Vec<String>,
+    /// Optional Linux peer UID permitted to connect to the loopback socket
+    /// (verified via `NETLINK_SOCK_DIAG`). When `Some`, unauthorized local UIDs
+    /// are rejected at TCP accept in addition to the per-instance URL token.
+    pub allowed_uid: Option<u32>,
 }
 
 impl CacheProxyConfig {
@@ -70,9 +75,45 @@ struct CachedBearer {
 
 struct ProxyState<S> {
     config: CacheProxyConfig,
+    auth_token: Zeroizing<String>,
     identity: Arc<IdentityTokens<S>>,
     http: reqwest::Client,
     bearer: Mutex<Option<CachedBearer>>,
+}
+
+struct CachePeerListener {
+    inner: TcpListener,
+    allowed_uid: Option<u32>,
+}
+
+impl axum::serve::Listener for CachePeerListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, address)) => {
+                    let authorized = match self.allowed_uid {
+                        Some(uid) => {
+                            crate::loopback_peer::is_authorized_tcp_peer(&stream, address, uid)
+                        }
+                        None => address.ip().is_loopback(),
+                    };
+                    if authorized {
+                        return (stream, address);
+                    }
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
 }
 
 #[derive(Serialize)]
@@ -161,6 +202,7 @@ impl<S: IdentityTokenSource> ProxyState<S> {
 /// Running loopback cache proxy bound to `127.0.0.1:<ephemeral>`.
 pub struct CacheLoopbackProxy {
     local_addr: SocketAddr,
+    auth_token: Zeroizing<String>,
     active_write_scope: Option<String>,
     active_read_scopes: Vec<String>,
     task: tokio::task::JoinHandle<()>,
@@ -197,28 +239,37 @@ impl CacheLoopbackProxy {
             .map(str::to_owned)
             .collect();
 
+        let auth_token = Zeroizing::new(uuid::Uuid::new_v4().simple().to_string());
+        let allowed_uid = config.allowed_uid;
         let state = Arc::new(ProxyState {
             config,
+            auth_token: auth_token.clone(),
             identity,
             http,
             bearer: Mutex::new(None),
         });
 
         let app = Router::new()
-            .route("/v1/webdav", any(forward_request::<S>))
-            .route("/v1/webdav/", any(forward_request::<S>))
-            .route("/v1/webdav/{*path}", any(forward_request::<S>))
-            .route("/v1/cas/{sha256}", any(forward_request::<S>))
+            .route("/_cw/{token}/v1/webdav", any(forward_request::<S>))
+            .route("/_cw/{token}/v1/webdav/", any(forward_request::<S>))
+            .route("/_cw/{token}/v1/webdav/{*path}", any(forward_request::<S>))
+            .route("/_cw/{token}/v1/cas/{sha256}", any(forward_request::<S>))
+            .fallback(|| async { StatusCode::UNAUTHORIZED })
             .with_state(state);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
+        let peer_listener = CachePeerListener {
+            inner: listener,
+            allowed_uid,
+        };
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(peer_listener, app).await;
         });
 
         Ok(Self {
             local_addr,
+            auth_token,
             active_write_scope,
             active_read_scopes,
             task,
@@ -230,11 +281,19 @@ impl CacheLoopbackProxy {
     }
 
     pub fn cache_url(&self) -> String {
-        format!("http://{}", self.local_addr)
+        format!(
+            "http://{}/_cw/{}",
+            self.local_addr,
+            self.auth_token.as_str()
+        )
     }
 
     pub fn webdav_endpoint(&self) -> String {
-        format!("http://{}/v1/webdav", self.local_addr)
+        format!(
+            "http://{}/_cw/{}/v1/webdav",
+            self.local_addr,
+            self.auth_token.as_str()
+        )
     }
 
     /// Environment variables injected into sandbox sessions when cache is attached.
@@ -288,7 +347,20 @@ async fn forward_request<S: IdentityTokenSource>(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let upstream_url = format!("{}{}", state.config.upstream_base(), path_and_query);
+    let Some(rest) = path_and_query.strip_prefix("/_cw/") else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some((presented_token, tail)) = rest.split_once('/') else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !bool::from(
+        presented_token
+            .as_bytes()
+            .ct_eq(state.auth_token.as_bytes()),
+    ) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let upstream_url = format!("{}/{}", state.config.upstream_base(), tail);
 
     let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
         Ok(b) => b,
@@ -432,6 +504,7 @@ mod tests {
                 read_scopes: Some(vec!["main".to_owned()]),
                 active_write_scope: None,
                 active_read_scopes: vec!["main".to_owned()],
+                allowed_uid: Some(crate::loopback_peer::current_euid()),
             },
             identity,
         )
@@ -534,6 +607,7 @@ mod tests {
                 read_scopes: None,
                 active_write_scope: Some("shared/rust".to_owned()),
                 active_read_scopes: vec!["shared/rust".to_owned(), "main".to_owned()],
+                allowed_uid: Some(crate::loopback_peer::current_euid()),
             },
             identity,
         )
@@ -564,5 +638,138 @@ mod tests {
             "CacheLoopbackProxy must prefer X25519MLKEM768 first"
         );
         assert!(codewire_tls::pq_client_config(true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_rejects_unauthenticated_and_wrong_token_requests() {
+        let exchange_count = Arc::new(AtomicUsize::new(0));
+        let exchange_count_c = exchange_count.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/v1/auth/oidc/exchange",
+                post(move || {
+                    let c = exchange_count_c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "token": "cache-bearer-v1",
+                            "expires_at": unix_now() + 1800
+                        }))
+                    }
+                }),
+            )
+            .route("/v1/webdav/{*path}", get(|| async { StatusCode::OK }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let identity = Arc::new(IdentityTokens::new(FakeSource {
+            calls: AtomicUsize::new(0),
+        }));
+        let proxy = CacheLoopbackProxy::spawn(
+            CacheProxyConfig {
+                cache_origin: format!("http://{upstream_addr}"),
+                cache_endpoint: None,
+                org_id: "org-1".to_owned(),
+                read_only: true,
+                read_scopes: None,
+                active_write_scope: None,
+                active_read_scopes: vec!["main".to_owned()],
+                allowed_uid: Some(crate::loopback_peer::current_euid()),
+            },
+            identity,
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let no_token = client
+            .get(format!("http://{}/v1/webdav/obj1", proxy.local_addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong_token = client
+            .get(format!(
+                "http://{}/_cw/00000000000000000000000000000000/v1/webdav/obj1",
+                proxy.local_addr()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(exchange_count.load(Ordering::SeqCst), 0);
+
+        let valid = client
+            .get(format!("{}/obj1", proxy.webdav_endpoint()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid.status(), reqwest::StatusCode::OK);
+        assert_eq!(exchange_count.load(Ordering::SeqCst), 1);
+
+        upstream_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn loopback_proxy_rejects_unauthorized_peer_uid() {
+        let exchange_count = Arc::new(AtomicUsize::new(0));
+        let exchange_count_c = exchange_count.clone();
+        let upstream = Router::new().route(
+            "/v1/auth/oidc/exchange",
+            post(move || {
+                let c = exchange_count_c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "token": "cache-bearer-v1",
+                        "expires_at": unix_now() + 1800
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let identity = Arc::new(IdentityTokens::new(FakeSource {
+            calls: AtomicUsize::new(0),
+        }));
+        let proxy = CacheLoopbackProxy::spawn(
+            CacheProxyConfig {
+                cache_origin: format!("http://{upstream_addr}"),
+                cache_endpoint: None,
+                org_id: "org-1".to_owned(),
+                read_only: true,
+                read_scopes: None,
+                active_write_scope: None,
+                active_read_scopes: vec!["main".to_owned()],
+                allowed_uid: Some(crate::loopback_peer::current_euid().wrapping_add(1)),
+            },
+            identity,
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let result = client
+            .get(format!("{}/obj1", proxy.webdav_endpoint()))
+            .send()
+            .await;
+        assert!(
+            result.is_err(),
+            "unauthorized peer UID must be rejected at TCP accept even with valid URL token"
+        );
+        assert_eq!(exchange_count.load(Ordering::SeqCst), 0);
+
+        upstream_task.abort();
     }
 }

@@ -121,10 +121,12 @@ struct CredentialIngressListener {
     failed: Option<CancellationToken>,
 }
 
-/// Hosted TCP is an environment/Pod-network-namespace boundary, not a UID
-/// boundary. Only the Unix listener authenticates an individual socket UID.
+/// Hosted loopback TCP ingress verifies the local client socket's owning UID
+/// via `NETLINK_SOCK_DIAG` (`idiag_uid == uid`) so other local UIDs in the
+/// workspace network namespace cannot reach `127.0.0.1:38081`.
 struct LoopbackIngressListener {
     inner: TcpListener,
+    uid: u32,
     failed: CancellationToken,
 }
 
@@ -913,12 +915,14 @@ impl CredentialIngress {
         let tcp_stop = drain.stop.clone();
         let tcp_transports = drain.transports.clone();
         let tcp_failed = failed.clone();
+        let tcp_uid = self.config.ingress_uid;
         let tcp = async move {
             if let Some(loopback) = self.loopback {
                 axum::serve(
                     ShutdownIngressListener {
                         inner: LoopbackIngressListener {
                             inner: loopback,
+                            uid: tcp_uid,
                             failed: tcp_failed,
                         },
                         shutdown: tcp_transports,
@@ -1073,7 +1077,11 @@ impl axum::serve::Listener for LoopbackIngressListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.inner.accept().await {
-                Ok(connection) => return connection,
+                Ok((stream, address)) => {
+                    if crate::loopback_peer::is_authorized_tcp_peer(&stream, address, self.uid) {
+                        return (stream, address);
+                    }
+                }
                 Err(error) => stop_failed_listener(&error, &self.failed).await,
             }
         }

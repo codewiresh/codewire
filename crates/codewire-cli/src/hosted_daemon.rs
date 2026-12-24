@@ -967,6 +967,13 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                         .map(|v| v.trim().to_owned())
                         .filter(|v| !v.is_empty())
                 });
+                let allowed_uid = match &daemon_config.process_execution {
+                    codewire_daemon::execution::ProcessExecution::Runc(runc) => Some(runc.uid),
+                    _ => daemon_config
+                        .credential_bridge
+                        .as_ref()
+                        .map(|bridge| bridge.ingress_uid),
+                };
                 let proxy_config = codewire_daemon::cache_proxy::CacheProxyConfig {
                     cache_origin: cache.cache_origin.clone(),
                     cache_endpoint,
@@ -975,6 +982,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                     read_scopes: None,
                     active_write_scope: cache.write_scope.clone(),
                     active_read_scopes: cache.read_scopes.clone(),
+                    allowed_uid,
                 };
                 match codewire_daemon::cache_proxy::CacheLoopbackProxy::spawn(
                     proxy_config,

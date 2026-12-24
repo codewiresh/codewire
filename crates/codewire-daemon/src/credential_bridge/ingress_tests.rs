@@ -917,3 +917,95 @@ fn hosted_ingress_listens_on_the_fixed_guest_port_in_the_product() {
     assert_eq!(CredentialBridge::new(None).loopback, TEST_LOOPBACK_ADDRESS);
     assert_eq!(TEST_LOOPBACK_ADDRESS, "127.0.0.1:0".parse().unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_loopback_listener_rejects_unauthorized_peer_uid_and_admits_owner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let my_uid = crate::loopback_peer::current_euid();
+
+    // Unauthorized UID: listener requires a different UID than our client socket.
+    let denied_listener = TcpListener::bind(TEST_LOOPBACK_ADDRESS).await.unwrap();
+    let denied_addr = denied_listener.local_addr().unwrap();
+    let denied_stop = CancellationToken::new();
+    let denied_hits = hits.clone();
+    let denied_task = tokio::spawn(
+        axum::serve(
+            LoopbackIngressListener {
+                inner: denied_listener,
+                uid: my_uid.wrapping_add(1),
+                failed: CancellationToken::new(),
+            },
+            Router::new().fallback(move || {
+                let hits = denied_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .with_graceful_shutdown(denied_stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let mut stream = TcpStream::connect(denied_addr).await.unwrap();
+    let _ = stream
+        .write_all(b"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut reply = Vec::new();
+    let read = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut reply))
+        .await
+        .expect("unauthorized loopback connection must close promptly");
+    assert!(
+        read.is_err() || reply.is_empty(),
+        "unauthorized peer must receive no HTTP response, got: {:?}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    denied_stop.cancel();
+    let _ = tokio::time::timeout(TEST_TIMEOUT, denied_task).await;
+
+    // Authorized UID: listener allows our current UID.
+    let allowed_listener = TcpListener::bind(TEST_LOOPBACK_ADDRESS).await.unwrap();
+    let allowed_addr = allowed_listener.local_addr().unwrap();
+    let allowed_stop = CancellationToken::new();
+    let allowed_hits = hits.clone();
+    let allowed_task = tokio::spawn(
+        axum::serve(
+            LoopbackIngressListener {
+                inner: allowed_listener,
+                uid: my_uid,
+                failed: CancellationToken::new(),
+            },
+            Router::new().fallback(move || {
+                let hits = allowed_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .with_graceful_shutdown(allowed_stop.clone().cancelled_owned())
+        .into_future(),
+    );
+
+    let stream = request(
+        Box::new(TcpStream::connect(allowed_addr).await.unwrap()),
+        "GET",
+        "/v1/responses",
+        "127.0.0.1",
+        b"",
+    )
+    .await;
+    let reply = response(stream).await;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 200 OK"),
+        "authorized peer must succeed, got: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    allowed_stop.cancel();
+    let _ = tokio::time::timeout(TEST_TIMEOUT, allowed_task).await;
+}
