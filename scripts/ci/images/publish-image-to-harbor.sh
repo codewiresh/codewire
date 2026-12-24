@@ -170,6 +170,11 @@ harbor_fetcher="${OPENBAO_HARBOR_CREDENTIAL_FETCHER:-scripts/ci/setup/fetch-open
 copy_helper="${HARBOR_COPY_HELPER:-scripts/ci/images/copy-image-to-ghcr.sh}"
 skopeo_runner="${SKOPEO_RUNNER:-scripts/ci/images/run-skopeo-container.sh}"
 docker_bin="${DOCKER_BIN:-docker}"
+harbor_digest_retry_delay="${HARBOR_DIGEST_RETRY_DELAY_SECONDS:-1}"
+[[ "$harbor_digest_retry_delay" =~ ^[0-9]+$ ]] || {
+  echo "HARBOR_DIGEST_RETRY_DELAY_SECONDS must be a non-negative integer" >&2
+  exit 1
+}
 for helper in "$harbor_fetcher" "$copy_helper" "$skopeo_runner"; do
   if [ ! -x "$helper" ]; then
     echo "Required Harbor publication helper is missing or not executable" >&2
@@ -217,10 +222,53 @@ SKOPEO_AUTH_VOLUME="$pull_auth_volume" \
   "$HARBOR_HOST" <"$work/harbor-pull-password" >/dev/null
 shred -u "$work/harbor-pull-password" 2>/dev/null || rm -f "$work/harbor-pull-password"
 
+harbor_digest_transient_error() {
+  local err_file="$1"
+  if grep -Fq '[skopeo-runtime] class=runtime-unavailable' "$err_file"; then
+    return 1
+  fi
+  if grep -Eiq 'manifest unknown|name unknown|not found|status code: 404|status: 404' "$err_file"; then
+    return 1
+  fi
+  grep -Eiq \
+    '(unauthorized|authorization failed|failed to authorize|status[^[:cntrl:]]*(401|429|5[0-9]{2})|http[[:space:]]+(401|429|5[0-9]{2})|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|connection reset by peer|unexpected eof|i/o timeout|tls handshake timeout|connection timed out|context deadline exceeded|temporary failure)' \
+    "$err_file"
+}
+
 harbor_digest() {
-  SKOPEO_AUTH_VOLUME="$pull_auth_volume" \
-    "$skopeo_runner" inspect --authfile /auth/auth.json \
-    --format '{{.Digest}}' "docker://$1"
+  local ref="$1"
+  local attempt status=0 wait_seconds
+  local max_attempts=3
+  local stdout_file stderr_file
+  stdout_file="$(mktemp "$work/harbor-digest-out.XXXXXX")"
+  stderr_file="$(mktemp "$work/harbor-digest-err.XXXXXX")"
+
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    : >"$stdout_file"
+    : >"$stderr_file"
+    if SKOPEO_AUTH_VOLUME="$pull_auth_volume" \
+        "$skopeo_runner" inspect --authfile /auth/auth.json \
+        --format '{{.Digest}}' "docker://$ref" \
+        >"$stdout_file" 2>"$stderr_file"; then
+      cat "$stdout_file"
+      rm -f "$stdout_file" "$stderr_file"
+      return 0
+    else
+      status=$?
+    fi
+
+    if [ "$attempt" -lt "$max_attempts" ] && harbor_digest_transient_error "$stderr_file"; then
+      wait_seconds=$((harbor_digest_retry_delay << (attempt - 1)))
+      printf '[harbor-digest] transient inspect failure for %s; retrying in %ds (%d/%d)\n' \
+        "$ref" "$wait_seconds" "$((attempt + 1))" "$max_attempts" >&2
+      [ "$wait_seconds" -gt 0 ] && sleep "$wait_seconds"
+      continue
+    fi
+
+    cat "$stderr_file" >&2
+    rm -f "$stdout_file" "$stderr_file"
+    return "$status"
+  done
 }
 
 # A default already in Harbor never touches the public mirror again.

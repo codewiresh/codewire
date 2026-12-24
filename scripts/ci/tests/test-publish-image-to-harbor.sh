@@ -61,6 +61,19 @@ case "$1" in
     ref="${!#}"
     ref="${ref#docker://}"
     ref_digest="${ref##*@}"
+    if [[ -n "${FAKE_INSPECT_FAIL_COUNT:-}" && "${FAKE_INSPECT_FAIL_COUNT}" -gt 0 ]]; then
+      count_file="${FAKE_INSPECT_COUNT_FILE:?}"
+      count=0
+      if [[ -f "$count_file" ]]; then
+        count="$(<"$count_file")"
+      fi
+      count=$((count + 1))
+      printf '%s\n' "$count" >"$count_file"
+      if [[ "$count" -le "$FAKE_INSPECT_FAIL_COUNT" ]]; then
+        printf '%s\n' "${FAKE_INSPECT_FAIL_MESSAGE:-unauthorized: transient test failure}" >&2
+        exit 1
+      fi
+    fi
     if [[ -n "${FAKE_ABSENT:-}" && "$ref" == *"$FAKE_ABSENT"* \
         && ! -e "${FAKE_PRESENT_DIR:?}/${ref_digest}" ]]; then
       echo 'manifest unknown' >&2
@@ -98,8 +111,9 @@ export FAKE_COPY_LOG="$work/copy.log"
 export FAKE_SKOPEO_LOG="$work/skopeo.log"
 export FAKE_DOCKER_LOG="$work/docker.log"
 export FAKE_PRESENT_DIR="$work/present"
+export FAKE_INSPECT_COUNT_FILE="$work/inspect.count"
 
-reset_logs() { : >"$FAKE_FETCH_LOG"; : >"$FAKE_COPY_LOG"; : >"$FAKE_SKOPEO_LOG"; : >"$FAKE_DOCKER_LOG"; }
+reset_logs() { : >"$FAKE_FETCH_LOG"; : >"$FAKE_COPY_LOG"; : >"$FAKE_SKOPEO_LOG"; : >"$FAKE_DOCKER_LOG"; rm -f "$FAKE_INSPECT_COUNT_FILE"; }
 
 bundle="$work/bundle.json"
 python3 "$ROOT/scripts/ci/images/image-bundle.py" create --source-sha "$source_sha" --output "$bundle" \
@@ -207,6 +221,8 @@ FAKE_ABSENT="${workspace_default##*@}" "$PUBLISH" --pinned-defaults >"$work/impo
   { cat "$work/import.out" >&2; fail 'pinned default import failed'; }
 [[ "$(grep -c '^copy ' "$FAKE_SKOPEO_LOG")" -eq 1 ]] ||
   fail 'a missing pinned default was not imported exactly once'
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 2 ]] ||
+  fail 'a deterministic manifest-unknown 404 was retried instead of failing immediately'
 grep -qF "docker://ghcr.io/codewiresh/workspace@${workspace_default##*@}" "$FAKE_SKOPEO_LOG" ||
   fail 'the pinned default import did not use the exact public digest'
 grep -qF 'Imported pinned default into Harbor' "$work/import.out" ||
@@ -239,6 +255,72 @@ if FAKE_PULL_DIGEST="$other_digest" "$PUBLISH" --runtime-bundle "$bundle" >"$wor
 fi
 grep -qF 'Harbor pull identity does not read the canonical digest' "$work/pull.out" ||
   fail 'pull identity mismatch was not attributable'
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 5 ]] ||
+  fail 'a deterministic digest mismatch triggered unnecessary inspect retries'
+
+# Transient Harbor unauthorized and 5xx errors during harbor_digest() recover
+# within the bounded 3-attempt retry window.
+reset_logs
+HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+FAKE_INSPECT_FAIL_COUNT=2 \
+FAKE_INSPECT_FAIL_MESSAGE='unauthorized: unauthorized to access repository: codewire/workspace, action: pull' \
+  "$PUBLISH" --keep "$harbor/workspace@$digest" >"$work/retry-unauth.out" 2>&1 ||
+  { cat "$work/retry-unauth.out" >&2; fail 'transient unauthorized inspect failure did not recover on retry'; }
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 3 ]] ||
+  fail 'transient unauthorized inspect failure did not retry exactly until the third attempt'
+grep -qF '[harbor-digest] transient inspect failure' "$work/retry-unauth.out" ||
+  fail 'transient unauthorized inspect retry was not logged'
+
+reset_logs
+HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+FAKE_INSPECT_FAIL_COUNT=1 \
+FAKE_INSPECT_FAIL_MESSAGE='received unexpected HTTP status: 503 Service Unavailable' \
+  "$PUBLISH" --keep "$harbor/workspace@$digest" >"$work/retry-503.out" 2>&1 ||
+  { cat "$work/retry-503.out" >&2; fail 'transient 503 inspect failure did not recover on retry'; }
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 2 ]] ||
+  fail 'transient 503 inspect failure did not recover on the second attempt'
+
+# Persistent transient errors still fail closed after 3 attempts.
+reset_logs
+if HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+    FAKE_INSPECT_FAIL_COUNT=5 \
+    FAKE_INSPECT_FAIL_MESSAGE='unauthorized: unauthorized to access repository: codewire/workspace, action: pull' \
+    "$PUBLISH" --keep "$harbor/workspace@$digest" >"$work/retry-exhausted.out" 2>&1; then
+  fail 'persistent unauthorized inspect failure was accepted'
+fi
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 3 ]] ||
+  fail 'persistent unauthorized inspect failure did not stop after 3 attempts'
+grep -qF 'unauthorized: unauthorized to access repository: codewire/workspace, action: pull' \
+  "$work/retry-exhausted.out" ||
+  fail 'persistent unauthorized inspect failure hid the underlying registry error'
+
+# Transient unauthorized during --pinned-defaults check recovers without
+# misclassifying the error as 404 or triggering a mirror import; persistent
+# unauthorized fails closed without importing.
+reset_logs
+HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+FAKE_INSPECT_FAIL_COUNT=1 \
+FAKE_INSPECT_FAIL_MESSAGE='unauthorized: unauthorized to access repository: codewire/workspace, action: pull' \
+  "$PUBLISH" --pinned-defaults >"$work/pinned-retry.out" 2>&1 ||
+  { cat "$work/pinned-retry.out" >&2; fail 'transient unauthorized during pinned-defaults check did not recover'; }
+if grep -q '^copy ' "$FAKE_SKOPEO_LOG"; then
+  fail 'transient unauthorized during pinned-defaults check triggered an unnecessary import'
+fi
+[[ "$(grep -c '^inspect ' "$FAKE_SKOPEO_LOG")" -eq 3 ]] ||
+  fail 'pinned-defaults transient retry did not perform 2 import-check inspects plus 1 verification inspect'
+
+reset_logs
+if HARBOR_DIGEST_RETRY_DELAY_SECONDS=0 \
+    FAKE_INSPECT_FAIL_COUNT=5 \
+    FAKE_INSPECT_FAIL_MESSAGE='unauthorized: unauthorized to access repository: codewire/workspace, action: pull' \
+    "$PUBLISH" --pinned-defaults >"$work/pinned-exhausted.out" 2>&1; then
+  fail 'persistent unauthorized during pinned-defaults check was accepted'
+fi
+if grep -q '^copy ' "$FAKE_SKOPEO_LOG"; then
+  fail 'persistent unauthorized during pinned-defaults check was masked as 404 and triggered an import'
+fi
+grep -qF 'Unable to determine whether pinned default is in Harbor' "$work/pinned-exhausted.out" ||
+  fail 'persistent unauthorized during pinned-defaults check did not report fail-closed error'
 
 reset_logs
 if FAKE_COPY_FAILURE=1 "$PUBLISH" --runtime-bundle "$bundle" >"$work/copy-failure.out" 2>&1; then
