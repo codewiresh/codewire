@@ -13,7 +13,10 @@ INET_DIAG_DESTROY and x86_64 MEM_SOFT_DIRTY off), which in-VM CRIU requires
 COMPAT off; codewire#5602, #5638) plus AMD SEV-SNP guest support
 (EFI, EFI_STUB, AMD_MEM_ENCRYPT, VIRT_DRIVERS, SEV_GUEST) and device-mapper
 authenticated storage (MD, BLK_DEV_DM, DM_CRYPT, DM_INTEGRITY, DM_VERITY,
-CRYPTO_XTS, keeping INTEL_TDX_GUEST and EFI_SECRET off; codewire#76).
+CRYPTO_XTS, keeping INTEL_TDX_GUEST and EFI_SECRET off; codewire#76), plus on
+both architectures compressed in-RAM swap (ZRAM, ZSMALLOC, ZRAM_BACKEND_LZ4,
+ZRAM_BACKEND_ZSTD, ZRAM_DEF_COMP_LZ4, CRYPTO_LZ4, CRYPTO_ZSTD) and PSI enabled
+by default (PSI_DEFAULT_DISABLED unset; codewire#8533).
 Both architectures share the pinned source, DAX compatibility patch, bc and
 build identity. Recorded build metadata is reconstructed; this command does not
 claim to reproduce the original kernel or verify its historical signing
@@ -153,6 +156,42 @@ def configuration(raw, pins):
          b"# CONFIG_PROC_MEM_NO_FORCE is not set\n"
          b"# CONFIG_MSEAL_SYSTEM_MAPPINGS is not set\n"
          b"CONFIG_SECURITY=y\n"),
+        # Compressed in-RAM zram swap and default-enabled PSI (codewire#8533).
+        (b"# CONFIG_PSI_DEFAULT_DISABLED is not set\n",
+         b"CONFIG_PSI_DEFAULT_DISABLED=y\n"),
+        (b"CONFIG_ZSMALLOC=y\n\n"
+         b"#\n"
+         b"# Zsmalloc allocator options\n"
+         b"#\n\n"
+         b"#\n"
+         b"# Zsmalloc is a common backend allocator for zswap & zram\n"
+         b"#\n"
+         b"# CONFIG_ZSMALLOC_STAT is not set\n"
+         b"CONFIG_ZSMALLOC_CHAIN_SIZE=8\n"
+         b"# end of Zsmalloc allocator options\n",
+         b""),
+        (b"CONFIG_ZRAM=y\n"
+         b"CONFIG_ZRAM_BACKEND_LZ4=y\n"
+         b"# CONFIG_ZRAM_BACKEND_LZ4HC is not set\n"
+         b"CONFIG_ZRAM_BACKEND_ZSTD=y\n"
+         b"# CONFIG_ZRAM_BACKEND_DEFLATE is not set\n"
+         b"# CONFIG_ZRAM_BACKEND_842 is not set\n"
+         b"# CONFIG_ZRAM_BACKEND_LZO is not set\n"
+         b"CONFIG_ZRAM_DEF_COMP_LZ4=y\n"
+         b"# CONFIG_ZRAM_DEF_COMP_ZSTD is not set\n"
+         b'CONFIG_ZRAM_DEF_COMP="lz4"\n'
+         b"# CONFIG_ZRAM_WRITEBACK is not set\n"
+         b"# CONFIG_ZRAM_TRACK_ENTRY_ACTIME is not set\n"
+         b"# CONFIG_ZRAM_MEMORY_TRACKING is not set\n"
+         b"# CONFIG_ZRAM_MULTI_COMP is not set\n",
+         b"# CONFIG_ZRAM is not set\n"),
+        (b"CONFIG_CRYPTO_LZ4=y\n", b"# CONFIG_CRYPTO_LZ4 is not set\n"),
+        (b"CONFIG_CRYPTO_ZSTD=y\n", b"# CONFIG_CRYPTO_ZSTD is not set\n"),
+        (b"CONFIG_LZ4_COMPRESS=y\n", b""),
+        (b"CONFIG_ZSTD_COMMON=y\n"
+         b"CONFIG_ZSTD_COMPRESS=y\n"
+         b"CONFIG_ZSTD_DECOMPRESS=y\n",
+         b""),
     ]
     if pins["architecture"] == "x86_64":
         admitted.extend((
@@ -302,6 +341,15 @@ def configuration(raw, pins):
             and b"CONFIG_KCMP=y\n" in raw
             and b"# CONFIG_INET_DIAG_DESTROY is not set\n" in raw,
             "kernel process-listing or checkpoint prerequisites differ")
+    require(b"CONFIG_ZRAM=y\n" in raw
+            and b"CONFIG_ZSMALLOC=y\n" in raw
+            and b"CONFIG_ZRAM_BACKEND_LZ4=y\n" in raw
+            and b"CONFIG_ZRAM_BACKEND_ZSTD=y\n" in raw
+            and b'CONFIG_ZRAM_DEF_COMP="lz4"\n' in raw
+            and b"CONFIG_CRYPTO_LZ4=y\n" in raw
+            and b"CONFIG_CRYPTO_ZSTD=y\n" in raw
+            and b"# CONFIG_PSI_DEFAULT_DISABLED is not set\n" in raw,
+            "kernel zram swap or PSI prerequisites differ")
     if pins["architecture"] == "x86_64":
         require(b"CONFIG_AMD_MEM_ENCRYPT=y\n" in raw
                 and b"CONFIG_SEV_GUEST=y\n" in raw
@@ -604,7 +652,7 @@ def build(args):
     environment.update({"PATH": str(tools) + ":/usr/bin:/bin", "KBUILD_BUILD_USER": "codewire",
                         "KBUILD_BUILD_HOST": "codewire", "KBUILD_BUILD_VERSION": "1",
                         "KBUILD_BUILD_TIMESTAMP": pins["build_timestamp"]})
-    make = ["make", *shape["make"], "LOCALVERSION=-codewire6", pahole_setting]
+    make = ["make", *shape["make"], "LOCALVERSION=-codewire7", pahole_setting]
     run([*make, "olddefconfig"], "configure", tree)
     require(regular(tree / ".config") == config, "processed kernel config drifted")
     run([*make, "-j" + str(args.jobs), shape["target"]], "compile", tree)

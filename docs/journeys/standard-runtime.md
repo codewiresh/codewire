@@ -36,6 +36,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | observed 2026-12-06 (`cw v0.4.51`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and cold creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`, `#7147`); post-suspend `cw ssh` and external unauthenticated UDP probe not yet | observed 2026-12-06 (`cw v0.4.51`, `v0.4.59`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and async creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`); operator Service/NetworkPolicy read, post-suspend `cw ssh` and external unauthenticated UDP probe not yet |
 | `standard-root-disk` | not yet observed | unified writable ext4 disk layout (`codewire.disk_layout=unified:<gen>`, single `111.3G` `vda`, `110G` shared across `/`, `/workspace`, `/tmp`, `/home/codewire`, and Docker) and `2,304 MiB` host PVC block reclamation via guest PID 1 pre-freeze `FITRIM` observed 2026-12-08 on `ec5523bd55` (`#7265`, `#7359`, `#7363`); `8 GiB` minimum-size and resize legs not yet observed | not yet observed |
+| `standard-zram-swap` | not yet observed | not yet observed (`#8533`) | not yet observed |
 
 ## Before the walk
 
@@ -768,3 +769,19 @@ Contract: `crates/codewire-orchestration-core/src/sandbox/template/standard.rs` 
       logs). Scratch sandbox and snapshot removed by exact name afterwards (0
       leftovers). `8 GiB` minimum-size and resize legs not yet observed.
   - Earlier partial Dev check on 2026-12-05 (orchestration `8061dce63a`, pinned `pod-runtime` `sha256:1fbc96a8279f2ec6cc34c5a222c46bbd061b8813940ca9d64952e539ce4270db` built at `364623533c`, predating `#7125` and `#7363`): orchestration stamped `CODEWIRE_VM_ROOT_DISK_MIB=17120` onto a fresh `60 GiB` `standard` Pod, while inside the guest `df -m /` remained `3,920 MiB` available (`vdc = 4G`).
+
+## `standard-zram-swap`: compressed in-RAM swap is active by default on `codewire7`
+
+Contract: `scripts/ci/verify/linux-vmm-kernel/{x86_64,arm64}.config`, `crates/codewire-vmm-guest-probe/src/guest/zram.rs`, and [`docs/dev/STANDARD-VM-DISK-LAYOUT.md`](../dev/STANDARD-VM-DISK-LAYOUT.md) (`#8533`).
+
+- **Entry points:** `cw --cloud create` on a `standard` deployment running guest kernel `6.18.48-codewire7`.
+- **States to exercise:**
+  - default boot: `swapon --show` lists `/dev/zram0` at ~50% of guest RAM (priority `100`, `lz4` compression), `cat /proc/sys/vm/page-cluster` prints `0`, and `/proc/pressure/{cpu,io,memory}` are readable by default;
+  - memory-burst workload (e.g., allocating compressible anonymous pages beyond physical RAM): pages compress into `/dev/zram0` without OOM or disk swap I/O;
+  - older kernel fallback (`codewire6` without `CONFIG_ZRAM`): guest boots cleanly without failing init.
+- **Driving it:**
+  1. `cw --cloud create --name std-zram`, then `cw exec --in std-zram -- uname -r`, `cw exec --in std-zram -- swapon --show`, and `cw exec --in std-zram -- cat /sys/block/zram0/comp_algorithm`.
+  2. Run a short compressible memory-burst script inside `std-zram` and inspect `/sys/block/zram0/mm_stat` and `swapon --show` to confirm non-zero compressed swap usage with zero disk swapfile.
+  3. Remove the scratch sandbox with `cw rm --yes std-zram`.
+- **Proof:** `uname -r` prints `6.18.48-codewire7`, `swapon --show` reports active `/dev/zram0`, `/sys/block/zram0/mm_stat` records compressed pages during the burst, and the workload completes without OOM.
+- **Observed:** not yet observed (`#8533`).

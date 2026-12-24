@@ -94,6 +94,7 @@ mod vm_only;
 mod workload_execution;
 mod workspace_failure;
 mod workspace_tmp;
+mod zram;
 use workspace_failure::{WORKSPACE_FAILURE_FRAMES, fail_workspace_init};
 
 use bootstrap::{BootstrapChild, BootstrapParent};
@@ -440,6 +441,7 @@ pub fn run_init() -> Result<()> {
     record_boot_stage("state-mounted")?;
     mount_workspace_cgroups()?;
     record_boot_stage("cgroups-ready")?;
+    zram::configure_default();
 
     let cmdline = fs::read_to_string("/proc/cmdline").context("read guest kernel command line")?;
     let disk_layout = crate::hosted_control::HostedDiskLayout::from_command_line(&cmdline)
@@ -1007,6 +1009,7 @@ fn finish_confidential_hosted_boot(
     };
     hosted.prepare(&plan)?;
     systemd_init::prepare_for_boot(true)?;
+    zram::configure_default();
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
     let mut workspace = spawn_workspace_container(
         &plan,

@@ -45,3 +45,16 @@ Two writable disk layouts are supported simultaneously with zero downtime:
   - `HibernateRecord` and `RestoreBoot` record `unified_disk` (defaulting to `false` when absent in legacy records); `admit_record_in`, `admit_restore`, and `cloud_hypervisor_restore::admit_and_rewrite` refuse cross-layout or resized restores and fall back cleanly to cold boot.
 - **Zero host capability changes:**
   - Pod containers continue running non-root with `capabilities: { drop: ["ALL"] }`; guest PID 1 performs bind-mounts, `syncfs`, and `FITRIM` inside KVM.
+
+## Swap and `overlayfs` behavior (`#8533`)
+
+- **Why `swapon` on `/` fails with `EINVAL`:**
+  - The workspace container's root filesystem (`/`) is an `overlayfs` mount. Linux does not support `swapon(2)` on `overlayfs` and rejects swapfiles created under `/` with `EINVAL`.
+  - `/workspace` and `/tmp` are backed by the guest's ext4 filesystem (`CWSTATE1` in unified layout; `CWSTATE1` and `CWROOT1` in legacy layout), so `swapon` technically succeeds on files placed under `/workspace` or `/tmp`.
+- **Default compressed in-RAM swap (`/dev/zram0`):**
+  - Starting with guest kernel `6.18.48-codewire7` (`CONFIG_ZRAM=y`, `CONFIG_ZSMALLOC=y`, `CONFIG_ZRAM_BACKEND_LZ4=y`, `CONFIG_ZRAM_BACKEND_ZSTD=y`, `CONFIG_ZRAM_DEF_COMP="lz4"`), guest PID 1 (`crates/codewire-vmm-guest-probe/src/guest/zram.rs`) automatically enables `/dev/zram0` at 50% of guest RAM (preferring `lz4`, falling back to `zstd`, priority `100`, `vm.page-cluster=0`) before starting the workspace container.
+  - Because swapped pages stay compressed in guest RAM, `zram0` causes zero host/LINSTOR disk I/O, never persists in-memory secrets onto persistent volumes or snapshots/forks, remains encrypted under AMD SEV-SNP, and is captured atomically by Cloud Hypervisor hibernate/snapshot.
+  - On older kernels without `CONFIG_ZRAM` (`codewire6` and earlier), guest PID 1 skips zram setup without failing boot.
+- **Avoid persistent swapfiles on `/workspace`:**
+  - Although creating a swapfile on `/workspace` works around the `overlayfs` `EINVAL`, disk-backed swap on `/workspace` is strongly discouraged: it causes LINSTOR/DRBD write amplification, bloats thin-pool extents until `FITRIM`, and persists in-memory secrets onto persistent storage and snapshots/forks.
+  - If an older kernel without `zram0` needs emergency headroom for a memory-burst workload, prefer resizing the sandbox to more RAM, or use a temporary swapfile under `/tmp` (or remove any `/workspace` swapfile before taking snapshots).

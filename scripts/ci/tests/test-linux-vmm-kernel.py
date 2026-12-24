@@ -53,6 +53,21 @@ class Configuration(unittest.TestCase):
                 ):
                     self.assertEqual(len(config.split(flag)), 2, flag)
                 self.assertIn(b"# CONFIG_INET_DIAG_DESTROY is not set\n", config)
+                self.assertIn(b"CONFIG_PSI_DEFAULT_DISABLED=y\n", baseline)
+                self.assertIn(b"# CONFIG_ZRAM is not set\n", baseline)
+                self.assertIn(b"# CONFIG_CRYPTO_LZ4 is not set\n", baseline)
+                self.assertIn(b"# CONFIG_CRYPTO_ZSTD is not set\n", baseline)
+                for flag in (
+                    b"CONFIG_ZRAM=y\n",
+                    b"CONFIG_ZSMALLOC=y\n",
+                    b"CONFIG_ZRAM_BACKEND_LZ4=y\n",
+                    b"CONFIG_ZRAM_BACKEND_ZSTD=y\n",
+                    b'CONFIG_ZRAM_DEF_COMP="lz4"\n',
+                    b"CONFIG_CRYPTO_LZ4=y\n",
+                    b"CONFIG_CRYPTO_ZSTD=y\n",
+                    b"# CONFIG_PSI_DEFAULT_DISABLED is not set\n",
+                ):
+                    self.assertEqual(len(config.split(flag)), 2, flag)
                 if arch == "x86_64":
                     self.assertIn(b"# CONFIG_IA32_EMULATION is not set\n", baseline)
                     self.assertIn(b"# CONFIG_COMPAT_32BIT_TIME is not set\n", baseline)
@@ -96,31 +111,11 @@ class Configuration(unittest.TestCase):
             with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "config differs"):
                 kernel.configuration(codewire2, self.pins[arch])
 
-    def test_the_previous_codewire4_arm64_and_codewire5_x86_64_configs_are_refused(self):
-        arm64 = self.configs["arm64"].replace(
-            b"CONFIG_CHECKPOINT_RESTORE=y\n", b"# CONFIG_CHECKPOINT_RESTORE is not set\n"
-        ).replace(
-            b"CONFIG_KCMP=y\n", b"# CONFIG_KCMP is not set\n"
-        ).replace(
-            b"CONFIG_UNIX_DIAG=y\n", b"# CONFIG_UNIX_DIAG is not set\n"
-        ).replace(
-            b"CONFIG_INET_DIAG=y\nCONFIG_INET_TCP_DIAG=y\nCONFIG_INET_UDP_DIAG=y\n"
-            b"CONFIG_INET_RAW_DIAG=y\n# CONFIG_INET_DIAG_DESTROY is not set\n",
-            b"# CONFIG_INET_DIAG is not set\n",
-        ).replace(
-            b"CONFIG_NETLINK_DIAG=y\n", b"# CONFIG_NETLINK_DIAG is not set\n"
-        ).replace(
-            b"# CONFIG_PROC_MEM_NO_FORCE is not set\nCONFIG_SECURITY=y\n",
-            b"# CONFIG_PROC_MEM_NO_FORCE is not set\n"
-            b"# CONFIG_MSEAL_SYSTEM_MAPPINGS is not set\nCONFIG_SECURITY=y\n",
-        )
-        self.assertEqual(
-            hashlib.sha256(arm64).hexdigest(),
-            "d2e5dfe6d51d92e67a73147aaf2f4b32ae57c6564157dd3b0b8a211d1bbccec6",
-        )
-        with self.assertRaisesRegex(ValueError, "config differs"):
-            kernel.configuration(arm64, self.pins["arm64"])
-
+    def test_the_previous_codewire6_configs_without_zram_are_refused(self):
+        for arch, config in self.configs.items():
+            without_zram = config.replace(b"CONFIG_ZRAM=y\n", b"# CONFIG_ZRAM is not set\n")
+            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "config differs"):
+                kernel.configuration(without_zram, self.pins[arch])
         x86_without_sev = self.configs["x86_64"].replace(
             b"CONFIG_SEV_GUEST=y\n", b"# CONFIG_SEV_GUEST is not set\n"
         )
@@ -139,6 +134,8 @@ class Configuration(unittest.TestCase):
                                b"CONFIG_FS_VERITY_BUILTIN_SIGNATURES=y\n"),
                 config.replace(b"CONFIG_CRYPTO_HASH_INFO=y\n", b""),
                 config + b"CONFIG_FS_VERITY=y\n",
+                config.replace(b"CONFIG_ZRAM=y\n", b"# CONFIG_ZRAM is not set\n"),
+                config.replace(b"# CONFIG_PSI_DEFAULT_DISABLED is not set\n", b"CONFIG_PSI_DEFAULT_DISABLED=y\n"),
             ]
             if arch == "x86_64":
                 variants.append(config.replace(b"# CONFIG_X86_X32_ABI is not set\n", b"CONFIG_X86_X32_ABI=y\n"))
@@ -168,7 +165,7 @@ class Configuration(unittest.TestCase):
 
     def test_x86_64_pins_are_unchanged(self):
         x86 = self.pins["x86_64"]
-        self.assertEqual(x86["config_sha256"], "604db18aa9c480d6237d6025f857bafcdca37e93740dc6025b1fc549edafb505")
+        self.assertEqual(x86["config_sha256"], "ad0699d91061839b3fe22b04179999f236c7b0a413b15d66a3f40f9669b2b54d")
         self.assertEqual(x86["baseline_config_sha256"], "f4c7056b7b1622e3939179521280db1bbc5ce21355685dc9e455fd83add9a4f3")
         self.assertEqual((x86["gcc_version"], x86["ld_version"], x86["pahole_version"]),
                          ("gcc (GCC) 16.1.1 20260728", "GNU ld (GNU Binutils) 2.47", None))
@@ -178,7 +175,7 @@ class Configuration(unittest.TestCase):
 
     def test_arm64_baseline_is_the_qualified_codewire1_config(self):
         arm64 = self.pins["arm64"]
-        self.assertEqual(arm64["config_sha256"], "62fffe4cac56174bc14490ca0b540dd9c1871c5bdc51a492f10eb6b520ae6b3f")
+        self.assertEqual(arm64["config_sha256"], "b3a86922621f1bfc7212b86cd4150ab0f2806b6eb86a75303a74d607531a7df5")
         self.assertEqual(arm64["baseline_config_sha256"], "34ac00e19ea5e9973bc36eec4f8a96ef15ec79e1267103c07ecfe687c3e20716")
         self.assertEqual((arm64["gcc_version"], arm64["ld_version"], arm64["pahole_version"]),
                          ("aarch64-linux-gnu-gcc (GCC) 16.1.0", "GNU ld (GNU Binutils) 2.47", "v1.31"))
@@ -199,18 +196,18 @@ class Configuration(unittest.TestCase):
         for arch, pins in self.pins.items():
             with self.subTest(arch=arch):
                 self.assertEqual(kernel.digest(kernel.INPUTS / "dax.patch"), pins["patch_sha256"])
-                self.assertEqual(pins["release"], "6.18.48-codewire6")
+                self.assertEqual(pins["release"], "6.18.48-codewire7")
 
     def test_image_release_checks(self):
-        banner = b"Linux version 6.18.48-codewire6 (codewire@codewire) "
+        banner = b"Linux version 6.18.48-codewire7 (codewire@codewire) "
         arm64 = bytearray(0x40); arm64[0x38:0x3c] = b"ARM\x64"
         kernel.check_image(bytes(arm64) + banner, self.pins["arm64"])
-        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire6", b"codewire5")):
+        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire7", b"codewire6")):
             with self.assertRaisesRegex(ValueError, "arm64 kernel image"):
                 kernel.check_image(bad, self.pins["arm64"])
-        kernel.check_image(bytes(512) + b"6.18.48-codewire6", self.pins["x86_64"])
+        kernel.check_image(bytes(512) + b"6.18.48-codewire7", self.pins["x86_64"])
         with self.assertRaisesRegex(ValueError, "release"):
-            kernel.check_image(bytes(65536) + b"6.18.48-codewire6", self.pins["x86_64"])
+            kernel.check_image(bytes(65536) + b"6.18.48-codewire7", self.pins["x86_64"])
 
 
 class FileCustody(unittest.TestCase):

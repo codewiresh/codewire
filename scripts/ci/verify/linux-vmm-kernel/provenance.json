@@ -8,11 +8,11 @@
   "patched_dax_sha256": "54ecbd2961f1f8e1c8d51ff9df43414350f68410389fa0f72d6ae34b1f5faeee",
   "bc_sha256": "36cb337928452e9379f349f11a3095e36a9b3aed8cefc50e2ae060bf9c6cf70f",
   "build_timestamp": "2026-08-28 06:22:54 +0000",
-  "release": "6.18.48-codewire6",
+  "release": "6.18.48-codewire7",
   "architectures": {
     "x86_64": {
       "baseline_config_sha256": "f4c7056b7b1622e3939179521280db1bbc5ce21355685dc9e455fd83add9a4f3",
-      "config_sha256": "604db18aa9c480d6237d6025f857bafcdca37e93740dc6025b1fc549edafb505",
+      "config_sha256": "ad0699d91061839b3fe22b04179999f236c7b0a413b15d66a3f40f9669b2b54d",
       "config_origin": "qualified codewire1 configuration generated from Kata 894e1956bb340752b30f7ad49879972234a0098c",
       "gcc_version": "gcc (GCC) 16.1.1 20260728",
       "ld_version": "GNU ld (GNU Binutils) 2.47",
@@ -20,7 +20,7 @@
     },
     "arm64": {
       "baseline_config_sha256": "34ac00e19ea5e9973bc36eec4f8a96ef15ec79e1267103c07ecfe687c3e20716",
-      "config_sha256": "62fffe4cac56174bc14490ca0b540dd9c1871c5bdc51a492f10eb6b520ae6b3f",
+      "config_sha256": "b3a86922621f1bfc7212b86cd4150ab0f2806b6eb86a75303a74d607531a7df5",
       "config_origin": "qualified codewire1 arm64 configuration merged from Kata 894e1956bb340752b30f7ad49879972234a0098c fragments common/* and arm64/*",
       "baseline_image_sha256": "0ca947c1470bc8036494184b51debb89e7527fe0b29c9d6b0b5c7c5233bea317",
       "gcc_version": "aarch64-linux-gnu-gcc (GCC) 16.1.0",

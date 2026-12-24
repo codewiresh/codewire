@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 readonly REQUIRED_CH_SHA256=''
 readonly REQUIRED_CH_SIZE=''
-readonly REQUIRED_KERNEL_RELEASE='6.18.48-codewire6'
+readonly REQUIRED_KERNEL_RELEASE='6.18.48-codewire7'
 readonly REQUIRED_KERNEL_PATH="vmlinuz-$REQUIRED_KERNEL_RELEASE"
 # The x86_64 kernel the release publishes for this kernel release, from the
 # pinned kernel builder, as the released runtime's artifacts.lock records it.
