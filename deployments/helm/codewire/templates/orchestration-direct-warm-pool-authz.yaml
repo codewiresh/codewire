@@ -525,7 +525,22 @@ spec:
         has(v.configMap.items) && size(v.configMap.items) == 1 &&
         dyn(v.configMap.items[0]).all(k, k in ['key', 'path']) &&
         v.configMap.items[0].key == 'ca.crt' && v.configMap.items[0].path == 'ca.crt')) &&
-        (!has(v.projected) || (has(v.projected.sources) && v.projected.sources.all(s,
+        (!has(v.projected) || (
+        variables.standardPod && !variables.confidentialPod && !variables.isClearing &&
+        v.name == 'sandbox-api-proxy-identity' &&
+        dyn(v).all(k, k in ['name', 'projected']) &&
+        dyn(v.projected).all(k, k in ['defaultMode', 'sources']) &&
+        has(v.projected.defaultMode) && v.projected.defaultMode == 288 &&
+        has(v.projected.sources) && size(v.projected.sources) == 1 &&
+        v.projected.sources.all(s,
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken) &&
+        dyn(s.serviceAccountToken).all(k, k in ['audience', 'expirationSeconds', 'path']) &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience == 'codewire.internal.sandbox-api-proxy.v1' &&
+        has(s.serviceAccountToken.expirationSeconds) && s.serviceAccountToken.expirationSeconds == 600 &&
+        has(s.serviceAccountToken.path) && s.serviceAccountToken.path == 'token') ||
+        v.name != 'sandbox-api-proxy-identity' &&
+        has(v.projected.sources) && v.projected.sources.all(s,
         !variables.confidentialPod &&
         dyn(s).all(k, k == 'serviceAccountToken') &&
         has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.audiences ||
@@ -538,6 +553,41 @@ spec:
         has(v.persistentVolumeClaim.claimName) &&
         (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (!variables.confidentialPod && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')) || (variables.migrationTargetPod && v.persistentVolumeClaim.claimName.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$'))))))))
       message: a direct Pod mounts only allowed volumes and its workspace PVC (<pod>-workspace, cw-bpool-<gib>gi-<hex>-workspace for non-confidential Pods, or workspace-<pod> for clearing)
+    # Host-only sandbox-api-proxy-identity projected token (#8587): optional on
+    # standard Pods, forbidden on confidential and non-standard Pods, and
+    # mounted read-only at /var/run/secrets/codewire/sandbox-api-proxy on the
+    # workspace container only with no extra mount fields.
+    - expression: >-
+        !variables.isCreate || (
+        variables.volumes.all(v, v.name != 'sandbox-api-proxy-identity' ||
+        (variables.standardPod && !variables.confidentialPod && !variables.isClearing &&
+        has(v.projected) && dyn(v).all(k, k in ['name', 'projected']) &&
+        dyn(v.projected).all(k, k in ['defaultMode', 'sources']) &&
+        has(v.projected.defaultMode) && v.projected.defaultMode == 288 &&
+        has(v.projected.sources) && size(v.projected.sources) == 1 &&
+        v.projected.sources.all(s,
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken) &&
+        dyn(s.serviceAccountToken).all(k, k in ['audience', 'expirationSeconds', 'path']) &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience == 'codewire.internal.sandbox-api-proxy.v1' &&
+        has(s.serviceAccountToken.expirationSeconds) && s.serviceAccountToken.expirationSeconds == 600 &&
+        has(s.serviceAccountToken.path) && s.serviceAccountToken.path == 'token'))) &&
+        variables.pod.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m,
+        (m.name != 'sandbox-api-proxy-identity' &&
+        m.mountPath != '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        !m.mountPath.startsWith('/var/run/secrets/codewire/sandbox-api-proxy/')) ||
+        (variables.standardPod && !variables.confidentialPod && !variables.isClearing &&
+        c.name == 'workspace' &&
+        dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) &&
+        m.name == 'sandbox-api-proxy-identity' &&
+        m.mountPath == '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        has(m.readOnly) && m.readOnly))) &&
+        (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c,
+        !has(c.volumeMounts) || c.volumeMounts.all(m,
+        m.name != 'sandbox-api-proxy-identity' &&
+        m.mountPath != '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        !m.mountPath.startsWith('/var/run/secrets/codewire/sandbox-api-proxy/')))))
+      message: sandbox-api-proxy-identity is permitted only on standard Pods as a 0440/600s projected serviceAccountToken for codewire.internal.sandbox-api-proxy.v1 at path token, mounted readOnly at /var/run/secrets/codewire/sandbox-api-proxy on the workspace container only
     # Dedicated tokenless codewire-sandbox ServiceAccount.
     - expression: >-
         !variables.isCreate || (

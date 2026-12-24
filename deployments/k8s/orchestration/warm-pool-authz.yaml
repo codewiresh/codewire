@@ -688,12 +688,61 @@ spec:
         has(v.configMap.items) && size(v.configMap.items) == 1 &&
         dyn(v.configMap.items[0]).all(k, k in ['key', 'path']) &&
         v.configMap.items[0].key == 'ca.crt' && v.configMap.items[0].path == 'ca.crt')) &&
-        (!has(v.projected) || (has(v.projected.sources) && v.projected.sources.all(s,
+        (!has(v.projected) || (
+        variables.standardPool && !variables.confidentialPodRuntime &&
+        v.name == 'sandbox-api-proxy-identity' &&
+        dyn(v).all(k, k in ['name', 'projected']) &&
+        dyn(v.projected).all(k, k in ['defaultMode', 'sources']) &&
+        has(v.projected.defaultMode) && v.projected.defaultMode == 288 &&
+        has(v.projected.sources) && size(v.projected.sources) == 1 &&
+        v.projected.sources.all(s,
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken) &&
+        dyn(s.serviceAccountToken).all(k, k in ['audience', 'expirationSeconds', 'path']) &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience == 'codewire.internal.sandbox-api-proxy.v1' &&
+        has(s.serviceAccountToken.expirationSeconds) && s.serviceAccountToken.expirationSeconds == 600 &&
+        has(s.serviceAccountToken.path) && s.serviceAccountToken.path == 'token') ||
+        v.name != 'sandbox-api-proxy-identity' &&
+        has(v.projected.sources) && v.projected.sources.all(s,
         dyn(s).all(k, k == 'serviceAccountToken') &&
         has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.audiences ||
         variables.hostedEgress && dyn(s).all(k, k == 'serviceAccountToken') &&
         has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.brokerAudiences))))
       message: a warm-pool template mounts only images, emptyDirs, the public roots ConfigMaps (only their ca.crt) and workspace-audience projected tokens (and, with hosted egress on, the egress token)
+    # Host-only sandbox-api-proxy-identity projected token (#8587): optional on
+    # standard templates, forbidden on confidential and non-standard templates,
+    # and mounted read-only at /var/run/secrets/codewire/sandbox-api-proxy on
+    # the workspace container only with no extra mount fields.
+    - expression: >-
+        variables.volumes.all(v, v.name != 'sandbox-api-proxy-identity' ||
+        (variables.standardTemplate && !variables.confidentialPodRuntime &&
+        has(v.projected) && dyn(v).all(k, k in ['name', 'projected']) &&
+        dyn(v.projected).all(k, k in ['defaultMode', 'sources']) &&
+        has(v.projected.defaultMode) && v.projected.defaultMode == 288 &&
+        has(v.projected.sources) && size(v.projected.sources) == 1 &&
+        v.projected.sources.all(s,
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken) &&
+        dyn(s.serviceAccountToken).all(k, k in ['audience', 'expirationSeconds', 'path']) &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience == 'codewire.internal.sandbox-api-proxy.v1' &&
+        has(s.serviceAccountToken.expirationSeconds) && s.serviceAccountToken.expirationSeconds == 600 &&
+        has(s.serviceAccountToken.path) && s.serviceAccountToken.path == 'token'))) &&
+        variables.pod.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m,
+        (m.name != 'sandbox-api-proxy-identity' &&
+        m.mountPath != '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        !m.mountPath.startsWith('/var/run/secrets/codewire/sandbox-api-proxy/')) ||
+        (variables.standardTemplate && !variables.confidentialPodRuntime &&
+        c.name == 'workspace' &&
+        dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) &&
+        m.name == 'sandbox-api-proxy-identity' &&
+        m.mountPath == '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        has(m.readOnly) && m.readOnly))) &&
+        (!has(variables.pod.initContainers) || variables.pod.initContainers.all(c,
+        !has(c.volumeMounts) || c.volumeMounts.all(m,
+        m.name != 'sandbox-api-proxy-identity' &&
+        m.mountPath != '/var/run/secrets/codewire/sandbox-api-proxy' &&
+        !m.mountPath.startsWith('/var/run/secrets/codewire/sandbox-api-proxy/'))))
+      message: sandbox-api-proxy-identity is permitted only on standard templates as a 0440/600s projected serviceAccountToken for codewire.internal.sandbox-api-proxy.v1 at path token, mounted readOnly at /var/run/secrets/codewire/sandbox-api-proxy on the workspace container only
     - expression: >-
         variables.environmentTemplate ||
         has(variables.pod.serviceAccountName) &&
