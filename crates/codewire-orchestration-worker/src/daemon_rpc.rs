@@ -997,6 +997,14 @@ async fn connect_daemon_endpoint_with_timeout(
     Ok(channel)
 }
 
+/// Canonical pool key for a `metal-v2` daemon gRPC channel so callers that
+/// pool channels (`connect_metal_daemon_channel`) and callers that cache
+/// verified `GetCapabilities` responses (`connect_environment_daemon_bridge_client`,
+/// `has_cached_daemon_channel`) address the exact same `DaemonChannelPool` slot.
+pub fn metal_daemon_pool_endpoint(namespace: &str, environment_id: &str) -> String {
+    format!("metal-v2://{namespace}/{environment_id}")
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
 pub async fn connect_metal_daemon_channel(
     runtime: &dyn RuntimeDriver,
@@ -1004,6 +1012,12 @@ pub async fn connect_metal_daemon_channel(
     environment_id: &str,
     budget: DaemonRequestBudget,
 ) -> AppResult<Channel> {
+    let pool_endpoint = metal_daemon_pool_endpoint(namespace, environment_id);
+    if let Some(cached) =
+        daemon_channel_pool().get_at(environment_id, &pool_endpoint, budget, Instant::now())
+    {
+        return Ok(cached);
+    }
     let stream = runtime
         .daemon_stream(&Placement::new(namespace), environment_id)
         .await
@@ -1016,6 +1030,7 @@ pub async fn connect_metal_daemon_channel(
             AppError::Upstream("environment daemon is unavailable".into())
         })?;
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stream)));
+    let env_id_for_evict = environment_id.to_owned();
     let channel = Endpoint::from_static("http://codewire-metal-tunnel")
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
         .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)
@@ -1030,18 +1045,22 @@ pub async fn connect_metal_daemon_channel(
     }
     .connect_with_connector(tower::service_fn(move |_| {
         let slot = std::sync::Arc::clone(&slot);
+        let env_id_for_evict = env_id_for_evict.clone();
         async move {
             let taken = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .ok_or_else(|| {
-                    std::io::Error::new(
+                .take();
+            match taken {
+                Some(stream) => Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream)),
+                None => {
+                    invalidate_daemon_channels_for_environment(&env_id_for_evict);
+                    Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "metal-v2 daemon tunnel already consumed",
-                    )
-                })?;
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(taken))
+                    ))
+                }
+            }
         }
     }))
     .await
@@ -1050,6 +1069,13 @@ pub async fn connect_metal_daemon_channel(
         tracing::warn!(environment_id, %error, "connect metal-v2 daemon channel failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
+    daemon_channel_pool().insert_at(
+        environment_id,
+        &pool_endpoint,
+        budget,
+        channel.clone(),
+        Instant::now(),
+    );
     Ok(channel)
 }
 

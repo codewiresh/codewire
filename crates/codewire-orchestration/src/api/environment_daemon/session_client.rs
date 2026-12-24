@@ -13,15 +13,31 @@ pub(crate) async fn resolve_environment_daemon_target(
     resolve_target(state, user, org_id, environment_id).await
 }
 
+fn daemon_pool_endpoint_for_target(
+    state: &ApiState,
+    target: &super::super::proxy::SandboxTarget,
+) -> String {
+    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(&target.environment_id)
+            .is_none();
+    if is_metal_v2 {
+        crate::daemon_rpc::metal_daemon_pool_endpoint(&target.namespace, &target.environment_id)
+    } else {
+        state.environment_daemon_endpoints.endpoint_for_pod(
+            &target.namespace,
+            &target.environment_id,
+            Some(&target.pod_ip),
+        )
+    }
+}
+
 pub(crate) async fn connect_environment_daemon_bridge_client(
     state: &ApiState,
     target: &super::super::proxy::SandboxTarget,
 ) -> AppResult<DaemonClient> {
-    let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
-        &target.namespace,
-        &target.environment_id,
-        Some(&target.pod_ip),
-    );
+    let endpoint = daemon_pool_endpoint_for_target(state, target);
     let (channel, token) = daemon_channel_for_target(state, target).await?;
     let client = DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
@@ -117,11 +133,7 @@ pub(super) fn daemon_channel_is_cached(
     match target {
         super::super::proxy::RunningTarget::Host(_) => false,
         super::super::proxy::RunningTarget::Sandbox(target) => {
-            let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
-                &target.namespace,
-                &target.environment_id,
-                Some(&target.pod_ip),
-            );
+            let endpoint = daemon_pool_endpoint_for_target(state, target);
             crate::daemon_rpc::has_cached_daemon_channel(&target.environment_id, &endpoint, budget)
         }
     }

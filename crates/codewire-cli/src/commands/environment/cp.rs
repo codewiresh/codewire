@@ -497,7 +497,7 @@ fn transfer_failed(
 
 /// The service code of the first service error in `error`'s chain, from
 /// either placement.
-fn rpc_code(error: &anyhow::Error) -> Option<ErrorCode> {
+pub(super) fn rpc_code(error: &anyhow::Error) -> Option<ErrorCode> {
     error.chain().find_map(|cause| {
         if let Some(error) = cause.downcast_ref::<codewire_client::ClientError>() {
             return Some(error.code());

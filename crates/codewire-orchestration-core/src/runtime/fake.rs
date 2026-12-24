@@ -31,6 +31,10 @@ pub struct FakeRuntimeDriver {
     /// When true, `has_metal_driver()` returns `true` so callers and
     /// `RoutingRuntimeDriver` tests can exercise `metal-v2` branches.
     pub has_metal: bool,
+    /// Scripted streams returned by `daemon_stream`, in order.
+    pub daemon_streams: Mutex<VecDeque<RuntimeStream>>,
+    /// Environment IDs passed to `daemon_stream`, in order.
+    pub daemon_stream_calls: Mutex<Vec<String>>,
     pub members: Mutex<Vec<RuntimeMember>>,
     /// When set, listing members fails with this message.
     pub members_error: Mutex<Option<String>>,
@@ -1428,8 +1432,16 @@ impl RuntimeAccess for FakeRuntimeDriver {
     async fn daemon_stream(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        anyhow::bail!("not scripted")
+        self.daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(environment_id.to_owned());
+        self.daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .ok_or_else(|| anyhow::anyhow!("not scripted"))
     }
 }

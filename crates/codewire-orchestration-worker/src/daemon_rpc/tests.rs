@@ -920,3 +920,99 @@ fn daemon_http2_keepalive_detects_dead_connections_well_within_idle_ttl() {
             < DAEMON_CHANNEL_IDLE_TTL / 2
     );
 }
+
+#[tokio::test]
+async fn connect_metal_daemon_channel_pools_channel_and_caches_capabilities_until_invalidated() {
+    let env_id = "env-metal-pool-test";
+    let ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+    let pool_endpoint = metal_daemon_pool_endpoint(ns, env_id);
+    invalidate_daemon_channels_for_environment(env_id);
+
+    let (client_1, _server_1) = tokio::io::duplex(4096);
+    let (client_2, _server_2) = tokio::io::duplex(4096);
+    let driver = FakeRuntimeDriver::default();
+    {
+        let mut streams = driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_1));
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_2));
+    }
+
+    let _ch1 = connect_metal_daemon_channel(&driver, ns, env_id, DaemonRequestBudget::Control)
+        .await
+        .expect("first metal channel connect");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+    assert!(has_cached_daemon_channel(
+        env_id,
+        &pool_endpoint,
+        DaemonRequestBudget::Control
+    ));
+
+    // Second connect for the same environment must reuse the pooled channel
+    // without opening a second vsock/H2 tunnel.
+    let _ch2 = connect_metal_daemon_channel(&driver, ns, env_id, DaemonRequestBudget::Control)
+        .await
+        .expect("second metal channel connect hits pool");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    // Capabilities recorded against the canonical metal pool key must be
+    // retained on the pooled channel entry.
+    let ready_caps = v1::GetCapabilitiesResponse {
+        state: v1::DaemonState::Ready as i32,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+        capabilities: vec![DAEMON_CAPABILITY_FILES.to_owned()],
+        ..Default::default()
+    };
+    record_daemon_capabilities(
+        env_id,
+        &pool_endpoint,
+        DaemonRequestBudget::Control,
+        ready_caps.clone(),
+    );
+    assert_eq!(
+        cached_daemon_capabilities(env_id, &pool_endpoint, DaemonRequestBudget::Control),
+        Some(ready_caps)
+    );
+
+    // Invalidation must evict both the pooled channel and its capabilities so
+    // the next call opens a fresh tunnel.
+    invalidate_daemon_channels_for_environment(env_id);
+    assert!(!has_cached_daemon_channel(
+        env_id,
+        &pool_endpoint,
+        DaemonRequestBudget::Control
+    ));
+    assert_eq!(
+        cached_daemon_capabilities(env_id, &pool_endpoint, DaemonRequestBudget::Control),
+        None
+    );
+    let _ch3 = connect_metal_daemon_channel(&driver, ns, env_id, DaemonRequestBudget::Control)
+        .await
+        .expect("connect after invalidation opens fresh tunnel");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        2
+    );
+    invalidate_daemon_channels_for_environment(env_id);
+}

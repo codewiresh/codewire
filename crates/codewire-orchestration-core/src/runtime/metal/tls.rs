@@ -22,6 +22,13 @@ const READY_POLL_INITIAL: Duration = Duration::from_millis(50);
 const READY_POLL_MAX: Duration = Duration::from_millis(250);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+// Match the 16 MiB / 32 MiB HTTP/2 receive windows configured on
+// `cw-metal-worker`, `codewire-daemon`, and `codewire-server-core` so bulk
+// transfers (`cw cp`) over multiplexed H2 vsock tunnels never stall on hyper's
+// default 64 KiB stream window (#8109).
+const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 256 * 1024;
 
 /// Optional TLS/mTLS material for `MetalDriver` -> `cw-metal-worker` calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,7 +135,10 @@ fn build_metal_http_client_inner(
     match protocol_mode {
         HttpProtocolMode::Auto => {
             builder = builder
-                .http2_adaptive_window(true)
+                .http2_adaptive_window(false)
+                .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
+                .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
+                .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES))
                 .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
                 .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
                 .http2_keep_alive_while_idle(true);
@@ -139,7 +149,10 @@ fn build_metal_http_client_inner(
         HttpProtocolMode::Http2PriorKnowledge => {
             builder = builder
                 .http2_prior_knowledge()
-                .http2_adaptive_window(true)
+                .http2_adaptive_window(false)
+                .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
+                .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
+                .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES))
                 .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
                 .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
                 .http2_keep_alive_while_idle(true);

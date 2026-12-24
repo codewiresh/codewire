@@ -1763,6 +1763,19 @@ async fn handle_unified_environment_lifecycle(
     placement: Option<EnvironmentPlacement>,
     command: UnifiedEnvironmentLifecycle,
 ) -> anyhow::Result<()> {
+    match &command {
+        UnifiedEnvironmentLifecycle::Suspend(args) | UnifiedEnvironmentLifecycle::Resume(args) => {
+            let is_suspend = matches!(&command, UnifiedEnvironmentLifecycle::Suspend(_));
+            if Box::pin(stop_start::try_fast_cloud_suspend_or_resume(
+                globals, placement, is_suspend, args,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
     let target = match resolve_unified_environment_target(
         globals,
         placement,

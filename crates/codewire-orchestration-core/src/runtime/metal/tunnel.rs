@@ -20,9 +20,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::MetalDriver;
 use crate::runtime::RuntimeStream;
 
-const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 32;
-const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 64 * 1024;
-const H2_TUNNEL_CHUNK_BYTES: usize = 16 * 1024;
+// Bounded 4 MiB upload queue (16 * 256 KiB) + 1 MiB duplex pipe so 2 MiB+
+// file transfers stream cleanly without 64 KiB pipe stalls or 16 KiB frame churn.
+const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 16;
+const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
+const H2_TUNNEL_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(serde::Deserialize)]
 struct WorkerErrorBody {

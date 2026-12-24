@@ -29,7 +29,7 @@ use codewire_metal_worker::tap_ebpf::{
 use codewire_metal_worker::uffd_peer::PeerTlsConfig;
 use codewire_metal_worker::uid_pool::{DEFAULT_UID_BASE, DEFAULT_UID_REUSE_COOLDOWN};
 use codewire_metal_worker::vmm::CloudHypervisorBackend;
-use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener, TlsPeer};
+use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsListener};
 
 const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:9461";
 const CW_METAL_R2_AUTH_TOKEN_ENV: &str = "CW_METAL_R2_AUTH_TOKEN";
@@ -745,38 +745,26 @@ async fn async_main() -> anyhow::Result<()> {
 
     let mut control_shutdown = shutdown_rx;
     let control_fut = async move {
+        let shutdown = async move {
+            // Watch channel closes only if the shutdown sender was dropped.
+            let _ = control_shutdown.wait_for(|v| *v).await;
+        };
         match (tls_files, mtls_authorizer) {
             (Some((files, true)), Some(authorizer)) => {
                 let tls_listener = PeerTlsListener::new(listener, files)
                     .context("initialize mTLS control API listener")?;
-                axum::serve(
-                    tls_listener,
-                    build_mtls_router(state, authorizer)
-                        .into_make_service_with_connect_info::<TlsPeer>(),
-                )
-                .with_graceful_shutdown(async move {
-                    // Watch channel closes only if the shutdown sender was dropped.
-                    let _ = control_shutdown.wait_for(|v| *v).await;
-                })
-                .await
-                .context("serve cw-metal-worker mTLS control API")
+                serve_control_listener(tls_listener, build_mtls_router(state, authorizer), shutdown)
+                    .await
+                    .context("serve cw-metal-worker mTLS control API")
             }
             (Some((files, false)), _) => {
                 let tls_listener = TlsListener::new(listener, files)
                     .context("initialize TLS control API listener")?;
-                axum::serve(tls_listener, build_router(state))
-                    .with_graceful_shutdown(async move {
-                        // Watch channel closes only if the shutdown sender was dropped.
-                        let _ = control_shutdown.wait_for(|v| *v).await;
-                    })
+                serve_control_listener(tls_listener, build_router(state), shutdown)
                     .await
                     .context("serve cw-metal-worker TLS control API")
             }
-            (None, _) => axum::serve(listener, build_router(state))
-                .with_graceful_shutdown(async move {
-                    // Watch channel closes only if the shutdown sender was dropped.
-                    let _ = control_shutdown.wait_for(|v| *v).await;
-                })
+            (None, _) => serve_control_listener(listener, build_router(state), shutdown)
                 .await
                 .context("serve cw-metal-worker control API"),
             (Some((_, true)), None) => {
@@ -786,6 +774,68 @@ async fn async_main() -> anyhow::Result<()> {
     };
 
     tokio::try_join!(control_fut, metrics_fut).map(|_| ())
+}
+
+// Match the 16 MiB / 32 MiB HTTP/2 receive windows on `codewire-server-core`
+// and `MetalDriver` so multiplexed H2 vsock tunnels (`POST /v1/vms/{id}/tunnel/{target}`)
+// do not stall on hyper's default 64 KiB stream window during `cw cp` uploads (#8109).
+const CONTROL_HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const CONTROL_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const CONTROL_HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 256 * 1024;
+
+async fn serve_control_listener<L, S>(
+    mut listener: L,
+    app: axum::Router,
+    shutdown: S,
+) -> anyhow::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: Clone + std::fmt::Debug + Send + Sync + 'static,
+    S: std::future::Future<Output = ()> + Send,
+{
+    use hyper::service::Service as _;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::server::graceful::GracefulShutdown;
+    use hyper_util::service::TowerToHyperService;
+
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http2()
+        .initial_stream_window_size(CONTROL_HTTP2_INITIAL_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(CONTROL_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES)
+        .max_frame_size(CONTROL_HTTP2_MAX_FRAME_SIZE_BYTES);
+
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            (stream, peer_addr) = listener.accept() => {
+                let app = app.clone();
+                let connect_peer = peer_addr.clone();
+                let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+                    request.extensions_mut().insert(axum::extract::ConnectInfo(connect_peer.clone()));
+                    let svc = TowerToHyperService::new(app.clone());
+                    svc.call(request)
+                });
+                let connection = builder
+                    .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                    .into_owned();
+                let watched = graceful.watcher().watch(connection);
+                tokio::spawn(async move {
+                    if let Err(err) = watched.await {
+                        tracing::debug!(error = ?err, ?peer_addr, "control API connection ended");
+                    }
+                });
+            }
+            () = &mut shutdown => break,
+        }
+    }
+
+    drop(listener);
+    graceful.shutdown().await;
+    Ok(())
 }
 
 fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {

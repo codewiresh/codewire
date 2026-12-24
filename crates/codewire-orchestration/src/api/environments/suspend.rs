@@ -437,6 +437,7 @@ pub(crate) async fn suspend_environment_core(
         .await?
             == DirectSuspendAttempt::Suspended
         {
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
             sqlx::query(
                 "WITH updated AS ( \
                      UPDATE environments SET suspended_at = NOW() \

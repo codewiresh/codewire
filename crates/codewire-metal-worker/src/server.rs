@@ -999,7 +999,7 @@ async fn tunnel_vm_h2(
     });
 
     let download_stream = futures::stream::unfold(
-        (vsock_read, vec![0_u8; 16 * 1024]),
+        (vsock_read, vec![0_u8; 256 * 1024]),
         |(mut reader, mut buf)| async move {
             match reader.read(&mut buf).await {
                 Ok(0) => None,

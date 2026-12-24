@@ -126,6 +126,27 @@ pub(super) async fn handle_platform_env_create(
     }
     let began = Instant::now();
     let environment = Box::pin(create_in_organization(environment_client, &org, &request)).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(name) = environment
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        && uuid::Uuid::parse_str(name).is_err()
+    {
+        let config_dir = platform
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| paths.platform_config_dir.clone());
+        crate::commands::sessions::exec::name_cache::store(
+            &config_dir,
+            &platform.server_url,
+            globals.org.as_deref(),
+            name,
+            &environment.org_id,
+            &environment.id,
+        );
+    }
     if args.output == OutputFormat::Text
         && let Some(asked) = args.policy.as_deref()
     {

@@ -1,5 +1,6 @@
 //! `cw stop` and `cw start` on a cloud environment.
 
+use super::shown::Shown;
 use super::*;
 use crate::commands::lifecycle_output::{Address, Already, already_line};
 
@@ -308,6 +309,100 @@ pub(super) async fn start(
 const SUSPENDING_LABEL: &str = "Suspending environment";
 const RESUMING_LABEL: &str = "Resuming environment";
 
+/// Fast path for `cw suspend` / `cw resume` on cloud sandboxes (#8109):
+/// checks the local `name_cache` (or direct UUID + configured org ID) so a
+/// warm `cw suspend ENV` / `cw resume ENV` issues a single RPC instead of
+/// `ListEnvironments` -> `ListOrganizations` -> `GetEnvironment` x2 -> RPC.
+/// Returns `Ok(true)` when handled, `Ok(false)` to fall back to the full
+/// unified local/cloud resolver.
+pub(super) async fn try_fast_cloud_suspend_or_resume(
+    globals: &Globals,
+    placement: Option<EnvironmentPlacement>,
+    is_suspend: bool,
+    args: &EnvTargetArgs,
+) -> anyhow::Result<bool> {
+    if placement == Some(EnvironmentPlacement::Local) {
+        return Ok(false);
+    }
+    let target_ref = args.environment.trim();
+    if target_ref.is_empty() || target_ref == "self" {
+        return Ok(false);
+    }
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if placement != Some(EnvironmentPlacement::Platform) {
+        match LocalAnswer::ask(target_ref).await {
+            LocalAnswer::Found(_) | LocalAnswer::Unavailable(_) => return Ok(false),
+            LocalAnswer::Absent => {}
+        }
+    }
+    let Ok(platform) = resolve_platform(globals, &paths, &env) else {
+        return Ok(false);
+    };
+    if platform.sandbox_api_socket.is_some() {
+        return Ok(false);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let config_dir = platform
+        .config_dir
+        .clone()
+        .unwrap_or_else(|| paths.platform_config_dir.clone());
+
+    let cached_hit = if uuid::Uuid::parse_str(target_ref).is_ok() {
+        direct_org_id(&platform, globals.org.as_deref())
+            .map(|org_id| (org_id, target_ref.to_owned(), false))
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            crate::commands::sessions::exec::name_cache::lookup(
+                &config_dir,
+                &platform.server_url,
+                globals.org.as_deref(),
+                target_ref,
+            )
+            .map(|(org_id, env_id)| (org_id, env_id, true))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    };
+
+    let Some((org_id, environment_id, from_name_cache)) = cached_hit else {
+        return Ok(false);
+    };
+    let environment_client = EnvironmentClient::new(&platform)?;
+    let result = if is_suspend {
+        suspend_resolved(&environment_client, &org_id, &environment_id, args).await
+    } else {
+        resume_resolved(&environment_client, &org_id, &environment_id, args).await
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(error)
+            if from_name_cache
+                && matches!(
+                    super::cp::rpc_code(&error),
+                    Some(
+                        codewire_client::ErrorCode::NotFound
+                            | codewire_client::ErrorCode::FailedPrecondition
+                    )
+                ) =>
+        {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::commands::sessions::exec::name_cache::remove(
+                &config_dir,
+                &platform.server_url,
+                globals.org.as_deref(),
+                target_ref,
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// `cw suspend ENV` in the cloud: pauses a running `standard` sandbox's VM
 /// inside its Pod, keeping every process, open file and connection (#5529).
 pub(super) async fn suspend(
@@ -326,11 +421,52 @@ pub(super) async fn suspend(
         &caps,
     )
     .await;
+    suspend_with_shown(
+        environment_client,
+        org_id,
+        &environment_id,
+        &args,
+        &shown,
+        &caps,
+    )
+    .await
+}
+
+async fn suspend_resolved(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environment_id: &str,
+    args: &EnvTargetArgs,
+) -> anyhow::Result<()> {
+    let caps = crate::commands::lifecycle_output::capabilities(args.output);
+    let shown = Shown {
+        name: args.environment.clone(),
+        host: None,
+    };
+    suspend_with_shown(
+        environment_client,
+        org_id,
+        environment_id,
+        args,
+        &shown,
+        &caps,
+    )
+    .await
+}
+
+async fn suspend_with_shown(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environment_id: &str,
+    args: &EnvTargetArgs,
+    shown: &Shown,
+    caps: &crate::output::Capabilities,
+) -> anyhow::Result<()> {
     let name = shown.name.clone();
-    let mut line = StatusLine::new(std::io::stderr(), &caps);
+    let mut line = StatusLine::new(std::io::stderr(), caps);
     line.begin(SUSPENDING_LABEL)?;
     let response = environment_client
-        .suspend_environment(org_id, &environment_id)
+        .suspend_environment(org_id, environment_id)
         .await;
     let response = match response {
         Ok(response) => {
@@ -343,7 +479,7 @@ pub(super) async fn suspend(
         }
     };
     if response.status == "already suspended" {
-        return print_already(&args, &name, Already::Suspended, &caps);
+        return print_already(args, &name, Already::Suspended, caps);
     }
     match args.output {
         OutputFormat::Json => {
@@ -353,7 +489,7 @@ pub(super) async fn suspend(
             print_env_status(&args.environment, &response, args.output)?;
         }
         OutputFormat::Text => {
-            super::lifecycle::suspend_result(&name, shown.host.as_deref()).print(&caps);
+            super::lifecycle::suspend_result(&name, shown.host.as_deref()).print(caps);
         }
     }
     Ok(())
@@ -377,11 +513,52 @@ pub(super) async fn resume(
         &caps,
     )
     .await;
+    resume_with_shown(
+        environment_client,
+        org_id,
+        &environment_id,
+        &args,
+        &shown,
+        &caps,
+    )
+    .await
+}
+
+async fn resume_resolved(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environment_id: &str,
+    args: &EnvTargetArgs,
+) -> anyhow::Result<()> {
+    let caps = crate::commands::lifecycle_output::capabilities(args.output);
+    let shown = Shown {
+        name: args.environment.clone(),
+        host: None,
+    };
+    resume_with_shown(
+        environment_client,
+        org_id,
+        environment_id,
+        args,
+        &shown,
+        &caps,
+    )
+    .await
+}
+
+async fn resume_with_shown(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    environment_id: &str,
+    args: &EnvTargetArgs,
+    shown: &Shown,
+    caps: &crate::output::Capabilities,
+) -> anyhow::Result<()> {
     let name = shown.name.clone();
-    let mut line = StatusLine::new(std::io::stderr(), &caps);
+    let mut line = StatusLine::new(std::io::stderr(), caps);
     line.begin(RESUMING_LABEL)?;
     let response = environment_client
-        .resume_environment(org_id, &environment_id)
+        .resume_environment(org_id, environment_id)
         .await;
     let response = match response {
         Ok(response) => {
@@ -394,7 +571,7 @@ pub(super) async fn resume(
         }
     };
     if response.status == "already running" {
-        return print_already(&args, &name, Already::Running, &caps);
+        return print_already(args, &name, Already::Running, caps);
     }
     match args.output {
         OutputFormat::Json => {
@@ -404,7 +581,7 @@ pub(super) async fn resume(
             print_env_status(&args.environment, &response, args.output)?;
         }
         OutputFormat::Text => {
-            super::lifecycle::resume_result(&name, shown.host.as_deref()).print(&caps);
+            super::lifecycle::resume_result(&name, shown.host.as_deref()).print(caps);
         }
     }
     Ok(())
@@ -704,6 +881,75 @@ mod tests {
         )
         .await
         .expect("resume succeeds idempotently");
+    }
+
+    #[tokio::test]
+    async fn suspend_resolved_and_resume_resolved_issue_single_rpc_without_preflight_lookups() {
+        const SUSPEND: &str = "/codewire.v1.EnvironmentService/SuspendEnvironment";
+        const RESUME: &str = "/codewire.v1.EnvironmentService/ResumeEnvironment";
+        let server = MockServer::start().await;
+        // Mount ONLY SuspendEnvironment and ResumeEnvironment; any stray
+        // GetEnvironment / ListEnvironments / ListOrganizations would 404 and fail.
+        Mock::given(method("POST"))
+            .and(path(SUSPEND))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(buffa::Message::encode_to_vec(
+                        &codewire_client::SuspendEnvironmentResponse {
+                            status: "suspended".into(),
+                            ..Default::default()
+                        },
+                    )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(RESUME))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(buffa::Message::encode_to_vec(
+                        &codewire_client::ResumeEnvironmentResponse {
+                            status: "running".into(),
+                            ..Default::default()
+                        },
+                    )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = EnvironmentClient::new(&config::ResolvedPlatformConfig::static_token(
+            server.uri(),
+            "synthetic-lifecycle-token",
+            true,
+            None,
+        ))
+        .unwrap();
+        const ENV_ID: &str = "22222222-2222-4222-8222-222222222222";
+        suspend_resolved(
+            &client,
+            "org_demo",
+            ENV_ID,
+            &EnvTargetArgs {
+                environment: "my-box".into(),
+                output: OutputFormat::Text,
+            },
+        )
+        .await
+        .expect("suspend_resolved must succeed with 1 RPC");
+        resume_resolved(
+            &client,
+            "org_demo",
+            ENV_ID,
+            &EnvTargetArgs {
+                environment: "my-box".into(),
+                output: OutputFormat::Text,
+            },
+        )
+        .await
+        .expect("resume_resolved must succeed with 1 RPC");
     }
 
     #[test]
