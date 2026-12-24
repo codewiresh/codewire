@@ -1363,6 +1363,7 @@ async fn restore_and_wait(
         Err(error) => return RestoreOutcome::Finished(Err(error)),
     };
     let booting = std::time::Instant::now();
+    let prepare_started = std::time::Instant::now();
     let prepared = match runner
         .prepare_hosted(
             request,
@@ -1380,6 +1381,8 @@ async fn restore_and_wait(
             return RestoreOutcome::Fallback(hibernate::FallbackReason::RestoreFailed);
         }
     };
+    let prepare_ms = prepare_started.elapsed().as_millis();
+    let vmm_restore_started = std::time::Instant::now();
     let mut running = match runner
         .start_hosted_restored(prepared, hosted_settings, tokens.clone())
         .await
@@ -1393,6 +1396,7 @@ async fn restore_and_wait(
             return RestoreOutcome::Fallback(hibernate::FallbackReason::RestoreFailed);
         }
     };
+    let vmm_restore_ms = vmm_restore_started.elapsed().as_millis();
     let vmm_sha = runner.vmm_identity().1;
     let suspender = Arc::new(
         suspend::Suspender::new(
@@ -1449,6 +1453,7 @@ async fn restore_and_wait(
     }
 
     // Wait for `rebind-ok\n` while keeping Pod ports 7777 & 2222 closed.
+    let rebind_started = std::time::Instant::now();
     match wait_for_rebind_signal(&hibernate_control, &mut running, &mut stop).await {
         RebindWaitOutcome::Rebound => {}
         RebindWaitOutcome::Stopped => {
@@ -1467,6 +1472,7 @@ async fn restore_and_wait(
             return RestoreOutcome::Fallback(hibernate::FallbackReason::RebindFailed);
         }
     }
+    let rebind_ms = rebind_started.elapsed().as_millis();
 
     // Re-bind succeeded: delete restore metadata synchronously BEFORE opening
     // ports and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore"),
@@ -1514,7 +1520,7 @@ async fn restore_and_wait(
     });
     eprintln!("{}", restore_kind.format_restored_line(restore_generation));
     eprintln!(
-        "standard runtime: restored VM is serving after {} ms (total_ms={})",
+        "standard runtime: restored VM is serving after {} ms (prepare_ms={prepare_ms}, vmm_restore_ms={vmm_restore_ms}, rebind_ms={rebind_ms}, total_ms={})",
         booting.elapsed().as_millis(),
         timings.started.elapsed().as_millis(),
     );

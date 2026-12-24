@@ -60,6 +60,9 @@ use crate::sandbox::direct_pool::snapshot_prebind::{
     annotate_pvc_selected_node, pick_storage_node_for_snapshot_pvc, pvc_has_snapshot_data_source,
     set_pod_storage_node_affinity, wait_for_snapshot_pvc_bound,
 };
+use crate::sandbox::direct_pool::snapshot_standby::{
+    ReplenishSnapshotStandbyInput, replenish_standby_pvcs_for_snapshot,
+};
 use crate::sandbox::direct_pool::snapshot_standby_store::{
     LeasedSnapshotStandbyPvc, delete_standby_pvc_row, lease_standby_pvc, load_snapshot_storage_node,
 };
@@ -533,98 +536,107 @@ async fn create_fresh_direct_cold_slot(
         None => None,
     };
 
-    let (objects, pvc_name, pvc_uid, pod_uid, leased_blank, leased_standby) = if let Some(leased) =
-        leased_standby_slot
-    {
-        let mut objects = render_direct_cold_slot_objects(
-            &placement.namespace,
-            &pool_name,
-            &revision,
-            &leased.slot_name,
-            template,
-            StartIdentity {
-                environment_id: env_id,
-                organization_id: &env.org_id,
-                operation_generation: authority.operation_generation(),
-            },
-        )?;
-        set_pod_storage_node_affinity(&mut objects.pod, &leased.storage_node);
-        let pod_uid = match provision_direct_cold_pod_on_standby_pvc(
-            pods_api, pvcs_api, runtime, authority, placement, intent, &objects, &leased,
-        )
-        .await
-        {
-            Ok(uid) => uid,
-            Err(err) => {
-                let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
-                let _ = delete_standby_pvc_row(authority.pool(), &leased.pvc_uid).await;
-                return Err(err);
-            }
-        };
-        tracing::info!(
-            env = env_id,
-            slot = %objects.slot_name,
-            pvc = %leased.pvc_name,
-            storage_node = %leased.storage_node,
-            was_ready = leased.was_ready,
-            "create: leased standby snapshot PVC"
-        );
-        (
-            objects,
-            leased.pvc_name,
-            leased.pvc_uid,
-            pod_uid,
-            false,
-            true,
-        )
-    } else {
-        let slot_name = generate_slot_name(&pool_name)?;
-        let mut objects = render_direct_cold_slot_objects(
-            &placement.namespace,
-            &pool_name,
-            &revision,
-            &slot_name,
-            template,
-            StartIdentity {
-                environment_id: env_id,
-                organization_id: &env.org_id,
-                operation_generation: authority.operation_generation(),
-            },
-        )?;
-        let preferred_storage_node = match snapshot_id {
-            Some(snap_id) => {
-                match load_snapshot_storage_node(authority.pool(), &env.org_id, snap_id).await {
-                    Ok(node) => node,
-                    Err(err) => {
-                        tracing::warn!(
-                            env = env_id,
-                            snapshot_id = snap_id,
-                            error = %err,
-                            "create: failed to load snapshot storage_node; falling back to prebind"
-                        );
-                        None
+    let (objects, pvc_name, pvc_uid, pod_uid, leased_blank, leased_standby, replenish_storage_node) =
+        if let Some(leased) = leased_standby_slot {
+            let mut objects = render_direct_cold_slot_objects(
+                &placement.namespace,
+                &pool_name,
+                &revision,
+                &leased.slot_name,
+                template,
+                StartIdentity {
+                    environment_id: env_id,
+                    organization_id: &env.org_id,
+                    operation_generation: authority.operation_generation(),
+                },
+            )?;
+            set_pod_storage_node_affinity(&mut objects.pod, &leased.storage_node);
+            let pod_uid = match provision_direct_cold_pod_on_standby_pvc(
+                pods_api, pvcs_api, runtime, authority, placement, intent, &objects, &leased,
+            )
+            .await
+            {
+                Ok(uid) => uid,
+                Err(err) => {
+                    let _ = delete_with_uid(pvcs_api, &leased.pvc_name, &leased.pvc_uid).await;
+                    let _ = delete_standby_pvc_row(authority.pool(), &leased.pvc_uid).await;
+                    return Err(err);
+                }
+            };
+            tracing::info!(
+                env = env_id,
+                slot = %objects.slot_name,
+                pvc = %leased.pvc_name,
+                storage_node = %leased.storage_node,
+                was_ready = leased.was_ready,
+                "create: leased standby snapshot PVC"
+            );
+            (
+                objects,
+                leased.pvc_name,
+                leased.pvc_uid,
+                pod_uid,
+                false,
+                true,
+                Some(leased.storage_node),
+            )
+        } else {
+            let slot_name = generate_slot_name(&pool_name)?;
+            let mut objects = render_direct_cold_slot_objects(
+                &placement.namespace,
+                &pool_name,
+                &revision,
+                &slot_name,
+                template,
+                StartIdentity {
+                    environment_id: env_id,
+                    organization_id: &env.org_id,
+                    operation_generation: authority.operation_generation(),
+                },
+            )?;
+            let preferred_storage_node = match snapshot_id {
+                Some(snap_id) => {
+                    match load_snapshot_storage_node(authority.pool(), &env.org_id, snap_id).await {
+                        Ok(node) => node,
+                        Err(err) => {
+                            tracing::warn!(
+                                env = env_id,
+                                snapshot_id = snap_id,
+                                error = %err,
+                                "create: failed to load snapshot storage_node; falling back to prebind"
+                            );
+                            None
+                        }
                     }
                 }
-            }
-            None => oci_cache_storage_node,
+                None => oci_cache_storage_node,
+            };
+            let (pvc_name, pvc_uid, pod_uid, leased_blank) = provision_direct_cold_slot_objects(
+                kube,
+                pods_api,
+                pvcs_api,
+                runtime,
+                authority,
+                placement,
+                env_id,
+                intent,
+                &mut objects,
+                preferred_storage_node.as_deref(),
+                require_kvm,
+                ready_timeout,
+            )
+            .await?;
+            let replenish_node = snapshot_id.and(preferred_storage_node);
+            (
+                objects,
+                pvc_name,
+                pvc_uid,
+                pod_uid,
+                leased_blank,
+                false,
+                replenish_node,
+            )
         };
-        let (pvc_name, pvc_uid, pod_uid, leased_blank) = provision_direct_cold_slot_objects(
-            kube,
-            pods_api,
-            pvcs_api,
-            runtime,
-            authority,
-            placement,
-            env_id,
-            intent,
-            &mut objects,
-            preferred_storage_node.as_deref(),
-            require_kvm,
-            ready_timeout,
-        )
-        .await?;
-        (objects, pvc_name, pvc_uid, pod_uid, leased_blank, false)
-    };
 
     let claim_name = direct_claim_name(env_id);
     let claim_elapsed = started.elapsed();
@@ -708,6 +720,48 @@ async fn create_fresh_direct_cold_slot(
         "sandbox backend row missing during direct cold create bookkeeping"
     );
     tx.commit().await?;
+
+    if let (Some(snap_id), Some(storage_node)) = (snapshot_id, replenish_storage_node)
+        && !is_confidential_opts(&opts)
+    {
+        let size_gib = i32::try_from(
+            opts.workspace_source_snapshot_min_gib
+                .unwrap_or(intent.shape.disk_gib)
+                .max(intent.shape.disk_gib),
+        )
+        .unwrap_or(i32::MAX);
+        let replenish_input = ReplenishSnapshotStandbyInput {
+            namespace: placement.namespace.clone(),
+            org_id: env.org_id.clone(),
+            snapshot_id: snap_id.to_owned(),
+            storage_node,
+            pool_name: pool_name.clone(),
+            pool_revision: revision.clone(),
+            size_gib,
+            template: template.clone(),
+        };
+        let kube = kube.clone();
+        let pool = authority.pool().clone();
+        tokio::spawn(async move {
+            match replenish_standby_pvcs_for_snapshot(&kube, &pool, &replenish_input).await {
+                Ok(staged) if staged > 0 => {
+                    tracing::info!(
+                        snapshot_id = %replenish_input.snapshot_id,
+                        staged,
+                        "snapshot standby PVC: replenished pool after start"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        snapshot_id = %replenish_input.snapshot_id,
+                        error = %format!("{err:#}"),
+                        "snapshot standby PVC: async replenishment failed"
+                    );
+                }
+            }
+        });
+    }
 
     observe_create_stage(
         StartStage::CreateClaim,

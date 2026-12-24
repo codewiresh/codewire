@@ -4040,6 +4040,127 @@ async fn db_snapshot_standby_pvc_store_enforces_scoping_order_and_trigger() -> a
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_snapshot_standby_pvc_ttl_refresh_and_ready_check() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use codewire_orchestration_core::sandbox::direct_pool::snapshot_standby_store::{
+        NewSnapshotStandbyPvc, insert_warming_standby_pvc, lease_standby_pvc,
+        mark_standby_pvc_draining, promote_standby_pvc_ready, refresh_standby_pvcs_ttl,
+        snapshot_is_ready,
+    };
+    use time::OffsetDateTime;
+
+    use crate::test_database_support::TestDatabase;
+
+    let db = TestDatabase::create().await?;
+    let res = async {
+        db.user("u-ttl-1").await?;
+        db.organization("org-ttl-1").await?;
+        db.organization("org-ttl-2").await?;
+        let pool = &db.pool;
+
+        sqlx::query(
+            "INSERT INTO hosted_snapshots
+                (id, org_id, created_by, source_environment_id, name, state, storage_node)
+             VALUES ('snap-ttl-1', 'org-ttl-1', 'u-ttl-1', 'env-src-ttl', 's1', 'ready', 'node-alpha')",
+        )
+        .execute(pool)
+        .await?;
+
+        ensure!(snapshot_is_ready(pool, "org-ttl-1", "snap-ttl-1").await?);
+        ensure!(!snapshot_is_ready(pool, "org-ttl-2", "snap-ttl-1").await?);
+
+        let rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pool_name = "cw-pool-2000m-4096mi-20gi-01234567";
+        for (uid, suffix, ttl) in [
+            ("uid-ttl-ready", "aaaa1111", 60),
+            ("uid-ttl-warming", "bbbb2222", 60),
+            ("uid-ttl-long", "cccc3333", 3600),
+            ("uid-ttl-leased", "dddd4444", 60),
+            ("uid-ttl-draining", "eeee5555", 60),
+        ] {
+            let slot = format!("cw-dpool-2000m-4096mi-20gi-01234567-{suffix}");
+            let pvc = format!("{slot}-workspace");
+            insert_warming_standby_pvc(
+                pool,
+                &NewSnapshotStandbyPvc {
+                    pvc_uid: uid,
+                    namespace: "sandboxes",
+                    org_id: "org-ttl-1",
+                    snapshot_id: "snap-ttl-1",
+                    pvc_name: &pvc,
+                    slot_name: &slot,
+                    pool_name,
+                    pool_revision: rev,
+                    storage_node: "node-alpha",
+                    size_gib: 29,
+                    ttl_seconds: ttl,
+                },
+            )
+            .await?;
+        }
+        ensure!(promote_standby_pvc_ready(pool, "uid-ttl-ready").await?);
+        ensure!(promote_standby_pvc_ready(pool, "uid-ttl-leased").await?);
+        ensure!(mark_standby_pvc_draining(pool, "uid-ttl-draining").await?);
+        let leased = lease_standby_pvc(
+            pool,
+            "sandboxes",
+            "org-ttl-1",
+            "snap-ttl-1",
+            pool_name,
+            rev,
+            "env-lease-1",
+        )
+        .await?
+        .expect("should lease one ready PVC");
+
+        let fetch_expires_at = |uid: &str| {
+            let uid = uid.to_owned();
+            async move {
+                sqlx::query_scalar::<_, OffsetDateTime>(
+                    "SELECT expires_at FROM snapshot_standby_pvcs WHERE pvc_uid = $1",
+                )
+                .bind(uid)
+                .fetch_one(pool)
+                .await
+            }
+        };
+        let long_before = fetch_expires_at("uid-ttl-long").await?;
+        let leased_before = fetch_expires_at(&leased.pvc_uid).await?;
+        let draining_before = fetch_expires_at("uid-ttl-draining").await?;
+        let warming_before = fetch_expires_at("uid-ttl-warming").await?;
+
+        // Wrong org refreshes nothing.
+        ensure!(
+            refresh_standby_pvcs_ttl(pool, "sandboxes", "org-ttl-2", "snap-ttl-1", 600).await? == 0
+        );
+
+        // Refreshing org-ttl-1 touches the 3 active rows (1 remaining ready + 2 warming).
+        let updated =
+            refresh_standby_pvcs_ttl(pool, "sandboxes", "org-ttl-1", "snap-ttl-1", 600).await?;
+        ensure!(
+            updated == 3,
+            "expected 3 active rows refreshed, got {updated}"
+        );
+
+        // Short TTL row extended; longer TTL row preserved (GREATEST); leased & draining untouched.
+        ensure!(fetch_expires_at("uid-ttl-warming").await? > warming_before);
+        ensure!(fetch_expires_at("uid-ttl-long").await? == long_before);
+        ensure!(fetch_expires_at(&leased.pvc_uid).await? == leased_before);
+        ensure!(fetch_expires_at("uid-ttl-draining").await? == draining_before);
+
+        sqlx::query("UPDATE hosted_snapshots SET state = 'deleting' WHERE id = 'snap-ttl-1'")
+            .execute(pool)
+            .await?;
+        ensure!(!snapshot_is_ready(pool, "org-ttl-1", "snap-ttl-1").await?);
+
+        Ok(())
+    }
+    .await;
+    db.finish(res).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn db_snapshot_standby_pvc_concurrent_warming_fanout_leases_without_duplicates()
 -> anyhow::Result<()> {
     use std::collections::BTreeSet;

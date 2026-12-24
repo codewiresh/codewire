@@ -286,6 +286,58 @@ pub async fn list_reconciler_standby_pvcs(
     Ok(rows)
 }
 
+/// Extend `expires_at` on all active (`warming` or `ready`) standby PVCs for
+/// `(namespace, org_id, snapshot_id)` so actively used snapshots stay warm
+/// across repeated bursts without shortening an existing longer TTL.
+pub async fn refresh_standby_pvcs_ttl(
+    pool: &PgPool,
+    namespace: &str,
+    org_id: &str,
+    snapshot_id: &str,
+    ttl_seconds: i64,
+) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        r#"UPDATE snapshot_standby_pvcs
+              SET expires_at = GREATEST(expires_at, now() + ($4 * interval '1 second')),
+                  updated_at = now()
+            WHERE namespace = $1
+              AND org_id = $2
+              AND snapshot_id = $3
+              AND state IN ('warming', 'ready')"#,
+    )
+    .bind(namespace)
+    .bind(org_id)
+    .bind(snapshot_id)
+    .bind(ttl_seconds)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Returns `true` when `hosted_snapshots` still records `snapshot_id` for
+/// `org_id` in `'ready'` state, preventing standby replenishment for snapshots
+/// that are deleting or deleted.
+pub async fn snapshot_is_ready(
+    pool: &PgPool,
+    org_id: &str,
+    snapshot_id: &str,
+) -> anyhow::Result<bool> {
+    let ready: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1
+                 FROM hosted_snapshots
+                WHERE id = $1
+                  AND org_id = $2
+                  AND state = 'ready'
+           )"#,
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(ready)
+}
+
 /// Load `hosted_snapshots.storage_node` for a ready snapshot of `org_id`.
 pub async fn load_snapshot_storage_node(
     pool: &PgPool,

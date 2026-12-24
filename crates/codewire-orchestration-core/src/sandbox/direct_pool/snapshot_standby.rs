@@ -10,7 +10,8 @@
 //! changes. Restores atomically lease a `'ready'` (`Bound`) or in-flight
 //! `'warming'` standby PVC and attach it 1:1 to `<slot_name>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
@@ -23,7 +24,8 @@ use super::snapshot_standby_store::{
     NewSnapshotStandbyPvc, SnapshotStandbyPvcRow, SnapshotStandbyPvcState,
     count_active_standby_pvcs, delete_standby_pvc_row, insert_warming_standby_pvc,
     list_reconciler_standby_pvcs, mark_standby_pvc_draining,
-    mark_standby_pvcs_draining_for_snapshot, promote_standby_pvc_ready,
+    mark_standby_pvcs_draining_for_snapshot, promote_standby_pvc_ready, refresh_standby_pvcs_ttl,
+    snapshot_is_ready,
 };
 use super::{cold_pool_name, generate_slot_name, render_direct_slot_objects};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
@@ -45,6 +47,95 @@ const DEFAULT_MAX_TOTAL: usize = 16;
 const MAX_TOTAL_CAP: usize = 64;
 const WARMING_STUCK_AGE: Duration = Duration::from_secs(3 * 60);
 const MAX_TEARDOWNS_PER_PASS: usize = 16;
+/// Upper bound on coalesced re-check passes in a singleflight replenishment
+/// loop so a continuous burst cannot starve a single background task.
+const MAX_REPLENISH_PASSES: usize = 4;
+
+/// Per-`(namespace, snapshot_id)` singleflight map preventing concurrent burst
+/// leases from overshooting `members_per_snapshot` or `max_total`. Value is
+/// `true` when another caller requested a follow-up check while a pass is in
+/// flight.
+#[derive(Default)]
+struct ReplenishCoalescer {
+    in_flight: Mutex<HashMap<(String, String), bool>>,
+}
+
+impl ReplenishCoalescer {
+    fn try_acquire(&self, key: (String, String)) -> Option<ReplenishGuard<'_>> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(recheck) = map.get_mut(&key) {
+            *recheck = true;
+            return None;
+        }
+        map.insert(key.clone(), false);
+        Some(ReplenishGuard {
+            coalescer: self,
+            key,
+        })
+    }
+
+    fn take_recheck(&self, key: &(String, String)) -> bool {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(recheck) = map.get_mut(key) {
+            let pending = *recheck;
+            *recheck = false;
+            pending
+        } else {
+            false
+        }
+    }
+
+    fn release(&self, key: &(String, String)) {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.remove(key);
+    }
+}
+
+struct ReplenishGuard<'a> {
+    coalescer: &'a ReplenishCoalescer,
+    key: (String, String),
+}
+
+impl ReplenishGuard<'_> {
+    fn take_recheck(&self) -> bool {
+        self.coalescer.take_recheck(&self.key)
+    }
+}
+
+impl Drop for ReplenishGuard<'_> {
+    fn drop(&mut self) {
+        self.coalescer.release(&self.key);
+    }
+}
+
+fn replenish_coalescer() -> &'static ReplenishCoalescer {
+    static COALESCER: OnceLock<ReplenishCoalescer> = OnceLock::new();
+    COALESCER.get_or_init(ReplenishCoalescer::default)
+}
+
+/// Compute how many standby PVCs to create given current active counts and
+/// configured caps (`members_per_snapshot` and `max_total`).
+pub(crate) fn standby_pvcs_needed(
+    cfg: SnapshotStandbyPvcConfig,
+    total_active: i64,
+    for_snapshot: i64,
+) -> usize {
+    let total_active = usize::try_from(total_active.max(0)).unwrap_or(usize::MAX);
+    let for_snapshot = usize::try_from(for_snapshot.max(0)).unwrap_or(usize::MAX);
+    let remaining_global = cfg.max_total.saturating_sub(total_active);
+    cfg.members_per_snapshot
+        .saturating_sub(for_snapshot)
+        .min(remaining_global)
+}
 
 /// Parsed configuration for zero-RAM standby snapshot PVCs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +219,20 @@ pub struct StageSnapshotStandbyInput {
     pub vm_restore_generation: Option<u64>,
 }
 
+/// Pre-rendered inputs for replenishing standby CoW PVCs on lease or start of
+/// an active `standard` snapshot.
+#[derive(Clone, Debug)]
+pub struct ReplenishSnapshotStandbyInput {
+    pub namespace: String,
+    pub org_id: String,
+    pub snapshot_id: String,
+    pub storage_node: String,
+    pub pool_name: String,
+    pub pool_revision: String,
+    pub size_gib: i32,
+    pub template: serde_json::Value,
+}
+
 /// Immediately stage up to `cfg.members_per_snapshot` standby CoW PVCs for a
 /// newly-ready live `standard` snapshot, respecting `cfg.max_total`.
 pub async fn stage_standby_pvcs_for_snapshot(
@@ -140,19 +245,6 @@ pub async fn stage_standby_pvcs_for_snapshot(
         return Ok(0);
     };
     if input.storage_node.trim().is_empty() || input.namespace.trim().is_empty() {
-        return Ok(0);
-    }
-
-    let (total_active, for_snapshot) =
-        count_active_standby_pvcs(pool, &input.namespace, &input.snapshot_id).await?;
-    let total_active = usize::try_from(total_active.max(0)).unwrap_or(usize::MAX);
-    let for_snapshot = usize::try_from(for_snapshot.max(0)).unwrap_or(usize::MAX);
-    let remaining_global = standby_cfg.max_total.saturating_sub(total_active);
-    let needed = standby_cfg
-        .members_per_snapshot
-        .saturating_sub(for_snapshot)
-        .min(remaining_global);
-    if needed == 0 {
         return Ok(0);
     }
 
@@ -173,24 +265,101 @@ pub async fn stage_standby_pvcs_for_snapshot(
     let size_gib =
         i32::try_from(input.restore_size_gib.max(input.shape.disk_gib)).unwrap_or(i32::MAX);
 
+    let replenish = ReplenishSnapshotStandbyInput {
+        namespace: input.namespace.clone(),
+        org_id: input.org_id.clone(),
+        snapshot_id: input.snapshot_id.clone(),
+        storage_node: input.storage_node.clone(),
+        pool_name,
+        pool_revision: revision,
+        size_gib,
+        template,
+    };
+    stage_standby_pvcs_from_template(kube, pool, standby_cfg, &replenish).await
+}
+
+/// Asynchronously refresh TTL on active standby PVCs for `input.snapshot_id`
+/// and replenish up to `cfg.members_per_snapshot` (bounded by `cfg.max_total`).
+///
+/// Coalesced per `(namespace, snapshot_id)` so concurrent burst leases never
+/// overshoot the configured per-snapshot or global caps.
+pub async fn replenish_standby_pvcs_for_snapshot(
+    kube: &kube::Client,
+    pool: &PgPool,
+    input: &ReplenishSnapshotStandbyInput,
+) -> anyhow::Result<usize> {
+    let Some(standby_cfg) = configured_snapshot_standby_pvc_config() else {
+        return Ok(0);
+    };
+    if input.storage_node.trim().is_empty() || input.namespace.trim().is_empty() {
+        return Ok(0);
+    }
+    if !snapshot_is_ready(pool, &input.org_id, &input.snapshot_id).await? {
+        return Ok(0);
+    }
+
+    if let Err(err) = refresh_standby_pvcs_ttl(
+        pool,
+        &input.namespace,
+        &input.org_id,
+        &input.snapshot_id,
+        standby_cfg.ttl_seconds,
+    )
+    .await
+    {
+        tracing::warn!(
+            snapshot_id = %input.snapshot_id,
+            error = %format!("{err:#}"),
+            "snapshot standby PVC: failed to refresh TTL on use"
+        );
+    }
+
+    let key = (input.namespace.clone(), input.snapshot_id.clone());
+    let Some(guard) = replenish_coalescer().try_acquire(key) else {
+        return Ok(0);
+    };
+
+    let mut total_staged = 0usize;
+    for pass in 0..MAX_REPLENISH_PASSES {
+        if pass > 0 && !snapshot_is_ready(pool, &input.org_id, &input.snapshot_id).await? {
+            break;
+        }
+        total_staged += stage_standby_pvcs_from_template(kube, pool, standby_cfg, input).await?;
+        if !guard.take_recheck() {
+            break;
+        }
+    }
+    Ok(total_staged)
+}
+
+async fn stage_standby_pvcs_from_template(
+    kube: &kube::Client,
+    pool: &PgPool,
+    standby_cfg: SnapshotStandbyPvcConfig,
+    input: &ReplenishSnapshotStandbyInput,
+) -> anyhow::Result<usize> {
+    let (total_active, for_snapshot) =
+        count_active_standby_pvcs(pool, &input.namespace, &input.snapshot_id).await?;
+    let needed = standby_pvcs_needed(standby_cfg, total_active, for_snapshot);
+    if needed == 0 {
+        return Ok(0);
+    }
+
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), &input.namespace);
 
     let mut futs = Vec::with_capacity(needed);
     for _ in 0..needed {
         let pvcs_api = pvcs_api.clone();
         let pool = pool.clone();
-        let pool_name = pool_name.clone();
-        let revision = revision.clone();
-        let template = template.clone();
         let input = input.clone();
         futs.push(async move {
-            let slot_name = generate_slot_name(&pool_name)?;
+            let slot_name = generate_slot_name(&input.pool_name)?;
             let mut objects = render_direct_slot_objects(
                 &input.namespace,
-                &pool_name,
-                &revision,
+                &input.pool_name,
+                &input.pool_revision,
                 &slot_name,
-                &template,
+                &input.template,
                 None,
             )?;
             annotate_pvc_selected_node(&mut objects.pvc, &input.storage_node);
@@ -216,10 +385,10 @@ pub async fn stage_standby_pvcs_for_snapshot(
                     snapshot_id: &input.snapshot_id,
                     pvc_name: &objects.pvc_name,
                     slot_name: &slot_name,
-                    pool_name: &pool_name,
-                    pool_revision: &revision,
+                    pool_name: &input.pool_name,
+                    pool_revision: &input.pool_revision,
                     storage_node: &input.storage_node,
-                    size_gib,
+                    size_gib: input.size_gib,
                     ttl_seconds: standby_cfg.ttl_seconds,
                 },
             )
@@ -428,6 +597,52 @@ mod tests {
         assert_eq!(cfg.members_per_snapshot, 4);
         assert_eq!(cfg.ttl_seconds, 900);
         assert_eq!(cfg.max_total, 32);
+    }
+
+    #[test]
+    fn standby_pvcs_needed_respects_per_snapshot_and_global_caps() {
+        let cfg = SnapshotStandbyPvcConfig {
+            members_per_snapshot: 5,
+            ttl_seconds: 600,
+            max_total: 16,
+        };
+        assert_eq!(standby_pvcs_needed(cfg, 0, 0), 5);
+        assert_eq!(standby_pvcs_needed(cfg, 4, 4), 1);
+        assert_eq!(standby_pvcs_needed(cfg, 5, 5), 0);
+        // Global max_total caps replenishment even when snapshot has < members.
+        assert_eq!(standby_pvcs_needed(cfg, 14, 1), 2);
+        assert_eq!(standby_pvcs_needed(cfg, 16, 0), 0);
+        assert_eq!(standby_pvcs_needed(cfg, 20, 0), 0);
+    }
+
+    #[test]
+    fn replenish_coalescer_deduplicates_concurrent_keys_and_tracks_recheck() {
+        let coalescer = ReplenishCoalescer::default();
+        let key_a = ("sandboxes".to_owned(), "snap-a".to_owned());
+        let key_b = ("sandboxes".to_owned(), "snap-b".to_owned());
+
+        let guard_a = coalescer
+            .try_acquire(key_a.clone())
+            .expect("first acquire succeeds");
+        assert!(!guard_a.take_recheck());
+
+        // Different snapshot can replenish concurrently.
+        let guard_b = coalescer
+            .try_acquire(key_b.clone())
+            .expect("independent snapshot acquires concurrently");
+        drop(guard_b);
+
+        // Concurrent request for same snapshot coalesces into a single recheck.
+        assert!(coalescer.try_acquire(key_a.clone()).is_none());
+        assert!(coalescer.try_acquire(key_a.clone()).is_none());
+        assert!(guard_a.take_recheck());
+        assert!(!guard_a.take_recheck());
+
+        drop(guard_a);
+        assert!(
+            coalescer.try_acquire(key_a).is_some(),
+            "key must be released on drop"
+        );
     }
 
     #[test]

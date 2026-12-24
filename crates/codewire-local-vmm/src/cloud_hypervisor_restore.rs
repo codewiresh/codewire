@@ -216,8 +216,8 @@ pub(crate) fn admit_and_rewrite(
     // - hosted `standard` VMs (`target.shared_memory`, no virtio-fs) admit both
     //   `shared: true` (sparse memfd) and legacy `shared: false` checkpoints.
     let memory = root
-        .get("memory")
-        .and_then(Value::as_object)
+        .get_mut("memory")
+        .and_then(Value::as_object_mut)
         .ok_or(RestoreConfigError::Refused("no memory"))?;
     let shared_admitted = match (target.virtiofs.is_empty(), target.shared_memory) {
         (false, _) => memory.get("shared").and_then(Value::as_bool) == Some(true),
@@ -231,6 +231,16 @@ pub(crate) fn admit_and_rewrite(
         || !matches!(memory.get("zones"), None | Some(Value::Null))
     {
         return refuse("its memory is not the local VM's memory of the recorded size");
+    }
+    // Cloud Hypervisor's `memory_restore_mode=copyonwrite` requires plain
+    // private guest RAM (`shared: false`) and silently falls back to an eager
+    // full-RAM copy into a new `memfd` when `shared: true`. Hosted `standard`
+    // VMs enable `shared: true` at boot only so `vm.snapshot` writes
+    // `memory-ranges` sparsely (#7264); when restoring without virtio-fs or
+    // `virtio-mem` hotplug headroom, switch to `shared: false` so `--restore`
+    // maps `memory-ranges` lazily via `MAP_PRIVATE` CoW (#8534).
+    if target.virtiofs.is_empty() && memory.get("hotplug_size").is_none_or(Value::is_null) {
+        memory.insert("shared".to_owned(), Value::Bool(false));
     }
     // Direct shares: exactly the recorded virtio-fs devices, by tag, each
     // rewritten to the restoring VM's own virtiofsd socket.
@@ -405,7 +415,7 @@ fn only_allowed_paths(value: &Value, allowed: &BTreeSet<String>) -> bool {
 }
 
 /// `cloud-hypervisor --api-socket path=API --restore
-/// source_url=file://IN,memory_restore_mode=copyonwrite,resume=true
+/// source_url=file://IN,prefault=off,memory_restore_mode=copyonwrite,resume=true
 /// --seccomp true`, and nothing else.
 pub(crate) fn restore_arguments(
     api_socket: &Path,
@@ -420,7 +430,10 @@ pub(crate) fn restore_arguments(
         "--api-socket".into(),
         format!("path={api}").into(),
         "--restore".into(),
-        format!("source_url=file://{source},memory_restore_mode=copyonwrite,resume=true").into(),
+        format!(
+            "source_url=file://{source},prefault=off,memory_restore_mode=copyonwrite,resume=true"
+        )
+        .into(),
         "--seccomp".into(),
         "true".into(),
     ])
@@ -609,6 +622,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(admitted["fs"][0]["socket"], "/sock/new/fs/00.sock");
+        assert_eq!(admitted["memory"]["shared"], true);
         // Private memory with a share, another tag, or a missing share are refused.
         let mut private = config.clone();
         private["memory"]["shared"] = false.into();
@@ -626,13 +640,16 @@ mod tests {
         let mut shared_config = captured();
         shared_config["memory"]["shared"] = true.into();
 
-        // Case 1: hosted standard target admits sparse memfd (`shared: true`).
+        // Case 1: hosted standard target admits sparse memfd (`shared: true`)
+        // and rewrites it to `shared: false` (when virtio-fs and hotplug_size
+        // are absent) so `memory_restore_mode=copyonwrite` maps `memory-ranges`
+        // lazily instead of falling back to an eager full-RAM copy (#8534).
         let admitted_shared: Value = serde_json::from_slice(
             &admit_and_rewrite(&serde_json::to_vec(&shared_config).unwrap(), &hosted_target)
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(admitted_shared["memory"]["shared"], true);
+        assert_eq!(admitted_shared["memory"]["shared"], false);
         assert_eq!(admitted_shared["memory"]["mergeable"], false);
         assert_eq!(
             admitted_shared["disks"][0]["path"],
@@ -745,7 +762,7 @@ mod tests {
                 "--api-socket",
                 "path=/sock/new/api/api.sock",
                 "--restore",
-                "source_url=file:///state/vms/new/checkpoints/in,memory_restore_mode=copyonwrite,resume=true",
+                "source_url=file:///state/vms/new/checkpoints/in,prefault=off,memory_restore_mode=copyonwrite,resume=true",
                 "--seccomp",
                 "true",
             ]
@@ -846,6 +863,7 @@ mod tests {
         .unwrap();
         assert_eq!(rewritten["cpus"]["boot_vcpus"], 2);
         assert_eq!(rewritten["cpus"]["max_vcpus"], 32);
+        assert_eq!(rewritten["memory"]["shared"], true);
         assert_eq!(rewritten["memory"]["hotplug_method"], "VirtioMem");
         assert_eq!(rewritten["memory"]["hotplug_size"], 32_256 * MIB);
     }
