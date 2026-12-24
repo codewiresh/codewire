@@ -15,6 +15,7 @@ use codewire_vmm_guest_probe::hosted_control::{
 };
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
+pub mod cli_contract;
 mod export_capture;
 mod image_build;
 mod oci_pull;
@@ -1049,7 +1050,9 @@ impl CommandSpec {
 
     pub fn validate_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
         if self.confidential_sev_snp {
-            return sev_snp::validate_allowlist(self);
+            sev_snp::validate_allowlist(self)?;
+            cli_contract::validate_os_args(&self.arguments)?;
+            return Ok(());
         }
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
         let mut index = 0;
@@ -1114,6 +1117,7 @@ impl CommandSpec {
                 });
             }
         }
+        cli_contract::validate_os_args(&self.arguments)?;
         Ok(())
     }
 }
@@ -1164,6 +1168,8 @@ pub enum CloudHypervisorConfigError {
     InvalidHostData,
     #[error("invalid Cloud Hypervisor value for {flag}")]
     InvalidFlagValue { flag: &'static str },
+    #[error(transparent)]
+    InvalidCliContract(#[from] cli_contract::CliContractError),
 }
 
 /// The API and hybrid-vsock sockets are distinct, in distinct directories
