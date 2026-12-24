@@ -281,6 +281,21 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.live_migrate_metal_vm(vm_id, target_node).await
     }
 
+    async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<super::metal::VmTelemetrySnapshot>> {
+        self.metal.list_metal_telemetry().await
+    }
+
+    async fn evaluate_and_contain_metal_vm(
+        &self,
+        environment_id: &str,
+        scorer: &super::metal::AntiAbuseScorer,
+        input: &super::metal::AbuseScoreInput,
+    ) -> anyhow::Result<super::metal::AbuseVerdict> {
+        self.metal
+            .evaluate_and_contain_metal_vm(environment_id, scorer, input)
+            .await
+    }
+
     fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
         if intent.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
             self.metal.measured_init_data(intent)

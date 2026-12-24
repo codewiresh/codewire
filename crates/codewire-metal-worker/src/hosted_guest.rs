@@ -3316,6 +3316,14 @@ impl VmmBackend for HostedGuestVmmBackend {
         Ok(())
     }
 
+    async fn counters(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+    ) -> Result<crate::ch_api::VmCounters, WorkerError> {
+        ch_api::vm_counters(&handle.api_socket).await
+    }
+
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {
         Ok(fs::metadata("/proc/self/pagemap").is_ok())
     }
@@ -4208,3 +4216,7 @@ mod tests {
         assert!(targets.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "hosted_guest_counters_tests.rs"]
+mod counters_tests;

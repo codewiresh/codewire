@@ -52,8 +52,8 @@ pub use codewire_metal_worker::cgroup::{
 };
 pub use codewire_metal_worker::ch_api::VmCounters;
 pub use codewire_metal_worker::telemetry::{
-    QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
-    UnquarantineVmRequest, VmTelemetrySnapshot,
+    DEFAULT_TELEMETRY_POLL_INTERVAL, QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest,
+    ThrottleVmResponse, UnquarantineVmRequest, VmTelemetrySnapshot,
 };
 pub use codewire_metal_worker::types::VmPhase as MetalVmPhase;
 mod anti_abuse;
@@ -901,6 +901,20 @@ impl RuntimeLifecycle for MetalDriver {
         target_node: &str,
     ) -> anyhow::Result<LiveMigrationReceipt> {
         self.live_migrate_vm(vm_id, target_node).await
+    }
+
+    async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<VmTelemetrySnapshot>> {
+        Ok(self.list_all_telemetry().await)
+    }
+
+    async fn evaluate_and_contain_metal_vm(
+        &self,
+        environment_id: &str,
+        scorer: &AntiAbuseScorer,
+        input: &AbuseScoreInput,
+    ) -> anyhow::Result<AbuseVerdict> {
+        self.evaluate_and_contain_vm(environment_id, scorer, input)
+            .await
     }
 
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {

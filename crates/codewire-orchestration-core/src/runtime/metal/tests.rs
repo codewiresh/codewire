@@ -1736,3 +1736,90 @@ async fn metal_driver_mtls_enforces_pinned_ca_and_caller_san_roles() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn routing_runtime_driver_delegates_metal_telemetry_and_non_metal_fails_closed() {
+    use crate::runtime::fake::FakeRuntimeDriver;
+    use crate::runtime::routing::RoutingRuntimeDriver;
+
+    let auth_token = "metal-v2-routing-telemetry-token";
+    let (_dir, base_url) = spawn_test_worker(auth_token).await;
+    let metal = Arc::new(
+        MetalDriver::new(MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-healthy-0".to_owned(),
+                    base_url,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-v2-unreachable-1".to_owned(),
+                    base_url: "http://127.0.0.1:1".to_owned(),
+                },
+            ],
+            auth_token: auth_token.to_owned(),
+            org_gate: MetalV2OrgGate::parse("org-tel").expect("parse gate"),
+            request_timeout: Duration::from_secs(2),
+            default_golden_snapshot_id: None,
+            default_igvm_path: None,
+            confidential_render: None,
+            epoch_authority: None,
+            tls: None,
+        })
+        .expect("construct MetalDriver"),
+    );
+    let primary: Arc<dyn RuntimeDriver> = Arc::new(FakeRuntimeDriver::default());
+    let router = RoutingRuntimeDriver::new(
+        Arc::clone(&primary),
+        Arc::clone(&metal) as Arc<dyn RuntimeDriver>,
+    );
+
+    // Non-metal primary returns empty telemetry and fails closed on containment.
+    assert!(
+        primary
+            .list_metal_telemetry()
+            .await
+            .expect("non-metal list_metal_telemetry")
+            .is_empty()
+    );
+    let scorer = AntiAbuseScorer::with_mode(AbusePolicyMode::EnforceFull);
+    let dummy_input = AbuseScoreInput {
+        window_secs: 15,
+        cpu_usage_delta_usec: 0,
+        cpu_quota_us: 200_000,
+        cpu_period_us: 100_000,
+        sustained_high_cpu_secs: 0,
+        block_io_delta_bytes: 0,
+        psi_cpu_some_avg10: 0.0,
+        psi_memory_some_avg10: 0.0,
+        tap_drops_delta: 0,
+        egress: EgressAbuseSignals::default(),
+        has_active_interactive_session: false,
+        trust_tier: OrgTrustTier::Payg,
+        confidential: false,
+    };
+    primary
+        .evaluate_and_contain_metal_vm("env-none", &scorer, &dummy_input)
+        .await
+        .expect_err("non-metal driver must fail closed on containment");
+
+    // Claim a VM on the healthy metal node; RoutingRuntimeDriver aggregates
+    // telemetry across nodes while tolerating the unreachable peer endpoint.
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let _created = router
+        .claim_with_details(&placement, &sample_claim("org-tel", "env-tel-1"))
+        .await
+        .expect("claim_with_details");
+
+    let snaps = router
+        .list_metal_telemetry()
+        .await
+        .expect("router list_metal_telemetry");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].environment_id, "env-tel-1");
+
+    let verdict = router
+        .evaluate_and_contain_metal_vm("env-tel-1", &scorer, &dummy_input)
+        .await
+        .expect("router evaluate_and_contain_metal_vm");
+    assert_eq!(verdict.effective_action, ContainmentAction::None);
+}

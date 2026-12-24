@@ -350,6 +350,27 @@ pub trait RuntimeLifecycle: Send + Sync {
         )
     }
 
+    /// Fetch host-side VM telemetry snapshots across all configured `metal-v2`
+    /// worker nodes (#8552). Non-metal drivers return an empty list.
+    async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<metal::VmTelemetrySnapshot>> {
+        Ok(Vec::new())
+    }
+
+    /// Evaluate correlated anti-abuse signals and enforce host-side containment
+    /// (`throttle` / `quarantine`) on a `metal-v2` VM (#8552). Non-metal
+    /// drivers fail closed.
+    async fn evaluate_and_contain_metal_vm(
+        &self,
+        environment_id: &str,
+        scorer: &metal::AntiAbuseScorer,
+        input: &metal::AbuseScoreInput,
+    ) -> anyhow::Result<metal::AbuseVerdict> {
+        let _ = (environment_id, scorer, input);
+        anyhow::bail!(
+            "metal-v2 anti-abuse containment requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
     /// The init data the runtime for `intent` is measured with, as this
     /// driver renders it; `None` when that runtime isn't measured.
     /// Confidential storage authorizes exactly these bytes before the runtime

@@ -1128,6 +1128,15 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     }
 
     if let Some(leadership) = leadership {
+        if let Some(runtime) = ctx.runtime.clone() {
+            codewire_orchestration::api::org_otel::metal_telemetry_loop::spawn_metal_telemetry_loop(
+                runtime,
+                pool.clone(),
+                secrets.clone(),
+                leadership.clone(),
+                drain.begun(),
+            );
+        }
         if loops.iter().any(|name| name == "abandoned-leases") {
             let abandoned_pool = pool.clone();
             let abandoned_leadership = leadership.clone();

@@ -62,6 +62,27 @@ impl MetalDriver {
         resp.json().await.with_context(|| format!("decode {url}"))
     }
 
+    /// Fetch host-side telemetry snapshots across every configured `metal-v2`
+    /// worker node, skipping unreachable nodes with a warning so one degraded
+    /// worker never blinds telemetry or containment for healthy nodes.
+    pub async fn list_all_telemetry(&self) -> Vec<VmTelemetrySnapshot> {
+        let mut all = Vec::new();
+        for ep in &self.config.endpoints {
+            match self.list_node_telemetry(&ep.node_name).await {
+                Ok(mut snaps) => all.append(&mut snaps),
+                Err(error) => {
+                    tracing::warn!(
+                        node = %ep.node_name,
+                        %error,
+                        "metal-v2 telemetry poll failed for worker node"
+                    );
+                }
+            }
+        }
+        all.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+        all
+    }
+
     /// Apply host-enforced live cgroup v2 `cpu.max` throttling (or restore
     /// `100%` quota) on a `metal-v2` sandbox.
     pub async fn throttle_vm(
