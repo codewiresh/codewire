@@ -279,10 +279,10 @@ pub(super) async fn receive_and_wait(
         host_tailnet.is_some(),
     )?;
     // Ensure the target seed carries a generation >= operation_generation so
-    // guest PID 1's `resume_transition_allowed` always admits the new identity.
-    if request.generation < operation_generation {
-        request.generation = operation_generation;
-    }
+    // guest PID 1's `resume_transition_allowed` always admits the new identity,
+    // and persist the floor to `pod-generation` so later restarts advance past it.
+    request.generation =
+        super::ensure_generation_at_least(engine_root, request.generation, operation_generation)?;
 
     let prepared = runner
         .prepare_hosted(

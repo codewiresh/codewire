@@ -1489,7 +1489,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
 
     let restore = manifest.to_restore_boot();
-    let mut request = boot_request(
+    let request = boot_request(
         &settings,
         &paths,
         &engine_root,
@@ -1498,12 +1498,6 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         Some(restore),
         false,
     )?;
-    // Ensure generation strictly advances beyond the golden snapshot's source
-    // generation so admit_restore and guest CheckpointAction::Resume rotate
-    // boot identity, reseed RNG, step wall clock, and rekey the network agent.
-    request.generation = request
-        .generation
-        .max(manifest.source_generation.saturating_add(1));
 
     let t_prepare = Instant::now();
     let prepared = runner

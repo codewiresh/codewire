@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt as _;
+
 use super::*;
 
 fn environment(overrides: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -265,6 +267,139 @@ fn each_boot_has_a_new_generation() {
     assert_eq!(next_generation(root.path()).unwrap(), 2);
     fs::write(root.path().join(GENERATION_NAME), b"not a number").unwrap();
     assert!(next_generation(root.path()).is_err());
+}
+
+fn write_persisted_state_with_generation(engine_root: &Path, generation: u64) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let engine = PrivateRoot::open(engine_root).unwrap();
+    let paths = crate::state::VmPaths::create(&engine, POD_VM_ID).unwrap();
+    fs::create_dir_all(paths.state_disk.parent().unwrap()).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&paths.state_disk)
+        .unwrap();
+    f.set_len(crate::state::MINIMUM_STATE_DISK_BYTES).unwrap();
+    let mut sb = [0_u8; 1024];
+    sb[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+    sb[0x68..0x78].copy_from_slice(Uuid::new_v4().as_bytes());
+    f.seek(SeekFrom::Start(1024)).unwrap();
+    f.write_all(&sb).unwrap();
+    f.sync_all().unwrap();
+    fs::set_permissions(&paths.state_disk, fs::Permissions::from_mode(0o600)).unwrap();
+    let gen_a = "a".repeat(64);
+    crate::state::RootGenerationPaths::create(&paths, &gen_a).unwrap();
+    let state_id = crate::state::StateDiskIdentity::capture(&paths.state_disk).unwrap();
+    let persisted = crate::state::PersistedVmState {
+        schema_version: crate::state::PERSISTED_STATE_SCHEMA_VERSION,
+        vm_id: POD_VM_ID,
+        generation,
+        vsock_cid: 7,
+        daemon_vsock_port: 7_777,
+        phase: crate::state::VmPhase::Starting,
+        process: crate::host::process::ProcessIdentity::capture(std::process::id()).unwrap(),
+        state_disk: state_id,
+        docker_disk: None,
+        root_generation: Some(gen_a),
+        root_disk: None,
+        unified_disk: true,
+        cw_runtime_disk: None,
+        cw_runtime_moved_from_generation: None,
+        intercept: false,
+        api_socket: None,
+        vsock_socket: None,
+    };
+    persisted.write_atomic(&paths.state_file).unwrap();
+}
+
+#[test]
+fn generation_advances_beyond_restore_source_and_persisted_state() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = PrivateRoot::create(&temp.path().join("runtime")).unwrap();
+
+    // Golden-snapshot boot with source_generation = 1 must allocate 2 and
+    // persist 2 so the next cold restart (e.g. replace_vm after disk growth)
+    // advances to 3 instead of reusing 2.
+    assert_eq!(next_generation_after(engine.path(), 1).unwrap(), 2);
+    assert_eq!(
+        fs::read_to_string(engine.path().join(GENERATION_NAME))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+    write_persisted_state_with_generation(engine.path(), 2);
+    assert_eq!(next_generation(engine.path()).unwrap(), 3);
+    assert_eq!(next_generation(engine.path()).unwrap(), 4);
+}
+
+#[test]
+fn next_generation_recovers_when_counter_lags_behind_persisted_state() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = PrivateRoot::create(&temp.path().join("runtime")).unwrap();
+
+    // Reproduce pre-fix VM state: pod-generation stayed at 1 while state.json
+    // recorded generation 2 from a golden-snapshot boot.
+    fs::write(engine.path().join(GENERATION_NAME), "1\n").unwrap();
+    write_persisted_state_with_generation(engine.path(), 2);
+
+    assert_eq!(next_generation(engine.path()).unwrap(), 3);
+    assert_eq!(
+        fs::read_to_string(engine.path().join(GENERATION_NAME))
+            .unwrap()
+            .trim(),
+        "3"
+    );
+}
+
+#[test]
+fn ensure_generation_at_least_persists_floor_and_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = PrivateRoot::create(&temp.path().join("runtime")).unwrap();
+
+    let first = next_generation(engine.path()).unwrap();
+    assert_eq!(first, 1);
+    let bumped = ensure_generation_at_least(engine.path(), first, 5).unwrap();
+    assert_eq!(bumped, 5);
+    assert_eq!(
+        fs::read_to_string(engine.path().join(GENERATION_NAME))
+            .unwrap()
+            .trim(),
+        "5"
+    );
+    assert_eq!(ensure_generation_at_least(engine.path(), 5, 3).unwrap(), 5);
+    assert_eq!(next_generation(engine.path()).unwrap(), 6);
+
+    // Overflow fails closed.
+    assert!(matches!(
+        next_generation_after(engine.path(), u64::MAX),
+        Err(PodRuntimeError::BootCounter)
+    ));
+
+    // Symlink at pod-generation fails closed.
+    let target = temp.path().join("external");
+    fs::write(&target, "99\n").unwrap();
+    fs::remove_file(engine.path().join(GENERATION_NAME)).unwrap();
+    std::os::unix::fs::symlink(&target, engine.path().join(GENERATION_NAME)).unwrap();
+    assert!(matches!(
+        next_generation(engine.path()),
+        Err(PodRuntimeError::BootCounter)
+    ));
+
+    // Corrupt persisted state.json fails closed.
+    fs::remove_file(engine.path().join(GENERATION_NAME)).unwrap();
+    let paths = crate::state::VmPaths::create(&engine, POD_VM_ID).unwrap();
+    fs::write(&paths.state_file, b"{corrupt").unwrap();
+    fs::set_permissions(&paths.state_file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        next_generation(engine.path()),
+        Err(PodRuntimeError::State(_))
+    ));
 }
 
 #[test]

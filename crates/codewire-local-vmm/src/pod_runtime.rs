@@ -41,6 +41,7 @@ use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 
 mod api_proxy;
 mod baked_catalog;
+mod boot_generation;
 pub mod confidential;
 mod egress_signal;
 mod guest_log;
@@ -108,7 +109,10 @@ const REBIND_TIMEOUT: Duration = Duration::from_secs(90);
 /// Inside the Pod's termination grace: the guest powers off, else the VMM stops.
 const STOP_TIMEOUT: Duration = Duration::from_secs(45);
 const EXIT_POLL: Duration = Duration::from_millis(500);
-const GENERATION_NAME: &str = "pod-generation";
+
+#[cfg(test)]
+use boot_generation::GENERATION_NAME;
+use boot_generation::{ensure_generation_at_least, next_generation, next_generation_after};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PodRuntimeError {
@@ -1123,9 +1127,12 @@ fn boot_request(
     } else {
         None
     };
+    let min_previous_generation = checkpoint
+        .as_ref()
+        .map_or(0, |restore| restore.source_generation);
     Ok(CreateVmRequest {
         vm_id: POD_VM_ID,
-        generation: next_generation(engine_root)?,
+        generation: next_generation_after(engine_root, min_previous_generation)?,
         vsock_cid: vsock_cid(POD_VM_ID),
         daemon_vsock_port: DAEMON_VSOCK_PORT,
         state_disk_bytes,
@@ -1848,28 +1855,6 @@ fn ensure_private_dir(path: &Path) -> Result<PathBuf, PodRuntimeError> {
     }
     let root = PrivateRoot::open(path)?;
     Ok(root.path().to_owned())
-}
-
-/// A boot generation the runner has not seen: one more than the last boot of
-/// this Pod's VM, kept on the sandbox's volume.
-fn next_generation(engine_root: &Path) -> Result<u64, PodRuntimeError> {
-    let path = engine_root.join(GENERATION_NAME);
-    let previous = match fs::read_to_string(&path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| PodRuntimeError::BootCounter)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(_) => return Err(PodRuntimeError::BootCounter),
-    };
-    let next = previous
-        .checked_add(1)
-        .ok_or(PodRuntimeError::BootCounter)?;
-    let staged = engine_root.join(format!(".{GENERATION_NAME}"));
-    fs::write(&staged, format!("{next}\n"))?;
-    fs::File::open(&staged)?.sync_all()?;
-    fs::rename(&staged, &path)?;
-    Ok(next)
 }
 
 /// Whether the published disk's `index.json` is the image index `named` and
