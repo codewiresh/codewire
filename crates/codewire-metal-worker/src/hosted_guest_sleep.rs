@@ -25,13 +25,20 @@ const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Live control commands sent from `cw-metal-worker` to a running per-VM
 /// hosted supervisor child over stdin after `Ready`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub(crate) enum HostedSupervisorLiveCommand {
     /// Wake a paused VM (`Suspender::wake()`), resuming Cloud Hypervisor and
     /// thawing `/workload` inside the guest.
     Wake,
+    /// Permanently destroy the VM, skipping guest ACPI poweroff and
+    /// hibernation so Cloud Hypervisor exits cleanly via `vmm.shutdown` /
+    /// `SIGTERM` without waiting on guest poweroff or getting `SIGKILL`ed.
+    Destroy,
 }
+
+/// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
+const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Structured sub-phase timings for the `rebind-ok` restore tail (#8540):
 /// vsock handshake, guest clock step, credential rotation, and network rekey.
@@ -448,6 +455,24 @@ impl SupervisorLiveBridge {
         }
     }
 
+    /// Sends a best-effort `Destroy` command to the supervisor child so it
+    /// skips guest ACPI poweroff and hibernation and tears down Cloud
+    /// Hypervisor cleanly via `stop_discarding_guest_state`.
+    pub(crate) async fn request_destroy(&self) {
+        let Ok(mut payload) = serde_json::to_string(&HostedSupervisorLiveCommand::Destroy) else {
+            return;
+        };
+        payload.push('\n');
+        // Best-effort bounded write: if the supervisor already exited or is
+        // wedged, direct CH API shutdown + SIGTERM/SIGKILL still run next.
+        let _ = tokio::time::timeout(DESTROY_WRITE_TIMEOUT, async {
+            let mut stdin = self.stdin.lock().await;
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.flush().await;
+        })
+        .await;
+    }
+
     /// Waits briefly for the stdout reader task to drain any final
     /// `RuntimeRecord` lines (such as `vm-hibernate-record`) after the
     /// supervisor child exits.
@@ -573,5 +598,41 @@ mod tests {
 
         store.remove("vm-rebind-1");
         assert_eq!(store.last_rebind_timings("vm-rebind-1"), None);
+    }
+
+    #[tokio::test]
+    async fn live_bridge_request_destroy_sends_destroy_command_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("destroy-cmd.json");
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("read line; printf '%s\\n' \"$line\" > \"$1\"")
+            .arg("sh")
+            .arg(&out_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let bridge = SupervisorLiveBridge::spawn(
+            "vm-destroy-test".to_owned(),
+            stdin,
+            stdout,
+            Arc::new(RuntimeLogStore::default()),
+        );
+        bridge.request_destroy().await;
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("child exits after reading destroy command")
+            .expect("wait");
+        assert!(status.success());
+        bridge.finish_reader().await;
+
+        let raw = std::fs::read_to_string(&out_path).expect("read captured destroy command");
+        let decoded: HostedSupervisorLiveCommand =
+            serde_json::from_str(raw.trim()).expect("decode destroy command");
+        assert_eq!(decoded, HostedSupervisorLiveCommand::Destroy);
     }
 }

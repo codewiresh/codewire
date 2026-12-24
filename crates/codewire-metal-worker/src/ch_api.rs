@@ -252,13 +252,16 @@ pub async fn vm_resume(api_socket: &Path) -> Result<(), WorkerError> {
 
 /// Gracefully shut down a Cloud Hypervisor VM (`PUT /api/v1/vm.shutdown`).
 pub async fn vm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
-    put_json(
-        api_socket,
-        "/api/v1/vm.shutdown",
-        None,
-        DEFAULT_CH_API_TIMEOUT,
-    )
-    .await
+    vm_shutdown_with_timeout(api_socket, DEFAULT_CH_API_TIMEOUT).await
+}
+
+/// Gracefully shut down a Cloud Hypervisor VM (`PUT /api/v1/vm.shutdown`) with
+/// a caller-supplied timeout.
+pub async fn vm_shutdown_with_timeout(
+    api_socket: &Path,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    put_json(api_socket, "/api/v1/vm.shutdown", None, timeout).await
 }
 
 /// Gracefully shut down the Cloud Hypervisor VMM process itself
@@ -267,13 +270,16 @@ pub async fn vm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
 /// Preferred over `SIGKILL` when `cw-metal-worker` runs without `CAP_KILL`
 /// and each VMM has dropped to a unique unprivileged UID/GID.
 pub async fn vmm_shutdown(api_socket: &Path) -> Result<(), WorkerError> {
-    put_json(
-        api_socket,
-        "/api/v1/vmm.shutdown",
-        None,
-        DEFAULT_CH_API_TIMEOUT,
-    )
-    .await
+    vmm_shutdown_with_timeout(api_socket, DEFAULT_CH_API_TIMEOUT).await
+}
+
+/// Gracefully shut down the Cloud Hypervisor VMM process
+/// (`PUT /api/v1/vmm.shutdown`) with a caller-supplied timeout.
+pub async fn vmm_shutdown_with_timeout(
+    api_socket: &Path,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    put_json(api_socket, "/api/v1/vmm.shutdown", None, timeout).await
 }
 
 /// Put a target Cloud Hypervisor VMM into live-migration receive mode

@@ -240,16 +240,19 @@ pub(crate) async fn stop_supervisor_child_with_timeout(
     mut child: SupervisorChild,
     timeout: Duration,
 ) {
-    if let Some(pid) = child.supervisor.id() {
-        // SAFETY: `pid` is our direct unprivileged child process.
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    }
-    if tokio::time::timeout(timeout, child.supervisor.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.supervisor.kill().await;
-        let _ = child.supervisor.wait().await;
+    if !matches!(child.supervisor.try_wait(), Ok(Some(_))) {
+        if let Some(pid) = child.supervisor.id() {
+            crate::vmm_teardown::send_sigterm_to_pid(pid);
+        }
+        if tokio::time::timeout(timeout, child.supervisor.wait())
+            .await
+            .is_err()
+        {
+            // Fallback to SIGKILL only after graceful SIGTERM timed out;
+            // bound the final reap so a stuck process cannot hang teardown.
+            let _ = child.supervisor.kill().await;
+            let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, child.supervisor.wait()).await;
+        }
     }
     reap_launcher(&mut child.vmm_launcher).await;
 }
@@ -259,8 +262,9 @@ async fn reap_launcher(launcher: &mut Child) {
         .await
         .is_err()
     {
+        // Fallback to SIGKILL with bounded reap so teardown never hangs.
         let _ = launcher.kill().await;
-        let _ = launcher.wait().await;
+        let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, launcher.wait()).await;
     }
 }
 
@@ -365,5 +369,97 @@ mod tests {
             Some("standby-uid".into())
         );
         assert_eq!(*recorded.lock().unwrap(), vec!["standby-uid".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn stop_supervisor_child_gracefully_sigterms_before_sigkill_and_bounds_hang() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let term_marker = dir.path().join("sup-saw-term");
+        let ready_marker = dir.path().join("sup-ready");
+
+        let supervisor = Command::new("sh")
+            .arg("-c")
+            .arg("trap 'echo term > \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done")
+            .arg("sh")
+            .arg(&term_marker)
+            .arg(&ready_marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn graceful supervisor");
+        let vmm_launcher = Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn launcher");
+
+        for _ in 0..50 {
+            if ready_marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_marker.exists(), "supervisor did not arm TERM trap");
+
+        let child = SupervisorChild {
+            supervisor,
+            vmm_launcher,
+            stdin: None,
+            stdout: None,
+        };
+        stop_supervisor_child_with_timeout(child, Duration::from_secs(2)).await;
+        assert!(
+            term_marker.exists(),
+            "supervisor must receive graceful SIGTERM before SIGKILL"
+        );
+
+        // Now verify a TERM-ignoring supervisor is bounded by timeout and SIGKILLed.
+        let ignore_ready = dir.path().join("ignore-ready");
+        let stubborn = Command::new("sh")
+            .arg("-c")
+            .arg("trap '' TERM; touch \"$1\"; while :; do sleep 0.05; done")
+            .arg("sh")
+            .arg(&ignore_ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stubborn supervisor");
+        let launcher2 = Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn launcher2");
+
+        for _ in 0..50 {
+            if ignore_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ignore_ready.exists(),
+            "stubborn supervisor did not arm trap"
+        );
+
+        let started = std::time::Instant::now();
+        let stubborn_child = SupervisorChild {
+            supervisor: stubborn,
+            vmm_launcher: launcher2,
+            stdin: None,
+            stdout: None,
+        };
+        stop_supervisor_child_with_timeout(stubborn_child, Duration::from_millis(200)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stubborn supervisor must fall back to SIGKILL without hanging"
+        );
     }
 }

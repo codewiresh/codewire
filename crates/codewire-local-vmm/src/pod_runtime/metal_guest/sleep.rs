@@ -148,6 +148,10 @@ impl MetalSleepControl {
         self.suspender.write_state_when_due().await;
     }
 
+    pub(super) fn abort_listener(self) {
+        self.suspend_listener.abort();
+    }
+
     /// Stops the VM cleanly, or runs `CloudHypervisorRunner::hibernate` if the
     /// guest daemon armed hibernate before stop.
     pub(super) async fn stop_or_hibernate(
@@ -244,6 +248,24 @@ impl MetalSleepControl {
 
         self.suspend_listener.abort();
         result
+    }
+}
+
+impl MetalHostedVm {
+    /// Stop the hosted guest VM for permanent destruction, skipping graceful
+    /// guest ACPI poweroff and hibernation while letting Cloud Hypervisor tear
+    /// down KVM cleanly via `vmm.shutdown` / `SIGTERM` before `SIGKILL`.
+    pub async fn stop_discarding_guest_state(mut self) -> Result<(), PodRuntimeError> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(&self.running);
+        if let Some(task) = self.guest_log_task.take() {
+            task.abort();
+        }
+        self.sleep.abort_listener();
+        let _ = self.running.stop_discarding_guest_state().await?;
+        Ok(())
     }
 }
 

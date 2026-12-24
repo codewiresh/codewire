@@ -1037,43 +1037,37 @@ impl VmmBackend for CloudHypervisorBackend {
     }
 
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
-        // Request graceful VMM exit over the Cloud Hypervisor API socket first
-        // so non-privileged `cw-metal-worker` (without `CAP_KILL`) can cleanly
-        // stop UID-dropped VMM processes without cross-UID signaling.
-        let _ = ch_api::vmm_shutdown(&handle.api_socket).await;
-
         let child = self
             .children
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
-        let Some(mut child) = child else {
-            return Ok(());
-        };
-
-        // Reap asynchronously with a bounded deadline so we never stall the
-        // Tokio runtime or health probes if a VMM process ignores shutdown.
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        match child {
+            Some(mut child) => {
+                let outcome = crate::vmm_teardown::teardown_ch_child(
+                    &handle.api_socket,
+                    &mut child,
+                    crate::vmm_teardown::CleanTeardownTimeouts::default(),
+                )
+                .await;
+                if matches!(
+                    outcome,
+                    crate::vmm_teardown::TeardownOutcome::KilledWithSigkill
+                        | crate::vmm_teardown::TeardownOutcome::TimedOutAfterSigkill
+                ) {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        ?outcome,
+                        "Cloud Hypervisor did not exit cleanly after vm.shutdown + SIGTERM; escalated to SIGKILL"
+                    );
                 }
-                _ => break,
             }
-        }
-
-        // Fallback to SIGKILL only if still running; never block on `wait()`
-        // when `kill()` fails (e.g. `EPERM` without `CAP_KILL`).
-        if child.kill().is_ok() {
-            let kill_deadline = Instant::now() + std::time::Duration::from_secs(2);
-            while Instant::now() < kill_deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => return Ok(()),
-                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-                    Err(_) => break,
-                }
+            None => {
+                crate::vmm_teardown::shutdown_ch_api_cleanly(
+                    &handle.api_socket,
+                    crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+                )
+                .await;
             }
         }
         Ok(())

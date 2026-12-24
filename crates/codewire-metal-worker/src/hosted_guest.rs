@@ -117,7 +117,9 @@ const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
 ];
 
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const SUPERVISOR_DESTROY_TIMEOUT: Duration = Duration::from_millis(500);
+// Bounded graceful window for supervisor destroy after `vm.shutdown` +
+// `Destroy` so Cloud Hypervisor closes KVM fds in userspace before SIGKILL.
+const SUPERVISOR_DESTROY_TIMEOUT: Duration = Duration::from_secs(3);
 const SUPERVISOR_HIBERNATE_STOP_TIMEOUT: Duration = Duration::from_secs(360);
 
 #[derive(Serialize, Deserialize)]
@@ -370,6 +372,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
     })?;
 
     let mut armed_notified = false;
+    let mut discard_guest_state = false;
     let mut live_line = String::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
@@ -380,16 +383,22 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                     Ok(_) => {
                         let trimmed = live_line.trim();
                         if !trimmed.is_empty()
-                            && let Ok(HostedSupervisorLiveCommand::Wake) = serde_json::from_str(trimmed)
+                            && let Ok(cmd) = serde_json::from_str::<HostedSupervisorLiveCommand>(trimmed)
                         {
-                            match vm.wake().await {
-                                Ok(()) => {
-                                    let _ = write_supervisor_reply(&HostedSupervisorReply::Woke);
-                                }
-                                Err(err) => {
-                                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                                        message: err.to_string(),
-                                    });
+                            match cmd {
+                                HostedSupervisorLiveCommand::Wake => match vm.wake().await {
+                                    Ok(()) => {
+                                        let _ = write_supervisor_reply(&HostedSupervisorReply::Woke);
+                                    }
+                                    Err(err) => {
+                                        let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                                            message: err.to_string(),
+                                        });
+                                    }
+                                },
+                                HostedSupervisorLiveCommand::Destroy => {
+                                    discard_guest_state = true;
+                                    break;
                                 }
                             }
                         }
@@ -418,7 +427,11 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         }
     }
 
-    let _ = vm.stop().await;
+    if discard_guest_state {
+        let _ = vm.stop_discarding_guest_state().await;
+    } else {
+        let _ = vm.stop().await;
+    }
     Ok(())
 }
 
@@ -3290,7 +3303,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         Ok(())
     }
 
-    async fn destroy(&self, vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+    async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
         let active = self
             .vms
             .lock()
@@ -3302,10 +3315,17 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
-            // Destroy permanently discards the VM and its workspace disk, so
-            // do not wait 10s for a graceful guest ACPI poweroff; give the
-            // supervisor a brief window to reap Cloud Hypervisor before
+            // Destroy permanently discards guest state: tell the supervisor to
+            // skip guest ACPI poweroff and hibernation, issue a clean Cloud
+            // Hypervisor vm.shutdown + vmm.shutdown so KVM fds close in
+            // userspace, and allow a bounded SIGTERM grace window before
             // SIGKILL (and cgroup.kill immediately after).
+            active.live.request_destroy().await;
+            crate::vmm_teardown::shutdown_ch_api_cleanly(
+                &handle.api_socket,
+                crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+            )
+            .await;
             stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
         }

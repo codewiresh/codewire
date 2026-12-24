@@ -1,0 +1,394 @@
+//! Clean Cloud Hypervisor teardown sequence for `cw-metal-worker` (#8109).
+//!
+//! On Linux 6.18, killing Cloud Hypervisor with `SIGKILL` leaves its KVM VM
+//! and vCPU file descriptors to `exit_files()` -> `delayed_fput`, which drains
+//! ~77 debugfs inodes/VM single-threaded at ~14.4 VMs/s. Normal destroy and
+//! stop paths therefore request `PUT /api/v1/vm.shutdown` followed by
+//! `PUT /api/v1/vmm.shutdown`, then escalate to graceful `SIGTERM` with a
+//! bounded timeout before falling back to `SIGKILL` so KVM fds close cleanly in
+//! userspace while teardown can never hang.
+
+use std::path::Path;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+use crate::ch_api;
+use crate::error::WorkerError;
+
+/// Bounded per-call timeout for `PUT /api/v1/vm.shutdown` and
+/// `PUT /api/v1/vmm.shutdown` during teardown.
+pub(crate) const CH_SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded wait for Cloud Hypervisor to exit after API shutdown before
+/// escalating to `SIGTERM`.
+const CH_API_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Bounded wait for Cloud Hypervisor to exit after graceful `SIGTERM` before
+/// falling back to `SIGKILL`.
+const CH_SIGTERM_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded wait to reap the child after `SIGKILL`.
+const CH_SIGKILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Polling interval while waiting for a `std::process::Child` to exit.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Bounded timeouts controlling each stage of clean Cloud Hypervisor teardown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CleanTeardownTimeouts {
+    pub api_call: Duration,
+    pub api_exit_wait: Duration,
+    pub sigterm_wait: Duration,
+    pub sigkill_reap_wait: Duration,
+    pub poll_interval: Duration,
+}
+
+impl Default for CleanTeardownTimeouts {
+    fn default() -> Self {
+        Self {
+            api_call: CH_SHUTDOWN_API_TIMEOUT,
+            api_exit_wait: CH_API_EXIT_WAIT,
+            sigterm_wait: CH_SIGTERM_TIMEOUT,
+            sigkill_reap_wait: CH_SIGKILL_REAP_TIMEOUT,
+            poll_interval: POLL_INTERVAL,
+        }
+    }
+}
+
+/// Terminal outcome of [`teardown_ch_child`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TeardownOutcome {
+    /// Process had already exited or exited cleanly after `vm.shutdown` +
+    /// `vmm.shutdown`.
+    ExitedAfterApiShutdown,
+    /// Process exited cleanly after graceful `SIGTERM`.
+    ExitedAfterSigterm,
+    /// Process ignored API shutdown and `SIGTERM`; terminated with `SIGKILL`.
+    KilledWithSigkill,
+    /// Process could not be reaped within the bounded `SIGKILL` window (or
+    /// `SIGKILL` failed, e.g. `EPERM` without `CAP_KILL`).
+    TimedOutAfterSigkill,
+}
+
+/// Request a clean Cloud Hypervisor VM + VMM shutdown over its API socket:
+/// `PUT /api/v1/vm.shutdown` (closes KVM VM/vCPU fds synchronously in
+/// userspace) followed by `PUT /api/v1/vmm.shutdown` (exits the VMM process).
+///
+/// If `vm.shutdown` cannot connect or times out (socket already gone or
+/// wedged), `vmm.shutdown` is skipped so teardown does not pay two timeouts.
+pub(crate) async fn shutdown_ch_api_cleanly(api_socket: &Path, call_timeout: Duration) {
+    let vm_res = ch_api::vm_shutdown_with_timeout(api_socket, call_timeout).await;
+    if should_follow_with_vmm_shutdown(&vm_res) {
+        // Best-effort VMM exit: the process may exit before sending a reply or
+        // already be tearing down after `vm.shutdown`.
+        let _ = ch_api::vmm_shutdown_with_timeout(api_socket, call_timeout).await;
+    }
+}
+
+fn should_follow_with_vmm_shutdown(vm_shutdown_result: &Result<(), WorkerError>) -> bool {
+    match vm_shutdown_result {
+        Ok(()) => true,
+        // If Cloud Hypervisor answered with an HTTP status (e.g. 400 when the
+        // VM is already shut down), the API server is still responsive and
+        // `vmm.shutdown` will exit the VMM cleanly.
+        Err(WorkerError::Vmm(msg)) => msg.contains(" returned HTTP "),
+        Err(_) => false,
+    }
+}
+
+/// Cleanly tear down a direct Cloud Hypervisor child process:
+/// 1. `PUT /api/v1/vm.shutdown` + `PUT /api/v1/vmm.shutdown` + bounded wait.
+/// 2. Graceful `SIGTERM` + bounded wait.
+/// 3. Fallback `SIGKILL` + bounded reap (fail-closed, never hangs).
+pub(crate) async fn teardown_ch_child(
+    api_socket: &Path,
+    child: &mut Child,
+    timeouts: CleanTeardownTimeouts,
+) -> TeardownOutcome {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return TeardownOutcome::ExitedAfterApiShutdown;
+    }
+
+    shutdown_ch_api_cleanly(api_socket, timeouts.api_call).await;
+    if wait_child_exited(child, timeouts.api_exit_wait, timeouts.poll_interval).await {
+        return TeardownOutcome::ExitedAfterApiShutdown;
+    }
+
+    send_sigterm_to_pid(child.id());
+    if wait_child_exited(child, timeouts.sigterm_wait, timeouts.poll_interval).await {
+        return TeardownOutcome::ExitedAfterSigterm;
+    }
+
+    // Fallback to SIGKILL only after API shutdown and SIGTERM both timed out;
+    // never block if `kill()` fails (e.g. `EPERM` without `CAP_KILL`).
+    if child.kill().is_ok()
+        && wait_child_exited(child, timeouts.sigkill_reap_wait, timeouts.poll_interval).await
+    {
+        return TeardownOutcome::KilledWithSigkill;
+    }
+    TeardownOutcome::TimedOutAfterSigkill
+}
+
+async fn wait_child_exited(child: &mut Child, timeout: Duration, poll_interval: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let interval = poll_interval.max(Duration::from_millis(1));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                tokio::time::sleep(interval).await;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Send `SIGTERM` to a direct child PID on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_sigterm_to_pid(pid: u32) {
+    if let Ok(raw_pid) = libc::pid_t::try_from(pid)
+        && raw_pid > 0
+    {
+        // SAFETY: `raw_pid` is a strictly positive PID belonging to our direct
+        // child process; `libc::kill` is safe for any positive `pid_t`.
+        let _ = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn send_sigterm_to_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    fn fast_timeouts() -> CleanTeardownTimeouts {
+        CleanTeardownTimeouts {
+            api_call: Duration::from_millis(150),
+            api_exit_wait: Duration::from_millis(400),
+            sigterm_wait: Duration::from_millis(400),
+            sigkill_reap_wait: Duration::from_millis(400),
+            poll_interval: Duration::from_millis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn api_shutdown_calls_vm_shutdown_then_vmm_shutdown_and_exits_without_signals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind ch.sock");
+
+        // Spawn a child that waits until a marker file appears, simulating a
+        // VMM exiting cleanly upon receiving `vmm.shutdown`.
+        let exit_flag = dir.path().join("exit-now");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("while [ ! -f \"$1\" ]; do sleep 0.01; done; exit 0")
+            .arg("sh")
+            .arg(&exit_flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let flag_srv = exit_flag.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0_u8; 1024];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                seen_srv.lock().unwrap().push(first_line.clone());
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write");
+                if first_line.starts_with("PUT /api/v1/vmm.shutdown ") {
+                    std::fs::write(&flag_srv, b"1").expect("write exit flag");
+                }
+            }
+        });
+
+        let outcome = teardown_ch_child(&sock_path, &mut child, fast_timeouts()).await;
+        server.await.expect("server");
+
+        assert_eq!(outcome, TeardownOutcome::ExitedAfterApiShutdown);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("PUT /api/v1/vm.shutdown "),
+            "expected vm.shutdown first, got {requests:?}"
+        );
+        assert!(
+            requests[1].starts_with("PUT /api/v1/vmm.shutdown "),
+            "expected vmm.shutdown second, got {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_shutdown_still_calls_vmm_shutdown_when_vm_shutdown_returns_http_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind ch.sock");
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0_u8; 1024];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default().to_owned();
+                seen_srv.lock().unwrap().push(first_line);
+                if idx == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 14\r\n\r\nVM not created",
+                        )
+                        .await
+                        .expect("write 400");
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .expect("write 204");
+                }
+            }
+        });
+
+        shutdown_ch_api_cleanly(&sock_path, Duration::from_millis(500)).await;
+        server.await.expect("server");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("PUT /api/v1/vm.shutdown "));
+        assert!(requests[1].starts_with("PUT /api/v1/vmm.shutdown "));
+    }
+
+    #[tokio::test]
+    async fn teardown_escalates_to_sigterm_when_api_socket_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_sock = dir.path().join("missing-ch.sock");
+        let term_marker = dir.path().join("saw-sigterm");
+        let ready_marker = dir.path().join("ready");
+
+        // Child records receipt of SIGTERM and exits cleanly with status 0.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("trap 'echo term > \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done")
+            .arg("sh")
+            .arg(&term_marker)
+            .arg(&ready_marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+
+        for _ in 0..50 {
+            if ready_marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_marker.exists(), "child did not install TERM trap");
+
+        let outcome = teardown_ch_child(&missing_sock, &mut child, fast_timeouts()).await;
+        assert_eq!(outcome, TeardownOutcome::ExitedAfterSigterm);
+        assert!(
+            term_marker.exists(),
+            "expected graceful SIGTERM before any SIGKILL"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_bounds_hung_api_socket_and_falls_back_to_sigkill_when_sigterm_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("hung-ch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind hung socket");
+        let ready_marker = dir.path().join("ready");
+
+        // Accept and hold connections open without replying so `vm.shutdown`
+        // hits its bounded timeout; verify `vmm.shutdown` is skipped.
+        let accepts = Arc::new(Mutex::new(0usize));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                *accepts_srv.lock().unwrap() += 1;
+                held.push(stream);
+            }
+        });
+
+        // Child ignores SIGTERM so teardown must escalate to SIGKILL within
+        // the bounded timeout.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("trap '' TERM; touch \"$1\"; while :; do sleep 0.05; done")
+            .arg("sh")
+            .arg(&ready_marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+
+        for _ in 0..50 {
+            if ready_marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_marker.exists(), "child did not install TERM ignore");
+
+        let started = Instant::now();
+        let outcome = teardown_ch_child(&sock_path, &mut child, fast_timeouts()).await;
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert_eq!(outcome, TeardownOutcome::KilledWithSigkill);
+        assert_eq!(
+            *accepts.lock().unwrap(),
+            1,
+            "vmm.shutdown should be skipped after vm.shutdown times out"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "teardown must stay bounded on hung socket + TERM-ignoring child, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_returns_immediately_when_child_already_exited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_sock = dir.path().join("missing.sock");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn exited child");
+        let _ = child.wait().expect("wait");
+
+        let started = Instant::now();
+        let outcome = teardown_ch_child(&missing_sock, &mut child, fast_timeouts()).await;
+        assert_eq!(outcome, TeardownOutcome::ExitedAfterApiShutdown);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "already-exited child should return immediately"
+        );
+    }
+}

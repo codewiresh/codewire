@@ -45,4 +45,5 @@ pub mod uffd_scheduler;
 pub mod uffd_snapshot;
 pub mod uid_pool;
 pub mod vmm;
+pub(crate) mod vmm_teardown;
 pub mod warm_pool_metrics;
