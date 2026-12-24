@@ -152,6 +152,9 @@ pub struct MetalDriver {
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
+    /// Maps `environment_id` -> active `vm_id` so checkpoint-restored
+    /// incarnations (`sandbox-<env_id>-r<n>`) resolve across tunnels and ops.
+    env_vm_index: Mutex<HashMap<String, String>>,
     /// Maps `capture_name` -> endpoint index so snapshot/checkpoint/fork
     /// capture and restore operations hit the owning node in one round trip.
     capture_index: Mutex<HashMap<String, usize>>,
@@ -218,6 +221,7 @@ impl MetalDriver {
                 scheduler::DEFAULT_CAPACITY_CACHE_TTL,
             ),
             placement_index: Mutex::new(HashMap::new()),
+            env_vm_index: Mutex::new(HashMap::new()),
             capture_index: Mutex::new(HashMap::new()),
             epoch_authority,
             vip_allocator: VirtualIpAllocator::default(),
@@ -863,6 +867,7 @@ impl RuntimeClaims for MetalDriver {
 
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);
+        self.record_env_vm(&record.environment_id, &record.vm_id);
         self.prepared_restores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -950,7 +955,7 @@ impl RuntimeLifecycle for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeProbe> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         self.probe_vm_id(&vm_id).await
     }
 
@@ -961,7 +966,7 @@ impl RuntimeLifecycle for MetalDriver {
         known_member: &str,
     ) -> anyhow::Result<RuntimeProbe> {
         let vm_id = if known_member.trim().is_empty() {
-            Self::vm_id_for_env(environment_id)
+            self.resolve_vm_id_for_env(environment_id).await
         } else {
             known_member.to_owned()
         };
@@ -1010,9 +1015,13 @@ impl RuntimeLifecycle for MetalDriver {
         &self,
         _placement: &Placement,
         environment_id: &str,
-        _known_member: &str,
+        known_member: &str,
     ) -> anyhow::Result<Vec<Incarnation>> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = if known_member.trim().is_empty() {
+            self.resolve_vm_id_for_env(environment_id).await
+        } else {
+            known_member.to_owned()
+        };
         let Some((_, rec)) = self.find_vm(&vm_id).await? else {
             return Ok(Vec::new());
         };
@@ -1094,7 +1103,7 @@ impl RuntimeLifecycle for MetalDriver {
         environment_id: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let _ = self.wait_vm_ready(&vm_id, timeout).await?;
         Ok(())
     }
@@ -1155,7 +1164,7 @@ impl RuntimeLifecycle for MetalDriver {
         teardown: &RuntimeTeardown<'_>,
     ) -> anyhow::Result<()> {
         let vm_id = if teardown.known_member.is_empty() {
-            Self::vm_id_for_env(teardown.environment_id)
+            self.resolve_vm_id_for_env(teardown.environment_id).await
         } else {
             teardown.known_member.to_owned()
         };
@@ -1173,6 +1182,7 @@ impl RuntimeLifecycle for MetalDriver {
             self.remove_overlay_route_for_vm(&rec).await;
         }
         self.forget_vm_endpoint(&vm_id);
+        self.forget_env_vm(&vm_id);
         self.prepared_confidential
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1189,7 +1199,7 @@ impl RuntimeLifecycle for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<Option<Incarnation>> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         Ok(self.find_vm(&vm_id).await?.map(|(_, rec)| {
             let uid = rec.pod_uid().to_owned();
             Incarnation {
@@ -1204,7 +1214,7 @@ impl RuntimeLifecycle for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<String> {
-        Ok(Self::vm_id_for_env(environment_id))
+        Ok(self.resolve_vm_id_for_env(environment_id).await)
     }
 
     async fn member_named(
@@ -1226,7 +1236,7 @@ impl RuntimeLifecycle for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<()> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let _ = self
             .post_vm_action_with_timeout(
                 &vm_id,
@@ -1243,7 +1253,7 @@ impl RuntimeLifecycle for MetalDriver {
         environment_id: &str,
         _support_image: &str,
     ) -> anyhow::Result<()> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let _ = self
             .post_vm_action_with_timeout(
                 &vm_id,
@@ -1435,7 +1445,7 @@ impl RuntimeObservations for MetalDriver {
         placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<MemberFacts> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (_, rec) = self
             .find_vm(&vm_id)
             .await?
@@ -1502,7 +1512,7 @@ impl RuntimeObservations for MetalDriver {
         environment_id: &str,
         generation: Option<u64>,
     ) -> anyhow::Result<()> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         self.set_vm_restore_generation_http(&vm_id, generation)
             .await
     }
@@ -1924,7 +1934,7 @@ impl RuntimeAccess for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<String> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (_, rec) = self
             .find_vm(&vm_id)
             .await?
@@ -1985,7 +1995,7 @@ impl RuntimeAccess for MetalDriver {
         timeout: Duration,
         _host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<String> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let rec = self.wait_vm_ready(&vm_id, timeout).await?;
         Ok(rec.claim_uid)
     }
@@ -1996,7 +2006,7 @@ impl RuntimeAccess for MetalDriver {
         environment_id: &str,
         host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<()> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (_, rec) = self
             .find_vm(&vm_id)
             .await?
@@ -2067,7 +2077,7 @@ impl RuntimeAccess for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         self.open_vm_tunnel(&vm_id, "ssh").await
     }
 
@@ -2076,7 +2086,7 @@ impl RuntimeAccess for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         self.open_vm_tunnel(&vm_id, "daemon").await
     }
 }

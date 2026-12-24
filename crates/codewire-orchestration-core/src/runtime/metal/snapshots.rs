@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow, bail};
 use codewire_metal_worker::types::{
     CaptureClearingState, CaptureRecord, CaptureStageKind, CaptureVolumeMode, ClearCaptureRequest,
-    CreateCaptureRequest, CreateVmRequest, VmRecord,
+    CreateCaptureRequest, CreateVmRequest, VmPhase, VmRecord,
 };
 
 use super::MetalDriver;
@@ -56,6 +56,105 @@ fn capture_name_for_stage(kind: CaptureKind, capture_id: &str, stage: CaptureSta
 }
 
 impl MetalDriver {
+    pub(super) fn record_env_vm(&self, environment_id: &str, vm_id: &str) {
+        self.env_vm_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(environment_id.to_owned(), vm_id.to_owned());
+    }
+
+    pub(super) fn forget_env_vm(&self, vm_id: &str) {
+        self.env_vm_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, cached| cached != vm_id);
+    }
+
+    /// Resolve the active `vm_id` for `environment_id`.
+    ///
+    /// Most metal-v2 sandboxes run under `sandbox-<env_id>`, but an in-place
+    /// checkpoint restore swaps the environment onto a staged incarnation
+    /// (`sandbox-<env_id>-r<n>`) and deletes the old VM (#8549). This checks
+    /// the cached `env_vm_index`, then the default `sandbox-<env_id>`, and
+    /// falls back to scanning worker VM listings for a non-terminated VM with
+    /// matching `environment_id` (preferring active phases over `Stopped`).
+    pub(super) async fn resolve_vm_id_for_env(&self, environment_id: &str) -> String {
+        let cached = self
+            .env_vm_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(environment_id)
+            .cloned();
+        if let Some(vm_id) = cached {
+            if let Ok(Some((_, rec))) = self.find_vm(&vm_id).await
+                && rec.phase != VmPhase::Terminated
+            {
+                return rec.vm_id;
+            }
+            self.forget_env_vm(&vm_id);
+        }
+
+        let default_vm_id = Self::vm_id_for_env(environment_id);
+        let mut stopped_default: Option<String> = None;
+        if let Ok(Some((_, rec))) = self.find_vm(&default_vm_id).await
+            && rec.phase != VmPhase::Terminated
+        {
+            if rec.phase != VmPhase::Stopped {
+                self.record_env_vm(environment_id, &rec.vm_id);
+                return rec.vm_id;
+            }
+            stopped_default = Some(rec.vm_id);
+        }
+
+        // Scan workers for a restored incarnation (`sandbox-<env_id>-r<n>`).
+        let mut best: Option<(usize, VmRecord)> = None;
+        for (idx, ep) in self.config.endpoints.iter().enumerate() {
+            let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
+            let Ok(resp) = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.config.auth_token)
+                .send()
+                .await
+            else {
+                continue;
+            };
+            let Ok(resp) = resp.error_for_status() else {
+                continue;
+            };
+            let Ok(records) = resp.json::<Vec<VmRecord>>().await else {
+                continue;
+            };
+            for rec in records {
+                if rec.environment_id != environment_id || rec.phase == VmPhase::Terminated {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((_, cur)) => {
+                        let rec_active = rec.phase != VmPhase::Stopped;
+                        let cur_active = cur.phase != VmPhase::Stopped;
+                        (rec_active, rec.operation_generation, rec.vm_id.as_str())
+                            > (cur_active, cur.operation_generation, cur.vm_id.as_str())
+                    }
+                };
+                if replace {
+                    best = Some((idx, rec));
+                }
+            }
+        }
+        if let Some((idx, rec)) = best {
+            self.record_vm_endpoint(&rec.vm_id, idx);
+            self.record_env_vm(environment_id, &rec.vm_id);
+            return rec.vm_id;
+        }
+        if let Some(vm_id) = stopped_default {
+            self.record_env_vm(environment_id, &vm_id);
+            return vm_id;
+        }
+        default_vm_id
+    }
+
     pub(super) fn record_capture_endpoint(&self, capture_name: &str, idx: usize) {
         self.capture_index
             .lock()
@@ -789,5 +888,97 @@ mod tests {
             )
             .await
             .expect("delete checkpoint");
+    }
+
+    #[tokio::test]
+    async fn metal_driver_resolves_checkpoint_restored_incarnation_across_fresh_driver() {
+        let (_dir, base_url) = spawn_worker_with_clearer("resolve-token").await;
+        let driver_a = make_driver(base_url.clone(), "resolve-token");
+        let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+
+        let src_claim = driver_a
+            .claim_with_details(&placement, &claim_opts("env-ckpt-res", None))
+            .await
+            .expect("create source VM");
+        let vol = driver_a
+            .volume(
+                &placement,
+                &VolumeRef {
+                    claim_name: src_claim.claim.name.clone(),
+                    claim_uid: src_claim.claim.uid.clone(),
+                    recorded_pvc_name: None,
+                    recorded_pvc_uid: None,
+                },
+            )
+            .await
+            .expect("volume lookup");
+        driver_a
+            .keep_direct_volume_for(&placement, CaptureKind::Checkpoint, "ckpt-res", &vol, "")
+            .await
+            .expect("direct keep checkpoint");
+
+        let staged_opts = claim_opts("env-ckpt-res", Some("sandbox-env-ckpt-res-r1"));
+        let staged_intent =
+            restore_intent("env-ckpt-res", "ckpt-res", CaptureKind::Checkpoint, Some(4));
+        driver_a
+            .prepare_cold_claim(&placement, &staged_intent, &staged_opts, None)
+            .await
+            .expect("prepare checkpoint restore");
+        driver_a
+            .claim_with_details(&placement, &staged_opts)
+            .await
+            .expect("claim checkpoint restore");
+        driver_a
+            .wait_claim_ready(
+                &placement,
+                "env-ckpt-res",
+                "sandbox-env-ckpt-res-r1",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("staged incarnation ready");
+        driver_a
+            .delete_incarnation(
+                &placement,
+                &src_claim.claim.name,
+                &src_claim.claim.name,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("delete old incarnation");
+
+        // Fresh MetalDriver with empty in-memory caches (simulating another
+        // orchestration replica) must still resolve all environment_id-keyed
+        // operations to `sandbox-env-ckpt-res-r1`.
+        let driver_b = make_driver(base_url, "resolve-token");
+        assert_eq!(
+            driver_b
+                .member_name(&placement, "env-ckpt-res")
+                .await
+                .expect("member_name"),
+            "sandbox-env-ckpt-res-r1"
+        );
+        let member = driver_b
+            .current_member(&placement, "env-ckpt-res")
+            .await
+            .expect("current_member")
+            .expect("member present");
+        assert_eq!(member.name, "sandbox-env-ckpt-res-r1");
+        let probe = driver_b
+            .probe(&placement, "env-ckpt-res")
+            .await
+            .expect("probe");
+        assert!(probe.claim_exists);
+        assert!(probe.claim_ready);
+        let addr = driver_b
+            .member_address(&placement, "env-ckpt-res")
+            .await
+            .expect("member_address");
+        assert!(!addr.is_empty());
+        driver_b
+            .scale_down_current(&placement, "env-ckpt-res")
+            .await
+            .expect("scale_down_current on restored incarnation");
     }
 }

@@ -293,6 +293,20 @@ async fn check_source_interception(pool: &PgPool, environment_id: &str) -> AppRe
     ))
 }
 
+pub(crate) fn check_checkpoint_storage_configured(
+    volume_snapshot_class: &str,
+    runtime_profile: &str,
+) -> AppResult<()> {
+    if volume_snapshot_class.is_empty() && runtime_profile != RUNTIME_PROFILE_METAL_V2 {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoints_unavailable",
+            "this deployment does not offer hosted checkpoints",
+        ));
+    }
+    Ok(())
+}
+
 #[tracing::instrument(
     level = "debug",
     name = "create_checkpoint",
@@ -317,13 +331,11 @@ pub async fn create_checkpoint_core(
     )
     .await?;
     require_environment_creator(&state.pool, &user.user_id, org_id, environment_id).await?;
-    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "checkpoints_unavailable",
-            "this deployment does not offer hosted checkpoints",
-        ));
-    }
+    let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
+    check_checkpoint_storage_configured(
+        &state.sandbox_cfg.volume_snapshot_class,
+        &env.runtime_profile,
+    )?;
     if !valid_snapshot_name(name) {
         return Err(coded(
             StatusCode::BAD_REQUEST,
@@ -340,7 +352,6 @@ pub async fn create_checkpoint_core(
         "checkpoint creates",
     )
     .await?;
-    let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
     check_checkpoint_source(&env)?;
     check_source_interception(&state.pool, environment_id).await?;
 
@@ -917,13 +928,11 @@ pub async fn restore_checkpoint_core(
     )
     .await?;
     require_environment_creator(&state.pool, &user.user_id, org_id, environment_id).await?;
-    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "checkpoints_unavailable",
-            "this deployment does not offer hosted checkpoints",
-        ));
-    }
+    let env = fetch_env_summary(&state.pool, org_id, environment_id).await?;
+    check_checkpoint_storage_configured(
+        &state.sandbox_cfg.volume_snapshot_class,
+        &env.runtime_profile,
+    )?;
     take_user_rate_limit(
         &state.pool,
         &rate_limit::ENVIRONMENT_RESTORE,
@@ -1017,3 +1026,6 @@ pub async fn get_checkpoint_restore_operation_core(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests;

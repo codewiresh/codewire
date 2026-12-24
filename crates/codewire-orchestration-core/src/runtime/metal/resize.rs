@@ -127,7 +127,7 @@ impl MetalDriver {
         &self,
         environment_id: &str,
     ) -> anyhow::Result<ResizeState> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (_, rec) = self
             .find_vm(&vm_id)
             .await?
@@ -145,7 +145,7 @@ impl MetalDriver {
         let vcpus = millicores_to_vcpus(cpu_millicores)?;
         let memory_mib = memory_mb_to_mib(memory_mb)?;
         let disk_gib = disk_gb_to_gib(disk_gb)?;
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (idx, _) = self
             .find_vm(&vm_id)
             .await?
@@ -190,7 +190,7 @@ impl MetalDriver {
         );
         let vcpus = millicores_to_vcpus(cpu_millicores)?;
         let memory_mib = memory_mb_to_mib(memory_mb)?;
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let (idx, _) = self
             .find_vm(&vm_id)
             .await?
@@ -240,7 +240,7 @@ impl MetalDriver {
         requested: (i32, i32),
         timeout: Duration,
     ) -> FailedLiveResize {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let rec = match self.find_vm(&vm_id).await {
             Ok(Some((_, rec))) => rec,
             Ok(None) => {
@@ -420,7 +420,7 @@ impl MetalDriver {
         anyhow::ensure!(!member.uid.trim().is_empty(), "member UID is required");
 
         let vm_id = if member.name.trim().is_empty() {
-            Self::vm_id_for_env(environment_id)
+            self.resolve_vm_id_for_env(environment_id).await
         } else {
             member.name.clone()
         };

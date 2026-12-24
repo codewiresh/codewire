@@ -358,7 +358,7 @@ async fn create_vm(
     Json(req): Json<CreateVmRequest>,
 ) -> Result<(StatusCode, Json<VmRecord>), WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    let record = state.manager.create_vm(req).await?;
+    let record = state.manager.create_vm_for_http(req).await?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 

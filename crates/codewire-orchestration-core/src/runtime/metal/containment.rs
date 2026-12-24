@@ -17,7 +17,7 @@ impl MetalDriver {
         &self,
         environment_id: &str,
     ) -> anyhow::Result<VmTelemetrySnapshot> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let Some((idx, _)) = self.find_vm(&vm_id).await? else {
             bail!("metal-v2 VM {vm_id} not found on any configured worker");
         };
@@ -90,7 +90,7 @@ impl MetalDriver {
         environment_id: &str,
         req: ThrottleVmRequest,
     ) -> anyhow::Result<ThrottleVmResponse> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let Some((idx, _)) = self.find_vm(&vm_id).await? else {
             bail!("metal-v2 VM {vm_id} not found on any configured worker");
         };
@@ -119,7 +119,7 @@ impl MetalDriver {
         environment_id: &str,
         req: QuarantineVmRequest,
     ) -> anyhow::Result<QuarantineVmResponse> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let Some((idx, _)) = self.find_vm(&vm_id).await? else {
             bail!("metal-v2 VM {vm_id} not found on any configured worker");
         };
@@ -147,7 +147,7 @@ impl MetalDriver {
         environment_id: &str,
         req: UnquarantineVmRequest,
     ) -> anyhow::Result<QuarantineVmResponse> {
-        let vm_id = Self::vm_id_for_env(environment_id);
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let Some((idx, _)) = self.find_vm(&vm_id).await? else {
             bail!("metal-v2 VM {vm_id} not found on any configured worker");
         };

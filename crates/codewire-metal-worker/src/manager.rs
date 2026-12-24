@@ -155,22 +155,22 @@ pub(crate) enum ShardSlot {
 /// UFFD session, eBPF TAP attachment) is deterministically released on BOTH
 /// explicit `Err(...)` returns AND async future cancellation (e.g., when an
 /// HTTP client disconnects or times out mid-`vmm.launch().await`).
-struct ProvisioningGuard<'a> {
-    manager: &'a MetalVmManager,
-    vm_id: String,
-    slot_reserved: bool,
-    capacity_reserved: Option<crate::types::VmResources>,
-    uid_slot: Option<UidSlot>,
-    vm_state_dir: Option<PathBuf>,
-    credentials: Option<ScopedVmCredentials>,
-    cgroup: Option<CgroupHandle>,
-    netns: Option<NetnsHandle>,
-    uffd_session: Option<Arc<ActiveUffdSession>>,
-    tap_attached: bool,
+pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
+    pub(crate) manager: M,
+    pub(crate) vm_id: String,
+    pub(crate) slot_reserved: bool,
+    pub(crate) capacity_reserved: Option<crate::types::VmResources>,
+    pub(crate) uid_slot: Option<UidSlot>,
+    pub(crate) vm_state_dir: Option<PathBuf>,
+    pub(crate) credentials: Option<ScopedVmCredentials>,
+    pub(crate) cgroup: Option<CgroupHandle>,
+    pub(crate) netns: Option<NetnsHandle>,
+    pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
+    pub(crate) tap_attached: bool,
 }
 
-impl<'a> ProvisioningGuard<'a> {
-    fn new(manager: &'a MetalVmManager, vm_id: String) -> Self {
+impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
+    pub(crate) fn new(manager: M, vm_id: String) -> Self {
         Self {
             manager,
             vm_id,
@@ -186,7 +186,7 @@ impl<'a> ProvisioningGuard<'a> {
         }
     }
 
-    fn defuse(mut self) {
+    pub(crate) fn defuse(mut self) {
         self.slot_reserved = false;
         self.capacity_reserved = None;
         self.uid_slot = None;
@@ -199,19 +199,20 @@ impl<'a> ProvisioningGuard<'a> {
     }
 }
 
-impl Drop for ProvisioningGuard<'_> {
+impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
+        let manager = self.manager.borrow();
         if self.tap_attached {
-            self.manager.tap_ebpf.detach_vm(&self.vm_id);
+            manager.tap_ebpf.detach_vm(&self.vm_id);
         }
         if let Some(session) = self.uffd_session.take() {
             session.cancel_and_abort();
         }
         if let Some(netns) = self.netns.take() {
-            let _ = self.manager.netns.destroy(&netns);
+            let _ = manager.netns.destroy(&netns);
         }
         if let Some(cgroup) = self.cgroup.take() {
-            let _ = self.manager.cgroups.destroy(&cgroup);
+            let _ = manager.cgroups.destroy(&cgroup);
         }
         if let Some(credentials) = self.credentials.take() {
             credentials.wipe();
@@ -220,16 +221,31 @@ impl Drop for ProvisioningGuard<'_> {
             let _ = fs::remove_dir_all(&vm_state_dir);
         }
         if self.slot_reserved {
-            self.manager.release_provisioning_slot(&self.vm_id);
+            manager.release_provisioning_slot(&self.vm_id);
         }
         if let Some(uid_slot) = self.uid_slot.take() {
-            self.manager.uid_pool.release(uid_slot);
+            manager.uid_pool.release(uid_slot);
         }
         if let Some(resources) = self.capacity_reserved.take() {
-            self.manager
-                .release_capacity(resources.vcpus, resources.memory_mib);
+            manager.release_capacity(resources.vcpus, resources.memory_mib);
         }
     }
+}
+
+/// Provisioned VM state ready for `vmm.launch()` (either synchronously in
+/// `create_vm` or asynchronously for live-checkpoint/fork restores that wait
+/// for guest `BindWorkspace` + `rebind-ok`).
+pub(crate) struct PreparedVmLaunch {
+    pub(crate) record: VmRecord,
+    pub(crate) launch_spec: VmmLaunchSpec,
+    pub(crate) uid_slot: UidSlot,
+    pub(crate) cgroup: CgroupHandle,
+    pub(crate) netns: NetnsHandle,
+    pub(crate) credentials: ScopedVmCredentials,
+    pub(crate) vm_state_dir: PathBuf,
+    pub(crate) launch_mode: LaunchMode,
+    pub(crate) dedicated_cpu: bool,
+    pub(crate) confidential: Option<ConfidentialVmmSpec>,
 }
 
 /// High-concurrency sharded VM manager for a single bare-metal Talos node.
@@ -741,6 +757,20 @@ impl MetalVmManager {
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmRecord, WorkerError> {
+        let (prepared, guard) =
+            self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(self, vm_id))?;
+        self.finish_prepared_vm_launch(prepared, guard).await
+    }
+
+    pub(crate) fn prepare_create_vm<M, F>(
+        &self,
+        req: CreateVmRequest,
+        make_guard: F,
+    ) -> Result<(PreparedVmLaunch, ProvisioningGuard<M>), WorkerError>
+    where
+        M: std::borrow::Borrow<MetalVmManager>,
+        F: FnOnce(String) -> ProvisioningGuard<M>,
+    {
         validate_vm_id(&req.vm_id).map_err(WorkerError::InvalidRequest)?;
         req.resources
             .validate()
@@ -801,7 +831,7 @@ impl MetalVmManager {
             shard.insert(req.vm_id.clone(), ShardSlot::Provisioning);
         }
 
-        let mut guard = ProvisioningGuard::new(self, req.vm_id.clone());
+        let mut guard = make_guard(req.vm_id.clone());
 
         self.reserve_capacity(req.resources.vcpus, req.resources.memory_mib)?;
         guard.capacity_reserved = Some(req.resources);
@@ -809,7 +839,7 @@ impl MetalVmManager {
         let uid_slot = self.uid_pool.allocate()?;
         guard.uid_slot = Some(uid_slot);
 
-        self.provision_vm(req, uid_slot, guard).await
+        self.provision_vm(req, uid_slot, guard)
     }
 
     fn release_provisioning_slot(&self, vm_id: &str) {
@@ -825,12 +855,12 @@ impl MetalVmManager {
         }
     }
 
-    async fn provision_vm(
+    fn provision_vm<M: std::borrow::Borrow<MetalVmManager>>(
         &self,
         req: CreateVmRequest,
         uid_slot: UidSlot,
-        mut guard: ProvisioningGuard<'_>,
-    ) -> Result<VmRecord, WorkerError> {
+        mut guard: ProvisioningGuard<M>,
+    ) -> Result<(PreparedVmLaunch, ProvisioningGuard<M>), WorkerError> {
         let resources = req.resources;
         let vm_state_dir = self.config.state_root.join("vms").join(&req.vm_id);
         fs::create_dir_all(&vm_state_dir)
@@ -1068,7 +1098,7 @@ impl MetalVmManager {
             netns.ssh_addr.clone()
         };
 
-        let mut record = VmRecord {
+        let record = VmRecord {
             vm_id: req.vm_id.clone(),
             environment_id: req.environment_id,
             organization_id: req.organization_id,
@@ -1098,7 +1128,7 @@ impl MetalVmManager {
             stopped_at: None,
             inline_bound: false,
             host_public_key_openssh: None,
-            restore_generation: None,
+            restore_generation,
             confidential: confidential_vmm.is_some(),
             desired_resources: None,
         };
@@ -1117,100 +1147,21 @@ impl MetalVmManager {
             );
         }
 
-        let shard_for_cb = Arc::clone(self.shard_for(&req.vm_id));
-        let vm_id_for_cb = req.vm_id.clone();
-        let on_claim_uid_selected: crate::vmm::ClaimUidSelectedCallback =
-            Arc::new(move |selected_uid: &str| {
-                let mut shard = shard_for_cb.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(ShardSlot::Launching(vm)) = shard.get_mut(&vm_id_for_cb) {
-                    vm.record.claim_uid = selected_uid.to_owned();
-                }
-            });
-        let (
-            crate::vmm::VmmLaunchOutcome {
-                handle: vmm_handle,
-                claim_uid_override,
-                tokens_ack,
+        Ok((
+            PreparedVmLaunch {
+                record,
+                launch_spec,
+                uid_slot,
+                cgroup,
+                netns,
+                credentials,
+                vm_state_dir,
+                launch_mode: req.launch_mode,
+                dedicated_cpu: req.dedicated_cpu,
+                confidential: confidential_vmm,
             },
-            uffd_session,
-        ) = self
-            .launch_vm_with_uffd_overlap(
-                &record.organization_id,
-                &launch_spec,
-                Some(on_claim_uid_selected),
-            )
-            .await?;
-        guard.uffd_session = uffd_session.clone();
-        if let Some(selected_uid) = claim_uid_override {
-            record.claim_uid = selected_uid;
-            let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
-        }
-        record.inline_bound = tokens_ack.inline_bound;
-        record.host_public_key_openssh = tokens_ack.host_public_key_openssh;
-
-        #[cfg(target_os = "linux")]
-        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
-            let expected_uid = self
-                .vmm
-                .vsock_socket(&req.vm_id)
-                .map_or(uid_slot.uid, |(_, _, uid)| uid);
-            if let Err(err) = crate::fs_guard::verify_pid_uid(vmm_handle.pid, expected_uid) {
-                let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-                return Err(err);
-            }
-        }
-
-        if let Some(supervisor_pid) = self.vmm.supervisor_pid(&req.vm_id)
-            && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
-        {
-            let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-            return Err(err);
-        }
-        for aux_pid in self.vmm.auxiliary_supervisor_pids(&req.vm_id) {
-            if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
-                let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-                return Err(err);
-            }
-        }
-
-        if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
-            let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
-            return Err(err);
-        }
-
-        record.phase = VmPhase::Running;
-
-        let baseline_cpu_quota_us = cgroup.cpu_quota_us;
-        let managed = ManagedVm {
-            record: record.clone(),
-            uid_slot,
-            cgroup,
-            baseline_cpu_quota_us,
-            throttled_cpu_percent: None,
-            quarantined: false,
-            netns,
-            vmm: Some(vmm_handle),
-            credentials,
-            vm_state_dir,
-            launch_mode: req.launch_mode,
-            pending_migration: None,
-            uffd_session,
-            restore_generation: None,
-            stopping: false,
-            replacing: false,
-            dedicated_cpu: req.dedicated_cpu,
-            confidential: confidential_vmm,
-        };
-
-        {
-            let mut shard = self
-                .shard_for(&req.vm_id)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            shard.insert(req.vm_id, ShardSlot::Ready(Box::new(managed)));
-        }
-        guard.defuse();
-        Ok(record)
+            guard,
+        ))
     }
 
     pub fn get_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {

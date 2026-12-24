@@ -25,10 +25,10 @@ use uuid::Uuid;
 
 use crate::credentials::chown_if_root;
 use crate::error::WorkerError;
-use crate::manager::{MetalVmManager, ShardSlot};
+use crate::manager::{ManagedVm, MetalVmManager, PreparedVmLaunch, ProvisioningGuard, ShardSlot};
 use crate::types::{
     CaptureClearingState, CaptureRecord, CaptureStageKind, CaptureVolumeMode, ClearCaptureRequest,
-    CreateCaptureRequest, VmPhase, validate_vm_id,
+    CreateCaptureRequest, CreateVmRequest, LaunchMode, VmPhase, VmRecord, validate_vm_id,
 };
 use crate::uffd_snapshot::{
     MEMORY_RANGES_FILENAME, index_sparse_memory_file, write_sealed_manifest,
@@ -754,6 +754,176 @@ impl MetalVmManager {
 
         Ok(())
     }
+
+    /// HTTP entrypoint for `POST /v1/vms`.
+    ///
+    /// Live-checkpoint and live-fork restores (`LaunchMode::CaptureRestore`
+    /// with `restore_generation: Some(_)`) return immediately in
+    /// `VmPhase::Creating` and run `vmm.launch()` in the background so
+    /// orchestration's `wait_with_early_bind` can insert
+    /// `sandbox_workspace_bindings` before the restored guest's
+    /// `BindWorkspace` + `rebind-ok` handshake completes (#8549). All other
+    /// launches remain synchronous.
+    pub async fn create_vm_for_http(
+        self: &Arc<Self>,
+        req: CreateVmRequest,
+    ) -> Result<VmRecord, WorkerError> {
+        let async_live_restore = matches!(
+            req.launch_mode,
+            LaunchMode::CaptureRestore {
+                restore_generation: Some(_),
+                ..
+            }
+        );
+        if !async_live_restore {
+            return self.create_vm(req).await;
+        }
+        let manager = Arc::clone(self);
+        let (prepared, guard) =
+            self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(manager, vm_id))?;
+        let initial_record = prepared.record.clone();
+        let vm_id = initial_record.vm_id.clone();
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = mgr.finish_prepared_vm_launch(prepared, guard).await {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %err,
+                    "async live-restore VM launch failed; resources rolled back"
+                );
+            }
+        });
+        Ok(initial_record)
+    }
+
+    /// Finish launching a provisioned VM, attach it to its cgroup, and promote
+    /// `ShardSlot::Launching` to `ShardSlot::Ready`. On any error, `guard`
+    /// rolls back every reserved resource automatically.
+    pub(crate) async fn finish_prepared_vm_launch<M: std::borrow::Borrow<MetalVmManager>>(
+        &self,
+        prepared: PreparedVmLaunch,
+        mut guard: ProvisioningGuard<M>,
+    ) -> Result<VmRecord, WorkerError> {
+        let PreparedVmLaunch {
+            mut record,
+            launch_spec,
+            uid_slot,
+            cgroup,
+            netns,
+            credentials,
+            vm_state_dir,
+            launch_mode,
+            dedicated_cpu,
+            confidential,
+        } = prepared;
+        let vm_id = record.vm_id.clone();
+        let is_capture_restore = matches!(launch_mode, LaunchMode::CaptureRestore { .. });
+
+        let shard_for_cb = Arc::clone(self.shard_for(&vm_id));
+        let vm_id_for_cb = vm_id.clone();
+        let on_claim_uid_selected: crate::vmm::ClaimUidSelectedCallback =
+            Arc::new(move |selected_uid: &str| {
+                let mut shard = shard_for_cb.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(ShardSlot::Launching(vm)) = shard.get_mut(&vm_id_for_cb) {
+                    vm.record.claim_uid = selected_uid.to_owned();
+                }
+            });
+        let (
+            crate::vmm::VmmLaunchOutcome {
+                handle: vmm_handle,
+                claim_uid_override,
+                tokens_ack,
+            },
+            uffd_session,
+        ) = match self
+            .launch_vm_with_uffd_overlap(
+                &record.organization_id,
+                &launch_spec,
+                Some(on_claim_uid_selected),
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                if is_capture_restore {
+                    self.vmm.cleanup_restored_volume_root(&vm_id);
+                }
+                return Err(err);
+            }
+        };
+        guard.uffd_session = uffd_session.clone();
+        if let Some(selected_uid) = claim_uid_override {
+            record.claim_uid = selected_uid;
+            let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
+        }
+        record.inline_bound = tokens_ack.inline_bound;
+        record.host_public_key_openssh = tokens_ack.host_public_key_openssh;
+
+        #[cfg(target_os = "linux")]
+        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
+            let expected_uid = self
+                .vmm
+                .vsock_socket(&vm_id)
+                .map_or(uid_slot.uid, |(_, _, uid)| uid);
+            if let Err(err) = crate::fs_guard::verify_pid_uid(vmm_handle.pid, expected_uid) {
+                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                return Err(err);
+            }
+        }
+
+        if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
+            && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
+        {
+            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+            return Err(err);
+        }
+        for aux_pid in self.vmm.auxiliary_supervisor_pids(&vm_id) {
+            if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
+                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
+            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+            return Err(err);
+        }
+
+        record.phase = VmPhase::Running;
+        record.restore_generation = None;
+
+        let baseline_cpu_quota_us = cgroup.cpu_quota_us;
+        let managed = ManagedVm {
+            record: record.clone(),
+            uid_slot,
+            cgroup,
+            baseline_cpu_quota_us,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            netns,
+            vmm: Some(vmm_handle),
+            credentials,
+            vm_state_dir,
+            launch_mode,
+            pending_migration: None,
+            uffd_session,
+            restore_generation: None,
+            stopping: false,
+            replacing: false,
+            dedicated_cpu,
+            confidential,
+        };
+
+        {
+            let mut shard = self
+                .shard_for(&vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            shard.insert(vm_id, ShardSlot::Ready(Box::new(managed)));
+        }
+        guard.defuse();
+        Ok(record)
+    }
 }
 
 async fn run_clearing_job(
@@ -1253,6 +1423,202 @@ mod tests {
                 .unwrap()
                 .get("sandbox-live-r2"),
             Some(&Some(7))
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vm_for_http_async_live_restore_returns_creating_and_transitions_to_running() {
+        use tokio::sync::Notify;
+
+        struct BlockingRestoreVmm {
+            inner: CaptureTestVmm,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::vmm::VmmBackend for BlockingRestoreVmm {
+            async fn launch(
+                &self,
+                spec: &crate::vmm::VmmLaunchSpec,
+            ) -> Result<crate::vmm::VmmHandle, WorkerError> {
+                if spec.restore_generation.is_some() {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.launch(spec).await
+            }
+
+            async fn stop(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+            ) -> Result<(), WorkerError> {
+                self.inner.stop(vm_id, handle).await
+            }
+
+            async fn destroy(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+            ) -> Result<(), WorkerError> {
+                self.inner.destroy(vm_id, handle).await
+            }
+
+            async fn pause(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+            ) -> Result<(), WorkerError> {
+                self.inner.pause(vm_id, handle).await
+            }
+
+            async fn resume(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+            ) -> Result<(), WorkerError> {
+                self.inner.resume(vm_id, handle).await
+            }
+
+            async fn snapshot(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+                destination_dir: &Path,
+            ) -> Result<(), WorkerError> {
+                self.inner.snapshot(vm_id, handle, destination_dir).await
+            }
+
+            async fn receive_migration(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+                receiver_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                self.inner
+                    .receive_migration(vm_id, handle, receiver_url)
+                    .await
+            }
+
+            async fn send_migration(
+                &self,
+                vm_id: &str,
+                handle: &crate::vmm::VmmHandle,
+                destination_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                self.inner
+                    .send_migration(vm_id, handle, destination_url)
+                    .await
+            }
+
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                self.inner.verify_pagemap()
+            }
+
+            fn requires_existing_artifact_paths(&self) -> bool {
+                self.inner.requires_existing_artifact_paths()
+            }
+
+            fn vm_volume_root(&self, vm_id: &str) -> Option<PathBuf> {
+                self.inner.vm_volume_root(vm_id)
+            }
+
+            fn prepare_restored_volume_root(
+                &self,
+                vm_id: &str,
+                uid_slot: &crate::uid_pool::UidSlot,
+            ) -> Result<Option<PathBuf>, WorkerError> {
+                self.inner.prepare_restored_volume_root(vm_id, uid_slot)
+            }
+
+            fn cleanup_restored_volume_root(&self, vm_id: &str) {
+                self.inner.cleanup_restored_volume_root(vm_id);
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let vmm = Arc::new(BlockingRestoreVmm {
+            inner: CaptureTestVmm::new(dir.path().join("volumes")),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let cfg = crate::manager::WorkerConfig {
+            node_name: "metal-async-restore".into(),
+            state_root: dir.path().join("state"),
+            kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 32,
+            total_memory_mib: 65_536,
+            max_vms: 64,
+            uid_base: crate::uid_pool::DEFAULT_UID_BASE,
+        };
+        let mgr = Arc::new(
+            MetalVmManager::new(
+                cfg,
+                Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+                Arc::new(crate::netns::InMemoryNetnsManager::default()),
+                vmm,
+            )
+            .unwrap(),
+        );
+
+        mgr.create_vm(sample_create(
+            "sandbox-src-async",
+            "org-a",
+            LaunchMode::ColdBoot,
+        ))
+        .await
+        .unwrap();
+        mgr.create_capture(CreateCaptureRequest {
+            source_vm_id: "sandbox-src-async".into(),
+            capture_name: "cw-ckpt-async1".into(),
+            organization_id: "org-a".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVmLiveCheckpoint,
+        })
+        .await
+        .unwrap();
+
+        let initial = mgr
+            .create_vm_for_http(sample_create(
+                "sandbox-src-async-r1",
+                "org-a",
+                LaunchMode::CaptureRestore {
+                    capture_name: "cw-ckpt-async1".into(),
+                    restore_generation: Some(9),
+                },
+            ))
+            .await
+            .expect("async live restore must return immediately without blocking on rebind");
+        assert_eq!(initial.phase, VmPhase::Creating);
+        assert_eq!(initial.restore_generation, Some(9));
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("background live-restore launch must start");
+
+        let mid = mgr.get_vm("sandbox-src-async-r1").unwrap();
+        assert_eq!(mid.phase, VmPhase::Creating);
+        assert_eq!(mid.restore_generation, Some(9));
+
+        release.notify_one();
+
+        let mut became_running = false;
+        for _ in 0..100 {
+            let cur = mgr.get_vm("sandbox-src-async-r1").unwrap();
+            if cur.phase == VmPhase::Running {
+                assert_eq!(cur.restore_generation, None);
+                became_running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            became_running,
+            "async live-restore VM must converge to Running"
         );
     }
 }

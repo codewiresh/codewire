@@ -27,7 +27,8 @@ use super::create::{
 };
 use super::environments::{
     ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, EnvironmentVisibility, admission_quota, coded,
-    coded_owned, require_environment_access, require_org_member, scan_environment,
+    coded_owned, fetch_env_summary, require_environment_access, require_org_member,
+    scan_environment,
 };
 use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in};
 use crate::runtime::RuntimeBackend;
@@ -369,8 +370,8 @@ async fn insert_fork_target_in(
                 labels, visibility, region, cell_id, dedicated_cpu)
             VALUES ($1, $2, NULL, 'sandbox', $3, $4, $5, $6, 'standard', $7,
                 CASE WHEN $8::int IS NOT NULL THEN NOW() + make_interval(secs => $8::int) END,
-                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16, $17,
-                $18, $19, $20)
+                $9, NULL, 'kubernetes', NULL, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                $19, $20, $21)
             RETURNING id"#,
     )
     .bind(p.org_id)
@@ -385,6 +386,7 @@ async fn insert_fork_target_in(
     .bind(p.input.request_id.as_deref())
     .bind(p.idle_stop_seconds)
     .bind(p.source.systemd_workspace)
+    .bind(&p.source.runtime_profile)
     .bind(&p.source.storage_layout)
     .bind(p.idle_suspend_seconds)
     .bind(p.idle_hibernate_seconds)
@@ -554,7 +556,7 @@ pub(crate) async fn admit_fork_environment(
         runtime_profile: None,
         import_spec: None,
     };
-    timeouts::validate(&synthetic_create_body, RUNTIME_PROFILE_STANDARD)?;
+    timeouts::validate(&synthetic_create_body, &source.runtime_profile)?;
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) = timeouts::resolve(
         &synthetic_create_body,
         SnapshotTimeouts {
@@ -562,7 +564,7 @@ pub(crate) async fn admit_fork_environment(
             idle_suspend_seconds: Some(source.idle_suspend_seconds),
             idle_hibernate_seconds: Some(source.idle_hibernate_seconds),
         },
-        RUNTIME_PROFILE_STANDARD,
+        &source.runtime_profile,
     )?;
 
     let requested_name = input
@@ -602,6 +604,39 @@ pub(crate) async fn admit_fork_environment(
 
     tx.commit().await?;
     Ok((environment, fork_capture_id, source.name))
+}
+
+pub(crate) fn check_fork_runtime_configured(
+    volume_snapshot_class: &str,
+    runtime_profile: &str,
+    runtime: Option<&dyn crate::runtime::RuntimeDriver>,
+    org_id: &str,
+) -> AppResult<()> {
+    if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        let Some(runtime) = runtime.filter(|r| r.has_metal_driver()) else {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                "metal_v2_not_configured",
+                "metal-v2 runtime is not configured on this deployment",
+            ));
+        };
+        if !runtime.metal_v2_allowed_for_org(org_id) {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                "metal_v2_not_enabled",
+                "metal-v2 runtime is not enabled for this organization",
+            ));
+        }
+        return Ok(());
+    }
+    if volume_snapshot_class.is_empty() {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "forks_unavailable",
+            "this deployment does not offer hosted live forks",
+        ));
+    }
+    Ok(())
 }
 
 #[tracing::instrument(
@@ -644,13 +679,6 @@ pub async fn fork_environment_core(
             "source_environment_id is required",
         ));
     }
-    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
-        return Err(coded(
-            StatusCode::BAD_REQUEST,
-            "forks_unavailable",
-            "this deployment does not offer hosted live forks",
-        ));
-    }
     if input.network_policy.is_some() {
         state.network_policy_flags.require()?;
     }
@@ -679,6 +707,13 @@ pub async fn fork_environment_core(
         "only the environment's creator can fork it",
     )
     .await?;
+    let source_env = fetch_env_summary(&state.pool, org_id, &input.source_environment_id).await?;
+    check_fork_runtime_configured(
+        &state.sandbox_cfg.volume_snapshot_class,
+        &source_env.runtime_profile,
+        state.runtime.as_deref(),
+        org_id,
+    )?;
     take_create_limits(&state.pool, &user.user_id, org_id).await?;
 
     let dispatch_ambiguous = AtomicBool::new(false);
@@ -728,3 +763,6 @@ pub async fn fork_environment_core(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests;
