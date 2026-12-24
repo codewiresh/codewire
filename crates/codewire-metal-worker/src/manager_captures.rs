@@ -812,6 +812,15 @@ impl MetalVmManager {
         if tokens_ack.inline_bound {
             record.defaults_generation = tokens_ack.defaults_generation;
             record.daemon_ready = tokens_ack.daemon_ready;
+        } else if launch_spec.inline_binding.is_some() {
+            let reason = crate::manager::InlineBindingFallbackReason::GuestAckFalse;
+            self.inline_binding_metrics.record_fallback(reason);
+            tracing::warn!(
+                vm_id = %vm_id,
+                environment_id = %record.environment_id,
+                reason = reason.as_str(),
+                "guest declined verified inline workspace binding; falling back to BindWorkspace"
+            );
         }
 
         #[cfg(target_os = "linux")]

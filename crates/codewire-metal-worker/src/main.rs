@@ -414,6 +414,9 @@ async fn async_main() -> anyhow::Result<()> {
         |s| Ok(s.to_owned()),
     )?;
     let epoch_verifier = if epoch_verifier_pubkey.trim().is_empty() {
+        tracing::warn!(
+            "CW_METAL_EPOCH_VERIFIER_PUBKEY is unset; inline workspace binding is disabled and VM creates will fall back to BindWorkspace"
+        );
         None
     } else {
         Some(

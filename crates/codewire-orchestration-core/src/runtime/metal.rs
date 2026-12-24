@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
@@ -183,12 +183,40 @@ pub struct MetalDriver {
     prepared_restores: Mutex<HashMap<String, snapshots::PreparedMetalRestore>>,
 }
 
+/// Prometheus counter name tracking `MetalDriver` creates where orchestration
+/// sent a signed inline binding but the worker returned `inline_bound = false`.
+pub const METAL_INLINE_BINDING_FALLBACKS_METRIC: &str =
+    "codewire_metal_inline_binding_fallbacks_total";
+
+static METAL_INLINE_BINDING_FALLBACKS: OnceLock<prometheus::IntCounterVec> = OnceLock::new();
+
+fn observe_inline_binding_fallback(reason: &'static str) {
+    METAL_INLINE_BINDING_FALLBACKS
+        .get_or_init(|| {
+            prometheus::register_int_counter_vec!(
+                prometheus::Opts::new(
+                    METAL_INLINE_BINDING_FALLBACKS_METRIC,
+                    "Total MetalDriver VM creates where inline workspace binding fell back to BindWorkspace.",
+                ),
+                &["reason"]
+            )
+            .expect("metal inline-binding fallback metric registration must be unique")
+        })
+        .with_label_values(&[reason])
+        .inc();
+}
+
 impl MetalDriver {
     pub fn new(config: MetalDriverConfig) -> anyhow::Result<Self> {
-        let authority = config
-            .epoch_authority
-            .clone()
-            .unwrap_or_else(EpochAuthority::generate);
+        let authority = match config.epoch_authority.clone() {
+            Some(authority) => authority,
+            None => {
+                tracing::warn!(
+                    "CW_METAL_EPOCH_AUTHORITY_SEED_FILE and CW_METAL_EPOCH_AUTHORITY_SEED_HEX are unset; generating ephemeral Ed25519 epoch authority so worker inline workspace binding will fall back to BindWorkspace"
+                );
+                EpochAuthority::generate()
+            }
+        };
         let overlay = Arc::new(InMemoryOverlayDataplane::new(authority.verifier()));
         Self::new_with_overlay(config, authority, overlay)
     }
@@ -863,6 +891,22 @@ impl RuntimeClaims for MetalDriver {
                 bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
             }
         };
+
+        if req.inline_binding.is_some() && !record.inline_bound {
+            let reason = if self.config.epoch_authority.is_none() {
+                "ephemeral_epoch_authority"
+            } else {
+                "worker_returned_false"
+            };
+            observe_inline_binding_fallback(reason);
+            tracing::warn!(
+                vm_id = %record.vm_id,
+                environment_id = %record.environment_id,
+                node_name = %record.node_name,
+                reason,
+                "metal worker fell back from inline workspace binding to BindWorkspace"
+            );
+        }
 
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);

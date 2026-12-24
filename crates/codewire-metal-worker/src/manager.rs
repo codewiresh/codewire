@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use prometheus::{Encoder as _, IntCounterVec, Opts, Registry, TextEncoder};
 use time::OffsetDateTime;
 
 use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
@@ -60,6 +61,82 @@ pub struct VmVsockTarget {
 }
 
 const NUM_SHARDS: usize = 64;
+
+/// Prometheus counter name tracking every VM create where inline workspace
+/// binding fell back to the legacy `BindWorkspace` RPC.
+pub const INLINE_BINDING_FALLBACKS_METRIC: &str = "metal_worker_inline_binding_fallbacks_total";
+
+/// Closed set of bounded-cardinality fallback reasons for
+/// [`INLINE_BINDING_FALLBACKS_METRIC`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineBindingFallbackReason {
+    NoEpochVerifier,
+    TokenIdentityMismatch,
+    SignatureVerificationFailed,
+    GuestAckFalse,
+}
+
+impl InlineBindingFallbackReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoEpochVerifier => "no_epoch_verifier",
+            Self::TokenIdentityMismatch => "token_identity_mismatch",
+            Self::SignatureVerificationFailed => "signature_verification_failed",
+            Self::GuestAckFalse => "guest_ack_false",
+        }
+    }
+}
+
+/// Prometheus metrics registry for `cw-metal-worker` inline workspace binding
+/// fallback telemetry.
+#[derive(Debug)]
+pub struct InlineBindingMetrics {
+    registry: Registry,
+    fallbacks_total: IntCounterVec,
+}
+
+impl InlineBindingMetrics {
+    pub fn new() -> Result<Self, WorkerError> {
+        let registry = Registry::new();
+        let fallbacks_total = IntCounterVec::new(
+            Opts::new(
+                INLINE_BINDING_FALLBACKS_METRIC,
+                "Total VM creates where inline workspace binding fell back to BindWorkspace.",
+            ),
+            &["reason"],
+        )
+        .map_err(|err| WorkerError::Vmm(format!("create inline-binding metric: {err}")))?;
+        registry
+            .register(Box::new(fallbacks_total.clone()))
+            .map_err(|err| WorkerError::Vmm(format!("register inline-binding metric: {err}")))?;
+        Ok(Self {
+            registry,
+            fallbacks_total,
+        })
+    }
+
+    pub fn record_fallback(&self, reason: InlineBindingFallbackReason) {
+        self.fallbacks_total
+            .with_label_values(&[reason.as_str()])
+            .inc();
+    }
+
+    pub fn fallback_count(&self, reason: InlineBindingFallbackReason) -> u64 {
+        self.fallbacks_total
+            .with_label_values(&[reason.as_str()])
+            .get()
+    }
+
+    pub fn render_prometheus(&self) -> Result<String, WorkerError> {
+        let encoder = TextEncoder::new();
+        let mut buf = Vec::new();
+        encoder
+            .encode(&self.registry.gather(), &mut buf)
+            .map_err(|err| WorkerError::Vmm(format!("encode inline-binding metrics: {err}")))?;
+        String::from_utf8(buf)
+            .map_err(|err| WorkerError::Vmm(format!("utf8 encode inline-binding metrics: {err}")))
+    }
+}
 
 /// Static configuration for a `cw-metal-worker` node.
 #[derive(Clone, Debug)]
@@ -289,6 +366,7 @@ pub struct MetalVmManager {
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
     pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
+    pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
     pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
     /// Per-VM highest locally fenced epoch so a fenced source VM can never be
@@ -394,6 +472,7 @@ impl MetalVmManager {
         ))?);
         let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
         let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
+        let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let effective_total_memory_mib =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
@@ -416,6 +495,7 @@ impl MetalVmManager {
             tap_ebpf,
             telemetry_metrics,
             warm_pool_metrics,
+            inline_binding_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
             shards,
             fenced_epochs: Mutex::new(HashMap::new()),
@@ -679,7 +759,13 @@ impl MetalVmManager {
         out.push_str(&host_metrics);
         let warm_pool_metrics = self.warm_pool_metrics.render_prometheus()?;
         out.push_str(&warm_pool_metrics);
+        let inline_binding_metrics = self.inline_binding_metrics.render_prometheus()?;
+        out.push_str(&inline_binding_metrics);
         Ok(out)
+    }
+
+    pub fn inline_binding_metrics(&self) -> &Arc<InlineBindingMetrics> {
+        &self.inline_binding_metrics
     }
 
     pub fn warm_pool_metrics(&self) -> Arc<crate::warm_pool_metrics::WarmPoolMetrics> {
@@ -1255,29 +1341,40 @@ impl MetalVmManager {
                     && inline.pod_uid == req.claim_uid
                     && inline.operation_generation == req.operation_generation;
                 match (token_ok, &self.epoch_verifier) {
-                    (true, Some(verifier))
-                        if verifier.verify_inline_binding(&inline, now).is_ok() =>
-                    {
-                        Some(inline)
-                    }
+                    (true, Some(verifier)) => match verifier.verify_inline_binding(&inline, now) {
+                        Ok(()) => Some(inline),
+                        Err(err) => {
+                            let reason = InlineBindingFallbackReason::SignatureVerificationFailed;
+                            self.inline_binding_metrics.record_fallback(reason);
+                            tracing::warn!(
+                                vm_id = %req.vm_id,
+                                environment_id = %req.environment_id,
+                                reason = reason.as_str(),
+                                error = %err,
+                                "inline workspace binding failed Ed25519 signature verification; falling back to BindWorkspace"
+                            );
+                            None
+                        }
+                    },
                     (false, _) => {
+                        let reason = InlineBindingFallbackReason::TokenIdentityMismatch;
+                        self.inline_binding_metrics.record_fallback(reason);
                         tracing::warn!(
                             vm_id = %req.vm_id,
+                            environment_id = %req.environment_id,
+                            reason = reason.as_str(),
                             "inline workspace binding failed token/identity fencing; falling back to BindWorkspace"
                         );
                         None
                     }
                     (true, None) => {
-                        tracing::debug!(
-                            vm_id = %req.vm_id,
-                            "no epoch verifier configured on metal worker; skipping inline workspace binding"
-                        );
-                        None
-                    }
-                    (true, Some(_)) => {
+                        let reason = InlineBindingFallbackReason::NoEpochVerifier;
+                        self.inline_binding_metrics.record_fallback(reason);
                         tracing::warn!(
                             vm_id = %req.vm_id,
-                            "inline workspace binding failed Ed25519 signature verification; falling back to BindWorkspace"
+                            environment_id = %req.environment_id,
+                            reason = reason.as_str(),
+                            "no epoch verifier configured on metal worker (CW_METAL_EPOCH_VERIFIER_PUBKEY unset); falling back to BindWorkspace"
                         );
                         None
                     }
@@ -3385,6 +3482,265 @@ mod tests {
         assert_eq!(rec_fallback.defaults_generation, None);
         assert!(!rec_fallback.daemon_ready);
         assert_eq!(*vmm.seen_inline.lock().unwrap(), vec![true, false]);
+        assert_eq!(
+            manager
+                .inline_binding_metrics()
+                .fallback_count(InlineBindingFallbackReason::SignatureVerificationFailed),
+            1
+        );
+        assert_eq!(
+            manager
+                .inline_binding_metrics()
+                .fallback_count(InlineBindingFallbackReason::NoEpochVerifier),
+            0
+        );
+
+        // 3. Token/identity mismatch increments token_identity_mismatch counter.
+        let mut wrong_tok_inline = SignedInlineBinding {
+            environment_id: env_id.into(),
+            pod_uid: claim_uid.into(),
+            operation_generation: 1,
+            daemon_credential: "cred-inline-3".into(),
+            projection_selection_sha256: "b".repeat(64),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".into(),
+            server_url: "https://dev.codewire.sh".into(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex("cwmv2.daemon.wrong.secret"),
+            issued_at_unix_secs: now,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        authority.sign_inline_binding(&mut wrong_tok_inline);
+        let rec_mismatch = manager
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-inline-3".into(),
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                claim_uid: claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "cwmv2.daemon.sandbox-inline-3.secret".into(),
+                egress_token: "cwmv2.egress.sandbox-inline-3.secret".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: Some(wrong_tok_inline),
+                confidential: None,
+            })
+            .await
+            .unwrap();
+        assert!(!rec_mismatch.inline_bound);
+        assert_eq!(
+            manager
+                .inline_binding_metrics()
+                .fallback_count(InlineBindingFallbackReason::TokenIdentityMismatch),
+            1
+        );
+
+        let rendered = manager.render_metrics().unwrap();
+        assert!(rendered.contains(
+            "metal_worker_inline_binding_fallbacks_total{reason=\"signature_verification_failed\"} 1"
+        ));
+        assert!(rendered.contains(
+            "metal_worker_inline_binding_fallbacks_total{reason=\"token_identity_mismatch\"} 1"
+        ));
+        assert!(
+            !rendered.contains("sandbox-inline-"),
+            "inline-binding fallback metrics must stay bounded-cardinality without vm_id labels"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vm_records_no_epoch_verifier_and_guest_ack_false_fallbacks() {
+        use crate::migration::EpochAuthority;
+        use codewire_vmm_guest_probe::hosted_control::{
+            SignedInlineBinding, binding_token_sha256_hex,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EpochAuthority::generate();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let env_id = "5f0c6a1e-0000-4000-8000-000000000088";
+        let claim_uid = "00000000-0000-4000-8000-000000000099";
+
+        // 1. Worker with epoch_verifier = None -> no_epoch_verifier fallback counter increments.
+        let manager_no_verifier = MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-no-verifier".into(),
+                state_root: dir.path().join("state-1"),
+                snapshot_root: dir.path().join("snaps-1"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 8,
+                total_memory_mib: 8192,
+                max_vms: 8,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+            None,
+        )
+        .unwrap();
+
+        let daemon_tok_1 = "cwmv2.daemon.sandbox-no-verifier.secret";
+        let mut inline_1 = SignedInlineBinding {
+            environment_id: env_id.into(),
+            pod_uid: claim_uid.into(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".into(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".into(),
+            server_url: "https://dev.codewire.sh".into(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(daemon_tok_1),
+            issued_at_unix_secs: now,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        authority.sign_inline_binding(&mut inline_1);
+
+        let rec = manager_no_verifier
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-no-verifier".into(),
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                claim_uid: claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: daemon_tok_1.into(),
+                egress_token: "cwmv2.egress.sandbox-no-verifier.secret".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: Some(inline_1),
+                confidential: None,
+            })
+            .await
+            .unwrap();
+        assert!(!rec.inline_bound);
+        assert_eq!(
+            manager_no_verifier
+                .inline_binding_metrics()
+                .fallback_count(InlineBindingFallbackReason::NoEpochVerifier),
+            1
+        );
+        let rendered_1 = manager_no_verifier.render_metrics().unwrap();
+        assert!(rendered_1.contains(
+            "metal_worker_inline_binding_fallbacks_total{reason=\"no_epoch_verifier\"} 1"
+        ));
+
+        // 2. Worker verifies inline binding, but InProcessVmmBackend returns inline_bound=false -> guest_ack_false.
+        let manager_guest_declines = MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-guest-declines".into(),
+                state_root: dir.path().join("state-2"),
+                snapshot_root: dir.path().join("snaps-2"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 8,
+                total_memory_mib: 8192,
+                max_vms: 8,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+            Some(authority.verifier()),
+        )
+        .unwrap();
+
+        let daemon_tok_2 = "cwmv2.daemon.sandbox-guest-declines.secret";
+        let mut inline_2 = SignedInlineBinding {
+            environment_id: env_id.into(),
+            pod_uid: claim_uid.into(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".into(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".into(),
+            server_url: "https://dev.codewire.sh".into(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(daemon_tok_2),
+            issued_at_unix_secs: now,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        authority.sign_inline_binding(&mut inline_2);
+
+        let rec_2 = manager_guest_declines
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-guest-declines".into(),
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                claim_uid: claim_uid.into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: daemon_tok_2.into(),
+                egress_token: "cwmv2.egress.sandbox-guest-declines.secret".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: Some(inline_2),
+                confidential: None,
+            })
+            .await
+            .unwrap();
+        assert!(!rec_2.inline_bound);
+        assert_eq!(
+            manager_guest_declines
+                .inline_binding_metrics()
+                .fallback_count(InlineBindingFallbackReason::GuestAckFalse),
+            1
+        );
+        let rendered_2 = manager_guest_declines.render_metrics().unwrap();
+        assert!(
+            rendered_2.contains(
+                "metal_worker_inline_binding_fallbacks_total{reason=\"guest_ack_false\"} 1"
+            )
+        );
     }
 
     #[tokio::test]
