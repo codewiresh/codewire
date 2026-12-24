@@ -9,7 +9,8 @@ use super::*;
 use crate::api::environment_daemon::{
     DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
-use crate::sandbox::template::supports_vm_sleep;
+use crate::runtime::{DirectVmSleepOutcome, Placement, RuntimeDriver};
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, supports_vm_sleep};
 #[cfg(test)]
 use crate::sleep_lock::EnvironmentSleepLocks;
 use crate::sleep_lock::lock_environment_sleep;
@@ -33,6 +34,219 @@ const OLD_DAEMON_WAKE_GRACE: Duration = Duration::from_millis(1_200);
 // prior suspend task finishes clearing its active flag after `report_wake`.
 const SUSPEND_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+// Fast bounded backoff for authenticated daemon `GetHealth` probes immediately
+// after a direct host-side Metal V2 `/resume` (#8109 L4).
+const DIRECT_RESUME_PROBE_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectSuspendAttempt {
+    Suspended,
+    FallbackToDaemon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectResumeAttempt {
+    Resumed,
+    FallbackToDaemon,
+}
+
+#[derive(Debug)]
+enum DirectResumeProbeError {
+    Failed(AppError),
+    TimedOut,
+}
+
+async fn try_direct_metal_v2_suspend(
+    runtime: Option<&dyn RuntimeDriver>,
+    runtime_profile: &str,
+    env_id: &str,
+) -> AppResult<DirectSuspendAttempt> {
+    if runtime_profile != RUNTIME_PROFILE_METAL_V2 {
+        return Ok(DirectSuspendAttempt::FallbackToDaemon);
+    }
+    let Some(runtime) = runtime else {
+        return Ok(DirectSuspendAttempt::FallbackToDaemon);
+    };
+    match runtime
+        .direct_suspend_vm(&Placement::new(RUNTIME_PROFILE_METAL_V2), env_id)
+        .await
+    {
+        Ok(DirectVmSleepOutcome::Applied) => Ok(DirectSuspendAttempt::Suspended),
+        Ok(DirectVmSleepOutcome::Unsupported) => Ok(DirectSuspendAttempt::FallbackToDaemon),
+        Ok(DirectVmSleepOutcome::Forbidden { reason }) => Err(coded_owned(
+            StatusCode::PRECONDITION_FAILED,
+            "suspend_unsupported",
+            reason,
+        )),
+        Ok(DirectVmSleepOutcome::Conflict { .. }) => Err(coded(
+            StatusCode::CONFLICT,
+            "suspend_refused",
+            "the sandbox could not suspend right now; try again in a moment",
+        )),
+        Ok(DirectVmSleepOutcome::NotFound) => {
+            tracing::warn!(
+                environment_id = env_id,
+                "direct metal-v2 suspend could not find VM on any worker"
+            );
+            Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unreachable",
+                "could not reach the sandbox runtime to suspend it",
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(
+                environment_id = env_id,
+                error = %error,
+                "direct metal-v2 suspend failed"
+            );
+            Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unreachable",
+                "could not reach the sandbox runtime to suspend it",
+            ))
+        }
+    }
+}
+
+async fn await_direct_resume_daemon_ready<F, Fut>(
+    budget: Duration,
+    mut probe_daemon: F,
+) -> Result<(), DirectResumeProbeError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    let deadline = Instant::now() + budget;
+    let mut attempt = 0usize;
+    let mut last_error: Option<AppError> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(match last_error {
+                Some(err) => DirectResumeProbeError::Failed(err),
+                None => DirectResumeProbeError::TimedOut,
+            });
+        }
+        match tokio::time::timeout(remaining, probe_daemon()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => {
+                last_error = Some(error);
+                let after = deadline.saturating_duration_since(Instant::now());
+                if after.is_zero() {
+                    return Err(DirectResumeProbeError::Failed(
+                        last_error.expect("just stored"),
+                    ));
+                }
+                let backoff = DIRECT_RESUME_PROBE_BACKOFF
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(Duration::from_millis(100));
+                tokio::time::sleep(backoff.min(after)).await;
+                attempt = attempt.saturating_add(1);
+            }
+            Err(_) => return Err(DirectResumeProbeError::TimedOut),
+        }
+    }
+}
+
+async fn try_direct_metal_v2_resume<F, Fut>(
+    runtime: Option<&dyn RuntimeDriver>,
+    runtime_profile: &str,
+    env_id: &str,
+    probe_budget: Duration,
+    probe_daemon: F,
+) -> AppResult<DirectResumeAttempt>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
+    if runtime_profile != RUNTIME_PROFILE_METAL_V2 {
+        return Ok(DirectResumeAttempt::FallbackToDaemon);
+    }
+    let Some(runtime) = runtime else {
+        return Ok(DirectResumeAttempt::FallbackToDaemon);
+    };
+    match runtime
+        .direct_resume_vm(&Placement::new(RUNTIME_PROFILE_METAL_V2), env_id)
+        .await
+    {
+        Ok(DirectVmSleepOutcome::Applied) => {}
+        Ok(DirectVmSleepOutcome::Unsupported) => {
+            return Ok(DirectResumeAttempt::FallbackToDaemon);
+        }
+        Ok(DirectVmSleepOutcome::Forbidden { reason }) => {
+            return Err(coded_owned(
+                StatusCode::PRECONDITION_FAILED,
+                "suspend_unsupported",
+                reason,
+            ));
+        }
+        Ok(DirectVmSleepOutcome::Conflict { .. }) => {
+            return Err(coded(
+                StatusCode::CONFLICT,
+                "resume_refused",
+                "the sandbox could not resume right now; try again in a moment",
+            ));
+        }
+        Ok(DirectVmSleepOutcome::NotFound) => {
+            tracing::warn!(
+                environment_id = env_id,
+                "direct metal-v2 resume could not find VM on any worker"
+            );
+            return Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unreachable",
+                "could not reach the sandbox runtime to resume it",
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(
+                environment_id = env_id,
+                error = %error,
+                "direct metal-v2 resume failed"
+            );
+            return Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unreachable",
+                "could not reach the sandbox runtime to resume it",
+            ));
+        }
+    }
+
+    // Host VMM has resumed synchronously; verify authenticated daemon readiness
+    // before clearing `suspended_at`, skipping the legacy 2.5s K8s Pod settle wait.
+    match await_direct_resume_daemon_ready(probe_budget, probe_daemon).await {
+        Ok(()) => Ok(DirectResumeAttempt::Resumed),
+        Err(DirectResumeProbeError::Failed(error)) => {
+            tracing::warn!(
+                environment_id = env_id,
+                error = %error,
+                "direct metal-v2 resume daemon readiness probe failed"
+            );
+            Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unreachable",
+                "could not reach the sandbox daemon to resume it",
+            ))
+        }
+        Err(DirectResumeProbeError::TimedOut) => {
+            tracing::warn!(
+                environment_id = env_id,
+                "direct metal-v2 resume daemon readiness probe timed out"
+            );
+            Err(coded(
+                StatusCode::GATEWAY_TIMEOUT,
+                "daemon_unreachable",
+                "timed out waiting for the sandbox daemon to resume",
+            ))
+        }
+    }
+}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct SuspendTarget {
@@ -215,6 +429,30 @@ pub(crate) async fn suspend_environment_core(
                 status: "already suspended",
             });
         }
+        if try_direct_metal_v2_suspend(
+            state.runtime.as_deref(),
+            &target.runtime_profile,
+            env_id,
+        )
+        .await?
+            == DirectSuspendAttempt::Suspended
+        {
+            sqlx::query(
+                "WITH updated AS ( \
+                     UPDATE environments SET suspended_at = NOW() \
+                     WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
+                     RETURNING org_id, id \
+                 ) \
+                 SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+                 FROM updated",
+            )
+            .bind(env_id)
+            .execute(&state.pool)
+            .await?;
+            return Ok(StatusResponse {
+                status: "suspended",
+            });
+        }
         let namespace = target.namespace.as_deref().ok_or_else(|| {
             coded(
                 StatusCode::BAD_REQUEST,
@@ -329,6 +567,27 @@ pub(crate) async fn resume_environment_core(
                 "environment has no active runtime to resume",
             )
         })?;
+        if try_direct_metal_v2_resume(
+            state.runtime.as_deref(),
+            &target.runtime_profile,
+            env_id,
+            WAKE_CONNECT_TIMEOUT,
+            || {
+                environment_daemon_wake_for_worker(
+                    &state.pool,
+                    state.runtime.as_deref(),
+                    &state.sandbox_cfg.session_secret,
+                    namespace,
+                    env_id,
+                )
+            },
+        )
+        .await?
+            == DirectResumeAttempt::Resumed
+        {
+            clear_suspended_mark(&state.pool, env_id, marked_at).await?;
+            return Ok(StatusResponse { status: "resumed" });
+        }
         // Waking via authenticated `GetHealth` on port 7777 both wakes the Pod's
         // Suspender and triggers `note_awake()` on updated daemons so an
         // in-flight `ANSWER_LEAD` or short-pause `wait_for_wake` exits at once.
@@ -873,5 +1132,151 @@ mod tests {
         assert_eq!(suspend_status.unwrap(), "suspended");
         assert_eq!(resume_status.unwrap(), "resumed");
         assert!(!sandbox.db_suspended.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_metal_v2_suspend_and_resume_skip_legacy_settle_and_preserve_readiness() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::runtime::fake::FakeRuntimeDriver;
+
+        let driver = FakeRuntimeDriver::default();
+        *driver.direct_suspend_outcome.lock().unwrap() = Some(Ok(DirectVmSleepOutcome::Applied));
+        *driver.direct_resume_outcome.lock().unwrap() = Some(Ok(DirectVmSleepOutcome::Applied));
+
+        // 1. Direct suspend on metal-v2 completes immediately without daemon RPC.
+        let started = Instant::now();
+        let suspended =
+            try_direct_metal_v2_suspend(Some(&driver), RUNTIME_PROFILE_METAL_V2, "env-metal-l4")
+                .await
+                .unwrap();
+        assert_eq!(suspended, DirectSuspendAttempt::Suspended);
+        assert_eq!(
+            driver.direct_suspend_calls.lock().unwrap().as_slice(),
+            ["env-metal-l4"]
+        );
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // 2. Direct resume on metal-v2 tolerates a brief post-unpause daemon
+        // probe error, verifies authenticated readiness, and completes far
+        // under the legacy 2.5s K8s Pod settle wait (OLD_DAEMON_PAUSE_SETTLE).
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_cb = Arc::clone(&probes);
+        let resume_start = Instant::now();
+        let resumed = try_direct_metal_v2_resume(
+            Some(&driver),
+            RUNTIME_PROFILE_METAL_V2,
+            "env-metal-l4",
+            WAKE_CONNECT_TIMEOUT,
+            move || {
+                let n = probes_cb.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err(AppError::InternalMsg("transient post-resume reset".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed, DirectResumeAttempt::Resumed);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            driver.direct_resume_calls.lock().unwrap().as_slice(),
+            ["env-metal-l4"]
+        );
+        assert!(
+            resume_start.elapsed() < Duration::from_millis(350),
+            "direct metal-v2 resume must skip legacy 2.5s settle wait; took {:?}",
+            resume_start.elapsed()
+        );
+
+        // 3. Frozen/unresponsive daemon after direct resume MUST fail closed
+        // instead of clearing `suspended_at` prematurely.
+        let err = try_direct_metal_v2_resume(
+            Some(&driver),
+            RUNTIME_PROFILE_METAL_V2,
+            "env-metal-l4",
+            Duration::from_millis(200),
+            || async { Err(AppError::InternalMsg("daemon unreachable".into())) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("daemon_unreachable"),
+            "expected daemon_unreachable on failed readiness probe: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_metal_v2_sleep_fails_closed_for_confidential_and_preserves_standard_fallback() {
+        use crate::runtime::fake::FakeRuntimeDriver;
+
+        let driver = FakeRuntimeDriver::default();
+        *driver.direct_suspend_outcome.lock().unwrap() =
+            Some(Ok(DirectVmSleepOutcome::Forbidden {
+                reason: "VM suspend is forbidden for confidential SEV-SNP VMs".into(),
+            }));
+        *driver.direct_resume_outcome.lock().unwrap() = Some(Ok(DirectVmSleepOutcome::Forbidden {
+            reason: "VM resume is forbidden for confidential SEV-SNP VMs".into(),
+        }));
+
+        // Confidential VM rejection fails closed with suspend_unsupported
+        // (never falling back to daemon RPC).
+        let suspend_err =
+            try_direct_metal_v2_suspend(Some(&driver), RUNTIME_PROFILE_METAL_V2, "env-conf-1")
+                .await
+                .unwrap_err();
+        assert!(
+            format!("{suspend_err:?}").contains("suspend_unsupported"),
+            "{suspend_err:?}"
+        );
+
+        let resume_err = try_direct_metal_v2_resume(
+            Some(&driver),
+            RUNTIME_PROFILE_METAL_V2,
+            "env-conf-1",
+            WAKE_CONNECT_TIMEOUT,
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{resume_err:?}").contains("suspend_unsupported"),
+            "{resume_err:?}"
+        );
+
+        // Standard K8s Pod runtime bypasses direct host-side endpoints and
+        // stays on the legacy daemon path.
+        assert_eq!(
+            try_direct_metal_v2_suspend(Some(&driver), "standard", "env-std-1")
+                .await
+                .unwrap(),
+            DirectSuspendAttempt::FallbackToDaemon
+        );
+        assert_eq!(
+            try_direct_metal_v2_resume(
+                Some(&driver),
+                "standard",
+                "env-std-1",
+                WAKE_CONNECT_TIMEOUT,
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap(),
+            DirectResumeAttempt::FallbackToDaemon
+        );
+        // Only the confidential metal-v2 calls hit the driver, never "standard".
+        assert_eq!(
+            driver.direct_suspend_calls.lock().unwrap().as_slice(),
+            ["env-conf-1"]
+        );
+        assert_eq!(
+            driver.direct_resume_calls.lock().unwrap().as_slice(),
+            ["env-conf-1"]
+        );
     }
 }

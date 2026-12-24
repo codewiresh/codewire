@@ -249,6 +249,27 @@ pub struct WantedPools {
     pub draining: bool,
 }
 
+/// Outcome of a direct host-side VM suspend or resume call on a runtime driver
+/// (e.g. `MetalDriver` calling `cw-metal-worker`'s `/suspend` or `/resume`
+/// endpoints, #8109 L4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectVmSleepOutcome {
+    /// The host runtime paused or resumed the VM directly (or confirmed it was
+    /// already in the target state).
+    Applied,
+    /// This driver does not support direct host-side VM suspend/resume; callers
+    /// should use the daemon-mediated path.
+    Unsupported,
+    /// The host runtime explicitly refused the operation fail-closed (for
+    /// example, confidential SEV-SNP VMs or epoch-fenced live migration).
+    Forbidden { reason: String },
+    /// The VM is currently in a conflicting lifecycle state (for example,
+    /// stopping or stopped).
+    Conflict { reason: String },
+    /// The VM was not found on any configured host worker.
+    NotFound,
+}
+
 /// What one pass over the pools did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolPass {
@@ -377,6 +398,30 @@ pub trait RuntimeLifecycle: Send + Sync {
         anyhow::bail!(
             "metal-v2 anti-abuse containment requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
         )
+    }
+
+    /// Directly pause a running VM via the host runtime (e.g. `MetalDriver`
+    /// calling `POST /v1/vms/{vm_id}/suspend`) without the legacy K8s Pod
+    /// daemon `ANSWER_LEAD` wait (#8109 L4).
+    async fn direct_suspend_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<DirectVmSleepOutcome> {
+        let _ = (placement, environment_id);
+        Ok(DirectVmSleepOutcome::Unsupported)
+    }
+
+    /// Directly resume a paused VM via the host runtime (e.g. `MetalDriver`
+    /// calling `POST /v1/vms/{vm_id}/resume`) without the legacy 2.5s K8s Pod
+    /// settle wait (#8109 L4).
+    async fn direct_resume_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<DirectVmSleepOutcome> {
+        let _ = (placement, environment_id);
+        Ok(DirectVmSleepOutcome::Unsupported)
     }
 
     /// The init data the runtime for `intent` is measured with, as this

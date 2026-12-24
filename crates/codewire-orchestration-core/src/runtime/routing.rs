@@ -296,6 +296,26 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
             .await
     }
 
+    async fn direct_suspend_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.driver_for_env(placement, environment_id)
+            .direct_suspend_vm(placement, environment_id)
+            .await
+    }
+
+    async fn direct_resume_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.driver_for_env(placement, environment_id)
+            .direct_resume_vm(placement, environment_id)
+            .await
+    }
+
     fn measured_init_data(&self, intent: &RenderingIntent) -> anyhow::Result<Option<String>> {
         if intent.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
             self.metal.measured_init_data(intent)

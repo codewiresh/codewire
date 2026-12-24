@@ -7,6 +7,7 @@ use anyhow::{Context as _, anyhow};
 use codewire_metal_worker::types::{SetRestoreGenerationRequest, VmRecord};
 
 use super::MetalDriver;
+use crate::runtime::DirectVmSleepOutcome;
 
 /// Per-request timeout for `POST /v1/vms/{vm_id}/stop` so an armed hibernate
 /// stop on a large-RAM VM completes without tripping the default short
@@ -15,8 +16,57 @@ pub(super) const HIBERNATE_STOP_HTTP_TIMEOUT: Duration = Duration::from_secs(390
 /// Per-request timeout for `POST /v1/vms/{vm_id}/start` so a hibernate restore
 /// plus post-restore `rebind-ok` completes cleanly.
 pub(super) const RESTORE_START_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-request timeout for direct `POST /v1/vms/{vm_id}/suspend` and `/resume`
+/// (#8109 L4).
+pub(super) const DIRECT_SLEEP_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl MetalDriver {
+    pub(super) async fn direct_sleep_vm_http(
+        &self,
+        environment_id: &str,
+        action: &str,
+    ) -> anyhow::Result<DirectVmSleepOutcome> {
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
+        let Some((idx, record)) = self.find_vm(&vm_id).await? else {
+            return Ok(DirectVmSleepOutcome::NotFound);
+        };
+        // Defense-in-depth fail-closed rejection for confidential SEV-SNP VMs
+        // before even dispatching `/suspend` or `/resume` to `cw-metal-worker`.
+        if record.confidential {
+            return Ok(DirectVmSleepOutcome::Forbidden {
+                reason: format!("VM {action} is forbidden for confidential SEV-SNP VMs"),
+            });
+        }
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/{action}",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
+            .bearer_auth(&self.config.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            let _: VmRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+            return Ok(DirectVmSleepOutcome::Applied);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let reason = extract_worker_error_reason(&body, status);
+        match status {
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::FORBIDDEN => {
+                Ok(DirectVmSleepOutcome::Forbidden { reason })
+            }
+            reqwest::StatusCode::NOT_FOUND => Ok(DirectVmSleepOutcome::NotFound),
+            reqwest::StatusCode::CONFLICT => Ok(DirectVmSleepOutcome::Conflict { reason }),
+            _ => Err(anyhow!("POST {url} failed with {status}: {reason}")),
+        }
+    }
+
     pub(super) async fn post_vm_action_with_timeout(
         &self,
         vm_id: &str,
@@ -104,6 +154,26 @@ impl MetalDriver {
     }
 }
 
+fn extract_worker_error_reason(body: &str, status: reqwest::StatusCode) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(msg) = val
+            .get("error")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+    {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        status.to_string()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -130,6 +200,8 @@ mod tests {
     struct RecordingSleepVmm {
         launched_restore_gens: Mutex<Vec<Option<u64>>>,
         logs: Mutex<Vec<u8>>,
+        pause_count: Mutex<usize>,
+        resume_count: Mutex<usize>,
     }
 
     impl RecordingSleepVmm {
@@ -137,6 +209,8 @@ mod tests {
             Self {
                 launched_restore_gens: Mutex::new(Vec::new()),
                 logs: Mutex::new(logs),
+                pause_count: Mutex::new(0),
+                resume_count: Mutex::new(0),
             }
         }
     }
@@ -155,10 +229,12 @@ mod tests {
         }
 
         async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            *self.pause_count.lock().unwrap() += 1;
             Ok(())
         }
 
         async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            *self.resume_count.lock().unwrap() += 1;
             Ok(())
         }
 
@@ -345,6 +421,290 @@ mod tests {
 
         let gens = vmm.launched_restore_gens.lock().unwrap().clone();
         assert_eq!(gens, vec![None, Some(7), None]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn metal_driver_direct_suspend_and_resume_hits_worker_endpoints_and_emits_pause_records()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let vmm = Arc::new(RecordingSleepVmm::new(Vec::new()));
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "metal-direct-l4-test".into(),
+                    state_root: tmp.path().join("state"),
+                    kernel_path: tmp.path().join("vmlinux"),
+                    snapshot_root: tmp.path().join("snaps"),
+                    total_vcpus: 8,
+                    total_memory_mib: 16_384,
+                    max_vms: 8,
+                    uid_base: 205_000,
+                },
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                vmm.clone(),
+            )
+            .unwrap(),
+        );
+        let router = build_router(ServerState {
+            manager,
+            auth_token: Arc::new("test-token".into()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let driver = MetalDriver::new(super::super::MetalDriverConfig {
+            endpoints: vec![super::super::MetalWorkerEndpoint {
+                node_name: "metal-direct-l4-test".into(),
+                base_url: format!("http://{addr}"),
+            }],
+            auth_token: "test-token".into(),
+            org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
+            default_golden_snapshot_id: None,
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
+        })
+        .unwrap();
+
+        let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+        let claim = driver
+            .claim(
+                &placement,
+                &ClaimOpts {
+                    environment_id: "env-direct-l4".into(),
+                    org_id: "org-metal".into(),
+                    operation_generation: 1,
+                    template_ref: String::new(),
+                    warm_pool_ref: String::new(),
+                    env_overrides: BTreeMap::new(),
+                    additional_pod_labels: BTreeMap::new(),
+                    cpu_millicores: 1_000,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                    dedicated_cpu: false,
+                    image_ref: None,
+                    claim_name_override: None,
+                    inline_binding: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Direct suspend hits POST /v1/vms/{vm_id}/suspend and records pause state.
+        assert_eq!(
+            driver
+                .direct_suspend_vm(&placement, "env-direct-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Applied
+        );
+        assert_eq!(*vmm.pause_count.lock().unwrap(), 1);
+        let paused_logs = driver
+            .runtime_log_since(
+                &placement,
+                &claim.name,
+                Duration::from_secs(90),
+                8 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        let parsed = crate::pause_records::read(&paused_logs);
+        assert_eq!(parsed.refused, 0);
+        assert!(matches!(
+            parsed.records().last(),
+            Some(crate::pause_records::Record::State(s))
+                if s.state == crate::pause_records::VmState::Paused
+        ));
+
+        // Direct resume hits POST /v1/vms/{vm_id}/resume and records running state.
+        assert_eq!(
+            driver
+                .direct_resume_vm(&placement, "env-direct-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Applied
+        );
+        assert_eq!(*vmm.resume_count.lock().unwrap(), 1);
+        let resumed_logs = driver
+            .runtime_log_since(
+                &placement,
+                &claim.name,
+                Duration::from_secs(90),
+                8 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        let parsed = crate::pause_records::read(&resumed_logs);
+        assert_eq!(parsed.refused, 0);
+        assert!(matches!(
+            parsed.records().last(),
+            Some(crate::pause_records::Record::State(s))
+                if s.state == crate::pause_records::VmState::Running
+        ));
+
+        // Unknown VM returns NotFound cleanly.
+        assert_eq!(
+            driver
+                .direct_suspend_vm(&placement, "env-missing")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::NotFound
+        );
+
+        // Stopped VM returns Conflict on direct suspend/resume.
+        driver.scale_down(&claim).await.unwrap();
+        let _ = driver
+            .wait_scaled_down(&claim, &claim.name, &[], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver
+                .direct_suspend_vm(&placement, "env-direct-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Conflict { .. }
+        ));
+        assert!(matches!(
+            driver
+                .direct_resume_vm(&placement, "env-direct-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Conflict { .. }
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn metal_driver_direct_sleep_fails_closed_for_confidential_vm() {
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use codewire_metal_worker::types::VmPhase;
+
+        let post_hits = Arc::new(Mutex::new(0usize));
+        let post_hits_suspend = Arc::clone(&post_hits);
+        let post_hits_resume = Arc::clone(&post_hits);
+
+        let confidential_record = VmRecord {
+            vm_id: "sandbox-env-conf-l4".into(),
+            environment_id: "env-conf-l4".into(),
+            organization_id: "org-metal".into(),
+            claim_uid: "claim-conf-l4".into(),
+            incarnation_uid: None,
+            operation_generation: 1,
+            node_name: "metal-conf-node".into(),
+            phase: VmPhase::Running,
+            resources: codewire_metal_worker::types::VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            burst_vcpus: None,
+            uid: 200_001,
+            gid: 200_001,
+            cgroup_path: "/sys/fs/cgroup/sandbox-env-conf-l4".into(),
+            netns_name: "ns-conf-l4".into(),
+            guest_ip: "10.99.0.2".into(),
+            virtual_ip: std::net::Ipv4Addr::new(10, 99, 0, 2),
+            worker_ip: None,
+            tenant_vni: 100,
+            migration_epoch: 1,
+            daemon_addr: "10.99.0.2:7777".into(),
+            ssh_addr: "10.99.0.2:2222".into(),
+            shared_memory_disabled: true,
+            pagemap_verified: true,
+            image_digest: None,
+            image_ref: None,
+            created_at: time::OffsetDateTime::now_utc(),
+            stopped_at: None,
+            inline_bound: false,
+            host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: false,
+            restore_generation: None,
+            confidential: true,
+            desired_resources: None,
+        };
+        let rec_get = confidential_record.clone();
+        let app = Router::new()
+            .route(
+                "/v1/vms/{vm_id}",
+                get(move || {
+                    let rec = rec_get.clone();
+                    async move { Json(rec) }
+                }),
+            )
+            .route(
+                "/v1/vms/{vm_id}/suspend",
+                post(move || {
+                    *post_hits_suspend.lock().unwrap() += 1;
+                    async move {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": "confidential suspend forbidden"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/vms/{vm_id}/resume",
+                post(move || {
+                    *post_hits_resume.lock().unwrap() += 1;
+                    async move {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": "confidential resume forbidden"})),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let driver = MetalDriver::new(super::super::MetalDriverConfig {
+            endpoints: vec![super::super::MetalWorkerEndpoint {
+                node_name: "metal-conf-node".into(),
+                base_url: format!("http://{addr}"),
+            }],
+            auth_token: "test-token".into(),
+            org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
+            default_golden_snapshot_id: None,
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            confidential_render: None,
+        })
+        .unwrap();
+
+        let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+        assert!(matches!(
+            driver
+                .direct_suspend_vm(&placement, "env-conf-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Forbidden { ref reason } if reason.contains("confidential")
+        ));
+        assert!(matches!(
+            driver
+                .direct_resume_vm(&placement, "env-conf-l4")
+                .await
+                .unwrap(),
+            DirectVmSleepOutcome::Forbidden { ref reason } if reason.contains("confidential")
+        ));
+        // Fail-closed at MetalDriver before even posting to /suspend or /resume.
+        assert_eq!(*post_hits.lock().unwrap(), 0);
 
         server.abort();
     }

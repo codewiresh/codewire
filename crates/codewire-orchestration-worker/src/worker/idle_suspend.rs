@@ -17,11 +17,11 @@ use super::WorkerContext;
 use super::idle_stop::NO_OPEN_REQUEST;
 use crate::daemon_rpc::{
     DaemonActivity, DaemonSuspend, environment_daemon_activity_for_worker,
-    environment_daemon_suspend_for_worker,
+    environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
 use crate::lifecycle::{PgLifecycleStore, RestartCause, Service};
 use crate::pause_records::{self, Record, VmState};
-use crate::runtime::{Placement, RuntimeDriver};
+use crate::runtime::{DirectVmSleepOutcome, Placement, RuntimeDriver};
 use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 
 /// Daemons asked at once in one check.
@@ -51,6 +51,7 @@ pub(super) struct Candidate {
     pub(super) id: String,
     namespace: String,
     pod_name: Option<String>,
+    runtime_profile: String,
     idle_suspend_seconds: i32,
 }
 
@@ -58,7 +59,7 @@ pub(super) struct Candidate {
 /// than their suspend timeout, with no request open.
 pub(super) async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r#"SELECT e.id, b.namespace, b.pod_name, e.idle_suspend_seconds
+        r#"SELECT e.id, b.namespace, b.pod_name, e.runtime_profile, e.idle_suspend_seconds
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
            WHERE e.idle_suspend_seconds > 0 AND e.runtime_profile IN ($1, $2)
@@ -82,12 +83,13 @@ pub(super) struct Marked {
     pub(super) id: String,
     namespace: String,
     pod_name: Option<String>,
+    runtime_profile: String,
     pub(super) suspended_at: time::OffsetDateTime,
 }
 
 pub(super) async fn marked(pool: &PgPool) -> Result<Vec<Marked>, sqlx::Error> {
     sqlx::query_as(
-        r#"SELECT e.id, b.namespace, b.pod_name, e.suspended_at
+        r#"SELECT e.id, b.namespace, b.pod_name, e.runtime_profile, e.suspended_at
            FROM environments e
            JOIN sandbox_environment_backend b ON b.environment_id = e.id
            WHERE e.suspended_at IS NOT NULL
@@ -228,6 +230,57 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                         return;
                     }
                 }
+                if candidate.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+                    match runtime
+                        .direct_suspend_vm(&Placement::new(RUNTIME_PROFILE_METAL_V2), &candidate.id)
+                        .await
+                    {
+                        Ok(DirectVmSleepOutcome::Applied) => {
+                            match mark(&ctx.pool, &candidate.id).await {
+                                Ok(()) => tracing::info!(
+                                    environment_id = candidate.id,
+                                    idle_suspend_seconds = candidate.idle_suspend_seconds,
+                                    "reconciler: directly suspending an idle metal-v2 sandbox"
+                                ),
+                                Err(error) => tracing::error!(environment_id = candidate.id, error = %error, "reconciler: mark a sandbox suspended"),
+                            }
+                            return;
+                        }
+                        Ok(DirectVmSleepOutcome::Forbidden { reason }) => {
+                            tracing::info!(
+                                environment_id = candidate.id,
+                                %reason,
+                                "reconciler: metal-v2 sandbox refused idle suspend fail-closed"
+                            );
+                            cant_suspend().insert(key);
+                            return;
+                        }
+                        Ok(DirectVmSleepOutcome::Unsupported) => {}
+                        Ok(DirectVmSleepOutcome::Conflict { reason }) => {
+                            tracing::debug!(
+                                environment_id = candidate.id,
+                                %reason,
+                                "reconciler: metal-v2 sandbox in conflicting state for idle suspend"
+                            );
+                            return;
+                        }
+                        Ok(DirectVmSleepOutcome::NotFound) => {
+                            tracing::warn!(
+                                environment_id = candidate.id,
+                                "reconciler: metal-v2 VM not found during idle suspend"
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                environment_id = candidate.id,
+                                error = %error,
+                                "reconciler: direct metal-v2 idle suspend failed"
+                            );
+                            return;
+                        }
+                    }
+                }
                 let answer = environment_daemon_suspend_for_worker(
                     &ctx.pool,
                     Some(runtime),
@@ -262,7 +315,13 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
 }
 
 async fn check_marked(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, marked: Vec<Marked>) {
-    check_marked_with(&ctx.pool, runtime, marked).await;
+    check_marked_with(
+        &ctx.pool,
+        runtime,
+        Some(&ctx.sandbox_cfg.session_secret),
+        marked,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -271,10 +330,15 @@ pub(super) async fn check_marked_with_for_test(
     runtime: &dyn RuntimeDriver,
     marked: Vec<Marked>,
 ) {
-    check_marked_with(pool, runtime, marked).await;
+    check_marked_with(pool, runtime, None, marked).await;
 }
 
-async fn check_marked_with(pool: &PgPool, runtime: &dyn RuntimeDriver, marked: Vec<Marked>) {
+async fn check_marked_with(
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    session_secret: Option<&str>,
+    marked: Vec<Marked>,
+) {
     let svc = Service::<PgLifecycleStore>::for_pool(pool.clone());
     for sandbox in marked {
         // Hold the per-Sandbox sleep lock across the log read and mark check
@@ -293,7 +357,7 @@ async fn check_marked_with(pool: &PgPool, runtime: &dyn RuntimeDriver, marked: V
                     continue;
                 }
             };
-        check_one_marked(pool, &svc, runtime, &sandbox).await;
+        check_one_marked(pool, &svc, runtime, session_secret, &sandbox).await;
         sleep_lock.release().await;
     }
 }
@@ -302,6 +366,7 @@ async fn check_one_marked(
     pool: &PgPool,
     svc: &Service<PgLifecycleStore>,
     runtime: &dyn RuntimeDriver,
+    session_secret: Option<&str>,
     sandbox: &Marked,
 ) {
     let Ok(pod) = pod_name(
@@ -359,6 +424,40 @@ async fn check_one_marked(
             }
         },
         MarkCheck::WakeNotReported => {
+            // A directly-suspended metal-v2 VM auto-woken by an inbound tunnel
+            // does not emit a guest `ReportWake`; verify authenticated daemon
+            // health before marking it failed so healthy auto-woken VMs clear
+            // `suspended_at` cleanly while frozen workloads still fail closed.
+            if sandbox.runtime_profile == RUNTIME_PROFILE_METAL_V2
+                && let Some(secret) = session_secret
+                && matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        environment_daemon_wake_for_worker(
+                            pool,
+                            Some(runtime),
+                            secret,
+                            &sandbox.namespace,
+                            &sandbox.id,
+                        ),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            {
+                match clear_mark(pool, &sandbox.id, sandbox.suspended_at).await {
+                    Ok(()) => tracing::info!(
+                        environment_id = sandbox.id,
+                        "reconciler: cleared suspended mark on healthy auto-woken metal-v2 sandbox"
+                    ),
+                    Err(error) => tracing::error!(
+                        environment_id = sandbox.id,
+                        error = %error,
+                        "reconciler: clear suspended mark on healthy auto-woken metal-v2 sandbox"
+                    ),
+                }
+                return;
+            }
             match svc
                 .mark_running_failed(
                     &sandbox.id,

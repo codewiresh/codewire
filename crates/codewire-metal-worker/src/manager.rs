@@ -127,6 +127,7 @@ pub(crate) struct ManagedVm {
     pub(crate) replacing: bool,
     pub(crate) dedicated_cpu: bool,
     pub(crate) confidential: Option<ConfidentialVmmSpec>,
+    pub(crate) direct_sleep: crate::manager_sleep::DirectSleepTracker,
 }
 
 pub(crate) struct LaunchingVm {
@@ -1684,11 +1685,12 @@ impl MetalVmManager {
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
         vm.record.phase = VmPhase::Paused;
+        vm.direct_sleep.record_paused();
         Ok(vm.record.clone())
     }
 
     pub async fn resume_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        let handle = {
+        let (handle, already_running) = {
             let shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -1714,16 +1716,22 @@ impl MetalVmManager {
                 });
             }
             if vm.record.phase == VmPhase::Running {
-                return Ok(vm.record.clone());
-            }
-            if vm.record.phase != VmPhase::Paused {
+                (None, Some(vm.record.clone()))
+            } else if vm.record.phase != VmPhase::Paused {
                 return Err(WorkerError::InvalidStateTransition {
                     from: vm.record.phase.as_str(),
                     action: "resume",
                 });
+            } else {
+                (vm.vmm.clone(), None)
             }
-            vm.vmm.clone()
         };
+        if let Some(record) = already_running {
+            // A VM paused via the legacy supervisor `Suspender` path stays
+            // `VmPhase::Running` in `MetalVmManager`; wake it if needed.
+            self.vmm.wake_if_paused(vm_id).await?;
+            return Ok(record);
+        }
         if let Some(handle) = handle {
             self.vmm.resume(vm_id, &handle).await?;
         }
@@ -1736,6 +1744,7 @@ impl MetalVmManager {
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
         vm.record.phase = VmPhase::Running;
+        vm.direct_sleep.record_resumed();
         Ok(vm.record.clone())
     }
 

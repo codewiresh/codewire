@@ -916,6 +916,7 @@ impl MetalVmManager {
             replacing: false,
             dedicated_cpu,
             confidential,
+            direct_sleep: crate::manager_sleep::DirectSleepTracker::default(),
         };
 
         {

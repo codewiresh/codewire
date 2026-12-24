@@ -134,6 +134,14 @@ pub struct FakeRuntimeDriver {
     /// When true, `prepare_cold_claim`, `claim`, `scale_down`, `wait_scaled_down`, `scale_up`,
     /// `wait_claim_ready`, `delete_access`, `member_address`, and `probe_known` succeed with synthetic values.
     pub restore_scripted: Mutex<bool>,
+    /// Recorded `direct_suspend_vm(environment_id)` calls.
+    pub direct_suspend_calls: Mutex<Vec<String>>,
+    /// Recorded `direct_resume_vm(environment_id)` calls.
+    pub direct_resume_calls: Mutex<Vec<String>>,
+    /// Scripted outcome for `direct_suspend_vm` (`None` returns `Unsupported`).
+    pub direct_suspend_outcome: Mutex<Option<Result<super::DirectVmSleepOutcome, String>>>,
+    /// Scripted outcome for `direct_resume_vm` (`None` returns `Unsupported`).
+    pub direct_resume_outcome: Mutex<Option<Result<super::DirectVmSleepOutcome, String>>>,
 }
 
 #[async_trait]
@@ -457,6 +465,40 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
 
     fn has_metal_driver(&self) -> bool {
         self.has_metal
+    }
+
+    async fn direct_suspend_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.direct_suspend_calls
+            .lock()
+            .unwrap()
+            .push(environment_id.to_owned());
+        match self.direct_suspend_outcome.lock().unwrap().clone() {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            None => Ok(super::DirectVmSleepOutcome::Unsupported),
+        }
+    }
+
+    async fn direct_resume_vm(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.direct_resume_calls
+            .lock()
+            .unwrap()
+            .push(environment_id.to_owned());
+        match self.direct_resume_outcome.lock().unwrap().clone() {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            None => Ok(super::DirectVmSleepOutcome::Unsupported),
+        }
     }
 
     fn measured_init_data(&self, _intent: &RenderingIntent) -> anyhow::Result<Option<String>> {

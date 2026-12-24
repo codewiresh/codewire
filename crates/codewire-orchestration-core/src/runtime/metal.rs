@@ -909,6 +909,22 @@ impl RuntimeLifecycle for MetalDriver {
             .await
     }
 
+    async fn direct_suspend_vm(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.direct_sleep_vm_http(environment_id, "suspend").await
+    }
+
+    async fn direct_resume_vm(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<super::DirectVmSleepOutcome> {
+        self.direct_sleep_vm_http(environment_id, "resume").await
+    }
+
     fn check_rendering(&self, intent: &RenderingIntent) -> anyhow::Result<()> {
         self.require_org_allowed(&intent.identity.organization_id)?;
         if intent.isolation == Isolation::Confidential {
