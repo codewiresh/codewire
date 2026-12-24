@@ -957,6 +957,7 @@ pub struct HostedGuestVmmBackend {
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
+    dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
     oci_image_cache: OciImageCacheState,
 }
 
@@ -1021,6 +1022,18 @@ impl HostedGuestVmmBackend {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
 
+        let dm_thin = crate::dm_thin::DmThinPool::from_env()
+            .map_err(|err| anyhow!("configure dm-thin pool: {err}"))?
+            .map(Arc::new);
+        let disk_io_limits = crate::dm_thin::parse_disk_io_limits_from_env()
+            .map_err(|err| anyhow!("configure disk IO limits: {err}"))?;
+        let disk_rate_limiter = codewire_local_vmm::cloud_hypervisor::DiskRateLimiter::new(
+            disk_io_limits.max_bw_bytes_per_sec,
+            disk_io_limits.max_iops,
+            disk_io_limits.refill_time_ms,
+        )
+        .map_err(|err| anyhow!("build Cloud Hypervisor disk rate limiter: {err}"))?;
+
         let config = MetalHostedGuestConfig {
             runtime_root,
             cw_binary,
@@ -1033,6 +1046,7 @@ impl HostedGuestVmmBackend {
             hosted_env,
             pre_admitted_runtime: None,
             inline_binding_pubkey,
+            disk_rate_limiter: Some(disk_rate_limiter),
         };
         let base_uid = std::env::var("CW_METAL_UID_BASE")
             .ok()
@@ -1111,6 +1125,7 @@ impl HostedGuestVmmBackend {
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots,
+            dm_thin,
             oci_image_cache,
         }))
     }
@@ -1425,6 +1440,7 @@ impl HostedGuestVmmBackend {
                 disk_gib: shape.disk_gib,
                 custom_image,
                 standby_claim_uid: None,
+                workspace_block_device: None,
             },
             output_dir: tmp_out.clone(),
             key: key.to_owned(),
@@ -1929,6 +1945,7 @@ impl HostedGuestVmmBackend {
             custom_image,
             restore_generation: None,
             inline_binding: spec.inline_binding.clone(),
+            workspace_block_device: None,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -2425,6 +2442,7 @@ impl HostedGuestVmmBackend {
                 disk_gib: shape.disk_gib,
                 custom_image: custom_image.clone(),
                 standby_claim_uid: Some(standby_claim_uid.clone()),
+                workspace_block_device: None,
             },
         })
         .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
@@ -2571,6 +2589,7 @@ impl HostedGuestVmmBackend {
             custom_image: standby.custom_image.clone(),
             restore_generation: None,
             inline_binding: spec.inline_binding.clone(),
+            workspace_block_device: None,
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -2908,12 +2927,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
 
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
-        // ColdBoot creates with no existing engine_root / state.raw. On a
-        // stop_vm -> start_vm resume, skip both and reuse the stopped VM's
-        // existing engine_root so persistent workspace state is preserved.
+        // ColdBoot creates with no existing engine_root / state.raw and when
+        // file-backed storage is active (dm-thin LVs boot directly on raw block
+        // devices with `direct=on,disable_io_uring=off`).
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
+            && self.dm_thin.is_none()
         {
             let shape = WarmPoolShape {
                 vcpus: spec.resources.vcpus,
@@ -3064,12 +3084,32 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
 
         let engine_root = cold_boot_engine_root;
-        self.prepare_engine_root(
-            &engine_root,
-            cold_boot_uid,
-            cold_boot_gid,
-            spec.resources.disk_gib,
-        )?;
+        let workspace_block_device = if let Some(pool) = &self.dm_thin {
+            self.prepare_engine_root_dir(&engine_root, cold_boot_uid, cold_boot_gid)?;
+            // Unified disk size includes workspace + docker + root headroom (matches
+            // `PodSettings::unified_disk_bytes()`), rounded up to whole GiB.
+            let unified_disk_gib = crate::dm_thin::unified_vm_disk_gib(spec.resources.disk_gib);
+            let vol =
+                pool.ensure_vm_volume(&spec.vm_id, unified_disk_gib, cold_boot_uid, cold_boot_gid)?;
+            tracing::info!(
+                vm_id = %spec.vm_id,
+                lv_name = %vol.lv_name,
+                device = %vol.device_path.display(),
+                size_gib = vol.size_gib,
+                cloned_from_template = vol.cloned_from_template,
+                reused_existing = vol.reused_existing,
+                "provisioned dm-thin block device for hosted guest"
+            );
+            Some(vol.device_path)
+        } else {
+            self.prepare_engine_root(
+                &engine_root,
+                cold_boot_uid,
+                cold_boot_gid,
+                spec.resources.disk_gib,
+            )?;
+            None
+        };
         let custom_image = match &cached_oci {
             Some(cached) => {
                 let staged_dir = stage_cached_oci_image_into_engine_root(
@@ -3098,6 +3138,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             custom_image,
             restore_generation: spec.restore_generation,
             inline_binding: spec.inline_binding.clone(),
+            workspace_block_device,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -3332,6 +3373,15 @@ impl VmmBackend for HostedGuestVmmBackend {
         self.runtime_logs.remove(vm_id);
         if let Some((engine_root, _owner_uid)) = tracked_root {
             let _ = fs::remove_dir_all(&engine_root);
+        }
+        if let Some(pool) = &self.dm_thin
+            && let Err(err) = pool.remove_vm_volume(vm_id)
+        {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %err,
+                "failed to remove dm-thin LV during destroy"
+            );
         }
         Ok(())
     }
@@ -3772,6 +3822,7 @@ mod tests {
             hosted_env: BTreeMap::new(),
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
+            disk_rate_limiter: None,
         };
         let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
         let custom_key = compute_golden_snapshot_key_for_image(
@@ -3807,6 +3858,7 @@ mod tests {
                 state_root.join("golden-staging"),
                 220_000,
             )),
+            dm_thin: None,
             oci_image_cache: OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),

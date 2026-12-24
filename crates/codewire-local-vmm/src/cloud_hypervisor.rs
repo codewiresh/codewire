@@ -70,6 +70,89 @@ pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_rep
 /// 100 ms cool-down floor).
 pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=157286400,bw_one_time_burst=314572800,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
 
+/// Default `metal-v2` per-VM disk bandwidth ceiling (600 MiB/s) for direct
+/// local NVMe / `dm-thin` workspace disks (#8109 Lever L2).
+pub const METAL_DEFAULT_DISK_MAX_BW_BYTES_PER_SEC: u64 = 600 * 1024 * 1024;
+/// Default `metal-v2` per-VM disk IOPS ceiling.
+pub const METAL_DEFAULT_DISK_MAX_IOPS: u64 = 3_000;
+/// Default token-bucket refill window (ms) for Cloud Hypervisor rate limiters.
+pub const DEFAULT_DISK_REFILL_TIME_MS: u64 = 1_000;
+const MIN_DISK_BW_BYTES_PER_SEC: u64 = 1024 * 1024;
+const MAX_DISK_BW_BYTES_PER_SEC: u64 = 4 * 1024 * 1024 * 1024;
+const MIN_DISK_IOPS: u64 = 100;
+const MAX_DISK_IOPS: u64 = 200_000;
+const MIN_DISK_REFILL_TIME_MS: u64 = 100;
+const MAX_DISK_REFILL_TIME_MS: u64 = 10_000;
+
+/// Validated Cloud Hypervisor inline `--disk` token-bucket rate limiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskRateLimiter {
+    pub bw_bytes_per_sec: u64,
+    pub bw_one_time_burst: u64,
+    pub ops_per_sec: u64,
+    pub ops_one_time_burst: u64,
+    pub refill_time_ms: u64,
+}
+
+impl DiskRateLimiter {
+    /// Default `metal-v2` rate limiter: 600 MiB/s sustained (1,200 MiB burst),
+    /// 3,000 IOPS sustained (6,000 IOPS burst), 1,000 ms refill window.
+    pub const fn metal_default() -> Self {
+        Self {
+            bw_bytes_per_sec: METAL_DEFAULT_DISK_MAX_BW_BYTES_PER_SEC,
+            bw_one_time_burst: METAL_DEFAULT_DISK_MAX_BW_BYTES_PER_SEC * 2,
+            ops_per_sec: METAL_DEFAULT_DISK_MAX_IOPS,
+            ops_one_time_burst: METAL_DEFAULT_DISK_MAX_IOPS * 2,
+            refill_time_ms: DEFAULT_DISK_REFILL_TIME_MS,
+        }
+    }
+
+    /// Build a validated rate limiter from sustained bandwidth (bytes/s),
+    /// sustained IOPS, and refill window (ms), with 2x one-time burst headroom.
+    pub fn new(
+        bw_bytes_per_sec: u64,
+        ops_per_sec: u64,
+        refill_time_ms: u64,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        let limiter = Self {
+            bw_bytes_per_sec,
+            bw_one_time_burst: bw_bytes_per_sec.saturating_mul(2),
+            ops_per_sec,
+            ops_one_time_burst: ops_per_sec.saturating_mul(2),
+            refill_time_ms,
+        };
+        limiter.validate()?;
+        Ok(limiter)
+    }
+
+    pub fn validate(&self) -> Result<(), CloudHypervisorConfigError> {
+        if !(MIN_DISK_BW_BYTES_PER_SEC..=MAX_DISK_BW_BYTES_PER_SEC).contains(&self.bw_bytes_per_sec)
+            || self.bw_one_time_burst < self.bw_bytes_per_sec
+            || self.bw_one_time_burst > MAX_DISK_BW_BYTES_PER_SEC.saturating_mul(2)
+            || !(MIN_DISK_IOPS..=MAX_DISK_IOPS).contains(&self.ops_per_sec)
+            || self.ops_one_time_burst < self.ops_per_sec
+            || self.ops_one_time_burst > MAX_DISK_IOPS.saturating_mul(2)
+            || !(MIN_DISK_REFILL_TIME_MS..=MAX_DISK_REFILL_TIME_MS).contains(&self.refill_time_ms)
+        {
+            return Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--disk" });
+        }
+        Ok(())
+    }
+
+    pub fn to_ch_args(&self) -> String {
+        format!(
+            "bw_size={},bw_one_time_burst={},bw_refill_time={},ops_size={},ops_one_time_burst={},ops_refill_time={}",
+            self.bw_bytes_per_sec,
+            self.bw_one_time_burst,
+            self.refill_time_ms,
+            self.ops_per_sec,
+            self.ops_one_time_burst,
+            self.refill_time_ms,
+        )
+    }
+}
+
 const FORBIDDEN_FLAGS: &[&str] = &[
     "--device",
     "--firmware",
@@ -118,6 +201,12 @@ pub struct CloudHypervisorConfig {
     /// `VIRTIO_BLK_F_DISCARD` enabled so guest `FITRIM` reclaims underlying
     /// thin-pool extents.
     pub state_disk_is_block: bool,
+    /// When `true`, explicitly enable Linux `io_uring` (`disable_io_uring=off`)
+    /// on the `cw-state` virtio-blk device (#8109 Lever L2).
+    pub state_disk_io_uring: bool,
+    /// Optional custom inline token-bucket rate limiter overriding
+    /// [`DEFAULT_DISK_RATE_LIMITER_ARGS`] on hosted guest-writable disks.
+    pub disk_rate_limiter: Option<DiskRateLimiter>,
     pub docker_disk: Option<PathBuf>,
     /// Separate root generation disk (`CWROOT1` / `root.raw`). Always `Some`
     /// for legacy 3-disk and local VMs; always `None` for unified 1-disk
@@ -333,6 +422,8 @@ impl CloudHypervisorConfig {
             initramfs: artifacts.initramfs.path().to_owned(),
             state_disk,
             state_disk_is_block: false,
+            state_disk_io_uring: false,
+            disk_rate_limiter: None,
             docker_disk: None,
             root_disk,
             seed_disk,
@@ -367,6 +458,27 @@ impl CloudHypervisorConfig {
         is_block: bool,
     ) -> Result<Self, CloudHypervisorConfigError> {
         self.state_disk_is_block = is_block;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Explicitly enable Linux `io_uring` (`disable_io_uring=off`) on the
+    /// `cw-state` disk (#8109 Lever L2).
+    pub fn with_state_disk_io_uring(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.state_disk_io_uring = enabled;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Override the inline virtio-blk rate limiter on hosted guest-writable disks.
+    pub fn with_disk_rate_limiter(
+        mut self,
+        limiter: Option<DiskRateLimiter>,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.disk_rate_limiter = limiter;
         self.validate()?;
         Ok(self)
     }
@@ -514,6 +626,9 @@ impl CloudHypervisorConfig {
         {
             return Err(CloudHypervisorConfigError::InvalidMemorySize);
         }
+        if let Some(limiter) = &self.disk_rate_limiter {
+            limiter.validate()?;
+        }
         if self.virtiofs.len() > MAX_DIRECT_SHARES {
             return Err(CloudHypervisorConfigError::InvalidVirtioFsCount);
         }
@@ -630,11 +745,19 @@ impl CloudHypervisorConfig {
         } else {
             "off"
         };
+        let state_io_uring = if self.state_disk_io_uring {
+            ",disable_io_uring=off"
+        } else {
+            ""
+        };
         // Multi-tenant hosted VMs rate-limit guest-writable disks so one
         // noisy sandbox cannot saturate shared NVMe/dm-thin I/O (#7979).
         // Local single-user VMs omit the throttle.
         let disk_rate_limit = if self.hosted_egress.is_some() {
-            format!(",{DEFAULT_DISK_RATE_LIMITER_ARGS}")
+            match self.disk_rate_limiter {
+                Some(limiter) => format!(",{}", limiter.to_ch_args()),
+                None => format!(",{DEFAULT_DISK_RATE_LIMITER_ARGS}"),
+            }
         } else {
             String::new()
         };
@@ -642,7 +765,7 @@ impl CloudHypervisorConfig {
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
+                "path={},readonly=off,direct={state_direct}{state_io_uring},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -1887,5 +2010,83 @@ mod tests {
             config().with_live_resize_headroom(None, Some(100)),
             Err(CloudHypervisorConfigError::InvalidMemorySize)
         ));
+    }
+
+    #[test]
+    fn dm_thin_block_disk_enables_direct_io_uring_and_configurable_600_mib_rate_limiter() {
+        let artifacts = AdmittedArtifacts {
+            cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
+            virtiofsd: None,
+            kernel: artifact("/artifacts/kernel"),
+            initramfs: artifact("/artifacts/initramfs"),
+            igvm: None,
+        };
+        let metal_default = DiskRateLimiter::metal_default();
+        assert_eq!(
+            metal_default.bw_bytes_per_sec,
+            METAL_DEFAULT_DISK_MAX_BW_BYTES_PER_SEC
+        );
+        assert_eq!(metal_default.bw_bytes_per_sec, 600 * 1024 * 1024);
+
+        let unified = CloudHypervisorConfig::new_unified(
+            &artifacts,
+            "/dev/cw-vg/cw-vm-sandbox-1".into(),
+            "c".repeat(64),
+            "/state/seed/seed.raw".into(),
+            None,
+            "/state/api/api.sock".into(),
+            "/state/diagnostics/events.json".into(),
+            "/state/vsock/hybrid.sock".into(),
+            "/state/diagnostics/serial.log".into(),
+            "/state/diagnostics/vmm.log".into(),
+            7,
+            DEFAULT_VCPUS,
+            DEFAULT_MEMORY_MIB,
+        )
+        .unwrap()
+        .with_state_disk_is_block(true)
+        .unwrap()
+        .with_state_disk_io_uring(true)
+        .unwrap()
+        .with_disk_rate_limiter(Some(metal_default))
+        .unwrap()
+        .with_hosted_egress(Some(HostedEgressMode::Broker));
+        let command = unified.command().unwrap();
+        command.validate_allowlist().unwrap();
+        let disk_arg = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert!(
+            disk_arg.contains(
+                "path=/dev/cw-vg/cw-vm-sandbox-1,readonly=off,direct=on,disable_io_uring=off,id=cw-state,serial=CWSTATE1,"
+            ) && disk_arg.contains("sparse=on")
+                && disk_arg.contains("bw_size=629145600,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000"),
+            "unexpected dm-thin disk arg: {disk_arg}"
+        );
+
+        // Custom bandwidth override (1 GiB/s, 8000 IOPS).
+        let custom = DiskRateLimiter::new(1024 * 1024 * 1024, 8_000, 1_000).unwrap();
+        let custom_cmd = unified
+            .with_disk_rate_limiter(Some(custom))
+            .unwrap()
+            .command()
+            .unwrap();
+        custom_cmd.validate_allowlist().unwrap();
+        let custom_disk = custom_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert!(custom_disk.contains("bw_size=1073741824"));
+        assert!(custom_disk.contains("ops_size=8000"));
+
+        // Invalid rate-limiter bounds fail closed.
+        assert!(DiskRateLimiter::new(0, 3_000, 1_000).is_err());
+        assert!(DiskRateLimiter::new(600 * 1024 * 1024, 10, 1_000).is_err());
+        assert!(DiskRateLimiter::new(600 * 1024 * 1024, 3_000, 50).is_err());
     }
 }

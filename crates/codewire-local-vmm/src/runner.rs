@@ -308,6 +308,10 @@ pub struct CloudHypervisorRunner {
     vmm_netns_launcher: Option<Arc<VmmNetnsLauncherClient>>,
     #[cfg(target_os = "linux")]
     live_resize_headroom: bool,
+    #[cfg(target_os = "linux")]
+    state_disk_io_uring: bool,
+    #[cfg(target_os = "linux")]
+    disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
     /// `artifacts` is admitted once, in `new`, and never replaced.
@@ -359,6 +363,10 @@ impl CloudHypervisorRunner {
             vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
+            #[cfg(target_os = "linux")]
+            state_disk_io_uring: false,
+            #[cfg(target_os = "linux")]
+            disk_rate_limiter: None,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         })
@@ -574,6 +582,10 @@ impl CloudHypervisorRunner {
         } else {
             config
         };
+        #[cfg(target_os = "linux")]
+        let config = config
+            .with_state_disk_io_uring(self.state_disk_io_uring)?
+            .with_disk_rate_limiter(self.disk_rate_limiter)?;
         #[cfg(target_os = "linux")]
         let admitting = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -4945,6 +4957,10 @@ mod tests {
             vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
+            #[cfg(target_os = "linux")]
+            state_disk_io_uring: false,
+            #[cfg(target_os = "linux")]
+            disk_rate_limiter: None,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         };

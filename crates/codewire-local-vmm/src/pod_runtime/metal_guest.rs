@@ -87,6 +87,10 @@ pub struct MetalHostedGuestConfig {
     /// workspace bindings (`CODEWIRE_INLINE_BINDING_PUBKEY`, #8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_binding_pubkey: Option<String>,
+    /// Optional per-VM virtio-blk rate limiter overriding the 600 MiB/s
+    /// `metal-v2` default (#8109 Lever L2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
 }
 
 /// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
@@ -224,6 +228,11 @@ pub struct MetalHostedStandbySpec {
     /// (#8109). Must remain `None` for golden snapshot capture (pre-handover).
     #[serde(default)]
     pub standby_claim_uid: Option<String>,
+    /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
+    /// attached directly with `direct=on,disable_io_uring=off,sparse=on`
+    /// instead of file-backed `state.raw` (#8109 Lever L2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_block_device: Option<PathBuf>,
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
@@ -252,6 +261,11 @@ pub struct MetalHostedVmSpec {
     /// `HostedMessage::Tokens` (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_binding: Option<SignedInlineBinding>,
+    /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
+    /// attached directly with `direct=on,disable_io_uring=off,sparse=on`
+    /// instead of file-backed `state.raw` (#8109 Lever L2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_block_device: Option<PathBuf>,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -426,7 +440,10 @@ async fn init_metal_hosted_runner(
             .with_admitted_cw_runtime_disk(admitted_cw_runtime)
             .with_isolate_vmm_netns(true)
             .with_vmm_netns_launcher(crate::runner::process_vmm_netns_launcher())
-            .with_live_resize_headroom(true);
+            .with_live_resize_headroom(true)
+            .with_disk_rate_limiter(Some(
+                crate::cloud_hypervisor::DiskRateLimiter::metal_default(),
+            ));
             return Ok((runner, catalog));
         }
     }
@@ -440,7 +457,10 @@ async fn init_metal_hosted_runner(
     .with_admitted_cw_runtime_disk(admitted_cw_runtime)
     .with_isolate_vmm_netns(true)
     .with_vmm_netns_launcher(crate::runner::process_vmm_netns_launcher())
-    .with_live_resize_headroom(true);
+    .with_live_resize_headroom(true)
+    .with_disk_rate_limiter(Some(
+        crate::cloud_hypervisor::DiskRateLimiter::metal_default(),
+    ));
     Ok((runner, catalog))
 }
 
@@ -468,15 +488,24 @@ async fn boot_standby_with_runner(
     let t_runner_init = Instant::now();
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let runner = runner
+        .with_state_disk_io_uring(spec.workspace_block_device.is_some())
+        .with_disk_rate_limiter(Some(
+            cfg.disk_rate_limiter
+                .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
+        ));
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
-    let state_exists = engine_root
-        .join("vms")
-        .join(POD_VM_ID.to_string())
-        .join("disks")
-        .join("state.raw")
-        .exists();
+    let state_exists = match &spec.workspace_block_device {
+        Some(block_dev) => crate::state::StateDiskIdentity::capture_block_device(block_dev).is_ok(),
+        None => engine_root
+            .join("vms")
+            .join(POD_VM_ID.to_string())
+            .join("disks")
+            .join("state.raw")
+            .exists(),
+    };
     let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
         Some(custom) => (
             custom.image_ref.clone(),
@@ -512,7 +541,7 @@ async fn boot_standby_with_runner(
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
-        workspace_block_device: None,
+        workspace_block_device: spec.workspace_block_device.clone(),
         migration_generation: None,
         migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
         migration_peer_cert_sha256: None,
@@ -532,7 +561,7 @@ async fn boot_standby_with_runner(
     };
 
     #[cfg(target_os = "linux")]
-    if state_exists {
+    if state_exists && spec.workspace_block_device.is_none() {
         runner
             .grow_hosted_disks(POD_VM_ID, settings.unified_disk_bytes(), None, None)
             .await?;
@@ -812,6 +841,7 @@ pub async fn boot_metal_hosted_vm_with_records(
             disk_gib: spec.disk_gib,
             custom_image: spec.custom_image.clone(),
             standby_claim_uid: None,
+            workspace_block_device: spec.workspace_block_device.clone(),
         },
     )
     .await?;
@@ -1438,6 +1468,10 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     let t_runner_init = Instant::now();
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let runner = runner.with_disk_rate_limiter(Some(
+        cfg.disk_rate_limiter
+            .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
+    ));
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -1628,6 +1662,7 @@ mod tests {
             hosted_env,
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
+            disk_rate_limiter: None,
         }
     }
 
@@ -1644,6 +1679,7 @@ mod tests {
             custom_image: None,
             restore_generation: None,
             inline_binding: None,
+            workspace_block_device: None,
         }
     }
 

@@ -309,6 +309,10 @@ pub struct VmAdmissionPolicy {
     /// Optional lowercase 64-hex SHA-256 digest from `artifacts.lock` pinning
     /// the exact bytes of `pinned_igvm_path`.
     pub pinned_igvm_sha256: Option<String>,
+    /// Optional trusted `/dev/<vg>` directory when `dm-thin` block storage is
+    /// enabled on this node (#8109 Lever L2). When `None`, every VM disk must
+    /// reside strictly inside `vm_state_dir`.
+    pub trusted_dm_thin_vg_dir: Option<PathBuf>,
 }
 
 impl VmAdmissionPolicy {
@@ -331,7 +335,13 @@ impl VmAdmissionPolicy {
             sev_snp_capable: false,
             pinned_igvm_path: None,
             pinned_igvm_sha256: None,
+            trusted_dm_thin_vg_dir: None,
         }
+    }
+
+    pub fn with_trusted_dm_thin_vg_dir(mut self, dir: PathBuf) -> Self {
+        self.trusted_dm_thin_vg_dir = Some(dir);
+        self
     }
 
     pub fn with_sev_snp_capable(mut self, capable: bool) -> Self {
@@ -793,15 +803,29 @@ impl VmAdmissionGate {
 
         let require_disk_exists =
             self.policy.require_existing_paths && matches!(req.launch_mode, LaunchMode::ColdBoot);
-        validate_exact_or_contained_path(
-            &req.disk_path,
-            &req.vm_state_dir,
-            None,
-            require_disk_exists,
-            PathKind::RegularFile,
-            AdmissionDenyReason::UntrustedRootfsPath,
-            "rootfs/disk",
-        )?;
+        if let Some(vg_dir) = self
+            .policy
+            .trusted_dm_thin_vg_dir
+            .as_deref()
+            .filter(|vg_dir| req.disk_path.starts_with(vg_dir))
+        {
+            validate_dm_thin_block_device(
+                &req.disk_path,
+                vg_dir,
+                require_disk_exists,
+                AdmissionDenyReason::UntrustedRootfsPath,
+            )?;
+        } else {
+            validate_exact_or_contained_path(
+                &req.disk_path,
+                &req.vm_state_dir,
+                None,
+                require_disk_exists,
+                PathKind::RegularFile,
+                AdmissionDenyReason::UntrustedRootfsPath,
+                "rootfs/disk",
+            )?;
+        }
 
         match &req.launch_mode {
             LaunchMode::ColdBoot
@@ -861,6 +885,104 @@ impl VmAdmissionGate {
 
         Ok(())
     }
+}
+
+fn validate_dm_thin_block_device(
+    candidate: &Path,
+    vg_dir: &Path,
+    require_exists: bool,
+    untrusted_reason: AdmissionDenyReason,
+) -> Result<(), (AdmissionDenyReason, String)> {
+    if has_disallowed_components(candidate) || has_disallowed_components(vg_dir) {
+        return Err((
+            AdmissionDenyReason::PathTraversal,
+            format!(
+                "dm-thin disk path {} contains traversal or relative components",
+                candidate.display()
+            ),
+        ));
+    }
+    if !candidate.is_absolute() || !vg_dir.is_absolute() {
+        return Err((
+            untrusted_reason,
+            format!("dm-thin disk path {} must be absolute", candidate.display()),
+        ));
+    }
+    if candidate.parent() != Some(vg_dir) {
+        return Err((
+            untrusted_reason,
+            format!(
+                "dm-thin disk path {} must be a direct child of {}",
+                candidate.display(),
+                vg_dir.display()
+            ),
+        ));
+    }
+    let lv_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            (
+                untrusted_reason,
+                format!(
+                    "dm-thin disk path {} has non-UTF-8 LV name",
+                    candidate.display()
+                ),
+            )
+        })?;
+    crate::dm_thin::validate_lvm_name(lv_name, "logical volume")
+        .map_err(|err| (untrusted_reason, err.to_string()))?;
+
+    if require_exists {
+        let dev_root = vg_dir.parent().unwrap_or(vg_dir);
+        let canon_dev_root = fs::canonicalize(dev_root).map_err(|err| {
+            (
+                untrusted_reason,
+                format!(
+                    "canonicalize dm-thin dev root {}: {err}",
+                    dev_root.display()
+                ),
+            )
+        })?;
+        let canon_candidate = fs::canonicalize(candidate).map_err(|err| {
+            (
+                untrusted_reason,
+                format!("canonicalize dm-thin disk {}: {err}", candidate.display()),
+            )
+        })?;
+        if !canon_candidate.starts_with(&canon_dev_root) || canon_candidate == canon_dev_root {
+            return Err((
+                AdmissionDenyReason::PathTraversal,
+                format!(
+                    "dm-thin disk {} resolves to {}, escaping {}",
+                    candidate.display(),
+                    canon_candidate.display(),
+                    canon_dev_root.display()
+                ),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            let meta = fs::metadata(&canon_candidate).map_err(|err| {
+                (
+                    untrusted_reason,
+                    format!("stat dm-thin disk {}: {err}", canon_candidate.display()),
+                )
+            })?;
+            if !meta.file_type().is_block_device() {
+                return Err((
+                    untrusted_reason,
+                    format!(
+                        "dm-thin disk {} ({}) must resolve to a block device",
+                        candidate.display(),
+                        canon_candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

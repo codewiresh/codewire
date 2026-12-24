@@ -516,6 +516,11 @@ async fn async_main() -> anyhow::Result<()> {
     let cpu_burst_max_vcpus: u32 = env_or(None, "CW_METAL_CPU_BURST_MAX_VCPUS", 0, |s| {
         s.parse().map_err(Into::into)
     })?;
+    let dm_thin_pool = codewire_metal_worker::dm_thin::DmThinPool::from_env()
+        .context("configure dm-thin block storage pool")?
+        .map(Arc::new);
+    let disk_io_limits = codewire_metal_worker::dm_thin::parse_disk_io_limits_from_env()
+        .context("configure per-VM disk IO limits")?;
 
     let mut tap_config = TapIsolationConfig::for_node(&config.node_name);
     tap_config.node_ip = tap_node_ip;
@@ -562,10 +567,15 @@ async fn async_main() -> anyhow::Result<()> {
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
             .with_cpu_burst_max_vcpus(cpu_burst_max_vcpus)
+            .with_disk_io_limits(disk_io_limits)
+            .context("configure per-VM disk IO limits")?
             .with_tap_isolation(Arc::clone(&tap_ebpf))
             .with_peer_auth_token(peer_auth_token)
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
             .with_migration_tunnel_port_range(migration_port_start, migration_port_end);
+    if let Some(pool) = dm_thin_pool.clone() {
+        manager = manager.with_dm_thin_pool(pool);
+    }
     if let Some(peer_tls) = peer_tls_config {
         manager = manager.with_peer_tls(peer_tls);
     }
@@ -650,6 +660,9 @@ async fn async_main() -> anyhow::Result<()> {
         migration_advertise_ip = %migration_advertise_ip,
         migration_port_start,
         migration_port_end,
+        dm_thin_enabled = dm_thin_pool.is_some(),
+        disk_max_bw_mib_per_sec = disk_io_limits.max_bw_bytes_per_sec / (1024 * 1024),
+        disk_max_iops = disk_io_limits.max_iops,
         "cw-metal-worker ready"
     );
 

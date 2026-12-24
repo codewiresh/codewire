@@ -14,7 +14,7 @@ use crate::types::{
     GrowDiskRequest, GrowDiskResponse, LaunchMode, ReplaceVmRequest, ReplaceVmResponse,
     ReplaceVmStatus, ResizeVmRequest, SetDesiredSizeRequest, VmPhase, VmRecord, VmResources,
 };
-use crate::vmm::{DiskIoLimits, DiskResizeOutcome, VmmHandle, VmmLaunchSpec};
+use crate::vmm::{DiskResizeOutcome, VmmHandle, VmmLaunchSpec};
 
 struct ReplacingGuard<'a> {
     manager: &'a MetalVmManager,
@@ -235,7 +235,7 @@ impl MetalVmManager {
         };
         let mut admission_spec = launch_spec_base;
         admission_spec.resources = effective_resources;
-        let io_limits = DiskIoLimits::default();
+        let io_limits = self.disk_io_limits;
         let confinement = self.vmm.confinement_posture(&admission_spec, io_limits);
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,

@@ -167,6 +167,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) netns: Option<NetnsHandle>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) tap_attached: bool,
+    pub(crate) dm_thin_vm_id: Option<String>,
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
@@ -183,6 +184,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             netns: None,
             uffd_session: None,
             tap_attached: false,
+            dm_thin_vm_id: None,
         }
     }
 
@@ -196,6 +198,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.netns = None;
         self.uffd_session = None;
         self.tap_attached = false;
+        self.dm_thin_vm_id = None;
     }
 }
 
@@ -204,6 +207,12 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         let manager = self.manager.borrow();
         if self.tap_attached {
             manager.tap_ebpf.detach_vm(&self.vm_id);
+        }
+        if let Some(dm_vm_id) = self.dm_thin_vm_id.take()
+            && let Some(pool) = &manager.dm_thin
+        {
+            // Best-effort rollback of freshly provisioned dm-thin LV on create failure.
+            let _ = pool.remove_vm_volume(&dm_vm_id);
         }
         if let Some(session) = self.uffd_session.take() {
             session.cancel_and_abort();
@@ -310,6 +319,10 @@ pub struct MetalVmManager {
     uffd_available: bool,
     sev_snp_capable: bool,
     igvm_path: Option<PathBuf>,
+    /// Optional local LVM2 `dm-thin` pool for direct block-backed VM disks (#8109 Lever L2).
+    pub(crate) dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
+    /// Per-VM Cloud Hypervisor disk bandwidth/IOPS rate limits (default 600 MiB/s).
+    pub(crate) disk_io_limits: DiskIoLimits,
     pub(crate) clearing_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub(crate) capture_clearer: Option<Arc<crate::manager_captures::CaptureClearer>>,
 }
@@ -402,6 +415,8 @@ impl MetalVmManager {
             uffd_available,
             sev_snp_capable,
             igvm_path: None,
+            dm_thin: None,
+            disk_io_limits: DiskIoLimits::default(),
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
         })
@@ -441,6 +456,28 @@ impl MetalVmManager {
             .with_pinned_igvm_sha256(sha256);
         self.admission = Arc::new(self.admission.with_updated_policy(policy));
         self
+    }
+
+    /// Enable direct local LVM2 `dm-thin` block storage for VM workspace disks
+    /// and admit its `/dev/<vg>` directory in [`VmAdmissionGate`] (#8109 Lever L2).
+    pub fn with_dm_thin_pool(mut self, pool: Arc<crate::dm_thin::DmThinPool>) -> Self {
+        let vg_dir = pool.vg_dev_dir();
+        self.dm_thin = Some(pool);
+        let policy = self
+            .admission
+            .policy()
+            .clone()
+            .with_trusted_dm_thin_vg_dir(vg_dir);
+        self.admission = Arc::new(self.admission.with_updated_policy(policy));
+        self
+    }
+
+    /// Configure the per-VM Cloud Hypervisor disk bandwidth and IOPS ceiling
+    /// enforced by [`VmAdmissionGate`] and attached VMMs (default 600 MiB/s).
+    pub fn with_disk_io_limits(mut self, limits: DiskIoLimits) -> Result<Self, WorkerError> {
+        limits.validate()?;
+        self.disk_io_limits = limits;
+        Ok(self)
     }
 
     /// Override the worker base memory headroom (MiB) reserved inside the
@@ -905,7 +942,38 @@ impl MetalVmManager {
         let netns = self.netns.create(&req.vm_id, uid_slot.slot_index)?;
         guard.netns = Some(netns.clone());
 
-        let disk_path = vm_state_dir.join("disk.raw");
+        let mut disk_path = vm_state_dir.join("disk.raw");
+        if let Some(pool) = &self.dm_thin
+            && req.confidential.is_none()
+        {
+            let lv_disk_gib = crate::dm_thin::unified_vm_disk_gib(resources.disk_gib);
+            match &req.launch_mode {
+                LaunchMode::ColdBoot => {
+                    let vol =
+                        pool.ensure_vm_volume(&req.vm_id, lv_disk_gib, uid_slot.uid, uid_slot.gid)?;
+                    guard.dm_thin_vm_id = Some(req.vm_id.clone());
+                    disk_path = vol.device_path;
+                }
+                LaunchMode::GoldenSnapshotFork { snapshot_id } => {
+                    if let Ok(snap_lv) = crate::dm_thin::snapshot_lv_name(snapshot_id)
+                        && pool.lv_exists(&snap_lv)?
+                    {
+                        let vol = pool.clone_from_snapshot(
+                            snapshot_id,
+                            &req.vm_id,
+                            lv_disk_gib,
+                            uid_slot.uid,
+                            uid_slot.gid,
+                        )?;
+                        guard.dm_thin_vm_id = Some(req.vm_id.clone());
+                        disk_path = vol.device_path;
+                    }
+                }
+                LaunchMode::ReceiveMigration
+                | LaunchMode::UffdLazyWake { .. }
+                | LaunchMode::CaptureRestore { .. } => {}
+            }
+        }
         let mut restore_generation = None;
         let snapshot_dir = match &req.launch_mode {
             LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => None,
@@ -959,7 +1027,10 @@ impl MetalVmManager {
             }
         };
 
-        if matches!(req.launch_mode, LaunchMode::ColdBoot) && !disk_path.exists() {
+        if matches!(req.launch_mode, LaunchMode::ColdBoot)
+            && guard.dm_thin_vm_id.is_none()
+            && !disk_path.exists()
+        {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
             fs::OpenOptions::new()
                 .create_new(true)
@@ -1057,7 +1128,7 @@ impl MetalVmManager {
             confidential: confidential_vmm.clone(),
         };
 
-        let io_limits = DiskIoLimits::default();
+        let io_limits = self.disk_io_limits;
         let confinement = self.vmm.confinement_posture(&launch_spec, io_limits);
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,
@@ -1380,7 +1451,7 @@ impl MetalVmManager {
             )
         };
 
-        let io_limits = DiskIoLimits::default();
+        let io_limits = self.disk_io_limits;
         let confinement = self.vmm.confinement_posture(&launch_spec, io_limits);
         let admission_req = VmAdmissionRequest::for_launch(
             &self.config.node_name,
@@ -1922,6 +1993,15 @@ impl MetalVmManager {
         let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
         let _ = fs::remove_dir_all(&managed.vm_state_dir);
+        if let Some(pool) = &self.dm_thin
+            && let Err(err) = pool.remove_vm_volume(vm_id)
+        {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %err,
+                "failed to remove dm-thin LV during destroy_vm"
+            );
+        }
         if cgroup_destroyed {
             self.uid_pool.release(managed.uid_slot);
         } else {

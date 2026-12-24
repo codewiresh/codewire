@@ -468,12 +468,9 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         custom_limits,
     )
     .expect("build rate-limited CH args");
-    assert!(
-        built
-            .args
-            .iter()
-            .any(|a| a == "path=/dev/vg0/sandbox-nn-1,image_type=raw,rate_limit_group=disk0")
-    );
+    assert!(built.args.iter().any(|a| {
+        a == "path=/dev/vg0/sandbox-nn-1,direct=on,disable_io_uring=off,sparse=on,image_type=raw,rate_limit_group=disk0"
+    }));
     assert!(built.args.iter().any(|a| {
         a == "id=disk0,bw_size=134217728,bw_refill_time=1000,ops_size=2500,ops_refill_time=1000"
     }));

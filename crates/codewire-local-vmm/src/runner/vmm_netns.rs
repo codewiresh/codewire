@@ -31,6 +31,22 @@ impl CloudHypervisorRunner {
         self.live_resize_headroom = enabled;
         self
     }
+
+    /// Explicitly enable Linux `io_uring` (`disable_io_uring=off`) on the
+    /// `cw-state` virtio-blk device (#8109 Lever L2).
+    pub fn with_state_disk_io_uring(mut self, enabled: bool) -> Self {
+        self.state_disk_io_uring = enabled;
+        self
+    }
+
+    /// Configure a custom inline virtio-blk rate limiter on hosted guest disks.
+    pub fn with_disk_rate_limiter(
+        mut self,
+        limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
+    ) -> Self {
+        self.disk_rate_limiter = limiter;
+        self
+    }
 }
 
 /// Pre-formatted identity map state captured before `fork` so `pre_exec` can

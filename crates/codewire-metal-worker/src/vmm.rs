@@ -27,9 +27,9 @@ use crate::error::WorkerError;
 use crate::types::{LaunchMode, VmResources, WarmPoolSlotHint};
 use crate::uid_pool::UidSlot;
 
-/// Default Cloud Hypervisor disk bandwidth ceiling per VM (150 MiB/s),
-/// aligned with [`DEFAULT_DISK_RATE_LIMITER_ARGS`].
-pub const DEFAULT_DISK_MAX_BW_BYTES_PER_SEC: u64 = 150 * 1024 * 1024;
+/// Default Cloud Hypervisor disk bandwidth ceiling per VM (600 MiB/s),
+/// aligned with [`DEFAULT_DISK_RATE_LIMITER_ARGS`] (#8109 Lever L2).
+pub const DEFAULT_DISK_MAX_BW_BYTES_PER_SEC: u64 = 600 * 1024 * 1024;
 /// Default Cloud Hypervisor disk IOPS ceiling per VM, aligned with
 /// [`DEFAULT_DISK_RATE_LIMITER_ARGS`].
 pub const DEFAULT_DISK_MAX_IOPS: u64 = 3_000;
@@ -146,8 +146,9 @@ pub struct VmmLaunchSpec {
 /// free-page reporting while keeping KSM (`mergeable=off`) disabled.
 pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_reporting=on";
 /// Default virtio-blk token-bucket rate limiter applied to cold-booted disks so
-/// one noisy sandbox cannot saturate host NVMe IO for co-located tenants.
-pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=157286400,bw_one_time_burst=314572800,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
+/// one noisy sandbox cannot saturate host NVMe IO for co-located tenants
+/// (600 MiB/s sustained, 1,200 MiB burst, 3,000 IOPS sustained; #8109 Lever L2).
+pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=629145600,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudHypervisorArgs {
@@ -335,22 +336,29 @@ impl CloudHypervisorArgs {
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
                 ]);
+                let direct_opts = if is_direct_block_disk(&spec.disk_path) {
+                    "direct=on,disable_io_uring=off,sparse=on,"
+                } else {
+                    ""
+                };
                 if let Some(group_arg) = rate_limit_arg {
                     args.extend([
                         "--rate-limit-group".to_owned(),
                         group_arg,
                         "--disk".to_owned(),
                         format!(
-                            "path={},image_type=raw,rate_limit_group=disk0",
-                            spec.disk_path.display()
+                            "path={},{}image_type=raw,rate_limit_group=disk0",
+                            spec.disk_path.display(),
+                            direct_opts
                         ),
                     ]);
                 } else {
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},image_type=raw,{}",
+                            "path={},{}image_type=raw,{}",
                             spec.disk_path.display(),
+                            direct_opts,
                             DEFAULT_DISK_RATE_LIMITER_ARGS
                         ),
                     ]);
@@ -546,6 +554,23 @@ impl CloudHypervisorArgs {
         }
         Ok(())
     }
+}
+
+/// Returns `true` when `disk_path` targets a direct raw block device (such as
+/// an LVM2 `dm-thin` logical volume under `/dev/<vg>/<lv>`) that should be
+/// attached to Cloud Hypervisor with `direct=on,disable_io_uring=off,sparse=on`.
+fn is_direct_block_disk(disk_path: &Path) -> bool {
+    if disk_path.starts_with("/dev/") {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = std::fs::metadata(disk_path) {
+            return meta.file_type().is_block_device();
+        }
+    }
+    false
 }
 
 /// Handle to a running VMM process managed by a [`VmmBackend`].

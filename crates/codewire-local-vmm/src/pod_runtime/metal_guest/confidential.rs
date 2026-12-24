@@ -521,6 +521,7 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
             )]),
             pre_admitted_runtime: None,
             inline_binding_pubkey: Some("a".repeat(64)),
+            disk_rate_limiter: None,
         };
         let settings =
             build_confidential_hosted_settings(&cfg, "claim-uid-1").expect("confidential settings");

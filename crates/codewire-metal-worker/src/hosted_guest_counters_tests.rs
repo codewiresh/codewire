@@ -27,6 +27,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         hosted_env: std::collections::BTreeMap::new(),
         pre_admitted_runtime: None,
         inline_binding_pubkey: None,
+        disk_rate_limiter: None,
     };
     HostedGuestVmmBackend {
         state_root: state_root.to_path_buf(),
@@ -39,6 +40,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         warm_pool_metrics: Mutex::new(None),
         memory_budget: Mutex::new(None),
         golden_snapshots: None,
+        dm_thin: None,
         oci_image_cache: OciImageCacheState::new(
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),

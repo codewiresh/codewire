@@ -82,6 +82,7 @@ impl Fixture {
             sev_snp_capable: false,
             pinned_igvm_path: None,
             pinned_igvm_sha256: None,
+            trusted_dm_thin_vg_dir: None,
         };
         let metrics = Arc::new(AdmissionMetrics::new().expect("metrics"));
         let sink = Arc::new(InMemoryAuditSink::default());
