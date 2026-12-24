@@ -175,6 +175,37 @@ fn the_reflink_probe_agrees_with_a_clone_and_leaves_nothing_behind() {
     assert_eq!(std::fs::read_dir(probe.path()).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_io_probe_rejects_tmpfs_and_unaligned_files_and_leaves_nothing_behind() {
+    if let Ok(shm_dir) = tempfile::tempdir_in("/dev/shm") {
+        let missing = shm_dir.path().join("state.raw");
+        assert!(!state_disk_or_dir_supports_direct_io(
+            &missing,
+            shm_dir.path()
+        ));
+        assert_eq!(std::fs::read_dir(shm_dir.path()).unwrap().count(), 0);
+    }
+
+    let workspace_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    if workspace_tmp.is_dir()
+        && let Ok(fs_dir) = tempfile::tempdir_in(&workspace_tmp)
+    {
+        let unaligned = fs_dir.path().join("unaligned.raw");
+        std::fs::write(&unaligned, vec![0x22u8; 4097]).unwrap();
+        assert!(!state_disk_or_dir_supports_direct_io(
+            &unaligned,
+            fs_dir.path()
+        ));
+
+        let probe_dir = fs_dir.path().join("probe");
+        std::fs::create_dir(&probe_dir).unwrap();
+        let missing = probe_dir.join("state.raw");
+        let _ = state_disk_or_dir_supports_direct_io(&missing, &probe_dir);
+        assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 0);
+    }
+}
+
 const REFUSED_WRITE_CHILD: &str = "CODEWIRE_FS_CLONE_REFUSED_WRITE_CHILD";
 
 /// Run in a child whose file-size limit is 8 MiB: the kernel refuses the

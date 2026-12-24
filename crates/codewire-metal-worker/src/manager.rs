@@ -2407,8 +2407,7 @@ fn prepare_cow_restore_dir(
 
     let golden_disk = golden_dir.join("disk.raw");
     if golden_disk.exists() {
-        fs::copy(&golden_disk, disk_path).map_err(WorkerError::Io)?;
-        fs::set_permissions(disk_path, fs::Permissions::from_mode(0o600))
+        crate::disk_io::copy_regular_reflink_or_sparse(&golden_disk, disk_path, 0o600, false)
             .map_err(WorkerError::Io)?;
         chown_if_root(disk_path, uid_slot.uid, uid_slot.gid)?;
     }
@@ -2462,8 +2461,7 @@ fn prepare_cow_restore_dir(
                 .map_err(WorkerError::Io)?;
             chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
         } else if fs::hard_link(&src, &dst).is_err() {
-            fs::copy(&src, &dst).map_err(WorkerError::Io)?;
-            fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))
+            crate::disk_io::copy_regular_reflink_or_sparse(&src, &dst, 0o400, false)
                 .map_err(WorkerError::Io)?;
             chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
         }

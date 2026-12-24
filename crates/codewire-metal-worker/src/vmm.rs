@@ -336,11 +336,8 @@ impl CloudHypervisorArgs {
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
                 ]);
-                let direct_opts = if is_direct_block_disk(&spec.disk_path) {
-                    "direct=on,disable_io_uring=off,sparse=on,"
-                } else {
-                    ""
-                };
+                let direct_opts =
+                    crate::disk_io::cloud_hypervisor_disk_direct_opts(&spec.disk_path);
                 if let Some(group_arg) = rate_limit_arg {
                     args.extend([
                         "--rate-limit-group".to_owned(),
@@ -554,23 +551,6 @@ impl CloudHypervisorArgs {
         }
         Ok(())
     }
-}
-
-/// Returns `true` when `disk_path` targets a direct raw block device (such as
-/// an LVM2 `dm-thin` logical volume under `/dev/<vg>/<lv>`) that should be
-/// attached to Cloud Hypervisor with `direct=on,disable_io_uring=off,sparse=on`.
-fn is_direct_block_disk(disk_path: &Path) -> bool {
-    if disk_path.starts_with("/dev/") {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::FileTypeExt as _;
-        if let Ok(meta) = std::fs::metadata(disk_path) {
-            return meta.file_type().is_block_device();
-        }
-    }
-    false
 }
 
 /// Handle to a running VMM process managed by a [`VmmBackend`].

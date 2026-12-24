@@ -171,8 +171,10 @@ pub(crate) fn read_regular_to_string_no_follow(path: &Path) -> io::Result<String
 
 /// Copy a regular file fd-to-fd without following symlinks at either source or
 /// destination, creating the destination with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+/// Uses O(1) CoW `ioctl(FICLONE)` reflink when supported, falling back to an
+/// extent-preserving sparse copy on non-reflink filesystems.
 pub(crate) fn copy_regular_no_follow(src: &Path, dst: &Path, dst_mode: u32) -> io::Result<u64> {
-    let mut src_file = open_regular_no_follow(src, libc::O_RDONLY, true)?;
+    let src_file = open_regular_no_follow(src, libc::O_RDONLY, true)?;
     let c_dst = path_to_cstring(dst)?;
     // SAFETY: `c_dst` is a valid NUL-terminated path and `dst_mode` is passed for `O_CREAT`.
     let dst_fd = unsafe {
@@ -186,9 +188,17 @@ pub(crate) fn copy_regular_no_follow(src: &Path, dst: &Path, dst_mode: u32) -> i
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `dst_fd` is a newly opened descriptor owned exclusively by this `File`.
-    let mut dst_file = unsafe { File::from_raw_fd(dst_fd) };
-    fchmod_fd(dst_file.as_raw_fd(), dst_mode)?;
-    io::copy(&mut src_file, &mut dst_file)
+    let dst_file = unsafe { File::from_raw_fd(dst_fd) };
+    let result = (|| {
+        fchmod_fd(dst_file.as_raw_fd(), dst_mode)?;
+        let (len, _) = crate::disk_io::clone_fd_reflink_or_sparse(&src_file, &dst_file)?;
+        Ok(len)
+    })();
+    if result.is_err() {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst); // best-effort cleanup of partial clone
+    }
+    result
 }
 
 /// `fchown(fd, uid, gid)` when running as effective root (`euid == 0`).

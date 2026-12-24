@@ -488,8 +488,16 @@ async fn boot_standby_with_runner(
     let t_runner_init = Instant::now();
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let state_disk_path = engine_root
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("disks")
+        .join("state.raw");
+    let use_direct_io = spec.workspace_block_device.is_some()
+        || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
     let runner = runner
-        .with_state_disk_io_uring(spec.workspace_block_device.is_some())
+        .with_state_disk_direct(use_direct_io)
+        .with_state_disk_io_uring(use_direct_io)
         .with_disk_rate_limiter(Some(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
@@ -1484,10 +1492,20 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     let t_runner_init = Instant::now();
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
-    let runner = runner.with_disk_rate_limiter(Some(
-        cfg.disk_rate_limiter
-            .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
-    ));
+    let state_disk_path = engine_root
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("disks")
+        .join("state.raw");
+    let use_direct_io =
+        crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let runner = runner
+        .with_state_disk_direct(use_direct_io)
+        .with_state_disk_io_uring(use_direct_io)
+        .with_disk_rate_limiter(Some(
+            cfg.disk_rate_limiter
+                .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
+        ));
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;

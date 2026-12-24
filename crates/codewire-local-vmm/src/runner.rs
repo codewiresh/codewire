@@ -309,6 +309,8 @@ pub struct CloudHypervisorRunner {
     #[cfg(target_os = "linux")]
     live_resize_headroom: bool,
     #[cfg(target_os = "linux")]
+    state_disk_direct: bool,
+    #[cfg(target_os = "linux")]
     state_disk_io_uring: bool,
     #[cfg(target_os = "linux")]
     disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
@@ -363,6 +365,8 @@ impl CloudHypervisorRunner {
             vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
+            #[cfg(target_os = "linux")]
+            state_disk_direct: false,
             #[cfg(target_os = "linux")]
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]
@@ -584,6 +588,7 @@ impl CloudHypervisorRunner {
         };
         #[cfg(target_os = "linux")]
         let config = config
+            .with_state_disk_direct(self.state_disk_direct)?
             .with_state_disk_io_uring(self.state_disk_io_uring)?
             .with_disk_rate_limiter(self.disk_rate_limiter)?;
         #[cfg(target_os = "linux")]
@@ -4957,6 +4962,8 @@ mod tests {
             vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
+            #[cfg(target_os = "linux")]
+            state_disk_direct: false,
             #[cfg(target_os = "linux")]
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]

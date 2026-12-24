@@ -6,6 +6,7 @@ pub mod cgroup;
 pub mod ch_api;
 pub mod confidential;
 pub mod credentials;
+pub mod disk_io;
 pub mod dm_thin;
 pub mod error;
 #[cfg(target_os = "linux")]

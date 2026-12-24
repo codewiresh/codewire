@@ -32,6 +32,13 @@ impl CloudHypervisorRunner {
         self
     }
 
+    /// Enable `direct=on` on the `cw-state` virtio-blk device for file-backed
+    /// disks on `O_DIRECT`-capable filesystems such as XFS (#8109).
+    pub fn with_state_disk_direct(mut self, enabled: bool) -> Self {
+        self.state_disk_direct = enabled;
+        self
+    }
+
     /// Explicitly enable Linux `io_uring` (`disable_io_uring=off`) on the
     /// `cw-state` virtio-blk device (#8109 Lever L2).
     pub fn with_state_disk_io_uring(mut self, enabled: bool) -> Self {

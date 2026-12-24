@@ -201,6 +201,9 @@ pub struct CloudHypervisorConfig {
     /// `VIRTIO_BLK_F_DISCARD` enabled so guest `FITRIM` reclaims underlying
     /// thin-pool extents.
     pub state_disk_is_block: bool,
+    /// When `true`, attach `state_disk` with `direct=on` even when it is a
+    /// regular file (e.g. 4 KiB-aligned `state.raw` on XFS/ext4/btrfs; #8109).
+    pub state_disk_direct: bool,
     /// When `true`, explicitly enable Linux `io_uring` (`disable_io_uring=off`)
     /// on the `cw-state` virtio-blk device (#8109 Lever L2).
     pub state_disk_io_uring: bool,
@@ -422,6 +425,7 @@ impl CloudHypervisorConfig {
             initramfs: artifacts.initramfs.path().to_owned(),
             state_disk,
             state_disk_is_block: false,
+            state_disk_direct: false,
             state_disk_io_uring: false,
             disk_rate_limiter: None,
             docker_disk: None,
@@ -458,6 +462,17 @@ impl CloudHypervisorConfig {
         is_block: bool,
     ) -> Result<Self, CloudHypervisorConfigError> {
         self.state_disk_is_block = is_block;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Enable `direct=on` on `state_disk` for file-backed disks on
+    /// `O_DIRECT`-capable filesystems such as XFS (#8109).
+    pub fn with_state_disk_direct(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.state_disk_direct = enabled;
         self.validate()?;
         Ok(self)
     }
@@ -740,7 +755,7 @@ impl CloudHypervisorConfig {
         // Hypervisor advertises `VIRTIO_BLK_F_DISCARD` and forwards guest
         // `FITRIM` as `fallocate(FALLOC_FL_PUNCH_HOLE)` / `BLKDISCARD` to
         // reclaim underlying LVM thin-pool extents.
-        let state_direct = if self.state_disk_is_block {
+        let state_direct = if self.state_disk_is_block || self.state_disk_direct {
             "on"
         } else {
             "off"
@@ -2088,5 +2103,56 @@ mod tests {
         assert!(DiskRateLimiter::new(0, 3_000, 1_000).is_err());
         assert!(DiskRateLimiter::new(600 * 1024 * 1024, 10, 1_000).is_err());
         assert!(DiskRateLimiter::new(600 * 1024 * 1024, 3_000, 50).is_err());
+    }
+
+    #[test]
+    fn file_backed_state_disk_enables_direct_io_uring_and_600_mib_rate_limiter() {
+        let artifacts = AdmittedArtifacts {
+            cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
+            virtiofsd: None,
+            kernel: artifact("/artifacts/kernel"),
+            initramfs: artifact("/artifacts/initramfs"),
+            igvm: None,
+        };
+        let metal_default = DiskRateLimiter::metal_default();
+        let unified = CloudHypervisorConfig::new_unified(
+            &artifacts,
+            "/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw".into(),
+            "c".repeat(64),
+            "/state/seed/seed.raw".into(),
+            None,
+            "/state/api/api.sock".into(),
+            "/state/diagnostics/events.json".into(),
+            "/state/vsock/hybrid.sock".into(),
+            "/state/diagnostics/serial.log".into(),
+            "/state/diagnostics/vmm.log".into(),
+            7,
+            DEFAULT_VCPUS,
+            DEFAULT_MEMORY_MIB,
+        )
+        .unwrap()
+        .with_state_disk_direct(true)
+        .unwrap()
+        .with_state_disk_io_uring(true)
+        .unwrap()
+        .with_disk_rate_limiter(Some(metal_default))
+        .unwrap()
+        .with_hosted_egress(Some(HostedEgressMode::Broker));
+        assert!(!unified.state_disk_is_block);
+        let command = unified.command().unwrap();
+        command.validate_allowlist().unwrap();
+        let disk_arg = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert!(
+            disk_arg.contains(
+                "path=/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw,readonly=off,direct=on,disable_io_uring=off,id=cw-state,serial=CWSTATE1,"
+            ) && disk_arg.contains("sparse=on")
+                && disk_arg.contains("bw_size=629145600"),
+            "unexpected file-backed direct disk arg: {disk_arg}"
+        );
     }
 }

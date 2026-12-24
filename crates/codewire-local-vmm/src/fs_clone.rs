@@ -420,5 +420,69 @@ pub(crate) fn shared_bytes(file: &File) -> Option<u64> {
     }
 }
 
+/// Cloud Hypervisor `direct=on` raw disk images require 4 KiB alignment.
+#[cfg(target_os = "linux")]
+const DIRECT_IO_ALIGNMENT_BYTES: u64 = 4096;
+
+/// Returns `true` when `file` resides on `tmpfs` or `ramfs`.
+#[cfg(target_os = "linux")]
+fn is_in_memory_fs(file: &File) -> bool {
+    let mut stat: libc::statfs = unsafe {
+        // SAFETY: `libc::statfs` is a C POD struct whose all-zeroes bit pattern
+        // is valid and immediately overwritten by `fstatfs` on success.
+        std::mem::zeroed()
+    };
+    // SAFETY: `file` is a live open descriptor and `&mut stat` points to valid
+    // writable `libc::statfs` storage.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return true;
+    }
+    // Linux `RAMFS_MAGIC` from `include/uapi/linux/magic.h` (not exported by `libc`).
+    const RAMFS_MAGIC: libc::c_long = 0x8584_58f6;
+    // `f_type` and `TMPFS_MAGIC` widths vary across Linux targets (FFI type).
+    let fs_type = stat.f_type as libc::c_long;
+    fs_type == (libc::TMPFS_MAGIC as libc::c_long) || fs_type == RAMFS_MAGIC
+}
+
+/// Returns `true` when `state_disk` (if it already exists) or a new file under
+/// `fallback_dir` supports Linux `O_DIRECT` (e.g. XFS, ext4, btrfs) and meets
+/// Cloud Hypervisor's 4 KiB alignment requirement. Returns `false` on `tmpfs`
+/// or any filesystem that rejects `O_DIRECT` with `EINVAL`.
+pub(crate) fn state_disk_or_dir_supports_direct_io(state_disk: &Path, fallback_dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(state_disk) {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+            let len = meta.len();
+            if len == 0 || !len.is_multiple_of(DIRECT_IO_ALIGNMENT_BYTES) {
+                return false;
+            }
+            return OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(state_disk)
+                .is_ok_and(|file| !is_in_memory_fs(&file));
+        }
+        let probe_path = fallback_dir.join(format!(".direct-io-probe-{}", uuid::Uuid::new_v4()));
+        let supported = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_DIRECT | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&probe_path)
+            .is_ok_and(|file| !is_in_memory_fs(&file));
+        let _ = std::fs::remove_file(&probe_path); // best-effort cleanup of probe file
+        supported
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state_disk, fallback_dir);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests;

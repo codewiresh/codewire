@@ -14,7 +14,7 @@
 //! - Restoring a capture verifies `stage == Kept` and `organization_id` match
 //!   strictly before staging any bytes into a new VM's volume root.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -42,60 +42,11 @@ const CHECKPOINT_VM_ID: &str = "5ead0001-0000-4000-8000-000000000001";
 pub type CaptureClearer =
     dyn Fn(&Path, CaptureVolumeMode) -> Result<Option<String>, String> + Send + Sync;
 
-#[cfg(target_os = "linux")]
-fn try_reflink(src: &File, dst: &File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd as _;
-    // Linux FICLONE ioctl (`_IOW(0x94, 9, int)` = 0x4004_9409).
-    const FICLONE: libc::c_ulong = 0x4004_9409;
-    // SAFETY: `dst` and `src` are valid open file descriptors; `FICLONE` takes
-    // the source fd by value and returns 0 on success or -1 with errno set.
-    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 /// Copy a regular file (refusing symlinks on the source), using Linux `FICLONE`
 /// CoW reflink when supported by the underlying filesystem and falling back to
-/// `io::copy`.
+/// an extent-preserving sparse copy.
 pub(crate) fn copy_regular_reflink_or_copy(src: &Path, dst: &Path, mode: u32) -> io::Result<u64> {
-    let meta = fs::symlink_metadata(src)?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing non-regular file {}", src.display()),
-        ));
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut src_file = {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(src)?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            File::open(src)?
-        }
-    };
-    let mut dst_file = OpenOptions::new().create_new(true).write(true).open(dst)?;
-    dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
-
-    #[cfg(target_os = "linux")]
-    if try_reflink(&src_file, &dst_file).is_ok() {
-        return Ok(meta.len());
-    }
-
-    let copied = io::copy(&mut src_file, &mut dst_file)?;
-    dst_file.sync_all()?;
-    Ok(copied)
+    crate::disk_io::copy_regular_reflink_or_sparse(src, dst, mode, true).map(|(len, _)| len)
 }
 
 /// Recursively copy a regular directory tree (refusing symlinks and special
