@@ -18,8 +18,8 @@ use codewire_metal_worker::overlay::{
 };
 use codewire_metal_worker::session::SessionRegistry;
 use codewire_metal_worker::types::{
-    AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode,
-    METAL_TUNNEL_PROTOCOL, NodeCapacity, VmPhase, VmRecord, VmResources,
+    AttestRequest, AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity,
+    VmPhase, VmRecord, VmResources,
 };
 use codewire_server_core::pod_identity::{
     PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity,
@@ -82,6 +82,7 @@ pub use tls::{
     CW_METAL_TLS_CA_CERT_PATH_ENV, CW_METAL_TLS_CLIENT_CERT_PATH_ENV,
     CW_METAL_TLS_CLIENT_KEY_PATH_ENV, MetalTlsConfig,
 };
+mod tunnel;
 mod uffd_wake;
 pub use uffd_wake::{UffdLazyWakeReceipt, UffdLazyWakeRequest};
 
@@ -145,6 +146,7 @@ fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
     client: reqwest::Client,
+    h2_tunnel_client: reqwest::Client,
     tunnel_client: reqwest::Client,
     config: MetalDriverConfig,
     next_endpoint: AtomicUsize,
@@ -208,11 +210,22 @@ impl MetalDriver {
             }
         }
         let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
+        let use_h2c = config.tls.is_none()
+            && config
+                .endpoints
+                .iter()
+                .all(|ep| ep.base_url.starts_with("http://"));
+        let h2_tunnel_client = tls::build_metal_h2_tunnel_http_client(
+            config.request_timeout,
+            use_h2c,
+            config.tls.as_ref(),
+        )?;
         let tunnel_client =
             tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
         let endpoint_count = config.endpoints.len();
         Ok(Self {
             client,
+            h2_tunnel_client,
             tunnel_client,
             config,
             next_endpoint: AtomicUsize::new(0),
@@ -318,11 +331,11 @@ impl MetalDriver {
                 }
             }
         }
-        for idx in 0..self.config.endpoints.len() {
-            if cached_idx == Some(idx) {
-                continue;
-            }
-            match self.fetch_vm_on(idx, vm_id).await {
+        let probes = (0..self.config.endpoints.len())
+            .filter(|&idx| cached_idx != Some(idx))
+            .map(|idx| async move { (idx, self.fetch_vm_on(idx, vm_id).await) });
+        for (idx, result) in futures_util::future::join_all(probes).await {
+            match result {
                 Ok(Some(rec)) => {
                     self.record_vm_endpoint(vm_id, idx);
                     return Ok(Some((idx, rec)));
@@ -411,43 +424,6 @@ impl MetalDriver {
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
         resp.json().await.with_context(|| format!("decode {url}"))
-    }
-
-    async fn open_vm_tunnel(&self, vm_id: &str, target: &str) -> anyhow::Result<RuntimeStream> {
-        let (idx, rec) = self
-            .find_vm(vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        anyhow::ensure!(
-            rec.phase == VmPhase::Running,
-            "metal VM {vm_id} is in phase {} (expected running)",
-            rec.phase.as_str()
-        );
-        let ep = &self.config.endpoints[idx];
-        let url = format!(
-            "{}/v1/vms/{vm_id}/connect/{target}",
-            ep.base_url.trim_end_matches('/')
-        );
-        let resp = self
-            .tunnel_client
-            .get(&url)
-            .version(reqwest::Version::HTTP_11)
-            .bearer_auth(&self.config.auth_token)
-            .header(reqwest::header::CONNECTION, "upgrade")
-            .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL)
-            .send()
-            .await
-            .with_context(|| format!("GET {url} (upgrade {METAL_TUNNEL_PROTOCOL})"))?;
-        if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("metal VM tunnel GET {url} returned {status}: {body}");
-        }
-        let upgraded = resp
-            .upgrade()
-            .await
-            .with_context(|| format!("upgrade stream for {url}"))?;
-        Ok(RuntimeStream::from_stream(upgraded))
     }
 
     fn record_to_member(placement: &Placement, rec: &VmRecord) -> RuntimeMember {
@@ -691,14 +667,13 @@ impl RuntimeClaims for MetalDriver {
             .clone()
             .unwrap_or_else(|| Self::vm_id_for_env(&claim.environment_id));
 
-        // On multi-worker fleets, check all workers first so a retry after a
-        // partial failure never schedules a duplicate VM on a different worker.
-        // On a single-worker fleet, `POST /v1/vms` itself atomically checks for
-        // `vm_id` and returns 409 Conflict if it already exists, so skipping
-        // the pre-POST `GET /v1/vms/{vm_id}` saves a full cross-DC round-trip
-        // on every fresh create while preserving retry idempotency.
-        if self.config.endpoints.len() > 1
-            && let Some((_, existing)) = self.find_vm(&vm_id).await?
+        // Only probe pre-POST when this driver already has a cached placement
+        // for `vm_id` (same-replica retry after a partial failure). Fresh
+        // creates skip the multi-worker `find_vm()` scan and go straight to
+        // `POST /v1/vms`, which atomically returns `409 Conflict` if `vm_id`
+        // already exists on the target worker.
+        if let Some(cached_idx) = self.endpoint_for_vm(&vm_id)
+            && let Ok(Some(existing)) = self.fetch_vm_on(cached_idx, &vm_id).await
         {
             return Ok(ClaimCreated {
                 claim: ClaimRef {
@@ -715,6 +690,8 @@ impl RuntimeClaims for MetalDriver {
                     .then(|| existing.virtual_ip.to_string()),
                 inline_bound: existing.inline_bound,
                 host_public_key_openssh: existing.host_public_key_openssh,
+                defaults_generation: existing.defaults_generation,
+                daemon_ready: existing.daemon_ready,
             });
         }
 
@@ -865,6 +842,8 @@ impl RuntimeClaims for MetalDriver {
                             .then(|| existing.virtual_ip.to_string()),
                         inline_bound: existing.inline_bound,
                         host_public_key_openssh: existing.host_public_key_openssh,
+                        defaults_generation: existing.defaults_generation,
+                        daemon_ready: existing.daemon_ready,
                     });
                 }
                 bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
@@ -892,6 +871,8 @@ impl RuntimeClaims for MetalDriver {
             member_ip: (!record.virtual_ip.is_unspecified()).then(|| record.virtual_ip.to_string()),
             inline_bound: record.inline_bound,
             host_public_key_openssh: record.host_public_key_openssh,
+            defaults_generation: record.defaults_generation,
+            daemon_ready: record.daemon_ready,
         })
     }
 }
@@ -2083,8 +2064,7 @@ impl RuntimeAccess for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        self.open_vm_tunnel(&vm_id, "ssh").await
+        self.open_env_tunnel(environment_id, "ssh").await
     }
 
     async fn daemon_stream(
@@ -2092,7 +2072,6 @@ impl RuntimeAccess for MetalDriver {
         _placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        self.open_vm_tunnel(&vm_id, "daemon").await
+        self.open_env_tunnel(environment_id, "daemon").await
     }
 }

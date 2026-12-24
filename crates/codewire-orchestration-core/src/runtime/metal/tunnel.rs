@@ -1,0 +1,267 @@
+//! Pooled HTTP/2 multiplexed guest vsock tunnels for [`super::MetalDriver`]
+//! (#8109).
+//!
+//! Opens full-duplex `POST /v1/vms/{vm_id}/tunnel/{target}` streams over each
+//! worker's persistent mTLS HTTP/2 connection instead of spending a fresh
+//! TCP+mTLS handshake on an unpooled HTTP/1.1 `Upgrade` per RPC. Retries once
+//! on stale-connection transport errors so worker restarts reconnect cleanly,
+//! and falls back to the legacy HTTP/1.1 `Upgrade` route only when talking to
+//! an older worker (`405`/`501`).
+
+use anyhow::{Context as _, anyhow, bail};
+use codewire_metal_worker::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
+use futures_util::StreamExt as _;
+use reqwest::StatusCode;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+use super::MetalDriver;
+use crate::runtime::RuntimeStream;
+
+const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 32;
+const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 64 * 1024;
+const H2_TUNNEL_CHUNK_BYTES: usize = 16 * 1024;
+
+enum H2TunnelOutcome {
+    Opened(RuntimeStream),
+    VmNotFound,
+    UnsupportedRoute,
+}
+
+impl MetalDriver {
+    /// Open a guest vsock tunnel for `environment_id` without a pre-tunnel
+    /// `GET /v1/vms/{vm_id}` round-trip when both `env_vm_index` and
+    /// `placement_index` are warm. Falls back to full incarnation resolution
+    /// (`resolve_vm_id_for_env`) on cache miss or `404 Not Found` (e.g. after
+    /// an in-place checkpoint restore swaps the active `vm_id`, #8549).
+    pub(super) async fn open_env_tunnel(
+        &self,
+        environment_id: &str,
+        target: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        let cached_vm_id = self
+            .env_vm_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(environment_id)
+            .cloned();
+        if let Some(vm_id) = cached_vm_id
+            && let Some(cached_idx) = self.endpoint_for_vm(&vm_id)
+        {
+            match self.open_h2_tunnel_on(cached_idx, &vm_id, target).await? {
+                H2TunnelOutcome::Opened(stream) => return Ok(stream),
+                H2TunnelOutcome::UnsupportedRoute => {
+                    return self
+                        .open_legacy_upgrade_tunnel_on(cached_idx, &vm_id, target)
+                        .await;
+                }
+                H2TunnelOutcome::VmNotFound => {
+                    self.forget_vm_endpoint(&vm_id);
+                    self.forget_env_vm(&vm_id);
+                }
+            }
+        }
+        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
+        self.open_vm_tunnel(&vm_id, target).await
+    }
+
+    pub(super) async fn open_vm_tunnel(
+        &self,
+        vm_id: &str,
+        target: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        // Fast path: when `placement_index` already knows the owning worker,
+        // open the multiplexed H2 stream directly with zero pre-tunnel
+        // `GET /v1/vms/{vm_id}` round-trip. The worker itself enforces
+        // `VmPhase::Running`, epoch fencing, and confidential SSH refusal.
+        if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
+            match self.open_h2_tunnel_on(cached_idx, vm_id, target).await? {
+                H2TunnelOutcome::Opened(stream) => return Ok(stream),
+                H2TunnelOutcome::UnsupportedRoute => {
+                    return self
+                        .open_legacy_upgrade_tunnel_on(cached_idx, vm_id, target)
+                        .await;
+                }
+                H2TunnelOutcome::VmNotFound => {
+                    self.forget_vm_endpoint(vm_id);
+                }
+            }
+        }
+
+        let (idx, rec) = self
+            .find_vm(vm_id)
+            .await?
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
+        anyhow::ensure!(
+            rec.phase == VmPhase::Running,
+            "metal VM {vm_id} is in phase {} (expected running)",
+            rec.phase.as_str()
+        );
+        match self.open_h2_tunnel_on(idx, vm_id, target).await? {
+            H2TunnelOutcome::Opened(stream) => Ok(stream),
+            H2TunnelOutcome::UnsupportedRoute => {
+                self.open_legacy_upgrade_tunnel_on(idx, vm_id, target).await
+            }
+            H2TunnelOutcome::VmNotFound => bail!("metal VM {vm_id} not found"),
+        }
+    }
+
+    async fn open_h2_tunnel_on(
+        &self,
+        idx: usize,
+        vm_id: &str,
+        target: &str,
+    ) -> anyhow::Result<H2TunnelOutcome> {
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/tunnel/{target}",
+            ep.base_url.trim_end_matches('/')
+        );
+
+        // Retry once on connection-level transport error so a stale pooled
+        // HTTP/2 connection (e.g. after worker restart or GOAWAY) reconnects
+        // cleanly without surfacing a transient failure to the caller.
+        for attempt in 0..2 {
+            let (req_tx, req_rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(
+                H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY,
+            );
+            let body = reqwest::Body::wrap_stream(ReceiverStream::new(req_rx));
+            let send_fut = self
+                .h2_tunnel_client
+                .post(&url)
+                .bearer_auth(&self.config.auth_token)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(body)
+                .send();
+
+            let resp = match tokio::time::timeout(self.config.request_timeout, send_fut).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) if attempt == 0 && is_reconnectable_h2_error(&err) => {
+                    tracing::debug!(
+                        vm_id,
+                        target,
+                        node = %ep.node_name,
+                        error = %err,
+                        "pooled metal H2 tunnel connection reset; reconnecting"
+                    );
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    return Err(err).with_context(|| format!("POST {url} (metal H2 tunnel)"));
+                }
+                Err(_) => {
+                    bail!("timed out opening metal H2 tunnel POST {url}");
+                }
+            };
+
+            let status = resp.status();
+            if status == StatusCode::OK {
+                return Ok(H2TunnelOutcome::Opened(bridge_h2_tunnel_stream(
+                    req_tx, resp,
+                )));
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Ok(H2TunnelOutcome::VmNotFound);
+            }
+            if matches!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+            ) {
+                return Ok(H2TunnelOutcome::UnsupportedRoute);
+            }
+            let body_text = resp.text().await.unwrap_or_default();
+            bail!("metal VM H2 tunnel POST {url} returned {status}: {body_text}");
+        }
+
+        bail!("metal VM H2 tunnel POST {url} failed after reconnect retry")
+    }
+
+    async fn open_legacy_upgrade_tunnel_on(
+        &self,
+        idx: usize,
+        vm_id: &str,
+        target: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/connect/{target}",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .tunnel_client
+            .get(&url)
+            .version(reqwest::Version::HTTP_11)
+            .bearer_auth(&self.config.auth_token)
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} (upgrade {METAL_TUNNEL_PROTOCOL})"))?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("metal VM tunnel GET {url} returned {status}: {body}");
+        }
+        let upgraded = resp
+            .upgrade()
+            .await
+            .with_context(|| format!("upgrade stream for {url}"))?;
+        Ok(RuntimeStream::from_stream(upgraded))
+    }
+}
+
+fn is_reconnectable_h2_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_request() || err.is_body()
+}
+
+fn bridge_h2_tunnel_stream(
+    req_tx: mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+    resp: reqwest::Response,
+) -> RuntimeStream {
+    let (client_half, bridge_half) = tokio::io::duplex(H2_TUNNEL_DUPLEX_BUFFER_BYTES);
+    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_half);
+    let mut resp_stream = resp.bytes_stream();
+
+    tokio::spawn(async move {
+        let upload = async move {
+            let mut buf = vec![0_u8; H2_TUNNEL_CHUNK_BYTES];
+            loop {
+                match bridge_read.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                        if req_tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(req_tx);
+        };
+
+        let download = async move {
+            while let Some(item) = resp_stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        if !chunk.is_empty() && bridge_write.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Best-effort EOF propagation to caller; caller may already have dropped its half.
+            let _ = bridge_write.shutdown().await;
+        };
+
+        tokio::join!(upload, download);
+    });
+
+    RuntimeStream::from_stream(client_half)
+}
+
+#[cfg(test)]
+#[path = "tunnel_tests.rs"]
+mod tunnel_tests;

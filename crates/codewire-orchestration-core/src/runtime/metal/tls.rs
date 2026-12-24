@@ -20,6 +20,8 @@ pub const CW_METAL_TLS_CLIENT_KEY_PATH_ENV: &str = "CW_METAL_TLS_CLIENT_KEY_PATH
 
 const READY_POLL_INITIAL: Duration = Duration::from_millis(50);
 const READY_POLL_MAX: Duration = Duration::from_millis(250);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Optional TLS/mTLS material for `MetalDriver` -> `cw-metal-worker` calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,31 +79,71 @@ pub(super) fn build_metal_http_client(
     timeout: Duration,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    build_metal_http_client_inner(Some(timeout), timeout, false, tls)
+    build_metal_http_client_inner(Some(timeout), timeout, HttpProtocolMode::Auto, tls)
 }
 
-/// Build an HTTP/1.1-only `reqwest::Client` for long-lived `Upgrade` stream
-/// tunnels (`daemon_stream` and `ssh_stream`) with bounded connect timeout and
-/// no whole-request body timeout.
+/// Build an HTTP/2-pooled `reqwest::Client` for multiplexed guest vsock stream
+/// tunnels (`POST /v1/vms/{vm_id}/tunnel/{target}`) with bounded connect
+/// timeout, HTTP/2 keep-alive pings, and no whole-request body timeout.
+pub(super) fn build_metal_h2_tunnel_http_client(
+    connect_timeout: Duration,
+    http2_prior_knowledge: bool,
+    tls: Option<&MetalTlsConfig>,
+) -> anyhow::Result<reqwest::Client> {
+    let mode = if http2_prior_knowledge {
+        HttpProtocolMode::Http2PriorKnowledge
+    } else {
+        HttpProtocolMode::Auto
+    };
+    build_metal_http_client_inner(None, connect_timeout, mode, tls)
+}
+
+/// Build an HTTP/1.1-only `reqwest::Client` for legacy `Upgrade` stream
+/// tunnels (`GET /v1/vms/{vm_id}/connect/{target}`) used only as a rolling-
+/// upgrade fallback when talking to an older worker without H2 tunnels.
 pub(super) fn build_metal_tunnel_http_client(
     connect_timeout: Duration,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    build_metal_http_client_inner(None, connect_timeout, true, tls)
+    build_metal_http_client_inner(None, connect_timeout, HttpProtocolMode::Http1Only, tls)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpProtocolMode {
+    Auto,
+    Http1Only,
+    Http2PriorKnowledge,
 }
 
 fn build_metal_http_client_inner(
     request_timeout: Option<Duration>,
     connect_timeout: Duration,
-    http1_only: bool,
+    protocol_mode: HttpProtocolMode,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
-    if http1_only {
-        builder = builder.http1_only();
+    match protocol_mode {
+        HttpProtocolMode::Auto => {
+            builder = builder
+                .http2_adaptive_window(true)
+                .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+                .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+                .http2_keep_alive_while_idle(true);
+        }
+        HttpProtocolMode::Http1Only => {
+            builder = builder.http1_only();
+        }
+        HttpProtocolMode::Http2PriorKnowledge => {
+            builder = builder
+                .http2_prior_knowledge()
+                .http2_adaptive_window(true)
+                .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+                .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+                .http2_keep_alive_while_idle(true);
+        }
     }
     if let Some(tls) = tls {
         if let Some(ca_path) = &tls.ca_cert_path {
@@ -270,6 +312,8 @@ mod tests {
             stopped_at: None,
             inline_bound: false,
             host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: false,
             restore_generation: None,
             confidential: false,
             desired_resources: None,

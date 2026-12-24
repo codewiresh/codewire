@@ -148,6 +148,12 @@ pub struct ClaimCreated {
     /// Guest daemon's Ed25519 SSH host public key returned in `TokensAck`
     /// during inline vsock workspace binding (#8109).
     pub host_public_key_openssh: Option<String>,
+    /// Workspace defaults generation folded into `POST /v1/vms` when the guest
+    /// completed inline binding + defaults (#8109).
+    pub defaults_generation: Option<i64>,
+    /// True when the guest daemon reported ready inline in `POST /v1/vms`
+    /// (#8109).
+    pub daemon_ready: bool,
 }
 
 /// Live address of a just-bound Pod passed from `bind_before_ready` to
@@ -308,6 +314,8 @@ pub trait RuntimeClaims: Send + Sync {
             member_ip: None,
             inline_bound: false,
             host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: false,
         })
     }
 }

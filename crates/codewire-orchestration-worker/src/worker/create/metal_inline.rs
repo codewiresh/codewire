@@ -187,6 +187,7 @@ pub async fn try_metal_v2_inline_create(
     let created =
         await_external_mutation(runtime.claim_with_details(&placement, &claim_opts)).await?;
     let claim_elapsed = claim_started.elapsed();
+    let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
     let claimed_member_ip = created.member_ip.filter(|ip| !ip.is_empty());
@@ -347,8 +348,13 @@ pub async fn try_metal_v2_inline_create(
                 anyhow::ensure!(!ip.is_empty(), "metal VM {vm_id} reported empty virtual IP");
                 Ok((proven, ip))
             };
-            let daemon_fut =
-                read_metal_daemon_readiness(ctx, env_id, &claim_uid, inline_bound, host_key_notify);
+            let daemon_fut = async {
+                if let Some(folded) = inline_daemon_readiness {
+                    return Some(folded);
+                }
+                read_metal_daemon_readiness(ctx, env_id, &claim_uid, inline_bound, host_key_notify)
+                    .await
+            };
             let (prove_res, daemon) = tokio::join!(prove_ip_fut, daemon_fut);
             Ok((prove_res?, daemon))
         })
@@ -449,6 +455,26 @@ pub async fn try_metal_v2_inline_create(
         );
     }
     Ok(Some(handover))
+}
+
+/// Returns folded daemon readiness directly from `POST /v1/vms` when the guest
+/// completed inline binding, reported `daemon_ready`, and reported a positive
+/// `defaults_generation` matching this claim's `operation_generation` (#8109).
+/// Fails closed (`None`) so older workers/guests fall back to the daemon tunnel.
+fn inline_daemon_readiness_from_claim(
+    created: &crate::runtime::ClaimCreated,
+) -> Option<DaemonReadiness> {
+    if !created.inline_bound || !created.daemon_ready {
+        return None;
+    }
+    let defaults_generation = created
+        .defaults_generation
+        .filter(|&generation| generation > 0 && generation == created.claim.operation_generation)?;
+    Some(DaemonReadiness {
+        state: "ready",
+        defaults_generation: Some(defaults_generation),
+        message: String::new(),
+    })
 }
 
 /// Queries `cw-daemon` over the `metal-v2` tunnel using its in-memory
@@ -611,5 +637,57 @@ mod tests {
         let mut cancelled = sample_metal_row();
         cancelled.desired_state = "destroyed".to_owned();
         assert!(!can_single_pass_metal_inline_create(&cancelled));
+    }
+
+    #[test]
+    fn inline_daemon_readiness_folds_verified_metadata_and_fails_closed_otherwise() {
+        let base = crate::runtime::ClaimCreated {
+            claim: crate::runtime::ClaimRef {
+                placement: Placement::new(RUNTIME_PROFILE_METAL_V2),
+                environment_id: "env-1".to_owned(),
+                organization_id: "org-1".to_owned(),
+                operation_generation: 2,
+                name: "sandbox-env-1".to_owned(),
+                uid: "uid-1".to_owned(),
+            },
+            resource_version: None,
+            freshly_created: true,
+            member_ip: Some("100.96.0.10".to_owned()),
+            inline_bound: true,
+            host_public_key_openssh: None,
+            defaults_generation: Some(2),
+            daemon_ready: true,
+        };
+
+        // Matching inline_bound + daemon_ready + defaults_generation folds readiness.
+        let folded = inline_daemon_readiness_from_claim(&base).expect("folded readiness");
+        assert_eq!(folded.state, "ready");
+        assert_eq!(folded.defaults_generation, Some(2));
+
+        // Missing inline_bound fails closed.
+        let mut not_inline = base.clone();
+        not_inline.inline_bound = false;
+        assert!(inline_daemon_readiness_from_claim(&not_inline).is_none());
+
+        // Missing daemon_ready fails closed.
+        let mut not_ready = base.clone();
+        not_ready.daemon_ready = false;
+        assert!(inline_daemon_readiness_from_claim(&not_ready).is_none());
+
+        // Missing defaults_generation fails closed.
+        let mut no_defaults = base.clone();
+        no_defaults.defaults_generation = None;
+        assert!(inline_daemon_readiness_from_claim(&no_defaults).is_none());
+
+        // Mismatched defaults_generation fails closed.
+        let mut wrong_gen = base.clone();
+        wrong_gen.defaults_generation = Some(1);
+        assert!(inline_daemon_readiness_from_claim(&wrong_gen).is_none());
+
+        // Non-positive defaults_generation fails closed.
+        let mut zero_gen = base;
+        zero_gen.claim.operation_generation = 0;
+        zero_gen.defaults_generation = Some(0);
+        assert!(inline_daemon_readiness_from_claim(&zero_gen).is_none());
     }
 }

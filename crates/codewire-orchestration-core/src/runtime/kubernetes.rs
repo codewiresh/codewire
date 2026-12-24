@@ -240,6 +240,8 @@ impl RuntimeClaims for KubernetesDriver {
             member_ip: None,
             inline_bound: false,
             host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: false,
         })
     }
 }

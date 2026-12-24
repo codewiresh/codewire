@@ -1,0 +1,555 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use codewire_metal_worker::cgroup::InMemoryCgroupManager;
+use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::mtls::MtlsAuthorizer;
+use codewire_metal_worker::netns::InMemoryNetnsManager;
+use codewire_metal_worker::server::{ServerState, build_mtls_router, build_router};
+use codewire_metal_worker::vmm::InProcessVmmBackend;
+use codewire_tls::test_support::SyntheticPki;
+use codewire_tls::{PeerTlsListener, TlsPeer};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+
+use crate::runtime::metal::{MetalDriver, MetalDriverConfig, MetalTlsConfig, MetalWorkerEndpoint};
+use crate::runtime::{Placement, RuntimeAccess as _, RuntimeClaims as _};
+use crate::sandbox::ClaimOpts;
+use crate::sandbox::template::{MetalV2OrgGate, RUNTIME_PROFILE_METAL_V2};
+
+struct CountingTcpListener {
+    inner: TcpListener,
+    accepts: Arc<AtomicUsize>,
+}
+
+impl axum::serve::Listener for CountingTcpListener {
+    type Io = TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok(conn) => {
+                    self.accepts.fetch_add(1, Ordering::SeqCst);
+                    return conn;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
+    ClaimOpts {
+        environment_id: env_id.to_owned(),
+        org_id: org_id.to_owned(),
+        cpu_millicores: 2_000,
+        memory_mib: 2_048,
+        disk_gib: 20,
+        dedicated_cpu: false,
+        operation_generation: 1,
+        template_ref: "default".to_owned(),
+        warm_pool_ref: String::new(),
+        additional_pod_labels: std::collections::BTreeMap::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        image_ref: None,
+        claim_name_override: None,
+        inline_binding: None,
+    }
+}
+
+fn build_test_manager(dir: &tempfile::TempDir, node_name: &str) -> Arc<MetalVmManager> {
+    let cfg = WorkerConfig {
+        node_name: node_name.to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 220_000,
+    };
+    Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .expect("MetalVmManager"),
+    )
+}
+
+fn with_vm_get_counter(router: Router, vm_gets: Arc<AtomicUsize>) -> Router {
+    router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let vm_gets = Arc::clone(&vm_gets);
+        async move {
+            if req.method() == axum::http::Method::GET && req.uri().path().starts_with("/v1/vms/") {
+                vm_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req).await
+        }
+    }))
+}
+
+fn spawn_mock_vsock(
+    vsock_path: std::path::PathBuf,
+    expected_conns: usize,
+) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(&vsock_path).expect("bind mock vsock.sock");
+    tokio::spawn(async move {
+        for _ in 0..expected_conns {
+            let (stream, _) = listener.accept().await.expect("accept vsock");
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read CONNECT");
+                let mut stream = reader.into_inner();
+                match line.trim() {
+                    "CONNECT 7781" => {
+                        stream.write_all(b"OK 40001\n").await.expect("write OK");
+                        let mut buf = [0_u8; 64];
+                        let n = stream.read(&mut buf).await.expect("read daemon payload");
+                        stream
+                            .write_all(
+                                format!("daemon:{}", String::from_utf8_lossy(&buf[..n])).as_bytes(),
+                            )
+                            .await
+                            .expect("write daemon reply");
+                    }
+                    "CONNECT 7782" => {
+                        stream
+                            .write_all(b"OK 40002\nSSH-2.0-Codewire\r\n")
+                            .await
+                            .expect("write OK+banner");
+                        let mut buf = [0_u8; 64];
+                        let n = stream.read(&mut buf).await.expect("read ssh payload");
+                        stream.write_all(&buf[..n]).await.expect("echo ssh");
+                    }
+                    other => panic!("unexpected vsock CONNECT line: {other:?}"),
+                }
+            });
+        }
+    })
+}
+
+#[tokio::test]
+async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunnel_get() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = build_test_manager(&dir, "metal-h2-pool-0");
+    let vm_gets = Arc::new(AtomicUsize::new(0));
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("pool-tok".into()),
+    };
+    let router = with_vm_get_counter(build_router(state), Arc::clone(&vm_gets));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let listener = CountingTcpListener {
+        inner: tcp,
+        accepts: Arc::clone(&tcp_accepts),
+    };
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-h2-pool-0".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "pool-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-pool").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-pool", "env-pool"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name;
+    let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 4);
+
+    let accepts_before_tunnels = tcp_accepts.load(Ordering::SeqCst);
+    assert_eq!(
+        vm_gets.load(Ordering::SeqCst),
+        0,
+        "fresh single-worker create must not issue pre-POST GET /v1/vms/{{vm_id}}"
+    );
+
+    // 1. Open three tunnels simultaneously (2 daemon + 1 ssh) while keeping
+    //    earlier tunnels open and actively streaming to prove true HTTP/2
+    //    multiplexing over a single persistent TCP connection.
+    let mut d0 = driver
+        .daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open initial H2 tunnel");
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels,
+        1,
+        "first tunnel must open exactly 1 H2 TCP connection"
+    );
+
+    let mut d1 = driver
+        .daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open second concurrent H2 daemon tunnel");
+    let mut s1 = driver
+        .ssh_stream(&placement, "env-pool")
+        .await
+        .expect("open third concurrent H2 ssh tunnel");
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels,
+        1,
+        "3 simultaneous daemon+ssh tunnels must multiplex on 1 H2 TCP connection"
+    );
+
+    let mut banner = [0_u8; 18];
+    s1.read_exact(&mut banner).await.expect("ssh banner");
+    assert_eq!(&banner, b"SSH-2.0-Codewire\r\n");
+
+    d0.write_all(b"warm").await.expect("write d0");
+    d1.write_all(b"first").await.expect("write d1");
+    s1.write_all(b"ssh-1").await.expect("write s1");
+
+    let mut d0_reply = [0_u8; 32];
+    let n = d0.read(&mut d0_reply).await.expect("read d0");
+    assert_eq!(&d0_reply[..n], b"daemon:warm");
+
+    let mut d1_reply = [0_u8; 32];
+    let n = d1.read(&mut d1_reply).await.expect("read d1");
+    assert_eq!(&d1_reply[..n], b"daemon:first");
+
+    let mut s1_reply = [0_u8; 5];
+    s1.read_exact(&mut s1_reply).await.expect("read s1");
+    assert_eq!(&s1_reply, b"ssh-1");
+    drop(d0);
+    drop(d1);
+    drop(s1);
+
+    // 2. Open a fourth tunnel sequentially to verify the pooled H2 connection
+    //    remains reusable after prior streams close.
+    {
+        let mut d2 = driver
+            .daemon_stream(&placement, "env-pool")
+            .await
+            .expect("open sequential pooled H2 tunnel");
+        d2.write_all(b"second").await.expect("write payload");
+        let mut reply = [0_u8; 32];
+        let n = d2.read(&mut reply).await.expect("read reply");
+        assert_eq!(&reply[..n], b"daemon:second");
+    }
+
+    vsock_server.await.expect("vsock server");
+
+    let tunnel_tcp_accepts = tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels;
+    assert_eq!(
+        tunnel_tcp_accepts, 1,
+        "all 4 concurrent+sequential tunnels must multiplex over a single persistent H2 TCP connection"
+    );
+    assert_eq!(
+        vm_gets.load(Ordering::SeqCst),
+        0,
+        "cached placement_index must skip pre-tunnel GET /v1/vms/{{vm_id}}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = build_test_manager(&dir, "metal-h2-mtls");
+    let pki = SyntheticPki::new("localhost");
+    let (control_cert, control_key) = pki.client_identity("codewire-orchestration");
+    let (peer_cert, peer_key) = pki.client_identity("cw-metal-worker-peer");
+
+    let server_files = pki
+        .files
+        .clone()
+        .with_client_roots(pki.roots.clone())
+        .expect("attach client roots");
+    server_files.validate().await.expect("validate server TLS");
+
+    let authorizer =
+        MtlsAuthorizer::from_csv(Some("codewire-orchestration"), Some("cw-metal-worker-peer"))
+            .expect("authorizer");
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = tcp.local_addr().expect("local_addr").port();
+    let tls_listener = PeerTlsListener::new(tcp, server_files).expect("PeerTlsListener");
+    let state = ServerState {
+        manager,
+        auth_token: Arc::new("mtls-h2-tok".into()),
+    };
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            tls_listener,
+            build_mtls_router(state, authorizer).into_make_service_with_connect_info::<TlsPeer>(),
+        )
+        .await;
+    });
+
+    let base_url = format!("https://localhost:{port}");
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+
+    // 1. Authorized control-plane SAN opens pooled H2 tunnels over mTLS.
+    let ok_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-h2-mtls".into(),
+            base_url: base_url.clone(),
+        }],
+        auth_token: "mtls-h2-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-mtls-h2").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: Some(MetalTlsConfig {
+            ca_cert_path: Some(pki.roots.clone()),
+            client_cert_path: Some(control_cert),
+            client_key_path: Some(control_key),
+        }),
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("authorized mTLS driver");
+
+    let created = ok_driver
+        .claim_with_details(&placement, &sample_claim("org-mtls-h2", "env-mtls-h2"))
+        .await
+        .expect("claim over mTLS");
+    let vm_id = created.claim.name;
+    let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 2);
+
+    for payload in [b"mtls-1".as_slice(), b"mtls-2".as_slice()] {
+        let mut stream = ok_driver
+            .daemon_stream(&placement, "env-mtls-h2")
+            .await
+            .expect("open mTLS H2 tunnel");
+        stream.write_all(payload).await.expect("write");
+        let mut reply = [0_u8; 32];
+        let n = stream.read(&mut reply).await.expect("read");
+        assert_eq!(
+            &reply[..n],
+            format!("daemon:{}", String::from_utf8_lossy(payload)).as_bytes()
+        );
+    }
+    vsock_server.await.expect("vsock server");
+
+    // 2. Peer-worker SAN is refused fail-closed on POST /v1/vms/{vm_id}/tunnel/daemon.
+    let peer_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-h2-mtls".into(),
+            base_url,
+        }],
+        auth_token: "mtls-h2-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-mtls-h2").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: Some(MetalTlsConfig {
+            ca_cert_path: Some(pki.roots.clone()),
+            client_cert_path: Some(peer_cert),
+            client_key_path: Some(peer_key),
+        }),
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("peer mTLS driver");
+
+    // Pre-populate placement_index so peer_driver hits the tunnel endpoint directly.
+    peer_driver.record_vm_endpoint(&vm_id, 0);
+    let err = peer_driver
+        .open_vm_tunnel(&vm_id, "daemon")
+        .await
+        .err()
+        .expect("peer SAN must be forbidden on H2 tunnel route");
+    assert!(
+        err.to_string().contains("403"),
+        "expected 403 Forbidden for peer SAN, got: {err}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn pooled_h2_tunnel_reconnects_cleanly_after_worker_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = build_test_manager(&dir, "metal-h2-restart");
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("restart-tok".into()),
+    };
+
+    let tcp1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
+    let addr = tcp1.local_addr().expect("local_addr");
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let state1 = state.clone();
+    let server1 = tokio::spawn(async move {
+        let _ = axum::serve(tcp1, build_router(state1))
+            .with_graceful_shutdown(async move {
+                let _ = (&mut shutdown_rx).await;
+            })
+            .await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-h2-restart".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "restart-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-restart").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-restart", "env-restart"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name;
+    let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 2);
+
+    // 1. Open and use tunnel on generation 1 server.
+    {
+        let mut s = driver
+            .daemon_stream(&placement, "env-restart")
+            .await
+            .expect("initial tunnel");
+        s.write_all(b"before").await.expect("write before");
+        let mut reply = [0_u8; 32];
+        let n = s.read(&mut reply).await.expect("read before");
+        assert_eq!(&reply[..n], b"daemon:before");
+    }
+
+    // 2. Gracefully stop server 1 (closing the pooled H2 connection) and
+    //    rebind a fresh server 2 on the exact same address.
+    let _ = shutdown_tx.send(());
+    let _ = server1.await;
+
+    let tcp2 = TcpListener::bind(addr).await.expect("rebind same addr");
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(tcp2, build_router(state)).await;
+    });
+
+    // 3. Next tunnel call must reconnect cleanly without surfacing stale-pool error.
+    {
+        let mut s = driver
+            .daemon_stream(&placement, "env-restart")
+            .await
+            .expect("reconnected tunnel");
+        s.write_all(b"after").await.expect("write after");
+        let mut reply = [0_u8; 32];
+        let n = s.read(&mut reply).await.expect("read after");
+        assert_eq!(&reply[..n], b"daemon:after");
+    }
+
+    vsock_server.await.expect("vsock server");
+    server2.abort();
+}
+
+#[tokio::test]
+async fn multi_worker_fresh_create_skips_pre_post_find_vm_scans() {
+    let mut dirs = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut get_counters = Vec::new();
+    let mut servers = Vec::new();
+
+    for i in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node_name = format!("metal-fleet-{i}");
+        let manager = build_test_manager(&dir, &node_name);
+        let vm_gets = Arc::new(AtomicUsize::new(0));
+        let state = ServerState {
+            manager,
+            auth_token: Arc::new("fleet-tok".into()),
+        };
+        let router = with_vm_get_counter(build_router(state), Arc::clone(&vm_gets));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = tcp.local_addr().expect("local_addr");
+        servers.push(tokio::spawn(async move {
+            let _ = axum::serve(tcp, router).await;
+        }));
+        endpoints.push(MetalWorkerEndpoint {
+            node_name,
+            base_url: format!("http://{addr}"),
+        });
+        get_counters.push(vm_gets);
+        dirs.push(dir);
+    }
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints,
+        auth_token: "fleet-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-fleet").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+
+    // 1. Fresh create across a 3-worker fleet must perform ZERO pre-POST
+    //    `GET /v1/vms/{vm_id}` scans on any worker.
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-fleet", "env-fleet-1"))
+        .await
+        .expect("fresh create");
+    assert!(created.freshly_created);
+    let total_gets_after_create: usize =
+        get_counters.iter().map(|c| c.load(Ordering::SeqCst)).sum();
+    assert_eq!(
+        total_gets_after_create, 0,
+        "fresh create on 3-worker fleet must not issue pre-POST find_vm() scans"
+    );
+
+    // 2. Retry on the same driver hits ONLY the 1 cached worker (never
+    //    scanning the other 2 workers) and returns freshly_created = false.
+    let retried = driver
+        .claim_with_details(&placement, &sample_claim("org-fleet", "env-fleet-1"))
+        .await
+        .expect("idempotent retry");
+    assert!(!retried.freshly_created);
+    assert_eq!(retried.claim.name, created.claim.name);
+    let total_gets_after_retry: usize = get_counters.iter().map(|c| c.load(Ordering::SeqCst)).sum();
+    assert_eq!(
+        total_gets_after_retry, 1,
+        "same-driver retry must probe only the single cached worker"
+    );
+
+    for s in servers {
+        s.abort();
+    }
+}

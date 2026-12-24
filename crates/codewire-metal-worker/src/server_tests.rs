@@ -118,6 +118,7 @@ async fn mtls_router_matches_plain_router_routes_and_enforces_client_cert() {
         (Method::GET, "/v1/telemetry"),
         (Method::GET, "/v1/vms"),
         (Method::GET, "/v1/vms/vm-missing/connect/daemon"),
+        (Method::POST, "/v1/vms/vm-missing/tunnel/invalid"),
         (Method::GET, "/v1/snapshots/snap-missing/manifest"),
         (Method::GET, "/v1/snapshots/snap-missing/chunks/0"),
         (Method::POST, "/v1/snapshots/snap-missing/upload-r2"),

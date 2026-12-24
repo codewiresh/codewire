@@ -972,6 +972,15 @@ pub struct TokensAck {
     /// True when `cw-daemon` accepted the binding and is transitioning to serve.
     #[serde(default)]
     pub daemon_bound: bool,
+    /// Workspace defaults generation applied by `cw-daemon` during inline
+    /// binding, folded into `POST /v1/vms` so orchestration skips a post-claim
+    /// `GetHealth` daemon tunnel round-trip (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_generation: Option<i64>,
+    /// True when `cw-daemon` finished inline binding and is ready to serve
+    /// (`GetHealth` would report `Ready`, #8109).
+    #[serde(default)]
+    pub daemon_ready: bool,
 }
 
 impl TokensAck {
@@ -981,6 +990,11 @@ impl TokensAck {
                 || key.len() > 256
                 || !key.starts_with("ssh-ed25519 ")
                 || key.bytes().any(|byte| byte.is_ascii_control()))
+        {
+            return Err(HostedControlError::InvalidContent);
+        }
+        if let Some(generation) = self.defaults_generation
+            && generation <= 0
         {
             return Err(HostedControlError::InvalidContent);
         }
@@ -1001,6 +1015,10 @@ pub struct InlineBindAckFile {
     pub host_public_key_openssh: Option<String>,
     #[serde(default)]
     pub egress_self_check_passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_generation: Option<i64>,
+    #[serde(default)]
+    pub daemon_ready: bool,
 }
 
 /// The tokens that cross into a standard guest, each Pod-bound and each
@@ -1862,6 +1880,8 @@ mod tests {
             ),
             egress_self_check_passed: true,
             daemon_bound: true,
+            defaults_generation: Some(1),
+            daemon_ready: true,
         };
         let v2 = encode_reply_with_ack(&key(1), &challenge, true, &ack).unwrap();
         let payload_len = reply_ack_payload_len(&v2[..HOSTED_REPLY_ACK_HEADER_LEN])

@@ -241,17 +241,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         .install_binding(&bound.binding)
         .context("install hosted daemon binding")?;
     #[cfg(target_os = "linux")]
-    let recorded_host_key = if inline_bound {
+    let (recorded_host_key, inline_ack_host_key) = if inline_bound {
         let adopted_key = adopt_inline_bind_host_key(&paths, &bound, bind_host_key);
-        let self_check_ok = egress_self_check_passed.load(std::sync::atomic::Ordering::Acquire);
-        write_inline_bind_ack(
-            &paths,
-            &bound.binding.environment_id().to_string(),
-            config.pod_uid(),
-            bound.binding.operation_generation(),
-            adopted_key.as_deref(),
-            self_check_ok,
-        );
         if let Ok(pod_uid_uuid) = uuid::Uuid::parse_str(config.pod_uid()) {
             let _ = egress_activation_tx.send(Some(hosted_egress::InlineEgressActivation {
                 pod_uid: pod_uid_uuid,
@@ -261,9 +252,14 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         // On pre-booted standbys, guest PID 1 returns `host_public_key_openssh`
         // in `TokensAck` so orchestration records it in TX1; on cold/golden
         // boots, `hosted_access` records it asynchronously once serving starts.
-        if preboot_standby { adopted_key } else { None }
+        let recorded = if preboot_standby {
+            adopted_key.clone()
+        } else {
+            None
+        };
+        (recorded, adopted_key)
     } else {
-        keep_bind_host_key(&paths, &bound, bind_host_key)
+        (keep_bind_host_key(&paths, &bound, bind_host_key), None)
     };
     if config.measured().is_some() {
         submit_confidential_attestation_if_present(&client).await;
@@ -285,6 +281,23 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     // comes after this write. No defaults, as from an older server, reports
     // nothing, and setup writes them itself.
     let defaults = apply_defaults(&daemon_config, &bound).await;
+    #[cfg(target_os = "linux")]
+    if inline_bound {
+        let self_check_ok = egress_self_check_passed.load(std::sync::atomic::Ordering::Acquire);
+        let defaults_generation = defaults
+            .as_ref()
+            .and_then(codewire_daemon::workspace_defaults::DefaultsOutcome::healthy_generation);
+        write_inline_bind_ack(
+            &paths,
+            &bound.binding.environment_id().to_string(),
+            &pod_uid,
+            bound.binding.operation_generation(),
+            inline_ack_host_key.as_deref(),
+            self_check_ok,
+            defaults_generation,
+            self_check_ok,
+        );
+    }
     // Nothing serves until the egress self-check has passed (cw-security,
     // #4000, #5602): `serve_after` never creates or polls the serving future
     // after a failed check, so nothing listens and no host key is recorded.
@@ -562,6 +575,7 @@ fn adopt_inline_bind_host_key(
 /// Atomically publishes `/codewire/run/daemon/inline-bind-ack.json` so guest
 /// PID 1 can return `TokensAck` over `HostedMessage::Tokens` (#8109).
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn write_inline_bind_ack(
     paths: &codewire_daemon::hosted_state::HostedStatePaths,
     environment_id: &str,
@@ -569,6 +583,8 @@ fn write_inline_bind_ack(
     operation_generation: u64,
     host_public_key_openssh: Option<&str>,
     egress_self_check_passed: bool,
+    defaults_generation: Option<i64>,
+    daemon_ready: bool,
 ) {
     use std::os::unix::fs::OpenOptionsExt as _;
     let ack = codewire_vmm_guest_probe::hosted_control::InlineBindAckFile {
@@ -577,6 +593,8 @@ fn write_inline_bind_ack(
         operation_generation,
         host_public_key_openssh: host_public_key_openssh.map(str::to_owned),
         egress_self_check_passed,
+        defaults_generation,
+        daemon_ready,
     };
     let Ok(bytes) = serde_json::to_vec(&ack) else {
         return;

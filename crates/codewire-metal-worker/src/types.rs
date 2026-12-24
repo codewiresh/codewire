@@ -279,6 +279,14 @@ pub struct VmRecord {
     /// during inline vsock workspace binding (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_public_key_openssh: Option<String>,
+    /// Workspace defaults generation reported by the guest in `TokensAck`
+    /// during inline binding (`POST /v1/vms` inline ready metadata, #8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_generation: Option<i64>,
+    /// True when the guest daemon reported ready in `TokensAck` during inline
+    /// binding (`POST /v1/vms` inline ready metadata, #8109).
+    #[serde(default)]
+    pub daemon_ready: bool,
     /// Hibernate restore generation active for an in-flight `start_vm` restore
     /// (`VmPhase::Creating`), cleared once the VM transitions to `Running`
     /// (#8109).

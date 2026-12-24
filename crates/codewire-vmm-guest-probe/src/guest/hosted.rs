@@ -770,11 +770,18 @@ fn read_inline_bind_ack(
     {
         return None;
     }
+    if let Some(generation) = parsed.defaults_generation
+        && u64::try_from(generation).ok() != Some(operation_generation)
+    {
+        return None;
+    }
     let ack = TokensAck {
         inline_bound: true,
         host_public_key_openssh: parsed.host_public_key_openssh,
         egress_self_check_passed: parsed.egress_self_check_passed,
         daemon_bound: true,
+        defaults_generation: parsed.defaults_generation,
+        daemon_ready: parsed.daemon_ready,
     };
     ack.validate().ok()?;
     Some(ack)
@@ -2408,6 +2415,8 @@ mod tests {
                 "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest".to_owned(),
             ),
             egress_self_check_passed: true,
+            defaults_generation: Some(1),
+            daemon_ready: true,
         })
         .unwrap();
         fs::write(&outside, &ack_json).unwrap();
@@ -2435,10 +2444,31 @@ mod tests {
         assert!(ack.inline_bound);
         assert!(ack.egress_self_check_passed);
         assert!(ack.daemon_bound);
+        assert_eq!(ack.defaults_generation, Some(1));
+        assert!(ack.daemon_ready);
         assert!(
             ack.host_public_key_openssh
                 .as_deref()
                 .is_some_and(|k| k.starts_with("ssh-ed25519 "))
+        );
+
+        // Mismatched defaults_generation in ack file is rejected fail-closed.
+        let bad_gen_ack = serde_json::to_vec(&InlineBindAckFile {
+            environment_id: inline.environment_id.clone(),
+            pod_uid: inline.pod_uid.clone(),
+            operation_generation: 1,
+            host_public_key_openssh: Some(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest".to_owned(),
+            ),
+            egress_self_check_passed: true,
+            defaults_generation: Some(99),
+            daemon_ready: true,
+        })
+        .unwrap();
+        fs::write(&ack_path, &bad_gen_ack).unwrap();
+        assert!(
+            read_inline_bind_ack(&layout.run_dir, &inline.environment_id, &inline.pod_uid, 1)
+                .is_none()
         );
     }
 }

@@ -51,6 +51,16 @@ impl fmt::Debug for WorkspaceDefaults {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefaultsOutcome(pub(crate) v1::HealthDiagnostic);
 
+impl DefaultsOutcome {
+    /// Returns the applied generation when the defaults write succeeded.
+    pub fn healthy_generation(&self) -> Option<i64> {
+        self.0
+            .healthy
+            .then(|| codewire_daemon_proto::workspace_defaults_generation(&self.0.message))
+            .flatten()
+    }
+}
+
 /// Writes `defaults` and reports how that went for `generation`, the
 /// binding's operation generation.
 pub async fn apply(

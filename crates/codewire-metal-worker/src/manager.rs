@@ -1128,6 +1128,8 @@ impl MetalVmManager {
             stopped_at: None,
             inline_bound: false,
             host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: false,
             restore_generation,
             confidential: confidential_vmm.is_some(),
             desired_resources: None,
@@ -2896,6 +2898,8 @@ mod tests {
                             host_public_key_openssh: Some(self.ack_key.clone()),
                             egress_self_check_passed: true,
                             daemon_bound: true,
+                            defaults_generation: Some(1),
+                            daemon_ready: true,
                         }
                     } else {
                         TokensAck::default()
@@ -3030,6 +3034,8 @@ mod tests {
             rec.host_public_key_openssh.as_deref(),
             Some(host_key.as_str())
         );
+        assert_eq!(rec.defaults_generation, Some(1));
+        assert!(rec.daemon_ready);
 
         // 2. Wrong-authority signature is stripped -> clean fallback (inline_bound = false).
         let mut bad_inline = valid_inline;
@@ -3064,6 +3070,8 @@ mod tests {
             .unwrap();
         assert!(!rec_fallback.inline_bound);
         assert!(rec_fallback.host_public_key_openssh.is_none());
+        assert_eq!(rec_fallback.defaults_generation, None);
+        assert!(!rec_fallback.daemon_ready);
         assert_eq!(*vmm.seen_inline.lock().unwrap(), vec![true, false]);
     }
 

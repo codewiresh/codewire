@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use codewire_tls::TlsPeer;
+use futures::StreamExt as _;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -125,6 +126,7 @@ fn build_control_plane_routes() -> Router<ServerState> {
         .route("/v1/vms/{vm_id}/runtime-logs", get(get_runtime_logs))
         .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
         .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
+        .route("/v1/vms/{vm_id}/tunnel/{target}", post(tunnel_vm_h2))
         .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
         .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
@@ -855,6 +857,44 @@ async fn open_hybrid_vsock(target: &VmVsockTarget, port: u32) -> Result<UnixStre
         .map_err(|_| WorkerError::Vmm(format!("timed out connecting VM vsock port {port}")))?
 }
 
+async fn resolve_and_open_vm_vsock(
+    state: &ServerState,
+    vm_id: &str,
+    target: &str,
+) -> Result<UnixStream, WorkerError> {
+    let vsock_port = match target {
+        "daemon" => HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        "ssh" => {
+            if state.manager.is_vm_confidential(vm_id)? {
+                return Err(WorkerError::InvalidRequest(
+                    "direct host SSH tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
+                        .into(),
+                ));
+            }
+            HOSTED_SSH_INGRESS_VSOCK_PORT
+        }
+        other => {
+            return Err(WorkerError::InvalidRequest(format!(
+                "unsupported tunnel target {other:?}; expected \"daemon\" or \"ssh\""
+            )));
+        }
+    };
+    let vsock_target = state.manager.vm_vsock_target(vm_id)?;
+    state.manager.wake_vm_if_paused(vm_id).await?;
+    match open_hybrid_vsock(&vsock_target, vsock_port).await {
+        Ok(stream) => Ok(stream),
+        Err(first_err) => {
+            if state.manager.wake_vm_force(vm_id).await.is_ok() {
+                open_hybrid_vsock(&vsock_target, vsock_port)
+                    .await
+                    .map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
 async fn connect_vm_tunnel(
     State(state): State<ServerState>,
     Path((vm_id, target)): Path<(String, String)>,
@@ -872,37 +912,7 @@ async fn connect_vm_tunnel(
             "missing required Upgrade: {METAL_TUNNEL_PROTOCOL} header"
         )));
     }
-    let vsock_port = match target.as_str() {
-        "daemon" => HOSTED_DAEMON_INGRESS_VSOCK_PORT,
-        "ssh" => {
-            if state.manager.is_vm_confidential(&vm_id)? {
-                return Err(WorkerError::InvalidRequest(
-                    "direct host SSH tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
-                        .into(),
-                ));
-            }
-            HOSTED_SSH_INGRESS_VSOCK_PORT
-        }
-        other => {
-            return Err(WorkerError::InvalidRequest(format!(
-                "unsupported tunnel target {other:?}; expected \"daemon\" or \"ssh\""
-            )));
-        }
-    };
-    let vsock_target = state.manager.vm_vsock_target(&vm_id)?;
-    state.manager.wake_vm_if_paused(&vm_id).await?;
-    let mut vsock_stream = match open_hybrid_vsock(&vsock_target, vsock_port).await {
-        Ok(stream) => stream,
-        Err(first_err) => {
-            if state.manager.wake_vm_force(&vm_id).await.is_ok() {
-                open_hybrid_vsock(&vsock_target, vsock_port)
-                    .await
-                    .map_err(|_| first_err)?
-            } else {
-                return Err(first_err);
-            }
-        }
-    };
+    let mut vsock_stream = resolve_and_open_vm_vsock(&state, &vm_id, &target).await?;
 
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
@@ -938,6 +948,81 @@ async fn connect_vm_tunnel(
         HeaderValue::from_static(METAL_TUNNEL_PROTOCOL),
     );
     Ok((StatusCode::SWITCHING_PROTOCOLS, resp_headers).into_response())
+}
+
+/// Full-duplex HTTP/2 multiplexed guest vsock tunnel (`POST /v1/vms/{vm_id}/tunnel/{target}`).
+///
+/// Shares the worker's persistent mTLS HTTP/2 connection across concurrent
+/// daemon and SSH streams instead of consuming a fresh TCP+mTLS handshake per
+/// HTTP/1.1 Upgrade (#8109).
+async fn tunnel_vm_h2(
+    State(state): State<ServerState>,
+    Path((vm_id, target)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, WorkerError> {
+    require_auth(req.headers(), &state.auth_token)?;
+    let vsock_stream = resolve_and_open_vm_vsock(&state, &vm_id, &target).await?;
+    let (vsock_read, mut vsock_write) = vsock_stream.into_split();
+
+    let mut body_stream = req.into_body().into_data_stream();
+    let vm_id_log = vm_id.clone();
+    let target_log = target.clone();
+    tokio::spawn(async move {
+        while let Some(chunk) = body_stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if !bytes.is_empty()
+                        && let Err(err) = vsock_write.write_all(&bytes).await
+                    {
+                        tracing::debug!(
+                            vm_id = %vm_id_log,
+                            target = %target_log,
+                            error = %err,
+                            "metal VM H2 tunnel upload ended with vsock write error"
+                        );
+                        return;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        vm_id = %vm_id_log,
+                        target = %target_log,
+                        error = %err,
+                        "metal VM H2 tunnel upload body stream error"
+                    );
+                    return;
+                }
+            }
+        }
+        // Best-effort half-close to propagate client EOF to guest; peer may already have closed.
+        let _ = vsock_write.shutdown().await;
+    });
+
+    let download_stream = futures::stream::unfold(
+        (vsock_read, vec![0_u8; 16 * 1024]),
+        |(mut reader, mut buf)| async move {
+            match reader.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<_, std::io::Error>(chunk), (reader, buf)))
+                }
+                Err(err) => Some((Err(err), (reader, buf))),
+            }
+        },
+    );
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        axum::body::Body::from_stream(download_stream),
+    )
+        .into_response())
 }
 
 async fn upload_snapshot_r2(

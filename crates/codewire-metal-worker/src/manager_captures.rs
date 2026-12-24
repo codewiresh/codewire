@@ -858,6 +858,10 @@ impl MetalVmManager {
         }
         record.inline_bound = tokens_ack.inline_bound;
         record.host_public_key_openssh = tokens_ack.host_public_key_openssh;
+        if tokens_ack.inline_bound {
+            record.defaults_generation = tokens_ack.defaults_generation;
+            record.daemon_ready = tokens_ack.daemon_ready;
+        }
 
         #[cfg(target_os = "linux")]
         if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
