@@ -414,6 +414,7 @@ async fn init_metal_hosted_runner(
             .with_cw_runtime_root(cw_runtime_root)?
             .with_admitted_cw_runtime_disk(admitted_cw_runtime)
             .with_isolate_vmm_netns(true)
+            .with_vmm_netns_launcher(crate::runner::process_vmm_netns_launcher())
             .with_live_resize_headroom(true);
             return Ok((runner, catalog));
         }
@@ -427,6 +428,7 @@ async fn init_metal_hosted_runner(
     .with_cw_runtime_root(cw_runtime_root)?
     .with_admitted_cw_runtime_disk(admitted_cw_runtime)
     .with_isolate_vmm_netns(true)
+    .with_vmm_netns_launcher(crate::runner::process_vmm_netns_launcher())
     .with_live_resize_headroom(true);
     Ok((runner, catalog))
 }

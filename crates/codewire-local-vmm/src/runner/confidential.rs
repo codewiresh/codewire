@@ -23,13 +23,13 @@ use zeroize::Zeroizing;
 
 use super::progress::wait_for_network_progress_attempt_observed;
 use super::{
-    CloudHypervisorRunner, GRACEFUL_STOP_TIMEOUT, HostedSendError, NETWORK_WORKER_RETRY_DELAY,
-    NetworkProgressAttemptError, NetworkProgressGoal, NetworkStackLaunch, NetworkWorkerMode,
-    NetworkWorkerProcess, RunnerError, SIGNAL_STOP_TIMEOUT, Signal, StartupOwnership, boot_seed,
-    hosted, kill_and_reap, network_stack_attach_timeout, preflight, signal_or_observe_exit,
-    spawn_cloud_hypervisor_piped, spawn_network_stack_processes, stop_egress_broker_process,
-    stop_network_worker_process, vmm_start_exit, wait_for_endpoints,
-    wait_for_network_progress_attempt,
+    ChildProcess, CloudHypervisorRunner, GRACEFUL_STOP_TIMEOUT, HostedSendError,
+    NETWORK_WORKER_RETRY_DELAY, NetworkProgressAttemptError, NetworkProgressGoal,
+    NetworkStackLaunch, NetworkWorkerMode, NetworkWorkerProcess, RunnerError, SIGNAL_STOP_TIMEOUT,
+    Signal, StartupOwnership, VmmChild, boot_seed, hosted, kill_and_reap,
+    network_stack_attach_timeout, preflight, signal_or_observe_exit, spawn_cloud_hypervisor_piped,
+    spawn_network_stack_processes, stop_egress_broker_process, stop_network_worker_process,
+    vmm_start_exit, wait_for_endpoints, wait_for_network_progress_attempt,
 };
 use crate::ch_api::ChApiClient;
 use crate::cloud_hypervisor::ConfidentialSnpVmConfig;
@@ -138,14 +138,14 @@ struct ConfidentialBootDiagnostics {
 }
 
 impl ConfidentialBootDiagnostics {
-    fn attach(child: &mut tokio::process::Child) -> Self {
+    fn attach(child: &mut VmmChild) -> Self {
         let serial = Arc::new(BoundedDiagnosticRing::new(MAX_DIAGNOSTIC_CAPTURE_BYTES));
         let stderr = Arc::new(BoundedDiagnosticRing::new(MAX_DIAGNOSTIC_CAPTURE_BYTES));
         let mut tasks = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = child.take_stdout() {
             tasks.push(spawn_pipe_drainer(stdout, Arc::clone(&serial)));
         }
-        if let Some(err) = child.stderr.take() {
+        if let Some(err) = child.take_stderr() {
             tasks.push(spawn_pipe_drainer(err, Arc::clone(&stderr)));
         }
         Self {
@@ -290,7 +290,7 @@ pub struct ConfidentialRunningVm {
     token: Zeroizing<String>,
     api: ChApiClient,
     hybrid: HybridVsockTarget,
-    child: tokio::process::Child,
+    child: VmmChild,
     process: LiveProcess,
     network_policy: CompiledPolicy,
     udp_peers: Vec<SocketAddrV4>,
@@ -371,11 +371,18 @@ impl CloudHypervisorRunner {
         };
         let command = vm_config.command()?;
 
-        let mut vmm =
-            spawn_cloud_hypervisor_piped(&command, &paths.vm_dir, self.isolate_vmm_netns)?;
+        let mut vmm = spawn_cloud_hypervisor_piped(
+            &command,
+            &paths.vm_dir,
+            self.isolate_vmm_netns,
+            self.vmm_netns_launcher.as_deref(),
+        )?;
         let diagnostics = ConfidentialBootDiagnostics::attach(&mut vmm);
         let mut startup = StartupOwnership::new(vmm);
-        let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
+        let pid = startup
+            .child_mut()
+            .id()
+            .ok_or_else(|| RunnerError::Spawn(std::io::Error::other("spawned VMM has no PID")))?;
         let process = match LiveProcess::capture_child(pid, command.program()) {
             Ok(process) => process,
             Err(error) => {
@@ -712,7 +719,7 @@ fn confidential_vmm_exit_wait(grace: Duration) -> Duration {
 async fn stop_confidential_vmm_process(
     api: &ChApiClient,
     process: &LiveProcess,
-    child: &mut tokio::process::Child,
+    child: &mut impl ChildProcess,
     grace: Duration,
 ) -> Result<(), RunnerError> {
     let vmm_wait = confidential_vmm_exit_wait(grace);
@@ -723,7 +730,7 @@ async fn stop_confidential_vmm_process(
     {
         let _ = kill_and_reap(process, child).await;
     }
-    let _ = child.wait().await;
+    let _ = child.wait_status().await;
     Ok(())
 }
 

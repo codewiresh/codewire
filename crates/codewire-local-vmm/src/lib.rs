@@ -419,6 +419,13 @@ pub use runner::{
     CloudHypervisorRunner, CreateVmRequest, ExitClass, PreparedVm, RecoveredVm, RunnerConfig,
     RunnerError, RunningVm,
 };
+#[cfg(target_os = "linux")]
+pub use runner::{
+    PreparedVmmNetnsIsolation, VMM_NETNS_LAUNCHER_CONTROL_FD, VMM_NETNS_LAUNCHER_FD_ENV,
+    VmmNetnsLauncherClient, create_vmm_netns_launcher_socketpair,
+    install_inherited_vmm_netns_launcher, process_vmm_netns_launcher,
+    run_vmm_netns_launcher_from_fd,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use snapshot_store::{LocalSnapshotIndex, SnapshotIndexError, read_snapshot_index};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

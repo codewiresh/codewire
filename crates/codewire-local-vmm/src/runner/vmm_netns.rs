@@ -37,7 +37,7 @@ impl CloudHypervisorRunner {
 /// enter an isolated network namespace using only async-signal-safe syscalls
 /// with zero heap allocation.
 #[derive(Clone, Copy)]
-pub(super) struct PreparedVmmNetnsIsolation {
+pub struct PreparedVmmNetnsIsolation {
     euid: u32,
     uid_map: [u8; 48],
     uid_map_len: usize,
@@ -46,7 +46,7 @@ pub(super) struct PreparedVmmNetnsIsolation {
 }
 
 impl PreparedVmmNetnsIsolation {
-    pub(super) fn prepare() -> Self {
+    pub fn prepare() -> Self {
         // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
         let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let (uid_map, uid_map_len) = format_id_map(euid);
@@ -66,7 +66,7 @@ impl PreparedVmmNetnsIsolation {
     /// # Safety
     /// Invokes only async-signal-safe syscalls (`unshare`, `open`, `write`,
     /// `close`, `prctl`) on stack/inline buffers with no locks or allocations.
-    pub(super) fn enter_in_pre_exec(self) -> io::Result<()> {
+    pub fn enter_in_pre_exec(self) -> io::Result<()> {
         if self.euid == 0 {
             // SAFETY: `CLONE_NEWNET` is a valid `unshare` flag bitmask.
             if unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0 {

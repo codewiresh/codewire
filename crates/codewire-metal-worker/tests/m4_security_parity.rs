@@ -2386,3 +2386,83 @@ finally:
         "isolated VMM probe failed with {status:?} (10=shared netns, 11=reached worker control API on 127.0.0.1, 12=reached sibling abstract socket)"
     );
 }
+
+#[cfg(all(target_os = "linux", feature = "hosted-guest"))]
+#[tokio::test]
+async fn m4_p0_8109_vmm_netns_launcher_binary_fails_closed_on_invalid_fd_and_isolates_netns() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let bin = env!("CARGO_BIN_EXE_cw-metal-worker");
+
+    // 1. Fail closed when `__metal-vmm-launcher` is invoked without a valid fd.
+    let bad_status = std::process::Command::new(bin)
+        .arg(codewire_metal_worker::hosted_guest_launcher::VMM_NETNS_LAUNCHER_ARG)
+        .arg("not-a-fd")
+        .status()
+        .expect("run launcher with invalid fd");
+    assert!(
+        !bad_status.success(),
+        "__metal-vmm-launcher must fail closed on invalid control fd"
+    );
+
+    // 2. Spawn `__metal-vmm-launcher` inside an isolated netns (matching
+    //    `cw-metal-worker`'s pre_exec isolation before privilege drop), verify
+    //    its `/proc/<pid>/ns/net` is distinct from the worker's netns while
+    //    running, and verify it exits cleanly once the supervisor closes the
+    //    control socket.
+    let (client_fd, server_fd) = codewire_local_vmm::create_vmm_netns_launcher_socketpair()
+        .expect("create launcher socketpair");
+    let server_raw_fd = server_fd.as_raw_fd();
+    let prepared_netns = codewire_local_vmm::PreparedVmmNetnsIsolation::prepare();
+
+    let mut launcher_cmd = std::process::Command::new(bin);
+    launcher_cmd
+        .arg(codewire_metal_worker::hosted_guest_launcher::VMM_NETNS_LAUNCHER_ARG)
+        .arg(server_raw_fd.to_string())
+        .env_clear();
+    // SAFETY: pre_exec runs between fork and exec and only enters a fresh
+    // netns and clears FD_CLOEXEC on the inherited launcher socket.
+    unsafe {
+        launcher_cmd.pre_exec(move || {
+            prepared_netns.enter_in_pre_exec()?;
+            if libc::fcntl(server_raw_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut launcher_child = match launcher_cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) => {
+            eprintln!(
+                "skipping live __metal-vmm-launcher netns test: container denies unshare ({err})"
+            );
+            return;
+        }
+        Err(err) => panic!("spawn __metal-vmm-launcher: {err}"),
+    };
+    drop(server_fd);
+
+    let parent_netns = fs::read_link("/proc/self/ns/net").expect("read parent netns");
+    let launcher_netns = fs::read_link(format!("/proc/{}/ns/net", launcher_child.id()))
+        .expect("read launcher netns");
+    assert_ne!(
+        launcher_netns, parent_netns,
+        "__metal-vmm-launcher must run inside its own isolated netns"
+    );
+    assert!(
+        launcher_child
+            .try_wait()
+            .expect("launcher try_wait")
+            .is_none(),
+        "__metal-vmm-launcher must stay alive while client control socket is open"
+    );
+
+    drop(client_fd);
+    let exit = launcher_child.wait().expect("wait launcher exit");
+    assert!(
+        exit.success(),
+        "__metal-vmm-launcher must exit cleanly when supervisor closes control socket: {exit:?}"
+    );
+}

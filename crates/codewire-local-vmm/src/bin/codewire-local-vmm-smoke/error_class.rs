@@ -85,7 +85,7 @@ pub(crate) fn runner_error_class(error: &RunnerError) -> &'static str {
         RunnerError::VirtiofsdPidFile => "virtiofsd-pid-file",
         RunnerError::VirtiofsdWait => "virtiofsd-wait",
         RunnerError::VirtiofsdKillTimeout => "virtiofsd-kill-timeout",
-        RunnerError::Spawn => "vmm-spawn",
+        RunnerError::Spawn(_) => "vmm-spawn",
         RunnerError::Wait => "vmm-wait",
         RunnerError::KillTimeout => "vmm-kill-timeout",
         RunnerError::GuestPoweroff => "guest-poweroff",

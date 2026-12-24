@@ -22,8 +22,11 @@ impl CloudHypervisorRunner {
             &prepared.lock,
             checkpointing.as_ref().map(crate::vz::Checkpointing::helper),
         )?;
-        let mut startup = StartupOwnership::new(vmm);
-        let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
+        let mut startup = StartupOwnership::new(VmmChild::local(vmm));
+        let pid = startup
+            .child_mut()
+            .id()
+            .ok_or_else(|| RunnerError::Spawn(io::Error::other("spawned VMM helper has no PID")))?;
         let process = match LiveProcess::capture_child(pid, executable) {
             Ok(process) => process,
             Err(error) => {

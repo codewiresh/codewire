@@ -1,0 +1,265 @@
+//! Paired unprivileged supervisor + pre-isolated VMM netns launcher spawning
+//! for `cw-metal-worker` (#8109, #8574).
+//!
+//! Each hosted-guest VM needs two Linux network namespaces:
+//! - the Pod network namespace for `__metal-hosted-supervisor` and its
+//!   `__native-network-worker` (which dials allowlisted platform peers), and
+//! - a fresh empty per-VM network namespace for Cloud Hypervisor (blocking
+//!   Pod loopback, the worker control API, cluster IPs, and sibling VM
+//!   abstract Unix sockets).
+//!
+//! Because Talos SELinux (`pod_t`) denies `unshare(CLONE_NEWUSER)` with
+//! `EACCES` while `cw-metal-worker` holds `CAP_SYS_ADMIN` and can call
+//! `unshare(CLONE_NEWNET)`, this module spawns a companion unprivileged
+//! `__metal-vmm-launcher` that enters its empty netns *before* dropping all
+//! capabilities to `(uid, gid)`.
+
+use std::io;
+use std::os::fd::{AsRawFd as _, RawFd};
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use crate::error::WorkerError;
+
+/// Internal argv sentinel for the synchronous, zero-Tokio pre-isolated VMM
+/// netns launcher process spawned by `cw-metal-worker`.
+pub const VMM_NETNS_LAUNCHER_ARG: &str = "__metal-vmm-launcher";
+
+/// Maximum wait for the launcher to exit after its paired supervisor exits
+/// (closing the launcher's control channel triggers immediate exit).
+const LAUNCHER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Paired unprivileged per-VM supervisor and its companion pre-isolated VMM
+/// netns launcher process.
+pub(crate) struct SupervisorChild {
+    supervisor: Child,
+    vmm_launcher: Child,
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdout: Option<ChildStdout>,
+}
+
+impl SupervisorChild {
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.supervisor.id()
+    }
+
+    pub(crate) fn vmm_launcher_pid(&self) -> Option<u32> {
+        self.vmm_launcher.id()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.supervisor.try_wait()? {
+            return Ok(Some(status));
+        }
+        // If the companion VMM netns launcher died while the supervisor is
+        // still alive, treat the standby/supervisor as unhealthy so it is
+        // discarded and replaced instead of failing on claim.
+        if let Some(status) = self.vmm_launcher.try_wait()? {
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.supervisor.wait().await;
+        reap_launcher(&mut self.vmm_launcher).await;
+        status
+    }
+}
+
+/// Entrypoint for `cw-metal-worker __metal-vmm-launcher <control_fd>`.
+///
+/// Invoked synchronously in `main()` before Tokio starts so the launcher runs
+/// as a single-threaded, zero-runtime process inside its isolated empty netns.
+pub fn run_vmm_netns_launcher_from_args() -> anyhow::Result<()> {
+    let raw_fd = std::env::args()
+        .nth(2)
+        .ok_or_else(|| anyhow::anyhow!("missing VMM netns launcher control fd argument"))?;
+    let control_fd: RawFd = raw_fd.trim().parse().map_err(|err| {
+        anyhow::anyhow!("invalid VMM netns launcher control fd {raw_fd:?}: {err}")
+    })?;
+    codewire_local_vmm::run_vmm_netns_launcher_from_fd(control_fd)
+        .map_err(|err| anyhow::anyhow!("VMM netns launcher loop failed: {err}"))
+}
+
+/// Spawn a paired unprivileged `__metal-hosted-supervisor` (in the Pod netns)
+/// and its companion `__metal-vmm-launcher` (in a fresh empty per-VM netns
+/// entered via `unshare(CLONE_NEWNET)` prior to dropping privileges).
+pub(crate) fn spawn_unprivileged_supervisor(
+    uid: u32,
+    gid: u32,
+    cgroup_path: Option<&Path>,
+) -> Result<SupervisorChild, WorkerError> {
+    let identity =
+        codewire_confinement::metal_vmm::MetalVmmIdentity::new(uid, gid).map_err(|err| {
+            WorkerError::Vmm(format!("invalid supervisor UID/GID {uid}:{gid}: {err}"))
+        })?;
+    let cgroup_procs_file = match cgroup_path {
+        Some(cg_dir) => crate::cgroup::open_cgroup_procs_for_pre_exec(cg_dir)?,
+        None => None,
+    };
+    let cgroup_procs_raw_fd = cgroup_procs_file.as_ref().map(|f| f.as_raw_fd());
+
+    let (supervisor_fd, launcher_fd) = codewire_local_vmm::create_vmm_netns_launcher_socketpair()
+        .map_err(|err| {
+        WorkerError::Vmm(format!("create VMM netns launcher socketpair: {err}"))
+    })?;
+    let supervisor_raw_fd = supervisor_fd.as_raw_fd();
+    let launcher_raw_fd = launcher_fd.as_raw_fd();
+
+    let exe = std::env::current_exe()
+        .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
+    // SAFETY: `getpid` has no preconditions and cannot fail on Linux.
+    let expected_parent_pid = unsafe { libc::getpid() };
+    let unprivileged_netns = codewire_local_vmm::PreparedVmmNetnsIsolation::prepare();
+
+    let mut launcher_cmd = Command::new(&exe);
+    launcher_cmd
+        .arg(VMM_NETNS_LAUNCHER_ARG)
+        .arg(launcher_raw_fd.to_string())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    // SAFETY: `pre_exec` invokes only async-signal-safe syscalls on stack
+    // values: `prctl`, `getppid`, cgroup `write`, `unshare(CLONE_NEWNET)`,
+    // `drop_to_unprivileged_identity`, `close_range(CLOEXEC)`, and `fcntl`.
+    // Because `launcher_raw_fd` was created in the parent before `Command::spawn`,
+    // clearing `FD_CLOEXEC` on `launcher_raw_fd` after `close_range(CLOEXEC)`
+    // inherits only that descriptor without colliding with Rust's spawn error pipe.
+    unsafe {
+        launcher_cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != expected_parent_pid {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            if let Some(cg_fd) = cgroup_procs_raw_fd {
+                crate::cgroup::write_self_to_cgroup_procs_fd(cg_fd)?;
+                let _ = libc::close(cg_fd);
+            }
+            let was_root = libc::geteuid() == 0;
+            if was_root && libc::unshare(libc::CLONE_NEWNET) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            codewire_confinement::metal_vmm::drop_to_unprivileged_identity(identity)?;
+            if !was_root {
+                unprivileged_netns.enter_in_pre_exec()?;
+            }
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(launcher_raw_fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut vmm_launcher = launcher_cmd
+        .spawn()
+        .map_err(|err| WorkerError::Vmm(format!("spawn VMM netns launcher: {err}")))?;
+    drop(launcher_fd);
+
+    let mut sup_cmd = Command::new(&exe);
+    sup_cmd
+        .arg(crate::hosted_guest::HOSTED_SUPERVISOR_ARG)
+        .env_clear()
+        .env(
+            codewire_local_vmm::VMM_NETNS_LAUNCHER_FD_ENV,
+            supervisor_raw_fd.to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    // SAFETY: same async-signal-safe `pre_exec` invariants as above; attaches
+    // the supervisor to the per-VM cgroup v2 slice before dropping privileges
+    // and passes only `supervisor_raw_fd` across `exec`.
+    unsafe {
+        sup_cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != expected_parent_pid {
+                return Err(io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            if let Some(cg_fd) = cgroup_procs_raw_fd {
+                crate::cgroup::write_self_to_cgroup_procs_fd(cg_fd)?;
+                let _ = libc::close(cg_fd);
+            }
+            codewire_confinement::metal_vmm::drop_to_unprivileged_identity(identity)?;
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(supervisor_raw_fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut supervisor = match sup_cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = vmm_launcher.start_kill();
+            drop(supervisor_fd);
+            drop(cgroup_procs_file);
+            return Err(WorkerError::Vmm(format!("spawn hosted supervisor: {err}")));
+        }
+    };
+    drop(supervisor_fd);
+    drop(cgroup_procs_file);
+
+    let stdin = supervisor.stdin.take();
+    let stdout = supervisor.stdout.take();
+    Ok(SupervisorChild {
+        supervisor,
+        vmm_launcher,
+        stdin,
+        stdout,
+    })
+}
+
+pub(crate) async fn stop_supervisor_child_with_timeout(
+    mut child: SupervisorChild,
+    timeout: Duration,
+) {
+    if let Some(pid) = child.supervisor.id() {
+        // SAFETY: `pid` is our direct unprivileged child process.
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    if tokio::time::timeout(timeout, child.supervisor.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.supervisor.kill().await;
+        let _ = child.supervisor.wait().await;
+    }
+    reap_launcher(&mut child.vmm_launcher).await;
+}
+
+async fn reap_launcher(launcher: &mut Child) {
+    if tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, launcher.wait())
+        .await
+        .is_err()
+    {
+        let _ = launcher.kill().await;
+        let _ = launcher.wait().await;
+    }
+}

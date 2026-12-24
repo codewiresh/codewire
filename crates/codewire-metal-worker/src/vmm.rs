@@ -724,6 +724,13 @@ pub trait VmmBackend: Send + Sync {
     fn supervisor_pid(&self, _vm_id: &str) -> Option<u32> {
         None
     }
+    /// Optional auxiliary per-VM supervisor PIDs (e.g. the companion
+    /// `__metal-vmm-launcher` process running in the VM's isolated netns) that
+    /// are not descendants of [`Self::supervisor_pid`] and must also be
+    /// attached to the per-VM cgroup on warm-pool claim.
+    fn auxiliary_supervisor_pids(&self, _vm_id: &str) -> Vec<u32> {
+        Vec::new()
+    }
     /// Whether `receive_migration`/`send_migration` speak a real socket stream
     /// (blocking until EOF) and therefore must be bridged across nodes via the
     /// encrypted `cwmig://` tunnel with an asynchronous target receive task.
@@ -1148,6 +1155,7 @@ pub struct InProcessVmmBackend {
     synthetic_counters: Mutex<HashMap<String, ch_api::VmCounters>>,
     confinement_override: Mutex<Option<crate::admission::VmmConfinementPosture>>,
     supervisor_pids: Mutex<HashMap<String, u32>>,
+    auxiliary_supervisor_pids: Mutex<HashMap<String, Vec<u32>>>,
 }
 
 impl InProcessVmmBackend {
@@ -1164,6 +1172,7 @@ impl InProcessVmmBackend {
             synthetic_counters: Mutex::new(HashMap::new()),
             confinement_override: Mutex::new(None),
             supervisor_pids: Mutex::new(HashMap::new()),
+            auxiliary_supervisor_pids: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1194,6 +1203,16 @@ impl InProcessVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(vm_id.to_owned(), pid);
+    }
+
+    /// Register synthetic auxiliary supervisor PIDs (e.g. the companion VMM
+    /// netns launcher) for `vm_id` so cgroup attachment tests verify they are
+    /// attached alongside the primary supervisor and VMM PIDs.
+    pub fn set_auxiliary_supervisor_pids(&self, vm_id: &str, pids: Vec<u32>) {
+        self.auxiliary_supervisor_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), pids);
     }
 
     /// Inject a synthetic `vm.resize` failure to verify cgroup and capacity
@@ -1458,6 +1477,15 @@ impl VmmBackend for InProcessVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .copied()
+    }
+
+    fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {
+        self.auxiliary_supervisor_pids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn uses_stream_transport(&self) -> bool {

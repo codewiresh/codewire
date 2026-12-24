@@ -121,7 +121,17 @@ mod oci_pull;
 #[cfg(target_os = "linux")]
 mod vmm_netns;
 #[cfg(target_os = "linux")]
+pub use vmm_netns::PreparedVmmNetnsIsolation;
+mod vmm_netns_launcher;
+#[cfg(target_os = "linux")]
 pub use oci_pull::{OciPullError, OciPullRequest};
+use vmm_netns_launcher::{ChildProcess, VmmChild};
+#[cfg(target_os = "linux")]
+pub use vmm_netns_launcher::{
+    VMM_NETNS_LAUNCHER_CONTROL_FD, VMM_NETNS_LAUNCHER_FD_ENV, VmmNetnsLauncherClient,
+    create_vmm_netns_launcher_socketpair, install_inherited_vmm_netns_launcher,
+    process_vmm_netns_launcher, run_vmm_netns_launcher_from_fd,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod image_builder;
 pub(crate) mod intercept;
@@ -295,6 +305,8 @@ pub struct CloudHypervisorRunner {
     #[cfg(target_os = "linux")]
     isolate_vmm_netns: bool,
     #[cfg(target_os = "linux")]
+    vmm_netns_launcher: Option<Arc<VmmNetnsLauncherClient>>,
+    #[cfg(target_os = "linux")]
     live_resize_headroom: bool,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
@@ -343,6 +355,8 @@ impl CloudHypervisorRunner {
             artifacts,
             #[cfg(target_os = "linux")]
             isolate_vmm_netns: false,
+            #[cfg(target_os = "linux")]
+            vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
             #[cfg(target_os = "macos")]
@@ -762,6 +776,7 @@ impl CloudHypervisorRunner {
             &prepared.command,
             &prepared.paths.vm_dir,
             self.isolate_vmm_netns,
+            self.vmm_netns_launcher.as_deref(),
         ) {
             Ok(vmm) => vmm,
             Err(error) => {
@@ -770,7 +785,10 @@ impl CloudHypervisorRunner {
             }
         };
         let mut startup = StartupOwnership::new(vmm);
-        let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
+        let pid = startup
+            .child_mut()
+            .id()
+            .ok_or_else(|| RunnerError::Spawn(io::Error::other("spawned VMM has no PID")))?;
         let process = match LiveProcess::capture_child(pid, prepared.command.program()) {
             Ok(process) => process,
             Err(error) => {
@@ -1081,19 +1099,19 @@ impl CloudHypervisorRunner {
 /// Tokio process driver reaps a dropped child asynchronously. Synchronous error
 /// paths additionally use the bounded cleanup helpers below before returning.
 struct StartupOwnership {
-    child: Option<tokio::process::Child>,
+    child: Option<VmmChild>,
     process: Option<LiveProcess>,
 }
 
 impl StartupOwnership {
-    fn new(child: tokio::process::Child) -> Self {
+    fn new(child: VmmChild) -> Self {
         Self {
             child: Some(child),
             process: None,
         }
     }
 
-    fn child_mut(&mut self) -> &mut tokio::process::Child {
+    fn child_mut(&mut self) -> &mut VmmChild {
         self.child
             .as_mut()
             .expect("armed startup ownership always contains its child")
@@ -1127,7 +1145,7 @@ impl StartupOwnership {
         .await
     }
 
-    fn disarm(mut self) -> (tokio::process::Child, LiveProcess) {
+    fn disarm(mut self) -> (VmmChild, LiveProcess) {
         let child = self
             .child
             .take()
@@ -1344,7 +1362,7 @@ pub struct RunningVm {
     #[cfg(target_os = "linux")]
     direct_shares: Vec<DirectShareProcess>,
     token: Zeroizing<String>,
-    child: tokio::process::Child,
+    child: VmmChild,
     process: LiveProcess,
     #[cfg(target_os = "linux")]
     api: ChApiClient,
@@ -3683,7 +3701,7 @@ pub enum ExitClass {
 
 async fn kill_and_reap(
     process: &LiveProcess,
-    child: &mut tokio::process::Child,
+    child: &mut impl ChildProcess,
 ) -> Result<ExitClass, RunnerError> {
     if !signal_or_observe_exit(process, Signal::KILL)?
         && !process.wait_exited(SIGNAL_STOP_TIMEOUT).await?
@@ -3693,8 +3711,8 @@ async fn kill_and_reap(
     wait_reaped_child(child).await
 }
 
-async fn wait_reaped_child(child: &mut tokio::process::Child) -> Result<ExitClass, RunnerError> {
-    let status = tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait())
+async fn wait_reaped_child(child: &mut impl ChildProcess) -> Result<ExitClass, RunnerError> {
+    let status = tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait_status())
         .await
         .map_err(|_| RunnerError::KillTimeout)?
         .map_err(|_| RunnerError::Wait)?;
@@ -3707,7 +3725,7 @@ async fn wait_reaped_child(child: &mut tokio::process::Child) -> Result<ExitClas
 
 async fn prioritize_exited_vmm(
     process: &LiveProcess,
-    child: &mut tokio::process::Child,
+    child: &mut impl ChildProcess,
     observed: ExitClass,
 ) -> Result<ExitClass, RunnerError> {
     if matches!(
@@ -4084,10 +4102,15 @@ fn spawn_cloud_hypervisor(
     command: &CommandSpec,
     working_directory: &Path,
     isolate_netns: bool,
-) -> Result<tokio::process::Child, RunnerError> {
+    launcher: Option<&VmmNetnsLauncherClient>,
+) -> Result<VmmChild, RunnerError> {
+    if isolate_netns && let Some(launcher) = launcher {
+        return launcher.spawn(command, working_directory, false);
+    }
     cloud_hypervisor_process(command, working_directory, isolate_netns)?
         .spawn()
-        .map_err(|_| RunnerError::Spawn)
+        .map(VmmChild::local)
+        .map_err(RunnerError::Spawn)
 }
 
 #[cfg(target_os = "linux")]
@@ -4095,10 +4118,17 @@ fn spawn_cloud_hypervisor_piped(
     command: &CommandSpec,
     working_directory: &Path,
     isolate_netns: bool,
-) -> Result<tokio::process::Child, RunnerError> {
+    launcher: Option<&VmmNetnsLauncherClient>,
+) -> Result<VmmChild, RunnerError> {
+    if isolate_netns && let Some(launcher) = launcher {
+        return launcher.spawn(command, working_directory, true);
+    }
     let mut process = cloud_hypervisor_process(command, working_directory, isolate_netns)?;
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
-    process.spawn().map_err(|_| RunnerError::Spawn)
+    process
+        .spawn()
+        .map(VmmChild::local)
+        .map_err(RunnerError::Spawn)
 }
 
 #[cfg(target_os = "linux")]
@@ -4370,17 +4400,21 @@ async fn stop_direct_share_process(process: &mut DirectShareProcess) -> Result<(
 
 async fn terminate_failed_launch(
     process: &LiveProcess,
-    child: &mut tokio::process::Child,
+    child: &mut impl ChildProcess,
 ) -> Result<(), RunnerError> {
-    if child.try_wait().map_err(|_| RunnerError::Wait)?.is_some() {
+    if child
+        .try_wait_status()
+        .map_err(|_| RunnerError::Wait)?
+        .is_some()
+    {
         return Ok(());
     }
     if process.signal(Signal::KILL).is_err() {
         // The unreaped Child still pins this exact PID, so Tokio's child-handle
         // signal is a safe fallback if the pidfd operation itself fails.
-        child.start_kill().map_err(|_| RunnerError::Wait)?;
+        child.start_kill_process().map_err(|_| RunnerError::Wait)?;
     }
-    tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait())
+    tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait_status())
         .await
         .map_err(|_| RunnerError::KillTimeout)?
         .map_err(|_| RunnerError::Wait)?;
@@ -4392,17 +4426,21 @@ async fn terminate_failed_launch(
 
 async fn terminate_unadmitted_child(
     pid: u32,
-    child: &mut tokio::process::Child,
+    child: &mut impl ChildProcess,
 ) -> Result<(), RunnerError> {
-    if child.try_wait().map_err(|_| RunnerError::Wait)?.is_some() {
+    if child
+        .try_wait_status()
+        .map_err(|_| RunnerError::Wait)?
+        .is_some()
+    {
         return Ok(());
     }
     if signal_unreaped_child(pid, Signal::KILL).is_err() {
         // A Child that has not been waited cannot relinquish its numeric PID,
         // so this fallback cannot target a replacement process.
-        child.start_kill().map_err(|_| RunnerError::Wait)?;
+        child.start_kill_process().map_err(|_| RunnerError::Wait)?;
     }
-    tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait())
+    tokio::time::timeout(SIGNAL_STOP_TIMEOUT, child.wait_status())
         .await
         .map_err(|_| RunnerError::KillTimeout)?
         .map_err(|_| RunnerError::Wait)?;
@@ -4655,8 +4693,8 @@ pub enum RunnerError {
         "VM generation must advance beyond persisted generation {previous} (requested {requested})"
     )]
     GenerationNotAdvanced { previous: u64, requested: u64 },
-    #[error("Cloud Hypervisor process spawn failed")]
-    Spawn,
+    #[error("Cloud Hypervisor process spawn failed: {0}")]
+    Spawn(#[source] io::Error),
     #[error("Cloud Hypervisor exited during startup")]
     ExitedDuringStart,
     #[error("Cloud Hypervisor startup timed out")]
@@ -4811,7 +4849,7 @@ impl RunnerError {
             Self::Resize2fsFailed(_) => "resize2fs_failed",
             Self::DiskToolConfinement { .. } => "disk_tool_confinement",
             Self::GenerationNotAdvanced { .. } => "generation_not_advanced",
-            Self::Spawn => "spawn",
+            Self::Spawn(_) => "spawn",
             Self::ExitedDuringStart => "exited_during_start",
             Self::StartTimeout => "start_timeout",
             Self::VirtiofsdUnavailable => "virtiofsd_unavailable",
@@ -4905,6 +4943,8 @@ mod tests {
             artifacts: AdmittedArtifacts::for_test(artifact.clone(), artifact.clone(), artifact),
             #[cfg(target_os = "linux")]
             isolate_vmm_netns: false,
+            #[cfg(target_os = "linux")]
+            vmm_netns_launcher: None,
             #[cfg(target_os = "linux")]
             live_resize_headroom: false,
             #[cfg(target_os = "macos")]
@@ -6463,7 +6503,7 @@ mod tests {
                 .env_clear()
                 .spawn()
                 .unwrap();
-            let mut startup = StartupOwnership::new(child);
+            let mut startup = StartupOwnership::new(VmmChild::local(child));
             let pid = startup.child_mut().id().unwrap();
             // Avoid making the fixture depend on whether the scheduler lets
             // the child reach exec before Command::spawn returns.

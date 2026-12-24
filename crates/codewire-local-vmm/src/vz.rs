@@ -298,7 +298,7 @@ pub(crate) fn spawn(
             Ok(())
         });
     }
-    command.spawn().map_err(|_| RunnerError::Spawn)
+    command.spawn().map_err(RunnerError::Spawn)
 }
 
 /// The newest configuration schema the helper at `executable` accepts, when

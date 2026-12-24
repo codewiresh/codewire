@@ -16,6 +16,7 @@ use codewire_vmm_guest_probe::{GUEST_PROGRESS_VSOCK_PORT, GuestBootStage, Seed, 
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::VmmChild;
 #[cfg(target_os = "linux")]
 use super::spawn_cloud_hypervisor;
 use super::{
@@ -422,7 +423,7 @@ pub async fn run_image_build_vm(
             BUILDER_MEMORY_MIB,
         )
         .command()?;
-        spawn_cloud_hypervisor(&command, work.root.path(), false)
+        spawn_cloud_hypervisor(&command, work.root.path(), false, None)
             .map_err(|_| ImageBuildError::Spawn)?
     };
     #[cfg(target_os = "macos")]
@@ -452,7 +453,7 @@ pub async fn run_image_build_vm(
             None,
         )
         .map_err(|_| ImageBuildError::Spawn)?;
-        (lock, child)
+        (lock, VmmChild::local(child))
     };
     let outcome = await_build(
         &mut child,
@@ -511,7 +512,7 @@ fn builder_cid(build_vm: Uuid) -> u32 {
 
 /// Waits for the builder's "ready", then for its VMM to exit cleanly.
 async fn await_build(
-    child: &mut tokio::process::Child,
+    child: &mut VmmChild,
     vsock_socket: &Path,
     token: &str,
     vm_id: Uuid,

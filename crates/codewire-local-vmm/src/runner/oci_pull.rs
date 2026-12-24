@@ -36,8 +36,8 @@ use super::progress::{
 };
 use super::{
     CloudHypervisorRunner, NetworkStackLaunch, NetworkWorkerMode, NetworkWorkerProcess,
-    RunnerError, spawn_cloud_hypervisor, spawn_network_stack_processes, stop_egress_broker_process,
-    stop_network_worker_process,
+    RunnerError, VmmChild, spawn_cloud_hypervisor, spawn_network_stack_processes,
+    stop_egress_broker_process, stop_network_worker_process,
 };
 use crate::cloud_hypervisor::{CloudHypervisorConfigError, OciPullVmConfig};
 use crate::host::path::{PathError, PrivateRoot, set_socket_private};
@@ -202,8 +202,12 @@ impl CloudHypervisorRunner {
             memory_mib,
         )
         .command()?;
-        let mut child = spawn_cloud_hypervisor(&command, &work.path, self.isolate_vmm_netns)
-            .map_err(|_| OciPullError::Spawn)?;
+        let mut child = spawn_cloud_hypervisor(
+            &command,
+            &work.path,
+            self.isolate_vmm_netns,
+            self.vmm_netns_launcher.as_deref(),
+        )?;
 
         let mut worker: Option<NetworkWorkerProcess> = None;
         let outcome = run_pull_session(
@@ -243,7 +247,7 @@ impl CloudHypervisorRunner {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_pull_session(
-    child: &mut tokio::process::Child,
+    child: &mut VmmChild,
     worker_slot: &mut Option<NetworkWorkerProcess>,
     work: &PullWorkDir,
     pull_vm_id: Uuid,
@@ -373,7 +377,7 @@ async fn run_pull_session(
 }
 
 async fn deliver_oci_pull_message(
-    child: &mut tokio::process::Child,
+    child: &mut VmmChild,
     vsock_socket: &Path,
     auth_token: &str,
     pull_vm_id: Uuid,

@@ -1153,6 +1153,12 @@ impl MetalVmManager {
             let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
             return Err(err);
         }
+        for aux_pid in self.vmm.auxiliary_supervisor_pids(&req.vm_id) {
+            if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
+                let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
+                return Err(err);
+            }
+        }
 
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
             let _ = self.vmm.destroy(&req.vm_id, &vmm_handle).await;
@@ -1518,6 +1524,15 @@ impl MetalVmManager {
                     } else if let Some(supervisor_pid) = self.vmm.supervisor_pid(vm_id)
                         && let Err(err) =
                             self.cgroups.attach_process_tree(&vm.cgroup, supervisor_pid)
+                    {
+                        Err((err, true))
+                    } else if let Some(err) = self
+                        .vmm
+                        .auxiliary_supervisor_pids(vm_id)
+                        .into_iter()
+                        .find_map(|aux_pid| {
+                            self.cgroups.attach_process_tree(&vm.cgroup, aux_pid).err()
+                        })
                     {
                         Err((err, true))
                     } else if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {

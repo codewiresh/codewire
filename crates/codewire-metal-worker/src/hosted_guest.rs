@@ -15,7 +15,6 @@ use std::io::Write as _;
 use std::net::SocketAddrV4;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -38,11 +37,15 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
+use crate::hosted_guest_launcher::{
+    SupervisorChild, spawn_unprivileged_supervisor as spawn_supervisor_pair,
+    stop_supervisor_child_with_timeout,
+};
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
     read_supervisor_reply_capturing_records,
@@ -202,6 +205,9 @@ pub(crate) fn write_supervisor_reply(reply: &HostedSupervisorReply) -> anyhow::R
 /// `{"status":"standby"}`, and waits for one [`HostedSupervisorActivate`] JSON
 /// line on stdin before handing over tenant settings + tokens.
 pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
+    codewire_local_vmm::install_inherited_vmm_netns_launcher()
+        .context("install inherited VMM netns launcher")?;
+
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut first_line = String::new();
     let n = stdin
@@ -501,7 +507,7 @@ struct OciWarmTarget {
 }
 
 struct StandbySupervisor {
-    child: Child,
+    child: SupervisorChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     engine_root: PathBuf,
@@ -839,7 +845,7 @@ impl GoldenSnapshotState {
 }
 
 struct ActiveHostedVm {
-    child: Child,
+    child: SupervisorChild,
     vsock_root: PathBuf,
     vsock_socket: PathBuf,
     owner_uid: u32,
@@ -1361,11 +1367,15 @@ impl HostedGuestVmmBackend {
         };
         let helper_cgroup = child.id().and_then(|pid| {
             crate::fs_guard::helper_cgroup_root().and_then(|root| {
-                crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
                     &root,
                     &format!("helper-golden-{seq}"),
                     pid,
-                )
+                )?;
+                if let Some(launcher_pid) = child.vmm_launcher_pid() {
+                    cg.attach_pid(launcher_pid);
+                }
+                Some(cg)
             })
         });
         if let Some(mut stdin) = child.stdin.take() {
@@ -1646,11 +1656,15 @@ impl HostedGuestVmmBackend {
         let mut child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
         cleanup.helper_cgroup = child.id().and_then(|pid| {
             crate::fs_guard::helper_cgroup_root().and_then(|root| {
-                crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
                     &root,
                     &format!("helper-oci-{seq}"),
                     pid,
-                )
+                )?;
+                if let Some(launcher_pid) = child.vmm_launcher_pid() {
+                    cg.attach_pid(launcher_pid);
+                }
+                Some(cg)
             })
         });
         if let Some(mut stdin) = child.stdin.take() {
@@ -2268,48 +2282,8 @@ impl HostedGuestVmmBackend {
         uid: u32,
         gid: u32,
         cgroup_path: Option<&Path>,
-    ) -> Result<Child, WorkerError> {
-        use std::os::fd::AsRawFd as _;
-
-        let identity =
-            codewire_confinement::metal_vmm::MetalVmmIdentity::new(uid, gid).map_err(|err| {
-                WorkerError::Vmm(format!("invalid supervisor UID/GID {uid}:{gid}: {err}"))
-            })?;
-        let cgroup_procs_file = match cgroup_path {
-            Some(cg_dir) => crate::cgroup::open_cgroup_procs_for_pre_exec(cg_dir)?,
-            None => None,
-        };
-        let cgroup_procs_raw_fd = cgroup_procs_file.as_ref().map(|f| f.as_raw_fd());
-        let exe = std::env::current_exe()
-            .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
-        let mut cmd = Command::new(&exe);
-        cmd.arg(HOSTED_SUPERVISOR_ARG)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        // SAFETY: `write_self_to_cgroup_procs_fd` and
-        // `drop_to_unprivileged_identity` invoke only async-signal-safe
-        // syscalls (getpid, write, close, capability bounding-set drop,
-        // setgroups, setresgid, setresuid, umask, PR_SET_NO_NEW_PRIVS) with no
-        // heap allocation. Attaching to the per-VM cgroup v2 slice before
-        // dropping privileges ensures the supervisor and every child it spawns
-        // (`cloud-hypervisor`, `__network-worker`) inherit the per-VM cap.
-        unsafe {
-            cmd.pre_exec(move || {
-                if let Some(cg_fd) = cgroup_procs_raw_fd {
-                    crate::cgroup::write_self_to_cgroup_procs_fd(cg_fd)?;
-                    let _ = libc::close(cg_fd);
-                }
-                codewire_confinement::metal_vmm::drop_to_unprivileged_identity(identity)
-            });
-        }
-        let child = cmd
-            .spawn()
-            .map_err(|err| WorkerError::Vmm(format!("spawn hosted supervisor: {err}")))?;
-        drop(cgroup_procs_file);
-        Ok(child)
+    ) -> Result<SupervisorChild, WorkerError> {
+        spawn_supervisor_pair(uid, gid, cgroup_path)
     }
 
     async fn spawn_standby_supervisor(
@@ -2484,7 +2458,7 @@ impl HostedGuestVmmBackend {
         egress_token: &str,
     ) -> Result<
         (
-            Child,
+            SupervisorChild,
             ChildStdin,
             BufReader<ChildStdout>,
             PathBuf,
@@ -2634,19 +2608,8 @@ fn required_env(key: &str) -> anyhow::Result<String> {
         })
 }
 
-async fn stop_supervisor_child(child: Child) {
+async fn stop_supervisor_child(child: SupervisorChild) {
     stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
-}
-
-async fn stop_supervisor_child_with_timeout(mut child: Child, timeout: Duration) {
-    if let Some(pid) = child.id() {
-        // SAFETY: `pid` is our direct unprivileged child process.
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    }
-    if tokio::time::timeout(timeout, child.wait()).await.is_err() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
 }
 
 impl HostedGuestVmmBackend {
@@ -3309,6 +3272,16 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .and_then(|active| active.child.id())
+    }
+
+    fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .and_then(|active| active.child.vmm_launcher_pid())
+            .into_iter()
+            .collect()
     }
 
     fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {

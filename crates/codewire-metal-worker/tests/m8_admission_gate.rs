@@ -1114,3 +1114,73 @@ async fn manager_attaches_supervisor_and_vmm_pids_into_per_vm_cgroup() {
         "both supervisor PID and VMM PID must be attached; got {attached:?}"
     );
 }
+
+#[tokio::test]
+async fn manager_attaches_auxiliary_vmm_launcher_pid_into_per_vm_cgroup_on_create_and_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-cg-aux-1".into(),
+        state_root: tmp.path().join("state"),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: tmp.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let cgroups = Arc::new(InMemoryCgroupManager::default());
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_supervisor_pid("vm-sup-aux-1", 43_001);
+    vmm.set_auxiliary_supervisor_pids("vm-sup-aux-1", vec![43_002]);
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::clone(&cgroups) as _,
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&vmm) as _,
+    )
+    .unwrap();
+
+    let rec = manager
+        .create_vm(CreateVmRequest {
+            vm_id: "vm-sup-aux-1".into(),
+            environment_id: "env-cg-aux-1".into(),
+            organization_id: "org-cg-aux-1".into(),
+            claim_uid: "claim-cg-aux-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "d-tok".into(),
+            egress_token: "e-tok".into(),
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+        })
+        .await
+        .expect("create vm");
+
+    let attached = cgroups.attached_pids(Path::new(&rec.cgroup_path));
+    assert!(
+        attached.contains(&43_001) && attached.contains(&43_002),
+        "create_vm must attach both supervisor and auxiliary VMM netns launcher PIDs; got {attached:?}"
+    );
+
+    manager.stop_vm("vm-sup-aux-1").await.expect("stop vm");
+    vmm.set_supervisor_pid("vm-sup-aux-1", 44_001);
+    vmm.set_auxiliary_supervisor_pids("vm-sup-aux-1", vec![44_002]);
+    manager.start_vm("vm-sup-aux-1").await.expect("start vm");
+
+    let attached_after_start = cgroups.attached_pids(Path::new(&rec.cgroup_path));
+    assert!(
+        attached_after_start.contains(&44_001) && attached_after_start.contains(&44_002),
+        "start_vm must attach both supervisor and auxiliary VMM netns launcher PIDs; got {attached_after_start:?}"
+    );
+}

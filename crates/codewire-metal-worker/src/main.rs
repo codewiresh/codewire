@@ -189,8 +189,34 @@ where
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Handle the synchronous, zero-Tokio pre-isolated VMM netns launcher
+    // helper before constructing a Tokio runtime so each VM launcher stays a
+    // single lightweight thread inside its isolated empty netns (#8109, #8574).
+    #[cfg(feature = "hosted-guest")]
+    if std::env::args().nth(1).as_deref()
+        == Some(codewire_metal_worker::hosted_guest_launcher::VMM_NETNS_LAUNCHER_ARG)
+    {
+        use std::io::Write as _;
+
+        match codewire_metal_worker::hosted_guest_launcher::run_vmm_netns_launcher_from_args() {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("VMM netns launcher failed: {err:#}");
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+        }
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build Tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     #[cfg(feature = "hosted-guest")]
     if std::env::args().nth(1).as_deref()
         == Some(codewire_metal_worker::hosted_guest::HOSTED_SUPERVISOR_ARG)

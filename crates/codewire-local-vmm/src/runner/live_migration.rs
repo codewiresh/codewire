@@ -218,9 +218,17 @@ impl CloudHypervisorRunner {
             &prepared.paths.api_socket,
         )?;
         let started_at = std::time::Instant::now();
-        let vmm = spawn_cloud_hypervisor(&command, &prepared.paths.vm_dir, self.isolate_vmm_netns)?;
+        let vmm = spawn_cloud_hypervisor(
+            &command,
+            &prepared.paths.vm_dir,
+            self.isolate_vmm_netns,
+            self.vmm_netns_launcher.as_deref(),
+        )?;
         let mut startup = StartupOwnership::new(vmm);
-        let pid = startup.child_mut().id().ok_or(RunnerError::Spawn)?;
+        let pid = startup
+            .child_mut()
+            .id()
+            .ok_or_else(|| RunnerError::Spawn(std::io::Error::other("spawned VMM has no PID")))?;
         let process = match LiveProcess::capture_child(pid, command.program()) {
             Ok(process) => process,
             Err(error) => {

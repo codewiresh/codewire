@@ -701,6 +701,13 @@ impl EphemeralHelperCgroup {
         Some(Self { path })
     }
 
+    /// Best-effort attach an additional helper PID (e.g. the companion VMM
+    /// netns launcher) into this ephemeral cgroup leaf.
+    #[cfg(feature = "hosted-guest")]
+    pub(crate) fn attach_pid(&self, pid: u32) {
+        let _ = fs::write(self.path.join("cgroup.procs"), format!("{pid}\n"));
+    }
+
     /// Trigger `cgroup.kill`, wait until `cgroup.events` reports `populated 0`
     /// (up to `timeout`), and remove the leaf cgroup directory.
     pub(crate) fn kill_and_drain(self, timeout: Duration) {
