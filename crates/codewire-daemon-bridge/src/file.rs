@@ -448,7 +448,6 @@ where
             .require_ready(&[DAEMON_CAPABILITY_FILES])
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
-        ensure_upload_parent(&daemon, &staging_path, &self.backend, request_id.as_deref()).await?;
         // The worker owns every issued mutation until its reply or deadline. Dropping
         // the public request closes response_rx, but cannot race cleanup against
         // a pending create/write or strand the staging file before its guard exists.
@@ -738,19 +737,7 @@ async fn upload_to_daemon<B: FileBackend>(
     if response.is_closed() {
         return Err(upload_canceled());
     }
-    upload_mutation(daemon.open_file(v1::OpenFileRequest {
-        path: staging_path.clone(),
-        options: Some(v1::FileOpenOptions {
-            write: true,
-            create: true,
-            truncate: true,
-            exclusive: true,
-            ..Default::default()
-        }),
-        perm: 0o600,
-    }))
-    .await
-    .map_err(|error| backend.daemon_error(error, request_id.as_deref()))?;
+    open_staging_file(&daemon, &staging_path, &backend, request_id.as_deref()).await?;
     let mut staging = UploadStaging::new(daemon, staging_path);
     let mut staged = StagedWrites::pipelined(staging.path().to_string(), 0);
     let mut restart = restart_deadline(&backend);
@@ -1174,6 +1161,46 @@ async fn worker_reply<T>(
 
 fn upload_canceled() -> connectrpc::ConnectError {
     connectrpc::ConnectError::new(connectrpc::ErrorCode::Canceled, "upload canceled")
+}
+
+/// Creates a private staging file directly, folding the upfront `StatFile`
+/// parent check into `OpenFile` when the parent directory already exists
+/// (#8109). Falls back to [`ensure_upload_parent`] only when `OpenFile` fails
+/// because a parent is missing or not a directory.
+async fn open_staging_file<B: FileBackend>(
+    daemon: &DaemonClient,
+    staging_path: &str,
+    backend: &B,
+    request_id: Option<&str>,
+) -> Result<(), connectrpc::ConnectError> {
+    let open_req = v1::OpenFileRequest {
+        path: staging_path.to_owned(),
+        options: Some(v1::FileOpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            exclusive: true,
+            ..Default::default()
+        }),
+        perm: 0o600,
+    };
+    match upload_mutation(daemon.open_file(open_req.clone())).await {
+        Ok(()) => Ok(()),
+        Err(DaemonClientError::Status(status))
+            if matches!(
+                status.code(),
+                tonic::Code::NotFound
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::FailedPrecondition
+            ) =>
+        {
+            ensure_upload_parent(daemon, staging_path, backend, request_id).await?;
+            upload_mutation(daemon.open_file(open_req))
+                .await
+                .map_err(|error| backend.daemon_error(error, request_id))
+        }
+        Err(error) => Err(backend.daemon_error(error, request_id)),
+    }
 }
 
 async fn ensure_upload_parent<B: FileBackend>(

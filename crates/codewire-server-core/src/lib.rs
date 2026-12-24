@@ -93,18 +93,18 @@ pub async fn serve(app: Router, addr: SocketAddr) -> anyhow::Result<()> {
     serve_with_listener(app, listener).await
 }
 
-/// Default HTTP/2 per-stream receive window (4 MiB) for all servers built
+/// Default HTTP/2 per-stream receive window (16 MiB) for all servers built
 /// through [`serve`] / [`serve_with_listener`] / [`serve_with_axum_listener`] /
 /// [`serve_with_listener_h2_keepalive`]. Hyper's default 64 KiB stream window
 /// caps high-BDP client-streaming RPCs (e.g. `FileService/UploadFile`) to
-/// ~0.46 MiB/s over trans-Atlantic RTTs (#8068). Matches the 4 MiB window
-/// already configured on `codewire-daemon` and `codewire-daemon-bridge`.
-pub const DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+/// ~0.46 MiB/s over trans-Atlantic RTTs (#8068, #8109). Matches the 16 MiB
+/// window configured on `codewire-daemon` and `codewire-daemon-bridge`.
+pub const DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 
-/// Default HTTP/2 connection-level receive window (16 MiB), allowing multiple
+/// Default HTTP/2 connection-level receive window (32 MiB), allowing multiple
 /// concurrent client-streaming uploads over a shared ingress-to-service HTTP/2
-/// connection without connection-level flow-control stalls (#8068).
-pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+/// connection without connection-level flow-control stalls (#8068, #8109).
+pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 
 fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>
 {
@@ -350,11 +350,11 @@ mod keepalive_tests {
         assert_eq!(
             initial_stream_window,
             Some(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE),
-            "server must advertise 4 MiB SETTINGS_INITIAL_WINDOW_SIZE"
+            "server must advertise 16 MiB SETTINGS_INITIAL_WINDOW_SIZE"
         );
         assert_eq!(
             conn_window, DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE,
-            "server must open a 16 MiB connection receive window"
+            "server must open a 32 MiB connection receive window"
         );
         drop(stream);
         server.abort();

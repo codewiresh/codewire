@@ -132,3 +132,47 @@ async fn an_upload_open_at_the_drain_deadline_ends_retryably_and_leaves_nothing(
     assert!(!destination.exists());
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn upload_creates_missing_nested_parent_and_rejects_file_parent() {
+    let harness = DaemonHarness::spawn().await;
+    let bridge = FileBridge::new(TestBackend {
+        daemon: harness.client().await,
+        deny_authorization: false,
+        restart_deadline: None,
+    });
+
+    // Missing nested parent directory: folded open_file falls back to
+    // ensure_upload_parent, creates the parent tree, and commits the file.
+    let nested = harness.workspace_root().join("deep/nested/dir/hello.txt");
+    let requests = vec![header(&nested.to_string_lossy()), chunk(b"nested-payload")];
+    let uploaded = proto::FileService::upload_file(
+        &bridge,
+        RequestContext::default(),
+        Box::pin(futures::stream::iter(requests.into_iter().map(|request| {
+            Ok(connectrpc::StreamMessage::from_message(&request))
+        }))),
+    )
+    .await
+    .expect("nested parent upload must succeed")
+    .body;
+    assert_eq!(uploaded.size, 14);
+    assert_eq!(std::fs::read(&nested).unwrap(), b"nested-payload");
+
+    // Non-directory parent component: must fail with invalid file type.
+    let file_parent = harness.workspace_root().join("regular-file");
+    std::fs::write(&file_parent, b"not-a-dir").unwrap();
+    let bad_dst = file_parent.join("child.txt");
+    let bad_requests = vec![header(&bad_dst.to_string_lossy()), chunk(b"nope")];
+    let err = proto::FileService::upload_file(
+        &bridge,
+        RequestContext::default(),
+        Box::pin(futures::stream::iter(bad_requests.into_iter().map(
+            |request| Ok(connectrpc::StreamMessage::from_message(&request)),
+        ))),
+    )
+    .await
+    .expect_err("upload under regular file parent must fail");
+    assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+    harness.shutdown().await;
+}

@@ -970,12 +970,11 @@ async fn connect_daemon_endpoint_with_timeout(
         })?
         .connect_timeout(connect_timeout)
         .tcp_nodelay(true)
-        .http2_adaptive_window(true)
         .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
-        .initial_stream_window_size(Some(4 * 1024 * 1024))
-        .initial_connection_window_size(Some(8 * 1024 * 1024))
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(32 * 1024 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),
@@ -1019,12 +1018,11 @@ pub async fn connect_metal_daemon_channel(
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stream)));
     let channel = Endpoint::from_static("http://codewire-metal-tunnel")
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
-        .http2_adaptive_window(true)
         .http2_keep_alive_interval(DAEMON_HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
-        .initial_stream_window_size(Some(4 * 1024 * 1024))
-        .initial_connection_window_size(Some(8 * 1024 * 1024))
+        .initial_stream_window_size(Some(16 * 1024 * 1024))
+        .initial_connection_window_size(Some(32 * 1024 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

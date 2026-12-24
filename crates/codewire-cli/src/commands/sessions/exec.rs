@@ -15,10 +15,11 @@ use codewire_proto::codewire::v1::{
     RunRequest, RunResize, RunResponse, RunStart, run_request, run_response,
 };
 
+mod direct;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod mux;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod name_cache;
+pub(crate) mod name_cache;
 
 struct DirectCloudTarget {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -40,48 +41,70 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut direct_mux_failure: Option<mux::MuxConnectFailure> = None;
     let mut direct_inproc_attempted = false;
+    let mut direct_stream_attempted = false;
     if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref())? {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        match mux::try_exec_via_mux(
-            &direct.config_dir,
-            &direct.platform,
-            &direct.org_id,
-            &direct.environment_id,
-            &args,
-            &env,
-        )
-        .await?
-        {
-            mux::MuxOutcome::Executed(code) => return exit_with(code),
-            mux::MuxOutcome::ConnectFailed(failure) => {
-                direct_mux_failure = Some(failure);
-            }
-            mux::MuxOutcome::Fallback => {}
-        }
-        if !mux_attempted() {
-            direct_inproc_attempted = true;
+        if direct::enabled(&args) {
+            direct_stream_attempted = true;
             let client = codewire_client(&direct.platform)?;
-            let connect_fut = async {
-                codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                    &client,
-                    &direct.org_id,
-                    &direct.environment_id,
-                )
-                .await
-                .context("reach the environment over its tailnet")
-            };
-            let dir_fut = async {
-                match args.workdir {
-                    Some(_) => String::new(),
-                    None => {
-                        declared_working_dir(&client, &direct.org_id, &direct.environment_id).await
-                    }
+            match direct::try_stream_exec(
+                &client,
+                &direct.org_id,
+                &direct.environment_id,
+                &args,
+                &env,
+            )
+            .await
+            {
+                direct::DirectExecOutcome::Executed(code) => return exit_with(code),
+                direct::DirectExecOutcome::AuthDenied(error)
+                | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
+                direct::DirectExecOutcome::NotRunning(_) | direct::DirectExecOutcome::Fallback => {}
+            }
+        } else {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            match mux::try_exec_via_mux(
+                &direct.config_dir,
+                &direct.platform,
+                &direct.org_id,
+                &direct.environment_id,
+                &args,
+                &env,
+            )
+            .await?
+            {
+                mux::MuxOutcome::Executed(code) => return exit_with(code),
+                mux::MuxOutcome::ConnectFailed(failure) => {
+                    direct_mux_failure = Some(failure);
                 }
-            };
-            let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
-            if let Ok(tailnet) = connected {
-                let code = run_connected_platform_exec(tailnet, &args, &env, &default_dir).await?;
-                return exit_with(code);
+                mux::MuxOutcome::Fallback => {}
+            }
+            if !mux_attempted() {
+                direct_inproc_attempted = true;
+                let client = codewire_client(&direct.platform)?;
+                let connect_fut = async {
+                    codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
+                        &client,
+                        &direct.org_id,
+                        &direct.environment_id,
+                    )
+                    .await
+                    .context("reach the environment over its tailnet")
+                };
+                let dir_fut = async {
+                    match args.workdir {
+                        Some(_) => String::new(),
+                        None => {
+                            declared_working_dir(&client, &direct.org_id, &direct.environment_id)
+                                .await
+                        }
+                    }
+                };
+                let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
+                if let Ok(tailnet) = connected {
+                    let code =
+                        run_connected_platform_exec(tailnet, &args, &env, &default_dir).await?;
+                    return exit_with(code);
+                }
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -172,7 +195,10 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                     )
                     .await);
             }
-            let allow_mux = hibernated || !direct_inproc_attempted;
+            let transport = PlatformExecTransport {
+                allow_mux: hibernated || !direct_inproc_attempted,
+                allow_direct_stream: hibernated || !direct_stream_attempted,
+            };
             exec_on_platform(
                 globals,
                 &client,
@@ -180,7 +206,7 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                 &environment_id,
                 &args,
                 &env,
-                allow_mux,
+                transport,
             )
             .await?
         }
@@ -310,7 +336,7 @@ fn try_direct_cloud_exec_target_with(
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if mux::mux_enabled()
+            if (mux::mux_enabled() || direct::enabled_for_cache())
                 && let Some((org_id, environment_id)) = name_cache::lookup(
                     &config_dir,
                     &platform.server_url,
@@ -341,6 +367,12 @@ fn try_direct_cloud_exec_target_with(
     }))
 }
 
+struct PlatformExecTransport {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    allow_mux: bool,
+    allow_direct_stream: bool,
+}
+
 async fn exec_on_platform(
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
@@ -352,14 +384,28 @@ async fn exec_on_platform(
     environment_id: &str,
     args: &ExecArgs,
     env: &std::collections::BTreeMap<String, String>,
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos")),
-        allow(unused_variables)
-    )]
-    allow_mux: bool,
+    transport: PlatformExecTransport,
 ) -> anyhow::Result<i32> {
+    if transport.allow_direct_stream && direct::enabled(args) {
+        match direct::try_stream_exec(client, org_id, environment_id, args, env).await {
+            direct::DirectExecOutcome::Executed(code) => return Ok(code),
+            direct::DirectExecOutcome::AuthDenied(error)
+            | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
+            direct::DirectExecOutcome::NotRunning(error) => {
+                return Err(crate::commands::explain_by_state(
+                    client,
+                    org_id,
+                    environment_id,
+                    args.environment.as_deref(),
+                    error,
+                )
+                .await);
+            }
+            direct::DirectExecOutcome::Fallback => {}
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if allow_mux
+    if transport.allow_mux
         && let Ok(paths) = ResolvePaths::from_env(&OsEnv)
         && let Ok(platform) = resolve_platform(globals, &paths, &OsEnv)
     {

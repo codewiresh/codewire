@@ -109,6 +109,13 @@ async fn resolve_platform_match_from_list(
     Ok(platform_match)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct CachedCpTarget {
+    config_dir: std::path::PathBuf,
+    server_url: String,
+    name: String,
+}
+
 enum ResolvedCpTarget {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     NativeLocal(String),
@@ -116,6 +123,8 @@ enum ResolvedCpTarget {
         environment_id: String,
         org_id: Option<String>,
         client: Option<Box<codewire_client::CodewireClient>>,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        cached: Option<CachedCpTarget>,
     },
 }
 
@@ -132,10 +141,54 @@ pub(super) async fn handle_unified_environment_cp(
     };
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let target = resolve_cp_target_with(globals, &paths, &env, placement, &environment).await?;
-    copy(globals, target, args)
-        .await
-        .map_err(|error| transfer_failed(error, direction, &environment, &path))
+    let target =
+        resolve_cp_target_with(globals, &paths, &env, placement, &environment, true).await?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let cached_retry = match &target {
+        ResolvedCpTarget::Platform {
+            environment_id,
+            cached: Some(cached),
+            ..
+        } => Some((
+            environment_id.clone(),
+            cached.config_dir.clone(),
+            cached.server_url.clone(),
+            cached.name.clone(),
+        )),
+        _ => None,
+    };
+    let result = copy(globals, target, args.clone()).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(error) = result {
+        if let Some((stale_id, config_dir, server_url, cached_name)) = cached_retry
+            && matches!(
+                rpc_code(&error),
+                Some(ErrorCode::NotFound | ErrorCode::FailedPrecondition)
+            )
+        {
+            crate::commands::sessions::exec::name_cache::remove(
+                &config_dir,
+                &server_url,
+                globals.org.as_deref(),
+                &cached_name,
+            );
+            if let Ok(fresh) =
+                resolve_cp_target_with(globals, &paths, &env, placement, &environment, false).await
+                && matches!(
+                    &fresh,
+                    ResolvedCpTarget::Platform { environment_id, .. } if environment_id != &stale_id
+                )
+            {
+                return copy(globals, fresh, args).await.map_err(|retry_err| {
+                    transfer_failed(retry_err, direction, &environment, &path)
+                });
+            }
+        }
+        return Err(transfer_failed(error, direction, &environment, &path));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    result.map_err(|error| transfer_failed(error, direction, &environment, &path))?;
+    Ok(())
 }
 
 async fn resolve_cp_target_with(
@@ -144,6 +197,7 @@ async fn resolve_cp_target_with(
     env: &impl config::Env,
     placement: Option<EnvironmentPlacement>,
     target_ref: &str,
+    use_cache: bool,
 ) -> anyhow::Result<ResolvedCpTarget> {
     let target_ref = trimmed_required(target_ref, "environment")?;
     #[cfg(unix)]
@@ -187,18 +241,80 @@ async fn resolve_cp_target_with(
             environment_id: target_ref.to_owned(),
             org_id: None,
             client: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            cached: None,
         });
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let config_dir = platform
+        .config_dir
+        .clone()
+        .unwrap_or_else(|| paths.platform_config_dir.clone());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let no_local_conflict =
+        placement == Some(EnvironmentPlacement::Platform) || matches!(native, LocalAnswer::Absent);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let no_local_conflict = true;
+
+    if use_cache && no_local_conflict {
+        if placement == Some(EnvironmentPlacement::Platform)
+            && uuid::Uuid::parse_str(target_ref).is_ok()
+            && let Some(org_id) = direct_org_id(&platform, globals.org.as_deref())
+        {
+            return Ok(ResolvedCpTarget::Platform {
+                environment_id: target_ref.to_owned(),
+                org_id: Some(org_id),
+                client: Some(Box::new(codewire_client(&platform)?)),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                cached: None,
+            });
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if uuid::Uuid::parse_str(target_ref).is_err()
+            && let Some((org_id, environment_id)) =
+                crate::commands::sessions::exec::name_cache::lookup(
+                    &config_dir,
+                    &platform.server_url,
+                    globals.org.as_deref(),
+                    target_ref,
+                )
+        {
+            return Ok(ResolvedCpTarget::Platform {
+                environment_id,
+                org_id: Some(org_id),
+                client: Some(Box::new(codewire_client(&platform)?)),
+                cached: Some(CachedCpTarget {
+                    config_dir,
+                    server_url: platform.server_url.clone(),
+                    name: target_ref.to_owned(),
+                }),
+            });
+        }
+    }
+
     let resolved = resolve_platform_match(globals, &platform, placement, target_ref, "cp").await?;
 
     if placement == Some(EnvironmentPlacement::Platform) {
         let Some((id, _)) = resolved.platform_match else {
             return Err(super::lifecycle_output::no_cloud_environment(target_ref));
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if uuid::Uuid::parse_str(target_ref).is_err() {
+            crate::commands::sessions::exec::name_cache::store(
+                &config_dir,
+                &platform.server_url,
+                globals.org.as_deref(),
+                target_ref,
+                &resolved.org_id,
+                &id,
+            );
+        }
         return Ok(ResolvedCpTarget::Platform {
             environment_id: id,
             org_id: Some(resolved.org_id),
             client: Some(Box::new(resolved.client)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            cached: None,
         });
     }
 
@@ -214,10 +330,21 @@ async fn resolve_cp_target_with(
             if let Some(local) = &local_unavailable {
                 report_cloud_answered(target_ref, local);
             }
+            if uuid::Uuid::parse_str(target_ref).is_err() {
+                crate::commands::sessions::exec::name_cache::store(
+                    &config_dir,
+                    &platform.server_url,
+                    globals.org.as_deref(),
+                    target_ref,
+                    &resolved.org_id,
+                    &id,
+                );
+            }
             Ok(ResolvedCpTarget::Platform {
                 environment_id: id,
                 org_id: Some(resolved.org_id),
                 client: Some(Box::new(resolved.client)),
+                cached: None,
             })
         }
     }
@@ -469,6 +596,7 @@ async fn copy(globals: &Globals, target: ResolvedCpTarget, args: EnvCpArgs) -> a
             environment_id,
             org_id,
             client,
+            ..
         } => {
             let named = target_ref.to_owned();
             let result = match (org_id, client) {

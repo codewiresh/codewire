@@ -156,9 +156,8 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::InvalidEndpoint)?
             .connect_timeout(Duration::from_secs(3))
             .tcp_nodelay(true)
-            .http2_adaptive_window(true)
-            .initial_stream_window_size(Some(4 * 1024 * 1024))
-            .initial_connection_window_size(Some(8 * 1024 * 1024))
+            .initial_stream_window_size(Some(16 * 1024 * 1024))
+            .initial_connection_window_size(Some(32 * 1024 * 1024))
             .connect()
             .await
             .map_err(|_| DaemonClientError::Connect)?;

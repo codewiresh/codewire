@@ -46,7 +46,7 @@ fn now_unix_secs() -> u64 {
 
 /// Looks up a fresh cached `(org_id, environment_id)` for `name` on
 /// `server_url`. Returns `None` if absent, expired, unreadable, or mismatched.
-pub(super) fn lookup(
+pub(crate) fn lookup(
     config_dir: &Path,
     server_url: &str,
     org_selector: Option<&str>,
@@ -82,7 +82,7 @@ fn lookup_at(
 
 /// Records `name -> (org_id, environment_id)` for [`NAME_CACHE_TTL`].
 /// Best-effort: failures are ignored so exec never fails due to cache I/O.
-pub(super) fn store(
+pub(crate) fn store(
     config_dir: &Path,
     server_url: &str,
     org_selector: Option<&str>,
@@ -143,7 +143,7 @@ fn store_at(
 }
 
 /// Removes any cached entry for `name` on `server_url`.
-pub(super) fn remove(config_dir: &Path, server_url: &str, org_selector: Option<&str>, name: &str) {
+pub(crate) fn remove(config_dir: &Path, server_url: &str, org_selector: Option<&str>, name: &str) {
     let dir = predicted(config_dir);
     if PrivateRoot::open(&dir).is_err() {
         return;

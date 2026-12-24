@@ -1049,6 +1049,13 @@ fn command_or_default(command: Vec<String>, config: &Config) -> Vec<String> {
 
 fn normalize_working_dir(config: &Config, dir: &str) -> String {
     if dir.trim().is_empty() {
+        if let Some(declared) = config.session_working_dir.as_ref() {
+            return if declared.is_dir() {
+                declared.to_string_lossy().into_owned()
+            } else {
+                config.workspace_root.to_string_lossy().into_owned()
+            };
+        }
         config.home_root.to_string_lossy().into_owned()
     } else {
         dir.into()
@@ -1071,6 +1078,56 @@ fn pty_size(width: i32, height: i32) -> PtySize {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "session/projection_tests.rs"]
 mod projection_tests;
+
+#[cfg(test)]
+mod working_dir_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_working_dir_prefers_existing_declared_session_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let project = workspace.join("repo");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut config = Config {
+            interception: None,
+            listen_addr: "unused:0".into(),
+            workspace_root: workspace.clone(),
+            home_root: home.clone(),
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: codewire_daemon_proto::DaemonAuthToken::new("synthetic-session-wd-token")
+                .unwrap(),
+            process_execution: ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: Some(project.clone()),
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+        assert_eq!(
+            normalize_working_dir(&config, ""),
+            project.to_string_lossy()
+        );
+        assert_eq!(normalize_working_dir(&config, "/explicit"), "/explicit");
+
+        // Non-existent declared session_working_dir falls back to workspace_root.
+        config.session_working_dir = Some(workspace.join("missing"));
+        assert_eq!(
+            normalize_working_dir(&config, ""),
+            workspace.to_string_lossy()
+        );
+
+        // No declared session_working_dir preserves home_root default.
+        config.session_working_dir = None;
+        assert_eq!(normalize_working_dir(&config, ""), home.to_string_lossy());
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "session/process_group_tests.rs"]

@@ -24,7 +24,7 @@ use super::admission::{BodyCharge, BodyPermit};
 use super::staged::{StagedWrites, UPLOAD_WRITE_BYTES};
 use super::{
     FileBackend, FileBridge, MAX_UPLOAD_PATH_BYTES, UPLOAD_MODE, UploadStaging,
-    coordinate_violations, ensure_upload_parent, owned_request_id, reserved_upload_path,
+    coordinate_violations, open_staging_file, owned_request_id, reserved_upload_path,
     restart_deadline, staging_path, upload_canceled, upload_mutation, worker_reply,
 };
 use crate::client::{DaemonClient, DaemonClientError, v1};
@@ -452,21 +452,7 @@ async fn stage_file<B: FileBackend>(
     interrupt: &mut Interrupt<'_>,
 ) -> Result<StagedFile, connectrpc::ConnectError> {
     interrupt.check()?;
-    ensure_upload_parent(daemon, &file.staging_path, backend, request_id).await?;
-    interrupt.check()?;
-    upload_mutation(daemon.open_file(v1::OpenFileRequest {
-        path: file.staging_path.clone(),
-        options: Some(v1::FileOpenOptions {
-            write: true,
-            create: true,
-            truncate: true,
-            exclusive: true,
-            ..Default::default()
-        }),
-        perm: 0o600,
-    }))
-    .await
-    .map_err(|error| backend.daemon_error(error, request_id))?;
+    open_staging_file(daemon, &file.staging_path, backend, request_id).await?;
     let mut staging = UploadStaging::new(daemon.clone(), file.staging_path);
     match fill_staging(&staging, &file.content, backend, request_id, interrupt).await {
         Ok(size) => Ok(StagedFile {
