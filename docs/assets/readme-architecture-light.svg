@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="996" height="388" viewBox="0 0 996 388" role="img" aria-label="Codewire architecture: callers connect to the control plane and isolated VMs with persistent workspace disks, ports and previews, egress policy, and an external credential proxy.">
+  <style>
+    svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .fig-frame { fill: #ffffff; stroke: #e4e4e7; stroke-width: 1; }
+    .fig-node, .fig-pill { fill: #fafafa; stroke: #a1a1aa; stroke-width: 1.25; }
+    .fig-node-focus { fill: #f4f4f5; stroke: #18181b; stroke-width: 1.75; }
+    .fig-decision { fill: #ececef; stroke: #a1a1aa; stroke-width: 1.25; }
+    .fig-icon { fill: none; stroke: #52525b; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-icon-focus { fill: none; stroke: #18181b; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-title { fill: #18181b; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+    .fig-sub { fill: #52525b; font-size: 11.5px; }
+    .fig-edge { fill: none; stroke: #595962; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-edge-dashed { fill: none; stroke: #595962; stroke-width: 1.5; stroke-dasharray: 4 4; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-edge-head { fill: #595962; }
+    .fig-edge-label { fill: #52525b; font-size: 11.5px; }
+  </style>
+  <rect class="fig-frame" x="0.5" y="0.5" width="995" height="387" rx="12"/>
+  <g transform="translate(20,16)">
+
+  <!-- Row 1: Callers <-> Control plane <-> Isolated VM (focus) <-> Workspace disk -->
+  <!-- Col 1: Callers (pill) -->
+  <rect class="fig-pill" x="16" y="42" width="168" height="88" rx="44"/>
+  <g class="fig-icon" transform="translate(92,57)">
+    <circle cx="8" cy="5.5" r="3"/>
+    <path d="M2.5 14.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/>
+  </g>
+  <text class="fig-title" x="100" y="94" text-anchor="middle">Callers</text>
+  <text class="fig-sub" x="100" y="112" text-anchor="middle">cw · SDK · web</text>
+
+  <!-- Col 2: Control plane -->
+  <rect class="fig-node" x="268" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(344,57)">
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+    <path d="M1.5 6.5h13"/>
+    <path d="M5.5 6.5v7"/>
+  </g>
+  <text class="fig-title" x="352" y="94" text-anchor="middle">Control plane</text>
+  <text class="fig-sub" x="352" y="112" text-anchor="middle">cloud or local runtime</text>
+
+  <!-- Col 3: Isolated VM (focus) -->
+  <rect class="fig-node-focus" x="520" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon-focus" transform="translate(596,57)">
+    <circle cx="8" cy="8" r="6.5"/>
+    <path d="M8 4.2L9.1 6.9L11.8 8L9.1 9.1L8 11.8L6.9 9.1L4.2 8L6.9 6.9Z"/>
+  </g>
+  <text class="fig-title" x="604" y="94" text-anchor="middle">Isolated VM</text>
+  <text class="fig-sub" x="604" y="112" text-anchor="middle">own kernel · Docker</text>
+
+  <!-- Col 4: Workspace disk -->
+  <rect class="fig-node" x="772" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(848,57)">
+    <ellipse cx="8" cy="4" rx="5.5" ry="2.2"/>
+    <path d="M2.5 4v8c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2V4"/>
+    <path d="M2.5 8c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2"/>
+  </g>
+  <text class="fig-title" x="856" y="94" text-anchor="middle">Workspace disk</text>
+  <text class="fig-sub" x="856" y="112" text-anchor="middle">/workspace · persists</text>
+
+  <!-- Row 2: Ports & previews | Egress policy (hexagon) | Credential proxy <-> Allowed hosts (pill) -->
+  <!-- Col 1: Ports & previews -->
+  <rect class="fig-node" x="16" y="212" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(92,227)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M1.8 8h12.4"/>
+    <path d="M8 1.8c1.8 1.8 2.6 3.9 2.6 6.2s-.8 4.4-2.6 6.2c-1.8-1.8-2.6-3.9-2.6-6.2s.8-4.4 2.6-6.2Z"/>
+  </g>
+  <text class="fig-title" x="100" y="264" text-anchor="middle">Ports &amp; previews</text>
+  <text class="fig-sub" x="100" y="282" text-anchor="middle">HTTPS · *.cw.localhost</text>
+
+  <!-- Col 2: Egress policy (decision hexagon) -->
+  <polygon class="fig-decision" points="288,212 416,212 436,256 416,300 288,300 268,256"/>
+  <g class="fig-icon" transform="translate(344,227)">
+    <path d="M8 1.8L13.5 4v4c0 3.3-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.3 2.5 8V4L8 1.8Z"/>
+    <path d="M6 8.2l1.4 1.4L10.3 6.7"/>
+  </g>
+  <text class="fig-title" x="352" y="264" text-anchor="middle">Egress policy</text>
+  <text class="fig-sub" x="352" y="282" text-anchor="middle">host &amp; port rules</text>
+
+  <!-- Col 3: Credential proxy -->
+  <rect class="fig-node" x="520" y="212" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(596,227)">
+    <path d="M6 2.5v3.2M10 2.5v3.2"/>
+    <path d="M4.2 5.7h7.6v2.6a3.8 3.8 0 0 1-7.6 0V5.7Z"/>
+    <path d="M8 12.1v2.4"/>
+  </g>
+  <text class="fig-title" x="604" y="264" text-anchor="middle">Credential proxy</text>
+  <text class="fig-sub" x="604" y="282" text-anchor="middle">swap key · redact</text>
+
+  <!-- Col 4: Allowed hosts (pill) -->
+  <rect class="fig-pill" x="772" y="212" width="168" height="88" rx="44"/>
+  <g class="fig-icon" transform="translate(848,227)">
+    <path d="M4.8 12.5h6.7a3 3 0 0 0 .4-6 4.2 4.2 0 0 0-8-1 2.8 2.8 0 0 0 .9 7Z"/>
+  </g>
+  <text class="fig-title" x="856" y="264" text-anchor="middle">Allowed hosts</text>
+  <text class="fig-sub" x="856" y="282" text-anchor="middle">APIs · Git · npm</text>
+
+  <!-- Connectors -->
+  <!-- Callers <-> Control plane -->
+  <path class="fig-edge" d="M192,86 H260"/>
+  <polygon class="fig-edge-head" points="186,86 193,82.5 193,89.5"/>
+  <polygon class="fig-edge-head" points="266,86 259,82.5 259,89.5"/>
+  <text class="fig-edge-label" x="226" y="75" text-anchor="middle">API · SSH</text>
+
+  <!-- Control plane <-> Isolated VM -->
+  <path class="fig-edge" d="M444,86 H512"/>
+  <polygon class="fig-edge-head" points="438,86 445,82.5 445,89.5"/>
+  <polygon class="fig-edge-head" points="518,86 511,82.5 511,89.5"/>
+  <text class="fig-edge-label" x="478" y="75" text-anchor="middle">run · stream</text>
+
+  <!-- Isolated VM <-> Workspace disk (dashed) -->
+  <path class="fig-edge-dashed" d="M696,86 H764"/>
+  <polygon class="fig-edge-head" points="690,86 697,82.5 697,89.5"/>
+  <polygon class="fig-edge-head" points="770,86 763,82.5 763,89.5"/>
+  <text class="fig-edge-label" x="730" y="65" text-anchor="middle">read &amp;</text>
+  <text class="fig-edge-label" x="730" y="78" text-anchor="middle">write</text>
+
+  <!-- Control plane -> Workspace disk (top dashed arc: mount / clone) -->
+  <path class="fig-edge-dashed" d="M352,42 V24 Q352,14 362,14 H846 Q856,14 856,24 V34"/>
+  <polygon class="fig-edge-head" points="856,40 852.5,33 859.5,33"/>
+  <text class="fig-edge-label" x="604" y="9" text-anchor="middle">mount local path or clone repo</text>
+
+  <!-- Callers <-> Ports & previews (left vertical) -->
+  <path class="fig-edge" d="M100,138 V204"/>
+  <polygon class="fig-edge-head" points="100,132 96.5,139 103.5,139"/>
+  <polygon class="fig-edge-head" points="100,210 96.5,203 103.5,203"/>
+  <text class="fig-edge-label" x="90" y="175" text-anchor="end">preview</text>
+
+  <!-- Ports & previews <-> Isolated VM (upper nested track) -->
+  <path class="fig-edge" d="M152,204 V164 Q152,154 162,154 H546 Q556,154 556,144 V138"/>
+  <polygon class="fig-edge-head" points="152,210 148.5,203 155.5,203"/>
+  <polygon class="fig-edge-head" points="556,132 552.5,139 559.5,139"/>
+  <text class="fig-edge-label" x="226" y="146" text-anchor="middle">ports</text>
+
+  <!-- Egress policy <-> Isolated VM (lower nested track) -->
+  <path class="fig-edge" d="M352,204 V194 Q352,184 362,184 H594 Q604,184 604,174 V138"/>
+  <polygon class="fig-edge-head" points="352,210 348.5,203 355.5,203"/>
+  <polygon class="fig-edge-head" points="604,132 600.5,139 607.5,139"/>
+  <text class="fig-edge-label" x="478" y="176" text-anchor="middle">direct</text>
+
+  <!-- Credential proxy <-> Isolated VM (right vertical) -->
+  <path class="fig-edge" d="M652,138 V204"/>
+  <polygon class="fig-edge-head" points="652,132 648.5,139 655.5,139"/>
+  <polygon class="fig-edge-head" points="652,210 648.5,203 655.5,203"/>
+  <text class="fig-edge-label" x="662" y="175">bound APIs</text>
+
+  <!-- Credential proxy <-> Allowed hosts -->
+  <path class="fig-edge" d="M696,256 H764"/>
+  <polygon class="fig-edge-head" points="690,256 697,252.5 697,259.5"/>
+  <polygon class="fig-edge-head" points="770,256 763,252.5 763,259.5"/>
+  <text class="fig-edge-label" x="730" y="235" text-anchor="middle">swap key</text>
+  <text class="fig-edge-label" x="730" y="248" text-anchor="middle">&amp; redact</text>
+
+  <!-- Egress policy <-> Allowed hosts (bottom arc under Credential proxy) -->
+  <path class="fig-edge" d="M352,308 V318 Q352,328 362,328 H846 Q856,328 856,318 V308"/>
+  <polygon class="fig-edge-head" points="352,302 348.5,309 355.5,309"/>
+  <polygon class="fig-edge-head" points="856,302 852.5,309 859.5,309"/>
+  <text class="fig-edge-label" x="604" y="344" text-anchor="middle">allowed hosts &amp; ports</text>
+
+  </g>
+</svg>

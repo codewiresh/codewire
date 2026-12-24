@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="996" height="320" viewBox="0 0 996 320" role="img" aria-label="Codewire credential proxy: the VM holds only cwp1_ placeholders and an SSH signing socket while the proxy outside the VM reads real keys from the protected store and swaps them only on bound HTTPS hosts.">
+  <style>
+    svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .fig-frame { fill: #ffffff; stroke: #e4e4e7; stroke-width: 1; }
+    .fig-node, .fig-pill { fill: #fafafa; stroke: #a1a1aa; stroke-width: 1.25; }
+    .fig-node-focus { fill: #f4f4f5; stroke: #18181b; stroke-width: 1.75; }
+    .fig-decision { fill: #ececef; stroke: #a1a1aa; stroke-width: 1.25; }
+    .fig-icon { fill: none; stroke: #52525b; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-icon-focus { fill: none; stroke: #18181b; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-title { fill: #18181b; font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+    .fig-sub { fill: #52525b; font-size: 11.5px; }
+    .fig-edge { fill: none; stroke: #595962; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-edge-dashed { fill: none; stroke: #595962; stroke-width: 1.5; stroke-dasharray: 4 4; stroke-linecap: round; stroke-linejoin: round; }
+    .fig-edge-head { fill: #595962; }
+    .fig-edge-label { fill: #52525b; font-size: 11.5px; }
+  </style>
+  <rect class="fig-frame" x="0.5" y="0.5" width="995" height="319" rx="12"/>
+  <g transform="translate(20,16)">
+
+  <!-- Row 1: Inside the VM -> Credential proxy (focus) -> Bound host? (hexagon) -> Bound provider -->
+  <!-- Col 1: Inside the VM (pill) -->
+  <rect class="fig-pill" x="16" y="42" width="168" height="88" rx="44"/>
+  <g class="fig-icon" transform="translate(92,57)">
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+    <path d="M4.5 6.5L7 8.5L4.5 10.5"/>
+    <path d="M8.5 10.5h3"/>
+  </g>
+  <text class="fig-title" x="100" y="94" text-anchor="middle">Inside the VM</text>
+  <text class="fig-sub" x="100" y="112" text-anchor="middle">cwp1_ · SSH socket</text>
+
+  <!-- Col 2: Credential proxy (focus) -->
+  <rect class="fig-node-focus" x="268" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon-focus" transform="translate(344,57)">
+    <path d="M8 1.8L13.5 4v4c0 3.3-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.3 2.5 8V4L8 1.8Z"/>
+    <path d="M6 8.2l1.4 1.4L10.3 6.7"/>
+  </g>
+  <text class="fig-title" x="352" y="94" text-anchor="middle">Credential proxy</text>
+  <text class="fig-sub" x="352" y="112" text-anchor="middle">outside the VM</text>
+
+  <!-- Col 3: Bound host? (decision hexagon) -->
+  <polygon class="fig-decision" points="540,42 668,42 688,86 668,130 540,130 520,86"/>
+  <g class="fig-icon" transform="translate(596,57)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.6-1.8 2.6"/>
+    <path d="M8 12h.01"/>
+  </g>
+  <text class="fig-title" x="604" y="94" text-anchor="middle">Bound host?</text>
+  <text class="fig-sub" x="604" y="112" text-anchor="middle">HTTPS :443 + SNI</text>
+
+  <!-- Col 4: Bound provider (pill) -->
+  <rect class="fig-pill" x="772" y="42" width="168" height="88" rx="44"/>
+  <g class="fig-icon" transform="translate(848,57)">
+    <path d="M4.8 12.5h6.7a3 3 0 0 0 .4-6 4.2 4.2 0 0 0-8-1 2.8 2.8 0 0 0 .9 7Z"/>
+  </g>
+  <text class="fig-title" x="856" y="94" text-anchor="middle">Bound provider</text>
+  <text class="fig-sub" x="856" y="112" text-anchor="middle">Anthropic · GitHub</text>
+
+  <!-- Row 2: Protected store | Any other host -->
+  <!-- Col 2: Protected store -->
+  <rect class="fig-node" x="268" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(344,195)">
+    <rect x="3" y="7.5" width="10" height="6.5" rx="1.5"/>
+    <path d="M5.2 7.5V5.3a2.8 2.8 0 0 1 5.6 0v2.2"/>
+  </g>
+  <text class="fig-title" x="352" y="232" text-anchor="middle">Protected store</text>
+  <text class="fig-sub" x="352" y="250" text-anchor="middle">platform · Keychain · keyring</text>
+
+  <!-- Col 3: Any other host -->
+  <rect class="fig-node" x="520" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(596,195)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M3.7 3.7l8.6 8.6"/>
+  </g>
+  <text class="fig-title" x="604" y="232" text-anchor="middle">Any other host</text>
+  <text class="fig-sub" x="604" y="250" text-anchor="middle">no swap · bypass</text>
+
+  <!-- Connectors -->
+  <!-- Inside the VM <-> Credential proxy -->
+  <path class="fig-edge" d="M192,86 H260"/>
+  <polygon class="fig-edge-head" points="186,86 193,82.5 193,89.5"/>
+  <polygon class="fig-edge-head" points="266,86 259,82.5 259,89.5"/>
+  <text class="fig-edge-label" x="226" y="75" text-anchor="middle">cwp1_</text>
+
+  <!-- Credential proxy -> Bound host? -->
+  <path class="fig-edge" d="M436,86 H512"/>
+  <polygon class="fig-edge-head" points="518,86 511,82.5 511,89.5"/>
+  <text class="fig-edge-label" x="477" y="75" text-anchor="middle">inspect</text>
+
+  <!-- Bound host? -> Bound provider -->
+  <path class="fig-edge" d="M688,86 H764"/>
+  <polygon class="fig-edge-head" points="770,86 763,82.5 763,89.5"/>
+  <text class="fig-edge-label" x="729" y="75" text-anchor="middle">swap key</text>
+
+  <!-- Bound provider -> Credential proxy (top dashed arc: redact response) -->
+  <path class="fig-edge-dashed" d="M856,42 V24 Q856,14 846,14 H362 Q352,14 352,24 V34"/>
+  <polygon class="fig-edge-head" points="352,40 348.5,33 355.5,33"/>
+  <text class="fig-edge-label" x="604" y="9" text-anchor="middle">redact real key from response</text>
+
+  <!-- Protected store -> Credential proxy (dashed up) -->
+  <path class="fig-edge-dashed" d="M352,180 V138"/>
+  <polygon class="fig-edge-head" points="352,132 348.5,139 355.5,139"/>
+  <text class="fig-edge-label" x="362" y="159">real keys</text>
+
+  <!-- Bound host? -> Any other host (dashed down) -->
+  <path class="fig-edge-dashed" d="M604,130 V172"/>
+  <polygon class="fig-edge-head" points="604,178 600.5,171 607.5,171"/>
+  <text class="fig-edge-label" x="614" y="159">unbound</text>
+
+  </g>
+</svg>
