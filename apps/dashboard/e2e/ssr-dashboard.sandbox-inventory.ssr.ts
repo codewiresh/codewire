@@ -175,9 +175,9 @@ test("Stop and Start outcomes use the same announcement, one message per refresh
 test("inventory stop requested toast dismisses promptly and clears when stopping settles (#6952)", async ({ page }) => {
   const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
   test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
-  const fixed = new Date("2026-12-02T22:00:00Z");
-  await page.clock.install({ time: fixed });
-  await page.clock.pauseAt(fixed);
+  // pauseAt installs the clock itself from the epoch; a separate install() starts
+  // real-time ticking and races pauseAt(fixed) ("Cannot fast-forward to the past").
+  await page.clock.pauseAt(new Date("2026-12-02T22:00:00Z"));
   await page.route("**/reference/fixtures/sandboxes.html", async (route) => {
     const response = await route.fetch();
     const html = (await response.text()).replace(

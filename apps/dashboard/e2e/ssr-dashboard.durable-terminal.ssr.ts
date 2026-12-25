@@ -5340,9 +5340,9 @@ async function routeActionBanner(page: Page, code: string, text: string) {
 }
 
 test("Sandbox stop requested banner dismisses promptly while stopping (#6952)", async ({ page }) => {
-  const fixed = new Date("2026-12-02T22:00:00Z");
-  await page.clock.install({ time: fixed });
-  await page.clock.pauseAt(fixed);
+  // pauseAt installs the clock itself from the epoch; a separate install() starts
+  // real-time ticking and races pauseAt(fixed) ("Cannot fast-forward to the past").
+  await page.clock.pauseAt(new Date("2026-12-02T22:00:00Z"));
   const state = await transport(page);
   state.running = false;
   state.detail = {
@@ -5365,9 +5365,7 @@ test("Sandbox stop requested banner dismisses promptly while stopping (#6952)", 
 });
 
 test("Sandbox stop and hibernate banners clear immediately once settled (#6952)", async ({ page }) => {
-  const fixed = new Date("2026-12-02T22:00:00Z");
-  await page.clock.install({ time: fixed });
-  await page.clock.pauseAt(fixed);
+  await page.clock.pauseAt(new Date("2026-12-02T22:00:00Z"));
   const state = await transport(page);
   state.running = false;
   state.detail = {
@@ -6956,9 +6954,7 @@ test("tab pills keep concentric padding, align first tab icon and CPU with the b
 });
 
 test("the bottom status bar shows compact resources, region and live RTT latency synced with the Info popover (#8000)", async ({ page }) => {
-  const fixed = new Date("2026-12-02T22:00:00Z");
-  await page.clock.install({ time: fixed });
-  await page.clock.pauseAt(fixed);
+  await page.clock.pauseAt(new Date("2026-12-02T22:00:00Z"));
   const state = await transport(page);
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];
   await openFixture(page);
