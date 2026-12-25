@@ -30,8 +30,8 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_vm_with_records, capture_metal_hosted_golden_snapshot,
     compute_golden_snapshot_key_for_image, metal_hosted_state_disk_exists,
-    pre_admit_metal_hosted_runtime, prune_stale_golden_snapshots, pull_metal_oci_image,
-    seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
+    pre_admit_metal_hosted_runtime_with_pvh_cache, prune_stale_golden_snapshots,
+    pull_metal_oci_image, seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
     stage_golden_snapshot_into_engine_root,
 };
 use serde::{Deserialize, Serialize};
@@ -1394,9 +1394,10 @@ impl HostedGuestVmmBackend {
             .pre_admitted_runtime
             .get_or_init(|| async {
                 let started = Instant::now();
-                match pre_admit_metal_hosted_runtime(
+                match pre_admit_metal_hosted_runtime_with_pvh_cache(
                     &self.config.runtime_root,
                     &self.config.cw_binary,
+                    Some(&self.state_root.join("pvh-kernel")),
                 )
                 .await
                 {

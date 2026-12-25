@@ -111,6 +111,11 @@ pub struct PreAdmittedMetalRuntime {
     /// instead of re-hashing the 168 MiB `cw` binary twice per VM launch (#8109).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executable_digests: Vec<crate::host::process::ExecutableDigestStamp>,
+    /// Pre-extracted uncompressed x86_64 PVH ELF64 `vmlinux` cached once in the
+    /// parent `cw-metal-worker` daemon so non-confidential cold boots bypass
+    /// `bzImage` GZIP decompression without per-VM extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pvh_kernel_path: Option<PathBuf>,
 }
 
 /// Admit the immutable runtime artifacts (`artifacts.lock`), baked
@@ -121,6 +126,17 @@ pub struct PreAdmittedMetalRuntime {
 pub async fn pre_admit_metal_hosted_runtime(
     runtime_root: &Path,
     cw_binary: &Path,
+) -> Result<PreAdmittedMetalRuntime, PodRuntimeError> {
+    pre_admit_metal_hosted_runtime_with_pvh_cache(runtime_root, cw_binary, None).await
+}
+
+/// Same as [`pre_admit_metal_hosted_runtime`], plus one-time extraction of an
+/// uncompressed x86_64 PVH ELF64 `vmlinux` into `pvh_cache_dir` (mode `0755`
+/// dir / `0444` file so unprivileged per-VM supervisors can read it).
+pub async fn pre_admit_metal_hosted_runtime_with_pvh_cache(
+    runtime_root: &Path,
+    cw_binary: &Path,
+    pvh_cache_dir: Option<&Path>,
 ) -> Result<PreAdmittedMetalRuntime, PodRuntimeError> {
     let artifact_root = runtime_root.join("artifacts");
     let artifact_lock_path = runtime_root.join("artifacts.lock");
@@ -174,12 +190,39 @@ pub async fn pre_admit_metal_hosted_runtime(
             "pre-admitted cw-runtime disk missing verified timestamps",
         ))
     })?;
+    #[cfg(target_arch = "x86_64")]
+    let pvh_kernel_path = if let Some(cache_dir) = pvh_cache_dir {
+        let bz_path = artifacts.kernel.path().to_owned();
+        let bz_sha = artifacts.kernel.sha256().to_owned();
+        let cache_dir = cache_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::pvh_vmlinux::ensure_cached_pvh_vmlinux(
+                &bz_path,
+                Some(&bz_sha),
+                &cache_dir,
+                0o755,
+                0o444,
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let pvh_kernel_path = {
+        let _ = pvh_cache_dir;
+        None
+    };
     Ok(PreAdmittedMetalRuntime {
         artifacts,
         cw_runtime_root,
         cw_runtime_disk,
         cw_runtime_timestamps,
         executable_digests: vec![cw_bin_stamp, ch_stamp],
+        pvh_kernel_path,
     })
 }
 
@@ -443,7 +486,8 @@ async fn init_metal_hosted_runner(
             .with_live_resize_headroom(true)
             .with_disk_rate_limiter(Some(
                 crate::cloud_hypervisor::DiskRateLimiter::metal_default(),
-            ));
+            ))
+            .with_pvh_kernel_path(pre.pvh_kernel_path.clone());
             return Ok((runner, catalog));
         }
     }

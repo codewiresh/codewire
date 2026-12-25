@@ -98,6 +98,8 @@ mod process_birth;
 pub mod process_end;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process_peer;
+#[cfg(target_os = "linux")]
+pub mod pvh_vmlinux;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod setup_log;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

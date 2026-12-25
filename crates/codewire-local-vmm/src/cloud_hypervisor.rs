@@ -457,6 +457,14 @@ impl CloudHypervisorConfig {
         Ok(config)
     }
 
+    /// Override the guest kernel path (for example with a verified PVH ELF64
+    /// `vmlinux` extracted from the admitted `bzImage` for non-SNP boots).
+    pub fn with_kernel(mut self, kernel: PathBuf) -> Result<Self, CloudHypervisorConfigError> {
+        self.kernel = kernel;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Mark `state_disk` as a raw Block PVC device (`direct=on,sparse=on`),
     /// admitted only in unified single-disk layout (#8023).
     pub fn with_state_disk_is_block(

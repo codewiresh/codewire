@@ -87,6 +87,9 @@ uuid = { workspace = true }
 x509-parser = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = { workspace = true }
+
 [build-dependencies]
 codewire-prost-debug-redact = { workspace = true }
 tonic-prost-build = { workspace = true }

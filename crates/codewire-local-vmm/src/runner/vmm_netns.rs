@@ -12,6 +12,7 @@
 use std::ffi::CStr;
 use std::io;
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use super::CloudHypervisorRunner;
 
@@ -53,6 +54,31 @@ impl CloudHypervisorRunner {
     ) -> Self {
         self.disk_rate_limiter = limiter;
         self
+    }
+
+    /// Supply a pre-extracted PVH ELF64 `vmlinux` cached by the parent daemon.
+    pub fn with_pvh_kernel_path(mut self, path: Option<PathBuf>) -> Self {
+        self.pvh_kernel_path = path;
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn resolve_direct_boot_pvh_kernel(&self) -> Option<PathBuf> {
+        let sha = self.artifacts.kernel.sha256();
+        if let Some(path) = &self.pvh_kernel_path
+            && crate::pvh_vmlinux::validate_cached_pvh_vmlinux(path, sha).is_ok()
+        {
+            return Some(path.clone());
+        }
+        let cache_dir = self.state_root.path().join("pvh-kernel");
+        crate::pvh_vmlinux::ensure_cached_pvh_vmlinux(
+            self.artifacts.kernel.path(),
+            Some(sha),
+            &cache_dir,
+            0o700,
+            0o400,
+        )
+        .ok()
     }
 }
 

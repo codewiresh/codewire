@@ -314,6 +314,12 @@ pub struct CloudHypervisorRunner {
     state_disk_io_uring: bool,
     #[cfg(target_os = "linux")]
     disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
+    /// Optional pre-extracted PVH ELF64 `vmlinux` path supplied by a trusted
+    /// parent daemon (e.g. `cw-metal-worker`) so non-confidential x86_64 Cloud
+    /// Hypervisor boots bypass `bzImage` GZIP decompression without per-VM
+    /// extraction.
+    #[cfg(target_os = "linux")]
+    pvh_kernel_path: Option<PathBuf>,
     /// The configuration schema the admitted VZ helper accepts, kept once
     /// its probe answers (#4654). One cache serves the runner's life because
     /// `artifacts` is admitted once, in `new`, and never replaced.
@@ -371,6 +377,8 @@ impl CloudHypervisorRunner {
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]
             disk_rate_limiter: None,
+            #[cfg(target_os = "linux")]
+            pvh_kernel_path: None,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         })
@@ -591,6 +599,12 @@ impl CloudHypervisorRunner {
             .with_state_disk_direct(self.state_disk_direct)?
             .with_state_disk_io_uring(self.state_disk_io_uring)?
             .with_disk_rate_limiter(self.disk_rate_limiter)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let config = if let Some(pvh_path) = self.resolve_direct_boot_pvh_kernel() {
+            config.with_kernel(pvh_path)?
+        } else {
+            config
+        };
         #[cfg(target_os = "linux")]
         let admitting = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -644,6 +658,9 @@ impl CloudHypervisorRunner {
         ]);
         if let Some(virtiofsd) = &self.artifacts.virtiofsd {
             forbidden_roots.push(virtiofsd.path().to_owned());
+        }
+        if let Some(pvh_kernel) = &self.pvh_kernel_path {
+            forbidden_roots.push(pvh_kernel.clone());
         }
         request
             .direct_shares
@@ -4971,6 +4988,8 @@ mod tests {
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]
             disk_rate_limiter: None,
+            #[cfg(target_os = "linux")]
+            pvh_kernel_path: None,
             #[cfg(target_os = "macos")]
             vz_protocol: crate::vz::ProtocolCache::default(),
         };
