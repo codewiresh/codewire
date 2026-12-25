@@ -353,6 +353,7 @@ pub(super) fn project_environment() -> EnvironmentRecord {
         rollback_workspace_generation: None,
         labels: Default::default(),
         host_credential_bridge: None,
+        nested_kvm: false,
     }
 }
 
@@ -10058,6 +10059,7 @@ fn failed_create_never_marks_a_different_environment_error() {
         rollback_workspace_generation: None,
         labels: Default::default(),
         host_credential_bridge: None,
+        nested_kvm: false,
     };
     let state = SupervisorState {
         schema_version: SUPERVISOR_STATE_SCHEMA,
@@ -10492,4 +10494,44 @@ async fn retained_v54_generation_unblocks_staging_start_admission_and_delete_cle
         ),
         "expected prepare_environment_for_delete to pass artifact admission for v54.0, got {delete_result:?}"
     );
+}
+
+#[tokio::test]
+async fn nested_kvm_environment_refuses_live_checkpoint_and_hibernate() {
+    let mut env = project_environment();
+    env.state = StoredEnvironmentState::Running;
+    env.nested_kvm = true;
+    env.active_workspace_generation = Some(test_workspace_generation_with_artifact(
+        env.project_spec_json.as_deref().unwrap(),
+        env.project_spec_sha256.as_deref().unwrap(),
+        "b".repeat(64).as_str(),
+        b"nested-kvm",
+    ));
+    let (_parent, core) = test_supervisor_core(env.clone());
+    let supervisor = test_supervisor(core);
+
+    // 1. Live VM checkpoint admission fails closed when nested_kvm is enabled.
+    let ckpt_err = checkpoints::local::admit_source(&supervisor, &env.name).unwrap_err();
+    assert_eq!(ckpt_err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        ckpt_err.message().contains("--nested-kvm")
+            && ckpt_err.message().contains("live VM checkpoints"),
+        "unexpected checkpoint refusal: {}",
+        ckpt_err.message()
+    );
+
+    // 2. Live VM hibernate fails closed when nested_kvm is enabled.
+    let hib_err = supervisor
+        .hibernate_environment_under_lease(&env.name, Some(env.id), "user")
+        .await
+        .unwrap_err();
+    assert_eq!(hib_err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        hib_err.message().contains("--nested-kvm") && hib_err.message().contains("hibernate"),
+        "unexpected hibernate refusal: {}",
+        hib_err.message()
+    );
+
+    // 3. Proto projection preserves nested_kvm.
+    assert!(env.proto(false).nested_kvm);
 }

@@ -370,6 +370,7 @@ pub(crate) fn validate_host_create(
         || args.disk.is_some()
         || args.docker_disk.is_some()
         || args.no_docker
+        || args.nested_kvm
         || args.isolation.is_some()
         || args.reserved_cpu
         || args.branch.is_some()

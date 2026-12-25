@@ -208,6 +208,7 @@ pub(super) async fn create_from_snapshot(
             idle_hibernate_seconds: 0,
             labels: labels.clone(),
             host_credential_bridge: None,
+            nested_kvm: false,
         });
     }
     if matches!(args.output, OutputFormat::Text) {

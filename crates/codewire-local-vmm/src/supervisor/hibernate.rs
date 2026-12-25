@@ -621,6 +621,7 @@ mod tests {
             rollback_workspace_generation: None,
             labels: Default::default(),
             host_credential_bridge: None,
+            nested_kvm: false,
         }
     }
 

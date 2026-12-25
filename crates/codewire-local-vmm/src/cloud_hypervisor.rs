@@ -255,6 +255,10 @@ pub struct CloudHypervisorConfig {
     /// the full kernel boot log for debugging (#4648). Defaults to `false`
     /// because `--serial null` discards serial output.
     pub verbose_kernel_boot: bool,
+    /// When `true`, pass `nested=on` in `--cpus` so Cloud Hypervisor exposes
+    /// Intel VMX / AMD SVM nested virtualization to the guest (opt-in for
+    /// local Linux VMs; default `false`).
+    pub nested_kvm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,6 +296,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("virtiofs_count", &self.virtiofs.len())
             .field("checkpoint_dir", &self.checkpoint_dir)
             .field("verbose_kernel_boot", &self.verbose_kernel_boot)
+            .field("nested_kvm", &self.nested_kvm)
             .finish()
     }
 }
@@ -452,6 +457,7 @@ impl CloudHypervisorConfig {
             virtiofs: Vec::new(),
             checkpoint_dir: None,
             verbose_kernel_boot: false,
+            nested_kvm: false,
         };
         config.validate()?;
         Ok(config)
@@ -587,6 +593,13 @@ impl CloudHypervisorConfig {
 
     pub fn with_verbose_kernel_boot(mut self, verbose: bool) -> Self {
         self.verbose_kernel_boot = verbose;
+        self
+    }
+
+    /// Enable or disable nested KVM virtualization (`--cpus ...,nested=on`) for
+    /// opt-in local Linux VMs. Defaults to `false`.
+    pub fn with_nested_kvm(mut self, enabled: bool) -> Self {
+        self.nested_kvm = enabled;
         self
     }
 
@@ -740,11 +753,12 @@ impl CloudHypervisorConfig {
         }
         push_option(&mut arguments, "--cmdline", cmdline);
         let max_vcpus = self.max_vcpus.unwrap_or(self.vcpus);
-        push_option(
-            &mut arguments,
-            "--cpus",
-            format!("boot={},max={max_vcpus}", self.vcpus),
-        );
+        let cpus_arg = if self.nested_kvm {
+            format!("boot={},max={max_vcpus},nested=on", self.vcpus)
+        } else {
+            format!("boot={},max={max_vcpus}", self.vcpus)
+        };
+        push_option(&mut arguments, "--cpus", cpus_arg);
         let shared = if self.uses_shared_memory() {
             "on"
         } else {
@@ -882,6 +896,7 @@ impl CloudHypervisorConfig {
                 + usize::from(self.image_disk.is_some()),
             expected_fs_count: self.virtiofs.len(),
             expected_balloon: self.uses_free_page_reporting(),
+            expected_nested_kvm: self.nested_kvm,
             landlock_rule,
             confidential_sev_snp: false,
         };
@@ -957,6 +972,7 @@ pub struct CommandSpec {
     expected_disk_count: usize,
     expected_fs_count: usize,
     expected_balloon: bool,
+    expected_nested_kvm: bool,
     landlock_rule: Option<String>,
     confidential_sev_snp: bool,
 }
@@ -989,6 +1005,7 @@ impl CommandSpec {
             expected_disk_count: 0,
             expected_fs_count: 0,
             expected_balloon: false,
+            expected_nested_kvm: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -1025,6 +1042,7 @@ impl CommandSpec {
             expected_disk_count: 0,
             expected_fs_count: 0,
             expected_balloon: false,
+            expected_nested_kvm: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         })
@@ -1038,6 +1056,7 @@ impl CommandSpec {
             expected_disk_count: 3,
             expected_fs_count: 0,
             expected_balloon: false,
+            expected_nested_kvm: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -1051,6 +1070,7 @@ impl CommandSpec {
             expected_disk_count: 3,
             expected_fs_count: 0,
             expected_balloon: false,
+            expected_nested_kvm: false,
             landlock_rule: None,
             confidential_sev_snp: false,
         }
@@ -1088,6 +1108,14 @@ impl CommandSpec {
                     .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
                 if value.is_empty() {
                     return Err(CloudHypervisorConfigError::InvalidArgumentStructure);
+                }
+                if flag == "--cpus" {
+                    let has_nested = value.split(',').any(|token| token == "nested=on");
+                    if has_nested != self.expected_nested_kvm {
+                        return Err(CloudHypervisorConfigError::InvalidFlagValue {
+                            flag: "--cpus",
+                        });
+                    }
                 }
                 if flag == "--memory"
                     && (!value.contains("mergeable=off") || value.contains("mergeable=on"))
@@ -2182,5 +2210,78 @@ mod tests {
                 "cloud-hypervisor v55 rejects disable_io_uring on --disk: {disk_value}"
             );
         }
+    }
+
+    #[test]
+    fn nested_kvm_toggles_cpus_nested_flag_and_enforces_allowlist() {
+        let mut standard = config();
+        standard.vcpus = 4;
+        assert!(!standard.nested_kvm);
+        let standard_cmd = standard.command().unwrap();
+        standard_cmd.validate_allowlist().unwrap();
+        let standard_cpus = standard_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cpus")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert_eq!(standard_cpus, "boot=4,max=4");
+
+        let nested = standard.clone().with_nested_kvm(true);
+        assert!(nested.nested_kvm);
+        let nested_cmd = nested.command().unwrap();
+        nested_cmd.validate_allowlist().unwrap();
+        let nested_cpus = nested_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cpus")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert_eq!(nested_cpus, "boot=4,max=4,nested=on");
+
+        let nested_hotplug = standard
+            .with_live_resize_headroom(Some(16), Some(2048))
+            .unwrap()
+            .with_nested_kvm(true);
+        let hotplug_cmd = nested_hotplug.command().unwrap();
+        hotplug_cmd.validate_allowlist().unwrap();
+        let hotplug_cpus = hotplug_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cpus")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert_eq!(hotplug_cpus, "boot=4,max=16,nested=on");
+
+        // Injecting `nested=on` into a non-nested CommandSpec must fail allowlist validation.
+        let mut tampered = standard_cmd.clone();
+        let cpu_idx = tampered
+            .arguments
+            .iter()
+            .position(|arg| arg == "--cpus")
+            .unwrap()
+            + 1;
+        tampered.arguments[cpu_idx] = OsString::from("boot=4,max=4,nested=on");
+        assert!(matches!(
+            tampered.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cpus" })
+        ));
+
+        // Dropping `nested=on` from a nested CommandSpec must also fail allowlist validation.
+        let mut stripped = nested_cmd.clone();
+        let cpu_idx = stripped
+            .arguments
+            .iter()
+            .position(|arg| arg == "--cpus")
+            .unwrap()
+            + 1;
+        stripped.arguments[cpu_idx] = OsString::from("boot=4,max=4");
+        assert!(matches!(
+            stripped.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cpus" })
+        ));
     }
 }

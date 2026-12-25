@@ -326,6 +326,12 @@ impl RunnerRpc {
                 let mut running = state.running.take().ok_or_else(|| {
                     Status::failed_precondition("only a running or suspended VM can be hibernated")
                 })?;
+                if running.boot_bindings().nested_kvm {
+                    state.running = Some(running);
+                    return Err(Status::failed_precondition(
+                        "VM hibernate is not supported while nested KVM (--nested-kvm) is enabled",
+                    ));
+                }
                 let boot = running.boot_bindings().clone();
                 let has_docker = running.has_docker_disk();
                 let started = Instant::now();

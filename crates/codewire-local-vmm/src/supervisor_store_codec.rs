@@ -226,6 +226,7 @@ pub(crate) fn load_state(connection: &Connection) -> Result<SupervisorState, Sup
             // A schema 13 store reads them from their own column.
             labels: Default::default(),
             host_credential_bridge: load_host_credential_bridge(connection, id)?,
+            nested_kvm: load_nested_kvm(connection, id)?,
         };
         if current_id.as_deref() == Some(id_text.as_str()) {
             current = Some(name.clone());
@@ -265,6 +266,28 @@ fn load_host_credential_bridge(
             HostCredentialBridge::decode(&value).map_err(|_| SupervisorStoreError::InvalidState)
         })
         .transpose()
+}
+
+fn load_nested_kvm(
+    connection: &Connection,
+    environment_id: Uuid,
+) -> Result<bool, SupervisorStoreError> {
+    let key = format!(
+        "{}{environment_id}",
+        crate::supervisor_metadata::NESTED_KVM_KEY_PREFIX
+    );
+    let encoded: Option<String> = connection
+        .query_row(
+            "SELECT value FROM supervisor_metadata WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match encoded.as_deref() {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err(SupervisorStoreError::InvalidState),
+    }
 }
 
 fn decode_access_binding(

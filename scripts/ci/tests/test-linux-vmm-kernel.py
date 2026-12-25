@@ -93,6 +93,16 @@ class Configuration(unittest.TestCase):
                         self.assertEqual(len(config.split(flag)), 2, flag)
                     self.assertIn(b"# CONFIG_INTEL_TDX_GUEST is not set\n", config)
                     self.assertIn(b"# CONFIG_EFI_SECRET is not set\n", config)
+                    self.assertIn(b"# CONFIG_VIRTUALIZATION is not set\n", baseline)
+                    for flag in (
+                        b"CONFIG_VIRTUALIZATION=y\n",
+                        b"CONFIG_KVM=y\n",
+                        b"CONFIG_KVM_INTEL=y\n",
+                        b"CONFIG_KVM_AMD=y\n",
+                    ):
+                        self.assertEqual(len(config.split(flag)), 2, flag)
+                    self.assertIn(b"# CONFIG_KVM_XEN is not set\n", config)
+                    self.assertIn(b"# CONFIG_X86_SGX_KVM is not set\n", config)
                 else:
                     self.assertIn(b"# CONFIG_COMPAT is not set\n", config)
                     self.assertIn(b"# CONFIG_COMPAT_32BIT_TIME is not set\n", config)
@@ -143,6 +153,9 @@ class Configuration(unittest.TestCase):
                 variants.append(config.replace(b"# CONFIG_INTEL_TDX_GUEST is not set\n", b"CONFIG_INTEL_TDX_GUEST=y\n"))
                 variants.append(config.replace(b"CONFIG_DM_CRYPT=y\n", b"# CONFIG_DM_CRYPT is not set\n"))
                 variants.append(config.replace(b"CONFIG_DM_INTEGRITY=y\n", b"# CONFIG_DM_INTEGRITY is not set\n"))
+                variants.append(config.replace(b"CONFIG_KVM=y\n", b"# CONFIG_KVM is not set\n"))
+                variants.append(config.replace(b"CONFIG_KVM_INTEL=y\n", b"# CONFIG_KVM_INTEL is not set\n"))
+                variants.append(config.replace(b"CONFIG_KVM_AMD=y\n", b"# CONFIG_KVM_AMD is not set\n"))
             else:
                 variants.append(config.replace(b"# CONFIG_COMPAT is not set\n", b"CONFIG_COMPAT=y\n"))
             for changed in variants:
@@ -165,7 +178,7 @@ class Configuration(unittest.TestCase):
 
     def test_x86_64_pins_are_unchanged(self):
         x86 = self.pins["x86_64"]
-        self.assertEqual(x86["config_sha256"], "ad0699d91061839b3fe22b04179999f236c7b0a413b15d66a3f40f9669b2b54d")
+        self.assertEqual(x86["config_sha256"], "2995b6bae0206e85140426709d1c2df93ce02aa7dcb2e0213c7553d1a0b22c37")
         self.assertEqual(x86["baseline_config_sha256"], "f4c7056b7b1622e3939179521280db1bbc5ce21355685dc9e455fd83add9a4f3")
         self.assertEqual((x86["gcc_version"], x86["ld_version"], x86["pahole_version"]),
                          ("gcc (GCC) 16.1.1 20260728", "GNU ld (GNU Binutils) 2.47", None))
@@ -196,18 +209,18 @@ class Configuration(unittest.TestCase):
         for arch, pins in self.pins.items():
             with self.subTest(arch=arch):
                 self.assertEqual(kernel.digest(kernel.INPUTS / "dax.patch"), pins["patch_sha256"])
-                self.assertEqual(pins["release"], "6.18.48-codewire7")
+                self.assertEqual(pins["release"], "6.18.48-codewire8")
 
     def test_image_release_checks(self):
-        banner = b"Linux version 6.18.48-codewire7 (codewire@codewire) "
+        banner = b"Linux version 6.18.48-codewire8 (codewire@codewire) "
         arm64 = bytearray(0x40); arm64[0x38:0x3c] = b"ARM\x64"
         kernel.check_image(bytes(arm64) + banner, self.pins["arm64"])
-        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire7", b"codewire6")):
+        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire8", b"codewire7")):
             with self.assertRaisesRegex(ValueError, "arm64 kernel image"):
                 kernel.check_image(bad, self.pins["arm64"])
-        kernel.check_image(bytes(512) + b"6.18.48-codewire7", self.pins["x86_64"])
+        kernel.check_image(bytes(512) + b"6.18.48-codewire8", self.pins["x86_64"])
         with self.assertRaisesRegex(ValueError, "release"):
-            kernel.check_image(bytes(65536) + b"6.18.48-codewire7", self.pins["x86_64"])
+            kernel.check_image(bytes(65536) + b"6.18.48-codewire8", self.pins["x86_64"])
 
 
 class FileCustody(unittest.TestCase):

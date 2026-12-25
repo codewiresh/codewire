@@ -2795,6 +2795,7 @@ impl Supervisor {
                                 && environment.memory_mib == memory_mib
                                 && environment.disk_bytes == disk_bytes
                                 && environment.docker_disk_bytes == docker_disk_bytes
+                                && environment.nested_kvm == request.nested_kvm
                                 && environment.host_ports
                                     == host_ports_from_proto(&request.host_ports)?
                                 && environment.mesh
@@ -2855,6 +2856,7 @@ impl Supervisor {
                             rollback_workspace_generation: None,
                             labels: labels::of_create(request),
                             host_credential_bridge: host_credential_bridge::of_create(request)?,
+                            nested_kvm: request.nested_kvm,
                         })
                     };
                     // Whether it selects itself is decided in the same
@@ -4560,6 +4562,10 @@ impl Supervisor {
         let sandbox_server_url =
             sandbox_server::saved_sandbox_server_url(&self.config.platform_config_dir)
                 .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        if environment.nested_kvm {
+            crate::linux::preflight::require_nested_kvm().map_err(RunnerError::from)?;
+        }
         let start_request = v1::StartVmRequest {
             credential_policy_label: Some(broker_request.network_policy_label.clone()),
             credential_broker: broker_request.enabled,
@@ -4588,6 +4594,7 @@ impl Supervisor {
             image_disk_id: workspace.image_disk_id,
             image_disk_build_id: workspace.image_disk_build_id,
             sandbox_server_url,
+            nested_kvm: environment.nested_kvm,
             ..egress.start_request(credential_placeholders)
         };
         let mut start_request = checkpoints::attach_boot(self, operation_id, start_request)?;
@@ -6289,6 +6296,22 @@ impl LocalSupervisorService for SupervisorRpc {
         request.mesh =
             canonicalize_mesh_attachment_proto(request.mesh.as_ref()).map_err(Status::from)?;
         let request_id = validate_create(&request).map_err(Status::from)?;
+        if request.nested_kvm {
+            #[cfg(target_os = "linux")]
+            {
+                crate::linux::preflight::require_nested_kvm()
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                if request.idle_hibernate_seconds > 0 {
+                    return Err(Status::invalid_argument(
+                        "idle hibernate is not supported while --nested-kvm is enabled",
+                    ));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(Status::failed_precondition(
+                "--nested-kvm is supported only on Linux",
+            ));
+        }
         idle_sleep::validate_idle_policy(
             request.idle_suspend_seconds,
             request.idle_hibernate_seconds,
@@ -8334,6 +8357,8 @@ fn validate_create(request: &v1::CreateEnvironmentRequest) -> Result<Uuid, Super
         || (request.docker_disk_bytes != 0
             && (request.docker_disk_bytes < crate::state::MINIMUM_DOCKER_DISK_BYTES
                 || !request.docker_disk_bytes.is_multiple_of(1024 * 1024)))
+        || (request.nested_kvm
+            && (!cfg!(target_os = "linux") || request.idle_hibernate_seconds > 0))
         || validate_project_intent(
             &request.project_spec_json,
             &request.project_spec_sha256,

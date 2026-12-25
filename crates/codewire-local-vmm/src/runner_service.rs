@@ -972,6 +972,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                 sandbox_server_url,
                 bound_secrets,
                 checkpoint,
+                nested_kvm: request.nested_kvm,
             })
             .await
         {

@@ -279,6 +279,8 @@ pub struct CreateVmRequest {
     /// Restore this boot from the VM checkpoint placed in
     /// `checkpoints/in` instead of booting it (#3046 R4; macOS #4654).
     pub checkpoint: Option<RestoreBoot>,
+    /// Opt-in nested KVM virtualization for local Linux VMs (default `false`).
+    pub nested_kvm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +514,17 @@ impl CloudHypervisorRunner {
         paths.prepare_diagnostics()?;
 
         #[cfg(target_os = "linux")]
+        if request.nested_kvm {
+            if request.checkpoint.is_some() {
+                return Err(RunnerError::InvalidRequest);
+            }
+            crate::linux::preflight::require_nested_kvm().map_err(RunnerError::from)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if request.nested_kvm {
+            return Err(RunnerError::InvalidRequest);
+        }
+        #[cfg(target_os = "linux")]
         let config = if request.unified_disk {
             let state_disk_path = request
                 .state_disk_block_device
@@ -573,6 +586,7 @@ impl CloudHypervisorRunner {
         .with_hosted_egress(hosted)
         .with_hosted_workspace_init(hosted_workspace_init)
         .with_verbose_kernel_boot(crate::cloud_hypervisor::verbose_kernel_boot_from_env())
+        .with_nested_kvm(request.nested_kvm)
         .with_checkpoint_dir(Some(paths.checkpoints_dir.clone()))?
         .with_virtiofs(
             direct_shares
@@ -5077,6 +5091,7 @@ mod tests {
             environment_projection_sha256: None,
             managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
             sandbox_server_url: None,
+            nested_kvm: false,
         }
     }
 

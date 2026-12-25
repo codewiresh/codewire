@@ -16,7 +16,10 @@ authenticated storage (MD, BLK_DEV_DM, DM_CRYPT, DM_INTEGRITY, DM_VERITY,
 CRYPTO_XTS, keeping INTEL_TDX_GUEST and EFI_SECRET off; codewire#76), plus on
 both architectures compressed in-RAM swap (ZRAM, ZSMALLOC, ZRAM_BACKEND_LZ4,
 ZRAM_BACKEND_ZSTD, ZRAM_DEF_COMP_LZ4, CRYPTO_LZ4, CRYPTO_ZSTD) and PSI enabled
-by default (PSI_DEFAULT_DISABLED unset; codewire#8533).
+by default (PSI_DEFAULT_DISABLED unset; codewire#8533), plus on x86_64 built-in
+nested KVM host support (VIRTUALIZATION, KVM, KVM_INTEL, KVM_AMD with the
+symbols olddefconfig selects, keeping KVM_XEN and X86_SGX_KVM off) for opt-in
+local `--nested-kvm` VMs.
 Both architectures share the pinned source, DAX compatibility patch, bc and
 build identity. Recorded build metadata is reconstructed; this command does not
 claim to reproduce the original kernel or verify its historical signing
@@ -329,6 +332,58 @@ def configuration(raw, pins):
              b"CONFIG_FONT_8x16=y\n"
              b"CONFIG_FONT_AUTOSELECT=y\n", b""),
             (b"# CONFIG_EFI_PGT_DUMP is not set\n", b""),
+            # Built-in x86_64 KVM for opt-in local `--nested-kvm` VMs.
+            (b"CONFIG_GUEST_PERF_EVENTS=y\n", b""),
+            (b"CONFIG_X86_FRED=y\n", b"# CONFIG_X86_FRED is not set\n"),
+            (b"CONFIG_MITIGATION_VMSCAPE=y\n", b""),
+            (b"CONFIG_KVM_COMMON=y\n"
+             b"CONFIG_HAVE_KVM_PFNCACHE=y\n"
+             b"CONFIG_HAVE_KVM_IRQCHIP=y\n"
+             b"CONFIG_HAVE_KVM_IRQ_ROUTING=y\n"
+             b"CONFIG_HAVE_KVM_DIRTY_RING=y\n"
+             b"CONFIG_HAVE_KVM_DIRTY_RING_TSO=y\n"
+             b"CONFIG_HAVE_KVM_DIRTY_RING_ACQ_REL=y\n"
+             b"CONFIG_KVM_MMIO=y\n"
+             b"CONFIG_KVM_ASYNC_PF=y\n"
+             b"CONFIG_HAVE_KVM_MSI=y\n"
+             b"CONFIG_HAVE_KVM_READONLY_MEM=y\n"
+             b"CONFIG_HAVE_KVM_CPU_RELAX_INTERCEPT=y\n"
+             b"CONFIG_KVM_VFIO=y\n"
+             b"CONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT=y\n"
+             b"CONFIG_KVM_GENERIC_PRE_FAULT_MEMORY=y\n"
+             b"CONFIG_KVM_COMPAT=y\n"
+             b"CONFIG_HAVE_KVM_IRQ_BYPASS=y\n"
+             b"CONFIG_HAVE_KVM_NO_POLL=y\n"
+             b"CONFIG_VIRT_XFER_TO_GUEST_WORK=y\n"
+             b"CONFIG_KVM_GENERIC_HARDWARE_ENABLING=y\n"
+             b"CONFIG_KVM_GENERIC_MMU_NOTIFIER=y\n"
+             b"CONFIG_KVM_ELIDE_TLB_FLUSH_IF_YOUNG=y\n"
+             b"CONFIG_KVM_MMU_LOCKLESS_AGING=y\n"
+             b"CONFIG_KVM_GUEST_MEMFD=y\n"
+             b"CONFIG_VIRTUALIZATION=y\n"
+             b"CONFIG_KVM_X86=y\n"
+             b"CONFIG_KVM=y\n"
+             b"# CONFIG_KVM_WERROR is not set\n"
+             b"# CONFIG_KVM_SW_PROTECTED_VM is not set\n"
+             b"CONFIG_KVM_INTEL=y\n"
+             b"# CONFIG_KVM_INTEL_PROVE_VE is not set\n"
+             b"# CONFIG_X86_SGX_KVM is not set\n"
+             b"CONFIG_KVM_AMD=y\n"
+             b"CONFIG_KVM_IOAPIC=y\n"
+             b"CONFIG_KVM_SMM=y\n"
+             b"CONFIG_KVM_HYPERV=y\n"
+             b"# CONFIG_KVM_XEN is not set\n"
+             b"# CONFIG_KVM_PROVE_MMU is not set\n"
+             b"CONFIG_KVM_MAX_NR_VCPUS=1024\n",
+             b"# CONFIG_VIRTUALIZATION is not set\n"),
+            (b"CONFIG_X86_DISABLED_FEATURE_IBT=y\n"
+             b"CONFIG_X86_DISABLED_FEATURE_SEV_SNP=y\n",
+             b"CONFIG_X86_DISABLED_FEATURE_IBT=y\n"
+             b"CONFIG_X86_DISABLED_FEATURE_FRED=y\n"
+             b"CONFIG_X86_DISABLED_FEATURE_SEV_SNP=y\n"),
+            (b"CONFIG_USER_RETURN_NOTIFIER=y\n", b""),
+            (b"CONFIG_PREEMPT_NOTIFIERS=y\n", b""),
+            (b"CONFIG_VHOST_TASK=y\n", b""),
         ))
     before = raw
     for change, baseline in admitted:
@@ -360,6 +415,13 @@ def configuration(raw, pins):
                 and b"CONFIG_CRYPTO_XTS=y\n" in raw
                 and b"# CONFIG_INTEL_TDX_GUEST is not set\n" in raw,
                 "x86_64 confidential SEV-SNP or device-mapper prerequisites differ")
+        require(b"CONFIG_VIRTUALIZATION=y\n" in raw
+                and b"CONFIG_KVM=y\n" in raw
+                and b"CONFIG_KVM_INTEL=y\n" in raw
+                and b"CONFIG_KVM_AMD=y\n" in raw
+                and b"# CONFIG_KVM_XEN is not set\n" in raw
+                and b"# CONFIG_X86_SGX_KVM is not set\n" in raw,
+                "x86_64 nested KVM prerequisites differ")
     # pahole only reports its version to Kconfig: no BTF is generated.
     pahole = pins["pahole_version"]
     detected = 0 if pahole is None else int(pahole.removeprefix("v").replace(".", ""))
@@ -652,7 +714,7 @@ def build(args):
     environment.update({"PATH": str(tools) + ":/usr/bin:/bin", "KBUILD_BUILD_USER": "codewire",
                         "KBUILD_BUILD_HOST": "codewire", "KBUILD_BUILD_VERSION": "1",
                         "KBUILD_BUILD_TIMESTAMP": pins["build_timestamp"]})
-    make = ["make", *shape["make"], "LOCALVERSION=-codewire7", pahole_setting]
+    make = ["make", *shape["make"], "LOCALVERSION=-codewire8", pahole_setting]
     run([*make, "olddefconfig"], "configure", tree)
     require(regular(tree / ".config") == config, "processed kernel config drifted")
     run([*make, "-j" + str(args.jobs), shape["target"]], "compile", tree)

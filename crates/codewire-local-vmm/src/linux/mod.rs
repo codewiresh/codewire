@@ -8,7 +8,7 @@ pub mod syscall_floor;
 
 pub use preflight::{
     HostProblem, PreflightError, PreflightReport, host_prerequisites, host_problem_report,
-    preflight,
+    nested_kvm_problem, preflight, require_nested_kvm,
 };
 pub use process::{LiveProcess, ProcessIdentity, RecoveryError};
 

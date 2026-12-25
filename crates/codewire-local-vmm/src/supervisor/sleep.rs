@@ -122,6 +122,11 @@ impl Supervisor {
         self.reconcile(name).await.map_err(Status::from)?;
         let environment = self.environment(name).map_err(Status::from)?;
         require_expected_environment(&environment, expected_environment_id)?;
+        if environment.nested_kvm {
+            return Err(Status::failed_precondition(format!(
+                "{name} has nested KVM enabled (--nested-kvm); VM hibernate is not supported while nested KVM is enabled"
+            )));
+        }
         let engine_root = self.config.engine_root();
         if environment.state == StoredEnvironmentState::Stopped {
             if hibernate::is_hibernated(&engine_root, environment.id) {
@@ -471,6 +476,11 @@ impl SupervisorRpc {
         let next_hibernate = request
             .idle_hibernate_seconds
             .unwrap_or(current.idle_hibernate_seconds);
+        if environment.nested_kvm && next_hibernate > 0 {
+            return Err(Status::failed_precondition(format!(
+                "{name} has nested KVM enabled (--nested-kvm); idle hibernate is not supported while nested KVM is enabled"
+            )));
+        }
         idle_sleep::validate_idle_policy(next_suspend, next_hibernate)?;
         let updated = idle_sleep::IdlePolicy::new(next_suspend, next_hibernate);
         let write_root = engine_root.clone();

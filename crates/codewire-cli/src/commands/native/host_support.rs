@@ -39,6 +39,18 @@ pub(crate) fn require_local_vm_host() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse `--nested-kvm` before starting the supervisor when the Linux host's
+/// KVM module does not have nested virtualization enabled.
+#[cfg(target_os = "linux")]
+pub(crate) fn require_nested_kvm_host() -> anyhow::Result<()> {
+    codewire_local_vmm::linux::require_nested_kvm().map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn require_nested_kvm_host() -> anyhow::Result<()> {
+    anyhow::bail!("--nested-kvm is only supported for local VMs on Linux")
+}
+
 /// Why this Mac cannot run local VMs, or `None` when it can. Every refusal
 /// comes before any effect and says so.
 #[cfg(any(target_os = "macos", test))]

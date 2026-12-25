@@ -39,6 +39,7 @@ use self::legacy::{
 use self::workspace_plan::{WorkspacePlan, WorkspacePlanError};
 
 pub(crate) const SUPERVISOR_STATE_SCHEMA: u32 = 3;
+pub(crate) const NESTED_KVM_KEY_PREFIX: &str = "nested_kvm:";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +188,9 @@ pub(crate) struct EnvironmentRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) host_credential_bridge: Option<HostCredentialBridge>,
+    /// Opt-in nested KVM virtualization for local Linux VMs (default `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) nested_kvm: bool,
 }
 
 impl EnvironmentRecord {
@@ -278,6 +282,7 @@ impl EnvironmentRecord {
             idle_hibernate_skip_reason: String::new(),
             labels: self.labels.clone().into_iter().collect(),
             host_credential_bridge: self.host_credential_bridge.is_some(),
+            nested_kvm: self.nested_kvm,
         }
     }
 

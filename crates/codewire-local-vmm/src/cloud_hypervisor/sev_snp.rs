@@ -270,6 +270,7 @@ impl ConfidentialSnpVmConfig {
             expected_disk_count,
             expected_fs_count: 0,
             expected_balloon: false,
+            expected_nested_kvm: false,
             landlock_rule: None,
             confidential_sev_snp: true,
         };

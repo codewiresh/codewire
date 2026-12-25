@@ -1268,6 +1268,11 @@ fn write_state(
             environment.id,
             environment.host_credential_bridge.as_ref(),
         )?;
+        host_credential_bridge::write_nested_kvm(
+            transaction,
+            environment.id,
+            environment.nested_kvm,
+        )?;
         transaction.execute(
             "DELETE FROM owned_objects WHERE environment_id = ?1",
             [environment.id.to_string()],
@@ -2016,7 +2021,40 @@ mod tests {
             rollback_workspace_generation: None,
             labels: Default::default(),
             host_credential_bridge: None,
+            nested_kvm: false,
         }
+    }
+
+    #[test]
+    fn nested_kvm_persists_across_store_reopen_and_sweeps_on_delete() {
+        let (_parent, root) = root();
+        let mut env = environment(StoredEnvironmentState::Stopped, None);
+        env.nested_kvm = true;
+        let id = env.id;
+
+        let (store, _) = SupervisorStore::open_for_boot(&root, "boot-a").unwrap();
+        store.replace_state(&state(env.clone())).unwrap();
+        drop(store);
+
+        let (reopened, loaded) = SupervisorStore::open_for_boot(&root, "boot-b").unwrap();
+        assert!(loaded.environments["dev"].nested_kvm);
+
+        let empty = SupervisorState {
+            schema_version: crate::supervisor_metadata::SUPERVISOR_STATE_SCHEMA,
+            current: None,
+            environments: BTreeMap::new(),
+        };
+        reopened.replace_state(&empty).unwrap();
+        let key = format!("{}{id}", crate::supervisor_metadata::NESTED_KVM_KEY_PREFIX);
+        let remaining: i64 = reopened
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM supervisor_metadata WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]

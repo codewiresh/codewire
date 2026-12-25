@@ -425,6 +425,9 @@ pub(crate) async fn create_native_environment(
 ) -> anyhow::Result<Option<NativeCreated>> {
     reject_unsupported_native_create_options(&args)?;
     host_support::require_local_vm_host()?;
+    if args.nested_kvm {
+        host_support::require_nested_kvm_host()?;
+    }
     // Gather and review inputs before booting the supervisor or allocating a VM.
     if args.name.as_deref().and_then(trimmed_str).is_none() {
         args.name = Some(default_native_name(
@@ -593,6 +596,11 @@ pub(crate) async fn create_native_environment(
         u32::try_from(idle_suspend_seconds).context("idle suspend timeout must not be negative")?;
     let idle_hibernate_seconds = u32::try_from(idle_hibernate_seconds)
         .context("idle hibernate timeout must not be negative")?;
+    if args.nested_kvm && idle_hibernate_seconds > 0 {
+        anyhow::bail!(
+            "--nested-kvm cannot be combined with idle hibernate; VM hibernate is not supported while nested KVM is enabled"
+        );
+    }
     if idle_suspend_seconds > 0 || idle_hibernate_seconds > 0 {
         client.require_local_idle_sleep().map_err(native_status)?;
     }
@@ -661,6 +669,7 @@ pub(crate) async fn create_native_environment(
         labels: super::labels::labels_from_args(&args.labels)?
             .into_iter()
             .collect(),
+        nested_kvm: args.nested_kvm,
         ..Default::default()
     };
     let progress = NativeProgress::new(caps).interruptible(
@@ -816,6 +825,7 @@ fn reject_snapshot_create_options(args: &EnvCreateArgs) -> anyhow::Result<()> {
         (args.disk.is_some(), "--disk"),
         (args.docker_disk.is_some(), "--docker-disk"),
         (args.no_docker, "--no-docker"),
+        (args.nested_kvm, "--nested-kvm"),
         (args.profile.is_some(), "--profile"),
         (args.no_profile, "--no-profile"),
         (args.secrets.is_some(), "--secrets"),
@@ -2088,6 +2098,8 @@ pub(crate) struct NativeEnvironmentView {
     pub(crate) disk: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) docker_disk: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) nested_kvm: bool,
     pub(crate) workspace_plan: String,
     pub(crate) workspace_inputs: u32,
     pub(crate) working_directory: String,
@@ -2186,6 +2198,7 @@ impl TryFrom<&v1::Environment> for NativeEnvironmentView {
             disk: format_binary_bytes(environment.disk_bytes),
             docker_disk: (environment.docker_disk_bytes != 0)
                 .then(|| format_binary_bytes(environment.docker_disk_bytes)),
+            nested_kvm: environment.nested_kvm,
             workspace_plan: environment.workspace_plan_sha256.clone(),
             workspace_inputs: environment.workspace_input_count,
             working_directory: environment.working_directory.clone(),
@@ -6401,6 +6414,7 @@ working_directory: /workspace/github
             memory: "16Gi".to_owned(),
             disk: "20Gi".to_owned(),
             docker_disk: Some("8Gi".to_owned()),
+            nested_kvm: false,
             workspace_plan: "c".repeat(64),
             workspace_inputs: 1,
             working_directory: "/workspace".to_owned(),

@@ -36,6 +36,9 @@ pub(super) fn format_native_environment(
         "Docker:      {}\n",
         view.docker_disk.as_deref().unwrap_or("disabled")
     ));
+    if view.nested_kvm {
+        output.push_str("Nested KVM:  enabled\n");
+    }
     if let Some(generation) = view.skill_snapshot_generation {
         output.push_str(&format!(
             "Skills:      {} snapshot(s), generation {}, plan {}\n",

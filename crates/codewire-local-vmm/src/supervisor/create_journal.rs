@@ -70,6 +70,12 @@ pub(super) fn create_operation_payload(
     }
     // Likewise only a restore adds `snapshot` (#3046), and only labels add
     // `labels` (#5804).
+    if request.nested_kvm {
+        payload
+            .as_object_mut()
+            .expect("create payload is an object")
+            .insert("nested_kvm".to_owned(), true.into());
+    }
     snapshots::journal_payload(&mut payload, request)?;
     labels::journal_payload(&mut payload, request);
     host_credential_bridge::journal_create_payload(&mut payload, request)?;
@@ -92,6 +98,7 @@ pub(super) fn create_request_from_operation(
                 "idle_suspend_seconds",
                 "idle_hibernate_seconds",
                 "labels",
+                "nested_kvm",
                 host_credential_bridge::PAYLOAD_KEY,
             ]
             .into_iter()
@@ -115,6 +122,11 @@ pub(super) fn create_request_from_operation(
             .and_then(|v| u32::try_from(v).ok())
             .filter(|v| *v > 0)
             .ok_or(SupervisorError::InvalidState)?,
+    };
+    let nested_kvm = match fields.get("nested_kvm") {
+        None => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => return Err(SupervisorError::InvalidState),
     };
     let network_policy = match fields.get("network_policy") {
         None => String::new(),
@@ -229,6 +241,7 @@ pub(super) fn create_request_from_operation(
         idle_hibernate_seconds,
         labels: labels::from_payload(fields)?,
         host_credential_bridge: host_credential_bridge::from_create_payload(fields)?,
+        nested_kvm,
         network_policy,
         name,
         source_path,

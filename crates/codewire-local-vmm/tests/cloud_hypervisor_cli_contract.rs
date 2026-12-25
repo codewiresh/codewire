@@ -50,6 +50,7 @@ fn base_standard_config() -> CloudHypervisorConfig {
         virtiofs: Vec::new(),
         checkpoint_dir: None,
         verbose_kernel_boot: false,
+        nested_kvm: false,
     }
 }
 
@@ -61,6 +62,16 @@ fn all_generated_command_vectors() -> Vec<(&'static str, Vec<String>)> {
     cases.push((
         "local_standard_3disk",
         os_to_strings(local_3disk.arguments()),
+    ));
+
+    // 1b. Local 3-disk standard VM with opt-in nested KVM.
+    let local_3disk_nested = base_standard_config()
+        .with_nested_kvm(true)
+        .command()
+        .unwrap();
+    cases.push((
+        "local_standard_3disk_nested_kvm",
+        os_to_strings(local_3disk_nested.arguments()),
     ));
 
     // 2. Hosted unified 1-disk on dm-thin block device with direct=on, io_uring flag

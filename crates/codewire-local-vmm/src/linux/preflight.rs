@@ -42,6 +42,8 @@ pub enum PreflightError {
     LandlockQuery,
     #[error("Landlock ABI {actual} is below required ABI {required}")]
     LandlockTooOld { actual: i32, required: i32 },
+    #[error("{problem}. Fix: {fix}")]
+    NestedKvmUnavailable { problem: String, fix: String },
 }
 
 pub fn preflight() -> Result<PreflightReport, PreflightError> {
@@ -275,6 +277,84 @@ pub fn host_problem_report(problems: &[HostProblem]) -> Option<String> {
         report.push_str(&format!("\n  - {}. Fix: {}.", problem.problem, problem.fix));
     }
     required.then_some(report)
+}
+
+const KVM_INTEL_NESTED_PARAM: &str = "/sys/module/kvm_intel/parameters/nested";
+const KVM_AMD_NESTED_PARAM: &str = "/sys/module/kvm_amd/parameters/nested";
+
+/// Returns `true` when a KVM `nested` sysfs parameter value enables nested
+/// virtualization (`1`, `Y`, or `y`, ignoring surrounding whitespace).
+pub(crate) fn parse_nested_kvm_param(value: &str) -> bool {
+    matches!(value.trim(), "1" | "Y" | "y")
+}
+
+/// Checks whether the host KVM module (`kvm_intel` or `kvm_amd`) has nested
+/// virtualization enabled, returning an actionable [`HostProblem`] when it is
+/// disabled or absent.
+pub fn nested_kvm_problem() -> Option<HostProblem> {
+    let intel = fs::read_to_string(KVM_INTEL_NESTED_PARAM).ok();
+    let amd = fs::read_to_string(KVM_AMD_NESTED_PARAM).ok();
+    nested_kvm_problem_from(intel.as_deref(), amd.as_deref())
+}
+
+/// Pure helper for [`nested_kvm_problem`] so every Intel/AMD sysfs state is
+/// unit-tested without touching host sysfs.
+pub(crate) fn nested_kvm_problem_from(
+    intel: Option<&str>,
+    amd: Option<&str>,
+) -> Option<HostProblem> {
+    if intel.is_some_and(parse_nested_kvm_param) || amd.is_some_and(parse_nested_kvm_param) {
+        return None;
+    }
+    match (intel, amd) {
+        (Some(val), None) => Some(HostProblem {
+            required: true,
+            problem: format!(
+                "nested KVM is disabled on this Intel host ({KVM_INTEL_NESTED_PARAM} is {:?}, expected 1 or Y)",
+                val.trim()
+            ),
+            fix: "enable nested KVM on the host: `sudo modprobe -r kvm_intel && sudo modprobe kvm_intel nested=1` (and persist with `echo 'options kvm_intel nested=1' | sudo tee /etc/modprobe.d/kvm.conf`)"
+                .to_owned(),
+        }),
+        (None, Some(val)) => Some(HostProblem {
+            required: true,
+            problem: format!(
+                "nested KVM is disabled on this AMD host ({KVM_AMD_NESTED_PARAM} is {:?}, expected 1 or Y)",
+                val.trim()
+            ),
+            fix: "enable nested KVM on the host: `sudo modprobe -r kvm_amd && sudo modprobe kvm_amd nested=1` (and persist with `echo 'options kvm_amd nested=1' | sudo tee /etc/modprobe.d/kvm.conf`)"
+                .to_owned(),
+        }),
+        (Some(intel_val), Some(amd_val)) => Some(HostProblem {
+            required: true,
+            problem: format!(
+                "nested KVM is disabled on this host ({KVM_INTEL_NESTED_PARAM} is {:?}, {KVM_AMD_NESTED_PARAM} is {:?}; expected 1 or Y)",
+                intel_val.trim(),
+                amd_val.trim()
+            ),
+            fix: "reload kvm_intel or kvm_amd with `nested=1` (for example `sudo modprobe -r kvm_amd && sudo modprobe kvm_amd nested=1` or `kvm_intel nested=1`) and persist in /etc/modprobe.d/kvm.conf"
+                .to_owned(),
+        }),
+        (None, None) => Some(HostProblem {
+            required: true,
+            problem: format!(
+                "nested KVM is not available on this host (neither {KVM_INTEL_NESTED_PARAM} nor {KVM_AMD_NESTED_PARAM} is readable)"
+            ),
+            fix: "ensure hardware virtualization (Intel VT-x or AMD-V) is enabled, load kvm_intel or kvm_amd with `nested=1`, and persist `options kvm_amd nested=1` (or `options kvm_intel nested=1`) in /etc/modprobe.d/kvm.conf"
+                .to_owned(),
+        }),
+    }
+}
+
+/// Fail-closed preflight check for opt-in `--nested-kvm` local Linux VMs.
+pub fn require_nested_kvm() -> Result<(), PreflightError> {
+    if let Some(problem) = nested_kvm_problem() {
+        return Err(PreflightError::NestedKvmUnavailable {
+            problem: problem.problem,
+            fix: problem.fix,
+        });
+    }
+    Ok(())
 }
 
 fn kvm_api_version(kvm: &std::fs::File) -> Result<libc::c_int, PreflightError> {
@@ -513,5 +593,38 @@ mod tests {
     #[test]
     fn no_new_privileges_field_is_parseable() {
         assert!(matches!(read_decimal_status_field("NoNewPrivs"), Ok(0 | 1)));
+    }
+
+    #[test]
+    fn nested_kvm_param_parser_accepts_only_enabled_values() {
+        for enabled in ["1", "1\n", "Y", "Y\n", "y", " y \n"] {
+            assert!(parse_nested_kvm_param(enabled), "{enabled:?}");
+        }
+        for disabled in ["0", "0\n", "N", "N\n", "n", "", "yes", "true"] {
+            assert!(!parse_nested_kvm_param(disabled), "{disabled:?}");
+        }
+    }
+
+    #[test]
+    fn nested_kvm_preflight_reports_actionable_fixes_for_intel_amd_and_missing() {
+        assert_eq!(nested_kvm_problem_from(Some("Y\n"), None), None);
+        assert_eq!(nested_kvm_problem_from(None, Some("1\n")), None);
+        assert_eq!(nested_kvm_problem_from(Some("0\n"), Some("1\n")), None);
+
+        let intel_off = nested_kvm_problem_from(Some("N\n"), None).unwrap();
+        assert!(intel_off.required);
+        assert!(intel_off.problem.contains(KVM_INTEL_NESTED_PARAM));
+        assert!(intel_off.fix.contains("kvm_intel nested=1"));
+
+        let amd_off = nested_kvm_problem_from(None, Some("0\n")).unwrap();
+        assert!(amd_off.required);
+        assert!(amd_off.problem.contains(KVM_AMD_NESTED_PARAM));
+        assert!(amd_off.fix.contains("kvm_amd nested=1"));
+
+        let missing = nested_kvm_problem_from(None, None).unwrap();
+        assert!(missing.required);
+        assert!(missing.problem.contains(KVM_INTEL_NESTED_PARAM));
+        assert!(missing.problem.contains(KVM_AMD_NESTED_PARAM));
+        assert!(missing.fix.contains("/etc/modprobe.d/kvm.conf"));
     }
 }

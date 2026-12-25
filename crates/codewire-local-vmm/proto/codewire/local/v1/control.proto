@@ -1053,6 +1053,10 @@ message CreateEnvironmentRequest {
   // Material-free host credential-bridge boot bindings (#3609, slice 3b,
   // protocol 34). Mutually exclusive with local credential authority fields.
   HostCredentialBridgeBoot host_credential_bridge = 24;
+  // Opt-in nested KVM virtualization for local Linux VMs (default false).
+  // Exposes /dev/kvm inside the guest; requires host KVM nested enabled and
+  // disables live VM checkpoints and hibernate.
+  bool nested_kvm = 25;
 }
 
 // What a create from a local disk snapshot takes from it.
@@ -1293,6 +1297,8 @@ message Environment {
   // True when orchestration owns platform credential-bridge admission for this
   // placed VM (#3609, slice 3b).
   bool host_credential_bridge = 44;
+  // True when nested KVM virtualization is enabled for this local Linux VM.
+  bool nested_kvm = 45;
 }
 
 message ListEnvironmentsRequest {
@@ -1660,6 +1666,8 @@ message StartVmRequest {
   // CODEWIRE_SANDBOX_SERVER_URL. Empty when absent or not a public https
   // origin; never carries credentials.
   string sandbox_server_url = 38;
+  // Opt-in nested KVM virtualization for this local Linux VM boot.
+  bool nested_kvm = 39;
 }
 
 // A boot's sealed record of its platform sources' secrets

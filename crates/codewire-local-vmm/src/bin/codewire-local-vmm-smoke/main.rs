@@ -1103,6 +1103,7 @@ mod linux {
             environment_projection_sha256: None,
             managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
             sandbox_server_url: None,
+            nested_kvm: false,
         }
     }
 

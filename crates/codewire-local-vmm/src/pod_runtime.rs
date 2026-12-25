@@ -1170,6 +1170,7 @@ fn boot_request(
         sandbox_server_url: None,
         bound_secrets: Default::default(),
         checkpoint,
+        nested_kvm: false,
     })
 }
 

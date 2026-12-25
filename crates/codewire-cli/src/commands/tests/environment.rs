@@ -116,9 +116,31 @@ fn env_placement_parser_accepts_explicit_local_and_platform_lifecycle_forms() {
     assert_eq!(args.memory.as_deref(), Some("8GB"));
     assert_eq!(args.docker_disk.as_deref(), Some("12Gi"));
     assert!(!args.no_docker);
+    assert!(!args.nested_kvm);
     assert_eq!(args.path.as_deref(), Some(std::path::Path::new(".")));
     assert_eq!(args.path_mode, Some(PathModeArg::Copy));
     assert_eq!(args.output, OutputFormat::Json);
+
+    let nested_cli = Cli::try_parse_from([
+        "cw",
+        "--local",
+        "create",
+        "--name",
+        "nested-dev",
+        "--nested-kvm",
+    ])
+    .unwrap();
+    let (local, _, EnvCommand::Create(nested_args)) = env_operation(nested_cli) else {
+        panic!("expected local env create command");
+    };
+    assert!(local);
+    assert!(nested_args.nested_kvm);
+    assert!(
+        reject_local_create_options(&nested_args)
+            .unwrap_err()
+            .to_string()
+            .contains("--nested-kvm")
+    );
 
     for backend in ["docker", "lima"] {
         assert!(

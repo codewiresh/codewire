@@ -630,6 +630,7 @@ mod tests {
             credential_placeholders: Default::default(),
             sandbox_server_url: None,
             bound_secrets: Default::default(),
+            nested_kvm: false,
             checkpoint: Some(RestoreBoot {
                 checkpoint_id: Uuid::new_v4(),
                 source_environment_id: Uuid::new_v4(),

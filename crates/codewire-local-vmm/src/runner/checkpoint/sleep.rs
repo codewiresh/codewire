@@ -318,6 +318,7 @@ mod tests {
             sandbox_server_url: None,
             bound_secrets: Default::default(),
             checkpoint: None,
+            nested_kvm: false,
         };
         let restore = build_hibernate_restore(
             dir.path(),

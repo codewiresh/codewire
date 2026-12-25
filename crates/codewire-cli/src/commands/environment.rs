@@ -2198,6 +2198,9 @@ pub(crate) fn reject_local_create_options(args: &EnvCreateArgs) -> anyhow::Resul
     if args.no_docker {
         flags.push("--no-docker");
     }
+    if args.nested_kvm {
+        flags.push("--nested-kvm");
+    }
     match flags.as_slice() {
         [] => Ok(()),
         [flag] => anyhow::bail!("flag {flag} applies only to local VMs (cw create --local)"),

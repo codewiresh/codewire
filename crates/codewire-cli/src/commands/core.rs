@@ -942,6 +942,7 @@ pub(crate) fn env_create_request_from_init_args(
         disk: args.disk.map(|value| value.to_string()),
         docker_disk: None,
         no_docker: false,
+        nested_kvm: false,
         isolation: args.isolation.clone(),
         reserved_cpu: false,
         region: None,

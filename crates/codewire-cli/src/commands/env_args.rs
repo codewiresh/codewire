@@ -112,6 +112,11 @@ pub(crate) struct EnvCreateArgs {
         help = "Disable the guest-local Docker daemon; requires the native local backend"
     )]
     pub(crate) no_docker: bool,
+    #[arg(
+        long = "nested-kvm",
+        help = "Enable nested KVM virtualization inside the local Linux VM (exposes /dev/kvm; disables live checkpoint and hibernate); requires --local on Linux"
+    )]
+    pub(crate) nested_kvm: bool,
     #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     pub(crate) isolation: Option<String>,
     #[arg(

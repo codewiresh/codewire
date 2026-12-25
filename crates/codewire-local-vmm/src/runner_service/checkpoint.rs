@@ -71,6 +71,11 @@ impl RunnerRpc {
             let running = state.running.as_mut().ok_or_else(|| {
                 Status::failed_precondition("a VM checkpoint is taken only of a running VM")
             })?;
+            if running.boot_bindings().nested_kvm {
+                return Err(Status::failed_precondition(
+                    "live VM checkpoints are not supported while nested KVM (--nested-kvm) is enabled",
+                ));
+            }
             let started = std::time::Instant::now();
             let capture = running
                 .checkpoint(operation_id, abi)

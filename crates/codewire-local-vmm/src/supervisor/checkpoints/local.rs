@@ -820,7 +820,10 @@ impl Drop for StagingCleanup {
 
 /// The running source, with nothing staged and no direct mounts. The
 /// caller holds its lease.
-fn admit_source(supervisor: &Supervisor, name: &str) -> Result<EnvironmentRecord, Status> {
+pub(in crate::supervisor) fn admit_source(
+    supervisor: &Supervisor,
+    name: &str,
+) -> Result<EnvironmentRecord, Status> {
     let environment = supervisor.environment(name).map_err(|_| {
         Status::not_found(format!(
             "no local environment is named {name}; list them with `cw ls --local`"
@@ -854,6 +857,11 @@ fn admit_source(supervisor: &Supervisor, name: &str) -> Result<EnvironmentRecord
     if environment.active_workspace_generation.is_none() || environment.generation == 0 {
         return Err(Status::failed_precondition(format!(
             "{name} has never finished starting"
+        )));
+    }
+    if environment.nested_kvm {
+        return Err(Status::failed_precondition(format!(
+            "{name} has nested KVM enabled (--nested-kvm); live VM checkpoints are not supported while nested KVM is enabled"
         )));
     }
     Ok(environment)
