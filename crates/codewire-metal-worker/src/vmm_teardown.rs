@@ -173,8 +173,21 @@ mod tests {
             api_call: Duration::from_millis(150),
             api_exit_wait: Duration::from_millis(400),
             sigterm_wait: Duration::from_millis(400),
-            sigkill_reap_wait: Duration::from_millis(400),
+            sigkill_reap_wait: Duration::from_secs(2),
             poll_interval: Duration::from_millis(10),
+        }
+    }
+
+    async fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if path.exists() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -184,23 +197,20 @@ mod tests {
         let sock_path = dir.path().join("ch.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind ch.sock");
 
-        // Spawn a child that waits until a marker file appears, simulating a
-        // VMM exiting cleanly upon receiving `vmm.shutdown`.
-        let exit_flag = dir.path().join("exit-now");
+        // Block on stdin EOF instead of a polling sleep loop so closing the
+        // pipe wakes the child immediately even under CI CPU contention.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("while [ ! -f \"$1\" ]; do sleep 0.01; done; exit 0")
-            .arg("sh")
-            .arg(&exit_flag)
-            .stdin(Stdio::null())
+            .arg("IFS= read -r _ || true; exit 0")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn child");
+        let mut child_stdin = child.stdin.take();
 
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_srv = Arc::clone(&seen);
-        let flag_srv = exit_flag.clone();
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.expect("accept");
@@ -214,12 +224,17 @@ mod tests {
                     .await
                     .expect("write");
                 if first_line.starts_with("PUT /api/v1/vmm.shutdown ") {
-                    std::fs::write(&flag_srv, b"1").expect("write exit flag");
+                    drop(child_stdin.take());
                 }
             }
         });
 
-        let outcome = teardown_ch_child(&sock_path, &mut child, fast_timeouts()).await;
+        let timeouts = CleanTeardownTimeouts {
+            api_call: Duration::from_secs(2),
+            api_exit_wait: Duration::from_secs(2),
+            ..fast_timeouts()
+        };
+        let outcome = teardown_ch_child(&sock_path, &mut child, timeouts).await;
         server.await.expect("server");
 
         assert_eq!(outcome, TeardownOutcome::ExitedAfterApiShutdown);
@@ -267,7 +282,7 @@ mod tests {
             }
         });
 
-        shutdown_ch_api_cleanly(&sock_path, Duration::from_millis(500)).await;
+        shutdown_ch_api_cleanly(&sock_path, Duration::from_secs(2)).await;
         server.await.expect("server");
 
         let requests = seen.lock().unwrap().clone();
@@ -283,10 +298,15 @@ mod tests {
         let term_marker = dir.path().join("saw-sigterm");
         let ready_marker = dir.path().join("ready");
 
-        // Child records receipt of SIGTERM and exits cleanly with status 0.
+        // POSIX `sh` defers trap delivery while a foreground external command
+        // runs; waiting on a background `sleep` makes `wait` interruptible so
+        // `SIGTERM` runs the trap immediately without waiting for `sleep`.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("trap 'echo term > \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done")
+            .arg(
+                "trap 'kill \"$pid\" 2>/dev/null; echo term > \"$1\"; exit 0' TERM; \
+                 sleep 60 & pid=$!; : > \"$2\"; wait \"$pid\"",
+            )
             .arg("sh")
             .arg(&term_marker)
             .arg(&ready_marker)
@@ -296,15 +316,16 @@ mod tests {
             .spawn()
             .expect("spawn child");
 
-        for _ in 0..50 {
-            if ready_marker.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(ready_marker.exists(), "child did not install TERM trap");
+        assert!(
+            wait_for_path(&ready_marker, Duration::from_secs(5)).await,
+            "child did not install TERM trap"
+        );
 
-        let outcome = teardown_ch_child(&missing_sock, &mut child, fast_timeouts()).await;
+        let timeouts = CleanTeardownTimeouts {
+            sigterm_wait: Duration::from_secs(2),
+            ..fast_timeouts()
+        };
+        let outcome = teardown_ch_child(&missing_sock, &mut child, timeouts).await;
         assert_eq!(outcome, TeardownOutcome::ExitedAfterSigterm);
         assert!(
             term_marker.exists(),
@@ -331,26 +352,25 @@ mod tests {
             }
         });
 
-        // Child ignores SIGTERM so teardown must escalate to SIGKILL within
-        // the bounded timeout.
+        // Child ignores SIGTERM and blocks in `read` (no child `sleep`
+        // processes to orphan on `SIGKILL`) so teardown must escalate to
+        // SIGKILL within the bounded timeout.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("trap '' TERM; touch \"$1\"; while :; do sleep 0.05; done")
+            .arg("trap '' TERM; : > \"$1\"; IFS= read -r _")
             .arg("sh")
             .arg(&ready_marker)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn child");
+        let _child_stdin = child.stdin.take();
 
-        for _ in 0..50 {
-            if ready_marker.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(ready_marker.exists(), "child did not install TERM ignore");
+        assert!(
+            wait_for_path(&ready_marker, Duration::from_secs(5)).await,
+            "child did not install TERM ignore"
+        );
 
         let started = Instant::now();
         let outcome = teardown_ch_child(&sock_path, &mut child, fast_timeouts()).await;
