@@ -106,18 +106,20 @@ cat >"$work/bin/curl" <<'MOCK'
 set -euo pipefail
 printf '%q ' "$@" >>"${FAKE_CURL_CALLS:?}"
 printf '\n' >>"$FAKE_CURL_CALLS"
-output='' data='' url=''
+output='' data='' url='' method=GET
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --output) output="$2"; shift 2 ;;
-    --data-binary) data="${2#@}"; shift 2 ;;
+    --data-binary) data="${2#@}"; method="${method/GET/POST}"; shift 2 ;;
+    --request) method="$2"; shift 2 ;;
     --config|--header|--connect-timeout|--max-time) shift 2 ;;
     *) url="$1"; shift ;;
   esac
 done
-case "$url" in
-  *'/pulls?state=open&page=1&limit=50') printf '%s\n' "${FAKE_OPEN_PULLS:-[]}" >"$output" ;;
-  */pulls) cp "$data" "${FAKE_CREATED_BODY:?}"; printf '{"number":9}\n' >"$output" ;;
+case "$method $url" in
+  'GET '*'/pulls?state=open&page=1&limit=50') printf '%s\n' "${FAKE_OPEN_PULLS:-[]}" >"$output" ;;
+  'POST '*/pulls) cp "$data" "${FAKE_CREATED_BODY:?}"; printf '{"number":9}\n' >"$output" ;;
+  'PATCH '*/pulls/9) cp "$data" "${FAKE_EDITED_BODY:?}"; printf '{"number":9}\n' >"$output" ;;
   *) exit 91 ;;
 esac
 MOCK
@@ -148,12 +150,13 @@ export FAKE_FINGERPRINTS="$work/fingerprints"
 export FAKE_CURL_CALLS="$work/curl.calls"
 export FAKE_VERIFY_CALLS="$work/verify.calls"
 export FAKE_CREATED_BODY="$work/created.json"
+export FAKE_EDITED_BODY="$work/edited.json"
 printf '%s %s\n%s %s\n' "$main_sha" "$FINGERPRINT" "$signed_source" "$FINGERPRINT" >"$FAKE_FINGERPRINTS"
 
 propose() {
   : >"$FAKE_CURL_CALLS"
   : >"$FAKE_VERIFY_CALLS"
-  rm -f "$FAKE_CREATED_BODY"
+  rm -f "$FAKE_CREATED_BODY" "$FAKE_EDITED_BODY"
   git -C "$repo" switch -q main
   git -C "$repo" reset -q --hard "$main_sha"
   PATH="$work/bin:$PATH" RUNNER_TEMP="$work" \
@@ -222,8 +225,25 @@ jq -e --arg digest "$DIGEST" '.head == "automation/egress-image-pin" and .base =
   "$FAKE_CREATED_BODY" >/dev/null || fail 'the pull request does not name the branch and digest'
 
 # An open proposal that already pins this digest is left to its CI.
-FAKE_OPEN_PULLS='[{"head":{"ref":"automation/egress-image-pin"}}]' propose >"$work/open.out"
+FAKE_OPEN_PULLS='[{"number":9,"head":{"ref":"automation/egress-image-pin"}}]' propose >"$work/open.out"
 grep -Fq 'already pins' "$work/open.out" || fail 'an up-to-date open proposal was pushed again'
+[[ ! -e "$FAKE_CREATED_BODY" && ! -e "$FAKE_EDITED_BODY" ]] || fail 'an up-to-date open proposal touched the Forgejo PR API'
+
+# An open proposal pinning an older digest is force-pushed and its title/body are PATCHed.
+NEWER_DIGEST="sha256:$(printf 'b%.0s' {1..64})"
+printf '%s %s\n%s %s\n' "$main_sha" "$OTHER_FINGERPRINT" "$signed_source" "$OTHER_FINGERPRINT" >"$FAKE_FINGERPRINTS"
+FAKE_FP_DIGEST="$NEWER_DIGEST" FAKE_SIGNED_SOURCES="$main_sha" \
+  FAKE_OPEN_PULLS='[{"number":9,"head":{"ref":"automation/egress-image-pin"}}]' \
+  propose >"$work/updated.out" 2>"$work/updated.err" || { cat "$work/updated.err" >&2; fail 'an open proposal update failed'; }
+grep -Fq "updated the open proposal on automation/egress-image-pin to $NEWER_DIGEST" "$work/updated.out" ||
+  fail 'the open proposal update was not reported'
+[[ "$(remote_pin)" == "$NEWER_DIGEST" ]] || fail 'the updated proposal does not pin the newer digest'
+[[ ! -e "$FAKE_CREATED_BODY" ]] || fail 'an open proposal update opened a second pull request'
+jq -e --arg digest "$NEWER_DIGEST" --arg source "$main_sha" --arg fp "$OTHER_FINGERPRINT" \
+  '(keys == ["body", "title"]) and .title == "chore(egress): bump cw-egress"
+   and (.body | contains($digest)) and (.body | contains($source)) and (.body | contains($fp))' \
+  "$FAKE_EDITED_BODY" >/dev/null || fail 'the updated proposal did not PATCH title and body with the new digest, source, and fingerprint'
+printf '%s %s\n%s %s\n' "$main_sha" "$FINGERPRINT" "$signed_source" "$FINGERPRINT" >"$FAKE_FINGERPRINTS"
 
 # Main already pinning the digest proposes nothing.
 git -C "$repo" switch -q main

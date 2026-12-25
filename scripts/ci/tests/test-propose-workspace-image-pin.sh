@@ -117,19 +117,24 @@ printf '\n' >>"$FAKE_CURL_CALLS"
 output=''
 data=''
 url=''
+method=GET
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --output) output="$2"; shift 2 ;;
-    --data-binary) data="${2#@}"; shift 2 ;;
+    --data-binary) data="${2#@}"; method="${method/GET/POST}"; shift 2 ;;
+    --request) method="$2"; shift 2 ;;
     --config|--header|--connect-timeout|--max-time) shift 2 ;;
     *) url="$1"; shift ;;
   esac
 done
-case "$url" in
-  https://forgejo.invalid/api/v1/repos/codewire/codewire/pulls\?state=open\&page=1\&limit=50)
+case "$method $url" in
+  'GET https://forgejo.invalid/api/v1/repos/codewire/codewire/pulls?state=open&page=1&limit=50')
     printf '%s\n' "${FAKE_OPEN_PULLS:-[]}" >"$output" ;;
-  https://forgejo.invalid/api/v1/repos/codewire/codewire/pulls)
+  'POST https://forgejo.invalid/api/v1/repos/codewire/codewire/pulls')
     cp "$data" "${FAKE_CREATED_BODY:?}"
+    printf '{"number":7}\n' >"$output" ;;
+  'PATCH https://forgejo.invalid/api/v1/repos/codewire/codewire/pulls/7')
+    cp "$data" "${FAKE_EDITED_BODY:?}"
     printf '{"number":7}\n' >"$output" ;;
   *) exit 91 ;;
 esac
@@ -302,7 +307,8 @@ propose() {
       WORKSPACE_PIN_BUNDLE_REGISTRY_URL="$BUNDLE_REGISTRY_URL" \
       SKOPEO_RUNNER="$work/bin/skopeo-runner" \
       FAKE_INDEX="$TWO_PLATFORMS" \
-      FAKE_CREATED_BODY="$work/created-body.json" "$@" \
+      FAKE_CREATED_BODY="$work/created-body.json" \
+      FAKE_EDITED_BODY="$work/edited-body.json" "$@" \
       scripts/ci/images/propose-workspace-image-pin.sh "$ref"
   )
 }
@@ -367,8 +373,9 @@ grep -Fq 'the open proposal already pins an image of this definition' "$work/kep
 [[ ! -e "$work/created-body.json" ]] || fail 'a kept proposal opened a pull request'
 pass
 
-# An open proposal of an older definition is updated in place; no second pull
-# request is opened.
+# An open proposal of an older definition is updated in place and its
+# title/body are PATCHed; no second pull request is opened.
+rm -f "$work/created-body.json" "$work/edited-body.json"
 git -C "$repo" switch -q main
 write_definition 2.1.0
 git -C "$repo" commit -qam 'change the definition while the proposal is open'
@@ -382,6 +389,13 @@ grep -Fq "pub const SOURCE_SHA: &str = \"$newer\";" \
   <<<"$(git -C "$origin" show automation/workspace-image-pin:crates/codewire-workspace-image/src/pin.rs)" ||
   fail 'the open proposal does not pin the newer definition'
 [[ ! -e "$work/created-body.json" ]] || fail 'a second pull request was opened'
+jq -e --arg digest "$NEW" --arg source "$newer" \
+  '(keys == ["body", "title"]) and .title == "chore(workspace): pin the published workspace image"
+   and (.body | contains($digest)) and (.body | contains($source)) and (.body | contains("2.1.0"))' \
+  "$work/edited-body.json" >/dev/null || fail 'the updated proposal did not PATCH title and body'
+if grep -rqF "$TOKEN" "$work/edited-body.json"; then
+  fail 'the token reached the PATCH request body'
+fi
 pass
 
 # Main already pinning the digest proposes nothing.

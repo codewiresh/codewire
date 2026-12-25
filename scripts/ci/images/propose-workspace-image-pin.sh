@@ -148,11 +148,10 @@ pin fetch-bundle \
 # finished and the pin never landed (#3295).
 curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/open.json" \
   "${api}/pulls?state=open&page=1&limit=50"
-proposal_open=false
-if jq -e --arg branch "$BRANCH" 'any(.[]; .head.ref == $branch)' "$work/open.json" >/dev/null; then
-  proposal_open=true
-fi
-if [[ "$proposal_open" == true ]] && forge_git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
+proposal="$(jq -r --arg branch "$BRANCH" '[.[] | select(.head.ref == $branch) | .number] | first // empty' \
+  "$work/open.json")"
+[[ -z "$proposal" || "$proposal" =~ ^[1-9][0-9]*$ ]] || die 'Forgejo listed a malformed pull request number'
+if [[ -n "$proposal" ]] && forge_git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
     [[ "$(pin show --commit FETCH_HEAD inputs-sha256)" == "$(pin inputs-sha256 --commit "$GITHUB_SHA")" ]]; then
   echo 'workspace image pin: the open proposal already pins an image of this definition; its CI runs on'
   exit 0
@@ -185,17 +184,21 @@ OPENBAO_ADDR="$openbao_addr" \
   -m "support-images.yaml published ${digest} from ${GITHUB_SHA}."
 forge_git push -q --force origin "HEAD:refs/heads/${BRANCH}"
 
-if [[ "$proposal_open" == true ]]; then
-  echo "workspace image pin: updated the open proposal on ${BRANCH} to ${digest}"
-  exit 0
-fi
 agents="$(pin show agents | jq -r 'to_entries | map("\(.key) \(.value)") | join(", ")')"
 jq -n --arg branch "$BRANCH" --arg digest "$digest" --arg source "$GITHUB_SHA" --arg agents "$agents" '{
   head: $branch,
   base: "main",
   title: "chore(workspace): pin the published workspace image",
-  body: ("support-images.yaml published `\($digest)` from `\($source)`. This pull request changes only `crates/codewire-workspace-image/src/pin.rs` and its signed Cosign bundle `crates/codewire-workspace-image/pin.sigstore.json`; every consumer reads the pin and the Supply-chain scan verifies the bundle offline from protected base.\n\nAgent versions in the image definition: \($agents).\n\nThe workspace-pin bot opened this pull request, so CI runs on it like any other. Merge on green; the bot cannot merge. Later publications update this branch.")
+  body: ("support-images.yaml published `\($digest)` from `\($source)`. This pull request changes only `crates/codewire-workspace-image/src/pin.rs` and its signed Cosign bundle `crates/codewire-workspace-image/pin.sigstore.json`; every consumer reads the pin and the Supply-chain scan verifies the bundle offline from protected base.\n\nAgent versions in the image definition: \($agents).\n\nThe workspace-pin bot opened this pull request, so CI runs on it like any other. Merge on green; the bot cannot merge. Later publications update this branch and this body.")
 }' >"$work/pull.json"
+if [[ -n "$proposal" ]]; then
+  jq '{title, body}' "$work/pull.json" >"$work/edit.json"
+  curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/edited.json" --request PATCH \
+    --header 'Content-Type: application/json' --data-binary @"$work/edit.json" "${api}/pulls/${proposal}"
+  jq -er '.number | numbers' "$work/edited.json" >/dev/null || die "Forgejo did not update proposal #${proposal}"
+  echo "workspace image pin: updated the open proposal on ${BRANCH} to ${digest}"
+  exit 0
+fi
 curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/created.json" \
   --header 'Content-Type: application/json' --data-binary @"$work/pull.json" "${api}/pulls"
 jq -er '.number | numbers' "$work/created.json" >/dev/null || die 'Forgejo did not open the proposal'

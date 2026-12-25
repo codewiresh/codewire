@@ -127,11 +127,10 @@ done <<<"$sources"
 
 curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/open.json" \
   "${api}/pulls?state=open&page=1&limit=50"
-proposal_open=false
-if jq -e --arg branch "$BRANCH" 'any(.[]; .head.ref == $branch)' "$work/open.json" >/dev/null; then
-  proposal_open=true
-fi
-if [[ "$proposal_open" == true ]] && forge_git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
+proposal="$(jq -r --arg branch "$BRANCH" '[.[] | select(.head.ref == $branch) | .number] | first // empty' \
+  "$work/open.json")"
+[[ -z "$proposal" || "$proposal" =~ ^[1-9][0-9]*$ ]] || die 'Forgejo listed a malformed pull request number'
+if [[ -n "$proposal" ]] && forge_git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
     [[ "$(pin show --commit "$(git rev-parse FETCH_HEAD)")" == "$digest" ]]; then
   say "the open proposal already pins $digest; its CI runs on"
   exit 0
@@ -156,16 +155,20 @@ OPENBAO_ADDR="$openbao_addr" \
   -m "Dev delivery signed ${digest} (main-CI verified) from ${accepted}, whose pod-runtime inputs are main's (fingerprint ${fingerprint})."
 forge_git push -q --force origin "HEAD:refs/heads/${BRANCH}"
 
-if [[ "$proposal_open" == true ]]; then
-  say "updated the open proposal on ${BRANCH} to ${digest}"
-  exit 0
-fi
 jq -n --arg branch "$BRANCH" --arg digest "$digest" --arg source "$accepted" --arg fingerprint "$fingerprint" '{
   head: $branch,
   base: "main",
   title: "chore(pod-runtime): bump pod-runtime",
-  body: ("Dev delivery signed `\($digest)` from `\($source)` after main CI verified it; that commit is on main and its pod-runtime inputs are main'"'"'s (fingerprint `\($fingerprint)`). This pull request changes only `deployments/k8s/orchestration/pod-runtime-image.digest`, the one place the pod-runtime digest is chosen.\n\nThe workspace-pin bot opened it, so CI runs on it like any other. The bot cannot merge. Later signed images update this branch.")
+  body: ("Dev delivery signed `\($digest)` from `\($source)` after main CI verified it; that commit is on main and its pod-runtime inputs are main'"'"'s (fingerprint `\($fingerprint)`). This pull request changes only `deployments/k8s/orchestration/pod-runtime-image.digest`, the one place the pod-runtime digest is chosen.\n\nThe workspace-pin bot opened it, so CI runs on it like any other. The bot cannot merge. Later signed images update this branch and this body.")
 }' >"$work/pull.json"
+if [[ -n "$proposal" ]]; then
+  jq '{title, body}' "$work/pull.json" >"$work/edit.json"
+  curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/edited.json" --request PATCH \
+    --header 'Content-Type: application/json' --data-binary @"$work/edit.json" "${api}/pulls/${proposal}"
+  jq -er '.number | numbers' "$work/edited.json" >/dev/null || die "Forgejo did not update proposal #${proposal}"
+  say "updated the open proposal on ${BRANCH} to ${digest}"
+  exit 0
+fi
 curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/created.json" \
   --header 'Content-Type: application/json' --data-binary @"$work/pull.json" "${api}/pulls"
 jq -er '.number | numbers' "$work/created.json" >/dev/null || die 'Forgejo did not open the proposal'
