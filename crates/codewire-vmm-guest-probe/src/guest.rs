@@ -537,30 +537,34 @@ pub fn run_init() -> Result<()> {
             return Err(error);
         }
     };
-    let allow_root = seed.docker_data_disk() || systemd_init::active();
+    // Local VMs fail closed when Docker was requested on an image without
+    // Docker tooling. Hosted `standard` Pods attach a Docker data disk for all
+    // VMs, so custom OCI images without Docker binaries skip guest `dockerd`
+    // and stay non-root unless systemd is active (#8585).
+    let docker_active = match decide_docker_activation(
+        seed.docker_data_disk(),
+        hosted.is_some(),
+        Path::new(root_lower_path()),
+    ) {
+        DockerActivation::Disabled => false,
+        DockerActivation::Active => true,
+        DockerActivation::SkippedMissingTooling => {
+            eprintln!(
+                "codewire guest: skipping guest dockerd (dockerd or xtables-nft-multi not present in workspace image)"
+            );
+            false
+        }
+        DockerActivation::MissingToolingError => {
+            record_boot_stage("workspace-docker-tooling-missing")?;
+            bail!("Docker is enabled but the workspace image has no dockerd or xtables-nft-multi");
+        }
+    };
+    let allow_root = allow_workspace_root(docker_active, systemd_init::active());
     prepare_workspace_generation(&plan, allow_root, cw_runtime_catalog.is_some())?;
     if hosted.is_some() {
         hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     }
     egress_trust::publish(&seed, Path::new(ROOT_MERGED_PATH))?;
-    // Local VMs fail closed when Docker was requested on an image without
-    // Docker tooling. Hosted `standard` Pods supporting arbitrary OCI images
-    // skip guest `dockerd` cleanly when the image has no Docker binaries.
-    let docker_active = if seed.docker_data_disk() {
-        if docker_tooling_present(Path::new(ROOT_MERGED_PATH)) {
-            true
-        } else if hosted.is_some() {
-            eprintln!(
-                "codewire guest: skipping guest dockerd (dockerd or xtables-nft-multi not present in workspace image)"
-            );
-            false
-        } else {
-            record_boot_stage("workspace-docker-tooling-missing")?;
-            bail!("Docker is enabled but the workspace image has no dockerd or xtables-nft-multi");
-        }
-    } else {
-        false
-    };
     record_boot_stage("root-generation-ready")?;
     let vm_only = match mount_direct_shares(&seed, &plan.identity) {
         Ok(vm_only) => vm_only,
@@ -987,15 +991,14 @@ fn finish_confidential_hosted_boot(
     prepare_gh_projection(&plan.identity, seed)?;
     prepare_docker_runtime(seed, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
-    let allow_root = seed.docker_data_disk() || systemd_init::active();
+    let docker_active = matches!(
+        decide_docker_activation(seed.docker_data_disk(), true, Path::new(root_lower_path())),
+        DockerActivation::Active
+    );
+    let allow_root = allow_workspace_root(docker_active, systemd_init::active());
     prepare_workspace_generation(&plan, allow_root, true)?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
-    let docker_active = if seed.docker_data_disk() {
-        docker_tooling_present(Path::new(ROOT_MERGED_PATH))
-    } else {
-        false
-    };
     record_boot_stage("root-generation-ready")?;
     if let Err(error) = expose_persistent_layout(&plan) {
         record_boot_stage("workspace-layout-failed")?;
@@ -4649,6 +4652,36 @@ fn wait_for_network_agent_message(
     bail!("guest network readiness timed out")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockerActivation {
+    Disabled,
+    Active,
+    SkippedMissingTooling,
+    MissingToolingError,
+}
+
+fn decide_docker_activation(
+    docker_data_disk: bool,
+    hosted: bool,
+    workspace_root: &Path,
+) -> DockerActivation {
+    if !docker_data_disk {
+        return DockerActivation::Disabled;
+    }
+    if docker_tooling_present(workspace_root) {
+        return DockerActivation::Active;
+    }
+    if hosted {
+        DockerActivation::SkippedMissingTooling
+    } else {
+        DockerActivation::MissingToolingError
+    }
+}
+
+fn allow_workspace_root(docker_active: bool, systemd_active: bool) -> bool {
+    docker_active || systemd_active
+}
+
 fn prepare_workspace_generation(
     plan: &WorkspacePlan,
     workload_may_become_root: bool,
@@ -8199,5 +8232,38 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn hosted_non_docker_non_systemd_image_disallows_root_even_with_docker_disk() {
+        let non_docker_root = tempfile::tempdir().unwrap();
+        let decision = decide_docker_activation(true, true, non_docker_root.path());
+        assert_eq!(decision, DockerActivation::SkippedMissingTooling);
+        let docker_active = matches!(decision, DockerActivation::Active);
+        assert!(!allow_workspace_root(docker_active, false));
+        assert!(allow_workspace_root(docker_active, true));
+
+        // Local VMs still fail closed when Docker was requested without tooling.
+        assert_eq!(
+            decide_docker_activation(true, false, non_docker_root.path()),
+            DockerActivation::MissingToolingError
+        );
+        assert_eq!(
+            decide_docker_activation(false, false, non_docker_root.path()),
+            DockerActivation::Disabled
+        );
+
+        // An image carrying Docker tooling activates Docker and allows root.
+        let docker_root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(docker_root.path().join("usr/local/bin")).unwrap();
+        fs::create_dir_all(docker_root.path().join("usr/sbin")).unwrap();
+        fs::write(docker_root.path().join("usr/local/bin/dockerd"), b"").unwrap();
+        fs::write(docker_root.path().join("usr/sbin/xtables-nft-multi"), b"").unwrap();
+        let active = decide_docker_activation(true, true, docker_root.path());
+        assert_eq!(active, DockerActivation::Active);
+        assert!(allow_workspace_root(
+            matches!(active, DockerActivation::Active),
+            false
+        ));
     }
 }
