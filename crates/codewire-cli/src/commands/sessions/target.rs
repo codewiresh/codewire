@@ -163,6 +163,9 @@ pub(super) fn native_session_target(
     environment: codewire_local_vmm::control::v1::Environment,
 ) -> EnvironmentSessionTarget {
     let working_dir = native_environment_session_working_dir(&environment);
+    let hibernated = environment.state
+        == codewire_local_vmm::control::v1::EnvironmentState::Stopped as i32
+        && environment.hibernated_at_unix_ms != 0;
     let name = environment.name;
     let environment_id = environment.id;
     EnvironmentSessionTarget::NativeLocal {
@@ -173,6 +176,7 @@ pub(super) fn native_session_target(
         },
         environment_id,
         working_dir,
+        hibernated,
     }
 }
 

@@ -141,6 +141,7 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             target,
             environment_id,
             working_dir,
+            ..
         } => {
             let ran = async {
                 let client = super::native_environment_data_client(&environment_id).await?;

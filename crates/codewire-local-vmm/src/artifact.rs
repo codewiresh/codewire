@@ -457,14 +457,8 @@ impl AdmittedArtifacts {
     /// The guest init binds `workspace.vm_only` paths (#vm_only); an older one
     /// would refuse such a plan only at boot.
     pub(crate) fn require_vm_only_guest(&self) -> Result<(), ArtifactError> {
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::VM_ONLY_CAPABILITY_MARKER;
-        if init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-            != 1
-        {
+        let caps = cached_initramfs_capabilities(&self.initramfs)?;
+        if !caps.vm_only {
             return Err(ArtifactError::GuestVmOnlyUnsupported(
                 self.initramfs.path().to_owned(),
             ));
@@ -475,14 +469,8 @@ impl AdmittedArtifacts {
     /// The guest init mounts a direct share at /workspace itself (#4025); an
     /// older one would refuse such a plan only at boot.
     pub(crate) fn require_workspace_root_share_guest(&self) -> Result<(), ArtifactError> {
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::WORKSPACE_ROOT_SHARE_CAPABILITY_MARKER;
-        if init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-            != 1
-        {
+        let caps = cached_initramfs_capabilities(&self.initramfs)?;
+        if !caps.workspace_root_share {
             return Err(ArtifactError::GuestWorkspaceRootShareUnsupported(
                 self.initramfs.path().to_owned(),
             ));
@@ -493,14 +481,8 @@ impl AdmittedArtifacts {
     /// The guest init answers the VM checkpoint hook (#3046 R4): only a boot
     /// of such a guest is checkpointed, and its checkpoints restored.
     pub(crate) fn require_guest_checkpoint_abi(&self) -> Result<(), ArtifactError> {
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI_MARKER;
-        if init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-            != 1
-        {
+        let caps = cached_initramfs_capabilities(&self.initramfs)?;
+        if !caps.guest_checkpoint {
             return Err(ArtifactError::GuestCheckpointUnsupported(
                 self.initramfs.path().to_owned(),
             ));
@@ -513,30 +495,15 @@ impl AdmittedArtifacts {
     /// than once is not an init this cw understands.
     #[cfg(target_os = "macos")]
     pub(crate) fn guest_checkpoint_thaw_clock(&self) -> Result<bool, ArtifactError> {
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::GUEST_CHECKPOINT_THAW_CLOCK_MARKER;
-        match init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-        {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(ArtifactError::GuestCheckpointUnsupported(
-                self.initramfs.path().to_owned(),
-            )),
-        }
+        let caps = cached_initramfs_capabilities(&self.initramfs)?;
+        caps.guest_checkpoint_thaw_clock.map_err(|()| {
+            ArtifactError::GuestCheckpointUnsupported(self.initramfs.path().to_owned())
+        })
     }
 
     pub(crate) fn require_live_cw_runtime_publisher(&self) -> Result<(), ArtifactError> {
-        let init = read_canonical_initramfs_entry(&self.initramfs, b"init")?;
-        let marker = codewire_vmm_guest_probe::cw_runtime_live::LIVE_RUNTIME_CAPABILITY_MARKER;
-        if init
-            .windows(marker.len())
-            .filter(|bytes| *bytes == marker)
-            .count()
-            != 1
-        {
+        let caps = cached_initramfs_capabilities(&self.initramfs)?;
+        if !caps.live_cw_runtime_publisher {
             return Err(ArtifactError::GuestLiveRuntimeUnsupported(
                 self.initramfs.path().to_owned(),
             ));
@@ -1108,6 +1075,146 @@ pub(crate) fn validate_parameter_path(path: &Path) -> Result<(), ArtifactError> 
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct InitramfsCapabilities {
+    guest_seed_abi_verified: bool,
+    declared_guest_abi: Option<String>,
+    vm_only: bool,
+    workspace_root_share: bool,
+    guest_checkpoint: bool,
+    #[cfg(target_os = "macos")]
+    guest_checkpoint_thaw_clock: Result<bool, ()>,
+    live_cw_runtime_publisher: bool,
+    image_disk: bool,
+}
+
+impl InitramfsCapabilities {
+    fn from_init_bytes(init: &[u8]) -> Self {
+        let has_single_marker = |marker: &[u8]| {
+            init.windows(marker.len())
+                .filter(|bytes| *bytes == marker)
+                .count()
+                == 1
+        };
+        #[cfg(target_os = "macos")]
+        let guest_checkpoint_thaw_clock = {
+            let marker = codewire_vmm_guest_probe::GUEST_CHECKPOINT_THAW_CLOCK_MARKER;
+            match init
+                .windows(marker.len())
+                .filter(|bytes| *bytes == marker)
+                .count()
+            {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(()),
+            }
+        };
+        let image_disk_marker = b"codewire-local-image-disk-v1\0";
+        Self {
+            guest_seed_abi_verified: init_matches_current_guest_seed_abi(init),
+            declared_guest_abi: parse_declared_guest_abi(init),
+            vm_only: has_single_marker(codewire_vmm_guest_probe::VM_ONLY_CAPABILITY_MARKER),
+            workspace_root_share: has_single_marker(
+                codewire_vmm_guest_probe::WORKSPACE_ROOT_SHARE_CAPABILITY_MARKER,
+            ),
+            guest_checkpoint: has_single_marker(
+                codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI_MARKER,
+            ),
+            #[cfg(target_os = "macos")]
+            guest_checkpoint_thaw_clock,
+            live_cw_runtime_publisher: has_single_marker(
+                codewire_vmm_guest_probe::cw_runtime_live::LIVE_RUNTIME_CAPABILITY_MARKER,
+            ),
+            image_disk: init
+                .windows(image_disk_marker.len())
+                .any(|bytes| bytes == image_disk_marker),
+        }
+    }
+}
+
+type InitramfsCapsKey = (
+    PathBuf,
+    u64,
+    u64,
+    u32,
+    u32,
+    u64,
+    (i64, i64),
+    (i64, i64),
+    u64,
+    String,
+);
+
+fn initramfs_caps_key(artifact: &AdmittedArtifact) -> InitramfsCapsKey {
+    (
+        artifact.path.clone(),
+        artifact.identity.device,
+        artifact.identity.inode,
+        artifact.identity.uid,
+        artifact.identity.mode,
+        artifact.identity.links,
+        artifact.ctime,
+        artifact.mtime,
+        artifact.size,
+        artifact.sha256.clone(),
+    )
+}
+
+fn initramfs_caps_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<InitramfsCapsKey, InitramfsCapabilities>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<InitramfsCapsKey, InitramfsCapabilities>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_initramfs_capabilities(artifact: &AdmittedArtifact, caps: InitramfsCapabilities) {
+    let mut guard = initramfs_caps_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(initramfs_caps_key(artifact), caps);
+}
+
+fn cached_initramfs_capabilities(
+    initramfs: &AdmittedArtifact,
+) -> Result<InitramfsCapabilities, ArtifactError> {
+    initramfs.revalidate()?;
+    let key = initramfs_caps_key(initramfs);
+    if let Some(caps) = initramfs_caps_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(caps);
+    }
+    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
+    let caps = InitramfsCapabilities::from_init_bytes(&init);
+    record_initramfs_capabilities(initramfs, caps.clone());
+    Ok(caps)
+}
+
+fn parse_declared_guest_abi(init: &[u8]) -> Option<String> {
+    let prefix = b"\0CWGUESTABI\0";
+    let mut markers = init
+        .windows(prefix.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == prefix)
+        .map(|(at, _)| at + prefix.len());
+    let (Some(start), None) = (markers.next(), markers.next()) else {
+        return None;
+    };
+    let declared = init[start..]
+        .split(|byte| *byte == 0)
+        .next()
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= 128)
+        .filter(|bytes| bytes.iter().all(|byte| byte.is_ascii_graphic()))?;
+    String::from_utf8(declared.to_vec()).ok()
+}
+
 /// What an initramfs's guest init declares in its one ABI marker, such as
 /// `seed=13;cw_catalog=1;net=2`. An init without exactly one marker, or with
 /// one that is not printable ASCII, is unsupported.
@@ -1118,8 +1225,8 @@ pub(crate) fn require_initramfs_guest_seed_abi(
         initramfs.revalidate()?;
         return Ok(());
     }
-    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
-    if !init_matches_current_guest_seed_abi(&init) {
+    let caps = cached_initramfs_capabilities(initramfs)?;
+    if !caps.guest_seed_abi_verified {
         return Err(ArtifactError::GuestSeedProtocolUnsupported(
             initramfs.path().to_owned(),
         ));
@@ -1128,24 +1235,9 @@ pub(crate) fn require_initramfs_guest_seed_abi(
 }
 
 pub(crate) fn declared_guest_abi(initramfs: &AdmittedArtifact) -> Result<String, ArtifactError> {
-    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
-    let unsupported = || ArtifactError::GuestSeedProtocolUnsupported(initramfs.path().to_owned());
-    let prefix = b"\0CWGUESTABI\0";
-    let mut markers = init
-        .windows(prefix.len())
-        .enumerate()
-        .filter(|(_, bytes)| *bytes == prefix)
-        .map(|(at, _)| at + prefix.len());
-    let (Some(start), None) = (markers.next(), markers.next()) else {
-        return Err(unsupported());
-    };
-    let declared = init[start..]
-        .split(|byte| *byte == 0)
-        .next()
-        .filter(|bytes| !bytes.is_empty() && bytes.len() <= 128)
-        .filter(|bytes| bytes.iter().all(|byte| byte.is_ascii_graphic()))
-        .ok_or_else(unsupported)?;
-    String::from_utf8(declared.to_vec()).map_err(|_| unsupported())
+    let caps = cached_initramfs_capabilities(initramfs)?;
+    caps.declared_guest_abi
+        .ok_or_else(|| ArtifactError::GuestSeedProtocolUnsupported(initramfs.path().to_owned()))
 }
 
 /// What the installed guest init declares: [`GUEST_RUNTIME_ABI_MARKER`]'s
@@ -1166,9 +1258,7 @@ pub(crate) fn current_guest_abi() -> &'static str {
 pub(crate) fn initramfs_supports_image_disk(
     initramfs: &AdmittedArtifact,
 ) -> Result<bool, ArtifactError> {
-    let init = read_canonical_initramfs_entry(initramfs, b"init")?;
-    let marker = b"codewire-local-image-disk-v1\0";
-    Ok(init.windows(marker.len()).any(|bytes| bytes == marker))
+    Ok(cached_initramfs_capabilities(initramfs)?.image_disk)
 }
 
 /// One stored data file, admitted alone: no executable is probed.
@@ -1178,7 +1268,39 @@ pub(crate) fn admit_data_file(
     root: &PrivateRoot,
     spec: &ArtifactSpec,
 ) -> Result<AdmittedArtifact, ArtifactError> {
-    admit_one(root, spec, false)
+    type CacheKey = (PathBuf, PathBuf, u64, String);
+    type CacheMap = std::collections::HashMap<CacheKey, AdmittedArtifact>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheMap>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (
+        root.path().to_owned(),
+        spec.path.clone(),
+        spec.size,
+        spec.sha256.clone(),
+    );
+    let cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(admitted) = cached {
+        if admitted.revalidate().is_ok() {
+            return Ok(admitted);
+        }
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+    let admitted = admit_one(root, spec, false)?;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(key, admitted.clone());
+    Ok(admitted)
 }
 
 fn admit_one(
@@ -1409,14 +1531,14 @@ fn admit_initramfs(
     if bytes.len() as u64 != spec.size || format!("{:x}", Sha256::digest(&bytes)) != spec.sha256 {
         return Err(ArtifactError::DigestMismatch(path));
     }
-    let guest_seed_abi_verified = validate_initramfs_bytes(&bytes, &path, architecture)?;
+    let capabilities = validate_initramfs_bytes(&bytes, &path, architecture)?;
     let metadata = opened.file().metadata().map_err(|source| {
         ArtifactError::ConfinedPath(PathError::Io {
             path: path.clone(),
             source,
         })
     })?;
-    Ok(AdmittedArtifact {
+    let admitted = AdmittedArtifact {
         root: root.path().to_owned(),
         relative_path: spec.path.clone(),
         path,
@@ -1426,8 +1548,10 @@ fn admit_initramfs(
         size: spec.size,
         sha256: spec.sha256.clone(),
         executable: false,
-        guest_seed_abi_verified,
-    })
+        guest_seed_abi_verified: capabilities.guest_seed_abi_verified,
+    };
+    record_initramfs_capabilities(&admitted, capabilities);
+    Ok(admitted)
 }
 
 #[cfg(test)]
@@ -1459,14 +1583,14 @@ fn validate_initramfs(
             path: path.to_owned(),
             source,
         })?;
-    validate_initramfs_bytes(&bytes, path, architecture)
+    validate_initramfs_bytes(&bytes, path, architecture).map(|caps| caps.guest_seed_abi_verified)
 }
 
 fn validate_initramfs_bytes(
     bytes: &[u8],
     path: &Path,
     architecture: ArtifactArchitecture,
-) -> Result<bool, ArtifactError> {
+) -> Result<InitramfsCapabilities, ArtifactError> {
     let Some(init) = find_newc_entry(bytes, b"init") else {
         return Err(ArtifactError::InvalidInitramfs(path.to_owned()));
     };
@@ -1502,7 +1626,7 @@ fn validate_initramfs_bytes(
     if !product_canonical {
         return Err(ArtifactError::InvalidInitramfs(path.to_owned()));
     }
-    Ok(init_matches_current_guest_seed_abi(init))
+    Ok(InitramfsCapabilities::from_init_bytes(init))
 }
 
 fn read_canonical_initramfs_entry(

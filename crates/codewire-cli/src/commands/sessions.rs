@@ -104,6 +104,8 @@ enum EnvironmentSessionTarget {
         target: config::CurrentTargetConfig,
         environment_id: String,
         working_dir: String,
+        /// Whether the lookup observed it stopped with a hibernate image (#5529).
+        hibernated: bool,
     },
     Platform {
         target: config::CurrentTargetConfig,
@@ -569,29 +571,22 @@ async fn wake_hibernated_session_target(
             super::environment::wake_hibernated_if_needed(&client, org_id, environment_id).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        EnvironmentSessionTarget::NativeLocal { environment_id, .. } => {
+        EnvironmentSessionTarget::NativeLocal {
+            target,
+            environment_id,
+            hibernated,
+            ..
+        } => {
+            if !hibernated {
+                return Ok(());
+            }
             let Ok(mut client) = super::native::native_client().await else {
                 return Ok(());
             };
-            let Ok(environments) = client.list().await else {
-                return Ok(());
-            };
-            let Some(environment) = environments
-                .into_iter()
-                .find(|env| env.id == *environment_id)
-            else {
-                return Ok(());
-            };
-            if environment.state
-                != codewire_local_vmm::control::v1::EnvironmentState::Stopped as i32
-                || environment.hibernated_at_unix_ms == 0
-            {
-                return Ok(());
-            }
-            let safe_name = crate::commands::progress::terminal_text(&environment.name);
+            let safe_name = crate::commands::progress::terminal_text(&target.name);
             eprintln!("Restoring hibernated VM {safe_name}...");
             let reply = client
-                .resume(&environment.name, &environment.id)
+                .resume(&target.name, environment_id)
                 .await
                 .map_err(super::native::native_status)?;
             if let Some(reason) = reply
@@ -3667,6 +3662,7 @@ mod run_output_tests {
             },
             environment_id: format!("{name}-id"),
             working_dir: "/workspace".into(),
+            hibernated: false,
         }
     }
 
