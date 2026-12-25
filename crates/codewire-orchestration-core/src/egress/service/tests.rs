@@ -3332,3 +3332,184 @@ async fn inline_non_intercepting_metal_v2_skips_ensure_interception_ca_while_cre
     k8s_facts.spec_json = json!({ "inlineInterception": false });
     assert!(svc.intercepts(Some(&k8s_facts), None).unwrap());
 }
+
+#[tokio::test]
+async fn admit_and_watch_admit_pending_metal_v2_precommitted_inline_binding_on_attempt_1() {
+    struct StaticMetalBinding {
+        binding: Option<LiveBinding>,
+        live_binding_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BindingStore for StaticMetalBinding {
+        async fn live_binding(
+            &self,
+            pod_uid: &str,
+            namespace: &str,
+            pod_name: &str,
+        ) -> Result<Option<LiveBinding>, BindingStoreUnavailable> {
+            self.live_binding_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.binding.clone().filter(|b| {
+                b.pod_uid == pod_uid && b.namespace == namespace && b.pod_name == pod_name
+            }))
+        }
+
+        async fn record_trust(
+            &self,
+            _pod_uid: &str,
+            ca_given: bool,
+        ) -> Result<bool, BindingStoreUnavailable> {
+            Ok(ca_given)
+        }
+
+        async fn record_front_door_hosts(
+            &self,
+            _pod_uid: &str,
+            _report: &crate::egress::front_door_hosts::FrontDoorReport,
+        ) -> Result<(), BindingStoreUnavailable> {
+            Ok(())
+        }
+
+        async fn first_bind_secrets(
+            &self,
+            _binding: &LiveBinding,
+        ) -> Result<Vec<codewire_access::FirstBindSecret>, BindingStoreUnavailable> {
+            Ok(Vec::new())
+        }
+    }
+
+    let metal_ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+    let make_cluster = || {
+        Cluster::healthy().with(|cluster| {
+            cluster.reviews.insert(
+                EGRESS_TOKEN_AUDIENCE,
+                review(
+                    metal_ns,
+                    SANDBOX_SERVICE_ACCOUNT,
+                    EGRESS_TOKEN_AUDIENCE,
+                    GUEST,
+                    GUEST_UID,
+                ),
+            );
+            let old_path = format!("/api/v1/namespaces/{SANDBOXES}/pods/{GUEST}");
+            let new_path = format!("/api/v1/namespaces/{metal_ns}/pods/{GUEST}");
+            let mut pod = cluster.pods.get_mut().unwrap().remove(&old_path).unwrap();
+            pod.metadata.namespace = Some(metal_ns.to_owned());
+            pod.metadata.owner_references = None;
+            let labels = pod.metadata.labels.get_or_insert_with(Default::default);
+            labels.insert(
+                crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
+                metal_ns.to_owned(),
+            );
+            labels.insert(
+                crate::sandbox::LABEL_ENV_ID.to_owned(),
+                BOUND_ENVIRONMENT.to_owned(),
+            );
+            labels.insert(
+                crate::sandbox::LABEL_ORG_ID.to_owned(),
+                "org-metal".to_owned(),
+            );
+            pod.spec.as_mut().unwrap().runtime_class_name = Some(metal_ns.to_owned());
+            pod.status.as_mut().unwrap().phase = Some("Pending".to_owned());
+            cluster.pods.get_mut().unwrap().insert(new_path, pod);
+        })
+    };
+
+    let mut precommitted = decided(Some(true));
+    precommitted.namespace = metal_ns.to_owned();
+    precommitted.pod_name = GUEST.to_owned();
+    precommitted.pod_uid = GUEST_UID.to_owned();
+    precommitted.claim_uid = GUEST_UID.to_owned();
+    precommitted.sandbox_uid = GUEST_UID.to_owned();
+    precommitted.has_access_profile_binding = false;
+    precommitted.has_network_policy_assignment = false;
+
+    // 1. Pre-committed inline binding admits the Pending metal-v2 VM on Attempt #1,
+    //    queries `live_binding` only once, and mints the interception CA.
+    let cluster = make_cluster();
+    let bindings = Arc::new(StaticMetalBinding {
+        binding: Some(precommitted),
+        live_binding_calls: AtomicUsize::new(0),
+    });
+    let cas = Arc::new(Cas {
+        certificate: Some(b"synthetic-ca-der".to_vec()),
+        asked: Default::default(),
+    });
+    let mut svc = state(&cluster, bindings.clone(), None);
+    svc.sandbox_namespace = metal_ns.to_owned();
+    svc.interception = true;
+    svc.interception_cas =
+        Some(Arc::clone(&cas)
+            as Arc<
+                dyn crate::egress::interception_ca::InterceptionCaSource,
+            >);
+    let svc = Arc::new(svc);
+    let router = codewire_server_core::connect::connect_router(egress_router(Arc::clone(&svc)));
+
+    let (status, body) = call_app(
+        router,
+        "Admit",
+        json!({
+            "guestToken": token(),
+            "peerIp": GUEST_IP,
+            "frontDoorHosts": [{"host": "api.anthropic.com", "port": 443, "suffix": false}],
+            "boundRoutes": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        bindings.live_binding_calls.load(Ordering::SeqCst),
+        1,
+        "Admit must reuse the preloaded live_binding without a duplicate store query"
+    );
+    assert_eq!(cas.asked.load(Ordering::SeqCst), 1);
+
+    // `guest_on_node_for_stream` (used by WatchAssignment / Record / Leave) also admits
+    // while the VM is still Pending with its pre-committed binding.
+    let guest = GuestPod {
+        namespace: metal_ns.to_owned(),
+        name: GUEST.to_owned(),
+        uid: GUEST_UID.to_owned(),
+    };
+    let resolved = svc
+        .guest_on_node_for_stream(&guest, NODE, false)
+        .await
+        .expect("WatchAssignment guest check must admit pre-committed Pending metal-v2 VM");
+    assert_eq!(resolved.namespace, metal_ns);
+
+    // 2. Without a live binding (stopped/suspended/deleting/rolled-back), Admit fails closed
+    //    with 403 PermissionDenied (NotARunningWorkspace) and never calls EnsureInterceptionCa.
+    let cluster_unbound = make_cluster();
+    let unbound_bindings = Arc::new(StaticMetalBinding {
+        binding: None,
+        live_binding_calls: AtomicUsize::new(0),
+    });
+    let cas_unbound = Arc::new(Cas {
+        certificate: Some(b"synthetic-ca-der".to_vec()),
+        asked: Default::default(),
+    });
+    let mut svc_unbound = state(&cluster_unbound, unbound_bindings, None);
+    svc_unbound.sandbox_namespace = metal_ns.to_owned();
+    svc_unbound.interception = true;
+    svc_unbound.interception_cas =
+        Some(Arc::clone(&cas_unbound)
+            as Arc<
+                dyn crate::egress::interception_ca::InterceptionCaSource,
+            >);
+    let router_unbound =
+        codewire_server_core::connect::connect_router(egress_router(Arc::new(svc_unbound)));
+    let (status_unbound, body_unbound) = call_app(
+        router_unbound,
+        "Admit",
+        json!({
+            "guestToken": token(),
+            "peerIp": GUEST_IP,
+            "frontDoorHosts": [{"host": "api.anthropic.com", "port": 443, "suffix": false}],
+            "boundRoutes": true,
+        }),
+    )
+    .await;
+    assert_eq!(status_unbound, StatusCode::FORBIDDEN, "{body_unbound}");
+    assert_eq!(cas_unbound.asked.load(Ordering::SeqCst), 0);
+}

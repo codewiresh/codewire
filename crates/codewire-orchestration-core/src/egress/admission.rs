@@ -28,6 +28,7 @@ use crate::sandbox::{
     DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION, LABEL_ORG_ID, LABEL_TYPE,
 };
 use crate::workspace_binding::authorize::peer_is_pod;
+use crate::workspace_binding::store::LiveBinding;
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_CODEWIRE: &str = "codewire";
@@ -143,6 +144,70 @@ pub fn guest_on_node_for_stream(
     sandbox_namespace: &str,
     allow_oci_cache_build: bool,
 ) -> Result<(), GuestRefusal> {
+    guest_on_node_for_stream_with_binding(
+        identity,
+        guest,
+        caller_node,
+        sandbox_namespace,
+        allow_oci_cache_build,
+        None,
+    )
+}
+
+/// Whether `guest` is a `metal-v2` VM still in `VmPhase::Creating`
+/// (`phase == "Pending"`) without a hibernate `restoreGeneration`, for a
+/// non-image-pull workload stream whose admission may be satisfied by a live
+/// pre-committed inline workspace binding (#8109).
+pub(crate) fn is_pending_metal_v2_workload(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    allow_oci_cache_build: bool,
+) -> bool {
+    !allow_oci_cache_build
+        && identity.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && label(guest, crate::sandbox::RUNTIME_PROFILE_LABEL)
+            == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        && guest.name.as_deref() == Some(identity.pod_name)
+        && guest.namespace.as_deref() == Some(identity.namespace)
+        && guest.uid.as_deref() == Some(identity.pod_uid)
+        && !guest.terminating
+        && guest.phase.as_deref() == Some("Pending")
+        && guest
+            .spec_json
+            .get("restoreGeneration")
+            .and_then(serde_json::Value::as_u64)
+            .is_none()
+}
+
+/// Whether `binding` proves a pre-committed inline-bound `metal-v2` workspace
+/// for the attested `guest` VM while `cw-metal-worker` is still finishing
+/// `VmPhase::Creating` -> `VmPhase::Running` (#8109).
+fn matches_precommitted_metal_v2_inline_binding(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    binding: &LiveBinding,
+) -> bool {
+    binding.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && binding.pod_name == identity.pod_name
+        && binding.pod_uid == identity.pod_uid
+        && binding.interception.is_some()
+        && label(guest, LABEL_ENV_ID)
+            .is_some_and(|env_id| !env_id.is_empty() && env_id == binding.environment_id)
+}
+
+/// Binding-aware [`guest_on_node_for_stream`]: additionally admits a `metal-v2`
+/// VM still in `VmPhase::Creating` (`phase == "Pending"`) for a workload stream
+/// when orchestration already holds a live pre-committed workspace binding
+/// matching its attested `(namespace, pod_name, pod_uid, environment_id)` with
+/// a decided interception mode (#8109).
+pub fn guest_on_node_for_stream_with_binding(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    sandbox_namespace: &str,
+    allow_oci_cache_build: bool,
+    precommitted_binding: Option<&LiveBinding>,
+) -> Result<(), GuestRefusal> {
     let is_metal_v2 = identity.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
         && label(guest, crate::sandbox::RUNTIME_PROFILE_LABEL)
             == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2);
@@ -161,12 +226,17 @@ pub fn guest_on_node_for_stream(
     let allowed_type = label(guest, LABEL_TYPE) == Some("workspace")
         || (allow_oci_cache_build && label(guest, LABEL_TYPE) == Some(OCI_CACHE_BUILD_TYPE));
     // A `metal-v2` VM stays in `VmPhase::Creating` (`phase == "Pending"`) in
-    // two narrow cases:
+    // three narrow cases:
     // 1. Phase 1 OCI pull (admitted strictly for `image_pull` streams whose
     //    attested facts pass `admit_image_pull`).
     // 2. Hibernate restore (admitted strictly for workload streams when the
     //    worker attests a non-null `restoreGeneration` while awaiting
     //    `rebind-ok` before transitioning to `VmPhase::Running`, #8109).
+    // 3. Pre-committed inline-bound warm claim (admitted strictly for workload
+    //    streams when Postgres already holds a live, non-released binding for
+    //    the exact attested `(metal-v2, pod_name, pod_uid, environment_id)`
+    //    with a decided interception mode while `cw-metal-worker` finishes
+    //    transitioning `VmPhase::Creating` -> `Running`, #8109).
     let is_metal_v2_pending = is_metal_v2 && guest.phase.as_deref() == Some("Pending");
     let is_metal_v2_hibernate_restore = !allow_oci_cache_build
         && is_metal_v2_pending
@@ -175,9 +245,15 @@ pub fn guest_on_node_for_stream(
             .get("restoreGeneration")
             .and_then(serde_json::Value::as_u64)
             .is_some();
+    let is_metal_v2_precommitted_inline = !allow_oci_cache_build
+        && is_metal_v2_pending
+        && precommitted_binding.is_some_and(|binding| {
+            matches_precommitted_metal_v2_inline_binding(identity, guest, binding)
+        });
     let live_for_stream = is_live_egress_pod(guest)
         || (allow_oci_cache_build && is_metal_v2_pending && admit_image_pull(guest).is_ok())
-        || is_metal_v2_hibernate_restore;
+        || is_metal_v2_hibernate_restore
+        || is_metal_v2_precommitted_inline;
     if guest.service_account.as_deref() != Some(SANDBOX_SERVICE_ACCOUNT)
         || !allowed_type
         || !live_for_stream
@@ -214,12 +290,35 @@ pub fn admit_guest_for_stream(
     sandbox_namespace: &str,
     allow_oci_cache_build: bool,
 ) -> Result<(), GuestRefusal> {
-    guest_on_node_for_stream(
+    admit_guest_for_stream_with_binding(
+        identity,
+        guest,
+        caller_node,
+        peer,
+        sandbox_namespace,
+        allow_oci_cache_build,
+        None,
+    )
+}
+
+/// Binding-aware [`admit_guest_for_stream`]; see
+/// [`guest_on_node_for_stream_with_binding`].
+pub fn admit_guest_for_stream_with_binding(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    peer: IpAddr,
+    sandbox_namespace: &str,
+    allow_oci_cache_build: bool,
+    precommitted_binding: Option<&LiveBinding>,
+) -> Result<(), GuestRefusal> {
+    guest_on_node_for_stream_with_binding(
         identity,
         guest,
         caller_node,
         sandbox_namespace,
         allow_oci_cache_build,
+        precommitted_binding,
     )?;
     if !peer_is_pod(guest, peer) {
         return Err(GuestRefusal::PeerIsNotThePod);

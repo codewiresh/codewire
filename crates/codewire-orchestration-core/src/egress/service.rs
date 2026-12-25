@@ -411,12 +411,22 @@ impl EgressServiceState {
         } else {
             guest.clone()
         };
-        admission::guest_on_node_for_stream(
+        let preloaded_binding = if admission::is_pending_metal_v2_workload(
+            resolved.reviewed(),
+            &facts,
+            allow_oci_cache_build,
+        ) {
+            self.live_binding(&resolved).await?
+        } else {
+            None
+        };
+        admission::guest_on_node_for_stream_with_binding(
             resolved.reviewed(),
             &facts,
             node,
             &self.sandbox_namespace,
             allow_oci_cache_build,
+            preloaded_binding.as_ref(),
         )
         .map_err(|refusal| {
             self.attestation
@@ -1256,13 +1266,23 @@ impl EgressService for EgressConnectService {
                 .await
                 .map_err(|error| unavailable("read the guest Pod", error))?
                 .ok_or_else(denied)?;
-            admission::admit_guest_for_stream(
+            let preloaded_binding = if admission::is_pending_metal_v2_workload(
+                guest.reviewed(),
+                &facts,
+                request.image_pull,
+            ) {
+                Some(self.state.live_binding(&guest).await?)
+            } else {
+                None
+            };
+            admission::admit_guest_for_stream_with_binding(
                 guest.reviewed(),
                 &facts,
                 &node,
                 peer,
                 &self.state.sandbox_namespace,
                 request.image_pull,
+                preloaded_binding.as_ref().and_then(Option::as_ref),
             )
             .map_err(|refusal| {
                 self.state
@@ -1292,17 +1312,34 @@ impl EgressService for EgressConnectService {
                     ..Default::default()
                 });
             }
-            let (reported, binding) = tokio::try_join!(
-                self.state.record_front_door_report(
-                    &guest,
-                    request
-                        .front_door_hosts
-                        .iter()
-                        .map(|binding| (binding.host, binding.port, binding.suffix)),
-                    request.bound_routes,
+            let (reported, binding) = match preloaded_binding {
+                Some(binding) => (
+                    self.state
+                        .record_front_door_report(
+                            &guest,
+                            request
+                                .front_door_hosts
+                                .iter()
+                                .map(|binding| (binding.host, binding.port, binding.suffix)),
+                            request.bound_routes,
+                        )
+                        .await?,
+                    binding,
                 ),
-                self.state.live_binding(&guest),
-            )?;
+                None => {
+                    tokio::try_join!(
+                        self.state.record_front_door_report(
+                            &guest,
+                            request
+                                .front_door_hosts
+                                .iter()
+                                .map(|binding| (binding.host, binding.port, binding.suffix)),
+                            request.bound_routes,
+                        ),
+                        self.state.live_binding(&guest),
+                    )?
+                }
+            };
             if binding.is_none() && is_vm_restore_pod(&facts) {
                 // A restoring Pod either inherits its environment's hibernated
                 // CA (#7009) or mints a fresh per-Pod CA for a live-snapshot

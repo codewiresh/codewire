@@ -623,3 +623,247 @@ fn pending_metal_v2_oci_pull_vm_admitted_only_for_image_pull_streams() {
         Err(GuestRefusal::NotARunningWorkspace)
     );
 }
+
+#[test]
+fn pending_metal_v2_precommitted_inline_binding_admits_only_matching_live_workspace() {
+    let mut vm = image_pull_guest();
+    vm.namespace = Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned());
+    vm.phase = Some("Pending".to_owned());
+    vm.controllers.clear();
+    vm.annotations.clear();
+    vm.containers.clear();
+    vm.labels.clear();
+    vm.has_spec = true;
+    vm.labels.insert(
+        crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+    );
+    vm.labels
+        .insert(LABEL_TYPE.to_owned(), "workspace".to_owned());
+    vm.labels
+        .insert(EGRESS_MODE_LABEL.to_owned(), EGRESS_MODE_BROKER.to_owned());
+    vm.labels
+        .insert(LABEL_ENV_ID.to_owned(), "env-metal-inline".to_owned());
+    vm.labels
+        .insert(LABEL_ORG_ID.to_owned(), "org-metal".to_owned());
+    vm.spec_json = serde_json::json!({
+        "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "imageSource": "image-disk",
+    });
+
+    let pod_name = vm.name.as_deref().unwrap().to_owned();
+    let pod_uid = vm.uid.as_deref().unwrap().to_owned();
+    let node = vm.node_name.as_deref().unwrap().to_owned();
+    let identity = Reviewed {
+        namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        pod_name: &pod_name,
+        pod_uid: &pod_uid,
+    };
+
+    let binding = LiveBinding {
+        environment_id: "env-metal-inline".to_owned(),
+        pod_uid: pod_uid.clone(),
+        namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+        pod_name: pod_name.clone(),
+        claim_uid: pod_uid.clone(),
+        sandbox_uid: pod_uid.clone(),
+        operation_generation: 1,
+        projection_selection_sha256: Some("sha-1".to_owned()),
+        managed_credential_clients: String::new(),
+        credential_scope: crate::environment_auth::WorkspaceCredentialScope::Pod,
+        environment_generation: 1,
+        isolation_tier: "standard".to_owned(),
+        working_directory: String::new(),
+        defaults: None,
+        interception: Some(true),
+        bound_hosts: Vec::new(),
+        has_access_profile_binding: true,
+        has_network_policy_assignment: false,
+        has_lockdown_refusal: false,
+    };
+
+    // Attempt #1 pre-committed inline binding (interception = Some(true) or Some(false))
+    // admits the Creating/Pending metal-v2 VM for workload streams.
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&binding),
+        ),
+        Ok(())
+    );
+    let mut non_intercepting = binding.clone();
+    non_intercepting.interception = Some(false);
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&non_intercepting),
+        ),
+        Ok(())
+    );
+
+    // Without a live binding (unbound, stopped, suspended, deleting, or rolled-back TX1),
+    // the Creating/Pending VM is still refused with NotARunningWorkspace.
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            None,
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Undecided binding (`interception = None`) is still refused.
+    let mut undecided = binding.clone();
+    undecided.interception = None;
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&undecided),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Mismatched environment_id, pod_uid, pod_name, or namespace fails closed.
+    let mut wrong_env = binding.clone();
+    wrong_env.environment_id = "env-other".to_owned();
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&wrong_env),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+    let mut wrong_uid = binding.clone();
+    wrong_uid.pod_uid = "other-uid".to_owned();
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&wrong_uid),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+    let mut wrong_name = binding.clone();
+    wrong_name.pod_name = "other-pod".to_owned();
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&wrong_name),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+    let mut wrong_ns = binding.clone();
+    wrong_ns.namespace = "dev-sandboxes".to_owned();
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&wrong_ns),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Stopped / Fenced (`phase == "Succeeded"`) and Terminating VMs still fail closed
+    // even when a binding is passed.
+    let mut stopped = vm.clone();
+    stopped.phase = Some("Succeeded".to_owned());
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &stopped,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&binding),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+    let mut terminating = vm.clone();
+    terminating.terminating = true;
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &terminating,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            false,
+            Some(&binding),
+        ),
+        Err(GuestRefusal::PodTerminating)
+    );
+
+    // Image-pull streams cannot bypass `admit_image_pull` via a pre-committed binding.
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            identity,
+            &vm,
+            &node,
+            peer(),
+            "dev-sandboxes",
+            true,
+            Some(&binding),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+
+    // Pending Kubernetes standard Pod is never admitted via the metal-v2 fast path.
+    let mut k8s_pod = guest();
+    k8s_pod.phase = Some("Pending".to_owned());
+    let k8s_binding = LiveBinding {
+        namespace: SANDBOXES.to_owned(),
+        pod_name: k8s_pod.name.clone().unwrap(),
+        pod_uid: k8s_pod.uid.clone().unwrap(),
+        ..binding.clone()
+    };
+    assert_eq!(
+        admit_guest_for_stream_with_binding(
+            guest_identity(),
+            &k8s_pod,
+            NODE,
+            peer(),
+            SANDBOXES,
+            false,
+            Some(&k8s_binding),
+        ),
+        Err(GuestRefusal::NotARunningWorkspace)
+    );
+}

@@ -1408,3 +1408,198 @@ async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Re
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_precommitted_metal_inline_tx1_egress_admission_and_fail_closed_states() -> Result<()> {
+    use codewire_orchestration_core::egress::admission::{
+        EGRESS_MODE_BROKER, EGRESS_MODE_LABEL, GuestRefusal, Reviewed,
+        admit_guest_for_stream_with_binding,
+    };
+    use codewire_orchestration_core::workspace_binding::store::{BindingStore, PgBindingStore};
+
+    const ENV_ADMIT: &str = "550e8400-e29b-41d4-a716-446655440104";
+    const POD_ADMIT: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb05";
+    const VM_NAME: &str = "sandbox-pre-admit";
+    const NODE_NAME: &str = "metal-node-0";
+    const VM_IP: &str = "100.96.0.44";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let authority = seed_pending_metal_inline_env(&db, ENV_ADMIT).await?;
+        let (_row, _clients) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_ADMIT,
+            VM_NAME,
+            POD_ADMIT,
+            true,
+            None,
+            std::time::Instant::now(),
+        )
+        .await?;
+
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(
+            crate::sandbox::RUNTIME_PROFILE_LABEL.to_owned(),
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+        );
+        labels.insert(crate::sandbox::LABEL_TYPE.to_owned(), "workspace".to_owned());
+        labels.insert(EGRESS_MODE_LABEL.to_owned(), EGRESS_MODE_BROKER.to_owned());
+        labels.insert(crate::sandbox::LABEL_ENV_ID.to_owned(), ENV_ADMIT.to_owned());
+        labels.insert(
+            crate::sandbox::LABEL_ORG_ID.to_owned(),
+            "metal-inline-host-key-org".to_owned(),
+        );
+        let facts = codewire_orchestration_core::runtime::MemberFacts {
+            name: Some(VM_NAME.to_owned()),
+            namespace: Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned()),
+            uid: Some(POD_ADMIT.to_owned()),
+            terminating: false,
+            service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
+            controllers: Vec::new(),
+            labels,
+            annotations: std::collections::BTreeMap::new(),
+            has_spec: true,
+            volumes: Vec::new(),
+            containers: Vec::new(),
+            init_containers: Vec::new(),
+            image_ids: Vec::new(),
+            ip: VM_IP.to_owned(),
+            ips: vec![VM_IP.to_owned()],
+            phase: Some("Pending".to_owned()),
+            node_name: Some(NODE_NAME.to_owned()),
+            spec_json: serde_json::json!({
+                "runtimeClassName": crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+                "imageSource": "image-disk",
+            }),
+        };
+        let identity = Reviewed {
+            namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            pod_name: VM_NAME,
+            pod_uid: POD_ADMIT,
+        };
+        let peer: std::net::IpAddr = VM_IP.parse()?;
+        let store = PgBindingStore::from_pool(db.pool.clone());
+
+        // 1. Pre-committed TX1 in `creating` + `desired_state = 'started'` is admitted on Attempt #1.
+        let live = store
+            .live_binding(
+                POD_ADMIT,
+                crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+                VM_NAME,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("live_binding store unavailable"))?;
+        ensure!(
+            live.is_some(),
+            "pre-committed TX1 must be visible to PgBindingStore::live_binding"
+        );
+        ensure!(
+            admit_guest_for_stream_with_binding(
+                identity,
+                &facts,
+                NODE_NAME,
+                peer,
+                "dev-sandboxes",
+                false,
+                live.as_ref(),
+            )
+            .is_ok(),
+            "Pending metal-v2 VM with pre-committed TX1 must be admitted on Attempt #1"
+        );
+
+        // 2. Stopped, stopping, destroying, errored, desired_state='stopped', and deleting
+        //    workspaces all return None from live_binding and fail closed with NotARunningWorkspace.
+        for (state, desired_state, deleting) in [
+            ("stopped", "stopped", false),
+            ("stopping", "stopped", false),
+            ("destroying", "destroyed", false),
+            ("error", "started", false),
+            ("creating", "stopped", false),
+            ("creating", "started", true),
+        ] {
+            sqlx::query(
+                "UPDATE environments \
+                    SET state = $2, \
+                        desired_state = $3, \
+                        deletion_requested_at = CASE WHEN $4 THEN now() ELSE NULL END \
+                  WHERE id = $1",
+            )
+            .bind(ENV_ADMIT)
+            .bind(state)
+            .bind(desired_state)
+            .bind(deleting)
+            .execute(&db.pool)
+            .await?;
+
+            let refused_binding = store
+                .live_binding(
+                    POD_ADMIT,
+                    crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+                    VM_NAME,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("live_binding store unavailable"))?;
+            ensure!(
+                refused_binding.is_none(),
+                "expected no live_binding for state={state} desired={desired_state} deleting={deleting}"
+            );
+            ensure!(
+                admit_guest_for_stream_with_binding(
+                    identity,
+                    &facts,
+                    NODE_NAME,
+                    peer,
+                    "dev-sandboxes",
+                    false,
+                    refused_binding.as_ref(),
+                ) == Err(GuestRefusal::NotARunningWorkspace),
+                "expected NotARunningWorkspace for state={state} desired={desired_state} deleting={deleting}"
+            );
+        }
+
+        // 3. Restore active `creating` state, then roll back TX1 via release helper:
+        //    rolled-back binding must also fail closed with NotARunningWorkspace.
+        sqlx::query(
+            "UPDATE environments \
+                SET state = 'creating', desired_state = 'started', deletion_requested_at = NULL \
+              WHERE id = $1",
+        )
+        .bind(ENV_ADMIT)
+        .execute(&db.pool)
+        .await?;
+        super::metal_inline::release_precommitted_credentialed_inline_tx1(
+            &db.pool,
+            ENV_ADMIT,
+            POD_ADMIT,
+        )
+        .await?;
+        let released_binding = store
+            .live_binding(
+                POD_ADMIT,
+                crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+                VM_NAME,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("live_binding store unavailable"))?;
+        ensure!(
+            released_binding.is_none(),
+            "released pre-committed TX1 must not return a live binding"
+        );
+        ensure!(
+            admit_guest_for_stream_with_binding(
+                identity,
+                &facts,
+                NODE_NAME,
+                peer,
+                "dev-sandboxes",
+                false,
+                released_binding.as_ref(),
+            ) == Err(GuestRefusal::NotARunningWorkspace),
+            "rolled-back pre-committed TX1 must return NotARunningWorkspace"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
