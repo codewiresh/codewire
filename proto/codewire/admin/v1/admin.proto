@@ -302,6 +302,31 @@ service AdminService {
   // rate_limit_overrides row and writes an audit entry if a row was removed.
   rpc ClearUserRateLimitOverride(ClearUserRateLimitOverrideRequest)
       returns (ClearUserRateLimitOverrideResponse);
+
+  // GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
+  // Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
+  // details for one Metal V2 sandbox (#8552).
+  rpc GetMetalVmTelemetry(GetMetalVmTelemetryRequest)
+      returns (GetMetalVmTelemetryResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ThrottleMetalVm applies host-enforced live cgroup v2 cpu.max throttling
+  // (1..=99%) or restores full baseline quota (100%) on a Metal V2 sandbox
+  // and writes an audit entry (#8552).
+  rpc ThrottleMetalVm(ThrottleMetalVmRequest)
+      returns (ThrottleMetalVmResponse);
+
+  // QuarantineMetalVm applies host-enforced quarantine containment (TAP eBPF
+  // lockdown, vm.pause, optional forensic snapshot) on a Metal V2 sandbox and
+  // writes an audit entry (#8552).
+  rpc QuarantineMetalVm(QuarantineMetalVmRequest)
+      returns (QuarantineMetalVmResponse);
+
+  // UnquarantineMetalVm lifts host-enforced quarantine containment on a Metal
+  // V2 sandbox and writes an audit entry (#8552).
+  rpc UnquarantineMetalVm(UnquarantineMetalVmRequest)
+      returns (UnquarantineMetalVmResponse);
 }
 
 message GetStatsRequest {}
@@ -1218,4 +1243,104 @@ message MigrateEnvironmentResponse {
   string target_node = 3;
   // Current workflow dispatch status ("started").
   string status = 4;
+}
+
+message GetMetalVmTelemetryRequest {
+  string environment_id = 1;
+}
+
+message GetMetalVmTelemetryResponse {
+  string vm_id = 1;
+  string environment_id = 2;
+  string organization_id = 3;
+  string node_name = 4;
+  string phase = 5;
+  bool confidential = 6;
+  google.protobuf.Timestamp collected_at = 7;
+  uint64 cpu_quota_us = 8;
+  uint64 cpu_period_us = 9;
+  uint64 baseline_cpu_quota_us = 10;
+  uint64 memory_max_bytes = 11;
+  uint64 cpu_usage_usec = 12;
+  uint64 cpu_throttled_usec = 13;
+  uint64 memory_current_bytes = 14;
+  uint64 pids_current = 15;
+  double psi_cpu_some_avg10 = 16;
+  double psi_memory_some_avg10 = 17;
+  double psi_io_some_avg10 = 18;
+  uint64 net_rx_bytes = 19;
+  uint64 net_tx_bytes = 20;
+  uint64 block_read_bytes = 21;
+  uint64 block_write_bytes = 22;
+  uint64 tap_drops_total = 23;
+  bool throttled = 24;
+  optional uint32 throttled_cpu_percent = 25;
+  bool quarantined = 26;
+  string anti_abuse_mode = 27;
+  uint32 abuse_score = 28;
+  uint32 throttle_threshold = 29;
+  uint32 quarantine_threshold = 30;
+  repeated string abuse_reasons = 31;
+  string recommended_action = 32;
+  string effective_action = 33;
+  OrganizationAbuseSignals organization_abuse = 34;
+}
+
+message ThrottleMetalVmRequest {
+  string environment_id = 1;
+  // Percentage of baseline CPU quota in 1..=100 (1..=99 throttles; 100 restores).
+  uint32 cpu_quota_percent = 2;
+  string reason = 3;
+}
+
+message ThrottleMetalVmResponse {
+  string vm_id = 1;
+  string environment_id = 2;
+  uint64 cpu_quota_us = 3;
+  uint64 cpu_period_us = 4;
+  uint64 baseline_cpu_quota_us = 5;
+  uint32 cpu_quota_percent = 6;
+  bool throttled = 7;
+  string reason = 8;
+}
+
+message QuarantineMetalVmRequest {
+  string environment_id = 1;
+  // Defaults to true when omitted.
+  optional bool pause_vm = 2;
+  // Defaults to true when omitted.
+  optional bool lock_tap = 3;
+  bool capture_forensic_snapshot = 4;
+  string snapshot_id = 5;
+  string reason = 6;
+}
+
+message QuarantineMetalVmResponse {
+  string vm_id = 1;
+  string environment_id = 2;
+  string phase = 3;
+  bool paused = 4;
+  bool tap_locked = 5;
+  string forensic_snapshot_id = 6;
+  bool quarantined = 7;
+  string reason = 8;
+}
+
+message UnquarantineMetalVmRequest {
+  string environment_id = 1;
+  // Defaults to true when omitted.
+  optional bool resume_vm = 2;
+  // Defaults to true when omitted.
+  optional bool unlock_tap = 3;
+  string reason = 4;
+}
+
+message UnquarantineMetalVmResponse {
+  string vm_id = 1;
+  string environment_id = 2;
+  string phase = 3;
+  bool paused = 4;
+  bool tap_locked = 5;
+  bool quarantined = 6;
+  string reason = 7;
 }

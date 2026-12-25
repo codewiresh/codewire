@@ -22,17 +22,17 @@ use codewire_admin_proto::codewire::admin::v1::{
     GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
     GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest,
     GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest,
-    GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest,
-    GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest,
-    GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest,
-    GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest,
-    GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse,
-    ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse,
-    ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest,
-    ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse,
-    ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse,
-    MigrateEnvironmentRequest, MigrateEnvironmentResponse, NodeCapacity,
-    NodeMaintenanceRun as ProtoNodeMaintenanceRun,
+    GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse,
+    GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse,
+    GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse,
+    GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest,
+    GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
+    ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest,
+    ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse,
+    ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse,
+    ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest,
+    ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest,
+    MigrateEnvironmentResponse, NodeCapacity, NodeMaintenanceRun as ProtoNodeMaintenanceRun,
     NodeMaintenanceSandbox as ProtoNodeMaintenanceSandbox, NodeReservedCapacity, NodeUsedCapacity,
     Organization as ProtoOrganization, OrganizationAbuseSignals as ProtoOrganizationAbuseSignals,
     OrganizationApiKey as ProtoOrganizationApiKey, OrganizationBilling as ProtoOrganizationBilling,
@@ -40,26 +40,28 @@ use codewire_admin_proto::codewire::admin::v1::{
     OrganizationMember as ProtoOrganizationMember,
     OrganizationSandboxCounts as ProtoOrganizationSandboxCounts,
     OrganizationSubscription as ProtoOrganizationSubscription, PrepareNodeMaintenanceRequest,
-    PrepareNodeMaintenanceResponse, SandboxCounts as ProtoSandboxCounts,
-    SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse,
-    SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest,
-    SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest,
-    SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest,
-    SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest,
-    SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest,
-    SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest,
-    SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest,
-    SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest,
-    SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest,
-    SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest,
-    SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest,
-    SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse,
-    SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse,
-    SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse,
-    SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse,
-    SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, ShapeFit,
+    PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse,
+    SandboxCounts as ProtoSandboxCounts, SetDefaultEnvironmentQuotaRequest,
+    SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse,
+    SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse,
+    SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse,
+    SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse,
+    SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse,
+    SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse,
+    SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse,
+    SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse,
+    SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse,
+    SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse,
+    SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse,
+    SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest,
+    SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest,
+    SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest,
+    SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest,
+    SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest,
+    SetUserRateLimitOverrideResponse, ShapeFit,
     StandardRuntimeOrganization as ProtoStandardRuntimeOrganization, StartupPhaseSummary,
-    SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest,
+    SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse,
+    UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest,
     UnsuspendAccountResponse,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
@@ -1081,6 +1083,173 @@ impl AdminService for AdminConnectService {
             ..Default::default()
         })
     }
+
+    async fn get_metal_vm_telemetry(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetMetalVmTelemetryRequest>,
+    ) -> ServiceResult<GetMetalVmTelemetryResponse> {
+        let _actor = require_global_admin_actor(&ctx)?;
+        let request = request.view();
+        let view =
+            admin::containment::get_metal_vm_telemetry_core(&self.state, request.environment_id)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let snap = view.snapshot;
+        let collected_at = Timestamp::from_unix(
+            snap.collected_at.unix_timestamp(),
+            snap.collected_at.nanosecond() as i32,
+        );
+        connectrpc::Response::ok(GetMetalVmTelemetryResponse {
+            vm_id: snap.vm_id,
+            environment_id: snap.environment_id,
+            organization_id: snap.organization_id,
+            node_name: snap.node_name,
+            phase: snap.phase.as_str().to_owned(),
+            confidential: snap.confidential,
+            collected_at: Some(collected_at).into(),
+            cpu_quota_us: snap.cpu_quota_us,
+            cpu_period_us: snap.cpu_period_us,
+            baseline_cpu_quota_us: snap.baseline_cpu_quota_us,
+            memory_max_bytes: snap.memory_max_bytes,
+            cpu_usage_usec: snap.cgroup.cpu.usage_usec,
+            cpu_throttled_usec: snap.cgroup.cpu.throttled_usec,
+            memory_current_bytes: snap.cgroup.memory_current_bytes,
+            pids_current: u64::from(snap.cgroup.pids_current),
+            psi_cpu_some_avg10: snap.cgroup.cpu_pressure.some.avg10,
+            psi_memory_some_avg10: snap.cgroup.memory_pressure.some.avg10,
+            psi_io_some_avg10: snap.cgroup.io_pressure.some.avg10,
+            net_rx_bytes: snap.counters.net_rx_bytes,
+            net_tx_bytes: snap.counters.net_tx_bytes,
+            block_read_bytes: snap.counters.block_read_bytes,
+            block_write_bytes: snap.counters.block_write_bytes,
+            tap_drops_total: snap.tap_drops_total,
+            throttled: snap.throttled,
+            throttled_cpu_percent: snap.throttled_cpu_percent.map(u32::from),
+            quarantined: snap.quarantined,
+            anti_abuse_mode: admin::containment::abuse_policy_mode_label(view.anti_abuse_mode)
+                .to_owned(),
+            abuse_score: view.verdict.score,
+            throttle_threshold: view.verdict.throttle_threshold,
+            quarantine_threshold: view.verdict.quarantine_threshold,
+            abuse_reasons: view
+                .verdict
+                .reasons
+                .into_iter()
+                .map(|r| admin::containment::abuse_reason_label(r).to_owned())
+                .collect(),
+            recommended_action: admin::containment::containment_action_label(
+                view.verdict.recommended_action,
+            )
+            .to_owned(),
+            effective_action: admin::containment::containment_action_label(
+                view.verdict.effective_action,
+            )
+            .to_owned(),
+            organization_abuse: view.organization_abuse.map(proto_abuse_signals).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn throttle_metal_vm(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ThrottleMetalVmRequest>,
+    ) -> ServiceResult<ThrottleMetalVmResponse> {
+        let actor = require_global_admin_actor(&ctx)?;
+        let request = request.view();
+        let (environment_id, response) = admin::containment::throttle_metal_vm_core(
+            &self.state,
+            &actor.user_id,
+            request.environment_id,
+            request.cpu_quota_percent,
+            request.reason,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ThrottleMetalVmResponse {
+            vm_id: response.vm_id,
+            environment_id,
+            cpu_quota_us: response.cpu_quota_us,
+            cpu_period_us: response.cpu_period_us,
+            baseline_cpu_quota_us: response.baseline_cpu_quota_us,
+            cpu_quota_percent: u32::from(response.cpu_quota_percent),
+            throttled: response.throttled,
+            reason: response.reason.unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
+    async fn quarantine_metal_vm(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, QuarantineMetalVmRequest>,
+    ) -> ServiceResult<QuarantineMetalVmResponse> {
+        let actor = require_global_admin_actor(&ctx)?;
+        let request = request.view();
+        let (environment_id, response) = admin::containment::quarantine_metal_vm_core(
+            &self.state,
+            &actor.user_id,
+            request.environment_id,
+            request.pause_vm,
+            request.lock_tap,
+            request.capture_forensic_snapshot,
+            request.snapshot_id,
+            request.reason,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(QuarantineMetalVmResponse {
+            vm_id: response.vm_id,
+            environment_id,
+            phase: response.phase.as_str().to_owned(),
+            paused: response.paused,
+            tap_locked: response.tap_locked,
+            forensic_snapshot_id: response.forensic_snapshot_id.unwrap_or_default(),
+            quarantined: response.quarantined,
+            reason: response.reason.unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
+    async fn unquarantine_metal_vm(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, UnquarantineMetalVmRequest>,
+    ) -> ServiceResult<UnquarantineMetalVmResponse> {
+        let actor = require_global_admin_actor(&ctx)?;
+        let request = request.view();
+        let (environment_id, response) = admin::containment::unquarantine_metal_vm_core(
+            &self.state,
+            &actor.user_id,
+            request.environment_id,
+            request.resume_vm,
+            request.unlock_tap,
+            request.reason,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(UnquarantineMetalVmResponse {
+            vm_id: response.vm_id,
+            environment_id,
+            phase: response.phase.as_str().to_owned(),
+            paused: response.paused,
+            tap_locked: response.tap_locked,
+            quarantined: response.quarantined,
+            reason: response.reason.unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+}
+
+fn require_global_admin_actor(
+    ctx: &RequestContext,
+) -> Result<codewire_server_core::auth::AuthUser, connectrpc::ConnectError> {
+    let actor = auth_user(ctx)?.clone();
+    if !actor.is_admin || actor.via_api_key {
+        return Err(rpc_app_error(&AppError::Forbidden, ctx));
+    }
+    Ok(actor)
 }
 
 fn proto_node_maintenance_run(
@@ -1777,6 +1946,66 @@ mod tests {
             assert_eq!(
                 org.credit_balance_nano_eur,
                 if enabled { 25_000_000_000 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn require_global_admin_actor_fails_closed_for_unauthenticated_non_admin_and_api_key() {
+        use codewire_server_core::auth::AuthUser;
+        use connectrpc::ErrorCode;
+
+        // 1. Missing AuthUser extension -> Unauthenticated.
+        let unauth_ctx = RequestContext::default();
+        let err =
+            require_global_admin_actor(&unauth_ctx).expect_err("missing AuthUser must fail closed");
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+
+        // 2. Non-admin session user -> PermissionDenied.
+        let mut non_admin_ctx = RequestContext::default();
+        non_admin_ctx.extensions_mut().insert(AuthUser {
+            user_id: "user-regular".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        });
+        let err = require_global_admin_actor(&non_admin_ctx)
+            .expect_err("non-admin user must fail closed");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // 3. Admin-owned API key -> PermissionDenied (org API keys cannot call AdminService).
+        let mut api_key_ctx = RequestContext::default();
+        api_key_ctx.extensions_mut().insert(AuthUser {
+            user_id: "user-admin".into(),
+            org_id: Some("org-1".into()),
+            is_admin: true,
+            via_api_key: true,
+        });
+        let err =
+            require_global_admin_actor(&api_key_ctx).expect_err("API key caller must fail closed");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        // 4. Global admin session user -> Allowed.
+        let mut admin_ctx = RequestContext::default();
+        admin_ctx.extensions_mut().insert(AuthUser {
+            user_id: "user-admin".into(),
+            org_id: None,
+            is_admin: true,
+            via_api_key: false,
+        });
+        let actor = require_global_admin_actor(&admin_ctx).expect("global admin allowed");
+        assert_eq!(actor.user_id, "user-admin");
+
+        // 5. Containment/telemetry RPCs are never on the K8s SA maintenance allowlist.
+        for path in [
+            "/codewire.admin.v1.AdminService/GetMetalVmTelemetry",
+            "/codewire.admin.v1.AdminService/ThrottleMetalVm",
+            "/codewire.admin.v1.AdminService/QuarantineMetalVm",
+            "/codewire.admin.v1.AdminService/UnquarantineMetalVm",
+        ] {
+            assert!(
+                !NODE_MAINTENANCE_METHODS.contains(&path),
+                "containment method {path} must not be on NODE_MAINTENANCE_METHODS"
             );
         }
     }

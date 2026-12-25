@@ -991,6 +991,37 @@ impl RuntimeLifecycle for MetalDriver {
         Ok(self.list_all_telemetry().await)
     }
 
+    async fn fetch_metal_vm_telemetry(
+        &self,
+        environment_id: &str,
+    ) -> anyhow::Result<VmTelemetrySnapshot> {
+        self.fetch_vm_telemetry(environment_id).await
+    }
+
+    async fn throttle_metal_vm(
+        &self,
+        environment_id: &str,
+        req: ThrottleVmRequest,
+    ) -> anyhow::Result<ThrottleVmResponse> {
+        self.throttle_vm(environment_id, req).await
+    }
+
+    async fn quarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: QuarantineVmRequest,
+    ) -> anyhow::Result<QuarantineVmResponse> {
+        self.quarantine_vm(environment_id, req).await
+    }
+
+    async fn unquarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: UnquarantineVmRequest,
+    ) -> anyhow::Result<QuarantineVmResponse> {
+        self.unquarantine_vm(environment_id, req).await
+    }
+
     async fn evaluate_and_contain_metal_vm(
         &self,
         environment_id: &str,

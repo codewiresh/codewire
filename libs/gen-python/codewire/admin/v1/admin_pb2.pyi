@@ -1308,3 +1308,177 @@ class MigrateEnvironmentResponse(_message.Message):
     target_node: str
     status: str
     def __init__(self, workflow_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., target_node: _Optional[str] = ..., status: _Optional[str] = ...) -> None: ...
+
+class GetMetalVmTelemetryRequest(_message.Message):
+    __slots__ = ("environment_id",)
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    def __init__(self, environment_id: _Optional[str] = ...) -> None: ...
+
+class GetMetalVmTelemetryResponse(_message.Message):
+    __slots__ = ("vm_id", "environment_id", "organization_id", "node_name", "phase", "confidential", "collected_at", "cpu_quota_us", "cpu_period_us", "baseline_cpu_quota_us", "memory_max_bytes", "cpu_usage_usec", "cpu_throttled_usec", "memory_current_bytes", "pids_current", "psi_cpu_some_avg10", "psi_memory_some_avg10", "psi_io_some_avg10", "net_rx_bytes", "net_tx_bytes", "block_read_bytes", "block_write_bytes", "tap_drops_total", "throttled", "throttled_cpu_percent", "quarantined", "anti_abuse_mode", "abuse_score", "throttle_threshold", "quarantine_threshold", "abuse_reasons", "recommended_action", "effective_action", "organization_abuse")
+    VM_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    NODE_NAME_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    CONFIDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    COLLECTED_AT_FIELD_NUMBER: _ClassVar[int]
+    CPU_QUOTA_US_FIELD_NUMBER: _ClassVar[int]
+    CPU_PERIOD_US_FIELD_NUMBER: _ClassVar[int]
+    BASELINE_CPU_QUOTA_US_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_MAX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    CPU_USAGE_USEC_FIELD_NUMBER: _ClassVar[int]
+    CPU_THROTTLED_USEC_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_CURRENT_BYTES_FIELD_NUMBER: _ClassVar[int]
+    PIDS_CURRENT_FIELD_NUMBER: _ClassVar[int]
+    PSI_CPU_SOME_AVG10_FIELD_NUMBER: _ClassVar[int]
+    PSI_MEMORY_SOME_AVG10_FIELD_NUMBER: _ClassVar[int]
+    PSI_IO_SOME_AVG10_FIELD_NUMBER: _ClassVar[int]
+    NET_RX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    NET_TX_BYTES_FIELD_NUMBER: _ClassVar[int]
+    BLOCK_READ_BYTES_FIELD_NUMBER: _ClassVar[int]
+    BLOCK_WRITE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    TAP_DROPS_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    THROTTLED_FIELD_NUMBER: _ClassVar[int]
+    THROTTLED_CPU_PERCENT_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINED_FIELD_NUMBER: _ClassVar[int]
+    ANTI_ABUSE_MODE_FIELD_NUMBER: _ClassVar[int]
+    ABUSE_SCORE_FIELD_NUMBER: _ClassVar[int]
+    THROTTLE_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINE_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
+    ABUSE_REASONS_FIELD_NUMBER: _ClassVar[int]
+    RECOMMENDED_ACTION_FIELD_NUMBER: _ClassVar[int]
+    EFFECTIVE_ACTION_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_ABUSE_FIELD_NUMBER: _ClassVar[int]
+    vm_id: str
+    environment_id: str
+    organization_id: str
+    node_name: str
+    phase: str
+    confidential: bool
+    collected_at: _timestamp_pb2.Timestamp
+    cpu_quota_us: int
+    cpu_period_us: int
+    baseline_cpu_quota_us: int
+    memory_max_bytes: int
+    cpu_usage_usec: int
+    cpu_throttled_usec: int
+    memory_current_bytes: int
+    pids_current: int
+    psi_cpu_some_avg10: float
+    psi_memory_some_avg10: float
+    psi_io_some_avg10: float
+    net_rx_bytes: int
+    net_tx_bytes: int
+    block_read_bytes: int
+    block_write_bytes: int
+    tap_drops_total: int
+    throttled: bool
+    throttled_cpu_percent: int
+    quarantined: bool
+    anti_abuse_mode: str
+    abuse_score: int
+    throttle_threshold: int
+    quarantine_threshold: int
+    abuse_reasons: _containers.RepeatedScalarFieldContainer[str]
+    recommended_action: str
+    effective_action: str
+    organization_abuse: OrganizationAbuseSignals
+    def __init__(self, vm_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., organization_id: _Optional[str] = ..., node_name: _Optional[str] = ..., phase: _Optional[str] = ..., confidential: bool = ..., collected_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cpu_quota_us: _Optional[int] = ..., cpu_period_us: _Optional[int] = ..., baseline_cpu_quota_us: _Optional[int] = ..., memory_max_bytes: _Optional[int] = ..., cpu_usage_usec: _Optional[int] = ..., cpu_throttled_usec: _Optional[int] = ..., memory_current_bytes: _Optional[int] = ..., pids_current: _Optional[int] = ..., psi_cpu_some_avg10: _Optional[float] = ..., psi_memory_some_avg10: _Optional[float] = ..., psi_io_some_avg10: _Optional[float] = ..., net_rx_bytes: _Optional[int] = ..., net_tx_bytes: _Optional[int] = ..., block_read_bytes: _Optional[int] = ..., block_write_bytes: _Optional[int] = ..., tap_drops_total: _Optional[int] = ..., throttled: bool = ..., throttled_cpu_percent: _Optional[int] = ..., quarantined: bool = ..., anti_abuse_mode: _Optional[str] = ..., abuse_score: _Optional[int] = ..., throttle_threshold: _Optional[int] = ..., quarantine_threshold: _Optional[int] = ..., abuse_reasons: _Optional[_Iterable[str]] = ..., recommended_action: _Optional[str] = ..., effective_action: _Optional[str] = ..., organization_abuse: _Optional[_Union[OrganizationAbuseSignals, _Mapping]] = ...) -> None: ...
+
+class ThrottleMetalVmRequest(_message.Message):
+    __slots__ = ("environment_id", "cpu_quota_percent", "reason")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CPU_QUOTA_PERCENT_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    cpu_quota_percent: int
+    reason: str
+    def __init__(self, environment_id: _Optional[str] = ..., cpu_quota_percent: _Optional[int] = ..., reason: _Optional[str] = ...) -> None: ...
+
+class ThrottleMetalVmResponse(_message.Message):
+    __slots__ = ("vm_id", "environment_id", "cpu_quota_us", "cpu_period_us", "baseline_cpu_quota_us", "cpu_quota_percent", "throttled", "reason")
+    VM_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CPU_QUOTA_US_FIELD_NUMBER: _ClassVar[int]
+    CPU_PERIOD_US_FIELD_NUMBER: _ClassVar[int]
+    BASELINE_CPU_QUOTA_US_FIELD_NUMBER: _ClassVar[int]
+    CPU_QUOTA_PERCENT_FIELD_NUMBER: _ClassVar[int]
+    THROTTLED_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    vm_id: str
+    environment_id: str
+    cpu_quota_us: int
+    cpu_period_us: int
+    baseline_cpu_quota_us: int
+    cpu_quota_percent: int
+    throttled: bool
+    reason: str
+    def __init__(self, vm_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., cpu_quota_us: _Optional[int] = ..., cpu_period_us: _Optional[int] = ..., baseline_cpu_quota_us: _Optional[int] = ..., cpu_quota_percent: _Optional[int] = ..., throttled: bool = ..., reason: _Optional[str] = ...) -> None: ...
+
+class QuarantineMetalVmRequest(_message.Message):
+    __slots__ = ("environment_id", "pause_vm", "lock_tap", "capture_forensic_snapshot", "snapshot_id", "reason")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    PAUSE_VM_FIELD_NUMBER: _ClassVar[int]
+    LOCK_TAP_FIELD_NUMBER: _ClassVar[int]
+    CAPTURE_FORENSIC_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    pause_vm: bool
+    lock_tap: bool
+    capture_forensic_snapshot: bool
+    snapshot_id: str
+    reason: str
+    def __init__(self, environment_id: _Optional[str] = ..., pause_vm: bool = ..., lock_tap: bool = ..., capture_forensic_snapshot: bool = ..., snapshot_id: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
+
+class QuarantineMetalVmResponse(_message.Message):
+    __slots__ = ("vm_id", "environment_id", "phase", "paused", "tap_locked", "forensic_snapshot_id", "quarantined", "reason")
+    VM_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    PAUSED_FIELD_NUMBER: _ClassVar[int]
+    TAP_LOCKED_FIELD_NUMBER: _ClassVar[int]
+    FORENSIC_SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINED_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    vm_id: str
+    environment_id: str
+    phase: str
+    paused: bool
+    tap_locked: bool
+    forensic_snapshot_id: str
+    quarantined: bool
+    reason: str
+    def __init__(self, vm_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., phase: _Optional[str] = ..., paused: bool = ..., tap_locked: bool = ..., forensic_snapshot_id: _Optional[str] = ..., quarantined: bool = ..., reason: _Optional[str] = ...) -> None: ...
+
+class UnquarantineMetalVmRequest(_message.Message):
+    __slots__ = ("environment_id", "resume_vm", "unlock_tap", "reason")
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    RESUME_VM_FIELD_NUMBER: _ClassVar[int]
+    UNLOCK_TAP_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    environment_id: str
+    resume_vm: bool
+    unlock_tap: bool
+    reason: str
+    def __init__(self, environment_id: _Optional[str] = ..., resume_vm: bool = ..., unlock_tap: bool = ..., reason: _Optional[str] = ...) -> None: ...
+
+class UnquarantineMetalVmResponse(_message.Message):
+    __slots__ = ("vm_id", "environment_id", "phase", "paused", "tap_locked", "quarantined", "reason")
+    VM_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    PAUSED_FIELD_NUMBER: _ClassVar[int]
+    TAP_LOCKED_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINED_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    vm_id: str
+    environment_id: str
+    phase: str
+    paused: bool
+    tap_locked: bool
+    quarantined: bool
+    reason: str
+    def __init__(self, vm_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., phase: _Optional[str] = ..., paused: bool = ..., tap_locked: bool = ..., quarantined: bool = ..., reason: _Optional[str] = ...) -> None: ...

@@ -22,6 +22,21 @@ fn the_administrator_descriptor_set_holds_both_administrator_services() {
             "the administrator descriptor omits {service}"
         );
     }
+
+    let admin_service = pool
+        .get_service_by_name(ADMIN_SERVICE_SERVICE_NAME)
+        .expect("AdminService descriptor");
+    for method in [
+        "GetMetalVmTelemetry",
+        "ThrottleMetalVm",
+        "QuarantineMetalVm",
+        "UnquarantineMetalVm",
+    ] {
+        assert!(
+            admin_service.methods().any(|m| m.name() == method),
+            "AdminService descriptor omits {method}"
+        );
+    }
 }
 
 #[test]

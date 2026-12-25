@@ -1885,4 +1885,91 @@ async fn routing_runtime_driver_delegates_metal_telemetry_and_non_metal_fails_cl
         .await
         .expect("router evaluate_and_contain_metal_vm");
     assert_eq!(verdict.effective_action, ContainmentAction::None);
+
+    // Non-metal primary must fail closed on direct telemetry & containment methods.
+    primary
+        .fetch_metal_vm_telemetry("env-tel-1")
+        .await
+        .expect_err("non-metal driver must fail closed on fetch_metal_vm_telemetry");
+    primary
+        .throttle_metal_vm(
+            "env-tel-1",
+            ThrottleVmRequest {
+                cpu_quota_percent: 25,
+                reason: Some("test".into()),
+            },
+        )
+        .await
+        .expect_err("non-metal driver must fail closed on throttle_metal_vm");
+    primary
+        .quarantine_metal_vm("env-tel-1", QuarantineVmRequest::default())
+        .await
+        .expect_err("non-metal driver must fail closed on quarantine_metal_vm");
+    primary
+        .unquarantine_metal_vm("env-tel-1", UnquarantineVmRequest::default())
+        .await
+        .expect_err("non-metal driver must fail closed on unquarantine_metal_vm");
+
+    // RoutingRuntimeDriver forwards direct telemetry, throttle, quarantine, and
+    // unquarantine cleanly to MetalDriver.
+    let single = router
+        .fetch_metal_vm_telemetry("env-tel-1")
+        .await
+        .expect("router fetch_metal_vm_telemetry");
+    assert_eq!(single.environment_id, "env-tel-1");
+    assert!(!single.throttled);
+    assert!(!single.quarantined);
+
+    let throttled = router
+        .throttle_metal_vm(
+            "env-tel-1",
+            ThrottleVmRequest {
+                cpu_quota_percent: 25,
+                reason: Some("admin throttle".into()),
+            },
+        )
+        .await
+        .expect("router throttle_metal_vm");
+    assert!(throttled.throttled);
+    assert_eq!(throttled.cpu_quota_percent, 25);
+
+    let unthrottled = router
+        .throttle_metal_vm(
+            "env-tel-1",
+            ThrottleVmRequest {
+                cpu_quota_percent: 100,
+                reason: Some("admin restore".into()),
+            },
+        )
+        .await
+        .expect("router unthrottle_metal_vm");
+    assert!(!unthrottled.throttled);
+    assert_eq!(unthrottled.cpu_quota_percent, 100);
+
+    let quarantined = router
+        .quarantine_metal_vm(
+            "env-tel-1",
+            QuarantineVmRequest {
+                pause_vm: true,
+                lock_tap: true,
+                capture_forensic_snapshot: false,
+                snapshot_id: None,
+                reason: Some("admin quarantine".into()),
+            },
+        )
+        .await
+        .expect("router quarantine_metal_vm");
+    assert!(quarantined.quarantined);
+    assert!(quarantined.paused);
+    assert!(quarantined.tap_locked);
+    assert_eq!(quarantined.phase, VmPhase::Paused);
+
+    let unquarantined = router
+        .unquarantine_metal_vm("env-tel-1", UnquarantineVmRequest::default())
+        .await
+        .expect("router unquarantine_metal_vm");
+    assert!(!unquarantined.quarantined);
+    assert!(!unquarantined.paused);
+    assert!(!unquarantined.tap_locked);
+    assert_eq!(unquarantined.phase, VmPhase::Running);
 }

@@ -32,6 +32,7 @@ mod assistant_channels_database_tests;
 #[cfg(test)]
 mod automations_database_tests;
 pub mod capacity;
+pub mod containment;
 pub mod credit;
 #[cfg(test)]
 mod credit_database_tests;

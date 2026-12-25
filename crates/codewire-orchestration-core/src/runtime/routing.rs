@@ -303,6 +303,37 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.list_metal_telemetry().await
     }
 
+    async fn fetch_metal_vm_telemetry(
+        &self,
+        environment_id: &str,
+    ) -> anyhow::Result<super::metal::VmTelemetrySnapshot> {
+        self.metal.fetch_metal_vm_telemetry(environment_id).await
+    }
+
+    async fn throttle_metal_vm(
+        &self,
+        environment_id: &str,
+        req: super::metal::ThrottleVmRequest,
+    ) -> anyhow::Result<super::metal::ThrottleVmResponse> {
+        self.metal.throttle_metal_vm(environment_id, req).await
+    }
+
+    async fn quarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: super::metal::QuarantineVmRequest,
+    ) -> anyhow::Result<super::metal::QuarantineVmResponse> {
+        self.metal.quarantine_metal_vm(environment_id, req).await
+    }
+
+    async fn unquarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: super::metal::UnquarantineVmRequest,
+    ) -> anyhow::Result<super::metal::QuarantineVmResponse> {
+        self.metal.unquarantine_metal_vm(environment_id, req).await
+    }
+
     async fn evaluate_and_contain_metal_vm(
         &self,
         environment_id: &str,

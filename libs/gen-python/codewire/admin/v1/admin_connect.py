@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse, UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -165,6 +165,18 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_metal_vm_telemetry(self, request: GetMetalVmTelemetryRequest, ctx: RequestContext[GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse]) -> GetMetalVmTelemetryResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def throttle_metal_vm(self, request: ThrottleMetalVmRequest, ctx: RequestContext[ThrottleMetalVmRequest, ThrottleMetalVmResponse]) -> ThrottleMetalVmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def quarantine_metal_vm(self, request: QuarantineMetalVmRequest, ctx: RequestContext[QuarantineMetalVmRequest, QuarantineMetalVmResponse]) -> QuarantineMetalVmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def unquarantine_metal_vm(self, request: UnquarantineMetalVmRequest, ctx: RequestContext[UnquarantineMetalVmRequest, UnquarantineMetalVmResponse]) -> UnquarantineMetalVmResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -620,6 +632,46 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.clear_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/GetMetalVmTelemetry": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GetMetalVmTelemetry",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetMetalVmTelemetryRequest,
+                        output=GetMetalVmTelemetryResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.get_metal_vm_telemetry,
+                ),
+                "/codewire.admin.v1.AdminService/ThrottleMetalVm": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ThrottleMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ThrottleMetalVmRequest,
+                        output=ThrottleMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.throttle_metal_vm,
+                ),
+                "/codewire.admin.v1.AdminService/QuarantineMetalVm": Endpoint.unary(
+                    method=MethodInfo(
+                        name="QuarantineMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=QuarantineMetalVmRequest,
+                        output=QuarantineMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.quarantine_metal_vm,
+                ),
+                "/codewire.admin.v1.AdminService/UnquarantineMetalVm": Endpoint.unary(
+                    method=MethodInfo(
+                        name="UnquarantineMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=UnquarantineMetalVmRequest,
+                        output=UnquarantineMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.unquarantine_metal_vm,
                 ),
             },
             interceptors=interceptors,
@@ -1567,6 +1619,88 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def get_metal_vm_telemetry(
+        self,
+        request: GetMetalVmTelemetryRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetMetalVmTelemetryResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetMetalVmTelemetry",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetMetalVmTelemetryRequest,
+                output=GetMetalVmTelemetryResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def throttle_metal_vm(
+        self,
+        request: ThrottleMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ThrottleMetalVmResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ThrottleMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=ThrottleMetalVmRequest,
+                output=ThrottleMetalVmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def quarantine_metal_vm(
+        self,
+        request: QuarantineMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> QuarantineMetalVmResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="QuarantineMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=QuarantineMetalVmRequest,
+                output=QuarantineMetalVmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def unquarantine_metal_vm(
+        self,
+        request: UnquarantineMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UnquarantineMetalVmResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UnquarantineMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=UnquarantineMetalVmRequest,
+                output=UnquarantineMetalVmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class AdminServiceSync(Protocol):
     def get_stats(self, request: GetStatsRequest, ctx: RequestContext[GetStatsRequest, GetStatsResponse]) -> GetStatsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -1698,6 +1832,18 @@ class AdminServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_metal_vm_telemetry(self, request: GetMetalVmTelemetryRequest, ctx: RequestContext[GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse]) -> GetMetalVmTelemetryResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def throttle_metal_vm(self, request: ThrottleMetalVmRequest, ctx: RequestContext[ThrottleMetalVmRequest, ThrottleMetalVmResponse]) -> ThrottleMetalVmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def quarantine_metal_vm(self, request: QuarantineMetalVmRequest, ctx: RequestContext[QuarantineMetalVmRequest, QuarantineMetalVmResponse]) -> QuarantineMetalVmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def unquarantine_metal_vm(self, request: UnquarantineMetalVmRequest, ctx: RequestContext[UnquarantineMetalVmRequest, UnquarantineMetalVmResponse]) -> UnquarantineMetalVmResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -2151,6 +2297,46 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.clear_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/GetMetalVmTelemetry": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GetMetalVmTelemetry",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=GetMetalVmTelemetryRequest,
+                        output=GetMetalVmTelemetryResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.get_metal_vm_telemetry,
+                ),
+                "/codewire.admin.v1.AdminService/ThrottleMetalVm": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ThrottleMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ThrottleMetalVmRequest,
+                        output=ThrottleMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.throttle_metal_vm,
+                ),
+                "/codewire.admin.v1.AdminService/QuarantineMetalVm": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="QuarantineMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=QuarantineMetalVmRequest,
+                        output=QuarantineMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.quarantine_metal_vm,
+                ),
+                "/codewire.admin.v1.AdminService/UnquarantineMetalVm": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="UnquarantineMetalVm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=UnquarantineMetalVmRequest,
+                        output=UnquarantineMetalVmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.unquarantine_metal_vm,
                 ),
             },
             interceptors=interceptors,
@@ -3049,6 +3235,84 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=ClearUserRateLimitOverrideRequest,
                 output=ClearUserRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def get_metal_vm_telemetry(
+        self,
+        request: GetMetalVmTelemetryRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetMetalVmTelemetryResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetMetalVmTelemetry",
+                service_name="codewire.admin.v1.AdminService",
+                input=GetMetalVmTelemetryRequest,
+                output=GetMetalVmTelemetryResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def throttle_metal_vm(
+        self,
+        request: ThrottleMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ThrottleMetalVmResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ThrottleMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=ThrottleMetalVmRequest,
+                output=ThrottleMetalVmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def quarantine_metal_vm(
+        self,
+        request: QuarantineMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> QuarantineMetalVmResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="QuarantineMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=QuarantineMetalVmRequest,
+                output=QuarantineMetalVmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def unquarantine_metal_vm(
+        self,
+        request: UnquarantineMetalVmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UnquarantineMetalVmResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UnquarantineMetalVm",
+                service_name="codewire.admin.v1.AdminService",
+                input=UnquarantineMetalVmRequest,
+                output=UnquarantineMetalVmResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

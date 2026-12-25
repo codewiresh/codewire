@@ -164,6 +164,18 @@ const (
 	// AdminServiceClearUserRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
 	// ClearUserRateLimitOverride RPC.
 	AdminServiceClearUserRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/ClearUserRateLimitOverride"
+	// AdminServiceGetMetalVmTelemetryProcedure is the fully-qualified name of the AdminService's
+	// GetMetalVmTelemetry RPC.
+	AdminServiceGetMetalVmTelemetryProcedure = "/codewire.admin.v1.AdminService/GetMetalVmTelemetry"
+	// AdminServiceThrottleMetalVmProcedure is the fully-qualified name of the AdminService's
+	// ThrottleMetalVm RPC.
+	AdminServiceThrottleMetalVmProcedure = "/codewire.admin.v1.AdminService/ThrottleMetalVm"
+	// AdminServiceQuarantineMetalVmProcedure is the fully-qualified name of the AdminService's
+	// QuarantineMetalVm RPC.
+	AdminServiceQuarantineMetalVmProcedure = "/codewire.admin.v1.AdminService/QuarantineMetalVm"
+	// AdminServiceUnquarantineMetalVmProcedure is the fully-qualified name of the AdminService's
+	// UnquarantineMetalVm RPC.
+	AdminServiceUnquarantineMetalVmProcedure = "/codewire.admin.v1.AdminService/UnquarantineMetalVm"
 )
 
 // AdminServiceClient is a client for the codewire.admin.v1.AdminService service.
@@ -354,6 +366,21 @@ type AdminServiceClient interface {
 	// ClearUserRateLimitOverride removes one user's per-user
 	// rate_limit_overrides row and writes an audit entry if a row was removed.
 	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
+	// GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
+	// Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
+	// details for one Metal V2 sandbox (#8552).
+	GetMetalVmTelemetry(context.Context, *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error)
+	// ThrottleMetalVm applies host-enforced live cgroup v2 cpu.max throttling
+	// (1..=99%) or restores full baseline quota (100%) on a Metal V2 sandbox
+	// and writes an audit entry (#8552).
+	ThrottleMetalVm(context.Context, *connect.Request[v1.ThrottleMetalVmRequest]) (*connect.Response[v1.ThrottleMetalVmResponse], error)
+	// QuarantineMetalVm applies host-enforced quarantine containment (TAP eBPF
+	// lockdown, vm.pause, optional forensic snapshot) on a Metal V2 sandbox and
+	// writes an audit entry (#8552).
+	QuarantineMetalVm(context.Context, *connect.Request[v1.QuarantineMetalVmRequest]) (*connect.Response[v1.QuarantineMetalVmResponse], error)
+	// UnquarantineMetalVm lifts host-enforced quarantine containment on a Metal
+	// V2 sandbox and writes an audit entry (#8552).
+	UnquarantineMetalVm(context.Context, *connect.Request[v1.UnquarantineMetalVmRequest]) (*connect.Response[v1.UnquarantineMetalVmResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the codewire.admin.v1.AdminService service. By
@@ -645,6 +672,31 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
 			connect.WithClientOptions(opts...),
 		),
+		getMetalVmTelemetry: connect.NewClient[v1.GetMetalVmTelemetryRequest, v1.GetMetalVmTelemetryResponse](
+			httpClient,
+			baseURL+AdminServiceGetMetalVmTelemetryProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("GetMetalVmTelemetry")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		throttleMetalVm: connect.NewClient[v1.ThrottleMetalVmRequest, v1.ThrottleMetalVmResponse](
+			httpClient,
+			baseURL+AdminServiceThrottleMetalVmProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ThrottleMetalVm")),
+			connect.WithClientOptions(opts...),
+		),
+		quarantineMetalVm: connect.NewClient[v1.QuarantineMetalVmRequest, v1.QuarantineMetalVmResponse](
+			httpClient,
+			baseURL+AdminServiceQuarantineMetalVmProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("QuarantineMetalVm")),
+			connect.WithClientOptions(opts...),
+		),
+		unquarantineMetalVm: connect.NewClient[v1.UnquarantineMetalVmRequest, v1.UnquarantineMetalVmResponse](
+			httpClient,
+			baseURL+AdminServiceUnquarantineMetalVmProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("UnquarantineMetalVm")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -694,6 +746,10 @@ type adminServiceClient struct {
 	clearGlobalRateLimit              *connect.Client[v1.ClearGlobalRateLimitRequest, v1.ClearGlobalRateLimitResponse]
 	setUserRateLimitOverride          *connect.Client[v1.SetUserRateLimitOverrideRequest, v1.SetUserRateLimitOverrideResponse]
 	clearUserRateLimitOverride        *connect.Client[v1.ClearUserRateLimitOverrideRequest, v1.ClearUserRateLimitOverrideResponse]
+	getMetalVmTelemetry               *connect.Client[v1.GetMetalVmTelemetryRequest, v1.GetMetalVmTelemetryResponse]
+	throttleMetalVm                   *connect.Client[v1.ThrottleMetalVmRequest, v1.ThrottleMetalVmResponse]
+	quarantineMetalVm                 *connect.Client[v1.QuarantineMetalVmRequest, v1.QuarantineMetalVmResponse]
+	unquarantineMetalVm               *connect.Client[v1.UnquarantineMetalVmRequest, v1.UnquarantineMetalVmResponse]
 }
 
 // GetStats calls codewire.admin.v1.AdminService.GetStats.
@@ -928,6 +984,26 @@ func (c *adminServiceClient) ClearUserRateLimitOverride(ctx context.Context, req
 	return c.clearUserRateLimitOverride.CallUnary(ctx, req)
 }
 
+// GetMetalVmTelemetry calls codewire.admin.v1.AdminService.GetMetalVmTelemetry.
+func (c *adminServiceClient) GetMetalVmTelemetry(ctx context.Context, req *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error) {
+	return c.getMetalVmTelemetry.CallUnary(ctx, req)
+}
+
+// ThrottleMetalVm calls codewire.admin.v1.AdminService.ThrottleMetalVm.
+func (c *adminServiceClient) ThrottleMetalVm(ctx context.Context, req *connect.Request[v1.ThrottleMetalVmRequest]) (*connect.Response[v1.ThrottleMetalVmResponse], error) {
+	return c.throttleMetalVm.CallUnary(ctx, req)
+}
+
+// QuarantineMetalVm calls codewire.admin.v1.AdminService.QuarantineMetalVm.
+func (c *adminServiceClient) QuarantineMetalVm(ctx context.Context, req *connect.Request[v1.QuarantineMetalVmRequest]) (*connect.Response[v1.QuarantineMetalVmResponse], error) {
+	return c.quarantineMetalVm.CallUnary(ctx, req)
+}
+
+// UnquarantineMetalVm calls codewire.admin.v1.AdminService.UnquarantineMetalVm.
+func (c *adminServiceClient) UnquarantineMetalVm(ctx context.Context, req *connect.Request[v1.UnquarantineMetalVmRequest]) (*connect.Response[v1.UnquarantineMetalVmResponse], error) {
+	return c.unquarantineMetalVm.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the codewire.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// GetStats returns global environment counts and current-month usage totals.
@@ -1116,6 +1192,21 @@ type AdminServiceHandler interface {
 	// ClearUserRateLimitOverride removes one user's per-user
 	// rate_limit_overrides row and writes an audit entry if a row was removed.
 	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
+	// GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
+	// Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
+	// details for one Metal V2 sandbox (#8552).
+	GetMetalVmTelemetry(context.Context, *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error)
+	// ThrottleMetalVm applies host-enforced live cgroup v2 cpu.max throttling
+	// (1..=99%) or restores full baseline quota (100%) on a Metal V2 sandbox
+	// and writes an audit entry (#8552).
+	ThrottleMetalVm(context.Context, *connect.Request[v1.ThrottleMetalVmRequest]) (*connect.Response[v1.ThrottleMetalVmResponse], error)
+	// QuarantineMetalVm applies host-enforced quarantine containment (TAP eBPF
+	// lockdown, vm.pause, optional forensic snapshot) on a Metal V2 sandbox and
+	// writes an audit entry (#8552).
+	QuarantineMetalVm(context.Context, *connect.Request[v1.QuarantineMetalVmRequest]) (*connect.Response[v1.QuarantineMetalVmResponse], error)
+	// UnquarantineMetalVm lifts host-enforced quarantine containment on a Metal
+	// V2 sandbox and writes an audit entry (#8552).
+	UnquarantineMetalVm(context.Context, *connect.Request[v1.UnquarantineMetalVmRequest]) (*connect.Response[v1.UnquarantineMetalVmResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -1403,6 +1494,31 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceGetMetalVmTelemetryHandler := connect.NewUnaryHandler(
+		AdminServiceGetMetalVmTelemetryProcedure,
+		svc.GetMetalVmTelemetry,
+		connect.WithSchema(adminServiceMethods.ByName("GetMetalVmTelemetry")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceThrottleMetalVmHandler := connect.NewUnaryHandler(
+		AdminServiceThrottleMetalVmProcedure,
+		svc.ThrottleMetalVm,
+		connect.WithSchema(adminServiceMethods.ByName("ThrottleMetalVm")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceQuarantineMetalVmHandler := connect.NewUnaryHandler(
+		AdminServiceQuarantineMetalVmProcedure,
+		svc.QuarantineMetalVm,
+		connect.WithSchema(adminServiceMethods.ByName("QuarantineMetalVm")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceUnquarantineMetalVmHandler := connect.NewUnaryHandler(
+		AdminServiceUnquarantineMetalVmProcedure,
+		svc.UnquarantineMetalVm,
+		connect.WithSchema(adminServiceMethods.ByName("UnquarantineMetalVm")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceGetStatsProcedure:
@@ -1493,6 +1609,14 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetUserRateLimitOverrideHandler.ServeHTTP(w, r)
 		case AdminServiceClearUserRateLimitOverrideProcedure:
 			adminServiceClearUserRateLimitOverrideHandler.ServeHTTP(w, r)
+		case AdminServiceGetMetalVmTelemetryProcedure:
+			adminServiceGetMetalVmTelemetryHandler.ServeHTTP(w, r)
+		case AdminServiceThrottleMetalVmProcedure:
+			adminServiceThrottleMetalVmHandler.ServeHTTP(w, r)
+		case AdminServiceQuarantineMetalVmProcedure:
+			adminServiceQuarantineMetalVmHandler.ServeHTTP(w, r)
+		case AdminServiceUnquarantineMetalVmProcedure:
+			adminServiceUnquarantineMetalVmHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1676,4 +1800,20 @@ func (UnimplementedAdminServiceHandler) SetUserRateLimitOverride(context.Context
 
 func (UnimplementedAdminServiceHandler) ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ClearUserRateLimitOverride is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) GetMetalVmTelemetry(context.Context, *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.GetMetalVmTelemetry is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ThrottleMetalVm(context.Context, *connect.Request[v1.ThrottleMetalVmRequest]) (*connect.Response[v1.ThrottleMetalVmResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ThrottleMetalVm is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) QuarantineMetalVm(context.Context, *connect.Request[v1.QuarantineMetalVmRequest]) (*connect.Response[v1.QuarantineMetalVmResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.QuarantineMetalVm is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) UnquarantineMetalVm(context.Context, *connect.Request[v1.UnquarantineMetalVmRequest]) (*connect.Response[v1.UnquarantineMetalVmResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.UnquarantineMetalVm is not implemented"))
 }

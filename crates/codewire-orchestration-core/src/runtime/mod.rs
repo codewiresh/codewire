@@ -417,6 +417,58 @@ pub trait RuntimeLifecycle: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Fetch fresh host-side telemetry for a single `metal-v2` VM (#8552).
+    /// Non-metal drivers fail closed.
+    async fn fetch_metal_vm_telemetry(
+        &self,
+        environment_id: &str,
+    ) -> anyhow::Result<metal::VmTelemetrySnapshot> {
+        let _ = environment_id;
+        anyhow::bail!(
+            "metal-v2 VM telemetry requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Apply host-enforced live cgroup v2 `cpu.max` throttling (or restore
+    /// `100%` quota) on a `metal-v2` VM (#8552). Non-metal drivers fail closed.
+    async fn throttle_metal_vm(
+        &self,
+        environment_id: &str,
+        req: metal::ThrottleVmRequest,
+    ) -> anyhow::Result<metal::ThrottleVmResponse> {
+        let _ = (environment_id, req);
+        anyhow::bail!(
+            "metal-v2 containment requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Apply host-enforced quarantine containment (TAP eBPF lockdown,
+    /// `vm.pause`, optional forensic snapshot) on a `metal-v2` VM (#8552).
+    /// Non-metal drivers fail closed.
+    async fn quarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: metal::QuarantineVmRequest,
+    ) -> anyhow::Result<metal::QuarantineVmResponse> {
+        let _ = (environment_id, req);
+        anyhow::bail!(
+            "metal-v2 containment requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Lift host-enforced quarantine on a `metal-v2` VM (#8552). Non-metal
+    /// drivers fail closed.
+    async fn unquarantine_metal_vm(
+        &self,
+        environment_id: &str,
+        req: metal::UnquarantineVmRequest,
+    ) -> anyhow::Result<metal::QuarantineVmResponse> {
+        let _ = (environment_id, req);
+        anyhow::bail!(
+            "metal-v2 containment requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
     /// Evaluate correlated anti-abuse signals and enforce host-side containment
     /// (`throttle` / `quarantine`) on a `metal-v2` VM (#8552). Non-metal
     /// drivers fail closed.
