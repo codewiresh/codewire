@@ -1707,6 +1707,7 @@ run_dev_smoke_script_tests() {
   scripts/runtime/tests/test-smoke-dev-combinatorial-matrix.sh
   scripts/runtime/tests/test-smoke-dev-exec-soak.sh
   scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh
+  scripts/runtime/tests/test-smoke-metal-v2-release.sh
   scripts/runtime/tests/test-run-prerelease-soak-suite.sh
 STEPS
 }

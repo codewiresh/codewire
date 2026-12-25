@@ -2438,6 +2438,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/smoke-dev-combinatorial-matrix.sh|\
       scripts/runtime/dev/smoke-dev-exec-soak.sh|\
       scripts/runtime/dev/smoke-dev-rollout-under-load.sh|\
+      scripts/runtime/dev/smoke-metal-v2-release.sh|\
       scripts/runtime/dev/run-prerelease-soak-suite.sh|\
       scripts/runtime/dev/with-dev-smoke-auth.sh|\
       scripts/runtime/prod/provision-prod-smoke-user.sh|\
@@ -2476,6 +2477,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-smoke-dev-combinatorial-matrix.sh|\
       scripts/runtime/tests/test-smoke-dev-exec-soak.sh|\
       scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh|\
+      scripts/runtime/tests/test-smoke-metal-v2-release.sh|\
       scripts/runtime/tests/test-run-prerelease-soak-suite.sh|\
       scripts/runtime/tests/fixtures/local-platform/__local-credential-authority|\
       scripts/runtime/tests/test-smoke-dev.sh|\
