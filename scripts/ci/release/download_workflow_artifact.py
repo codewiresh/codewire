@@ -2,12 +2,14 @@
 """Download a Forgejo Actions workflow artifact with bounded retry and backoff.
 
 Uses the Forgejo Actions v3 runtime artifact API (ACTIONS_RUNTIME_URL,
-ACTIONS_RUNTIME_TOKEN, GITHUB_RUN_ID, and optional GITHUB_SERVER_URL for
-external container/content URLs) and retries only transient transport,
+ACTIONS_RUNTIME_TOKEN, GITHUB_RUN_ID) and retries only transient transport,
 EOF, truncation, timeout, 408, 429, and 5xx errors with exponential backoff
-(default: 4 attempts with 2s/4s/8s delays). Permanent errors (4xx other than
-408/429, missing artifact, path traversal, or checksum mismatch) fail closed
-without retrying and leave no partial files behind.
+(default: 4 attempts with 2s/4s/8s delays). External-origin URLs under
+/api/actions_pipeline/ returned by list-artifacts or list-items are rewritten
+onto ACTIONS_RUNTIME_URL so traffic stays on the internal runtime origin and
+Authorization is strictly limited to ACTIONS_RUNTIME_URL. Permanent errors
+(4xx other than 408/429, missing artifact, path traversal, or checksum
+mismatch) fail closed without retrying and leave no partial files behind.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from pathlib import Path
 from typing import Callable, TypeVar
 
 API_VERSION = "6.0-preview"
+PIPELINE_API_PREFIX = "/api/actions_pipeline/"
 DEFAULT_ATTEMPTS = 4
 DEFAULT_BASE_DELAY_SECONDS = 2.0
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -78,32 +81,52 @@ def _origin(url: str) -> Origin | None:
     return (scheme, host, port)
 
 
-def _allowed_auth_origins(runtime_url: str, server_url: str | None = None) -> frozenset[Origin]:
-    runtime_origin = _origin(runtime_url)
-    if runtime_origin is None:
+def _runtime_origin(runtime_url: str) -> Origin:
+    origin = _origin(runtime_url)
+    if origin is None:
         raise ArtifactDownloadError(f"invalid ACTIONS_RUNTIME_URL: {runtime_url!r}")
-    origins = {runtime_origin}
-    if server_url:
-        server_origin = _origin(server_url.strip())
-        if server_origin is not None:
-            origins.add(server_origin)
-    return frozenset(origins)
+    return origin
 
 
-class _AllowedOriginsAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Authorization if a redirect leaves the allowed runtime/server origins."""
+def _rewrite_pipeline_url(raw_url: str, *, base_url: str) -> str:
+    """Rewrite external-origin /api/actions_pipeline/ URLs onto ACTIONS_RUNTIME_URL.
 
-    def __init__(self, allowed_origins: frozenset[Origin]) -> None:
+    Forgejo emits fileContainerResourceUrl and contentLocation using its
+    external ROOT_URL even when runners talk to it over an internal
+    ACTIONS_RUNTIME_URL. Rewriting pipeline API paths onto ACTIONS_RUNTIME_URL
+    keeps traffic on the internal runtime origin and ensures Authorization is
+    never sent to any other origin. Non-pipeline URLs are returned unchanged
+    without Authorization.
+    """
+    resolved = urllib.parse.urljoin(base_url, raw_url)
+    parts = urllib.parse.urlsplit(resolved)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return resolved
+    if parts.username is not None or parts.password is not None:
+        return resolved
+    if not parts.path.startswith(PIPELINE_API_PREFIX):
+        return resolved
+    if any(seg == ".." for seg in parts.path.split("/")):
+        return resolved
+    base_parts = urllib.parse.urlsplit(base_url)
+    return urllib.parse.urlunsplit(
+        (base_parts.scheme, base_parts.netloc, parts.path, parts.query, parts.fragment)
+    )
+
+
+class _SameOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization if a redirect leaves the runtime API origin."""
+
+    def __init__(self, runtime_origin: Origin) -> None:
         super().__init__()
-        self._allowed_origins = allowed_origins
+        self._runtime_origin = runtime_origin
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            new_origin = _origin(new_req.full_url)
-            if new_origin is None or new_origin not in self._allowed_origins:
-                new_req.remove_header("Authorization")
-                new_req.unredirected_hdrs.pop("Authorization", None)
+        if new_req is not None and _origin(new_req.full_url) != self._runtime_origin:
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
         return new_req
 
 
@@ -252,14 +275,13 @@ def _append_query_param(url: str, key: str, value: str) -> str:
 def _build_request(
     url: str,
     *,
-    allowed_origins: frozenset[Origin],
+    runtime_origin: Origin,
     token: str,
     accept: str | None = None,
     accept_encoding: str | None = None,
 ) -> urllib.request.Request:
     headers: dict[str, str] = {}
-    url_origin = _origin(url)
-    if url_origin is not None and url_origin in allowed_origins:
+    if _origin(url) == runtime_origin:
         headers["Authorization"] = f"Bearer {token}"
     if accept is not None:
         headers["Accept"] = accept
@@ -272,13 +294,13 @@ def _fetch_json(
     opener: urllib.request.OpenerDirector,
     url: str,
     *,
-    allowed_origins: frozenset[Origin],
+    runtime_origin: Origin,
     token: str,
     timeout: float,
 ) -> dict:
     req = _build_request(
         url,
-        allowed_origins=allowed_origins,
+        runtime_origin=runtime_origin,
         token=token,
         accept=f"application/json;api-version={API_VERSION}",
     )
@@ -308,7 +330,7 @@ def _stream_file(
     url: str,
     target: Path,
     *,
-    allowed_origins: frozenset[Origin],
+    runtime_origin: Origin,
     token: str,
     timeout: float,
     attempt: int,
@@ -318,7 +340,7 @@ def _stream_file(
     partial = target.parent / f".{target.name}.partial.{os.getpid()}.{attempt}"
     req = _build_request(
         url,
-        allowed_origins=allowed_origins,
+        runtime_origin=runtime_origin,
         token=token,
         accept_encoding="gzip",
     )
@@ -386,7 +408,6 @@ def download_artifact(
     runtime_url: str,
     runtime_token: str,
     run_id: str,
-    server_url: str | None = None,
     attempts: int = DEFAULT_ATTEMPTS,
     base_delay: float = DEFAULT_BASE_DELAY_SECONDS,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -399,12 +420,12 @@ def download_artifact(
         raise ArtifactDownloadError(f"invalid GITHUB_RUN_ID: {run_id!r}")
     if not runtime_token:
         raise ArtifactDownloadError("ACTIONS_RUNTIME_TOKEN is empty")
-    allowed_origins = _allowed_auth_origins(runtime_url, server_url)
+    runtime_origin = _runtime_origin(runtime_url)
     if expected_sha256 is not None and not SHA256_RE.match(expected_sha256):
         raise ArtifactDownloadError("--sha256 must be 64 lowercase hexadecimal digits")
 
     base_url = runtime_url if runtime_url.endswith("/") else runtime_url + "/"
-    opener = urllib.request.build_opener(_AllowedOriginsAuthRedirectHandler(allowed_origins))
+    opener = urllib.request.build_opener(_SameOriginAuthRedirectHandler(runtime_origin))
 
     list_url = (
         f"{base_url}_apis/pipelines/workflows/{run_id}/artifacts"
@@ -418,7 +439,7 @@ def download_artifact(
         fn=lambda _attempt: _fetch_json(
             opener,
             list_url,
-            allowed_origins=allowed_origins,
+            runtime_origin=runtime_origin,
             token=runtime_token,
             timeout=timeout,
         ),
@@ -441,7 +462,7 @@ def download_artifact(
         raise ArtifactDownloadError(f"artifact {name!r} missing fileContainerResourceUrl")
 
     container_url = _append_query_param(
-        urllib.parse.urljoin(base_url, container_raw),
+        _rewrite_pipeline_url(container_raw, base_url=base_url),
         "itemPath",
         name,
     )
@@ -453,7 +474,7 @@ def download_artifact(
         fn=lambda _attempt: _fetch_json(
             opener,
             container_url,
-            allowed_origins=allowed_origins,
+            runtime_origin=runtime_origin,
             token=runtime_token,
             timeout=timeout,
         ),
@@ -485,7 +506,7 @@ def download_artifact(
             raise ArtifactDownloadError(f"artifact {name!r} has malformed file entry")
         rel_path = _safe_relative_path(name, item_path)
         target = _resolve_target_path(dest_dir, rel_path)
-        content_url = urllib.parse.urljoin(base_url, content_raw)
+        content_url = _rewrite_pipeline_url(content_raw, base_url=base_url)
 
         _with_retries(
             op="download-file",
@@ -496,7 +517,7 @@ def download_artifact(
                 opener,
                 u,
                 t,
-                allowed_origins=allowed_origins,
+                runtime_origin=runtime_origin,
                 token=runtime_token,
                 timeout=timeout,
                 attempt=attempt,
@@ -556,7 +577,6 @@ def main(argv: list[str] | None = None) -> int:
     runtime_url = os.environ.get("ACTIONS_RUNTIME_URL", "")
     runtime_token = os.environ.get("ACTIONS_RUNTIME_TOKEN", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
-    server_url = os.environ.get("GITHUB_SERVER_URL") or None
     try:
         files = download_artifact(
             name=args.name,
@@ -564,7 +584,6 @@ def main(argv: list[str] | None = None) -> int:
             runtime_url=runtime_url,
             runtime_token=runtime_token,
             run_id=run_id,
-            server_url=server_url,
             attempts=args.attempts,
             base_delay=args.base_delay,
             timeout=args.timeout,

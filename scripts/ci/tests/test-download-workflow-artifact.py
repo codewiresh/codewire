@@ -400,7 +400,7 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
             self.assertEqual((dest / "blob.bin").read_bytes(), b"external-payload")
             self.assertEqual(ext.requests, [("/external/blob", None)])
 
-    def test_attaches_bearer_token_for_github_server_url_container_and_content(self) -> None:
+    def test_rewrites_external_pipeline_container_and_content_onto_runtime_url(self) -> None:
         payload = b"external-root-url-artifact-bytes"
         with (
             _MockArtifactServer() as internal,
@@ -408,12 +408,11 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
         ):
             prefix = f"/api/actions_pipeline/_apis/pipelines/workflows/{internal.run_id}/artifacts"
-            internal.artifacts["art"] = {"bundle.tar": b"unused"}
+            internal.artifacts["art"] = {"bundle.tar": payload}
             internal.custom_container_urls["art"] = (
                 f"{external.server_url}{prefix}/container-1/download_url"
             )
-            external.artifacts["art"] = {"bundle.tar": payload}
-            external.custom_content_locations["art/bundle.tar"] = (
+            internal.custom_content_locations["art/bundle.tar"] = (
                 f"{external.server_url}{prefix}/1/download?item=art/bundle.tar"
             )
             dest = Path(tmp) / "out"
@@ -423,34 +422,26 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
                 runtime_url=internal.runtime_url,
                 runtime_token=internal.expected_token,
                 run_id=internal.run_id,
-                server_url=external.server_url,
                 attempts=2,
                 base_delay=0.0,
             )
             self.assertEqual(files, [dest.resolve() / "bundle.tar"])
             self.assertEqual((dest / "bundle.tar").read_bytes(), payload)
-            self.assertEqual(len(external.requests), 2)
-            for _path, auth in external.requests:
+            # All pipeline traffic stayed on ACTIONS_RUNTIME_URL with Bearer auth;
+            # the external host received zero requests and zero tokens.
+            self.assertEqual(external.requests, [])
+            self.assertEqual(len(internal.requests), 3)
+            for _path, auth in internal.requests:
                 self.assertEqual(auth, f"Bearer {internal.expected_token}")
 
-    def test_preserves_bearer_token_on_redirect_to_github_server_url_and_strips_for_third_party(
-        self,
-    ) -> None:
-        payload = b"redirected-to-server-url-bytes"
+    def test_arbitrary_external_content_location_does_not_rewrite_and_strips_auth(self) -> None:
         with (
             _MockArtifactServer() as internal,
-            _MockArtifactServer() as external,
             _MockArtifactServer() as third_party,
             tempfile.TemporaryDirectory() as tmp,
         ):
-            prefix = f"/api/actions_pipeline/_apis/pipelines/workflows/{internal.run_id}/artifacts"
-            internal.artifacts["art"] = {"a.bin": b"unused", "b.bin": b"unused"}
-            internal.external_url = (
-                f"{external.server_url}{prefix}/1/download?item=art/a.bin"
-            )
-            internal.download_plan = ["redirect_external", "ok"]
-            external.artifacts["art"] = {"a.bin": payload}
-            internal.custom_content_locations["art/b.bin"] = (
+            internal.artifacts["art"] = {"blob.bin": b"unused"}
+            internal.custom_content_locations["art/blob.bin"] = (
                 f"{third_party.server_url}/external/blob"
             )
 
@@ -461,29 +452,21 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
                 runtime_url=internal.runtime_url,
                 runtime_token=internal.expected_token,
                 run_id=internal.run_id,
-                server_url=external.server_url,
                 attempts=2,
                 base_delay=0.0,
             )
-            self.assertEqual((dest / "a.bin").read_bytes(), payload)
-            self.assertEqual((dest / "b.bin").read_bytes(), b"external-payload")
-            self.assertEqual(
-                external.requests,
-                [(f"{prefix}/1/download?item=art/a.bin", f"Bearer {internal.expected_token}")],
-            )
+            self.assertEqual((dest / "blob.bin").read_bytes(), b"external-payload")
             self.assertEqual(third_party.requests, [("/external/blob", None)])
 
-    def test_strips_bearer_token_for_unknown_container_origin_even_with_server_url(self) -> None:
+    def test_non_pipeline_external_container_fails_closed_without_sending_auth(self) -> None:
         with (
             _MockArtifactServer() as internal,
-            _MockArtifactServer() as external,
             _MockArtifactServer() as rogue,
             tempfile.TemporaryDirectory() as tmp,
         ):
-            prefix = f"/api/actions_pipeline/_apis/pipelines/workflows/{internal.run_id}/artifacts"
             internal.artifacts["art"] = {"file.bin": b"unused"}
             internal.custom_container_urls["art"] = (
-                f"{rogue.server_url}{prefix}/container-1/download_url"
+                f"{rogue.server_url}/other/container-1/download_url"
             )
             rogue.artifacts["art"] = {"file.bin": b"secret"}
 
@@ -495,7 +478,6 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
                     runtime_url=internal.runtime_url,
                     runtime_token=internal.expected_token,
                     run_id=internal.run_id,
-                    server_url=external.server_url,
                     attempts=2,
                     base_delay=0.0,
                 )
@@ -503,57 +485,75 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
             self.assertEqual(len(rogue.requests), 1)
             self.assertIsNone(rogue.requests[0][1])
 
-    def test_allowed_origin_normalization_and_fail_closed_rules(self) -> None:
-        allowed = DWA._allowed_auth_origins(
-            "http://forgejo.internal:3000/api/actions_pipeline/",
-            "https://Git.Example.COM:443/",
+    def test_pipeline_rewrite_and_strict_runtime_origin_auth_rules(self) -> None:
+        base_url = "https://runtime.example:8443/api/actions_pipeline/"
+        runtime_origin = DWA._runtime_origin(base_url)
+
+        # External /api/actions_pipeline/ URLs rewrite onto ACTIONS_RUNTIME_URL.
+        rewritten = DWA._rewrite_pipeline_url(
+            "https://git.example.com/api/actions_pipeline/_apis/pipelines/workflows/1/artifacts/c/download_url?itemPath=a",
+            base_url=base_url,
         )
-        # Runtime origin and normalized GITHUB_SERVER_URL origin are authorized.
-        req_runtime = DWA._build_request(
-            "http://forgejo.internal:3000/api/actions_pipeline/items",
-            allowed_origins=allowed,
+        self.assertEqual(
+            rewritten,
+            "https://runtime.example:8443/api/actions_pipeline/_apis/pipelines/workflows/1/artifacts/c/download_url?itemPath=a",
+        )
+        req_rewritten = DWA._build_request(
+            rewritten,
+            runtime_origin=runtime_origin,
             token="tok",
         )
-        self.assertEqual(req_runtime.get_header("Authorization"), "Bearer tok")
+        self.assertEqual(req_rewritten.get_header("Authorization"), "Bearer tok")
 
-        req_server = DWA._build_request(
-            "https://git.example.com/api/actions_pipeline/items",
-            allowed_origins=allowed,
+        # Non-pipeline external URLs are not rewritten and never receive Authorization.
+        external_url = DWA._rewrite_pipeline_url(
+            "https://storage.example.com/buckets/art/blob.bin?sig=1",
+            base_url=base_url,
+        )
+        self.assertEqual(external_url, "https://storage.example.com/buckets/art/blob.bin?sig=1")
+        req_external = DWA._build_request(
+            external_url,
+            runtime_origin=runtime_origin,
             token="tok",
         )
-        self.assertEqual(req_server.get_header("Authorization"), "Bearer tok")
+        self.assertIsNone(req_external.get_header("Authorization"))
 
-        # Scheme downgrade (https -> http) on server host must not attach Authorization.
+        # Path traversal under /api/actions_pipeline/ is not rewritten and gets no Authorization.
+        traversal_url = DWA._rewrite_pipeline_url(
+            "https://evil.example.com/api/actions_pipeline/../steal",
+            base_url=base_url,
+        )
+        self.assertEqual(traversal_url, "https://evil.example.com/api/actions_pipeline/../steal")
+        req_traversal = DWA._build_request(
+            traversal_url,
+            runtime_origin=runtime_origin,
+            token="tok",
+        )
+        self.assertIsNone(req_traversal.get_header("Authorization"))
+
+        # Scheme downgrade and embedded userinfo never receive Authorization.
         req_downgrade = DWA._build_request(
-            "http://git.example.com/api/actions_pipeline/items",
-            allowed_origins=allowed,
+            "http://runtime.example:8443/api/actions_pipeline/items",
+            runtime_origin=runtime_origin,
             token="tok",
         )
         self.assertIsNone(req_downgrade.get_header("Authorization"))
 
-        # Third-party host and embedded userinfo must not attach Authorization.
-        req_third_party = DWA._build_request(
-            "https://evil.example.com/api/actions_pipeline/items",
-            allowed_origins=allowed,
-            token="tok",
-        )
-        self.assertIsNone(req_third_party.get_header("Authorization"))
-
-        req_userinfo = DWA._build_request(
+        userinfo_url = DWA._rewrite_pipeline_url(
             "https://user:pass@git.example.com/api/actions_pipeline/items",
-            allowed_origins=allowed,
+            base_url=base_url,
+        )
+        self.assertEqual(userinfo_url, "https://user:pass@git.example.com/api/actions_pipeline/items")
+        req_userinfo = DWA._build_request(
+            userinfo_url,
+            runtime_origin=runtime_origin,
             token="tok",
         )
         self.assertIsNone(req_userinfo.get_header("Authorization"))
 
-        # Non-http(s) GITHUB_SERVER_URL is ignored (fail-closed).
-        allowed_invalid_server = DWA._allowed_auth_origins(
-            "http://forgejo.internal:3000/api/actions_pipeline/",
-            "ftp://git.example.com/",
-        )
-        self.assertEqual(len(allowed_invalid_server), 1)
-
-    def test_cli_end_to_end_uses_github_server_url_env(self) -> None:
+    def test_cli_end_to_end_rewrites_external_pipeline_urls_even_when_server_url_is_internal(
+        self,
+    ) -> None:
         payload = b"cli-external-root-url-bytes"
         expected_sha = hashlib.sha256(payload).hexdigest()
         with (
@@ -562,12 +562,11 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
         ):
             prefix = f"/api/actions_pipeline/_apis/pipelines/workflows/{internal.run_id}/artifacts"
-            internal.artifacts["cw-release-runtime-135406"] = {"runtime.tar": b"unused"}
+            internal.artifacts["cw-release-runtime-135406"] = {"runtime.tar": payload}
             internal.custom_container_urls["cw-release-runtime-135406"] = (
                 f"{external.server_url}{prefix}/container-1/download_url"
             )
-            external.artifacts["cw-release-runtime-135406"] = {"runtime.tar": payload}
-            external.custom_content_locations["cw-release-runtime-135406/runtime.tar"] = (
+            internal.custom_content_locations["cw-release-runtime-135406/runtime.tar"] = (
                 f"{external.server_url}{prefix}/1/download?item=cw-release-runtime-135406/runtime.tar"
             )
             dest = Path(tmp) / "runtime"
@@ -576,7 +575,7 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
                 "ACTIONS_RUNTIME_URL": internal.runtime_url,
                 "ACTIONS_RUNTIME_TOKEN": internal.expected_token,
                 "GITHUB_RUN_ID": internal.run_id,
-                "GITHUB_SERVER_URL": external.server_url,
+                "GITHUB_SERVER_URL": internal.server_url,
                 "ARTIFACT_DOWNLOAD_ATTEMPTS": "2",
                 "ARTIFACT_DOWNLOAD_BASE_DELAY_SECONDS": "0",
             }
@@ -599,6 +598,7 @@ class DownloadWorkflowArtifactTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual((dest / "runtime.tar").read_bytes(), payload)
+            self.assertEqual(external.requests, [])
             self.assertNotIn(internal.expected_token, proc.stdout + proc.stderr)
 
     def test_cli_end_to_end_retries_and_succeeds(self) -> None:
