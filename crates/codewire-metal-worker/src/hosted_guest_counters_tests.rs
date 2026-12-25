@@ -34,6 +34,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         config,
         pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
         vms: Mutex::new(HashMapEntry::new()),
+        bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
         engine_roots: Mutex::new(HashMap::new()),
         runtime_logs: Arc::new(RuntimeLogStore::default()),
         warm_pool: None,
@@ -169,5 +170,187 @@ async fn hosted_guest_vmm_backend_counters_fails_when_api_socket_missing() {
     assert!(
         err.to_string().contains("vm.counters") || err.to_string().contains("connect"),
         "unexpected error: {err}"
+    );
+}
+
+fn sample_uffd_launch_spec(root: &std::path::Path, vm_id: &str) -> crate::vmm::VmmLaunchSpec {
+    crate::vmm::VmmLaunchSpec {
+        vm_id: vm_id.to_owned(),
+        vm_state_dir: root.join("vms").join(vm_id),
+        uid_slot: crate::uid_pool::UidSlot {
+            slot_index: 0,
+            uid: 200_000,
+            gid: 200_000,
+        },
+        resources: crate::types::VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        launch_mode: crate::types::LaunchMode::UffdLazyWake {
+            snapshot_id: "snap-1".to_owned(),
+            peer_worker_url: None,
+            r2_source: None,
+        },
+        kernel_path: root.join("vmlinux"),
+        disk_path: root.join("vms").join(vm_id).join("disk.raw"),
+        snapshot_dir: Some(root.join("snapshots").join("snap-1")),
+        netns_path: None,
+        cgroup_path: None,
+        image_ref: None,
+        restore_generation: None,
+        inline_binding: None,
+        confidential: None,
+    }
+}
+
+#[tokio::test]
+async fn hosted_guest_vmm_backend_refuses_confidential_sev_snp_uffd_lazy_wake_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let backend = test_hosted_backend(tmp.path());
+    let mut spec = sample_uffd_launch_spec(tmp.path(), "vm-conf-uffd");
+    spec.confidential = Some(crate::confidential::ConfidentialVmmSpec {
+        igvm_path: tmp.path().join("stage0.igvm"),
+        host_data_hex: "a".repeat(64),
+        init_data_disk_path: tmp.path().join("init_data.raw"),
+    });
+
+    let launch_err = backend
+        .launch(&spec)
+        .await
+        .expect_err("confidential SEV-SNP UffdLazyWake must fail closed on launch()");
+    assert!(
+        launch_err.to_string().contains("SEV-SNP") && launch_err.to_string().contains("ColdBoot"),
+        "unexpected error: {launch_err}"
+    );
+
+    let claim_err = backend.launch_with_claim_uid(&spec, None).await.expect_err(
+        "confidential SEV-SNP UffdLazyWake must fail closed on launch_with_claim_uid()",
+    );
+    assert!(
+        claim_err.to_string().contains("SEV-SNP") && claim_err.to_string().contains("ColdBoot"),
+        "unexpected error: {claim_err}"
+    );
+    assert_eq!(backend.bare_uffd_vms.active_count(), 0);
+}
+
+#[tokio::test]
+async fn hosted_guest_vmm_backend_bare_uffd_launch_refuses_missing_snapshot_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let backend = test_hosted_backend(tmp.path());
+
+    let mut no_snap = sample_uffd_launch_spec(tmp.path(), "vm-uffd-no-snap");
+    no_snap.snapshot_dir = None;
+    let err = backend
+        .launch(&no_snap)
+        .await
+        .expect_err("UffdLazyWake without snapshot_dir must fail closed");
+    assert!(
+        err.to_string().contains("snapshot_dir"),
+        "unexpected error: {err}"
+    );
+
+    let missing_snap = sample_uffd_launch_spec(tmp.path(), "vm-uffd-missing-snap");
+    let err = backend
+        .launch(&missing_snap)
+        .await
+        .expect_err("UffdLazyWake with nonexistent snapshot_dir must fail closed");
+    assert!(
+        err.to_string().contains("snapshot") || err.to_string().contains("not found"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(backend.bare_uffd_vms.active_count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_guest_vmm_backend_fatal_fault_callback_terminates_bare_uffd_vmm_child() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend = Arc::new(test_hosted_backend(tmp.path()));
+    let sock_path = tmp.path().join("ch-fatal.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+    let shutdown_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown_seen);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+            else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let Ok(n) = stream.read(&mut req_buf).await else {
+                break;
+            };
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req.starts_with("PUT /api/v1/vm.shutdown")
+                || req.starts_with("PUT /api/v1/vmm.shutdown")
+            {
+                shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    // Spawn a real long-lived child process standing in for the bare CH VMM.
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("trap 'exit 0' TERM; while :; do sleep 0.05; done")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn stand-in bare VMM child");
+    let pid = child.id();
+    backend
+        .bare_uffd_vms
+        .insert_test_child("vm-uffd-fatal", child);
+    assert_eq!(backend.bare_uffd_vms.active_count(), 1);
+    assert_eq!(backend.supervisor_pid("vm-uffd-fatal"), Some(pid));
+
+    let handle = VmmHandle {
+        pid,
+        api_socket: sock_path,
+    };
+
+    // Wire the same FatalFaultCallback pattern used by MetalVmManager: on an
+    // unrecoverable UFFD/AEAD/R2 error, destroy the guest immediately.
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_tx = Arc::clone(&done);
+    let backend_cb = Arc::clone(&backend);
+    let handle_cb = handle.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+    let on_fatal_fault: crate::uffd_bridge::FatalFaultCallback = Arc::new(move |_reason| {
+        let backend_cb = Arc::clone(&backend_cb);
+        let handle_cb = handle_cb.clone();
+        let done_tx = Arc::clone(&done_tx);
+        rt_handle.spawn(async move {
+            backend_cb
+                .destroy("vm-uffd-fatal", &handle_cb)
+                .await
+                .expect("destroy bare UFFD VMM on fatal fault");
+            done_tx.notify_one();
+        });
+    });
+
+    on_fatal_fault("injected AEAD authentication tag mismatch");
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("FatalFaultCallback must terminate bare UFFD VMM promptly");
+    let _ = server.await;
+
+    assert_eq!(backend.bare_uffd_vms.active_count(), 0);
+    assert_eq!(backend.supervisor_pid("vm-uffd-fatal"), None);
+    assert!(
+        shutdown_seen.load(std::sync::atomic::Ordering::Acquire),
+        "teardown should issue clean vm.shutdown / vmm.shutdown before SIGTERM"
     );
 }

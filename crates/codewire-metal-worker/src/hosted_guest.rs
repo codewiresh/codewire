@@ -1038,6 +1038,7 @@ pub struct HostedGuestVmmBackend {
     /// `FileIdentity + (ctime, mtime)` revalidation (#8109).
     pre_admitted_runtime: Arc<tokio::sync::OnceCell<Option<PreAdmittedMetalRuntime>>>,
     vms: Mutex<HashMapEntry>,
+    bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry,
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
     /// `stop` -> `start` cycles so `destroy` always cleans it up with 0 leaks.
     engine_roots: Mutex<HashMap<String, (PathBuf, u32)>>,
@@ -1237,6 +1238,7 @@ impl HostedGuestVmmBackend {
             config,
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
@@ -2904,6 +2906,13 @@ impl HostedGuestVmmBackend {
         crate::hosted_guest_confidential::resolve_admitted_igvm_path(&self.config.runtime_root)
     }
 
+    fn cloud_hypervisor_binary(&self) -> PathBuf {
+        self.config
+            .runtime_root
+            .join("artifacts")
+            .join("cloud-hypervisor")
+    }
+
     async fn launch_confidential(
         &self,
         spec: &VmmLaunchSpec,
@@ -3060,6 +3069,26 @@ impl VmmBackend for HostedGuestVmmBackend {
         spec: &VmmLaunchSpec,
         on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
     ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+        if spec.confidential.is_some() && !matches!(spec.launch_mode, LaunchMode::ColdBoot) {
+            return Err(WorkerError::Vmm(
+                "confidential SEV-SNP VMs only support ColdBoot; snapshot fork, UFFD wake, and live migration are forbidden"
+                    .into(),
+            ));
+        }
+
+        if matches!(spec.launch_mode, LaunchMode::UffdLazyWake { .. }) {
+            let ch_binary = self.cloud_hypervisor_binary();
+            let handle = self
+                .bare_uffd_vms
+                .launch_bare_uffd_vmm(&ch_binary, spec)
+                .await?;
+            return Ok(crate::vmm::VmmLaunchOutcome {
+                handle,
+                claim_uid_override: None,
+                tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+            });
+        }
+
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -3483,7 +3512,10 @@ impl VmmBackend for HostedGuestVmmBackend {
         })
     }
 
-    async fn stop(&self, vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+    async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        if self.bare_uffd_vms.teardown(vm_id, handle).await {
+            return Ok(());
+        }
         let active = self
             .vms
             .lock()
@@ -3513,6 +3545,7 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        let _ = self.bare_uffd_vms.teardown(vm_id, handle).await;
         let active = self
             .vms
             .lock()
@@ -3596,11 +3629,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         spec: &VmmLaunchSpec,
         io_limits: crate::vmm::DiskIoLimits,
     ) -> crate::admission::VmmConfinementPosture {
-        let ch_bin = self
-            .config
-            .runtime_root
-            .join("artifacts")
-            .join("cloud-hypervisor");
+        let ch_bin = self.cloud_hypervisor_binary();
         crate::vmm::CloudHypervisorArgs::derive_confinement_posture(&ch_bin, spec, Some(io_limits))
     }
 
@@ -3610,6 +3639,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .and_then(|active| active.child.id())
+            .or_else(|| self.bare_uffd_vms.pid(vm_id))
     }
 
     fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {
@@ -4252,6 +4282,7 @@ mod tests {
             config,
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,

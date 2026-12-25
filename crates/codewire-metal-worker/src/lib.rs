@@ -20,6 +20,8 @@ pub mod hosted_guest_confidential;
 pub mod hosted_guest_launcher;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_sleep;
+#[cfg(feature = "hosted-guest")]
+pub mod hosted_guest_uffd;
 pub mod manager;
 mod manager_captures;
 mod manager_containment;

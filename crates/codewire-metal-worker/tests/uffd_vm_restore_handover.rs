@@ -933,3 +933,54 @@ async fn confidential_sev_snp_unconditionally_refuses_uffd_lazy_wake_at_every_la
         .expect_err("manager must refuse confidential UffdLazyWake");
     assert!(matches!(err, WorkerError::InvalidRequest(_)));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bare_vmm_seccomp_filter_denies_sys_userfaultfd() {
+    use codewire_confinement::metal_vmm::{
+        MetalVmmIdentity, drop_to_unprivileged_identity, prepare_metal_vmm_syscall_filter,
+    };
+
+    const SUBPROCESS_ENV: &str = "CW_UFFD_SECCOMP_SUBPROCESS";
+
+    if std::env::var_os(SUBPROCESS_ENV).is_some() {
+        // SAFETY: `getuid`/`getgid` take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let (target_uid, target_gid) = if uid == 0 || gid == 0 {
+            (200_020, 200_020)
+        } else {
+            (uid, gid)
+        };
+        let identity =
+            MetalVmmIdentity::new(target_uid, target_gid).expect("valid unprivileged id");
+        let mut seccomp = prepare_metal_vmm_syscall_filter();
+        drop_to_unprivileged_identity(identity).expect("drop to unprivileged identity");
+        seccomp.install().expect("install VMM seccomp filter");
+
+        // SAFETY: `SYS_userfaultfd` with flags `O_CLOEXEC` is intercepted by
+        // the seccomp deny list and must fail with `EPERM` so the confined VMM
+        // can never mint a UFFD via syscall (only via `USERFAULTFD_IOC_NEW` on
+        // the `/dev/userfaultfd` fd passed over `SCM_RIGHTS`).
+        let rc = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC) };
+        assert_eq!(rc, -1, "SYS_userfaultfd must be denied inside confined VMM");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "SYS_userfaultfd must fail with EPERM under VMM seccomp filter"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("bare_vmm_seccomp_filter_denies_sys_userfaultfd")
+        .arg("--nocapture")
+        .env(SUBPROCESS_ENV, "1")
+        .status()
+        .expect("spawn seccomp verification subprocess");
+    assert!(
+        status.success(),
+        "seccomp SYS_userfaultfd deny subprocess failed: {status:?}"
+    );
+}
