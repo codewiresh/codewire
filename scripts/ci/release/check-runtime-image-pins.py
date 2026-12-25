@@ -10,12 +10,23 @@ Input closures are resolved directly from `scripts/ci/plan/artifact-graph.json`,
 workspace `Cargo.toml` manifests, and `Cargo.lock` at the candidate commit so
 this check runs offline in well under a second and stays aligned with CI's
 artifact planner.
+
+Deadlock avoidance for `pod-runtime`: `deploy-dev.yaml` builds `pod-runtime`
+with `LOCAL_RUNTIME_NO_BUILD=1`, which skips building and signing the image
+whenever any Linux runtime part (`SIDE_PARTS["linux"]` in
+`scripts/ci/release/local_runtime_parts.py`) has a cache miss. Only
+`cli-release.yaml` populates newly changed runtime-part recipes in the cache,
+so `pod-runtime` staleness is deferred when at least one Linux runtime-part
+recipe has changed between the pinned commit and the candidate commit.
+`cw-metal-worker` and invalid/unpinned digests always fail closed.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
+import hashlib
 import json
 import re
 import subprocess
@@ -34,6 +45,8 @@ METAL_WORKER_PIN_RE = re.compile(
     re.MULTILINE,
 )
 ARTIFACT_GRAPH_PATH = "scripts/ci/plan/artifact-graph.json"
+LOCAL_RUNTIME_PARTS_PATH = "scripts/ci/release/local_runtime_parts.py"
+LOCAL_RUNTIME_SOURCES_PATH = "scripts/ci/release/local-runtime-sources.json"
 
 
 class PinCheckError(RuntimeError):
@@ -83,6 +96,207 @@ def _git_show_optional(root: Path, commit: str, path: str) -> str | None:
     if completed.returncode != 0:
         return None
     return completed.stdout
+
+
+def _git_show_bytes_optional(root: Path, commit: str, path: str) -> bytes | None:
+    completed = subprocess.run(
+        ["git", "-C", str(root), "show", f"{commit}:{path}"],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _eval_static_ast(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Evaluate constant literal expressions (plus tuple/list concatenation) without executing code."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_static_ast(elt, env) for elt in node.elts)
+    if isinstance(node, ast.List):
+        return [_eval_static_ast(elt, env) for elt in node.elts]
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for key, val in zip(node.keys, node.values):
+            if key is None:
+                raise ValueError("dict unpacking unsupported")
+            out[_eval_static_ast(key, env)] = _eval_static_ast(val, env)
+        return out
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_static_ast(node.left, env)
+        right = _eval_static_ast(node.right, env)
+        if type(left) is type(right) and isinstance(left, (tuple, list, str)):
+            return left + right
+    raise ValueError(f"unsupported AST node {type(node).__name__}")
+
+
+def _load_linux_runtime_parts_spec(
+    root: Path, commit: str, *, strict: bool
+) -> tuple[tuple[str, ...], dict[str, Any]] | None:
+    src = _git_show_optional(root, commit, LOCAL_RUNTIME_PARTS_PATH)
+    if src is None:
+        return None
+    try:
+        tree = ast.parse(src, filename=LOCAL_RUNTIME_PARTS_PATH)
+    except SyntaxError as exc:
+        if strict:
+            raise PinCheckError(
+                f"failed to parse {LOCAL_RUNTIME_PARTS_PATH} at {commit[:12]}: {exc}"
+            ) from exc
+        return None
+
+    env: dict[str, Any] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            name = stmt.targets[0].id
+            try:
+                env[name] = _eval_static_ast(stmt.value, env)
+            except ValueError:
+                continue
+
+    side_parts = env.get("SIDE_PARTS")
+    parts = env.get("PARTS")
+    if (
+        not isinstance(side_parts, dict)
+        or not isinstance(side_parts.get("linux"), (tuple, list))
+        or not isinstance(parts, dict)
+    ):
+        if strict:
+            raise PinCheckError(
+                f"could not extract Linux SIDE_PARTS/PARTS from {LOCAL_RUNTIME_PARTS_PATH} at {commit[:12]}"
+            )
+        return None
+    linux_parts = tuple(str(name) for name in side_parts["linux"])
+    return linux_parts, parts
+
+
+def _compute_linux_part_recipes(
+    root: Path, commit: str, *, strict: bool
+) -> dict[str, str] | None:
+    spec = _load_linux_runtime_parts_spec(root, commit, strict=strict)
+    if spec is None:
+        return None
+    linux_parts, parts = spec
+    pins_raw = _git_show_optional(root, commit, LOCAL_RUNTIME_SOURCES_PATH)
+    if pins_raw is None:
+        if strict:
+            raise PinCheckError(
+                f"{LOCAL_RUNTIME_SOURCES_PATH} not found at {commit[:12]}"
+            )
+        return None
+    try:
+        pins_doc = json.loads(pins_raw)
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise PinCheckError(
+                f"invalid JSON in {LOCAL_RUNTIME_SOURCES_PATH} at {commit[:12]}: {exc}"
+            ) from exc
+        return None
+
+    recipes: dict[str, str] = {}
+    for part_name in linux_parts:
+        shape = parts.get(part_name)
+        if not isinstance(shape, dict):
+            if strict:
+                raise PinCheckError(
+                    f"Linux runtime part {part_name!r} missing from PARTS at {commit[:12]}"
+                )
+            continue
+        selected: dict[str, Any] = {}
+        missing_input = False
+        for pin_path in shape.get("pins") or ():
+            value: Any = pins_doc
+            for key in pin_path:
+                if not isinstance(value, dict) or key not in value:
+                    missing_input = True
+                    break
+                value = value[key]
+            if missing_input:
+                break
+            selected[".".join(pin_path)] = value
+        if missing_input:
+            if strict:
+                raise PinCheckError(
+                    f"runtime part {part_name!r} references missing pin at {commit[:12]}"
+                )
+            continue
+
+        files: dict[str, str] = {}
+        for rel in shape.get("files") or ():
+            blob = _git_show_bytes_optional(root, commit, rel)
+            if blob is None:
+                missing_input = True
+                break
+            files[rel] = hashlib.sha256(blob).hexdigest()
+        if missing_input:
+            if strict:
+                raise PinCheckError(
+                    f"runtime part {part_name!r} references missing file at {commit[:12]}"
+                )
+            continue
+
+        for tree_prefix in shape.get("trees") or ():
+            tree_arg = tree_prefix.rstrip("/")
+            tree_out = _git(root, "ls-tree", "-r", "--name-only", commit, "--", tree_arg)
+            tree_paths = sorted(line for line in tree_out.splitlines() if line.strip())
+            if not tree_paths:
+                missing_input = True
+                break
+            for rel in tree_paths:
+                blob = _git_show_bytes_optional(root, commit, rel)
+                if blob is None:
+                    missing_input = True
+                    break
+                files[rel] = hashlib.sha256(blob).hexdigest()
+            if missing_input:
+                break
+        if missing_input:
+            if strict:
+                raise PinCheckError(
+                    f"runtime part {part_name!r} references missing tree at {commit[:12]}"
+                )
+            continue
+
+        inputs: dict[str, Any] = {
+            "part": part_name,
+            "files": files,
+            "pins": selected,
+            "host": None,
+        }
+        if "arch" in shape:
+            inputs["arch"] = shape["arch"]
+        if "signing" in shape:
+            inputs["signing"] = shape["signing"]
+        canonical = (
+            json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+        recipes[part_name] = hashlib.sha256(canonical).hexdigest()
+    return recipes
+
+
+def _changed_linux_runtime_parts(
+    root: Path, pin_commit: str, commit: str
+) -> tuple[str, ...]:
+    """Return Linux runtime part names whose recipe changed between pin_commit and commit."""
+    new_recipes = _compute_linux_part_recipes(root, commit, strict=True)
+    if new_recipes is None:
+        return ()
+    old_recipes = _compute_linux_part_recipes(root, pin_commit, strict=False)
+    if old_recipes is None:
+        return tuple(new_recipes.keys())
+    return tuple(
+        part_name
+        for part_name, new_digest in new_recipes.items()
+        if old_recipes.get(part_name) != new_digest
+    )
 
 
 def _parse_metal_worker_pin(text: str, pin_path: str) -> str:
@@ -394,10 +608,15 @@ class PinCheckResult:
     digest: str
     pin_commit: str
     changed_inputs: tuple[str, ...]
+    deferred_runtime_parts: tuple[str, ...] = ()
 
     @property
     def is_stale(self) -> bool:
-        return bool(self.changed_inputs)
+        return bool(self.changed_inputs) and not self.deferred_runtime_parts
+
+    @property
+    def is_deferred(self) -> bool:
+        return bool(self.changed_inputs) and bool(self.deferred_runtime_parts)
 
 
 def check_runtime_pins(root: Path, commit: str) -> list[PinCheckResult]:
@@ -425,7 +644,10 @@ def check_runtime_pins(root: Path, commit: str) -> list[PinCheckResult]:
             continue
         resolved = _resolve_artifact_inputs(graph, spec.artifact, workspace)
         changed = _find_changed_inputs(root, pin_commit, commit, resolved)
-        results.append(PinCheckResult(spec, digest, pin_commit, tuple(changed)))
+        deferred_parts: tuple[str, ...] = ()
+        if spec.name == "pod-runtime" and changed:
+            deferred_parts = _changed_linux_runtime_parts(root, pin_commit, commit)
+        results.append(PinCheckResult(spec, digest, pin_commit, tuple(changed), deferred_parts))
     return results
 
 
@@ -458,9 +680,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     stale = [r for r in results if r.is_stale]
+    deferred = [r for r in results if r.is_deferred]
     if not stale:
         summary = ", ".join(f"{r.spec.name}={r.digest[7:19]}" for r in results)
-        print(f"runtime-pins: OK: {summary} fresh at {args.commit[:12]}")
+        if deferred:
+            notes = "; ".join(
+                f"{r.spec.name} refresh deferred pending uncached runtime-part recipe(s): "
+                + ", ".join(r.deferred_runtime_parts)
+                for r in deferred
+            )
+            print(f"runtime-pins: OK: {summary} at {args.commit[:12]} ({notes})")
+        else:
+            print(f"runtime-pins: OK: {summary} fresh at {args.commit[:12]}")
         return 0
 
     lines = []

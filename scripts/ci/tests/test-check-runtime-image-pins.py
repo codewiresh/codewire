@@ -288,6 +288,156 @@ class RuntimeImagePinsTest(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn("runtime-pin-invalid", res.stderr)
 
+    def _add_runtime_parts_fixture(self, repo: Path) -> str:
+        _write(repo, "scripts/ci/release/build-runtime-cloud-hypervisor.sh", "#!/bin/sh\necho ch\n")
+        _write(repo, "scripts/ci/release/cloud-hypervisor-patches/0001.patch", "patch 1\n")
+        _write(repo, "scripts/ci/release/igvm-stage0/src/lib.rs", "pub fn stage0() {}\n")
+        _write(repo, "scripts/dev/macos-git-tool.py", "print('git')\n")
+        _write(
+            repo,
+            "scripts/ci/release/local-runtime-sources.json",
+            json.dumps(
+                {
+                    "linux_runtime": {
+                        "cloud_hypervisor": {"version": "v55.0"},
+                        "igvm_stage0": {"version": "v1"},
+                    },
+                    "sources": {
+                        "git": {"version": "2.48.0"},
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        _write(
+            repo,
+            "scripts/ci/release/local_runtime_parts.py",
+            'CH_BASE = ("scripts/ci/release/build-runtime-cloud-hypervisor.sh",)\n'
+            "PARTS = {\n"
+            '    "cloud-hypervisor-x86_64": {\n'
+            '        "files": CH_BASE + ("scripts/ci/release/cloud-hypervisor-patches/0001.patch",),\n'
+            '        "pins": (("linux_runtime", "cloud_hypervisor"),),\n'
+            '        "host": False,\n'
+            "    },\n"
+            '    "igvm-stage0-x86_64": {\n'
+            '        "files": (),\n'
+            '        "trees": ("scripts/ci/release/igvm-stage0/",),\n'
+            '        "pins": (("linux_runtime", "igvm_stage0"),),\n'
+            '        "host": False,\n'
+            "    },\n"
+            '    "git-macos": {\n'
+            '        "files": ("scripts/dev/macos-git-tool.py",),\n'
+            '        "pins": (("sources", "git"),),\n'
+            '        "host": True,\n'
+            "    },\n"
+            "}\n"
+            'SIDE_PARTS = {\n'
+            '    "linux": ("cloud-hypervisor-x86_64", "igvm-stage0-x86_64"),\n'
+            '    "macos": ("git-macos",),\n'
+            "}\n",
+        )
+        # Pin pod-runtime at this commit so all runtime-part recipes start matching the pin.
+        _write(repo, "deployments/k8s/orchestration/pod-runtime-image.digest", f"{DIGEST_C}\n")
+        return _commit_all(repo, "add runtime parts fixture and pin pod-runtime")
+
+    def test_pod_runtime_deferred_when_linux_runtime_part_recipe_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            self._add_runtime_parts_fixture(repo)
+
+            # Change both pod-runtime Rust source and a Linux runtime-part recipe (CH patch).
+            _write(repo, "crates/codewire-cli/src/lib.rs", "pub fn cli() { let _ = 1; }\n")
+            _write(repo, "scripts/ci/release/cloud-hypervisor-patches/0001.patch", "patch 1 v2\n")
+            sha_ch = _commit_all(repo, "update cli and CH patch")
+
+            res = _run_check(repo, sha_ch)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("runtime-pins: OK:", res.stdout)
+            self.assertIn("pod-runtime refresh deferred", res.stdout)
+            self.assertIn("cloud-hypervisor-x86_64", res.stdout)
+
+            # Stale cw-metal-worker MUST STILL FAIL even while pod-runtime is deferred.
+            _write(repo, "crates/codewire-metal-worker/src/lib.rs", "pub fn worker() { let _ = 9; }\n")
+            sha_worker_stale = _commit_all(repo, "stale metal-worker alongside CH change")
+            res_worker = _run_check(repo, sha_worker_stale)
+            self.assertEqual(res_worker.returncode, 1)
+            self.assertIn("runtime-pin-stale", res_worker.stderr)
+            self.assertIn("cw-metal-worker", res_worker.stderr)
+            self.assertNotIn("pod-runtime (", res_worker.stderr)
+
+            # Bumping cw-metal-worker restores pass while pod-runtime remains deferred.
+            _write(
+                repo,
+                "deployments/k8s/metal-worker/kustomization.yaml",
+                "apiVersion: kustomize.config.k8s.io/v1alpha1\n"
+                "kind: Component\n\n"
+                "images:\n"
+                "  - name: git.example.com/codewire/metal-worker\n"
+                f"    digest: {DIGEST_D}\n",
+            )
+            sha_worker_fresh = _commit_all(repo, "bump cw-metal-worker pin")
+            res_ok = _run_check(repo, sha_worker_fresh)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("cloud-hypervisor-x86_64", res_ok.stdout)
+
+            # Reverting the CH patch back to the pinned recipe re-enables strict pod-runtime blocking.
+            _write(repo, "scripts/ci/release/cloud-hypervisor-patches/0001.patch", "patch 1\n")
+            sha_reverted = _commit_all(repo, "revert CH patch")
+            res_rev = _run_check(repo, sha_reverted)
+            self.assertEqual(res_rev.returncode, 1)
+            self.assertIn("runtime-pin-stale", res_rev.stderr)
+            self.assertIn("pod-runtime", res_rev.stderr)
+
+            # Changing a tree-backed Linux runtime part (igvm-stage0-x86_64) also defers pod-runtime.
+            _write(repo, "scripts/ci/release/igvm-stage0/src/lib.rs", "pub fn stage0() { let _ = 2; }\n")
+            sha_igvm = _commit_all(repo, "update igvm stage0 tree")
+            res_igvm = _run_check(repo, sha_igvm)
+            self.assertEqual(res_igvm.returncode, 0, res_igvm.stderr)
+            self.assertIn("igvm-stage0-x86_64", res_igvm.stdout)
+
+    def test_pod_runtime_still_blocked_on_unchanged_or_macos_only_runtime_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            self._add_runtime_parts_fixture(repo)
+
+            # Changing only a macOS runtime part does NOT unblock pod-runtime staleness.
+            _write(repo, "crates/codewire-cli/src/lib.rs", "pub fn cli() { let _ = 2; }\n")
+            _write(repo, "scripts/dev/macos-git-tool.py", "print('git v2')\n")
+            _write(
+                repo,
+                "scripts/ci/release/local-runtime-sources.json",
+                json.dumps(
+                    {
+                        "linux_runtime": {
+                            "cloud_hypervisor": {"version": "v55.0"},
+                            "igvm_stage0": {"version": "v1"},
+                        },
+                        "sources": {
+                            "git": {"version": "2.49.0"},
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            sha_macos = _commit_all(repo, "change cli and macos-only runtime part")
+
+            res = _run_check(repo, sha_macos)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("runtime-pin-stale", res.stderr)
+            self.assertIn("pod-runtime", res.stderr)
+
+            # Invalid pod-runtime pin still fails closed even if a Linux runtime part changes.
+            _write(repo, "scripts/ci/release/cloud-hypervisor-patches/0001.patch", "patch 1 v3\n")
+            _write(repo, "deployments/k8s/orchestration/pod-runtime-image.digest", "unpinned\n")
+            sha_invalid = _commit_all(repo, "unpin pod-runtime with CH change")
+            res_inv = _run_check(repo, sha_invalid)
+            self.assertEqual(res_inv.returncode, 1)
+            self.assertIn("runtime-pin-invalid", res_inv.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
