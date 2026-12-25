@@ -1558,6 +1558,7 @@ mod enabled {
                 ..Default::default()
             },
             front_doors: None,
+            interception_cas: None,
             binding_notifications: None,
             host_key_notifications: None,
             synthetic_user_ids: Arc::default(),

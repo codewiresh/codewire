@@ -578,6 +578,13 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     let host_key_notifications = Arc::new(HostKeyNotifications::default());
     let interception_notifications = Arc::new(InterceptionNotifications::default());
 
+    let interception_cas = egress::build_interception_cas(
+        sandbox_cfg
+            .credential_runtime
+            .as_ref()
+            .map(|runtime| runtime.broker_https_origin())
+            .as_deref(),
+    )?;
     let ram_blob_store =
         codewire_orchestration_core::ram_blob::RamBlobRuntimeStore::from_env(kube.clone())?;
     let ctx = Arc::new(worker::WorkerContext {
@@ -602,6 +609,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         idle_stop: worker::idle_stop::IdleStop::from_env()?,
         unverified_signup_purge: Default::default(),
         front_doors: None,
+        interception_cas: interception_cas.clone(),
         binding_notifications: Some(binding_notifications.clone()),
         host_key_notifications: Some(host_key_notifications.clone()),
         synthetic_user_ids: Arc::default(),
@@ -708,6 +716,7 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
                     draining: drain.begun(),
                     kube: ctx.kube.clone(),
                     bindings: Some(binding_store),
+                    interception_cas,
                 },
                 &pool_db_url,
                 egress_settings,

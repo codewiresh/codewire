@@ -76,6 +76,7 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 codewire-client = { workspace = true }
 codewire-daemon-proto = { workspace = true }
+codewire-platform-credentials = { workspace = true, features = ["interception-ca-test-support"] }
 codewire-protected-store = { workspace = true, features = ["platform-test-support"] }
 codewire-server-core = { workspace = true, features = ["otel-test-support"] }
 flate2 = { workspace = true }

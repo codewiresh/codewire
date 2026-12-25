@@ -47,6 +47,31 @@ pub struct ServiceInputs {
     /// `WorkspaceBindingState` so orchestration does not open two duplicate
     /// binding pools per Pod.
     pub bindings: Option<Arc<PgBindingStore>>,
+    /// Optional pre-constructed [`interception_ca::InterceptionCaSource`]
+    /// shared with `WorkerContext` so `EgressService::Admit` and `metal-v2`
+    /// create pre-warming reuse one HTTP/2 TLS channel to the credential
+    /// service.
+    pub interception_cas: Option<Arc<dyn interception_ca::InterceptionCaSource>>,
+}
+
+/// Builds the shared relay-authenticated `EnsureInterceptionCa` client when a
+/// platform credential broker origin is configured.
+pub fn build_interception_cas(
+    credential_broker: Option<&str>,
+) -> anyhow::Result<Option<Arc<dyn interception_ca::InterceptionCaSource>>> {
+    match credential_broker {
+        None => Ok(None),
+        Some(origin) => Ok(Some(Arc::new(interception_ca::RelayInterceptionCas::new(
+            codewire_tls::ClientTlsEndpoint::new(
+                origin.to_owned(),
+                std::path::PathBuf::from(
+                    crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
+                ),
+            )?,
+            std::path::PathBuf::from(codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH),
+        ))
+            as Arc<dyn interception_ca::InterceptionCaSource>)),
+    }
 }
 
 /// The service's state with `settings` whenever the broker settings are read,
@@ -69,6 +94,7 @@ pub fn service_state(
         credential_broker,
         network_policies,
         bindings,
+        interception_cas,
     } = inputs;
     let Some(settings) = settings else {
         return Ok(None);
@@ -85,20 +111,14 @@ pub fn service_state(
     // Sandbox intercepts when hosted egress is on; a Pod whose trust record
     // carries a CA still gets it when hosted egress is off (#6200), so the
     // source exists wherever the credential runtime does.
-    let interception_cas = match credential_broker {
-        None if settings.enabled => {
-            anyhow::bail!("hosted interception needs the platform credential runtime")
-        }
-        None => None,
-        Some(origin) => Some(Arc::new(interception_ca::RelayInterceptionCas::new(
-            codewire_tls::ClientTlsEndpoint::new(
-                origin,
-                std::path::PathBuf::from(
-                    crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
-                ),
-            )?,
-            std::path::PathBuf::from(codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH),
-        )) as Arc<dyn interception_ca::InterceptionCaSource>),
+    let interception_cas = match interception_cas {
+        Some(shared) => Some(shared),
+        None => match credential_broker {
+            None if settings.enabled => {
+                anyhow::bail!("hosted interception needs the platform credential runtime")
+            }
+            other => build_interception_cas(other.as_deref())?,
+        },
     };
     let bindings = match bindings {
         Some(shared) => shared,
@@ -145,6 +165,7 @@ pub struct EgressMountContext<'a> {
     pub draining: tokio_util::sync::CancellationToken,
     pub kube: Option<kube::Client>,
     pub bindings: Option<Arc<PgBindingStore>>,
+    pub interception_cas: Option<Arc<dyn interception_ca::InterceptionCaSource>>,
 }
 
 /// The internal listener's router, with `EgressService` mounted whenever the
@@ -173,6 +194,7 @@ pub fn mount(
             network_policies: ctx.network_policies,
             credential_broker: ctx.credential_broker,
             bindings: ctx.bindings,
+            interception_cas: ctx.interception_cas,
         },
     )?;
     Ok(match state {

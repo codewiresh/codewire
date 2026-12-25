@@ -314,6 +314,14 @@ pub struct UnboundInterceptionCa {
     pub pod_name: String,
 }
 
+/// Result of ensuring a Pod's interception CA: its DER certificate, plus the
+/// already-opened [`InterceptionCa`] and attached `environment_id` when this
+/// call won the insert against a live binding.
+pub struct EnsuredInterceptionCa {
+    pub certificate_der: Vec<u8>,
+    pub opened: Option<(String, InterceptionCa)>,
+}
+
 /// The stored row's public part and originating key scope.
 #[derive(sqlx::FromRow)]
 struct CaRow {
@@ -327,27 +335,53 @@ impl PlatformCredentialStore {
     /// `pod_uid`'s CA certificate, creating the CA on the Pod's first use.
     ///
     /// Two first uses may race: each inserts with `ON CONFLICT DO NOTHING` and
-    /// then reads the row that is stored, never the CA it generated, so both
-    /// return the one CA that won. The database refuses a Pod whose binding
-    /// was released, and fills the row's environment from a live binding.
-    /// A restoring `standard` Pod waits until its live binding attaches its
-    /// environment's hibernated CA (#7009).
+    /// returns the winning row directly via `RETURNING`, falling back to a
+    /// read only when a concurrent insert won the race, so both return the
+    /// one CA that won. The database refuses a Pod whose binding was released,
+    /// and fills the row's environment from a live binding. A restoring
+    /// `standard` Pod waits until its live binding attaches its environment's
+    /// hibernated CA (#7009).
     pub async fn ensure_interception_ca(&self, pod: InterceptedPod<'_>) -> Result<Vec<u8>, Error> {
+        Ok(self
+            .ensure_interception_ca_opened(pod)
+            .await?
+            .certificate_der)
+    }
+
+    /// As [`Self::ensure_interception_ca`], also returning the freshly opened
+    /// [`InterceptionCa`] and its attached `environment_id` when this call won
+    /// the insert for an already-bound Pod so the caller can warm its bounded
+    /// in-memory CA cache without a second database read or OpenBao unwrap.
+    pub async fn ensure_interception_ca_opened(
+        &self,
+        pod: InterceptedPod<'_>,
+    ) -> Result<EnsuredInterceptionCa, Error> {
         if let Some(row) = self.interception_ca_row(pod.uid).await? {
-            return Ok(row.certificate_der);
+            return Ok(EnsuredInterceptionCa {
+                certificate_der: row.certificate_der,
+                opened: None,
+            });
         }
         if pod.restoring {
             if !self.has_live_binding(pod.uid).await? {
                 return Err(Error::ProviderUnavailable);
             }
             if let Some(row) = self.interception_ca_row(pod.uid).await? {
-                return Ok(row.certificate_der);
+                return Ok(EnsuredInterceptionCa {
+                    certificate_der: row.certificate_der,
+                    opened: None,
+                });
             }
         }
-        self.insert_interception_ca(pod).await?;
+        if let Some(ensured) = self.insert_interception_ca(pod).await? {
+            return Ok(ensured);
+        }
         self.interception_ca_row(pod.uid)
             .await?
-            .map(|row| row.certificate_der)
+            .map(|row| EnsuredInterceptionCa {
+                certificate_der: row.certificate_der,
+                opened: None,
+            })
             .ok_or(Error::NotFound)
     }
 
@@ -471,7 +505,13 @@ impl PlatformCredentialStore {
     }
 
     /// Generate a CA, seal its key and insert it unless the Pod has one.
-    async fn insert_interception_ca(&self, pod: InterceptedPod<'_>) -> Result<(), Error> {
+    /// Returns `Some` when this insert won, avoiding a redundant post-insert
+    /// `SELECT` and returning the already-opened CA when the DB trigger
+    /// attached it to a live binding.
+    async fn insert_interception_ca(
+        &self,
+        pod: InterceptedPod<'_>,
+    ) -> Result<Option<EnsuredInterceptionCa>, Error> {
         let pod_uid = pod.uid;
         let context = DekContext::interception_ca(pod_uid).map_err(|_| Error::InvalidInput)?;
         // Whole seconds, as the row keeps them, so the issuer rebuilt from
@@ -487,6 +527,7 @@ impl PlatformCredentialStore {
         let certificate = ca_params(not_before, not_after)
             .self_signed(&key.0)
             .map_err(|_| Error::ProviderUnavailable)?;
+        let certificate_der = certificate.der().to_vec();
         let pkcs8 = Zeroizing::new(key.0.serialize_der());
         let generated = provider_call(self.provider.generate(&context)).await?;
         validate_wrapper(&generated.wrapped, self.provider.kind())?;
@@ -501,18 +542,19 @@ impl PlatformCredentialStore {
             pkcs8.as_slice(),
         )
         .map_err(|_| Error::CorruptRecord)?;
-        sqlx::query(
+        let inserted: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(
             "INSERT INTO platform_interception_cas \
              (pod_uid, pod_namespace, pod_name, certificate_der, not_before, not_after, \
               kek_provider, key_name, key_version, wrapped_dek, wrapped_format, ciphertext, \
               nonce, format) \
              VALUES ($1,$2,$3,$4,to_timestamp($5),to_timestamp($6),$7,$8,$9,$10,$11,$12,$13,$14) \
-             ON CONFLICT (pod_uid) DO NOTHING",
+             ON CONFLICT (pod_uid) DO NOTHING \
+             RETURNING certificate_der, environment_id",
         )
         .bind(pod_uid)
         .bind(pod.namespace)
         .bind(pod.name)
-        .bind(certificate.der().to_vec())
+        .bind(&certificate_der)
         .bind(not_before.unix_timestamp())
         .bind(not_after.unix_timestamp())
         .bind(generated.wrapped.provider.as_str())
@@ -523,7 +565,7 @@ impl PlatformCredentialStore {
         .bind(envelope.ciphertext)
         .bind(envelope.nonce)
         .bind(SECRET_FORMAT_V1)
-        .execute(&self.reader.pool)
+        .fetch_optional(&self.reader.pool)
         .await
         .map_err(|error| {
             // The insert guard's refusal: the Pod's binding was released, so
@@ -538,7 +580,23 @@ impl PlatformCredentialStore {
                 database_error(error)
             }
         })?;
-        Ok(())
+        Ok(inserted.map(|(stored_der, environment_id)| {
+            let opened = environment_id.map(|env_id| {
+                (
+                    env_id,
+                    InterceptionCa {
+                        key,
+                        certificate_der: stored_der.clone(),
+                        not_before,
+                        not_after,
+                    },
+                )
+            });
+            EnsuredInterceptionCa {
+                certificate_der: stored_der,
+                opened,
+            }
+        }))
     }
 }
 

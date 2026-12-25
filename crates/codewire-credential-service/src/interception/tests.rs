@@ -444,3 +444,74 @@ async fn sandbox_prefixed_metal_vm_skips_k8s_pod_lookup_and_preserves_fallback()
     assert_eq!(checked.namespace, "sandboxes");
     assert_eq!(metal.call_count(), metal_before);
 }
+
+#[test]
+fn opened_ca_cache_enforces_tenant_isolation_ttl_and_lru_eviction() {
+    let ttl = Duration::from_secs(300);
+    let cache = OpenedCaCache::new(2, ttl);
+    let t0 = Instant::now();
+
+    let ca_a = Arc::new(InterceptionCa::generate_for_test(Duration::from_secs(3600)));
+    let ca_b = Arc::new(InterceptionCa::generate_for_test(Duration::from_secs(3600)));
+    let ca_c = Arc::new(InterceptionCa::generate_for_test(Duration::from_secs(3600)));
+
+    cache.insert(POD.to_owned(), "env-a".to_owned(), Arc::clone(&ca_a), t0);
+    cache.insert(OTHER.to_owned(), "env-b".to_owned(), Arc::clone(&ca_b), t0);
+
+    // Exact (pod_uid, environment_id) hits; cross-environment or cross-pod misses.
+    let hit = cache
+        .get(POD, "env-a", t0 + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(hit.certificate_der(), ca_a.certificate_der());
+    drop(hit);
+    assert!(
+        cache
+            .get(POD, "env-b", t0 + Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(
+        cache
+            .get(OTHER, "env-a", t0 + Duration::from_secs(1))
+            .is_none()
+    );
+    assert_eq!(
+        cache.certificate_for_pod(POD, t0 + Duration::from_secs(1)),
+        Some(ca_a.certificate_der().to_vec())
+    );
+
+    // Touch POD so OTHER becomes LRU; inserting a 3rd entry evicts OTHER and drops its Arc.
+    let pod_c = "33333333-3333-4333-8333-333333333333";
+    cache.insert(
+        pod_c.to_owned(),
+        "env-c".to_owned(),
+        Arc::clone(&ca_c),
+        t0 + Duration::from_secs(2),
+    );
+    assert!(
+        cache
+            .get(OTHER, "env-b", t0 + Duration::from_secs(2))
+            .is_none()
+    );
+    assert!(
+        cache
+            .certificate_for_pod(OTHER, t0 + Duration::from_secs(2))
+            .is_none()
+    );
+    assert_eq!(Arc::strong_count(&ca_b), 1, "evicted CA must be dropped");
+    assert!(
+        cache
+            .get(POD, "env-a", t0 + Duration::from_secs(2))
+            .is_some()
+    );
+    assert!(
+        cache
+            .get(pod_c, "env-c", t0 + Duration::from_secs(2))
+            .is_some()
+    );
+
+    // After TTL elapses, cached entries expire and drop their Arc.
+    let expired = t0 + ttl + Duration::from_secs(1);
+    assert!(cache.get(POD, "env-a", expired).is_none());
+    assert!(cache.certificate_for_pod(POD, expired).is_none());
+    assert_eq!(Arc::strong_count(&ca_a), 1, "expired CA must be dropped");
+}

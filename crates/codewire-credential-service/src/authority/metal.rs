@@ -256,7 +256,7 @@ async fn resolve_inner(
     let target_environment_id = identity.target.environment_id.to_string();
     let (bound_environment, ScopeAndMetadata { scope, metadata }) = tokio::try_join!(
         authority.bound_environment(&target_pod_uid),
-        authority.scope_and_metadata(&target_environment_id),
+        authority.metal_scope_and_metadata(&target_environment_id),
     )?;
     if bound_environment != target_environment_id {
         return Err(Error::Denied);
@@ -330,7 +330,9 @@ async fn resolve_inner(
         context.authorized_credentials.insert(github);
     }
     // Re-read scope and metadata after all profile/credential awaits.
-    let current = authority.scope_and_metadata(&target_environment_id).await?;
+    let current = authority
+        .metal_scope_and_metadata(&target_environment_id)
+        .await?;
     if current.scope != scope || current.metadata != metadata {
         return Err(Error::Denied);
     }
@@ -512,5 +514,17 @@ mod tests {
             validate_metal_scope(&claim_mismatch, &target),
             Err(Error::Denied)
         ));
+    }
+
+    #[test]
+    fn metal_scope_query_allows_creating_only_for_metal_v2_while_k8s_requires_running() {
+        assert!(super::super::SCOPE_QUERY.contains("e.state='running'"));
+        assert!(!super::super::SCOPE_QUERY.contains("'creating'"));
+        assert!(super::super::SCOPE_AND_METADATA_QUERY.contains("e.state='running'"));
+        assert!(!super::super::SCOPE_AND_METADATA_QUERY.contains("'creating'"));
+        assert!(
+            super::super::METAL_SCOPE_AND_METADATA_QUERY
+                .contains("s.namespace='metal-v2' AND e.state IN ('creating', 'running')")
+        );
     }
 }

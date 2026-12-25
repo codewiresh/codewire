@@ -1465,3 +1465,16 @@ async fn metal_v2_epoch_admits_against_legacy_and_modern_guest_daemons_without_f
         fixture.stop().await;
     }
 }
+
+#[test]
+fn metal_v2_first_epoch_uses_fast_bounded_retry_backoff_while_k8s_keeps_one_second() {
+    assert_eq!(fresh_retry_delay(false, 0), RETRY_DELAY);
+    assert_eq!(fresh_retry_delay(false, 3), RETRY_DELAY);
+    assert_eq!(fresh_retry_delay(true, 0), Duration::from_millis(15));
+    assert_eq!(fresh_retry_delay(true, 1), Duration::from_millis(30));
+    assert_eq!(fresh_retry_delay(true, 2), Duration::from_millis(60));
+    assert_eq!(fresh_retry_delay(true, 3), Duration::from_millis(120));
+    assert_eq!(fresh_retry_delay(true, 6), Duration::from_millis(960));
+    assert_eq!(fresh_retry_delay(true, 7), RETRY_DELAY);
+    assert_eq!(fresh_retry_delay(true, 100), RETRY_DELAY);
+}

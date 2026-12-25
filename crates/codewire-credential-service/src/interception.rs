@@ -17,7 +17,7 @@ use codewire_credential_broker::platform::bridge::{
     InterceptionCaError, InterceptionCas, LeafRequest, SignedLeaf,
 };
 use codewire_platform_credentials::{
-    InterceptedPod, LeafRefusal, PlatformCredentialError, PlatformCredentialStore,
+    InterceptedPod, InterceptionCa, LeafRefusal, PlatformCredentialError, PlatformCredentialStore,
     UnboundInterceptionCa,
 };
 use k8s_openapi::api::core::v1::Pod;
@@ -427,6 +427,153 @@ impl MetalVmReader for PostgresMetalVms {
     }
 }
 
+/// Maximum number of opened per-Pod interception CAs held in memory per
+/// replica. Eviction drops the `Arc<InterceptionCa>`, whose `Drop` wipes its
+/// private key (`SecretKey::drop -> zeroize`).
+const OPENED_CA_CACHE_CAPACITY: usize = 512;
+/// How long an opened per-Pod interception CA stays in memory before expiry
+/// forces a fresh database + OpenBao unwrap.
+const OPENED_CA_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+struct CachedCaEntry {
+    ca: Arc<InterceptionCa>,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct OpenedCaCacheState {
+    entries: HashMap<(String, String), CachedCaEntry>,
+    /// Secondary index `pod_uid -> environment_id` so a repeat `ensure` for
+    /// a Pod whose CA was just created/opened can serve the DER certificate
+    /// directly after `check_checked_pod` succeeds.
+    by_pod: HashMap<String, String>,
+    tick: u64,
+}
+
+/// Bounded TTL LRU cache of opened per-Pod [`InterceptionCa`] values, keyed by
+/// `(pod_uid, environment_id)`. Every evicted or expired entry drops its
+/// `Arc<InterceptionCa>`, which zeroizes the underlying P-256 key on drop.
+pub(crate) struct OpenedCaCache {
+    capacity: usize,
+    ttl: Duration,
+    state: Mutex<OpenedCaCacheState>,
+}
+
+impl Default for OpenedCaCache {
+    fn default() -> Self {
+        Self::new(OPENED_CA_CACHE_CAPACITY, OPENED_CA_CACHE_TTL)
+    }
+}
+
+impl OpenedCaCache {
+    pub(crate) fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            state: Mutex::new(OpenedCaCacheState::default()),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        pod_uid: &str,
+        environment_id: &str,
+        now: Instant,
+    ) -> Option<Arc<InterceptionCa>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (pod_uid.to_owned(), environment_id.to_owned());
+        let expired = state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| now >= entry.expires_at);
+        if expired {
+            Self::remove_key(&mut state, &key);
+            return None;
+        }
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        let entry = state.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.ca))
+    }
+
+    pub(crate) fn certificate_for_pod(&self, pod_uid: &str, now: Instant) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let env_id = state.by_pod.get(pod_uid)?.clone();
+        let key = (pod_uid.to_owned(), env_id);
+        let expired = state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| now >= entry.expires_at);
+        if expired {
+            Self::remove_key(&mut state, &key);
+            return None;
+        }
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        let entry = state.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some(entry.ca.certificate_der().to_vec())
+    }
+
+    pub(crate) fn insert(
+        &self,
+        pod_uid: String,
+        environment_id: String,
+        ca: Arc<InterceptionCa>,
+        now: Instant,
+    ) {
+        if self.capacity == 0 || self.ttl.is_zero() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Prune expired entries before checking capacity.
+        let expired_keys: Vec<(String, String)> = state
+            .entries
+            .iter()
+            .filter(|(_, v)| now >= v.expires_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_keys {
+            Self::remove_key(&mut state, &key);
+        }
+        let key = (pod_uid.clone(), environment_id.clone());
+        if !state.entries.contains_key(&key)
+            && state.entries.len() >= self.capacity
+            && let Some(lru_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            Self::remove_key(&mut state, &lru_key);
+        }
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        state.entries.insert(
+            key,
+            CachedCaEntry {
+                ca,
+                expires_at: now + self.ttl,
+                last_used: tick,
+            },
+        );
+        state.by_pod.insert(pod_uid, environment_id);
+    }
+
+    fn remove_key(state: &mut OpenedCaCacheState, key: &(String, String)) {
+        state.entries.remove(key);
+        if state
+            .by_pod
+            .get(&key.0)
+            .is_some_and(|env_id| env_id == &key.1)
+        {
+            state.by_pod.remove(&key.0);
+        }
+    }
+}
+
 /// The interception CAs as the bridge service serves them (#4001): the Pod
 /// check (or live `metal-v2` VM binding check), then the store, which alone
 /// holds the keys.
@@ -434,6 +581,7 @@ pub struct PlatformInterceptionCas<R, M = NoMetalVms> {
     pods: SandboxPods<R>,
     metal_vms: M,
     store: Arc<PlatformCredentialStore>,
+    cache: OpenedCaCache,
 }
 
 impl<R: PodReader> PlatformInterceptionCas<R, NoMetalVms> {
@@ -442,6 +590,7 @@ impl<R: PodReader> PlatformInterceptionCas<R, NoMetalVms> {
             pods,
             metal_vms: NoMetalVms,
             store,
+            cache: OpenedCaCache::default(),
         }
     }
 }
@@ -456,6 +605,7 @@ impl<R: PodReader, M: MetalVmReader> PlatformInterceptionCas<R, M> {
             pods,
             metal_vms,
             store,
+            cache: OpenedCaCache::default(),
         }
     }
 
@@ -523,18 +673,46 @@ impl<R: PodReader + 'static, M: MetalVmReader + 'static> InterceptionCas
 {
     async fn ensure(&self, pod_uid: &str, pod_name: &str) -> Result<Vec<u8>, InterceptionCaError> {
         let checked = self.check_checked_pod(pod_uid, pod_name).await?;
-        self.store
-            .ensure_interception_ca(checked.intercepted())
+        let now = Instant::now();
+        if let Some(certificate_der) = self.cache.certificate_for_pod(pod_uid, now) {
+            return Ok(certificate_der);
+        }
+        let ensured = self
+            .store
+            .ensure_interception_ca_opened(checked.intercepted())
             .await
-            .map_err(store_error)
+            .map_err(store_error)?;
+        if let Some((environment_id, ca)) = ensured.opened {
+            self.cache.insert(
+                pod_uid.to_owned(),
+                environment_id,
+                Arc::new(ca),
+                Instant::now(),
+            );
+        }
+        Ok(ensured.certificate_der)
     }
 
     async fn sign(&self, request: LeafRequest<'_>) -> Result<SignedLeaf, InterceptionCaError> {
-        let ca = self
-            .store
-            .open_interception_ca(request.pod_uid, request.environment_id)
-            .await
-            .map_err(store_error)?;
+        let now = Instant::now();
+        let ca = match self.cache.get(request.pod_uid, request.environment_id, now) {
+            Some(ca) => ca,
+            None => {
+                let opened = Arc::new(
+                    self.store
+                        .open_interception_ca(request.pod_uid, request.environment_id)
+                        .await
+                        .map_err(store_error)?,
+                );
+                self.cache.insert(
+                    request.pod_uid.to_owned(),
+                    request.environment_id.to_owned(),
+                    Arc::clone(&opened),
+                    Instant::now(),
+                );
+                opened
+            }
+        };
         // The leaf ends at the earlier of its lifetime and its CA's end. Taken
         // before signing, whole seconds down, this is never later than the
         // certificate's own notAfter.

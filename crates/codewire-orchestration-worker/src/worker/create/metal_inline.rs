@@ -228,6 +228,33 @@ pub async fn try_metal_v2_inline_create(
 
     let claim_started = Instant::now();
 
+    // Overlap per-Pod interception CA minting (OpenBao Transit DEK generate +
+    // P-256 CA keygen + `platform_interception_cas` INSERT) with `POST /v1/vms`
+    // so the CA is already persisted and cached in `codewire-credential-service`
+    // before the guest's `EgressService::Admit` arrives. Best-effort only:
+    // `EgressService::Admit` and `verify_inline_interception_and_front_door`
+    // remain fail-closed.
+    let ca_prewarm = if wants_interception
+        && let Some((expected_vm_id, pre_claim_uid)) = precommitted_credentialed_binding.as_ref()
+        && let Some(cas) = ctx.interception_cas.clone()
+    {
+        let pod_uid = pre_claim_uid.clone();
+        let pod_name = expected_vm_id.clone();
+        let env_id_owned = env_id.to_owned();
+        Some(tokio::spawn(async move {
+            if let Err(error) = cas.ensure(&pod_uid, &pod_name).await {
+                tracing::debug!(
+                    environment_id = %env_id_owned,
+                    pod_uid = %pod_uid,
+                    %error,
+                    "metal-v2 interception CA pre-warm did not complete; EgressService::Admit will retry"
+                );
+            }
+        }))
+    } else {
+        None
+    };
+
     // Launch the VM on `cw-metal-worker` outside any Postgres transaction so
     // DB connections are never held across VM boot/restore latency.
     let created = match await_external_mutation(runtime.claim_with_details(&placement, &claim_opts))
@@ -235,6 +262,9 @@ pub async fn try_metal_v2_inline_create(
     {
         Ok(created) => created,
         Err(err) => {
+            if let Some(handle) = ca_prewarm {
+                handle.abort();
+            }
             if let Some((_, pre_claim_uid)) = precommitted_credentialed_binding.as_ref()
                 && let Err(cleanup_err) =
                     release_precommitted_credentialed_inline_tx1(&ctx.pool, env_id, pre_claim_uid)
@@ -250,6 +280,17 @@ pub async fn try_metal_v2_inline_create(
             return Err(err);
         }
     };
+    if let Some(handle) = ca_prewarm
+        && !precommitted_credentialed_binding.as_ref().is_some_and(
+            |(expected_vm_id, pre_claim_uid)| {
+                created.inline_bound
+                    && created.claim.name == *expected_vm_id
+                    && created.claim.uid == *pre_claim_uid
+            },
+        )
+    {
+        handle.abort();
+    }
     let claim_elapsed = claim_started.elapsed();
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
     let vm_id = created.claim.name;

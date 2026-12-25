@@ -146,7 +146,8 @@ macro_rules! live_targets {
     ($filter:literal) => {
         concat!(
             "SELECT b.environment_id, w.namespace, w.pod_uid, w.operation_generation, w.credential_scope, \
-                    e.state = 'running' AND e.desired_state = 'started' \
+                    (e.state = 'running' OR (w.namespace = 'metal-v2' AND e.state = 'creating')) \
+                    AND e.desired_state = 'started' \
                     AND e.suspended_at IS NULL \
                     AND NOT EXISTS ( \
                         SELECT 1 FROM pg_locks l \
@@ -184,7 +185,7 @@ pub(super) async fn environment_admissible_for_relay(pool: &PgPool, environment_
              SELECT 1 \
                FROM environments e \
               WHERE e.id = $1 \
-                AND e.state = 'running' \
+                AND e.state IN ('creating', 'running') \
                 AND e.desired_state = 'started' \
                 AND e.suspended_at IS NULL \
                 AND NOT EXISTS ( \

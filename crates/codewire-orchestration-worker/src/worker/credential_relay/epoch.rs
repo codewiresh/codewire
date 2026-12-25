@@ -39,6 +39,9 @@ pub const BROKER_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const EPOCH_MAX_LIFETIME: Duration = Duration::from_secs(600);
 /// Before the next epoch when none is admitted.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Initial retry delay for pipelined `metal-v2` first-epoch admission while
+/// `POST /v1/vms` is still booting the guest VM (`15ms -> 30ms -> ... -> 1s`).
+const METAL_FIRST_RETRY_FIRST: Duration = Duration::from_millis(15);
 /// The successor is started this long before the current epoch ends. Kubelet
 /// replaces a projected token about 120 seconds (with jitter) before it
 /// expires, so by now both Pods' replacement tokens normally exist.
@@ -153,9 +156,10 @@ pub(super) async fn run(
     admissible: watch::Receiver<bool>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DrainFailure> {
-    relay(
+    relay_with_retry(
         config.environment_id,
         admissible,
+        config.metal_v2,
         move |start| Box::pin(async move { run_epoch(config, start).await }),
         shutdown,
     )
@@ -209,7 +213,21 @@ enum StartingEvent {
 /// cancels and awaits all of them; dropping one would abandon its producers.
 pub async fn relay<'a, S, D>(
     environment_id: Uuid,
+    admissible: watch::Receiver<bool>,
+    start: S,
+    shutdown: D,
+) -> Result<(), DrainFailure>
+where
+    S: FnMut(EpochStart) -> EpochFuture<'a>,
+    D: Future<Output = ()>,
+{
+    relay_with_retry(environment_id, admissible, false, start, shutdown).await
+}
+
+async fn relay_with_retry<'a, S, D>(
+    environment_id: Uuid,
     mut admissible: watch::Receiver<bool>,
+    fast_first_retry: bool,
     mut start: S,
     shutdown: D,
 ) -> Result<(), DrainFailure>
@@ -241,6 +259,8 @@ where
     let mut retiring: Vec<EpochFuture<'a>> = Vec::new();
     let mut starting: Option<Starting<'a>> = None;
     let mut fresh_at = Instant::now();
+    let mut fresh_refusals = 0_u32;
+    let mut ever_admitted = false;
     let mut successor_retry_at: Option<Instant> = None;
     let mut successor_refusals = 0_u32;
     tokio::pin!(shutdown);
@@ -274,10 +294,17 @@ where
                         successor_retry_at = Some(now + successor_backoff(successor_refusals));
                         successor_refusals = successor_refusals.saturating_add(1);
                     } else {
-                        fresh_at = now + RETRY_DELAY;
+                        let delay = fresh_retry_delay(
+                            fast_first_retry && !ever_admitted,
+                            fresh_refusals,
+                        );
+                        fresh_at = now + delay;
+                        fresh_refusals = fresh_refusals.saturating_add(1);
                     }
                     continue;
                 };
+                ever_admitted = true;
+                fresh_refusals = 0;
                 successor_retry_at = None;
                 successor_refusals = 0;
                 first.admitted(environment_id);
@@ -325,6 +352,7 @@ where
                     // The broker can admit it from now on: try at once,
                     // without waiting out a refusal's retry delay.
                     fresh_at = Instant::now();
+                    fresh_refusals = 0;
                     first.admissible();
                 } else if !now
                     && can_admit
@@ -354,6 +382,20 @@ where
         .chain(starting.map(|starting| starting.future))
         .collect();
     result.and(drain_all(remaining).await)
+}
+
+/// Retry delay for a fresh epoch before any epoch has been admitted.
+/// Pipelined `metal-v2` first-epoch admission starts alongside `POST /v1/vms`
+/// before the guest VM finishes booting, so it retries with a short bounded
+/// backoff (`15ms -> 30ms -> ... -> 1s`) instead of sleeping a full second on
+/// the first pre-boot dial.
+fn fresh_retry_delay(fast_first_retry: bool, refusals: u32) -> Duration {
+    if !fast_first_retry {
+        return RETRY_DELAY;
+    }
+    METAL_FIRST_RETRY_FIRST
+        .checked_mul(2_u32.saturating_pow(refusals.min(8)))
+        .map_or(RETRY_DELAY, |delay| delay.min(RETRY_DELAY))
 }
 
 /// After `refusals` earlier refusals of this epoch's successor.

@@ -847,8 +847,9 @@ impl Resolved {
 // runtime is never inferred from names. Every column read here is granted to
 // the restricted role, and nothing else of the binding is.
 macro_rules! scope_query {
-    () => {
-        "SELECT e.id AS environment_id,e.created_by AS creator,e.org_id AS organization, \
+    ($state_predicate:literal) => {
+        concat!(
+            "SELECT e.id AS environment_id,e.created_by AS creator,e.org_id AS organization, \
      e.environment_operation_generation AS generation,s.namespace,s.sandbox_claim_name AS claim_name, \
      s.sandbox_claim_uid AS claim_uid,s.pod_name,s.pod_uid, \
      w.claim_uid AS binding_claim_uid,w.sandbox_uid AS binding_sandbox_uid, \
@@ -866,13 +867,16 @@ macro_rules! scope_query {
      AND w.released_at IS NULL \
      LEFT JOIN public.platform_environment_access_bindings b ON b.environment_id=e.id \
      LEFT JOIN public.platform_access_profiles p ON p.id=b.profile_id \
-     WHERE e.id=$1 AND e.type='sandbox' AND e.state='running' AND e.desired_state='started' \
+     WHERE e.id=$1 AND e.type='sandbox' AND ",
+            $state_predicate,
+            " AND e.desired_state='started' \
      AND e.deletion_requested_at IS NULL AND e.environment_operation_generation>0 \
      AND s.sandbox_claim_name IS NOT NULL AND s.sandbox_claim_uid IS NOT NULL AND s.pod_name IS NOT NULL \
      AND s.pod_uid IS NOT NULL AND s.bound_at IS NOT NULL"
+        )
     };
 }
-pub(crate) const SCOPE_QUERY: &str = scope_query!();
+pub(crate) const SCOPE_QUERY: &str = scope_query!("e.state='running'");
 
 /// The environment the reviewed workspace Pod is bound to: its live claim-time
 /// binding, keyed by the Pod UID (the baseline schema's primary key, which never
@@ -908,7 +912,23 @@ pub(crate) const SCOPE_AND_METADATA_QUERY: &str = concat!(
      metadata.organization_selected, metadata.user_placement, metadata.project_reference, \
      metadata.credential_reference, metadata.ordinary_keys, metadata.selection_valid \
      FROM (",
-    scope_query!(),
+    scope_query!("e.state='running'"),
+    " OFFSET 0) AS scope CROSS JOIN LATERAL \
+     public.codewire_platform_projection_metadata(scope.environment_id) AS metadata"
+);
+
+pub(crate) const METAL_SCOPE_AND_METADATA_QUERY: &str = concat!(
+    "SELECT scope.environment_id, scope.creator, scope.organization, scope.generation, \
+     scope.namespace, scope.claim_name, scope.claim_uid, scope.pod_name, scope.pod_uid, \
+     scope.binding_claim_uid, scope.binding_sandbox_uid, scope.managed_credential_clients, \
+     scope.projection_selection_sha256, scope.credential_scope, scope.member_id, scope.member_role, \
+     scope.creator_enabled, scope.profile_id, \
+     scope.profile_revision, scope.confirmed_by, scope.confirmed_by_user_token, \
+     scope.profile_user, scope.profile_organization, \
+     metadata.organization_selected, metadata.user_placement, metadata.project_reference, \
+     metadata.credential_reference, metadata.ordinary_keys, metadata.selection_valid \
+     FROM (",
+    scope_query!("s.namespace='metal-v2' AND e.state IN ('creating', 'running')"),
     " OFFSET 0) AS scope CROSS JOIN LATERAL \
      public.codewire_platform_projection_metadata(scope.environment_id) AS metadata"
 );
@@ -939,6 +959,18 @@ impl AuthoritySource {
         // shortcut: `Scope::context` refuses a row without it. Incomplete
         // backend or consent never infers scope.
         sqlx::query_as(SCOPE_AND_METADATA_QUERY)
+            .bind(environment)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .ok_or(Error::Denied)
+    }
+
+    /// As [`Self::scope_and_metadata`] for bound `metal-v2` VMs, which may
+    /// admit epoch #1 while `e.state = 'creating'` after TX1 pre-commits their
+    /// live binding (#8613).
+    async fn metal_scope_and_metadata(&self, environment: &str) -> Result<ScopeAndMetadata, Error> {
+        sqlx::query_as(METAL_SCOPE_AND_METADATA_QUERY)
             .bind(environment)
             .fetch_optional(&self.pool)
             .await

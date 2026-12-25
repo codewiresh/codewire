@@ -145,6 +145,14 @@ pub struct WorkerContext {
     /// front-door sessions join (#4001). Shared with the API process half.
     /// `None` while hosted interception is off: no epoch takes a session.
     pub front_doors: Option<std::sync::Arc<crate::front_door::FrontDoorEpochs>>,
+    /// Shared `EnsureInterceptionCa` client reused with `EgressService` so
+    /// credentialed `metal-v2` inline creates can pre-warm the per-Pod CA in
+    /// parallel with `POST /v1/vms` over the same HTTP/2 TLS channel.
+    pub interception_cas: Option<
+        std::sync::Arc<
+            dyn codewire_orchestration_core::egress::interception_ca::InterceptionCaSource,
+        >,
+    >,
     /// In-process binding wakeup hub shared with `WorkspaceBindingState` so
     /// newly committed bindings wake parked `BindWorkspace` calls without
     /// waiting on Postgres `LISTEN/NOTIFY` round-trips.

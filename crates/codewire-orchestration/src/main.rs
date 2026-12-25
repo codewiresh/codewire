@@ -852,6 +852,13 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             .ok()
             .as_deref(),
     )?);
+    let interception_cas = egress::build_interception_cas(
+        sandbox_cfg
+            .credential_runtime
+            .as_ref()
+            .map(|runtime| runtime.broker_https_origin())
+            .as_deref(),
+    )?;
     let cell_dispatcher =
         codewire_orchestration::api::cell_server::build_primary_cell_dispatcher(&cell_config)?;
     let ctx = Arc::new(worker::WorkerContext {
@@ -877,6 +884,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         idle_stop,
         unverified_signup_purge: worker::unverified_purge::UnverifiedSignupPurge::from_env()?,
         front_doors: front_doors.clone(),
+        interception_cas: interception_cas.clone(),
         binding_notifications: Some(workspace_binding_notifications.clone()),
         host_key_notifications: Some(host_key_notifications.clone()),
         synthetic_user_ids: Arc::clone(&synthetic_user_ids),
@@ -1307,6 +1315,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             draining: api_state.drain.begun(),
             kube: api_state.kube.clone(),
             bindings: Some(binding_store),
+            interception_cas,
         },
         &cfg.database_url,
         egress_settings,
