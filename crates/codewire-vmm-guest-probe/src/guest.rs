@@ -86,6 +86,7 @@ mod network_topology;
 use network_topology::{verify_boot_topology, verify_isolated_tun};
 mod oci_config;
 mod oci_pull;
+mod runc_config;
 mod setup_capture;
 mod shutdown;
 mod systemd_init;
@@ -4714,7 +4715,7 @@ fn prepare_workspace_generation(
     );
 
     let config = workspace_oci_config_with_cw(plan, has_cw_runtime, workload_may_become_root)?;
-    ensure_exact_bytes(Path::new(RUNC_CONFIG_PATH), &config, 0o400)?;
+    runc_config::publish(Path::new(RUNC_CONFIG_PATH), &config)?;
     inherit_root_directory_metadata(Path::new(root_lower_path()), Path::new(ROOT_UPPER_PATH))?;
 
     mount_fs(
