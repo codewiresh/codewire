@@ -1,0 +1,65 @@
+{
+  "local_vm/cold_create_ready": {
+    "latency": {
+      "value": 2023300000.0,
+      "lower_value": 1972500000.0,
+      "upper_value": 2079200000.0
+    }
+  },
+  "local_vm/cold_create_to_exec": {
+    "latency": {
+      "value": 2057600000.0,
+      "lower_value": 2016800000.0,
+      "upper_value": 2114400000.0
+    }
+  },
+  "local_vm/resume_to_exec": {
+    "latency": {
+      "value": 1015700000.0,
+      "lower_value": 974300000.0,
+      "upper_value": 1078600000.0
+    }
+  },
+  "local_vm/stop": {
+    "latency": {
+      "value": 563300000.0,
+      "lower_value": 495900000.0,
+      "upper_value": 638500000.0
+    }
+  },
+  "local_vm/destroy_running": {
+    "latency": {
+      "value": 359100000.0,
+      "lower_value": 344100000.0,
+      "upper_value": 397900000.0
+    }
+  },
+  "local_vm/exec_true": {
+    "latency": {
+      "value": 27500000.0,
+      "lower_value": 22500000.0,
+      "upper_value": 49000000.0
+    }
+  },
+  "local_vm/exec_echo": {
+    "latency": {
+      "value": 24300000.0,
+      "lower_value": 21300000.0,
+      "upper_value": 41000000.0
+    }
+  },
+  "local_vm/write_64m_fdatasync": {
+    "throughput": {
+      "value": 1836.3,
+      "lower_value": 1705.3,
+      "upper_value": 2230.7
+    }
+  },
+  "local_vm/small_500_files": {
+    "latency": {
+      "value": 178800000.0,
+      "lower_value": 171700000.0,
+      "upper_value": 209600000.0
+    }
+  }
+}

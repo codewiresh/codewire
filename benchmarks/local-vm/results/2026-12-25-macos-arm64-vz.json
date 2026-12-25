@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-25T18:00:00Z",
+  "host": {
+    "os": "macos",
+    "arch": "arm64",
+    "cpu_cores": 16,
+    "memory_gib": 128,
+    "hypervisor": "Virtualization.framework"
+  },
+  "config": {
+    "vcpus": 2,
+    "memory_gib": 4,
+    "cached_image": true,
+    "n_lifecycle": 5,
+    "n_exec": 20
+  },
+  "subjects": {
+    "cw": {
+      "version": "main + PR #8739 (Passes 1-13)"
+    },
+    "sbx": {
+      "version": "v0.57.0"
+    }
+  },
+  "metrics": {
+    "cold_create_ready": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 1972.5,
+        "p50": 2023.3,
+        "mean": 2025.6,
+        "max": 2079.2
+      },
+      "sbx": {
+        "n": 5,
+        "min": 2606.4,
+        "p50": 2648.3,
+        "mean": 2678.0,
+        "max": 2758.8
+      }
+    },
+    "cold_create_to_exec": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 2016.8,
+        "p50": 2057.6,
+        "mean": 2063.3,
+        "max": 2114.4
+      },
+      "sbx": {
+        "n": 5,
+        "min": 2799.6,
+        "p50": 2914.1,
+        "mean": 2927.4,
+        "max": 3057.9
+      }
+    },
+    "resume_to_exec": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 974.3,
+        "p50": 1015.7,
+        "mean": 1021.1,
+        "max": 1078.6
+      },
+      "sbx": {
+        "n": 5,
+        "min": 714.6,
+        "p50": 732.3,
+        "mean": 755.3,
+        "max": 822.2
+      }
+    },
+    "stop": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 495.9,
+        "p50": 563.3,
+        "mean": 556.2,
+        "max": 638.5
+      },
+      "sbx": {
+        "n": 5,
+        "min": 258.9,
+        "p50": 295.3,
+        "mean": 291.3,
+        "max": 305.1
+      }
+    },
+    "destroy_running": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 344.1,
+        "p50": 359.1,
+        "mean": 366.2,
+        "max": 397.9
+      },
+      "sbx": {
+        "n": 5,
+        "min": 269.1,
+        "p50": 291.3,
+        "mean": 286.2,
+        "max": 302.4
+      }
+    },
+    "exec_true": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 20,
+        "min": 22.5,
+        "p50": 27.5,
+        "mean": 29.8,
+        "max": 49.0
+      },
+      "sbx": {
+        "n": 20,
+        "min": 132.6,
+        "p50": 141.0,
+        "mean": 187.4,
+        "max": 307.8
+      }
+    },
+    "exec_echo": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 20,
+        "min": 21.3,
+        "p50": 24.3,
+        "mean": 27.9,
+        "max": 41.0
+      },
+      "sbx": {
+        "n": 20,
+        "min": 129.3,
+        "p50": 143.1,
+        "mean": 198.2,
+        "max": 476.9
+      }
+    },
+    "write_64m_fdatasync": {
+      "unit": "MB/s",
+      "lower_is_better": false,
+      "cw": {
+        "n": 5,
+        "min": 1705.3,
+        "p50": 1836.3,
+        "mean": 1883.1,
+        "max": 2230.7
+      },
+      "sbx": {
+        "n": 5,
+        "min": 3033.0,
+        "p50": 3071.2,
+        "mean": 3080.0,
+        "max": 3143.5
+      }
+    },
+    "small_500_files": {
+      "unit": "ms",
+      "lower_is_better": true,
+      "cw": {
+        "n": 5,
+        "min": 171.7,
+        "p50": 178.8,
+        "mean": 182.8,
+        "max": 209.6
+      },
+      "sbx": {
+        "n": 5,
+        "min": 216.8,
+        "p50": 295.7,
+        "mean": 291.5,
+        "max": 354.1
+      }
+    }
+  }
+}
