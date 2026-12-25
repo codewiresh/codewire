@@ -820,6 +820,22 @@ pub trait VmmBackend: Send + Sync {
     /// Notify the backend that active VM capacity was released so any
     /// budget-deferred warm-pool refill can resume.
     fn notify_capacity_available(&self) {}
+    /// Wait up to `timeout` for an in-flight warm-pool standby boot matching
+    /// `(vcpus, memory_mib, disk_gib, image_ref)` to finish (or return `true`
+    /// immediately if a matching standby is already ready).
+    ///
+    /// Returns `false` immediately when no matching standby is in flight or
+    /// ready, or if `timeout` elapses before completion.
+    async fn wait_for_in_flight_warm_standby(
+        &self,
+        _vcpus: u32,
+        _memory_mib: u32,
+        _disk_gib: u32,
+        _image_ref: Option<&str>,
+        _timeout: std::time::Duration,
+    ) -> bool {
+        false
+    }
 }
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
@@ -1150,6 +1166,8 @@ pub struct InProcessVmmBackend {
     online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
+    in_flight_warm_standby: Mutex<Option<WarmPoolSlotHint>>,
+    in_flight_warm_done: tokio::sync::Notify,
     cached_oci_images: Mutex<Vec<String>>,
     synthetic_counters: Mutex<HashMap<String, ch_api::VmCounters>>,
     confinement_override: Mutex<Option<crate::admission::VmmConfinementPosture>>,
@@ -1167,6 +1185,8 @@ impl InProcessVmmBackend {
             online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
             warm_pool_hints: Mutex::new(Vec::new()),
+            in_flight_warm_standby: Mutex::new(None),
+            in_flight_warm_done: tokio::sync::Notify::new(),
             cached_oci_images: Mutex::new(Vec::new()),
             synthetic_counters: Mutex::new(HashMap::new()),
             confinement_override: Mutex::new(None),
@@ -1247,6 +1267,48 @@ impl InProcessVmmBackend {
             .cached_oci_images
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = cached_oci_images;
+    }
+
+    /// Record a synthetic in-flight warm-pool standby boot (accounting its
+    /// memory in [`VmmBackend::warm_pool_memory_mib`] without yet publishing it
+    /// in [`VmmBackend::scheduler_hints`]) for deterministic refill-race tests.
+    pub fn start_in_flight_warm_standby(&self, slot: WarmPoolSlotHint) {
+        *self
+            .in_flight_warm_standby
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(slot);
+    }
+
+    /// Complete the synthetic in-flight warm-pool standby boot, optionally
+    /// promoting it into `warm_pool_hints` as a ready standby, and wake any
+    /// waiters blocked in [`VmmBackend::wait_for_in_flight_warm_standby`].
+    pub fn finish_in_flight_warm_standby(&self, promote_to_ready: bool) {
+        let mut hints = self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let completed = self
+            .in_flight_warm_standby
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if promote_to_ready && let Some(slot) = completed {
+            if let Some(existing) = hints.iter_mut().find(|h| {
+                h.vcpus == slot.vcpus
+                    && h.memory_mib == slot.memory_mib
+                    && h.disk_gib == slot.disk_gib
+                    && h.image_ref == slot.image_ref
+            }) {
+                existing.ready_count = existing.ready_count.saturating_add(slot.ready_count.max(1));
+            } else {
+                hints.push(WarmPoolSlotHint {
+                    ready_count: slot.ready_count.max(1),
+                    ..slot
+                });
+            }
+        }
+        drop(hints);
+        self.in_flight_warm_done.notify_waiters();
     }
 
     /// Inject a synthetic `vm.send-migration` failure to verify pre-cutover
@@ -1503,6 +1565,71 @@ impl VmmBackend for InProcessVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         (warm, oci)
+    }
+
+    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+        let hints = self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ready_mib =
+            crate::memory_budget::warm_pool_hints_memory_mib(&hints, per_vm_overhead_mib);
+        let in_flight_mib = self
+            .in_flight_warm_standby
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |slot| {
+                let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                    slot.memory_mib,
+                    per_vm_overhead_mib,
+                );
+                slot.ready_count.max(1).saturating_mul(per_vm)
+            });
+        ready_mib.saturating_add(in_flight_mib)
+    }
+
+    async fn wait_for_in_flight_warm_standby(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        disk_gib: u32,
+        image_ref: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let notified = self.in_flight_warm_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let hints = self
+                .warm_pool_hints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let already_ready = hints.iter().any(|slot| {
+                slot.ready_count > 0
+                    && slot.vcpus == vcpus
+                    && slot.memory_mib == memory_mib
+                    && slot.disk_gib == disk_gib
+                    && slot.image_ref.as_deref() == image_ref
+            });
+            if already_ready {
+                return true;
+            }
+            let in_flight = self
+                .in_flight_warm_standby
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let matches_in_flight = in_flight.as_ref().is_some_and(|slot| {
+                slot.vcpus == vcpus
+                    && slot.memory_mib == memory_mib
+                    && slot.disk_gib == disk_gib
+                    && slot.image_ref.as_deref() == image_ref
+            });
+            if !matches_in_flight {
+                return false;
+            }
+        }
+        tokio::time::timeout(timeout, notified).await.is_ok()
     }
 }
 

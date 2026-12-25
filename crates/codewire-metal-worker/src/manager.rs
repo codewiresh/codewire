@@ -1047,10 +1047,62 @@ impl MetalVmManager {
         self.active_vms.fetch_sub(1, Ordering::AcqRel);
     }
 
+    fn warm_credit_key_for(&self, req: &CreateVmRequest) -> Option<WarmStandbyCreditKey> {
+        (matches!(req.launch_mode, LaunchMode::ColdBoot) && req.confidential.is_none()).then(|| {
+            let effective_vcpus = Self::effective_burst_vcpus(
+                req.resources.vcpus,
+                req.dedicated_cpu,
+                self.cpu_burst_max_vcpus,
+                self.config.total_vcpus,
+            );
+            WarmStandbyCreditKey {
+                vcpus: effective_vcpus,
+                memory_mib: req.resources.memory_mib,
+                disk_gib: req.resources.disk_gib,
+                image_ref: req
+                    .image_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            }
+        })
+    }
+
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmRecord, WorkerError> {
-        let (prepared, guard) =
-            self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(self, vm_id))?;
+        let warm_credit_key = self.warm_credit_key_for(&req);
+        let (prepared, guard) = match self
+            .prepare_create_vm(req.clone(), |vm_id| ProvisioningGuard::new(self, vm_id))
+        {
+            Ok(ok) => ok,
+            Err(WorkerError::CapacityExhausted(msg)) => {
+                if let Some(ref key) = warm_credit_key
+                    && self
+                        .vmm
+                        .wait_for_in_flight_warm_standby(
+                            key.vcpus,
+                            key.memory_mib,
+                            key.disk_gib,
+                            key.image_ref.as_deref(),
+                            std::time::Duration::from_secs(10),
+                        )
+                        .await
+                {
+                    tracing::info!(
+                        vm_id = %req.vm_id,
+                        vcpus = key.vcpus,
+                        memory_mib = key.memory_mib,
+                        disk_gib = key.disk_gib,
+                        "in-flight matching warm-pool standby completed; retrying VM admission"
+                    );
+                    self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(self, vm_id))?
+                } else {
+                    return Err(WorkerError::CapacityExhausted(msg));
+                }
+            }
+            Err(err) => return Err(err),
+        };
         self.finish_prepared_vm_launch(prepared, guard).await
     }
 
@@ -1125,27 +1177,7 @@ impl MetalVmManager {
 
         let mut guard = make_guard(req.vm_id.clone());
 
-        let warm_credit_key = (matches!(req.launch_mode, LaunchMode::ColdBoot)
-            && req.confidential.is_none())
-        .then(|| {
-            let effective_vcpus = Self::effective_burst_vcpus(
-                req.resources.vcpus,
-                req.dedicated_cpu,
-                self.cpu_burst_max_vcpus,
-                self.config.total_vcpus,
-            );
-            WarmStandbyCreditKey {
-                vcpus: effective_vcpus,
-                memory_mib: req.resources.memory_mib,
-                disk_gib: req.resources.disk_gib,
-                image_ref: req
-                    .image_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            }
-        });
+        let warm_credit_key = self.warm_credit_key_for(&req);
         let warm_credit = self.reserve_capacity_with_warm_credit(
             req.resources.vcpus,
             req.resources.memory_mib,

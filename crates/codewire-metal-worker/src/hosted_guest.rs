@@ -544,6 +544,12 @@ struct StandbySupervisor {
     custom_image: Option<MetalCustomOciImage>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightWarmStandby {
+    shape: WarmPoolShape,
+    image_ref: Option<String>,
+}
+
 struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
     memory_cap: crate::memory_budget::WarmPoolMemoryCap,
@@ -554,6 +560,15 @@ struct WarmPoolState {
     /// inside `spawn_standby_supervisor`, released under `ready` lock once
     /// pushed into `ready` (or on boot failure).
     in_flight_memory_mib: std::sync::atomic::AtomicU32,
+    /// Shape and optional OCI image ref of the standby VM currently booting
+    /// inside `spawn_standby_supervisor`. Lock ordering invariant: whenever
+    /// both `ready` and `in_flight_standby` are acquired together, ALWAYS lock
+    /// `ready` before `in_flight_standby`.
+    in_flight_standby: Mutex<Option<InFlightWarmStandby>>,
+    /// Notified whenever an in-flight standby boot finishes (either promoted
+    /// to `ready` or dropped on failure) so a racing matching `create_vm` that
+    /// hit `CapacityExhausted` can retry admission instead of failing with 503.
+    in_flight_done: Notify,
     oci_lru_max: usize,
     oci_lru_ttl: Duration,
     oci_targets: Mutex<VecDeque<OciWarmTarget>>,
@@ -562,44 +577,105 @@ struct WarmPoolState {
     next_seq: AtomicU64,
 }
 
+impl WarmPoolState {
+    async fn wait_for_in_flight_standby(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        disk_gib: u32,
+        image_ref: Option<&str>,
+        timeout: Duration,
+    ) -> bool {
+        let notified = self.in_flight_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let already_ready = ready.iter().any(|(key, queue)| {
+                key.shape.vcpus == vcpus
+                    && key.shape.memory_mib == memory_mib
+                    && key.shape.disk_gib == disk_gib
+                    && queue.front().is_some_and(|standby| {
+                        standby
+                            .custom_image
+                            .as_ref()
+                            .map(|img| img.image_ref.as_str())
+                            == image_ref
+                    })
+            });
+            if already_ready {
+                return true;
+            }
+            let in_flight = self
+                .in_flight_standby
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let matches_in_flight = in_flight.as_ref().is_some_and(|slot| {
+                slot.shape.vcpus == vcpus
+                    && slot.shape.memory_mib == memory_mib
+                    && slot.shape.disk_gib == disk_gib
+                    && slot.image_ref.as_deref() == image_ref
+            });
+            if !matches_in_flight {
+                return false;
+            }
+        }
+        tokio::time::timeout(timeout, notified).await.is_ok()
+    }
+}
+
 struct InFlightStandbyMemGuard<'a> {
-    counter: &'a std::sync::atomic::AtomicU32,
+    pool: &'a WarmPoolState,
     footprint_mib: u32,
     active: bool,
 }
 
 impl<'a> InFlightStandbyMemGuard<'a> {
-    fn acquire(counter: &'a std::sync::atomic::AtomicU32, footprint_mib: u32) -> Self {
-        counter.fetch_add(footprint_mib, Ordering::AcqRel);
+    fn acquire(
+        pool: &'a WarmPoolState,
+        footprint_mib: u32,
+        shape: WarmPoolShape,
+        image_ref: Option<String>,
+    ) -> Self {
+        pool.in_flight_memory_mib
+            .fetch_add(footprint_mib, Ordering::AcqRel);
+        *pool
+            .in_flight_standby
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(InFlightWarmStandby { shape, image_ref });
         Self {
-            counter,
+            pool,
             footprint_mib,
             active: true,
         }
     }
 
-    fn release_now(mut self) {
+    fn release_inner(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self
-                .counter
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(self.footprint_mib))
-                });
+            let _ = self.pool.in_flight_memory_mib.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(self.footprint_mib)),
+            );
+            *self
+                .pool
+                .in_flight_standby
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            self.pool.in_flight_done.notify_waiters();
         }
+    }
+
+    fn release_now(mut self) {
+        self.release_inner();
     }
 }
 
 impl Drop for InFlightStandbyMemGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let _ = self
-                .counter
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(self.footprint_mib))
-                });
-        }
+        self.release_inner();
     }
 }
 
@@ -1128,6 +1204,8 @@ impl HostedGuestVmmBackend {
                         memory_cap,
                         ready: Mutex::new(HashMap::new()),
                         in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+                        in_flight_standby: Mutex::new(None),
+                        in_flight_done: Notify::new(),
                         oci_lru_max,
                         oci_lru_ttl: Duration::from_secs(oci_lru_ttl_secs),
                         oci_targets: Mutex::new(VecDeque::new()),
@@ -2337,8 +2415,12 @@ impl HostedGuestVmmBackend {
                 shape.memory_mib,
                 crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
             );
-            let in_flight_guard =
-                InFlightStandbyMemGuard::acquire(&pool.in_flight_memory_mib, standby_footprint);
+            let in_flight_guard = InFlightStandbyMemGuard::acquire(
+                pool,
+                standby_footprint,
+                shape,
+                custom.as_ref().map(|c| c.image_ref.clone()),
+            );
             match self.spawn_standby_supervisor(shape, custom.as_ref()).await {
                 Ok(standby) => {
                     self.record_warm_pool_boot_outcome(true);
@@ -3688,6 +3770,21 @@ impl VmmBackend for HostedGuestVmmBackend {
             pool.refill_notify.notify_one();
         }
     }
+
+    async fn wait_for_in_flight_warm_standby(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        disk_gib: u32,
+        image_ref: Option<&str>,
+        timeout: Duration,
+    ) -> bool {
+        let Some(pool) = self.warm_pool.as_ref() else {
+            return false;
+        };
+        pool.wait_for_in_flight_standby(vcpus, memory_mib, disk_gib, image_ref, timeout)
+            .await
+    }
 }
 
 /// Ensures `engine_root` is a non-symlink directory with mode `0o700` owned by
@@ -4593,6 +4690,64 @@ mod tests {
         );
         assert_eq!(expired, vec![WarmPoolKey::oci(shape, "alpine")]);
         assert!(targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_in_flight_guard_wakes_matching_waiter_and_skips_mismatch() {
+        let shape = WarmPoolShape {
+            vcpus: 8,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        };
+        let pool = Arc::new(WarmPoolState {
+            targets: vec![WarmPoolTarget { count: 1, shape }],
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 1,
+            oci_lru_ttl: Duration::from_secs(60),
+            oci_targets: Mutex::new(VecDeque::new()),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        });
+
+        // Nothing in flight -> immediate false.
+        assert!(
+            !pool
+                .wait_for_in_flight_standby(8, 8_192, 120, None, Duration::from_millis(200))
+                .await
+        );
+
+        let guard = InFlightStandbyMemGuard::acquire(&pool, 8_320, shape, None);
+        assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 8_320);
+
+        // Non-matching shape returns false immediately without waiting.
+        assert!(
+            !pool
+                .wait_for_in_flight_standby(8, 16_384, 120, None, Duration::from_secs(5))
+                .await
+        );
+
+        // Matching shape blocks until guard releases and then returns true.
+        let pool_waiter = Arc::clone(&pool);
+        let waiter = tokio::spawn(async move {
+            pool_waiter
+                .wait_for_in_flight_standby(8, 8_192, 120, None, Duration::from_secs(5))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        guard.release_now();
+        assert!(waiter.await.unwrap());
+        assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 0);
+        assert!(
+            pool.in_flight_standby
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
     }
 }
 

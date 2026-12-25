@@ -276,3 +276,139 @@ async fn large_shape_warm_standby_is_admitted_without_double_counting_memory() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    // Mirror Dev 16 GiB worker during the 2c/8G -> 4c/8G refill window (#8109):
+    // 3x 1 GiB standbys ready (3 * 1152 = 3456 MiB) + 1x 8 GiB burst standby
+    // (8c/8192MiB/20GiB) currently mid-boot (8320 MiB) = 11776 MiB warm_pool.
+    vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 8,
+            memory_mib: 1_024,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 3,
+        }],
+        Vec::new(),
+    );
+    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
+        vcpus: 8,
+        memory_mib: 8_192,
+        disk_gib: 20,
+        image_ref: None,
+        ready_count: 1,
+    });
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-dev-16gi-refill".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 8,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384)),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap()
+        .with_cpu_burst_max_vcpus(8),
+    );
+    let app = build_router(ServerState {
+        manager,
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    });
+
+    // Non-matching 12 GiB VM must fail closed immediately with 503 (never wait
+    // on an unrelated 8 GiB refill).
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-12g-mismatch", 4, 12_288)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Matching 4c/8G VM (burst-normalized to 8c/8192MiB/20GiB) waits for the
+    // in-flight refill to promote into `ready`, claims its warm credit, and
+    // succeeds with 201 Created without exceeding the 16 GiB cgroup ceiling.
+    let vmm_bg = Arc::clone(&vmm);
+    let refill_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        vmm_bg.finish_in_flight_warm_standby(true);
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-4c-8g-refill", 4, 8_192)).await,
+        StatusCode::CREATED
+    );
+    refill_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 8,
+            memory_mib: 1_024,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 3,
+        }],
+        Vec::new(),
+    );
+    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
+        vcpus: 8,
+        memory_mib: 8_192,
+        disk_gib: 20,
+        image_ref: None,
+        ready_count: 1,
+    });
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-dev-16gi-refill-fail".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 8,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384)),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap()
+        .with_cpu_burst_max_vcpus(8),
+    );
+    let app = build_router(ServerState {
+        manager,
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    });
+
+    // When the in-flight 8 GiB refill fails, its 8320 MiB reservation drops to
+    // 0 and the woken 4c/8G create succeeds as a cold boot (3456 + 8320 + 512
+    // = 12288 <= 16384 MiB).
+    let vmm_bg = Arc::clone(&vmm);
+    let refill_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        vmm_bg.finish_in_flight_warm_standby(false);
+    });
+    assert_eq!(
+        post_create_vm(
+            &app,
+            &make_create_req("sandbox-4c-8g-cold-fallback", 4, 8_192)
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    refill_task.await.unwrap();
+}
