@@ -241,15 +241,26 @@ pub(crate) async fn resolve(
     authority: &AuthoritySource,
     identity: &MetalIdentity,
 ) -> Result<MetalResolved, Error> {
+    let started = std::time::Instant::now();
+    let resolved = resolve_inner(authority, identity).await;
+    codewire_credential_broker::timing::record_resolve(Duration::ZERO, started.elapsed());
+    resolved
+}
+
+async fn resolve_inner(
+    authority: &AuthoritySource,
+    identity: &MetalIdentity,
+) -> Result<MetalResolved, Error> {
     identity.ensure_live()?;
     let target_pod_uid = identity.target.pod_uid.to_string();
     let target_environment_id = identity.target.environment_id.to_string();
-    let bound_environment = authority.bound_environment(&target_pod_uid).await?;
+    let (bound_environment, ScopeAndMetadata { scope, metadata }) = tokio::try_join!(
+        authority.bound_environment(&target_pod_uid),
+        authority.scope_and_metadata(&target_environment_id),
+    )?;
     if bound_environment != target_environment_id {
         return Err(Error::Denied);
     }
-    let ScopeAndMetadata { scope, metadata } =
-        authority.scope_and_metadata(&target_environment_id).await?;
     validate_metal_scope(&scope, &identity.target)?;
     let mut context = scope.context()?;
     let owner = scope.owner()?;

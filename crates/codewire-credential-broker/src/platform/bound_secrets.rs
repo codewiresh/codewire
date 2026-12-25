@@ -79,9 +79,12 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         if self.placeholders.is_none() {
             return Ok(EpochBoundSecrets::none());
         }
-        let records = timing::timed(Phase::Grants, self.authority.bound_secrets())
-            .await
-            .map_err(super::runtime_error)?;
+        let records = timing::timed(
+            Phase::Grants,
+            self.authority.bound_secrets_for_admitted_epoch(),
+        )
+        .await
+        .map_err(super::runtime_error)?;
         if records.is_empty() {
             return Ok(EpochBoundSecrets::none());
         }

@@ -590,27 +590,60 @@ async fn run_epoch(config: &EpochConfig, start: EpochStart) -> Result<(), DrainF
     run_epoch_with_lifetime(config, start, EPOCH_MAX_LIFETIME).await
 }
 
+struct PrefetchedBroker {
+    relay: Result<Zeroizing<String>, ()>,
+    broker: Result<tonic::transport::Channel, Unadmitted>,
+}
+
 async fn run_epoch_with_lifetime(
     config: &EpochConfig,
     start: EpochStart,
     lifetime: Duration,
 ) -> Result<(), DrainFailure> {
     let severed = CancellationToken::new();
-    let daemon = tokio::select! {
+    // Overlap reading the relay token and establishing the broker TLS channel
+    // with dialing the workspace daemon so first-epoch admission never pays
+    // the broker TLS handshake after `daemon.connect()` completes (#8109).
+    let prefetched = tokio::select! {
         biased;
         _ = start.cancellation.cancelled() => return Ok(()),
-        result = config.daemon.endpoint.connect(
-            config.daemon.credential.as_str(),
-            severed.clone(),
-        ) => match result {
-            Ok(daemon) => daemon,
-            Err(()) => {
-                Unadmitted::DaemonEndpoint.log(config.environment_id, start.succeeds);
-                return Ok(());
-            }
-        },
+        result = async {
+            let (daemon_res, relay_res, broker_res) = tokio::join!(
+                config.daemon.endpoint.connect(
+                    config.daemon.credential.as_str(),
+                    severed.clone(),
+                ),
+                read_relay_token(&config.relay_token),
+                async {
+                    match &config.broker {
+                        BrokerEndpoint::Tls(endpoint) => {
+                            match tokio::time::timeout(PREPARE_TIMEOUT, endpoint.connect()).await {
+                                Ok(Ok(channel)) => Ok(channel),
+                                Ok(Err(_)) => Err(Unadmitted::BrokerConnect),
+                                Err(_) => Err(Unadmitted::PrepareTimeout),
+                            }
+                        }
+                        BrokerEndpoint::Preconfigured(channel) => Ok(channel.clone()),
+                    }
+                },
+            );
+            (daemon_res, relay_res, broker_res)
+        } => result,
     };
-    run_epoch_on(config, &daemon, &severed, start, lifetime).await
+    let (daemon_res, relay, broker) = prefetched;
+    let Ok(daemon) = daemon_res else {
+        Unadmitted::DaemonEndpoint.log(config.environment_id, start.succeeds);
+        return Ok(());
+    };
+    run_epoch_on_prefetched(
+        config,
+        &daemon,
+        &severed,
+        start,
+        lifetime,
+        Some(PrefetchedBroker { relay, broker }),
+    )
+    .await
 }
 
 /// Why an epoch ended before its broker admitted it, and at which hop: the
@@ -772,12 +805,13 @@ impl Unadmitted {
 
 /// `severed` closes this epoch's own daemon connection. A drained epoch's
 /// connection closes in order once its client is dropped.
-async fn run_epoch_on(
+async fn run_epoch_on_prefetched(
     config: &EpochConfig,
     daemon: &SessionClient,
     severed: &CancellationToken,
     start: EpochStart,
     lifetime: Duration,
+    prefetched: Option<PrefetchedBroker>,
 ) -> Result<(), DrainFailure> {
     let EpochStart {
         cancellation,
@@ -822,19 +856,23 @@ async fn run_epoch_on(
     };
     let result = async {
         let prepare = async {
-            // Overlap the daemon Ready handshake with reading the relay token
-            // and establishing the broker TLS channel so first-epoch admission
-            // never pays those round-trips sequentially (#8109).
-            let (daemon_res, relay_res, broker_res) =
-                tokio::join!(preparation, read_relay_token(&config.relay_token), async {
-                    match &config.broker {
-                        BrokerEndpoint::Tls(endpoint) => endpoint
-                            .connect()
-                            .await
-                            .map_err(|_| Unadmitted::BrokerConnect),
-                        BrokerEndpoint::Preconfigured(channel) => Ok(channel.clone()),
-                    }
-                },);
+            let (daemon_res, relay_res, broker_res) = match prefetched {
+                Some(PrefetchedBroker { relay, broker }) => (preparation.await, relay, broker),
+                None => {
+                    // Overlap the daemon Ready handshake with reading the relay token
+                    // and establishing the broker TLS channel so first-epoch admission
+                    // never pays those round-trips sequentially (#8109).
+                    tokio::join!(preparation, read_relay_token(&config.relay_token), async {
+                        match &config.broker {
+                            BrokerEndpoint::Tls(endpoint) => endpoint
+                                .connect()
+                                .await
+                                .map_err(|_| Unadmitted::BrokerConnect),
+                            BrokerEndpoint::Preconfigured(channel) => Ok(channel.clone()),
+                        }
+                    })
+                }
+            };
             // A refused credential is retried: the supervisor replaces this
             // relay when the binding it was started for changes. Preserve
             // error priority: daemon -> relay token -> broker connect.

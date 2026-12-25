@@ -42,7 +42,7 @@ impl Fixture {
 
     /// A delegation epoch admitted for `owner`, whose Open declared a front
     /// door or not.
-    async fn delegate_declaring(
+    pub(super) async fn delegate_declaring(
         &self,
         owner: &str,
         front_door: bool,

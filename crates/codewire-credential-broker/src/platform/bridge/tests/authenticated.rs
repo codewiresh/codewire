@@ -45,6 +45,8 @@ fn owner_authority(fixture: &Fixture) -> Arc<OwnerAuthority> {
         calls: AtomicUsize::new(0),
         captured: Notify::new(),
         bound_reads: AtomicUsize::new(0),
+        admitted_bound_reads: AtomicUsize::new(0),
+        provide_initial_session: AtomicBool::new(false),
         projection_config: Mutex::new(None),
     }))
 }

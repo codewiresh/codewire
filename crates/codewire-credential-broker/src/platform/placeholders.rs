@@ -203,21 +203,49 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     /// Admission reads it once. A grant evaluation that fails, or a key that
     /// cannot be read or created, refuses the admission, so a Sandbox never
     /// gets part of a set.
+    #[cfg(test)]
     pub(crate) async fn projected_placeholders(
         &self,
+    ) -> Result<ProjectedPlaceholders, BrokerLeaseError> {
+        self.projected_placeholders_with_grants(None).await
+    }
+
+    /// Like [`Self::projected_placeholders`], reusing `pre_evaluated` grants
+    /// when `admit_authority` already revalidated post-`Ready` runtime
+    /// authority and evaluated grants in the same admission step. Reads the
+    /// environment's placeholder key at most once for all projected slots and
+    /// drops it before returning.
+    pub(crate) async fn projected_placeholders_with_grants(
+        &self,
+        pre_evaluated: Option<&AvailableGrants>,
     ) -> Result<ProjectedPlaceholders, BrokerLeaseError> {
         let Some(placeholders) = &self.placeholders else {
             return Ok(ProjectedPlaceholders::default());
         };
-        let session = self.session().await?;
-        if !matches!(
-            session.identity,
-            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
-        ) {
-            return Err(BrokerLeaseError::Denied);
-        }
-        let available = self.available_grants(&session).await?;
-        let github_bound = crate::network::binds_github(&available);
+        let evaluated;
+        let available = match pre_evaluated {
+            Some(available) => {
+                if !matches!(
+                    self.session.identity,
+                    RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
+                ) {
+                    return Err(BrokerLeaseError::Denied);
+                }
+                available
+            }
+            None => {
+                let session = self.session().await?;
+                if !matches!(
+                    session.identity,
+                    RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
+                ) {
+                    return Err(BrokerLeaseError::Denied);
+                }
+                evaluated = self.available_grants(&session).await?;
+                &evaluated
+            }
+        };
+        let github_bound = crate::network::binds_github(available);
         let ProjectedGrants {
             anthropic,
             openai,
@@ -230,69 +258,125 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             amp,
             kimi,
             zai,
-        } = projected_grants(&available, github_bound);
+        } = projected_grants(available, github_bound);
+        let all_slots = [
+            anthropic, openai, github, gemini, gmail, slack, messaging, notion, amp, kimi, zai,
+        ];
+        if all_slots.iter().all(Option::is_none) {
+            return Ok(ProjectedPlaceholders::default());
+        }
+        // Read the environment's placeholder key once for this admission call
+        // (only when at least one slot is not yet in `placeholders`) and drop
+        // it when this function returns.
+        let mut cached_key: Option<(EnvironmentId, PlaceholderKey)> = None;
         let mut projected = ProjectedPlaceholders::default();
         if let Some(grant) = anthropic {
-            projected =
-                projected.with_anthropic(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_anthropic(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = openai {
-            projected =
-                projected.with_openai(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_openai(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = github {
-            projected =
-                projected.with_github(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_github(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = gemini {
-            projected =
-                projected.with_gemini(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_gemini(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = gmail {
-            projected =
-                projected.with_gmail(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_gmail(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = slack {
-            projected =
-                projected.with_slack(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_slack(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = messaging {
-            projected =
-                projected.with_messaging(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_messaging(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = notion {
-            projected =
-                projected.with_notion(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_notion(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = amp {
-            projected = projected.with_amp(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_amp(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = kimi {
-            projected = projected.with_kimi(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_kimi(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         if let Some(grant) = zai {
-            projected = projected.with_zai(self.projected_placeholder(placeholders, grant).await?);
+            projected = projected.with_zai(
+                self.derive_projected_slot(placeholders, grant, &mut cached_key)
+                    .await?,
+            );
         }
         Ok(projected)
     }
 
-    /// One projected slot's placeholder; a key that cannot be read refuses
-    /// the admission.
-    async fn projected_placeholder(
+    async fn derive_projected_slot(
         &self,
         placeholders: &EpochPlaceholders,
         grant: &DerivedGrant,
+        cached_key: &mut Option<(EnvironmentId, PlaceholderKey)>,
     ) -> Result<CredentialPlaceholder, BrokerLeaseError> {
-        self.derived_placeholder(placeholders, grant)
-            .await
-            .map_err(|reason| {
-                tracing::warn!(
-                    environment_id = grant.environment_id.as_str(),
-                    reason = reason.label(),
-                    "an intercepted epoch was refused: its environment's placeholder key could not be read"
-                );
-                BrokerLeaseError::Unavailable
-            })
+        let inputs = placeholder_inputs(grant);
+        if let Some(existing) = placeholders.get(&inputs) {
+            timing::placeholder(PlaceholderUse::Reused);
+            return Ok(existing);
+        }
+        let reuse = cached_key
+            .as_ref()
+            .is_some_and(|(env_id, _)| env_id == &grant.environment_id);
+        if !reuse {
+            let loaded = self
+                .credentials
+                .environment_placeholder_key(&grant.environment_id)
+                .await
+                .map_err(|error| {
+                    let reason = placeholder_failure(&error);
+                    timing::placeholder(reason);
+                    tracing::warn!(
+                        environment_id = grant.environment_id.as_str(),
+                        reason = reason.label(),
+                        "an intercepted epoch was refused: its environment's placeholder key could not be read"
+                    );
+                    BrokerLeaseError::Unavailable
+                })?;
+            *cached_key = Some((grant.environment_id.clone(), loaded));
+        }
+        let (_, key) = cached_key
+            .as_ref()
+            .expect("placeholder key populated above");
+        let placeholder = lease_placeholder(key, grant);
+        placeholders.insert(inputs, placeholder.clone());
+        timing::placeholder(PlaceholderUse::Derived);
+        Ok(placeholder)
     }
 }
 

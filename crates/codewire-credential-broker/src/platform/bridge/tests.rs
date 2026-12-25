@@ -62,11 +62,22 @@ struct Authority {
     captured: Notify,
     /// Each read of the epoch's bound-secret grants (#4003).
     bound_reads: AtomicUsize,
+    /// Reads routed through `bound_secrets_for_admitted_epoch`.
+    admitted_bound_reads: AtomicUsize,
+    /// When true, `initial_session()` returns the authenticated session so
+    /// `PlatformBrokerLeaseProvider::connect` skips a duplicate pre-Ready resolve.
+    provide_initial_session: AtomicBool,
     projection_config: Mutex<Option<super::super::EpochProjectionConfig>>,
 }
 
 #[async_trait]
 impl PlatformRuntimeAuthority for Authority {
+    fn initial_session(&self) -> Option<PlatformRuntimeSession> {
+        self.provide_initial_session
+            .load(Ordering::SeqCst)
+            .then(|| self.session.lock().unwrap().clone())
+    }
+
     async fn current_session(&self) -> Result<PlatformRuntimeSession, PlatformRuntimeError> {
         let session = self.session.lock().unwrap().clone();
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -84,6 +95,14 @@ impl PlatformRuntimeAuthority for Authority {
     async fn bound_secrets(
         &self,
     ) -> Result<Vec<codewire_access::FirstBindSecret>, PlatformRuntimeError> {
+        self.bound_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+
+    async fn bound_secrets_for_admitted_epoch(
+        &self,
+    ) -> Result<Vec<codewire_access::FirstBindSecret>, PlatformRuntimeError> {
+        self.admitted_bound_reads.fetch_add(1, Ordering::SeqCst);
         self.bound_reads.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
     }
@@ -277,6 +296,8 @@ impl Fixture {
             calls: AtomicUsize::new(0),
             captured: Notify::new(),
             bound_reads: AtomicUsize::new(0),
+            admitted_bound_reads: AtomicUsize::new(0),
+            provide_initial_session: AtomicBool::new(false),
             projection_config: Mutex::new(None),
         });
         let authenticator = Arc::new(Authenticator {
@@ -1325,4 +1346,104 @@ async fn a_hosted_epoch_files_its_uses_under_its_workspace_pod() {
     assert_eq!(uses.take()[0].binding, binding);
     assert!(epoch_uses(Some(&uses), &owner_local).is_none());
     assert!(epoch_uses(None, &hosted).is_none());
+}
+
+/// When an authority supplies `initial_session()` from stream authentication,
+/// epoch admission skips the duplicate pre-Ready `current_session()` resolve
+/// while still running the mandatory post-Ready revalidation once, and
+/// routes bound-secret grant loading through `bound_secrets_for_admitted_epoch`.
+#[tokio::test]
+async fn initial_session_and_admitted_bound_secrets_skip_redundant_resolves_during_admission() {
+    let fixture = Fixture::new().await;
+    fixture
+        .authenticator
+        .authority
+        .provide_initial_session
+        .store(true, Ordering::SeqCst);
+    let (input, output) = fixture.open(Some("synthetic-allow"), fixture.ready()).await;
+    let output = output.expect("non-intercepted epoch admitted with initial_session");
+    assert_eq!(
+        fixture.authenticator.authority.calls.load(Ordering::SeqCst),
+        1,
+        "only the post-Ready authority revalidation should call current_session()"
+    );
+    drop((input, output));
+    fixture.slots_released().await;
+
+    // Disabling initial_session restores the pre-Ready connect resolve.
+    fixture
+        .authenticator
+        .authority
+        .provide_initial_session
+        .store(false, Ordering::SeqCst);
+    fixture
+        .authenticator
+        .authority
+        .calls
+        .store(0, Ordering::SeqCst);
+    let (input, output) = fixture.open(Some("synthetic-allow"), fixture.ready()).await;
+    let output = output.expect("non-intercepted epoch admitted without initial_session");
+    assert_eq!(
+        fixture.authenticator.authority.calls.load(Ordering::SeqCst),
+        2,
+        "connect() and post-Ready admit_authority() should each call current_session()"
+    );
+    drop((input, output));
+    fixture.slots_released().await;
+    fixture.finish().await;
+
+    // On an intercepted epoch, bound-secret admission uses the post-authority
+    // hook rather than triggering a duplicate full session resolve via
+    // `bound_secrets()`.
+    let intercepted = Fixture::db_free_intercepted().await;
+    intercepted
+        .authenticator
+        .authority
+        .provide_initial_session
+        .store(true, Ordering::SeqCst);
+    let (input, output) = intercepted
+        .open_as(Some("synthetic-allow"), intercepted.ready(), &["true"])
+        .await;
+    let output = output.expect("intercepted epoch admitted");
+    assert_eq!(
+        intercepted
+            .authenticator
+            .authority
+            .calls
+            .load(Ordering::SeqCst),
+        1,
+        "intercepted admission should revalidate current_session() once after Ready"
+    );
+    assert_eq!(
+        intercepted
+            .authenticator
+            .authority
+            .bound_reads
+            .load(Ordering::SeqCst),
+        0,
+        "db-free intercepted fixture skips placeholder/bound-secret reads"
+    );
+    drop((input, output));
+    intercepted.slots_released().await;
+    intercepted.finish().await;
+
+    // On a delegation with a front door, bound-secret admission routes through
+    // `bound_secrets_for_admitted_epoch()`.
+    let delegated = Fixture::new().await;
+    delegated
+        .authenticator
+        .authority
+        .provide_initial_session
+        .store(true, Ordering::SeqCst);
+    let (_input, _epoch, _) = delegated.delegate_declaring("synthetic-owner", true).await;
+    assert_eq!(
+        delegated
+            .authenticator
+            .authority
+            .admitted_bound_reads
+            .load(Ordering::SeqCst),
+        1,
+        "epoch admission should invoke bound_secrets_for_admitted_epoch()"
+    );
+    delegated.finish().await;
 }

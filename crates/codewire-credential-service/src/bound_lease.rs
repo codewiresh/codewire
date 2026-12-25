@@ -28,9 +28,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::authority::{
-    KubernetesPlatformRuntimeAuthority, RuntimeAuthorityMode, SCOPE_QUERY, Scope,
+    KubernetesPlatformRuntimeAuthority, RuntimeAuthorityMode, SCOPE_AND_METADATA_QUERY, Scope,
+    ScopeAndMetadata,
 };
-use crate::projection::{FIRST_BIND_QUERY, METADATA_QUERY, ProjectionMetadata, paths};
+use crate::projection::{FIRST_BIND_QUERY, ProjectionMetadata, paths};
 
 /// The largest ciphertext a bound value has: 8 KiB and its tag.
 const MAX_BOUND_CIPHERTEXT_BYTES: i32 = 8 * 1024 + 16;
@@ -147,7 +148,26 @@ impl KubernetesPlatformRuntimeAuthority {
     pub(crate) async fn bound_secret_grants(
         &self,
     ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
-        self.current_session().await?;
+        self.bound_secret_grants_with_recheck(true).await
+    }
+
+    /// Like [`Self::bound_secret_grants`], called during epoch admission right
+    /// after `admit_authority` already ran `current_session()`. Enforces the
+    /// identity deadline and exact Pod scope match inside the read transaction
+    /// without running a duplicate full session resolve.
+    pub(crate) async fn bound_secret_grants_after_authority(
+        &self,
+    ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
+        self.bound_secret_grants_with_recheck(false).await
+    }
+
+    async fn bound_secret_grants_with_recheck(
+        &self,
+        recheck_session: bool,
+    ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
+        if recheck_session {
+            self.current_session().await?;
+        }
         let (scope, metadata, selection) = match &self.mode {
             RuntimeAuthorityMode::Pod { initial, .. } => {
                 (&initial.scope, &initial.metadata, &initial.selection)
@@ -202,17 +222,15 @@ impl KubernetesPlatformRuntimeAuthority {
         expected_scope: &Scope,
         expected_metadata: &ProjectionMetadata,
     ) -> Result<(), ()> {
-        let scope: Option<Scope> = sqlx::query_as(SCOPE_QUERY)
+        let current: Option<ScopeAndMetadata> = sqlx::query_as(SCOPE_AND_METADATA_QUERY)
             .bind(&expected_scope.environment_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(drop)?;
-        let metadata: Option<ProjectionMetadata> = sqlx::query_as(METADATA_QUERY)
-            .bind(&expected_scope.environment_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(drop)?;
-        if scope.as_ref() == Some(expected_scope) && metadata.as_ref() == Some(expected_metadata) {
+        if current
+            .as_ref()
+            .is_some_and(|row| &row.scope == expected_scope && &row.metadata == expected_metadata)
+        {
             Ok(())
         } else {
             Err(())

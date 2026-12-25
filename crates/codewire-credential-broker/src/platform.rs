@@ -103,6 +103,15 @@ pub struct EpochProjectionConfig {
 pub trait PlatformRuntimeAuthority: Send + Sync {
     async fn current_session(&self) -> Result<PlatformRuntimeSession, PlatformRuntimeError>;
 
+    /// Session already resolved during stream authentication before `Ready`,
+    /// when the implementation verified the identity live right before
+    /// constructing this authority. Returning `None` (the default) causes
+    /// `PlatformBrokerLeaseProvider::connect` to call [`Self::current_session`].
+    /// Post-`Ready` admission always revalidates via [`Self::current_session`].
+    fn initial_session(&self) -> Option<PlatformRuntimeSession> {
+        None
+    }
+
     /// The admitted epoch's managed credential clients and projection selection
     /// digest (#6736), sent in the bridge response headers so the workspace
     /// daemon can hot-sync when a bound personal profile is edited.
@@ -177,6 +186,17 @@ pub trait PlatformRuntimeAuthority: Send + Sync {
     /// (#4003): the epoch's bound-secret grants. None by default.
     async fn bound_secrets(&self) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
         Ok(Vec::new())
+    }
+
+    /// Like [`Self::bound_secrets`], called during epoch admission immediately
+    /// after [`Self::current_session`] has already revalidated post-`Ready`
+    /// runtime authority. Implementations that enforce the identity deadline
+    /// and exact Pod scope match inside their read transaction may skip a
+    /// duplicate full session resolve.
+    async fn bound_secrets_for_admitted_epoch(
+        &self,
+    ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
+        self.bound_secrets().await
     }
 
     /// `secret`'s row now, by its set's path and key, checked against its
@@ -266,7 +286,10 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         credentials: Arc<PlatformCredentialStore>,
         profiles: PlatformAccessProfileStore,
     ) -> Result<Self, PlatformRuntimeError> {
-        let session = timing::timed(Phase::Authority, authority.current_session()).await?;
+        let session = match authority.initial_session() {
+            Some(session) => session,
+            None => timing::timed(Phase::Authority, authority.current_session()).await?,
+        };
         session.validate()?;
         Ok(Self {
             authority,

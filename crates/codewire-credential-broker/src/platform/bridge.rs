@@ -875,65 +875,71 @@ where
             // revoked/stale authority through admission. This reread does not
             // unwrap or lease credential material; a hosted epoch evaluates
             // its first authority decision from it.
-            provider.admit_authority().await.map_err(lease_status)?;
+            let admitted_grants = provider.admit_authority().await.map_err(lease_status)?;
             let projection_config = provider
                 .authority
                 .epoch_projection_config()
                 .await
                 .map_err(runtime_status)?;
             let (projected, bound, registry, bound_creds) = if intercepted {
-                (
-                    Some(
+                let (projected, bound, registry, bound_creds) = tokio::try_join!(
+                    Box::pin(async {
                         provider
-                            .projected_placeholders()
+                            .projected_placeholders_with_grants(admitted_grants.as_ref())
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                    Some(
+                            .map_err(lease_status)
+                    }),
+                    Box::pin(async {
                         provider
                             .admitted_bound_secrets()
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                    Some(
+                            .map_err(lease_status)
+                    }),
+                    Box::pin(async {
                         provider
                             .admitted_registry_credentials(false)
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                    Some(
+                            .map_err(lease_status)
+                    }),
+                    Box::pin(async {
                         provider
                             .admitted_bound_credentials(false)
                             .await
-                            .map_err(lease_status)?,
-                    ),
+                            .map_err(lease_status)
+                    }),
+                )?;
+                (
+                    Some(projected),
+                    Some(bound),
+                    Some(registry),
+                    Some(bound_creds),
                 )
             } else if delegated_front_door {
                 // A local VM's delegation that declared a front door swaps
                 // the bound secrets its boot's sealed record grants (#4003),
                 // bound registry credentials (#5967), and generic host-bound
                 // credentials (#5043): the boot's front door relays them here.
-                (
-                    None,
-                    Some(
+                let (bound, registry, bound_creds) = tokio::try_join!(
+                    Box::pin(async {
                         provider
                             .admitted_bound_secrets()
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                    Some(
+                            .map_err(lease_status)
+                    }),
+                    Box::pin(async {
                         provider
                             .admitted_registry_credentials(true)
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                    Some(
+                            .map_err(lease_status)
+                    }),
+                    Box::pin(async {
                         provider
                             .admitted_bound_credentials(true)
                             .await
-                            .map_err(lease_status)?,
-                    ),
-                )
+                            .map_err(lease_status)
+                    }),
+                )?;
+                (None, Some(bound), Some(registry), Some(bound_creds))
             } else {
                 (None, None, None, None)
             };

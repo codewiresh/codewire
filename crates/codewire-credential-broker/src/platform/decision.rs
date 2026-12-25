@@ -82,20 +82,24 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     /// evaluates its first decision from this same resolve. Only a failed
     /// resolve fails admission: a failed grant evaluation installs nothing,
     /// and the first lease evaluates again.
-    pub(super) async fn admit_authority(&self) -> Result<(), BrokerLeaseError> {
+    pub(super) async fn admit_authority(
+        &self,
+    ) -> Result<Option<AvailableGrants>, BrokerLeaseError> {
         let Some(epoch) = &self.decision else {
-            return self.session().await.map(|_| ());
+            return self.session().await.map(|_| None);
         };
         let mut current = epoch.current.lock().await;
         let evaluated_at = Instant::now();
-        let github = self.github_connection().await;
-        let session = self.session().await?;
-        *current = self
+        let (github, session) = tokio::join!(self.github_connection(), self.session());
+        let session = session?;
+        let decision = self
             .decide(evaluated_at, github, session)
             .await
             .ok()
             .map(Arc::new);
-        Ok(())
+        let grants = decision.as_ref().map(|decision| decision.grants.clone());
+        *current = decision;
+        Ok(grants)
     }
 
     /// The epoch's decision while it is young, unless `again`; otherwise a

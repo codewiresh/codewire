@@ -442,6 +442,32 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
         self.bound_secret_grants().await
     }
 
+    async fn bound_secrets_for_admitted_epoch(
+        &self,
+    ) -> Result<Vec<codewire_access::FirstBindSecret>, Error> {
+        self.bound_secret_grants_after_authority().await
+    }
+
+    fn initial_session(&self) -> Option<PlatformRuntimeSession> {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod {
+                identities,
+                initial,
+            } => identities
+                .ensure_live()
+                .ok()
+                .map(|()| initial.session.clone()),
+            RuntimeAuthorityMode::Host { identity, initial } => identity
+                .ensure_live()
+                .ok()
+                .map(|()| initial.session.clone()),
+            RuntimeAuthorityMode::MetalV2 { identity, initial } => identity
+                .ensure_live()
+                .ok()
+                .map(|()| initial.session.clone()),
+        }
+    }
+
     async fn bound_secret_row(
         &self,
         secret: &codewire_access::FirstBindSecret,
@@ -871,7 +897,7 @@ const BOUND_ENVIRONMENT_QUERY: &str = "SELECT w.environment_id FROM public.sandb
 /// separate code read it only after they passed. The read locks nothing, so
 /// it can change only which error is returned: a database failure in it now
 /// returns Unavailable where one of those checks would have returned Denied.
-const SCOPE_AND_METADATA_QUERY: &str = concat!(
+pub(crate) const SCOPE_AND_METADATA_QUERY: &str = concat!(
     "SELECT scope.environment_id, scope.creator, scope.organization, scope.generation, \
      scope.namespace, scope.claim_name, scope.claim_uid, scope.pod_name, scope.pod_uid, \
      scope.binding_claim_uid, scope.binding_sandbox_uid, scope.managed_credential_clients, \
@@ -888,11 +914,11 @@ const SCOPE_AND_METADATA_QUERY: &str = concat!(
 );
 
 #[derive(sqlx::FromRow)]
-struct ScopeAndMetadata {
+pub(crate) struct ScopeAndMetadata {
     #[sqlx(flatten)]
-    scope: Scope,
+    pub(crate) scope: Scope,
     #[sqlx(flatten)]
-    metadata: ProjectionMetadata,
+    pub(crate) metadata: ProjectionMetadata,
 }
 
 impl AuthoritySource {
