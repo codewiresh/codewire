@@ -1296,6 +1296,11 @@ pub(crate) async fn take_user_rate_limit_for_tier(
 /// As [`take_user_rate_limit`], using an explicit fallback `default_max`
 /// (such as a per-plan cap from `billing_plan_definitions`, #7536) when
 /// neither a per-user override nor a global admin setting applies.
+///
+/// Non-hot-path callers (`org_create`, `snapshot_create`, `audit_grouped_read`,
+/// `environment_restore`) do not pre-resolve `rate_limit_overrides` or
+/// `rate_limit_settings`, so they always evaluate in Postgres where those
+/// overrides are folded atomically.
 pub(crate) async fn take_user_rate_limit_with_default(
     pool: &PgPool,
     limit: &rate_limit::Limit,
@@ -1303,21 +1308,27 @@ pub(crate) async fn take_user_rate_limit_with_default(
     default_max: i32,
     what: &str,
 ) -> AppResult<()> {
-    take_user_rate_limit_with_valkey_or_default(
-        pool,
-        limit,
-        user_id,
-        default_max,
-        default_max,
-        what,
-    )
-    .await
+    let decision =
+        rate_limit::take_for_user_batched_with_default(pool, limit, user_id, default_max)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, limit = limit.name, "rate limit unavailable");
+                coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "rate_limit_unavailable",
+                    "request limits are temporarily unavailable; try again shortly",
+                )
+            })?;
+    enforce_rate_limit_decision(decision, limit, user_id, what)
 }
 
 /// Counts one hot-path rate-limited operation against Valkey when configured
 /// (`CODEWIRE_RATE_LIMIT_VALKEY_URL`), falling back cleanly to Postgres
 /// (fail-closed) when Valkey is unconfigured or unavailable (#8613).
+/// Callers must have already folded any `rate_limit_overrides` /
+/// `rate_limit_settings` into `effective_max`.
 pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
+    valkey: Option<&rate_limit::ValkeyRateLimiter>,
     pool: &PgPool,
     limit: &rate_limit::Limit,
     user_id: &str,
@@ -1326,7 +1337,7 @@ pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
     what: &str,
 ) -> AppResult<()> {
     let decision = rate_limit::take_for_user_with_valkey_fallback(
-        rate_limit::global_valkey_rate_limiter(),
+        valkey,
         pool,
         limit,
         user_id,
@@ -1342,6 +1353,46 @@ pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
             "request limits are temporarily unavailable; try again shortly",
         )
     })?;
+    enforce_rate_limit_decision(decision, limit, user_id, what)
+}
+
+/// Counts one hot-path operation against two limits atomically in Valkey when
+/// configured, falling back to concurrent Postgres counters when Valkey is
+/// unconfigured or unavailable (#8613).
+pub(crate) async fn take_user_rate_limit_pair_with_valkey_or_default(
+    valkey: Option<&rate_limit::ValkeyRateLimiter>,
+    pool: &PgPool,
+    first: (&rate_limit::Limit, i32, i32),
+    second: (&rate_limit::Limit, i32, i32),
+    user_id: &str,
+    what: &str,
+) -> AppResult<()> {
+    let (first_decision, second_decision) =
+        rate_limit::take_pair_for_user_with_valkey_fallback(valkey, pool, first, second, user_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    %error,
+                    first_limit = first.0.name,
+                    second_limit = second.0.name,
+                    "rate limit unavailable"
+                );
+                coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "rate_limit_unavailable",
+                    "request limits are temporarily unavailable; try again shortly",
+                )
+            })?;
+    enforce_rate_limit_decision(first_decision, first.0, user_id, what)?;
+    enforce_rate_limit_decision(second_decision, second.0, user_id, what)
+}
+
+fn enforce_rate_limit_decision(
+    decision: rate_limit::Decision,
+    limit: &rate_limit::Limit,
+    user_id: &str,
+    what: &str,
+) -> AppResult<()> {
     if decision.allowed {
         Ok(())
     } else {

@@ -642,7 +642,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     {
         use codewire_server_core::rate_limit::{
             INVITATION_LOOKUP, ORG_CREATE, SANDBOX_CREATE, SANDBOX_CREATE_HOURLY, SANDBOX_START,
-            SNAPSHOT_CREATE, expose_limits,
+            SNAPSHOT_CREATE, expose_limits, expose_valkey_limits,
         };
         expose_limits(&[
             &SANDBOX_CREATE,
@@ -652,6 +652,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             &ORG_CREATE,
             &INVITATION_LOOKUP,
         ]);
+        expose_valkey_limits(&[&SANDBOX_CREATE, &SANDBOX_CREATE_HOURLY, &SANDBOX_START]);
     }
     init_runtime_images()?;
     // Before anything serves: a server that cannot stage a cw runtime upload

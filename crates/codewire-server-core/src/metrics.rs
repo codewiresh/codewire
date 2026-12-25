@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 static SERVICE_INFO: OnceLock<IntGaugeVec> = OnceLock::new();
 static RATE_LIMIT_REFUSALS: OnceLock<IntCounterVec> = OnceLock::new();
 static RATE_LIMIT_UNAVAILABLE: OnceLock<IntCounterVec> = OnceLock::new();
+static RATE_LIMIT_VALKEY_TOTAL: OnceLock<IntCounterVec> = OnceLock::new();
+static RATE_LIMIT_VALKEY_ERRORS: OnceLock<IntCounterVec> = OnceLock::new();
 
 /// The counter types a service registers through [`counter`] and
 /// [`counter_vec`], so a crate needs no Prometheus dependency of its own.
@@ -67,6 +69,30 @@ pub fn rate_limit_refusals() -> &'static IntCounterVec {
             &["limit"]
         )
         .expect("rate limit refusal metric registration must be unique")
+    })
+}
+
+/// Hot-path rate-limit evaluations by backend outcome (`hit` on Valkey or
+/// `fallback` to Postgres), labeled by finite limit name and outcome (#8613).
+pub fn rate_limit_valkey_total() -> &'static IntCounterVec {
+    RATE_LIMIT_VALKEY_TOTAL.get_or_init(|| {
+        counter_vec(
+            "codewire_rate_limit_valkey_total",
+            "Hot-path rate-limit evaluations served by Valkey (hit) or Postgres (fallback).",
+            &["limit", "outcome"],
+        )
+    })
+}
+
+/// Valkey rate-limit errors observed before falling back to Postgres, labeled
+/// by finite limit name and error kind (`timeout`, `io`, `protocol`, `server`).
+pub fn rate_limit_valkey_errors() -> &'static IntCounterVec {
+    RATE_LIMIT_VALKEY_ERRORS.get_or_init(|| {
+        counter_vec(
+            "codewire_rate_limit_valkey_errors_total",
+            "Valkey rate-limit errors before falling back to Postgres.",
+            &["limit", "kind"],
+        )
     })
 }
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";

@@ -17,7 +17,10 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::rate_limit;
 use sqlx::PgPool;
 
-use super::super::environments::{coded, take_user_rate_limit_with_default};
+use super::super::environments::{
+    coded, take_user_rate_limit_pair_with_valkey_or_default,
+    take_user_rate_limit_with_valkey_or_default,
+};
 
 /// Per-organization fallback sandbox create and start caps when neither
 /// `rate_limit_overrides` nor `rate_limit_settings` applies (#7536).
@@ -461,48 +464,82 @@ pub(crate) async fn take_create_limits(
     take_create_limits_with_defaults(pool, user_id, policy).await
 }
 
-/// Counts one Sandbox create against both rate limits concurrently using
-/// the already-loaded [`SandboxRatePolicy`] from the pre-insert admission
-/// query (#7140, #7536).
+/// Counts one Sandbox create against both rate limits atomically in Valkey
+/// when configured (`CODEWIRE_RATE_LIMIT_VALKEY_URL`), falling back to
+/// concurrent Postgres counters using the already-loaded [`SandboxRatePolicy`]
+/// from the pre-insert admission query (#7140, #7536, #8613).
 pub(crate) async fn take_create_limits_with_defaults(
     pool: &PgPool,
     user_id: &str,
     policy: SandboxRatePolicy,
 ) -> AppResult<()> {
+    take_create_limits_with_defaults_and_valkey(
+        pool,
+        user_id,
+        policy,
+        rate_limit::global_valkey_rate_limiter(),
+    )
+    .await
+}
+
+pub(crate) async fn take_create_limits_with_defaults_and_valkey(
+    pool: &PgPool,
+    user_id: &str,
+    policy: SandboxRatePolicy,
+    valkey: Option<&rate_limit::ValkeyRateLimiter>,
+) -> AppResult<()> {
     let SandboxRatePolicy::Bounded(limits) = policy else {
         return Ok(());
     };
-    let per_minute = take_user_rate_limit_with_default(
+    take_user_rate_limit_pair_with_valkey_or_default(
+        valkey,
         pool,
-        &rate_limit::SANDBOX_CREATE,
+        (
+            &rate_limit::SANDBOX_CREATE,
+            limits.creates_per_minute,
+            limits.creates_per_minute,
+        ),
+        (
+            &rate_limit::SANDBOX_CREATE_HOURLY,
+            limits.creates_per_hour,
+            limits.creates_per_hour,
+        ),
         user_id,
-        limits.creates_per_minute,
         "sandbox creates",
-    );
-    let per_hour = take_user_rate_limit_with_default(
-        pool,
-        &rate_limit::SANDBOX_CREATE_HOURLY,
-        user_id,
-        limits.creates_per_hour,
-        "sandbox creates",
-    );
-    tokio::try_join!(per_minute, per_hour)?;
-    Ok(())
+    )
+    .await
 }
 
-/// Counts one Sandbox start against `sandbox_start` (#7536), bypassing
+/// Counts one Sandbox start against `sandbox_start` (#7536, #8613), bypassing
 /// completely on `rate_card = 'unlimited'` and otherwise scaling the fallback
 /// cap by `org_id`'s plan and billing state.
 pub(crate) async fn take_start_limit(pool: &PgPool, user_id: &str, org_id: &str) -> AppResult<()> {
+    take_start_limit_with_valkey(
+        pool,
+        user_id,
+        org_id,
+        rate_limit::global_valkey_rate_limiter(),
+    )
+    .await
+}
+
+pub(crate) async fn take_start_limit_with_valkey(
+    pool: &PgPool,
+    user_id: &str,
+    org_id: &str,
+    valkey: Option<&rate_limit::ValkeyRateLimiter>,
+) -> AppResult<()> {
     let SandboxRatePolicy::Bounded(limits) =
         resolve_sandbox_rate_policy(pool, org_id, user_id).await?
     else {
         return Ok(());
     };
-    take_user_rate_limit_with_default(
+    take_user_rate_limit_with_valkey_or_default(
+        valkey,
         pool,
         &rate_limit::SANDBOX_START,
         user_id,
+        limits.starts_per_minute,
         limits.starts_per_minute,
         "sandbox starts",
     )

@@ -1230,3 +1230,90 @@ async fn db_unlimited_rate_card_is_never_rate_limited_on_create_hourly_or_start(
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_valkey_unreachable_falls_back_to_postgres_and_enforces_exact_caps() -> anyhow::Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed_user(pool, "valkey-fallback-user").await?;
+        seed_org(
+            pool,
+            "valkey-fallback-org",
+            "valkey-fallback-user",
+            OrgBillingSeed::FREE,
+        )
+        .await?;
+
+        // Point Valkey at an unreachable local port so every call errors and
+        // must fall back cleanly to live Postgres.
+        let down_ep = codewire_server_core::rate_limit::ValkeyEndpoint::parse(
+            "valkey://127.0.0.1:1",
+            None,
+        )?;
+        let down_valkey = codewire_server_core::rate_limit::ValkeyRateLimiter::with_options(
+            down_ep,
+            1,
+            std::time::Duration::from_millis(50),
+        );
+        let policy = rate_limits::SandboxRatePolicy::Bounded(rate_limits::SandboxRateLimits {
+            creates_per_minute: 2,
+            creates_per_hour: 10,
+            starts_per_minute: 2,
+        });
+
+        let fallbacks_before = codewire_server_core::metrics::rate_limit_valkey_total()
+            .with_label_values(&[
+                codewire_server_core::rate_limit::SANDBOX_CREATE.name,
+                "fallback",
+            ])
+            .get();
+
+        for n in 0..2 {
+            anyhow::ensure!(
+                refusal(
+                    rate_limits::take_create_limits_with_defaults_and_valkey(
+                        pool,
+                        "valkey-fallback-user",
+                        policy,
+                        Some(&down_valkey),
+                    )
+                    .await
+                )
+                .is_none(),
+                "fallback create {n} was unexpectedly refused"
+            );
+        }
+        let (code, detail) = refusal(
+            rate_limits::take_create_limits_with_defaults_and_valkey(
+                pool,
+                "valkey-fallback-user",
+                policy,
+                Some(&down_valkey),
+            )
+            .await,
+        )
+        .ok_or_else(|| anyhow::anyhow!("3rd create should be refused by Postgres fallback"))?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail.starts_with("at most 2 sandbox creates a minute; try again after "),
+            "{detail}"
+        );
+
+        let fallbacks_after = codewire_server_core::metrics::rate_limit_valkey_total()
+            .with_label_values(&[
+                codewire_server_core::rate_limit::SANDBOX_CREATE.name,
+                "fallback",
+            ])
+            .get();
+        anyhow::ensure!(
+            fallbacks_after >= fallbacks_before + 3,
+            "expected at least 3 fallback metric increments, before={fallbacks_before}, after={fallbacks_after}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

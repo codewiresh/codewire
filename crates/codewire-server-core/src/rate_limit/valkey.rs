@@ -2,11 +2,12 @@
 //! fallback (#8613).
 //!
 //! Uses a lightweight, zero-dependency RESP2 client over `tokio::net::TcpStream`
-//! with an atomic `EVAL` Lua script so hot-path sandbox create/start rate limits
+//! with atomic `EVAL` Lua scripts so hot-path sandbox create/start rate limits
 //! run without synchronous Postgres writes. When Valkey is unconfigured or
 //! unreachable, callers fall back cleanly to the Postgres batched counter
 //! (which itself fails closed on database errors).
 
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -32,7 +33,10 @@ const DEFAULT_POOL_SIZE: usize = 8;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const KEY_NAMESPACE_PREFIX: &str = "cw:rl:";
 
-/// Atomic fixed-window counter script.
+const OUTCOME_HIT: &str = "hit";
+const OUTCOME_FALLBACK: &str = "fallback";
+
+/// Atomic fixed-window counter script for a single key.
 ///
 /// Increments `KEYS[1]`, sets `PEXPIRE` on first arrival (and heals any key
 /// missing a TTL after a crash between `INCR` and `PEXPIRE`), and returns
@@ -42,6 +46,21 @@ if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 local t = redis.call('PTTL', KEYS[1])
 if t < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) t = tonumber(ARGV[1]) end
 return {c, t}"#;
+
+/// Atomic fixed-window counter script for two keys (for example, per-minute
+/// burst and per-hour quota on sandbox create) in a single Valkey round-trip.
+///
+/// Both keys always increment, matching the Postgres fixed-window semantics
+/// where refused requests still count without extending the window TTL.
+const FIXED_WINDOW_PAIR_LUA: &str = r#"local c1 = redis.call('INCR', KEYS[1])
+if c1 == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+local t1 = redis.call('PTTL', KEYS[1])
+if t1 < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) t1 = tonumber(ARGV[1]) end
+local c2 = redis.call('INCR', KEYS[2])
+if c2 == 1 then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
+local t2 = redis.call('PTTL', KEYS[2])
+if t2 < 0 then redis.call('PEXPIRE', KEYS[2], ARGV[2]) t2 = tonumber(ARGV[2]) end
+return {c1, t1, c2, t2}"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValkeyRateLimitError {
@@ -57,13 +76,49 @@ pub enum ValkeyRateLimitError {
     Server(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl ValkeyRateLimitError {
+    /// Bounded Prometheus error-kind label for `codewire_rate_limit_valkey_errors_total`.
+    pub const fn metric_kind(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "invalid_url",
+            Self::Timeout => "timeout",
+            Self::Io(_) => "io",
+            Self::Protocol(_) => "protocol",
+            Self::Server(_) => "server",
+        }
+    }
+
+    /// Whether a failure on an already-established pooled socket likely means
+    /// the peer closed an idle connection or failed over to a new primary.
+    fn is_retryable_on_reused_conn(&self) -> bool {
+        match self {
+            Self::Io(_) => true,
+            Self::Protocol(msg) => msg == "unexpected EOF",
+            Self::Server(msg) => msg.starts_with("READONLY"),
+            Self::InvalidUrl(_) | Self::Timeout => false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValkeyEndpoint {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
     pub db: Option<u8>,
+}
+
+impl fmt::Debug for ValkeyEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValkeyEndpoint")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("db", &self.db)
+            .finish()
+    }
 }
 
 impl ValkeyEndpoint {
@@ -278,6 +333,58 @@ impl PooledConn {
         let pttl_ms = self.read_i64().await?;
         Ok((count, pttl_ms))
     }
+
+    async fn eval_fixed_window_pair(
+        &mut self,
+        first_key: &str,
+        first_window_ms: i64,
+        second_key: &str,
+        second_window_ms: i64,
+    ) -> Result<((i64, i64), (i64, i64)), ValkeyRateLimitError> {
+        let first_ms_str = first_window_ms.to_string();
+        let second_ms_str = second_window_ms.to_string();
+        self.send_command(&[
+            "EVAL",
+            FIXED_WINDOW_PAIR_LUA,
+            "2",
+            first_key,
+            second_key,
+            &first_ms_str,
+            &second_ms_str,
+        ])
+        .await?;
+        let header = self.read_line().await?;
+        if let Some(err) = header.strip_prefix('-') {
+            return Err(ValkeyRateLimitError::Server(err.to_owned()));
+        }
+        if header != "*4" {
+            return Err(ValkeyRateLimitError::Protocol(format!(
+                "expected *4 array reply, got {header:?}"
+            )));
+        }
+        let c1 = self.read_i64().await?;
+        let t1 = self.read_i64().await?;
+        let c2 = self.read_i64().await?;
+        let t2 = self.read_i64().await?;
+        Ok(((c1, t1), (c2, t2)))
+    }
+}
+
+fn decision_from_valkey(
+    raw_count: i64,
+    pttl_ms: i64,
+    effective_max: i32,
+    now: OffsetDateTime,
+) -> Decision {
+    let count = i32::try_from(raw_count).unwrap_or(i32::MAX);
+    let ttl_ms = pttl_ms.max(0);
+    let resets_at = now + time::Duration::milliseconds(ttl_ms);
+    Decision {
+        allowed: count <= effective_max,
+        count,
+        max: effective_max,
+        resets_at,
+    }
 }
 
 /// Pooled Valkey rate-limit client with strict per-call timeouts.
@@ -338,6 +445,57 @@ impl ValkeyRateLimiter {
         }
     }
 
+    /// Runs `op` against a pooled connection within `self.io_timeout`,
+    /// reconnecting once if an idle reused connection fails with EOF, IO, or
+    /// `READONLY` (rolling restart / Sentinel failover).
+    async fn run_pooled<T, F>(&self, mut op: F) -> Result<T, ValkeyRateLimitError>
+    where
+        F: for<'a> FnMut(
+            &'a mut PooledConn,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, ValkeyRateLimitError>> + Send + 'a>,
+        >,
+    {
+        let idx = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let slot = &self.slots[idx];
+        let mut guard = slot.lock().await;
+
+        let result = tokio::time::timeout(self.io_timeout, async {
+            let reused = guard.is_some();
+            if guard.is_none() {
+                *guard = Some(PooledConn::connect(&self.endpoint).await?);
+            }
+            let conn = guard
+                .as_mut()
+                .ok_or_else(|| ValkeyRateLimitError::Protocol("missing connection".to_owned()))?;
+            match op(conn).await {
+                Ok(val) => Ok(val),
+                Err(err) if reused && err.is_retryable_on_reused_conn() => {
+                    *guard = None;
+                    *guard = Some(PooledConn::connect(&self.endpoint).await?);
+                    let fresh = guard.as_mut().ok_or_else(|| {
+                        ValkeyRateLimitError::Protocol("missing connection".to_owned())
+                    })?;
+                    op(fresh).await
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .await;
+
+        match result {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => {
+                *guard = None;
+                Err(err)
+            }
+            Err(_) => {
+                *guard = None;
+                Err(ValkeyRateLimitError::Timeout)
+            }
+        }
+    }
+
     /// Atomically increments `limit` for `user_id` and evaluates it against
     /// `effective_max`.
     pub async fn take(
@@ -348,44 +506,78 @@ impl ValkeyRateLimiter {
     ) -> Result<Decision, ValkeyRateLimitError> {
         let key = format!("{KEY_NAMESPACE_PREFIX}{}", limit.key(user_id));
         let window_ms = limit.window_secs.saturating_mul(1_000).max(1_000);
-        let idx = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
-        let slot = &self.slots[idx];
-        let mut guard = slot.lock().await;
-
-        let result = tokio::time::timeout(self.io_timeout, async {
-            if guard.is_none() {
-                *guard = Some(PooledConn::connect(&self.endpoint).await?);
-            }
-            let conn = guard
-                .as_mut()
-                .ok_or_else(|| ValkeyRateLimitError::Protocol("missing connection".to_owned()))?;
-            conn.eval_fixed_window(&key, window_ms).await
-        })
-        .await;
-
-        let (raw_count, pttl_ms) = match result {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                *guard = None;
-                return Err(err);
-            }
-            Err(_) => {
-                *guard = None;
-                return Err(ValkeyRateLimitError::Timeout);
-            }
-        };
-
-        let count = i32::try_from(raw_count).unwrap_or(i32::MAX);
+        let (raw_count, pttl_ms) = self
+            .run_pooled(|conn| {
+                let key = key.clone();
+                Box::pin(async move { conn.eval_fixed_window(&key, window_ms).await })
+            })
+            .await?;
         let now = OffsetDateTime::now_utc();
-        let ttl_ms = pttl_ms.max(0);
-        let resets_at = now + time::Duration::milliseconds(ttl_ms);
-        Ok(Decision {
-            allowed: count <= effective_max,
-            count,
-            max: effective_max,
-            resets_at,
-        })
+        Ok(decision_from_valkey(raw_count, pttl_ms, effective_max, now))
     }
+
+    /// Atomically increments two limits for `user_id` (such as per-minute burst
+    /// and per-hour quota) in one Valkey round-trip.
+    pub async fn take_pair(
+        &self,
+        first: (&Limit, i32),
+        second: (&Limit, i32),
+        user_id: &str,
+    ) -> Result<(Decision, Decision), ValkeyRateLimitError> {
+        let first_key = format!("{KEY_NAMESPACE_PREFIX}{}", first.0.key(user_id));
+        let first_window_ms = first.0.window_secs.saturating_mul(1_000).max(1_000);
+        let second_key = format!("{KEY_NAMESPACE_PREFIX}{}", second.0.key(user_id));
+        let second_window_ms = second.0.window_secs.saturating_mul(1_000).max(1_000);
+
+        let ((c1, t1), (c2, t2)) = self
+            .run_pooled(|conn| {
+                let first_key = first_key.clone();
+                let second_key = second_key.clone();
+                Box::pin(async move {
+                    conn.eval_fixed_window_pair(
+                        &first_key,
+                        first_window_ms,
+                        &second_key,
+                        second_window_ms,
+                    )
+                    .await
+                })
+            })
+            .await?;
+        let now = OffsetDateTime::now_utc();
+        Ok((
+            decision_from_valkey(c1, t1, first.1, now),
+            decision_from_valkey(c2, t2, second.1, now),
+        ))
+    }
+}
+
+/// Exposes Valkey hit/fallback series at zero for hot-path limits before any
+/// traffic arrives, so Prometheus `increase()` alerts see the first event.
+pub fn expose_valkey_limits(limits: &[&Limit]) {
+    let total = crate::metrics::rate_limit_valkey_total();
+    for limit in limits {
+        total.with_label_values(&[limit.name, OUTCOME_HIT]);
+        total.with_label_values(&[limit.name, OUTCOME_FALLBACK]);
+    }
+}
+
+fn record_valkey_hit(limit: &Limit) {
+    crate::metrics::rate_limit_valkey_total()
+        .with_label_values(&[limit.name, OUTCOME_HIT])
+        .inc();
+}
+
+fn record_valkey_fallback(limit: &Limit) {
+    crate::metrics::rate_limit_valkey_total()
+        .with_label_values(&[limit.name, OUTCOME_FALLBACK])
+        .inc();
+}
+
+fn record_valkey_error(limit: &Limit, error: &ValkeyRateLimitError) {
+    crate::metrics::rate_limit_valkey_errors()
+        .with_label_values(&[limit.name, error.metric_kind()])
+        .inc();
 }
 
 /// Process-wide lazily initialized Valkey rate limiter configured via
@@ -408,8 +600,12 @@ pub async fn take_for_user_with_valkey_fallback(
 ) -> Result<Decision, sqlx::Error> {
     if let Some(client) = valkey {
         match client.take(limit, user_id, effective_max).await {
-            Ok(decision) => return counted(limit, Ok(decision)),
+            Ok(decision) => {
+                record_valkey_hit(limit);
+                return counted(limit, Ok(decision));
+            }
             Err(error) => {
+                record_valkey_error(limit, &error);
                 tracing::warn!(
                     %error,
                     limit = limit.name,
@@ -418,182 +614,57 @@ pub async fn take_for_user_with_valkey_fallback(
             }
         }
     }
+    record_valkey_fallback(limit);
     take_for_user_batched_with_default(pool, limit, user_id, default_max).await
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Mutex as StdMutex;
-    use std::time::Instant;
-
-    use tokio::net::TcpListener;
-
-    use super::*;
-    use crate::rate_limit::SANDBOX_CREATE;
-
-    #[test]
-    fn parses_valkey_and_redis_urls_with_optional_auth_db_and_override() {
-        let ep = ValkeyEndpoint::parse("valkey://:secret@valkey.codewire-data.svc:6379/2", None)
-            .unwrap();
-        assert_eq!(ep.host, "valkey.codewire-data.svc");
-        assert_eq!(ep.port, 6379);
-        assert_eq!(ep.username, None);
-        assert_eq!(ep.password.as_deref(), Some("secret"));
-        assert_eq!(ep.db, Some(2));
-
-        let ep2 = ValkeyEndpoint::parse("redis://alice:old@127.0.0.1", Some("newpass")).unwrap();
-        assert_eq!(ep2.host, "127.0.0.1");
-        assert_eq!(ep2.port, 6379);
-        assert_eq!(ep2.username.as_deref(), Some("alice"));
-        assert_eq!(ep2.password.as_deref(), Some("newpass"));
-        assert_eq!(ep2.db, None);
-
-        assert!(ValkeyEndpoint::parse("http://127.0.0.1:6379", None).is_err());
-    }
-
-    type MockCounters = Arc<StdMutex<HashMap<String, (i64, Instant, i64)>>>;
-
-    async fn spawn_mock_valkey(
-        expected_password: Option<String>,
-        fail_eval: bool,
-    ) -> (u16, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let counters: MockCounters = Arc::new(StdMutex::new(HashMap::new()));
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let counters = Arc::clone(&counters);
-                let expected_password = expected_password.clone();
-                tokio::spawn(async move {
-                    let (r, mut w) = socket.into_split();
-                    let mut reader = BufReader::new(r);
-                    let mut authed = expected_password.is_none();
-                    while let Some(args) = read_resp_command(&mut reader).await {
-                        if args.is_empty() {
-                            continue;
-                        }
-                        match args[0].to_ascii_uppercase().as_str() {
-                            "AUTH" => {
-                                let pass = args.last().map(String::as_str);
-                                if expected_password.as_deref() == pass {
-                                    authed = true;
-                                    let _ = w.write_all(b"+OK\r\n").await;
-                                } else {
-                                    let _ = w.write_all(b"-WRONGPASS invalid\r\n").await;
-                                }
-                            }
-                            "EVAL" => {
-                                if !authed {
-                                    let _ = w.write_all(b"-NOAUTH required\r\n").await;
-                                    continue;
-                                }
-                                if fail_eval {
-                                    let _ = w.write_all(b"-ERR simulated failure\r\n").await;
-                                    continue;
-                                }
-                                // EVAL script numkeys key window_ms
-                                let key = args.get(3).cloned().unwrap_or_default();
-                                let window_ms = args
-                                    .get(4)
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .unwrap_or(60_000);
-                                let (count, pttl) = {
-                                    let mut map = counters.lock().unwrap();
-                                    let now = Instant::now();
-                                    let entry = map.entry(key).or_insert((0, now, window_ms));
-                                    let elapsed_ms =
-                                        i64::try_from(now.duration_since(entry.1).as_millis())
-                                            .unwrap_or(0);
-                                    if elapsed_ms >= entry.2 {
-                                        *entry = (1, now, window_ms);
-                                        (1, window_ms)
-                                    } else {
-                                        entry.0 += 1;
-                                        (entry.0, (entry.2 - elapsed_ms).max(1))
-                                    }
-                                };
-                                let reply = format!("*2\r\n:{count}\r\n:{pttl}\r\n");
-                                let _ = w.write_all(reply.as_bytes()).await;
-                            }
-                            _ => {
-                                let _ = w.write_all(b"+OK\r\n").await;
-                            }
-                        }
-                    }
-                });
+/// Counts one request by `user_id` against two limits atomically via Valkey
+/// when configured and healthy, falling back cleanly to concurrent Postgres
+/// counters (fail-closed) whenever Valkey is unconfigured or unavailable (#8613).
+pub async fn take_pair_for_user_with_valkey_fallback(
+    valkey: Option<&ValkeyRateLimiter>,
+    pool: &PgPool,
+    first: (&Limit, i32, i32),
+    second: (&Limit, i32, i32),
+    user_id: &str,
+) -> Result<(Decision, Decision), sqlx::Error> {
+    let (first_limit, first_effective_max, first_default_max) = first;
+    let (second_limit, second_effective_max, second_default_max) = second;
+    if let Some(client) = valkey {
+        match client
+            .take_pair(
+                (first_limit, first_effective_max),
+                (second_limit, second_effective_max),
+                user_id,
+            )
+            .await
+        {
+            Ok((d1, d2)) => {
+                record_valkey_hit(first_limit);
+                record_valkey_hit(second_limit);
+                let d1 = counted(first_limit, Ok(d1))?;
+                let d2 = counted(second_limit, Ok(d2))?;
+                return Ok((d1, d2));
             }
-        });
-        (port, handle)
-    }
-
-    async fn read_resp_command(
-        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    ) -> Option<Vec<String>> {
-        let mut header = String::new();
-        if reader.read_line(&mut header).await.ok()? == 0 {
-            return None;
-        }
-        let n: usize = header.trim().strip_prefix('*')?.parse().ok()?;
-        let mut args = Vec::with_capacity(n);
-        for _ in 0..n {
-            let mut len_line = String::new();
-            if reader.read_line(&mut len_line).await.ok()? == 0 {
-                return None;
+            Err(error) => {
+                record_valkey_error(first_limit, &error);
+                record_valkey_error(second_limit, &error);
+                tracing::warn!(
+                    %error,
+                    first_limit = first_limit.name,
+                    second_limit = second_limit.name,
+                    "valkey paired rate limit unavailable; falling back to postgres"
+                );
             }
-            let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
-            let mut buf = vec![0u8; len + 2];
-            reader.read_exact(&mut buf).await.ok()?;
-            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
         }
-        Some(args)
     }
-
-    #[tokio::test]
-    async fn valkey_rate_limiter_enforces_exact_cap_with_auth() {
-        let (port, server) = spawn_mock_valkey(Some("testpass".to_owned()), false).await;
-        let endpoint =
-            ValkeyEndpoint::parse(&format!("valkey://:testpass@127.0.0.1:{port}"), None).unwrap();
-        let client = ValkeyRateLimiter::with_options(endpoint, 2, Duration::from_secs(1));
-
-        let d1 = client.take(&SANDBOX_CREATE, "user-1", 2).await.unwrap();
-        assert!(d1.allowed && d1.count == 1 && d1.max == 2);
-
-        let d2 = client.take(&SANDBOX_CREATE, "user-1", 2).await.unwrap();
-        assert!(d2.allowed && d2.count == 2 && d2.max == 2);
-
-        let d3 = client.take(&SANDBOX_CREATE, "user-1", 2).await.unwrap();
-        assert!(!d3.allowed && d3.count == 3 && d3.max == 2);
-
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn valkey_fallback_fails_closed_when_both_valkey_and_postgres_unavailable() {
-        let (port, server) = spawn_mock_valkey(None, true).await;
-        let endpoint = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
-        let client = ValkeyRateLimiter::with_options(endpoint, 1, Duration::from_secs(1));
-        let closed_pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
-            .unwrap();
-        closed_pool.close().await;
-
-        let err = take_for_user_with_valkey_fallback(
-            Some(&client),
-            &closed_pool,
-            &SANDBOX_CREATE,
-            "user-fallback",
-            10,
-            10,
-        )
-        .await;
-        assert!(
-            err.is_err(),
-            "when Valkey errors and Postgres fallback is closed, admission must fail closed"
-        );
-        server.abort();
-    }
+    record_valkey_fallback(first_limit);
+    record_valkey_fallback(second_limit);
+    tokio::try_join!(
+        take_for_user_batched_with_default(pool, first_limit, user_id, first_default_max),
+        take_for_user_batched_with_default(pool, second_limit, user_id, second_default_max),
+    )
 }
+
+#[cfg(test)]
+mod tests;

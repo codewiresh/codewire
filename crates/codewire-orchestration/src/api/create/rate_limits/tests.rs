@@ -178,3 +178,235 @@ async fn closed_pool_fails_closed_with_rate_limit_unavailable() {
         }
     }
 }
+
+async fn spawn_mock_valkey_pair_server() -> (u16, tokio::task::JoinHandle<()>) {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    type MockCounters = Arc<Mutex<HashMap<String, (i64, Instant, i64)>>>;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counters: MockCounters = Arc::new(Mutex::new(HashMap::new()));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let counters = Arc::clone(&counters);
+            tokio::spawn(async move {
+                let (r, mut w) = socket.into_split();
+                let mut reader = BufReader::new(r);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Some(n) = header.trim().strip_prefix('*').and_then(|s| s.parse().ok())
+                    else {
+                        break;
+                    };
+                    let mut args = Vec::with_capacity(n);
+                    let mut ok = true;
+                    for _ in 0..n {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                            ok = false;
+                            break;
+                        }
+                        let Some(len) = len_line
+                            .trim()
+                            .strip_prefix('$')
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        let mut buf = vec![0u8; len + 2];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            ok = false;
+                            break;
+                        }
+                        args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+                    }
+                    if !ok || args.is_empty() {
+                        break;
+                    }
+                    if args[0].eq_ignore_ascii_case("EVAL") {
+                        let numkeys: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+                        let bump = |key: String, window_ms: i64| -> (i64, i64) {
+                            let mut map = counters.lock().unwrap();
+                            let now = Instant::now();
+                            let entry = map.entry(key).or_insert((0, now, window_ms));
+                            let elapsed =
+                                i64::try_from(now.duration_since(entry.1).as_millis()).unwrap_or(0);
+                            if elapsed >= entry.2 {
+                                *entry = (1, now, window_ms);
+                                (1, window_ms)
+                            } else {
+                                entry.0 += 1;
+                                (entry.0, (entry.2 - elapsed).max(1))
+                            }
+                        };
+                        let reply = if numkeys == 2 {
+                            let (c1, t1) = bump(
+                                args.get(3).cloned().unwrap_or_default(),
+                                args.get(5).and_then(|s| s.parse().ok()).unwrap_or(60_000),
+                            );
+                            let (c2, t2) = bump(
+                                args.get(4).cloned().unwrap_or_default(),
+                                args.get(6)
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(3_600_000),
+                            );
+                            format!("*4\r\n:{c1}\r\n:{t1}\r\n:{c2}\r\n:{t2}\r\n")
+                        } else {
+                            let (c, t) = bump(
+                                args.get(3).cloned().unwrap_or_default(),
+                                args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60_000),
+                            );
+                            format!("*2\r\n:{c}\r\n:{t}\r\n")
+                        };
+                        let _ = w.write_all(reply.as_bytes()).await;
+                    } else {
+                        let _ = w.write_all(b"+OK\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypass() {
+    let (port, server) = spawn_mock_valkey_pair_server().await;
+    let endpoint =
+        rate_limit::ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let valkey =
+        rate_limit::ValkeyRateLimiter::with_options(endpoint, 4, std::time::Duration::from_secs(1));
+    // Closed Postgres pool proves Valkey handles the entire hot path with zero DB hits.
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+        .unwrap();
+    closed_pool.close().await;
+
+    // 1. Burst (per-minute) cap trips at 3rd create when hourly is higher.
+    let burst_policy = SandboxRatePolicy::Bounded(SandboxRateLimits {
+        creates_per_minute: 2,
+        creates_per_hour: 10,
+        starts_per_minute: 2,
+    });
+    for _ in 0..2 {
+        take_create_limits_with_defaults_and_valkey(
+            &closed_pool,
+            "valkey-burst-user",
+            burst_policy,
+            Some(&valkey),
+        )
+        .await
+        .expect("within burst cap");
+    }
+    let burst_err = take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-burst-user",
+        burst_policy,
+        Some(&valkey),
+    )
+    .await
+    .expect_err("3rd create must trip per-minute burst cap");
+    match burst_err {
+        codewire_server_core::AppError::Coded {
+            status,
+            code,
+            detail,
+        } => {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(code, "rate_limited");
+            assert!(
+                detail.starts_with("at most 2 sandbox creates a minute; try again after "),
+                "{detail}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 2. Hourly cap trips when hourly < per-minute.
+    let hourly_policy = SandboxRatePolicy::Bounded(SandboxRateLimits {
+        creates_per_minute: 50,
+        creates_per_hour: 2,
+        starts_per_minute: 10,
+    });
+    for _ in 0..2 {
+        take_create_limits_with_defaults_and_valkey(
+            &closed_pool,
+            "valkey-hourly-user",
+            hourly_policy,
+            Some(&valkey),
+        )
+        .await
+        .expect("within hourly cap");
+    }
+    let hourly_err = take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-hourly-user",
+        hourly_policy,
+        Some(&valkey),
+    )
+    .await
+    .expect_err("3rd create must trip hourly cap");
+    match hourly_err {
+        codewire_server_core::AppError::Coded {
+            status,
+            code,
+            detail,
+        } => {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(code, "rate_limited");
+            assert!(
+                detail.starts_with("at most 2 sandbox creates an hour; try again after "),
+                "{detail}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 3. Unlimited policy bypasses Valkey and Postgres completely.
+    let unreachable_ep = rate_limit::ValkeyEndpoint::parse("valkey://127.0.0.1:1", None).unwrap();
+    let down_valkey = rate_limit::ValkeyRateLimiter::with_options(
+        unreachable_ep,
+        1,
+        std::time::Duration::from_millis(50),
+    );
+    take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-unlimited-user",
+        SandboxRatePolicy::Unlimited,
+        Some(&down_valkey),
+    )
+    .await
+    .expect("unlimited policy must bypass Valkey and Postgres");
+
+    // 4. When Valkey is unreachable AND Postgres is closed, admission fails closed (503).
+    let err = take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-down-user",
+        SandboxRatePolicy::FREE,
+        Some(&down_valkey),
+    )
+    .await
+    .expect_err("unreachable Valkey + closed Postgres must fail closed");
+    match err {
+        codewire_server_core::AppError::Coded { status, code, .. } => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(code, "rate_limit_unavailable");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    server.abort();
+}

@@ -19,8 +19,9 @@ pub use batch::{
 };
 pub use valkey::{
     VALKEY_RATE_LIMIT_PASSWORD_ENV, VALKEY_RATE_LIMIT_URL_ALIAS_ENV, VALKEY_RATE_LIMIT_URL_ENV,
-    ValkeyEndpoint, ValkeyRateLimitError, ValkeyRateLimiter, global_valkey_rate_limiter,
-    take_for_user_with_valkey_fallback,
+    ValkeyEndpoint, ValkeyRateLimitError, ValkeyRateLimiter, expose_valkey_limits,
+    global_valkey_rate_limiter, take_for_user_with_valkey_fallback,
+    take_pair_for_user_with_valkey_fallback,
 };
 
 /// Organization billing tier that selects a tier-aware limit's fallback code
