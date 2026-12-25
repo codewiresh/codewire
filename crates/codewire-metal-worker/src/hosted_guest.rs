@@ -1037,6 +1037,13 @@ pub struct HostedGuestVmmBackend {
     /// parent daemon and passed to each per-VM supervisor child for fast
     /// `FileIdentity + (ctime, mtime)` revalidation (#8109).
     pre_admitted_runtime: Arc<tokio::sync::OnceCell<Option<PreAdmittedMetalRuntime>>>,
+    /// Capabilities probed once from the staged `pod-runtime` `cw` binary
+    /// (`cw __hosted-capabilities`). Fails closed (`inline_bind_async_access =
+    /// false`) on pre-#8707 `pod-runtime` images so inline binding is never
+    /// delivered to a guest daemon that would skip tailnet grant fetch.
+    guest_capabilities: Arc<
+        tokio::sync::OnceCell<codewire_vmm_guest_probe::hosted_control::HostedGuestCapabilities>,
+    >,
     vms: Mutex<HashMapEntry>,
     bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry,
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
@@ -1237,6 +1244,7 @@ impl HostedGuestVmmBackend {
             state_root,
             config,
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
@@ -1412,6 +1420,28 @@ impl HostedGuestVmmBackend {
             .await
             .clone();
         config
+    }
+
+    async fn supports_inline_binding_async_access(&self) -> bool {
+        let caps = self
+            .guest_capabilities
+            .get_or_init(|| async {
+                let caps = probe_hosted_guest_capabilities(&self.config.cw_binary).await;
+                if caps.inline_bind_async_access {
+                    tracing::info!(
+                        cw_binary = %self.config.cw_binary.display(),
+                        "staged pod-runtime cw binary advertises inline_bind_async_access capability"
+                    );
+                } else {
+                    tracing::warn!(
+                        cw_binary = %self.config.cw_binary.display(),
+                        "staged pod-runtime cw binary does not advertise inline_bind_async_access capability; disabling inline workspace binding (falling back to BindWorkspace RPC)"
+                    );
+                }
+                caps
+            })
+            .await;
+        caps.inline_bind_async_access
     }
 
     async fn golden_snapshot_capture_loop(self: Arc<Self>) {
@@ -1970,12 +2000,15 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_restore_golden_snapshot(
         &self,
         spec: &VmmLaunchSpec,
         claim_uid: &str,
         daemon_token: &str,
         egress_token: &str,
+        inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
+        inline_binding_fallback: Option<crate::manager::InlineBindingFallbackReason>,
         custom: Option<&CachedOciImage>,
         on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
     ) -> Option<Result<crate::vmm::VmmLaunchOutcome, WorkerError>> {
@@ -2063,7 +2096,7 @@ impl HostedGuestVmmBackend {
         let activate_claim_uid = select_standby_activate_claim_uid(
             prebooted_claim_uid.as_deref(),
             claim_uid,
-            spec.inline_binding.is_some(),
+            inline_binding.is_some(),
             on_claim_uid_selected,
         );
         let vm_spec = MetalHostedVmSpec {
@@ -2077,7 +2110,7 @@ impl HostedGuestVmmBackend {
             egress_token: egress_token.to_owned(),
             custom_image,
             restore_generation: None,
-            inline_binding: spec.inline_binding.clone(),
+            inline_binding,
             workspace_block_device: None,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
@@ -2240,6 +2273,7 @@ impl HostedGuestVmmBackend {
             handle,
             claim_uid_override,
             tokens_ack,
+            inline_binding_fallback,
         }))
     }
 
@@ -2733,6 +2767,7 @@ impl HostedGuestVmmBackend {
         claim_uid: &str,
         daemon_token: &str,
         egress_token: &str,
+        inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
     ) -> Result<
         (
             SupervisorChild,
@@ -2758,7 +2793,7 @@ impl HostedGuestVmmBackend {
             egress_token: egress_token.to_owned(),
             custom_image: standby.custom_image.clone(),
             restore_generation: None,
-            inline_binding: spec.inline_binding.clone(),
+            inline_binding,
             workspace_block_device: None,
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
@@ -3052,6 +3087,7 @@ impl HostedGuestVmmBackend {
             handle,
             claim_uid_override: None,
             tokens_ack,
+            inline_binding_fallback: None,
         })
     }
 }
@@ -3086,6 +3122,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 handle,
                 claim_uid_override: None,
                 tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+                inline_binding_fallback: None,
             });
         }
 
@@ -3123,6 +3160,19 @@ impl VmmBackend for HostedGuestVmmBackend {
             _ => None,
         };
 
+        let (effective_inline_binding, capability_fallback) = if spec.inline_binding.is_some() {
+            if self.supports_inline_binding_async_access().await {
+                (spec.inline_binding.clone(), None)
+            } else {
+                (
+                    None,
+                    Some(crate::manager::InlineBindingFallbackReason::GuestCapabilityUnsupported),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
         // ColdBoot creates with no existing engine_root / state.raw and when
         // file-backed storage is active (dm-thin LVs boot directly on raw block
@@ -3149,7 +3199,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 let activate_claim_uid = select_standby_activate_claim_uid(
                     prebooted_claim_uid.as_deref(),
                     claim_uid.as_str(),
-                    spec.inline_binding.is_some(),
+                    effective_inline_binding.is_some(),
                     on_claim_uid_selected.as_ref(),
                 );
                 match self
@@ -3159,6 +3209,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         activate_claim_uid,
                         &daemon_token,
                         &egress_token,
+                        effective_inline_binding.clone(),
                     )
                     .await
                 {
@@ -3232,6 +3283,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                             handle,
                             claim_uid_override,
                             tokens_ack,
+                            inline_binding_fallback: capability_fallback,
                         });
                     }
                     Err(err) => {
@@ -3257,6 +3309,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                     &claim_uid,
                     &daemon_token,
                     &egress_token,
+                    effective_inline_binding.clone(),
+                    capability_fallback,
                     cached_oci.as_ref(),
                     on_claim_uid_selected.as_ref(),
                 )
@@ -3334,7 +3388,11 @@ impl VmmBackend for HostedGuestVmmBackend {
             egress_token,
             custom_image,
             restore_generation: spec.restore_generation,
-            inline_binding: spec.inline_binding.clone(),
+            // Cold boots deliver HostedMessage::Tokens before systemd and
+            // cw-daemon start (`!state.has_owner()`), so inline binding cannot
+            // be acknowledged synchronously; omit it cleanly so the guest uses
+            // BindWorkspace RPC without recording a false guest_ack_false.
+            inline_binding: None,
             workspace_block_device,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
@@ -3447,10 +3505,19 @@ impl VmmBackend for HostedGuestVmmBackend {
                 live,
             },
         );
+        let cold_boot_fallback = if spec.inline_binding.is_some() {
+            Some(
+                capability_fallback
+                    .unwrap_or(crate::manager::InlineBindingFallbackReason::ColdBoot),
+            )
+        } else {
+            None
+        };
         Ok(crate::vmm::VmmLaunchOutcome {
             handle,
             claim_uid_override: None,
             tokens_ack,
+            inline_binding_fallback: cold_boot_fallback,
         })
     }
 
@@ -4281,6 +4348,7 @@ mod tests {
             state_root: state_root.clone(),
             config,
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
@@ -4378,7 +4446,16 @@ mod tests {
         };
         assert!(
             backend
-                .try_restore_golden_snapshot(&spec, "uid", "daemon-tok", "egress-tok", None, None)
+                .try_restore_golden_snapshot(
+                    &spec,
+                    "uid",
+                    "daemon-tok",
+                    "egress-tok",
+                    None,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .is_none(),
             "golden snapshot restore must be skipped when state.raw exists"
@@ -4780,6 +4857,62 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn probe_hosted_guest_capabilities_fails_closed_for_legacy_and_accepts_advertised() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Pre-#8707 binary exits non-zero on `__hosted-capabilities` -> false.
+        let legacy_bin = dir.path().join("cw-legacy");
+        fs::write(&legacy_bin, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let legacy_caps = probe_hosted_guest_capabilities(&legacy_bin).await;
+        assert!(!legacy_caps.inline_bind_async_access);
+
+        // 2. Malformed stdout fails closed -> false.
+        let bad_bin = dir.path().join("cw-malformed");
+        fs::write(&bad_bin, "#!/bin/sh\necho 'not-json'\n").unwrap();
+        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_caps = probe_hosted_guest_capabilities(&bad_bin).await;
+        assert!(!bad_caps.inline_bind_async_access);
+
+        // 3. Missing binary fails closed -> false.
+        let missing_caps = probe_hosted_guest_capabilities(&dir.path().join("missing-cw")).await;
+        assert!(!missing_caps.inline_bind_async_access);
+
+        // 4. Capable binary advertising `inline_bind_async_access: true` -> true.
+        let capable_bin = dir.path().join("cw-capable");
+        fs::write(
+            &capable_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"__hosted-capabilities\" ]; then echo '{\"inline_bind_async_access\":true}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&capable_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let capable_caps = probe_hosted_guest_capabilities(&capable_bin).await;
+        assert!(capable_caps.inline_bind_async_access);
+    }
+}
+
+/// Probes the staged `pod-runtime` `cw` binary once via `cw __hosted-capabilities`.
+/// Always fails closed to [`HostedGuestCapabilities::default()`] on non-zero exit,
+/// timeout, I/O error, or malformed JSON so pre-#8707 `pod-runtime` binaries never
+/// receive an inline binding that would leave the guest without tailnet access.
+async fn probe_hosted_guest_capabilities(
+    cw_binary: &Path,
+) -> codewire_vmm_guest_probe::hosted_control::HostedGuestCapabilities {
+    let mut cmd = tokio::process::Command::new(cw_binary);
+    cmd.arg("__hosted-capabilities")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        _ => return Default::default(),
+    };
+    serde_json::from_slice(&output.stdout).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         state_root: state_root.to_path_buf(),
         config,
         pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+        guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
         vms: Mutex::new(HashMapEntry::new()),
         bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
         engine_roots: Mutex::new(HashMap::new()),

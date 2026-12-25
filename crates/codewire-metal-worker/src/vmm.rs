@@ -580,6 +580,11 @@ pub struct VmmLaunchOutcome {
     pub handle: VmmHandle,
     pub claim_uid_override: Option<String>,
     pub tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck,
+    /// When the backend intentionally skipped sending `inline_binding` (for
+    /// example on cold boot or when the staged `pod-runtime` guest binary
+    /// lacks async `WorkspaceAccess` fetch capability), records the exact
+    /// fallback reason so `MetalVmManager` does not misreport `guest_ack_false`.
+    pub inline_binding_fallback: Option<crate::manager::InlineBindingFallbackReason>,
 }
 
 /// Outcome of [`VmmBackend::resize_disk`] on a running VM (#8550).
@@ -608,6 +613,7 @@ pub trait VmmBackend: Send + Sync {
             handle: self.launch(spec).await?,
             claim_uid_override: None,
             tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+            inline_binding_fallback: None,
         })
     }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;

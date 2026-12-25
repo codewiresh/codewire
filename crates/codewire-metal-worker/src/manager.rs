@@ -73,6 +73,8 @@ pub enum InlineBindingFallbackReason {
     NoEpochVerifier,
     TokenIdentityMismatch,
     SignatureVerificationFailed,
+    GuestCapabilityUnsupported,
+    ColdBoot,
     GuestAckFalse,
 }
 
@@ -82,6 +84,8 @@ impl InlineBindingFallbackReason {
             Self::NoEpochVerifier => "no_epoch_verifier",
             Self::TokenIdentityMismatch => "token_identity_mismatch",
             Self::SignatureVerificationFailed => "signature_verification_failed",
+            Self::GuestCapabilityUnsupported => "guest_capability_unsupported",
+            Self::ColdBoot => "cold_boot",
             Self::GuestAckFalse => "guest_ack_false",
         }
     }
@@ -3187,6 +3191,7 @@ mod tests {
                     },
                     claim_uid_override: Some(self.override_uid.clone()),
                     tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+                    inline_binding_fallback: None,
                 })
             }
 
@@ -3335,10 +3340,12 @@ mod tests {
                             daemon_bound: true,
                             defaults_generation: Some(1),
                             daemon_ready: true,
+                            async_access_supported: true,
                         }
                     } else {
                         TokensAck::default()
                     },
+                    inline_binding_fallback: None,
                 })
             }
 
@@ -3773,6 +3780,172 @@ mod tests {
                 "metal_worker_inline_binding_fallbacks_total{reason=\"guest_ack_false\"} 1"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn create_vm_records_backend_supplied_inline_binding_fallback_reason() {
+        use codewire_vmm_guest_probe::hosted_control::{
+            SignedInlineBinding, TokensAck, binding_token_sha256_hex,
+        };
+
+        struct FallbackReasonVmm {
+            reason: InlineBindingFallbackReason,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for FallbackReasonVmm {
+            async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                unreachable!("create_vm must call launch_with_claim_uid")
+            }
+
+            async fn launch_with_claim_uid(
+                &self,
+                spec: &VmmLaunchSpec,
+                _on_claim_uid_selected: Option<crate::vmm::ClaimUidSelectedCallback>,
+            ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+                Ok(crate::vmm::VmmLaunchOutcome {
+                    handle: VmmHandle {
+                        pid: 6262,
+                        api_socket: spec.vm_state_dir.join("ch-api.sock"),
+                    },
+                    claim_uid_override: None,
+                    tokens_ack: TokensAck::default(),
+                    inline_binding_fallback: Some(self.reason),
+                })
+            }
+
+            async fn pause(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn resume(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn snapshot(&self, _: &str, _: &VmmHandle, _: &Path) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn destroy(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn stop(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn receive_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            async fn send_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                Ok(crate::vmm::MigrationTransferStats {
+                    bytes_transferred: 0,
+                    transfer_duration_ms: 0,
+                    sparse_pagemap_enabled: true,
+                })
+            }
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        use crate::migration::EpochAuthority;
+        let authority = EpochAuthority::generate();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        for (idx, reason) in [
+            InlineBindingFallbackReason::GuestCapabilityUnsupported,
+            InlineBindingFallbackReason::ColdBoot,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = MetalVmManager::new_with_epoch_verifier(
+                WorkerConfig {
+                    node_name: format!("metal-fb-{idx}"),
+                    state_root: dir.path().join("state"),
+                    kernel_path: dir.path().join("vmlinux"),
+                    snapshot_root: dir.path().join("snapshots"),
+                    total_vcpus: 8,
+                    total_memory_mib: 8192,
+                    max_vms: 4,
+                    uid_base: 210_000,
+                },
+                Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+                Arc::new(crate::netns::InMemoryNetnsManager::default()),
+                Arc::new(FallbackReasonVmm { reason }),
+                Some(authority.verifier()),
+            )
+            .unwrap();
+
+            let daemon_tok = format!("cwmv2.daemon.sandbox-fb-{idx}.secret");
+            let mut inline = SignedInlineBinding {
+                environment_id: "5f0c6a1e-0000-4000-8000-000000000091".to_owned(),
+                pod_uid: "5f0c6a1e-0000-4000-8000-000000000092".to_owned(),
+                operation_generation: 1,
+                daemon_credential: "cwtok.payload.sig".to_owned(),
+                projection_selection_sha256: String::new(),
+                managed_credential_clients: String::new(),
+                working_directory: "/workspace".to_owned(),
+                server_url: "https://codewire.example".to_owned(),
+                interception: false,
+                has_defaults: false,
+                defaults_environment: std::collections::BTreeMap::new(),
+                git_email: None,
+                git_name: None,
+                migration_epoch: 1,
+                binding_token_sha256: binding_token_sha256_hex(&daemon_tok),
+                issued_at_unix_secs: now - 5,
+                expires_at_unix_secs: now + 60,
+                signature_hex: String::new(),
+            };
+            authority.sign_inline_binding(&mut inline);
+
+            let rec = manager
+                .create_vm(CreateVmRequest {
+                    vm_id: format!("sandbox-fb-{idx}"),
+                    environment_id: inline.environment_id.clone(),
+                    organization_id: "org-fb".into(),
+                    claim_uid: inline.pod_uid.clone(),
+                    operation_generation: 1,
+                    resources: VmResources {
+                        vcpus: 1,
+                        memory_mib: 1024,
+                        disk_gib: 120,
+                    },
+                    launch_mode: LaunchMode::ColdBoot,
+                    daemon_token: daemon_tok,
+                    egress_token: format!("cwmv2.egress.sandbox-fb-{idx}.secret"),
+                    sandbox_api_token: None,
+                    image_digest: None,
+                    image_ref: None,
+                    virtual_ip: None,
+                    tenant_vni: None,
+                    migration_epoch: None,
+                    dedicated_cpu: false,
+                    inline_binding: Some(inline),
+                    confidential: None,
+                })
+                .await
+                .unwrap();
+            assert!(!rec.inline_bound);
+            assert_eq!(manager.inline_binding_metrics().fallback_count(reason), 1);
+            assert_eq!(
+                manager
+                    .inline_binding_metrics()
+                    .fallback_count(InlineBindingFallbackReason::GuestAckFalse),
+                0
+            );
+        }
     }
 
     #[tokio::test]

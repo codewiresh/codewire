@@ -570,6 +570,12 @@ What to do next:
     },
     #[command(name = "__hosted-daemon", hide = true)]
     HostedDaemon,
+    /// Prints machine-readable JSON capabilities of this hosted guest `cw`
+    /// binary so `cw-metal-worker` can gate protocol-dependent fast paths
+    /// (such as async `WorkspaceAccess` fetch after inline vsock bind, #8707)
+    /// fail-closed against older `pod-runtime` images.
+    #[command(name = "__hosted-capabilities", hide = true)]
+    HostedCapabilities,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__exec-mux", hide = true)]
     ExecMux,
@@ -1127,6 +1133,13 @@ where
         Command::Network { command } => Box::pin(handle_network_command(&globals, command)).await,
         Command::Mesh { command } => handle_mesh_command(&globals, command).await,
         Command::HostedDaemon => run_hosted_daemon().await,
+        Command::HostedCapabilities => {
+            println!(
+                "{}",
+                serde_json::json!({ "inline_bind_async_access": true })
+            );
+            Ok(())
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::ExecMux => commands::sessions::exec::mux::run_worker().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]

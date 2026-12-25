@@ -64,7 +64,7 @@ const BOUND_MARKER_FILE_NAME: &CStr = c"bound";
 const ACCESS_READY_FILE_NAME: &CStr = c"access-ready";
 const INLINE_BIND_ACK_CSTR: &CStr = c"inline-bind-ack.json";
 const MAX_INLINE_BIND_ACK_BYTES: usize = 4 * 1024;
-const INLINE_BIND_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+const INLINE_BIND_ACK_TIMEOUT: Duration = Duration::from_millis(1_000);
 const INLINE_BIND_ACK_POLL: Duration = Duration::from_millis(1);
 /// Prefix of per-generation Ed25519 SSH host keys written by
 /// `codewire_workspace_access::daemon_access::HostKeyStore`. Removed before
@@ -460,6 +460,14 @@ impl HostedState {
                         uid,
                         gid,
                     )?;
+                } else if tokens.inline_binding.is_some() {
+                    // Cold boot before `publish()`: `serve()` cannot wait for
+                    // `cw-daemon` to ack inline binding and returns
+                    // `TokensAck::default()` (`inline_bound = false`). Strip
+                    // `inline_binding` so `publish()` never writes an
+                    // unacknowledged `inline-binding.json` to disk behind the
+                    // host's back.
+                    tokens.inline_binding = None;
                 }
                 received.tokens = Some(tokens);
                 if let RestorePhase::AwaitingTokens { generation } = received.restore {
@@ -807,6 +815,7 @@ fn read_inline_bind_ack(
         daemon_bound: true,
         defaults_generation: parsed.defaults_generation,
         daemon_ready: parsed.daemon_ready,
+        async_access_supported: parsed.async_access_supported,
     };
     ack.validate().ok()?;
     Some(ack)
@@ -2530,6 +2539,7 @@ mod tests {
             egress_self_check_passed: true,
             defaults_generation: Some(1),
             daemon_ready: true,
+            async_access_supported: true,
         })
         .unwrap();
         fs::write(&outside, &ack_json).unwrap();
@@ -2559,6 +2569,7 @@ mod tests {
         assert!(ack.daemon_bound);
         assert_eq!(ack.defaults_generation, Some(1));
         assert!(ack.daemon_ready);
+        assert!(ack.async_access_supported);
         assert!(
             ack.host_public_key_openssh
                 .as_deref()
@@ -2576,6 +2587,7 @@ mod tests {
             egress_self_check_passed: true,
             defaults_generation: Some(99),
             daemon_ready: true,
+            async_access_supported: true,
         })
         .unwrap();
         fs::write(&ack_path, &bad_gen_ack).unwrap();
@@ -2583,5 +2595,58 @@ mod tests {
             read_inline_bind_ack(&layout.run_dir, &inline.environment_id, &inline.pod_uid, 1)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cold_boot_tokens_before_publish_strips_inline_binding() {
+        use crate::hosted_control::SignedInlineBinding;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = test_layout(dir.path());
+        let state = HostedState::new(layout.clone(), true, None, None, None);
+        let settings = test_settings("11111111-2222-3333-4444-555555555555", "ca.crt", "PEM");
+        state.accept(HostedMessage::Settings(settings)).unwrap();
+
+        let binding_tok = "cwmv2.daemon.sandbox-cold.secret123";
+        let inline = SignedInlineBinding {
+            environment_id: "5f0c6a1e-0000-4000-8000-000000000011".to_owned(),
+            pod_uid: "5f0c6a1e-0000-4000-8000-000000000022".to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception: true,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(binding_tok),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "ab".repeat(64),
+        };
+        state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: binding_tok.to_owned(),
+                credential: Some(binding_tok.to_owned()),
+                egress: Some("cwmv2.egress.sandbox-cold.secret".to_owned()),
+                inline_binding: Some(Box::new(inline)),
+            }))
+            .unwrap();
+
+        // Publish after cold-boot Tokens must NOT materialize inline-binding.json.
+        // SAFETY: geteuid and getegid read this process's ids and cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        state.publish(uid, gid).unwrap();
+        let inline_path = layout
+            .binding_token_dir
+            .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+        assert!(
+            !inline_path.exists(),
+            "cold-boot publish must not write an unacknowledged inline-binding.json"
+        );
+        assert!(layout.binding_token_dir.join(TOKEN_NAME).is_file());
     }
 }

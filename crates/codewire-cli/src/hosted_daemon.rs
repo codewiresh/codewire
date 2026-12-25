@@ -607,6 +607,7 @@ fn write_inline_bind_ack(
         egress_self_check_passed,
         defaults_generation,
         daemon_ready,
+        async_access_supported: true,
     };
     let Ok(bytes) = serde_json::to_vec(&ack) else {
         return;

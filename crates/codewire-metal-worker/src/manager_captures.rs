@@ -809,6 +809,7 @@ impl MetalVmManager {
                 handle: vmm_handle,
                 claim_uid_override,
                 tokens_ack,
+                inline_binding_fallback,
             },
             uffd_session,
         ) = match self
@@ -837,15 +838,43 @@ impl MetalVmManager {
         if tokens_ack.inline_bound {
             record.defaults_generation = tokens_ack.defaults_generation;
             record.daemon_ready = tokens_ack.daemon_ready;
+            if !tokens_ack.async_access_supported {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    environment_id = %record.environment_id,
+                    "guest acked inline workspace binding without async_access_supported"
+                );
+            }
         } else if launch_spec.inline_binding.is_some() {
-            let reason = crate::manager::InlineBindingFallbackReason::GuestAckFalse;
+            let reason = inline_binding_fallback
+                .unwrap_or(crate::manager::InlineBindingFallbackReason::GuestAckFalse);
             self.inline_binding_metrics.record_fallback(reason);
-            tracing::warn!(
-                vm_id = %vm_id,
-                environment_id = %record.environment_id,
-                reason = reason.as_str(),
-                "guest declined verified inline workspace binding; falling back to BindWorkspace"
-            );
+            match reason {
+                crate::manager::InlineBindingFallbackReason::ColdBoot => {
+                    tracing::debug!(
+                        vm_id = %vm_id,
+                        environment_id = %record.environment_id,
+                        reason = reason.as_str(),
+                        "skipped inline workspace binding on cold boot; guest will use BindWorkspace"
+                    );
+                }
+                crate::manager::InlineBindingFallbackReason::GuestCapabilityUnsupported => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        environment_id = %record.environment_id,
+                        reason = reason.as_str(),
+                        "skipped inline workspace binding because staged pod-runtime lacks async WorkspaceAccess capability; falling back to BindWorkspace"
+                    );
+                }
+                _ => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        environment_id = %record.environment_id,
+                        reason = reason.as_str(),
+                        "guest declined verified inline workspace binding; falling back to BindWorkspace"
+                    );
+                }
+            }
         }
 
         #[cfg(target_os = "linux")]

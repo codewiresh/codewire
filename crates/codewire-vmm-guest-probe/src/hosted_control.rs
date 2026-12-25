@@ -1024,6 +1024,20 @@ impl SignedInlineBinding {
     }
 }
 
+/// Machine-readable capabilities advertised by `cw __hosted-capabilities` so
+/// `cw-metal-worker` can verify the staged `pod-runtime` guest binary supports
+/// async `WorkspaceAccess` grant fetch (#8707) before delivering a
+/// [`SignedInlineBinding`] over vsock.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedGuestCapabilities {
+    /// True when `cw __hosted-daemon` fetches the initial `WorkspaceAccess`
+    /// grant asynchronously via `RefreshAccess` after accepting an inline
+    /// vsock binding (#8707). Pre-#8707 binaries omit this capability and
+    /// would otherwise enter SSH-only mode with no tailnet peer.
+    #[serde(default)]
+    pub inline_bind_async_access: bool,
+}
+
 /// Guest acknowledgement returned in a v2 reply (`CWHCR2`) to
 /// `HostedMessage::Tokens` when the host carries a [`SignedInlineBinding`]
 /// (#8109).
@@ -1055,6 +1069,10 @@ pub struct TokensAck {
     /// (`GetHealth` would report `Ready`, #8109).
     #[serde(default)]
     pub daemon_ready: bool,
+    /// True when the guest `cw-daemon` supports fetching its initial
+    /// `WorkspaceAccess` grant asynchronously via `RefreshAccess` (#8707).
+    #[serde(default)]
+    pub async_access_supported: bool,
 }
 
 impl TokensAck {
@@ -1093,6 +1111,8 @@ pub struct InlineBindAckFile {
     pub defaults_generation: Option<i64>,
     #[serde(default)]
     pub daemon_ready: bool,
+    #[serde(default)]
+    pub async_access_supported: bool,
 }
 
 /// The tokens that cross into a standard guest, each Pod-bound and each
@@ -2031,6 +2051,7 @@ mod tests {
             daemon_bound: true,
             defaults_generation: Some(1),
             daemon_ready: true,
+            async_access_supported: true,
         };
         let v2 = encode_reply_with_ack(&key(1), &challenge, true, &ack).unwrap();
         let payload_len = reply_ack_payload_len(&v2[..HOSTED_REPLY_ACK_HEADER_LEN])
