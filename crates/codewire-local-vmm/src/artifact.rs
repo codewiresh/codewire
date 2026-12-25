@@ -738,7 +738,12 @@ impl ArtifactLock {
         }
     }
 
-    pub(crate) fn validate_metadata(&self) -> Result<ArtifactArchitecture, ArtifactError> {
+    /// Validates structural metadata for a retained generation manifest already
+    /// committed to the private runtime-artifact store. Historical executable
+    /// releases are accepted here so upgrades do not block garbage collection,
+    /// deletion, or opening of existing VMs; staging new runtime sources still
+    /// enforces the current pinned release in [`Self::validate_metadata`].
+    pub(crate) fn validate_retained_metadata(&self) -> Result<ArtifactArchitecture, ArtifactError> {
         if self.schema_version != ARTIFACT_LOCK_SCHEMA_VERSION {
             return Err(ArtifactError::UnsupportedSchema(self.schema_version));
         }
@@ -746,6 +751,27 @@ impl ArtifactLock {
         for spec in self.executables().into_iter().chain(self.data_files()) {
             validate_spec(spec, architecture)?;
         }
+        #[cfg(target_os = "linux")]
+        if self
+            .virtiofsd
+            .as_ref()
+            .is_some_and(|virtiofsd| !valid_release_version(&virtiofsd.version))
+        {
+            return Err(ArtifactError::WrongVirtiofsdRelease {
+                expected: VIRTIOFSD_RELEASE,
+            });
+        }
+        #[cfg(target_os = "linux")]
+        if !valid_release_version(&self.cloud_hypervisor.version) {
+            return Err(ArtifactError::WrongCloudHypervisorRelease {
+                expected: CLOUD_HYPERVISOR_RELEASE,
+            });
+        }
+        Ok(architecture)
+    }
+
+    pub(crate) fn validate_metadata(&self) -> Result<ArtifactArchitecture, ArtifactError> {
+        let architecture = self.validate_retained_metadata()?;
         #[cfg(target_os = "linux")]
         if self
             .virtiofsd
@@ -799,6 +825,23 @@ impl ArtifactLock {
     }
 
     pub async fn admit(&self, root_path: &Path) -> Result<AdmittedArtifacts, ArtifactError> {
+        let architecture = self.validate_metadata()?;
+        self.admit_with_architecture(root_path, architecture).await
+    }
+
+    pub(crate) async fn admit_retained(
+        &self,
+        root_path: &Path,
+    ) -> Result<AdmittedArtifacts, ArtifactError> {
+        let architecture = self.validate_retained_metadata()?;
+        self.admit_with_architecture(root_path, architecture).await
+    }
+
+    async fn admit_with_architecture(
+        &self,
+        root_path: &Path,
+        architecture: ArtifactArchitecture,
+    ) -> Result<AdmittedArtifacts, ArtifactError> {
         type CacheKey = (PathBuf, Vec<u8>);
         type CacheMap = std::collections::HashMap<CacheKey, AdmittedArtifacts>;
         static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheMap>> = std::sync::OnceLock::new();
@@ -823,7 +866,7 @@ impl ArtifactLock {
                 guard.remove(key);
             }
         }
-        let admitted = self.admit_uncached(root_path).await?;
+        let admitted = self.admit_uncached(root_path, architecture).await?;
         if let Some(key) = cache_key {
             let mut guard = cache
                 .lock()
@@ -836,8 +879,11 @@ impl ArtifactLock {
         Ok(admitted)
     }
 
-    async fn admit_uncached(&self, root_path: &Path) -> Result<AdmittedArtifacts, ArtifactError> {
-        let architecture = self.validate_metadata()?;
+    async fn admit_uncached(
+        &self,
+        root_path: &Path,
+        architecture: ArtifactArchitecture,
+    ) -> Result<AdmittedArtifacts, ArtifactError> {
         let root = PrivateRoot::open(root_path).map_err(ArtifactError::ConfinedPath)?;
         #[cfg(target_os = "linux")]
         {
@@ -903,10 +949,13 @@ impl ArtifactLock {
                     Ok::<_, ArtifactError>((cloud_hypervisor, virtiofsd, kernel, initramfs, igvm))
                 })?;
 
-            let ch_ver = verify_cloud_hypervisor_version(cloud_hypervisor.path());
+            let ch_ver = verify_cloud_hypervisor_release(
+                cloud_hypervisor.path(),
+                &self.cloud_hypervisor.version,
+            );
             let vfs_ver = async {
-                if let Some(artifact) = &virtiofsd {
-                    verify_virtiofsd_version(artifact.path()).await?;
+                if let (Some(spec), Some(artifact)) = (&self.virtiofsd, &virtiofsd) {
+                    verify_virtiofsd_release(artifact.path(), &spec.version).await?;
                 }
                 Ok::<(), ArtifactError>(())
             };
@@ -1815,18 +1864,29 @@ fn read_prefix(file: &mut File, path: &Path, limit: usize) -> Result<Vec<u8>, Ar
 /// release, [`CLOUD_HYPERVISOR_RELEASE`], exactly.
 #[cfg(target_os = "linux")]
 pub async fn verify_cloud_hypervisor_version(path: &Path) -> Result<(), ArtifactError> {
-    verify_executable_version(path, expected_cloud_hypervisor_version_output).await
+    verify_cloud_hypervisor_release(path, CLOUD_HYPERVISOR_RELEASE).await
 }
 
 #[cfg(target_os = "linux")]
-async fn verify_virtiofsd_version(path: &Path) -> Result<(), ArtifactError> {
-    verify_executable_version(path, expected_virtiofsd_version_output).await
+async fn verify_cloud_hypervisor_release(path: &Path, release: &str) -> Result<(), ArtifactError> {
+    verify_executable_version(path, |bytes| {
+        expected_cloud_hypervisor_version_output_for(bytes, release)
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn verify_virtiofsd_release(path: &Path, release: &str) -> Result<(), ArtifactError> {
+    verify_executable_version(path, |bytes| {
+        expected_virtiofsd_version_output_for(bytes, release)
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
 async fn verify_executable_version(
     path: &Path,
-    expected: fn(&[u8]) -> bool,
+    expected: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), ArtifactError> {
     let mut command = tokio::process::Command::new(path);
     command
@@ -1871,19 +1931,58 @@ async fn verify_executable_version(
 }
 
 #[cfg(target_os = "linux")]
+fn valid_release_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty() && part.len() <= 8 && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    valid_part(major) && valid_part(minor) && patch.is_none_or(valid_part)
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn expected_virtiofsd_version_output(bytes: &[u8]) -> bool {
-    matches!(bytes, b"virtiofsd 1.14.0" | b"virtiofsd 1.14.0\n")
+    expected_virtiofsd_version_output_for(bytes, VIRTIOFSD_RELEASE)
 }
 
 #[cfg(target_os = "linux")]
+fn expected_virtiofsd_version_output_for(bytes: &[u8], release: &str) -> bool {
+    let Some(semver) = release.strip_prefix('v') else {
+        return false;
+    };
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    trimmed.strip_prefix(b"virtiofsd ") == Some(semver.as_bytes())
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn expected_cloud_hypervisor_version_output(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        b"cloud-hypervisor v55.0"
-            | b"cloud-hypervisor v55.0\n"
-            | b"cloud-hypervisor v55.0.0"
-            | b"cloud-hypervisor v55.0.0\n"
-    )
+    expected_cloud_hypervisor_version_output_for(bytes, CLOUD_HYPERVISOR_RELEASE)
+}
+
+#[cfg(target_os = "linux")]
+fn expected_cloud_hypervisor_version_output_for(bytes: &[u8], release: &str) -> bool {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let Some(reported) = trimmed.strip_prefix(b"cloud-hypervisor ") else {
+        return false;
+    };
+    let release_bytes = release.as_bytes();
+    reported == release_bytes
+        || (release.matches('.').count() == 1
+            && reported.len() == release_bytes.len() + 2
+            && reported.starts_with(release_bytes)
+            && reported.ends_with(b".0"))
 }
 
 #[cfg(test)]

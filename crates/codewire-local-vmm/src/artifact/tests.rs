@@ -1010,3 +1010,57 @@ fn admitted_artifacts_serde_and_matches_lock_reject_tampered_spec() {
     assert!(!decoded.matches_lock(&root_path, &wrong_lock));
     assert!(!decoded.matches_lock(Path::new("/other/artifacts"), &lock));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_metadata_accepts_historical_ch_release_while_strict_rejects_it() {
+    let mut v54_lock = ArtifactLock::for_test(
+        spec("cloud-hypervisor", b"v54-vmm"),
+        spec("kernel", b"kernel"),
+        spec("initramfs", b"initramfs"),
+    );
+    v54_lock.cloud_hypervisor.version = "v54.0".to_owned();
+
+    // Retained manifests on disk may pin an earlier Cloud Hypervisor release,
+    // while strict admission for new runtime sources still requires the
+    // current pinned release.
+    v54_lock.validate_retained_metadata().unwrap();
+    assert!(matches!(
+        v54_lock.validate_metadata(),
+        Err(ArtifactError::WrongCloudHypervisorRelease { expected })
+            if expected == CLOUD_HYPERVISOR_RELEASE
+    ));
+
+    for accepted in [
+        b"cloud-hypervisor v54.0".as_slice(),
+        b"cloud-hypervisor v54.0\n".as_slice(),
+        b"cloud-hypervisor v54.0.0".as_slice(),
+        b"cloud-hypervisor v54.0.0\n".as_slice(),
+    ] {
+        assert!(expected_cloud_hypervisor_version_output_for(
+            accepted, "v54.0"
+        ));
+    }
+    for rejected in [
+        b"cloud-hypervisor v55.0\n".as_slice(),
+        b"cloud-hypervisor v54.1\n".as_slice(),
+        b"cloud-hypervisor v54.0\nextra\n".as_slice(),
+    ] {
+        assert!(!expected_cloud_hypervisor_version_output_for(
+            rejected, "v54.0"
+        ));
+    }
+
+    for malformed in ["", "54.0", "v54", "v54.0\n", "v54.0.0.0", "not-a-version"] {
+        let mut bad = v54_lock.clone();
+        bad.cloud_hypervisor.version = malformed.to_owned();
+        assert!(
+            matches!(
+                bad.validate_retained_metadata(),
+                Err(ArtifactError::WrongCloudHypervisorRelease { expected })
+                    if expected == CLOUD_HYPERVISOR_RELEASE
+            ),
+            "expected malformed retained CH version {malformed:?} to be rejected"
+        );
+    }
+}

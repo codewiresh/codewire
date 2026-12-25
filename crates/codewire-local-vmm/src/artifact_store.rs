@@ -53,6 +53,7 @@ impl RuntimeArtifactStore {
     ) -> Result<(String, AdmittedArtifacts), RuntimeArtifactStoreError> {
         self.cleanup_stale_ingest()?;
         let lock = ArtifactLock::read(artifact_lock_path)?;
+        let _ = lock.validate_metadata()?;
         let generation = lock.generation()?;
         match self.read_generation(&generation) {
             Ok(stored) => {
@@ -237,7 +238,7 @@ impl RuntimeArtifactStore {
         lock: &ArtifactLock,
     ) -> Result<AdmittedArtifacts, RuntimeArtifactStoreError> {
         cached_lock(lock)
-            .admit(self.blobs.path())
+            .admit_retained(self.blobs.path())
             .await
             .map_err(RuntimeArtifactStoreError::from)
     }
@@ -500,7 +501,7 @@ fn decode_generation_manifest(
             generation.to_owned(),
         ));
     }
-    let _ = lock.validate_metadata()?;
+    let _ = lock.validate_retained_metadata()?;
     Ok(lock)
 }
 
@@ -2373,5 +2374,70 @@ mod tests {
         assert!(unsafe_ingest_path.exists());
         assert!(unknown.exists());
         assert!(invalid_manifest.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn retained_v54_generation_is_readable_collectible_and_rejected_for_new_staging() {
+        let (parent, engine) = private_root();
+        let store = RuntimeArtifactStore::create(&engine).unwrap();
+
+        let current_lock = lock_with_kernel(b"v55-kernel");
+        let current_gen =
+            publish_test_generation(&store, parent.path(), &current_lock, b"v55-kernel");
+
+        let mut v54_lock = lock_with_kernel(b"v54-kernel");
+        v54_lock.cloud_hypervisor.version = "v54.0".to_owned();
+        let v54_gen = publish_test_generation(&store, parent.path(), &v54_lock, b"v54-kernel");
+
+        // Retained v54.0 manifest reads cleanly and is reported as reclaimable
+        // when unreferenced rather than invalid.
+        assert_eq!(store.read_generation(&v54_gen).unwrap(), v54_lock);
+        let diagnostics =
+            runtime_artifact_diagnostics(engine.path(), &BTreeSet::from([current_gen.clone()]));
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.path
+                == store
+                    .generations
+                    .path()
+                    .join(generation_manifest_name(&v54_gen))
+                && diagnostic.reason == "unreferenced_runtime_artifact_generation"
+                && diagnostic.reclaimable
+        }));
+
+        // Staging a brand-new v54.0 artifact lock via admit_source_opened
+        // must still fail closed even while an identical retained v54.0
+        // generation exists on disk.
+        let staging = parent.path().join("v54-source");
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        let v54_lock_path = staging.join("artifacts.lock.json");
+        fs::write(&v54_lock_path, v54_lock.canonical_json().unwrap()).unwrap();
+        fs::set_permissions(&v54_lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            store.admit_source_opened(&v54_lock_path, &staging).await,
+            Err(RuntimeArtifactStoreError::Artifact(
+                crate::artifact::ArtifactError::WrongCloudHypervisorRelease { expected }
+            )) if expected == crate::artifact::CLOUD_HYPERVISOR_RELEASE
+        ));
+
+        // Unreferenced v54.0 generation and its unshared blobs are collected
+        // cleanly without failing on WrongCloudHypervisorRelease.
+        let collected = store
+            .collect_unreferenced(&BTreeSet::from([current_gen.clone()]))
+            .unwrap();
+        assert_eq!(collected.removed_generations, vec![v54_gen.clone()]);
+        assert_eq!(
+            collected.removed_blobs,
+            vec![blob_name(&v54_lock.kernel, false)]
+        );
+        assert_generation_intact(&store, &current_lock);
+        assert!(
+            !store
+                .generations
+                .path()
+                .join(generation_manifest_name(&v54_gen))
+                .exists()
+        );
     }
 }

@@ -142,10 +142,24 @@ fn install_test_artifact_generation(engine: &PrivateRoot, kernel_bytes: &[u8]) -
 
 #[cfg(target_arch = "x86_64")]
 fn install_test_guest_generation(engine: &PrivateRoot, marker: &[u8]) -> String {
+    #[cfg(target_os = "linux")]
+    let ch_version = crate::artifact::CLOUD_HYPERVISOR_RELEASE;
+    #[cfg(not(target_os = "linux"))]
+    let ch_version = "v55.0";
+    install_test_guest_generation_with_ch_version(engine, marker, ch_version)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn install_test_guest_generation_with_ch_version(
+    engine: &PrivateRoot,
+    marker: &[u8],
+    ch_version: &str,
+) -> String {
     // A synthetic static ELF writes the exact version reply using Linux
     // syscalls. This exercises real retained-asset admission without a VMM,
     // a compiler dependency, or a bypass in the production preflight.
-    let reply = b"cloud-hypervisor v55.0\n";
+    let reply = format!("cloud-hypervisor {ch_version}\n");
+    let reply = reply.as_bytes();
     let mut elf = vec![0_u8; 120];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
@@ -186,11 +200,15 @@ fn install_test_guest_generation(engine: &PrivateRoot, marker: &[u8]) -> String 
     let cloud_hypervisor = spec("bin/cloud-hypervisor", &elf);
     let kernel_spec = spec("boot/kernel", &kernel);
     let initramfs_spec = spec("boot/initramfs", &initramfs);
-    let lock = ArtifactLock::for_test(
+    let mut lock = ArtifactLock::for_test(
         cloud_hypervisor.clone(),
         kernel_spec.clone(),
         initramfs_spec.clone(),
     );
+    #[cfg(target_os = "linux")]
+    {
+        lock.cloud_hypervisor.version = ch_version.to_owned();
+    }
     RuntimeArtifactStore::create(engine).unwrap();
     let store = engine.path().join("runtime-artifacts");
     for (prefix, spec, bytes, mode) in [
@@ -10381,4 +10399,97 @@ async fn the_credential_brokers_answer_carries_the_label_of_its_policy() {
         )
         .unwrap();
     assert_eq!(label(&core), ("walk-log".to_owned(), 1, 1));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn retained_v54_generation_unblocks_staging_start_admission_and_delete_cleanup() {
+    let mut environment = project_environment();
+    environment.generation = 1;
+    environment.state = StoredEnvironmentState::Stopped;
+    let environment_id = environment.id;
+    let (_parent, core) = test_supervisor_core(environment);
+    let core = test_supervisor(core);
+    let engine = PrivateRoot::open(&core.config.engine_root()).unwrap();
+    let _paths = VmPaths::create(&engine, environment_id).unwrap();
+
+    // 1. An unreferenced retained v54.0 generation on disk must not deadlock
+    //    begin_staging() (cw create --local), and is garbage-collected cleanly
+    //    while the referenced v55.0 generation stays intact.
+    let current_v55 = install_test_guest_generation_with_ch_version(
+        &engine,
+        codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER,
+        crate::artifact::CLOUD_HYPERVISOR_RELEASE,
+    );
+    let env_snapshot = core.environment("dev").unwrap().clone();
+    let v55_workspace_gen = test_workspace_generation_with_artifact(
+        env_snapshot.project_spec_json.as_deref().unwrap(),
+        env_snapshot.project_spec_sha256.as_deref().unwrap(),
+        &current_v55,
+        b"v55-vm",
+    );
+    {
+        let mut guard = core.core();
+        let env = guard.environment_mut("dev").unwrap();
+        env.active_artifact_generation = Some(current_v55.clone());
+        env.active_workspace_generation = Some(v55_workspace_gen);
+        guard.save().unwrap();
+    }
+    let unreferenced_v54 = install_test_guest_generation_with_ch_version(
+        &engine,
+        codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER,
+        "v54.0",
+    );
+    let v54_manifest = engine
+        .path()
+        .join("runtime-artifacts/generations")
+        .join(format!("{unreferenced_v54}.json"));
+    let v55_manifest = engine
+        .path()
+        .join("runtime-artifacts/generations")
+        .join(format!("{current_v55}.json"));
+    assert!(v54_manifest.is_file());
+    let writer = core.begin_staging("dev").await.unwrap();
+    drop(writer);
+    assert!(!v54_manifest.exists());
+    assert!(v55_manifest.is_file());
+
+    // 2. A VM pinned to a retained v54.0 generation can be opened and admitted
+    //    for start (cw --local start) without failing with
+    //    WrongCloudHypervisorRelease.
+    let pinned_v54 = install_test_guest_generation_with_ch_version(
+        &engine,
+        codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER,
+        "v54.0",
+    );
+    let workspace_gen = test_workspace_generation_with_artifact(
+        env_snapshot.project_spec_json.as_deref().unwrap(),
+        env_snapshot.project_spec_sha256.as_deref().unwrap(),
+        &pinned_v54,
+        b"v54-vm",
+    );
+    {
+        let mut guard = core.core();
+        let env = guard.environment_mut("dev").unwrap();
+        env.active_artifact_generation = Some(pinned_v54.clone());
+        env.active_workspace_generation = Some(workspace_gen);
+        guard.save().unwrap();
+    }
+    let store = RuntimeArtifactStore::create(&engine).unwrap();
+    store.open_generation(&pinned_v54).await.unwrap();
+    core.admit_start_or_move("dev").await.unwrap();
+
+    // 3. prepare_delete / rm of a VM pinned to a v54.0 generation passes
+    //    cached artifact admission without failing on WrongCloudHypervisorRelease.
+    core.admit_cached_artifact_generation(&pinned_v54)
+        .await
+        .unwrap();
+    let delete_result = core.prepare_environment_for_delete("dev").await;
+    assert!(
+        !matches!(
+            delete_result,
+            Err(SupervisorError::Artifact(_) | SupervisorError::ArtifactStore)
+        ),
+        "expected prepare_environment_for_delete to pass artifact admission for v54.0, got {delete_result:?}"
+    );
 }
