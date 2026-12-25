@@ -275,10 +275,7 @@ jobs:
         run: '[ "$GITHUB_REF" = refs/heads/main ]'
 
       - name: Receive the collected packages outside the checkout
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: kernel-builder-collected-${{ github.run_id }}
-          path: ${{ runner.temp }}/kernel-builder-collected
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "kernel-builder-collected-${GITHUB_RUN_ID:?}" --path "${RUNNER_TEMP:?}/kernel-builder-collected"
 
       - name: Store them by digest and write the lock
         run: |
@@ -505,10 +502,7 @@ jobs:
 
       - name: Receive the unsigned helper
         if: needs.build-helper-darwin.outputs.unsigned_sha256 != ''
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-vz-runner-unsigned-${{ github.run_id }}
-          path: vz-runner-unsigned
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-vz-runner-unsigned-${GITHUB_RUN_ID:?}" --path vz-runner-unsigned
 
       - name: Verify the received helper is the built helper
         if: needs.build-helper-darwin.outputs.unsigned_sha256 != ''
@@ -603,17 +597,11 @@ jobs:
 
       - name: Receive the local runtime's Linux side
         if: needs.build-runtime-linux.outputs.present == 'true'
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-runtime-linux-${{ github.run_id }}
-          path: .local-runtime-linux
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-linux-${GITHUB_RUN_ID:?}" --path .local-runtime-linux
 
       - name: Receive the signed VZ helper
         if: needs.sign-helper.outputs.signed_sha256 != ''
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-vz-runner-signed-${{ github.run_id }}
-          path: .vz-runner-signed
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-vz-runner-signed-${GITHUB_RUN_ID:?}" --path .vz-runner-signed
 
       # Every release cw embeds the runtime this step packs: the macOS target
       # merged with the Linux job's linux-x86_64 fragment, with the helper
@@ -732,10 +720,7 @@ jobs:
 
       - name: Receive the local runtime
         if: needs.pack-runtime.outputs.present == 'true'
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-runtime-${{ github.run_id }}
-          path: .local-runtime
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-${GITHUB_RUN_ID:?}" --path .local-runtime
 
       # Its document binds every blob; packaging checks them against it.
       - name: Verify the received runtime is the packed runtime
@@ -803,10 +788,7 @@ jobs:
         run: scripts/ci/release/wait-for-production-accepted.sh "$RELEASE_TAG" "$TAG_OBJECT_SHA" "$SOURCE_SHA"
 
       - name: Receive the macOS pair
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-darwin-${{ github.run_id }}
-          path: dist-darwin
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-darwin-${GITHUB_RUN_ID:?}" --path dist-darwin
 
       - name: Verify the received macOS pair is the built pair
         env:
@@ -903,10 +885,7 @@ jobs:
 
       - name: Receive the local runtime
         if: needs.pack-runtime.outputs.present == 'true'
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-runtime-${{ github.run_id }}
-          path: .local-runtime
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-${GITHUB_RUN_ID:?}" --path .local-runtime
 
       # Its document binds every blob; packaging checks them against it.
       - name: Verify the received runtime is the packed runtime
@@ -981,10 +960,7 @@ jobs:
 
       - name: Receive the local runtime
         if: needs.pack-runtime.outputs.present == 'true'
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-runtime-${{ github.run_id }}
-          path: .local-runtime
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-${GITHUB_RUN_ID:?}" --path .local-runtime
 
       # Its document binds every blob; packaging checks them against it.
       - name: Verify the received runtime is the packed runtime
@@ -1115,28 +1091,16 @@ jobs:
           "$HOME/.proto-tools/protoc/bin/protoc" --version
 
       - name: Receive the signed macOS pair
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-darwin-signed-${{ github.run_id }}
-          path: .release-source/dist-darwin
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-darwin-signed-${GITHUB_RUN_ID:?}" --path .release-source/dist-darwin
 
       - name: Receive the Linux x86_64 cw
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-x86_64-unknown-linux-musl-${{ github.run_id }}
-          path: .release-source/dist-linux
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-x86_64-unknown-linux-musl-${GITHUB_RUN_ID:?}" --path .release-source/dist-linux
 
       - name: Receive the Linux arm64 cw
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-aarch64-unknown-linux-gnu-${{ github.run_id }}
-          path: .release-source/dist-linux
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-aarch64-unknown-linux-gnu-${GITHUB_RUN_ID:?}" --path .release-source/dist-linux
 
       - name: Receive the Windows x86_64 cw.exe
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-x86_64-pc-windows-gnu-${{ github.run_id }}
-          path: .release-source/dist-windows-exe
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-x86_64-pc-windows-gnu-${GITHUB_RUN_ID:?}" --path .release-source/dist-windows-exe
 
       - name: Verify the received macOS pair is the signed pair
         working-directory: .release-source
@@ -1321,10 +1285,7 @@ jobs:
         run: scripts/ci/release/require-current-release.sh "$RELEASE_TAG"
 
       - name: Receive the unsigned delivery
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-delivery-${{ github.run_id }}
-          path: .release-source/dist/cw-release
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-delivery-${GITHUB_RUN_ID:?}" --path .release-source/dist/cw-release
 
       - name: Verify the received delivery is the built delivery
         working-directory: .release-source
@@ -1337,10 +1298,7 @@ jobs:
           python3 ../scripts/ci/release/cw_release.py verify --dist dist/cw-release --unsigned
 
       - name: Receive the unsigned Windows delivery
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-windows-delivery-${{ github.run_id }}
-          path: .release-source/dist/cw-windows
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-windows-delivery-${GITHUB_RUN_ID:?}" --path .release-source/dist/cw-windows
 
       - name: Verify the received Windows delivery is the built delivery
         working-directory: .release-source
@@ -1354,10 +1312,7 @@ jobs:
           python3 ../scripts/ci/release/cw_windows_package.py verify --version "$RELEASE_TAG" --dist dist/cw-windows
 
       - name: Receive cw's release-signature verifier
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-verifier-${{ github.run_id }}
-          path: .release-verifier
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-verifier-${GITHUB_RUN_ID:?}" --path .release-verifier
 
       - name: Verify the received verifier is the built verifier
         env:
@@ -1474,10 +1429,7 @@ jobs:
 
       - name: Receive the runtime part records
         if: ${{ needs.release-selection.outputs.r2_publication == 'immutable' && needs.pack-runtime.outputs.records_sha256 != '' }}
-        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
-        with:
-          name: cw-release-runtime-records-${{ github.run_id }}
-          path: .runtime-records
+        run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-records-${GITHUB_RUN_ID:?}" --path .runtime-records
 
       # A record names blobs this release published, so it is written after
       # them; a later release with the same recipe then reuses those bytes.

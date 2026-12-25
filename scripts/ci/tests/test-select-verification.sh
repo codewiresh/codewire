@@ -1034,6 +1034,11 @@ run_present_paths_case bounded_external_downloads \
   'go_consumer_interop go_support policy policy_shell release confidential_script_tests security security_js' \
   scripts/ci/release/fetch-pinned.sh \
   scripts/ci/tests/test-fetch-pinned.sh
+run_present_paths_case bounded_artifact_downloads \
+  pull_request refs/pull/8708/head false \
+  'go_consumer_interop go_support policy release confidential_script_tests security security_js' \
+  scripts/ci/release/download_workflow_artifact.py \
+  scripts/ci/tests/test-download-workflow-artifact.py
 run_present_paths_case public_installer_test \
   pull_request refs/pull/952/head false \
   'go_consumer_interop go_support policy release confidential_script_tests security security_js' \

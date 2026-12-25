@@ -371,7 +371,8 @@ def kernel_builder_mirror_errors(header, blocks):
     need("upload-artifact" in collect, "the mirror's collect job does not hand its tree on")
     need("          path: .kernel-builder/collected.tar\n" in collect and "--collected-tar" in record,
          "the mirror hands its tree on as files, whose epoch colons an artifact path refuses")
-    need("download-artifact" in record and "path: ${{ runner.temp }}/kernel-builder-collected" in record,
+    need("scripts/ci/release/download_workflow_artifact.py" in record
+         and '--path "${RUNNER_TEMP:?}/kernel-builder-collected"' in record,
          "the mirror's record job does not receive the collected tree outside its checkout")
     parts = [text for _, text in steps(record)]
     store = next((b for b in parts if "kernel_builder_mirror.py record" in b), "")
@@ -492,7 +493,7 @@ def check(text, ci_text):
     for job, block, digest in (("build-darwin", darwin, "shasum -a 256"),
                                *((job, blocks.get(job, ""), "sha256sum") for job, _ in LINUX_BUILDS)):
         verify = dict(steps(block)).get("Verify the received runtime is the packed runtime", "")
-        need("          name: cw-release-runtime-${{ github.run_id }}\n          path: .local-runtime\n" in block
+        need('python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-runtime-${GITHUB_RUN_ID:?}" --path .local-runtime\n' in block
              and "          DOCUMENT_SHA256: ${{ needs.pack-runtime.outputs.document_sha256 }}\n" in verify
              and f'[ "$({digest} .local-runtime/local-runtime.json | cut -c1-64)" = "$DOCUMENT_SHA256" ]' in verify
              and 'echo "CW_RELEASE_LOCAL_RUNTIME_DIR=$PWD/.local-runtime" >> "$GITHUB_ENV"' in verify,
@@ -561,7 +562,7 @@ def check(text, ci_text):
              if not name.startswith("noel/actions-checkout@")
              or "path: .release-source" in step),
          "helper signing acts without an unsigned helper to sign")
-    need("name: cw-release-vz-runner-unsigned-${{ github.run_id }}" in helper_signing
+    need('--name "cw-release-vz-runner-unsigned-${GITHUB_RUN_ID:?}"' in helper_signing
          and "UNSIGNED_SHA256: ${{ needs.build-helper-darwin.outputs.unsigned_sha256 }}" in helper_signing
          and '[ "$(sha256sum vz-runner-unsigned/codewire-vz-runner | cut -c1-64)" = "$UNSIGNED_SHA256" ]'
          in helper_signing, "helper signing does not bind the received helper to the built helper")
@@ -573,7 +574,7 @@ def check(text, ci_text):
     need("swift " not in helper_signing, "the helper signing job compiles")
     mac_receive = dict(steps(pack)).get("Receive the signed VZ helper", "")
     need("        if: needs.sign-helper.outputs.signed_sha256 != ''\n" in mac_receive
-         and "name: cw-release-vz-runner-signed-${{ github.run_id }}" in mac_receive
+         and '--name "cw-release-vz-runner-signed-${GITHUB_RUN_ID:?}"' in mac_receive
          and "cw-release-vz-runner-unsigned" not in pack and "cw-release-vz-runner" not in darwin,
          "the macOS build may pack a helper other than the signed one")
     need("          SIGNED_HELPER_SHA256: ${{ needs.sign-helper.outputs.signed_sha256 }}\n" in mac_runtime
@@ -613,7 +614,7 @@ def check(text, ci_text):
              f"the {job} signing job's Apple keys are not trapped, read, used and shredded in that order")
         need('find "$macos_work" -type f -exec shred -u {} +' in signing,
              f"the {job} signing job's Apple keys are not shredded")
-    need("name: cw-release-darwin-${{ github.run_id }}" in macos_signing
+    need('--name "cw-release-darwin-${GITHUB_RUN_ID:?}"' in macos_signing
          and "UNSIGNED_SUMS_SHA256: ${{ needs.build-darwin.outputs.darwin_sums_sha256 }}" in macos_signing
          and '[ "$(sha256sum dist-darwin/SHA256SUMS | cut -c1-64)" = "$UNSIGNED_SUMS_SHA256" ]' in macos_signing,
          "macOS signing does not bind the received pair to the built pair")
@@ -638,21 +639,21 @@ def check(text, ci_text):
     need("          MUSL_SHA256: ${{ needs.build-linux-musl.outputs.cw_sha256 }}\n" in linux_received
          and "          GNU_SHA256: ${{ needs.build-linux-gnu.outputs.cw_sha256 }}\n" in linux_received
          and '[ "$(sha256sum "dist-linux/$asset" | cut -c1-64)" = "${pair#*=}" ]' in linux_received
-         and all(f"name: cw-release-{target}-${{{{ github.run_id }}}}" in build for _, target in LINUX_BUILDS),
+         and all(f'--name "cw-release-{target}-${{GITHUB_RUN_ID:?}}"' in build for _, target in LINUX_BUILDS),
          "packaging does not bind each received Linux cw to the cw its job built")
     win_received = dict(steps(build)).get("Verify the received Windows cw.exe is the built cw.exe", "")
     win_packaged = dict(steps(build)).get("Package Windows archive and WinGet/Scoop manifests", "")
     need("          WIN_EXE_SHA256: ${{ needs.build-windows.outputs.cw_exe_sha256 }}\n" in win_received
          and '[ "$(sha256sum "dist-windows-exe/$asset" | cut -c1-64)" = "$WIN_EXE_SHA256" ]' in win_received
-         and f"name: cw-release-{win_target}-${{{{ github.run_id }}}}" in build,
+         and f'--name "cw-release-{win_target}-${{GITHUB_RUN_ID:?}}"' in build,
          "packaging does not bind the received Windows cw.exe to build-windows")
     need("../scripts/ci/release/package-cw-windows.sh" in win_packaged
          and "windows_delivery_sha256" in build
          and "name: cw-release-windows-delivery-${{ github.run_id }}" in build
          and "name: cw-release-windows-manifests-${{ github.run_id }}" in build,
          "packaging does not package and hand over the Windows archive and WinGet/Scoop manifests")
-    need("name: cw-release-darwin-signed-${{ github.run_id }}" in build
-         and "name: cw-release-darwin-${{ github.run_id }}" not in build
+    need('--name "cw-release-darwin-signed-${GITHUB_RUN_ID:?}"' in build
+         and '--name "cw-release-darwin-${GITHUB_RUN_ID:?}"' not in build
          and "DARWIN_SUMS_SHA256: ${{ needs.sign-darwin.outputs.darwin_sums_sha256 }}" in build,
          "build does not package exactly the signed macOS pair")
     for capability in CAPABILITIES + MACOS_SIGNING:
@@ -883,10 +884,13 @@ def check(text, ci_text):
          "mirror publication is not the final command")
     need(not re.search(r"ghp_|github_pat_|ssh-key|SSH_PRIVATE_KEY|secrets\.(GH|GITHUB)_", text),
          "a PAT or SSH deploy key appears")
-    for action in ("actions-upload-artifact@", "actions-download-artifact@"):
-        refs = set(re.findall(r"(?<![\w./-])noel/" + action + r"[0-9a-f]{40}", text))
-        need(len(refs) == 1 and refs <= set(re.findall(r"(?<![\w./-])noel/" + action + r"[0-9a-f]{40}",
-                                                       ci_text)), f"{action} is not the pinned mirrored action")
+    upload_refs = set(re.findall(r"(?<![\w./-])noel/actions-upload-artifact@[0-9a-f]{40}", text))
+    need(len(upload_refs) == 1 and upload_refs <= set(re.findall(
+        r"(?<![\w./-])noel/actions-upload-artifact@[0-9a-f]{40}", ci_text)),
+        "actions-upload-artifact@ is not the pinned mirrored action")
+    need("actions-download-artifact@" not in text
+         and "scripts/ci/release/download_workflow_artifact.py" in text,
+         "cli-release.yaml must download workflow artifacts through scripts/ci/release/download_workflow_artifact.py")
     errors.extend(run_cancel_errors(text, "cli-release.yaml"))
     return errors
 
@@ -912,7 +916,7 @@ MUTATIONS = {
         "      - name: Store them by digest and write the lock\n        run: |\n"
         "          scripts/ci/release/collect-kernel-builder-packages.sh \"$RUNNER_TEMP/c\"\n", 1),
     "mirror record receives the tree inside its checkout": lambda t: t.replace(
-        "          path: ${{ runner.temp }}/kernel-builder-collected\n", "          path: .kernel-builder/collected\n", 1),
+        '--path "${RUNNER_TEMP:?}/kernel-builder-collected"', "--path .kernel-builder/collected", 1),
     "mirror collect hands on its folder, not one archive": lambda t: t.replace(
         "          path: .kernel-builder/collected.tar\n", "          path: .kernel-builder/collected\n", 1),
     "mirror record does not wait for collect": lambda t: t.replace(
@@ -1073,8 +1077,8 @@ MUTATIONS = {
         "    needs: [release-selection, pack-runtime, sign-darwin, build-linux-musl, build-linux-gnu, build-windows]",
         "    needs: [release-selection, pack-runtime, build-darwin, build-linux-musl, build-linux-gnu, build-windows]", 1),
     "build from the unsigned pair": lambda t: t.replace(
-        "          name: cw-release-darwin-signed-${{ github.run_id }}\n          path: .release-source/dist-darwin\n",
-        "          name: cw-release-darwin-${{ github.run_id }}\n          path: .release-source/dist-darwin\n", 1),
+        '--name "cw-release-darwin-signed-${GITHUB_RUN_ID:?}" --path .release-source/dist-darwin',
+        '--name "cw-release-darwin-${GITHUB_RUN_ID:?}" --path .release-source/dist-darwin', 1),
     "build binds the unsigned digest": lambda t: t.replace(
         "DARWIN_SUMS_SHA256: ${{ needs.sign-darwin.outputs.darwin_sums_sha256 }}",
         "DARWIN_SUMS_SHA256: ${{ needs.build-darwin.outputs.darwin_sums_sha256 }}", 1),
@@ -1145,8 +1149,12 @@ MUTATIONS = {
         "    needs: [release-selection, build-runtime-linux, build-helper-darwin, sign-helper]\n",
         "    needs: [release-selection, build-runtime-linux, build-helper-darwin]\n", 1),
     "macOS build packs the unsigned helper": lambda t: t.replace(
-        "          name: cw-release-vz-runner-signed-${{ github.run_id }}\n          path: .vz-runner-signed\n",
-        "          name: cw-release-vz-runner-unsigned-${{ github.run_id }}\n          path: .vz-runner-signed\n", 1),
+        '--name "cw-release-vz-runner-signed-${GITHUB_RUN_ID:?}" --path .vz-runner-signed',
+        '--name "cw-release-vz-runner-unsigned-${GITHUB_RUN_ID:?}" --path .vz-runner-signed', 1),
+    "unretried actions-download-artifact in release": lambda t: t.replace(
+        'run: python3 -I scripts/ci/release/download_workflow_artifact.py --name "cw-release-delivery-${GITHUB_RUN_ID:?}" --path .release-source/dist/cw-release',
+        'uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59\n'
+        '        with:\n          name: cw-release-delivery-${{ github.run_id }}\n          path: .release-source/dist/cw-release', 1),
     "unbound signed helper": lambda t: t.replace(
         '[ "$(shasum -a 256 ../.vz-runner-signed/codewire-vz-runner | cut -c1-64)" = "$SIGNED_HELPER_SHA256" ]',
         "true", 1),

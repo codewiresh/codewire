@@ -2966,6 +2966,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/release/local-runtime-sources.json|scripts/ci/release/build-runtime-kernel.sh|\
       scripts/ci/release/build-local-runtime.sh|\
       scripts/ci/release/fetch-pinned.sh|scripts/ci/tests/test-fetch-pinned.sh|\
+      scripts/ci/release/download_workflow_artifact.py|scripts/ci/tests/test-download-workflow-artifact.py|\
       scripts/ci/release/build-runtime-guest-root.sh|scripts/ci/release/runtime-container.sh|\
       scripts/ci/release/build-runtime-cw.sh|\
       scripts/ci/release/build-runtime-cloud-hypervisor.sh|scripts/ci/release/build-runtime-igvm.sh|\

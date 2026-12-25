@@ -2144,6 +2144,7 @@ run_release() {
   scripts/ci/tests/test-resolve-published-support-pair.sh
   scripts/ci/tests/test-run-skopeo-container.sh
   scripts/ci/tests/test-fetch-pinned.sh
+  python3 -B scripts/ci/tests/test-download-workflow-artifact.py
   scripts/ci/tests/test-support-images-workflow.sh
   scripts/ci/tests/test-run-workspace-contract-on-image.sh
   scripts/ci/tests/test-propose-workspace-image-pin.sh
