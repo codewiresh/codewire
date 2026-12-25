@@ -30,17 +30,30 @@ git -C "$repo" -c commit.gpgsign=false commit -q -m feature
 feature_sha="$(git -C "$repo" rev-parse HEAD)"
 git -C "$repo" checkout -q main
 
-# Stub workspace-image-pin.py and verify-release-support-pair.sh.
+# Stub workspace-image-pin.py, check-runtime-image-pins.py, and verify-release-support-pair.sh.
 pin_ok="$tmp/pin-ok.py"
 pin_fail="$tmp/pin-fail.py"
+runtime_pins_ok="$tmp/runtime-pins-ok.py"
+runtime_pins_stale="$tmp/runtime-pins-stale.py"
 pair_ok="$tmp/pair-ok.sh"
 pair_fail="$tmp/pair-fail.sh"
 pair_called="$tmp/pair-called"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' >"$pin_ok"
 printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' >"$pin_fail"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' >"$runtime_pins_ok"
+cat >"$runtime_pins_stale" <<'PY'
+#!/usr/bin/env python3
+import sys
+if "--allow-stale" in sys.argv:
+    print("runtime-pins: WARN: stale runtime pin bypassed", file=sys.stderr)
+    sys.exit(0)
+print("runtime-pins: FAIL: stale runtime pin (runtime-pin-stale)", file=sys.stderr)
+sys.exit(1)
+PY
 printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 0\n' "$pair_called" >"$pair_ok"
 printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 1\n' "$pair_called" >"$pair_fail"
-chmod 0755 "$pin_ok" "$pin_fail" "$pair_ok" "$pair_fail"
+chmod 0755 "$pin_ok" "$pin_fail" "$runtime_pins_ok" "$runtime_pins_stale" "$pair_ok" "$pair_fail"
+export CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_ok"
 
 infra="$tmp/infra"
 mkdir -p "$infra/scripts/sql"
@@ -437,4 +450,31 @@ if [[ "$out" != *'dev-rollout-soak-invalid'* ]]; then
   fail_test "missing soak summary failed without 'dev-rollout-soak-invalid': $out"
 fi
 
-echo 'test-check-release-readiness: OK (43 cases)'
+# 44-46. Stale cw-metal-worker / pod-runtime image pin gate (#8109).
+if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+   CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --dry-run-precheck 2>&1)"; then
+  fail_test "accepted stale runtime pins in dry-run precheck: $out"
+fi
+if [[ "$out" != *'runtime-pin-stale'* ]]; then
+  fail_test "stale runtime pin failed without 'runtime-pin-stale': $out"
+fi
+
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --dry-run-precheck --allow-stale-runtime-pins >/dev/null 2>&1 \
+  || fail_test 'expected --allow-stale-runtime-pins to allow stale runtime pins in dry-run precheck'
+
+if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+   CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra 2>&1)"; then
+  fail_test "accepted stale runtime pins in full mode: $out"
+fi
+if [[ "$out" != *'runtime-pin-stale'* ]]; then
+  fail_test "stale runtime pin in full mode failed without 'runtime-pin-stale': $out"
+fi
+
+echo 'test-check-release-readiness: OK (46 cases)'

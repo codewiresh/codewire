@@ -837,6 +837,18 @@ pub trait VmmBackend: Send + Sync {
     fn scheduler_hints(&self) -> (Vec<WarmPoolSlotHint>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+    /// Whether this backend's staged guest `cw` binary supports async
+    /// `WorkspaceAccess` fetch after inline vsock binding (#8721).
+    /// Fails closed to `false` by default so orchestration never sends
+    /// `SignedInlineBinding` to a backend that has not proven support.
+    async fn supports_inline_async_access(&self) -> bool {
+        false
+    }
+    /// Synchronous snapshot of [`Self::supports_inline_async_access`] once
+    /// probed; returns `false` if not yet probed or unsupported.
+    fn cached_inline_async_access(&self) -> bool {
+        false
+    }
     /// Total host memory (in MiB, including per-VM VMM overhead) currently
     /// reserved by resident or booting warm-pool standby VMs.
     fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
@@ -1191,6 +1203,7 @@ pub struct InProcessVmmBackend {
     fail_resize: AtomicBool,
     online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
+    inline_async_access: AtomicBool,
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     in_flight_warm_standby: Mutex<Option<WarmPoolSlotHint>>,
     in_flight_warm_done: tokio::sync::Notify,
@@ -1210,6 +1223,7 @@ impl InProcessVmmBackend {
             fail_resize: AtomicBool::new(false),
             online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
+            inline_async_access: AtomicBool::new(false),
             warm_pool_hints: Mutex::new(Vec::new()),
             in_flight_warm_standby: Mutex::new(None),
             in_flight_warm_done: tokio::sync::Notify::new(),
@@ -1276,6 +1290,12 @@ impl InProcessVmmBackend {
     /// `GET /v1/capacity` for deterministic confidential placement tests.
     pub fn set_sev_snp_capable(&self, capable: bool) {
         self.sev_snp_capable.store(capable, Ordering::Release);
+    }
+
+    /// Configure synthetic `inline_async_access` capability reported by
+    /// `GET /v1/capacity` for deterministic skew-guard tests.
+    pub fn set_inline_async_access(&self, capable: bool) {
+        self.inline_async_access.store(capable, Ordering::Release);
     }
 
     /// Configure synthetic warm-pool and cached-OCI hints reported by
@@ -1656,6 +1676,14 @@ impl VmmBackend for InProcessVmmBackend {
             }
         }
         tokio::time::timeout(timeout, notified).await.is_ok()
+    }
+
+    async fn supports_inline_async_access(&self) -> bool {
+        self.inline_async_access.load(Ordering::Acquire)
+    }
+
+    fn cached_inline_async_access(&self) -> bool {
+        self.inline_async_access.load(Ordering::Acquire)
     }
 }
 

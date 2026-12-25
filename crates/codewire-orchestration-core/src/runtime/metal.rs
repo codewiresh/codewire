@@ -878,8 +878,12 @@ impl RuntimeClaims for MetalDriver {
             Some(idx) => self.create_vm_on_endpoint(idx, &req).await?,
             None => self.create_vm_with_failover(&req).await?,
         };
-        let (idx, record) = match attempt {
-            scheduler::CreateVmAttemptOutcome::Created { idx, record } => (idx, *record),
+        let (idx, record, inline_binding_skipped_for_capability) = match attempt {
+            scheduler::CreateVmAttemptOutcome::Created {
+                idx,
+                record,
+                inline_binding_skipped_for_capability,
+            } => (idx, *record, inline_binding_skipped_for_capability),
             scheduler::CreateVmAttemptOutcome::Conflict => {
                 if let Some((_, existing)) = self.find_vm(&vm_id).await? {
                     return Ok(ClaimCreated {
@@ -906,7 +910,9 @@ impl RuntimeClaims for MetalDriver {
         };
 
         if req.inline_binding.is_some() && !record.inline_bound {
-            let reason = if self.config.epoch_authority.is_none() {
+            let reason = if inline_binding_skipped_for_capability {
+                "worker_lacks_inline_async_access"
+            } else if self.config.epoch_authority.is_none() {
                 "ephemeral_epoch_authority"
             } else {
                 "worker_returned_false"

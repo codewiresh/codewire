@@ -242,12 +242,30 @@ impl MetalDriver {
             req.image_ref.as_deref(),
         );
         self.record_vm_endpoint(&req.vm_id, idx);
+        let (effective_req, inline_binding_skipped_for_capability) = if req.inline_binding.is_some()
+            && !self
+                .scheduler
+                .node_supports_inline_async_access(&self.client, &self.config, idx)
+                .await
+        {
+            tracing::warn!(
+                vm_id = %req.vm_id,
+                environment_id = %req.environment_id,
+                node = %ep.node_name,
+                "metal worker does not advertise inline_async_access; stripping SignedInlineBinding to fall back to BindWorkspace"
+            );
+            let mut stripped = req.clone();
+            stripped.inline_binding = None;
+            (std::borrow::Cow::Owned(stripped), true)
+        } else {
+            (std::borrow::Cow::Borrowed(req), false)
+        };
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
         let resp = match self
             .client
             .post(&url)
             .bearer_auth(&self.config.auth_token)
-            .json(req)
+            .json(effective_req.as_ref())
             .send()
             .await
         {
@@ -282,6 +300,7 @@ impl MetalDriver {
         Ok(CreateVmAttemptOutcome::Created {
             idx,
             record: Box::new(record),
+            inline_binding_skipped_for_capability,
         })
     }
 

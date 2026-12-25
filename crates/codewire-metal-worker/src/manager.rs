@@ -2497,6 +2497,17 @@ impl MetalVmManager {
     }
 
     pub fn capacity(&self) -> NodeCapacity {
+        self.capacity_with_inline_async_access(self.vmm.cached_inline_async_access())
+    }
+
+    /// Snapshot node capacity after ensuring the backend's guest capability
+    /// probe (`inline_async_access`) has completed.
+    pub async fn capacity_async(&self) -> NodeCapacity {
+        let inline_async_access = self.vmm.supports_inline_async_access().await;
+        self.capacity_with_inline_async_access(inline_async_access)
+    }
+
+    fn capacity_with_inline_async_access(&self, inline_async_access: bool) -> NodeCapacity {
         let (warm_pool, cached_oci_images) = self.vmm.scheduler_hints();
         let active_memory_mib = self.used_memory_mib.load(Ordering::Acquire);
         let warm_pool_memory_mib = self
@@ -2537,6 +2548,7 @@ impl MetalVmManager {
             pagemap_verified: self.pagemap_verified,
             uffd_available: self.uffd_available,
             sev_snp_capable: self.sev_snp_capable,
+            inline_async_access,
             shared_memory_disabled: true,
             custom_kernel_modules: false,
             warm_pool,

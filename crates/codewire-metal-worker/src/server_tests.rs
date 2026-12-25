@@ -681,3 +681,80 @@ async fn tunnel_daemon_auto_wakes_paused_vm_and_rejects_stopped_vm() {
         .unwrap();
     assert_eq!(stopped_resp.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn capacity_advertises_inline_async_access_and_legacy_json_defaults_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-cap-test".into(),
+                state_root: dir.path().to_path_buf(),
+                kernel_path: std::path::PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 8,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: crate::uid_pool::DEFAULT_UID_BASE,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap(),
+    );
+    let router = build_router(ServerState {
+        manager,
+        auth_token: Arc::new("cap-token".into()),
+    });
+
+    // 1. Default backend fails closed: `inline_async_access` is false.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/capacity")
+                .header(header::AUTHORIZATION, "Bearer cap-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let cap_default: crate::types::NodeCapacity = serde_json::from_slice(&body).unwrap();
+    assert!(!cap_default.inline_async_access);
+
+    // 2. Enabling backend capability advertises `inline_async_access: true`.
+    vmm.set_inline_async_access(true);
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/capacity")
+                .header(header::AUTHORIZATION, "Bearer cap-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let cap_enabled: crate::types::NodeCapacity = serde_json::from_slice(&body).unwrap();
+    assert!(cap_enabled.inline_async_access);
+
+    // 3. Legacy worker JSON omitting `inline_async_access` deserializes as false.
+    let mut legacy_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    legacy_json
+        .as_object_mut()
+        .expect("capacity JSON object")
+        .remove("inline_async_access");
+    let cap_legacy: crate::types::NodeCapacity = serde_json::from_value(legacy_json).unwrap();
+    assert!(!cap_legacy.inline_async_access);
+}

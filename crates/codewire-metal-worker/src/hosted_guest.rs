@@ -3094,6 +3094,16 @@ impl HostedGuestVmmBackend {
 
 #[async_trait]
 impl VmmBackend for HostedGuestVmmBackend {
+    async fn supports_inline_async_access(&self) -> bool {
+        self.supports_inline_binding_async_access().await
+    }
+
+    fn cached_inline_async_access(&self) -> bool {
+        self.guest_capabilities
+            .get()
+            .is_some_and(|caps| caps.inline_bind_async_access)
+    }
+
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         self.launch_with_claim_uid(spec, None)
             .await

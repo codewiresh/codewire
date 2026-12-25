@@ -1,6 +1,7 @@
 //! Capacity- and warm-pool-aware multi-node scheduler with automatic
 //! `503`/unreachable failover for [`super::MetalDriver`] (#8109).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -165,6 +166,25 @@ impl MetalScheduler {
             })
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Return whether worker node `idx` explicitly advertises
+    /// `inline_async_access == true` in its latest `GET /v1/capacity`
+    /// snapshot. Refreshes capacity if stale, and fails closed to `false` when
+    /// the worker omits the field, advertises `false`, or is unreachable.
+    pub(super) async fn node_supports_inline_async_access(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+        idx: usize,
+    ) -> bool {
+        self.refresh_if_stale(client, config, false).await;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .nodes
+            .get(idx)
+            .and_then(|snapshot| snapshot.capacity.as_ref())
+            .is_some_and(|cap| cap.inline_async_access)
     }
 
     async fn refresh_if_stale(
@@ -494,7 +514,11 @@ fn image_refs_match(a: &str, b: &str) -> bool {
 }
 
 pub(super) enum CreateVmAttemptOutcome {
-    Created { idx: usize, record: Box<VmRecord> },
+    Created {
+        idx: usize,
+        record: Box<VmRecord>,
+        inline_binding_skipped_for_capability: bool,
+    },
     Conflict,
 }
 
@@ -544,12 +568,33 @@ impl MetalDriver {
             // hit the owning worker on attempt #1 instead of scanning.
             self.record_vm_endpoint(&req.vm_id, idx);
 
+            let (effective_req, inline_binding_skipped_for_capability) = if req
+                .inline_binding
+                .is_some()
+                && !self
+                    .scheduler
+                    .node_supports_inline_async_access(&self.client, &self.config, idx)
+                    .await
+            {
+                tracing::warn!(
+                    vm_id = %req.vm_id,
+                    environment_id = %req.environment_id,
+                    node = %ep.node_name,
+                    "metal worker does not advertise inline_async_access; stripping SignedInlineBinding to fall back to BindWorkspace"
+                );
+                let mut stripped = req.clone();
+                stripped.inline_binding = None;
+                (Cow::Owned(stripped), true)
+            } else {
+                (Cow::Borrowed(req), false)
+            };
+
             let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
             let raw_response = match self
                 .client
                 .post(&url)
                 .bearer_auth(&self.config.auth_token)
-                .json(req)
+                .json(effective_req.as_ref())
                 .send()
                 .await
             {
@@ -624,6 +669,7 @@ impl MetalDriver {
             return Ok(CreateVmAttemptOutcome::Created {
                 idx,
                 record: Box::new(record),
+                inline_binding_skipped_for_capability,
             });
         }
 

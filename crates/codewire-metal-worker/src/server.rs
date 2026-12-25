@@ -296,7 +296,7 @@ async fn capacity(
     headers: HeaderMap,
 ) -> Result<Json<NodeCapacity>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    Ok(Json(state.manager.capacity()))
+    Ok(Json(state.manager.capacity_async().await))
 }
 
 async fn list_telemetry(

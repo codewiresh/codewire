@@ -5,6 +5,9 @@
 # Checks (fail-closed):
 #   1. Candidate is a 40-char SHA on main.
 #   2. Workspace image pin is fresh and multi-platform (workspace-image-pin.py --release).
+#   2b. cw-metal-worker and pod-runtime image pins are fresh relative to their
+#       source inputs on main (check-runtime-image-pins.py; bypassable only via
+#       --allow-stale-runtime-pins).
 #   3. (Full mode, skipped under --dry-run-precheck):
 #      - Published support pair (base + workspace, amd64 + arm64) exists
 #        (verify-release-support-pair.sh; requires ghcr.io:443 egress, unavailable
@@ -55,6 +58,8 @@ Options:
                        Allow recent non-ok Production/Dev canary checks when shipping the fix
   --allow-recent-dev-canary-failure
                        Allow recent non-ok Dev canary checks while enforcing Production health
+  --allow-stale-runtime-pins
+                       Warn instead of failing when cw-metal-worker or pod-runtime pins lag source inputs
   --dev-soak-summary PATH
                        Require a passing ComputeSDK-parity Dev rollout-soak summary JSON
   --run-dev-soak       Run live ComputeSDK-parity Dev soak + concurrent burst gate via with-dev-smoke-auth.sh
@@ -85,6 +90,7 @@ prom_url="${CHECK_RELEASE_PROMETHEUS_URL:-}"
 skip_canary_health=false
 allow_recent_canary_failure=false
 allow_recent_dev_canary_failure=false
+allow_stale_runtime_pins=false
 dev_soak_summary=''
 run_dev_soak=false
 dev_soak_duration='30'
@@ -135,6 +141,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-recent-dev-canary-failure)
       allow_recent_dev_canary_failure=true
+      shift
+      ;;
+    --allow-stale-runtime-pins)
+      allow_stale_runtime_pins=true
       shift
       ;;
     --dev-soak-summary)
@@ -200,6 +210,21 @@ workspace_pin_tool="${CHECK_RELEASE_WORKSPACE_PIN_TOOL:-$ROOT/scripts/ci/images/
 python3 "$workspace_pin_tool" --root "$ROOT" check --commit "$commit" --release \
   || fail "workspace image pin is stale or single-arch at $commit; land the proposed workspace pin first"
 ok "workspace image pin fresh and multi-platform at ${commit:0:12}"
+
+# 2b. Fresh cw-metal-worker and pod-runtime image pins.
+runtime_pins_tool="${CHECK_RELEASE_RUNTIME_PINS_TOOL:-$ROOT/scripts/ci/release/check-runtime-image-pins.py}"
+runtime_pins_args=(--root "$ROOT" --commit "$commit")
+if [[ "$allow_stale_runtime_pins" = true ]]; then
+  runtime_pins_args+=(--allow-stale)
+fi
+if ! python3 "$runtime_pins_tool" "${runtime_pins_args[@]}"; then
+  fail "cw-metal-worker or pod-runtime image pin is stale at $commit (runtime-pin-stale); land the pending pin PRs or pass --allow-stale-runtime-pins"
+fi
+if [[ "$allow_stale_runtime_pins" = true ]]; then
+  ok "runtime image pins checked at ${commit:0:12} (--allow-stale-runtime-pins enabled)"
+else
+  ok "cw-metal-worker and pod-runtime image pins fresh at ${commit:0:12}"
+fi
 
 # --dry-run-precheck runs on untrusted-light runners without ghcr.io egress,
 # so stop here before registry and Forgejo API checks.

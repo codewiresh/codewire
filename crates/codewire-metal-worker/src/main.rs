@@ -699,13 +699,14 @@ async fn async_main() -> anyhow::Result<()> {
             }
         });
     }
-    let capacity = manager.capacity();
+    let capacity = manager.capacity_async().await;
     tracing::info!(
         node = %capacity.node_name,
         max_vms = capacity.max_vms,
         total_memory_mib = capacity.total_memory_mib,
         used_memory_mib = capacity.used_memory_mib,
         pagemap_verified = capacity.pagemap_verified,
+        inline_async_access = capacity.inline_async_access,
         shared_memory_disabled = capacity.shared_memory_disabled,
         listen_addr = %listen_addr,
         metrics_addr = %metrics_addr,

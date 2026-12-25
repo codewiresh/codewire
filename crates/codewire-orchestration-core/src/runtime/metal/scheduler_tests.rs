@@ -620,7 +620,7 @@ async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallba
         .await
         .expect("confidential create must place on SEV-SNP node");
     match outcome {
-        scheduler::CreateVmAttemptOutcome::Created { idx, record } => {
+        scheduler::CreateVmAttemptOutcome::Created { idx, record, .. } => {
             assert_eq!(idx, 1, "must place on SEV-SNP node index 1");
             assert_eq!(record.node_name, "metal-snp-only");
             assert!(record.confidential);
@@ -830,4 +830,242 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
         .await
         .expect("probe 4c/8G");
     assert_eq!(probe_4c.node_name, "metal-node-b");
+}
+
+fn sample_inline_binding_spec(env_id: &str) -> crate::sandbox::InlineBindingSpec {
+    crate::sandbox::InlineBindingSpec {
+        pod_uid: format!("uid-{env_id}"),
+        daemon_credential: "test-daemon-cred".to_owned(),
+        projection_selection_sha256: "0".repeat(64),
+        managed_credential_clients: String::new(),
+        working_directory: "/workspace".to_owned(),
+        server_url: "https://api.example.invalid".to_owned(),
+        interception: false,
+        has_defaults: false,
+        defaults_environment: BTreeMap::new(),
+        git_email: None,
+        git_name: None,
+    }
+}
+
+async fn spawn_inline_cap_mock_worker(
+    node_name: &str,
+    capacity_json: serde_json::Value,
+    return_503: bool,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<bool>>>,
+    oneshot::Sender<()>,
+) {
+    use axum::{
+        Json, Router,
+        body::to_bytes,
+        extract::Request,
+        http::{Method, StatusCode},
+        response::IntoResponse,
+    };
+    use codewire_metal_worker::types::VmPhase;
+
+    let seen_inline = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let seen_clone = Arc::clone(&seen_inline);
+    let node_name_owned = node_name.to_owned();
+    let cap_clone = capacity_json;
+
+    let app = Router::new().fallback(move |req: Request| {
+        let cap = cap_clone.clone();
+        let seen = Arc::clone(&seen_clone);
+        let node = node_name_owned.clone();
+        async move {
+            match (req.method(), req.uri().path()) {
+                (&Method::GET, "/v1/capacity") => (StatusCode::OK, Json(cap)).into_response(),
+                (&Method::POST, "/v1/vms") => {
+                    let body = to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .expect("read mock create body");
+                    let req: CreateVmRequest =
+                        serde_json::from_slice(&body).expect("decode mock CreateVmRequest");
+                    let had_inline = req.inline_binding.is_some();
+                    seen.lock().unwrap().push(had_inline);
+                    if return_503 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response();
+                    }
+                    let record = VmRecord {
+                        vm_id: req.vm_id,
+                        environment_id: req.environment_id,
+                        organization_id: req.organization_id,
+                        claim_uid: req.claim_uid,
+                        incarnation_uid: None,
+                        operation_generation: req.operation_generation,
+                        node_name: node,
+                        phase: VmPhase::Running,
+                        resources: req.resources,
+                        burst_vcpus: None,
+                        uid: 200_000,
+                        gid: 200_000,
+                        cgroup_path: "/sys/fs/cgroup/test".to_owned(),
+                        netns_name: "cw-test".to_owned(),
+                        guest_ip: "10.200.0.2".to_owned(),
+                        virtual_ip: req
+                            .virtual_ip
+                            .unwrap_or(std::net::Ipv4Addr::new(10, 200, 0, 2)),
+                        worker_ip: None,
+                        tenant_vni: req.tenant_vni.unwrap_or(1),
+                        migration_epoch: req.migration_epoch.unwrap_or(1),
+                        daemon_addr: "10.200.0.2:7781".to_owned(),
+                        ssh_addr: "10.200.0.2:22".to_owned(),
+                        shared_memory_disabled: true,
+                        pagemap_verified: true,
+                        image_digest: req.image_digest,
+                        image_ref: req.image_ref,
+                        created_at: time::OffsetDateTime::UNIX_EPOCH,
+                        stopped_at: None,
+                        inline_bound: had_inline,
+                        host_public_key_openssh: None,
+                        defaults_generation: None,
+                        daemon_ready: had_inline,
+                        restore_generation: None,
+                        confidential: false,
+                        desired_resources: None,
+                    };
+                    (StatusCode::CREATED, Json(record)).into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let addr = listener.local_addr().expect("mock worker addr");
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (format!("http://{addr}"), seen_inline, tx)
+}
+
+fn mock_capacity_json(node_name: &str, inline_async_access: Option<bool>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("node_name".into(), serde_json::json!(node_name));
+    map.insert("total_vcpus".into(), serde_json::json!(16));
+    map.insert("used_vcpus".into(), serde_json::json!(0));
+    map.insert("total_memory_mib".into(), serde_json::json!(16_384));
+    map.insert("used_memory_mib".into(), serde_json::json!(512));
+    map.insert("max_vms".into(), serde_json::json!(16));
+    map.insert("active_vms".into(), serde_json::json!(0));
+    map.insert("pagemap_verified".into(), serde_json::json!(true));
+    map.insert("shared_memory_disabled".into(), serde_json::json!(true));
+    map.insert("custom_kernel_modules".into(), serde_json::json!(false));
+    if let Some(flag) = inline_async_access {
+        map.insert("inline_async_access".into(), serde_json::json!(flag));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn build_single_node_driver(node_name: &str, base_url: String) -> MetalDriver {
+    MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: node_name.to_owned(),
+            base_url,
+        }],
+        auth_token: "tok".to_owned(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-sched").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct single-node MetalDriver")
+}
+
+#[tokio::test]
+async fn inline_binding_skipped_for_legacy_omitted_and_false_worker_capabilities() {
+    let placement = Placement::new("metal-v2");
+
+    // 1. Legacy worker omits `inline_async_access` entirely -> must strip SignedInlineBinding.
+    let (legacy_url, legacy_seen, _legacy_tx) = spawn_inline_cap_mock_worker(
+        "metal-legacy",
+        mock_capacity_json("metal-legacy", None),
+        false,
+    )
+    .await;
+    let legacy_driver = build_single_node_driver("metal-legacy", legacy_url);
+    let mut opts = claim_opts("env-legacy-cap", 2, 2_048, None);
+    opts.inline_binding = Some(sample_inline_binding_spec("env-legacy-cap"));
+    let created = legacy_driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim on legacy worker");
+    assert!(!created.inline_bound);
+    assert_eq!(*legacy_seen.lock().unwrap(), vec![false]);
+
+    // 2. Worker explicitly advertises `inline_async_access: false` -> must strip SignedInlineBinding.
+    let (false_url, false_seen, _false_tx) = spawn_inline_cap_mock_worker(
+        "metal-no-async",
+        mock_capacity_json("metal-no-async", Some(false)),
+        false,
+    )
+    .await;
+    let false_driver = build_single_node_driver("metal-no-async", false_url);
+    let mut opts = claim_opts("env-false-cap", 2, 2_048, None);
+    opts.inline_binding = Some(sample_inline_binding_spec("env-false-cap"));
+    let created = false_driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim on false-cap worker");
+    assert!(!created.inline_bound);
+    assert_eq!(*false_seen.lock().unwrap(), vec![false]);
+
+    // 3. Worker explicitly advertises `inline_async_access: true` -> sends SignedInlineBinding.
+    let (true_url, true_seen, _true_tx) = spawn_inline_cap_mock_worker(
+        "metal-capable",
+        mock_capacity_json("metal-capable", Some(true)),
+        false,
+    )
+    .await;
+    let true_driver = build_single_node_driver("metal-capable", true_url);
+    let mut opts = claim_opts("env-true-cap", 2, 2_048, None);
+    opts.inline_binding = Some(sample_inline_binding_spec("env-true-cap"));
+    let created = true_driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim on capable worker");
+    assert!(created.inline_bound);
+    assert_eq!(*true_seen.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn inline_binding_failover_re_evaluates_capability_per_candidate_node() {
+    let placement = Placement::new("metal-v2");
+    // Give node-a higher free RAM so the scheduler tries node-a first; node-a
+    // advertises `inline_async_access: false` and returns 503, failing over to
+    // node-b which advertises `inline_async_access: true`.
+    let mut cap_a = mock_capacity_json("metal-node-a", Some(false));
+    cap_a["total_memory_mib"] = serde_json::json!(65_536);
+    let (url_a, seen_a, _tx_a) = spawn_inline_cap_mock_worker("metal-node-a", cap_a, true).await;
+    let (url_b, seen_b, _tx_b) = spawn_inline_cap_mock_worker(
+        "metal-node-b",
+        mock_capacity_json("metal-node-b", Some(true)),
+        false,
+    )
+    .await;
+
+    let driver = build_two_node_driver("tok", "metal-node-a", url_a, "metal-node-b", url_b);
+    let mut opts = claim_opts("env-cap-failover", 2, 2_048, None);
+    opts.inline_binding = Some(sample_inline_binding_spec("env-cap-failover"));
+    let created = driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim should fail over to capable node-b");
+    assert!(created.inline_bound);
+    assert_eq!(*seen_a.lock().unwrap(), vec![false]);
+    assert_eq!(*seen_b.lock().unwrap(), vec![true]);
 }

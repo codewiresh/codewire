@@ -354,6 +354,12 @@ pub struct NodeCapacity {
     /// character devices and can host AMD SEV-SNP confidential VMs (#8399).
     #[serde(default)]
     pub sev_snp_capable: bool,
+    /// True when this worker's staged guest `cw` binary supports async
+    /// `WorkspaceAccess` fetch after inline vsock binding (#8721). Older
+    /// workers omit this field, so orchestration defaults it to `false` and
+    /// skips `SignedInlineBinding` during rolling upgrades or version skew.
+    #[serde(default)]
+    pub inline_async_access: bool,
     pub shared_memory_disabled: bool,
     pub custom_kernel_modules: bool,
     /// Ready pre-booted warm-pool standby counts on this node.
