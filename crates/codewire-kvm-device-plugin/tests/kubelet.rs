@@ -14,7 +14,8 @@ use codewire_kvm_device_plugin::v1beta1::{
     RegisterRequest,
 };
 use codewire_kvm_device_plugin::{
-    Config, DeviceTarget, Error, KUBELET_SOCKET, PLUGIN_SOCKET, SEV_SNP_PLUGIN_SOCKET, run,
+    Config, DeviceTarget, Error, KUBELET_SOCKET, PLUGIN_SOCKET, SEV_SNP_PLUGIN_SOCKET,
+    UFFD_PLUGIN_SOCKET, run,
 };
 use hyper_util::rt::TokioIo;
 use tokio::net::{UnixListener, UnixStream};
@@ -358,4 +359,61 @@ async fn sev_snp_requires_both_kvm_and_sev_character_devices_for_health() {
         next_list(&mut updates).await,
         listed("Unhealthy", &["sev-snp-0"])
     );
+}
+
+#[tokio::test]
+async fn registers_codewire_userfaultfd_and_hands_out_dev_userfaultfd_read_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registrations = start_kubelet(dir.path(), false);
+    let _plugin = start_plugin_target(
+        dir.path(),
+        DeviceTarget::Userfaultfd {
+            uffd_device: "/dev/null".to_owned(),
+        },
+        2,
+    );
+
+    let registration = bounded("a registration", registrations.recv())
+        .await
+        .unwrap();
+    assert_eq!(registration.version, "v1beta1");
+    assert_eq!(registration.endpoint, "codewire-uffd.sock");
+    assert_eq!(registration.resource_name, "codewire.sh/userfaultfd");
+    let options = registration.options.unwrap();
+    assert!(!options.pre_start_required);
+    assert!(!options.get_preferred_allocation_available);
+
+    let mut client = plugin_client_at(dir.path(), UFFD_PLUGIN_SOCKET).await;
+    let mut updates = bounded("ListAndWatch", client.list_and_watch(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_list(&mut updates).await,
+        listed("Healthy", &["userfaultfd-0", "userfaultfd-1"])
+    );
+
+    let response = bounded("Allocate", client.allocate(allocation(&["userfaultfd-0"])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.container_responses.len(), 1);
+    let container = &response.container_responses[0];
+    assert_eq!(
+        container.devices,
+        vec![DeviceSpec {
+            container_path: "/dev/userfaultfd".to_owned(),
+            host_path: "/dev/null".to_owned(),
+            permissions: "rw".to_owned(),
+        }]
+    );
+    assert!(container.mounts.is_empty());
+    assert!(container.envs.is_empty());
+    assert!(container.annotations.is_empty());
+    assert!(container.cdi_devices.is_empty());
+
+    let refused = bounded("Allocate", client.allocate(allocation(&["kvm-0"])))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
 }

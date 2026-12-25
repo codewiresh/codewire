@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use clap::Parser;
 use codewire_kvm_device_plugin::{
-    CONTAINER_DEVICE, Config, DeviceTarget, KUBELET_PLUGIN_DIR, SEV_CONTAINER_DEVICE, run,
+    CONTAINER_DEVICE, Config, DeviceTarget, KUBELET_PLUGIN_DIR, SEV_CONTAINER_DEVICE,
+    UFFD_CONTAINER_DEVICE, run,
 };
 
 #[derive(Parser)]
-#[command(about = "Hands /dev/kvm (or /dev/kvm + /dev/sev with --sev-snp) to sandbox Pods")]
+#[command(
+    about = "Hands /dev/kvm (or /dev/kvm + /dev/sev with --sev-snp, or /dev/userfaultfd with --userfaultfd) to Pods"
+)]
 struct Args {
     /// How many Pods on this node may hold the advertised resource at once.
     #[arg(long)]
@@ -21,8 +24,13 @@ struct Args {
 
     /// Advertise `codewire.sh/sev-snp` (both `/dev/kvm` and `/dev/sev`) instead
     /// of `codewire.sh/kvm`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "userfaultfd")]
     sev_snp: bool,
+
+    /// Advertise `codewire.sh/userfaultfd` (`/dev/userfaultfd` only) instead
+    /// of `codewire.sh/kvm`.
+    #[arg(long, conflicts_with = "sev_snp")]
+    userfaultfd: bool,
 }
 
 #[tokio::main]
@@ -39,6 +47,10 @@ async fn main() -> ExitCode {
         DeviceTarget::SevSnp {
             kvm_device: CONTAINER_DEVICE.to_owned(),
             sev_device: SEV_CONTAINER_DEVICE.to_owned(),
+        }
+    } else if args.userfaultfd {
+        DeviceTarget::Userfaultfd {
+            uffd_device: UFFD_CONTAINER_DEVICE.to_owned(),
         }
     } else {
         DeviceTarget::Kvm {

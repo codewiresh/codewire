@@ -26,6 +26,10 @@ pub const RESOURCE_NAME: &str = "codewire.sh/kvm";
 /// and `/dev/sev` on an AMD SEV-SNP node.
 pub const SEV_SNP_RESOURCE_NAME: &str = "codewire.sh/sev-snp";
 
+/// The extended resource a `cw-metal-worker` Pod requests to be given
+/// `/dev/userfaultfd` for cross-node lazy wake (#8109, #8538).
+pub const UFFD_RESOURCE_NAME: &str = "codewire.sh/userfaultfd";
+
 /// The kubelet's device plugin directory on a node: its registration socket
 /// and every plugin's own socket.
 pub const KUBELET_PLUGIN_DIR: &str = "/var/lib/kubelet/device-plugins";
@@ -39,8 +43,14 @@ pub const PLUGIN_SOCKET: &str = "codewire-kvm.sock";
 /// The SEV-SNP plugin's socket, in [`KUBELET_PLUGIN_DIR`].
 pub const SEV_SNP_PLUGIN_SOCKET: &str = "codewire-sev-snp.sock";
 
+/// The userfaultfd plugin's socket, in [`KUBELET_PLUGIN_DIR`].
+pub const UFFD_PLUGIN_SOCKET: &str = "codewire-uffd.sock";
+
 /// Where the KVM device appears in a container, whatever the node's path.
 pub const CONTAINER_DEVICE: &str = "/dev/kvm";
 
 /// Where the AMD SEV device appears in a container, whatever the node's path.
 pub const SEV_CONTAINER_DEVICE: &str = "/dev/sev";
+
+/// Where the userfaultfd device appears in a container, whatever the node's path.
+pub const UFFD_CONTAINER_DEVICE: &str = "/dev/userfaultfd";

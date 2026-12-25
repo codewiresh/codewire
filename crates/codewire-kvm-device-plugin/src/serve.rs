@@ -20,7 +20,8 @@ use crate::v1beta1::registration_client::RegistrationClient;
 use crate::v1beta1::{DevicePluginOptions, DeviceSpec, RegisterRequest};
 use crate::{
     CONTAINER_DEVICE, KUBELET_SOCKET, PLUGIN_SOCKET, RESOURCE_NAME, SEV_CONTAINER_DEVICE,
-    SEV_SNP_PLUGIN_SOCKET, SEV_SNP_RESOURCE_NAME,
+    SEV_SNP_PLUGIN_SOCKET, SEV_SNP_RESOURCE_NAME, UFFD_CONTAINER_DEVICE, UFFD_PLUGIN_SOCKET,
+    UFFD_RESOURCE_NAME,
 };
 
 /// The kubelet's device plugin API version this plugin speaks.
@@ -43,6 +44,9 @@ pub enum DeviceTarget {
         kvm_device: String,
         sev_device: String,
     },
+    /// Userfaultfd mode: advertises `codewire.sh/userfaultfd` and exposes
+    /// `uffd_device` at `/dev/userfaultfd` strictly for `cw-metal-worker`.
+    Userfaultfd { uffd_device: String },
 }
 
 impl DeviceTarget {
@@ -52,6 +56,7 @@ impl DeviceTarget {
         match self {
             Self::Kvm { .. } => RESOURCE_NAME,
             Self::SevSnp { .. } => SEV_SNP_RESOURCE_NAME,
+            Self::Userfaultfd { .. } => UFFD_RESOURCE_NAME,
         }
     }
 
@@ -61,6 +66,7 @@ impl DeviceTarget {
         match self {
             Self::Kvm { .. } => PLUGIN_SOCKET,
             Self::SevSnp { .. } => SEV_SNP_PLUGIN_SOCKET,
+            Self::Userfaultfd { .. } => UFFD_PLUGIN_SOCKET,
         }
     }
 
@@ -68,6 +74,7 @@ impl DeviceTarget {
         match self {
             Self::Kvm { .. } => "kvm",
             Self::SevSnp { .. } => "sev-snp",
+            Self::Userfaultfd { .. } => "userfaultfd",
         }
     }
 
@@ -78,6 +85,7 @@ impl DeviceTarget {
                 kvm_device,
                 sev_device,
             } => vec![Path::new(kvm_device), Path::new(sev_device)],
+            Self::Userfaultfd { uffd_device } => vec![Path::new(uffd_device)],
         }
     }
 
@@ -103,6 +111,11 @@ impl DeviceTarget {
                     permissions: "rw".to_owned(),
                 },
             ],
+            Self::Userfaultfd { uffd_device } => vec![DeviceSpec {
+                container_path: UFFD_CONTAINER_DEVICE.to_owned(),
+                host_path: uffd_device.clone(),
+                permissions: "rw".to_owned(),
+            }],
         }
     }
 }
