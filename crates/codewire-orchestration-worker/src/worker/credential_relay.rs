@@ -174,6 +174,36 @@ const LIVE_TARGETS: &str = live_targets!("");
 /// One environment's live binding, for a pass on its notification.
 const LIVE_TARGET: &str = live_targets!(" AND b.environment_id = $3");
 
+/// Fail-closed admissibility check run right before dialing a `metal-v2`
+/// daemon tunnel so a peer replica's in-flight epoch cannot race `pg_notify`
+/// and wake a suspended VM or cancel a live-snapshot suspend during
+/// `ANSWER_LEAD`.
+pub(super) async fn environment_admissible_for_relay(pool: &PgPool, environment_id: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS ( \
+             SELECT 1 \
+               FROM environments e \
+              WHERE e.id = $1 \
+                AND e.state = 'running' \
+                AND e.desired_state = 'started' \
+                AND e.suspended_at IS NULL \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM pg_locks l \
+                     WHERE l.locktype = 'advisory' \
+                       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                       AND l.objsubid = 1 \
+                       AND l.granted \
+                       AND ((l.classid::bigint << 32) | l.objid::bigint) \
+                           = hashtextextended('codewire_env_quiesce:' || e.id, 0) \
+                ) \
+         )",
+    )
+    .bind(environment_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 /// While this deployment doesn't intercept, every undecided live binding of
 /// the namespace is decided not intercepted, as its Pod's bind would decide
 /// it, and with the same write-once. One bound by a replica that predates the
@@ -493,6 +523,7 @@ fn daemon_target(config: &RelayConfig, target: &Target) -> anyhow::Result<Daemon
             anyhow::bail!("metal-v2 credential relay requires a runtime driver");
         };
         DaemonEndpoint::MetalV2 {
+            pool: lookup.pool.clone(),
             runtime: Arc::clone(&lookup.runtime),
             namespace: target.namespace.clone(),
             environment_id: environment.clone(),

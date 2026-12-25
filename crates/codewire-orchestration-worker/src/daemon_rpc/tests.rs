@@ -1111,3 +1111,71 @@ async fn daemon_channel_pool_healthy_pod_uid_fast_path_and_fail_closed() {
         now + DAEMON_CHANNEL_IDLE_TTL,
     ));
 }
+
+#[tokio::test]
+async fn metal_v2_suspend_transport_retry_and_dead_channel_eviction() {
+    let consumed = tonic::Status::unknown("metal-v2 daemon tunnel already consumed");
+    assert!(suspend::is_retryable_daemon_transport_status(&consumed));
+    assert!(suspend::is_retryable_daemon_transport_status(
+        &tonic::Status::unavailable("transport closed")
+    ));
+    assert!(!suspend::is_retryable_daemon_transport_status(
+        &tonic::Status::unimplemented("this daemon can't suspend")
+    ));
+    assert!(!suspend::is_retryable_daemon_transport_status(
+        &tonic::Status::failed_precondition("not in frozen workload")
+    ));
+    assert!(!suspend::is_retryable_daemon_transport_status(
+        &tonic::Status::unauthenticated("bad token")
+    ));
+
+    // When a pooled metal-v2 daemon tunnel closes (e.g. VM paused/resumed),
+    // the next connect must evict the dead channel and open a fresh stream
+    // instead of reusing the consumed single-use tunnel.
+    let env_id = "env-metal-closed-evict-test";
+    let ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+    invalidate_daemon_channels_for_environment(env_id);
+
+    let (client_1, server_1) = tokio::io::duplex(4096);
+    let (client_2, _server_2) = tokio::io::duplex(4096);
+    let driver = FakeRuntimeDriver::default();
+    {
+        let mut streams = driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_1));
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_2));
+    }
+
+    let _ch1 = connect_metal_daemon_channel(&driver, ns, env_id, DaemonRequestBudget::Control)
+        .await
+        .expect("initial metal tunnel connect");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    // Drop the server end so the HTTP/2 connection over tunnel #1 closes.
+    drop(server_1);
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let _ch2 = connect_metal_daemon_channel(&driver, ns, env_id, DaemonRequestBudget::Control)
+        .await
+        .expect("reconnect after tunnel close opens fresh stream");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        2,
+        "dead pooled metal-v2 channel must be evicted so a fresh daemon_stream is opened"
+    );
+    invalidate_daemon_channels_for_environment(env_id);
+}

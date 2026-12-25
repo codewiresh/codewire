@@ -254,7 +254,37 @@ async fn db_the_relay_serves_exactly_the_live_bindings_of_its_namespace() -> Res
                 }),
             "held sleep/quiesce lock must pause relay admissibility: {quiesced:?}"
         );
+        ensure!(
+            !environment_admissible_for_relay(&db.pool, LIVE.id).await,
+            "metal-v2 pre-dial admissibility check must fail closed while sleep/quiesce lock is held"
+        );
+        let metal_driver = Arc::new(crate::runtime::fake::FakeRuntimeDriver::default());
+        let metal_endpoint = DaemonEndpoint::MetalV2 {
+            pool: db.pool.clone(),
+            runtime: Arc::clone(&metal_driver) as Arc<dyn RuntimeDriver>,
+            namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+            environment_id: LIVE.id.to_owned(),
+        };
+        ensure!(
+            metal_endpoint
+                .connect("synthetic-cred", CancellationToken::new())
+                .await
+                .is_err(),
+            "metal-v2 relay connect must fail closed while sleep/quiesce lock is held"
+        );
+        ensure!(
+            metal_driver
+                .daemon_stream_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "metal-v2 relay connect must not dial daemon_stream while quiesced"
+        );
         quiesce.release().await;
+        ensure!(
+            environment_admissible_for_relay(&db.pool, LIVE.id).await,
+            "metal-v2 pre-dial admissibility check must recover after sleep/quiesce lock release"
+        );
         ensure!(live_target(&db.pool, NAMESPACE, live_id).await? == Some(running(&LIVE, &live, 3)));
 
         // A replaced Pod is a different relay target, and the released

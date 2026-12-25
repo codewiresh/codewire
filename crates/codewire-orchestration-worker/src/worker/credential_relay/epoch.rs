@@ -164,6 +164,7 @@ pub(super) async fn run(
 
 /// An epoch started but not yet admitted.
 struct Starting<'a> {
+    cancellation: CancellationToken,
     future: EpochFuture<'a>,
     admitted: Option<oneshot::Receiver<Admitted>>,
 }
@@ -221,9 +222,11 @@ where
     let mut first = FirstAdmission::new(can_admit);
     let mut launch = |succeeds: Option<u64>| {
         let (admitted, receiver) = oneshot::channel();
+        let cancellation = root.child_token();
         Starting {
+            cancellation: cancellation.clone(),
             future: start(EpochStart {
-                cancellation: root.child_token(),
+                cancellation,
                 admitted,
                 succeeds,
             }),
@@ -323,6 +326,13 @@ where
                     // without waiting out a refusal's retry delay.
                     fresh_at = Instant::now();
                     first.admissible();
+                } else if !now
+                    && can_admit
+                    && let Some(starting) = &starting
+                {
+                    // Abort any in-flight unadmitted dial immediately so a
+                    // suspended or quiesced VM is not dialed while pausing.
+                    starting.cancellation.cancel();
                 }
                 can_admit = now;
             }

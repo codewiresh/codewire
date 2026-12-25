@@ -741,9 +741,95 @@ struct DaemonChannelKey {
 #[derive(Clone)]
 struct CachedDaemonChannel {
     channel: Channel,
+    /// Set to `true` as soon as a single-use `metal-v2` daemon stream reaches
+    /// EOF, errors, or is dropped so `get_at` evicts dead tunnels before tonic
+    /// can retry the one-shot connector.
+    closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     verified_capabilities: Option<v1::GetCapabilitiesResponse>,
     pod_uid: Option<String>,
     last_used_at: Instant,
+}
+
+impl CachedDaemonChannel {
+    fn is_closed(&self) -> bool {
+        self.closed
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+struct TrackedMetalStream {
+    inner: crate::runtime::RuntimeStream,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TrackedMetalStream {
+    fn drop(&mut self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl tokio::io::AsyncRead for TrackedMetalStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &result {
+            std::task::Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                self.closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            std::task::Poll::Ready(Err(_)) => {
+                self.closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+impl tokio::io::AsyncWrite for TrackedMetalStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, std::task::Poll::Ready(Err(_))) {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let result = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(result, std::task::Poll::Ready(Err(_))) {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let result = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(result, std::task::Poll::Ready(_)) {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
 }
 
 /// Process-local, bounded, short-TTL HTTP/2 transport pool for environment
@@ -778,10 +864,12 @@ impl DaemonChannelPool {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expired = entries.get(&key).is_some_and(|entry| {
+        let stale = entries.get(&key).is_some_and(|entry| {
             now.saturating_duration_since(entry.last_used_at) >= DAEMON_CHANNEL_IDLE_TTL
+                || entry.is_closed()
+                || !channel_is_healthy(&entry.channel)
         });
-        if expired {
+        if stale {
             entries.remove(&key);
             return None;
         }
@@ -798,6 +886,18 @@ impl DaemonChannelPool {
         channel: Channel,
         now: Instant,
     ) {
+        self.insert_with_closed_at(environment_id, endpoint, budget, channel, None, now);
+    }
+
+    fn insert_with_closed_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        channel: Channel,
+        closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        now: Instant,
+    ) {
         let key = DaemonChannelKey {
             environment_id: environment_id.to_owned(),
             endpoint: endpoint.to_owned(),
@@ -809,6 +909,7 @@ impl DaemonChannelPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, entry| {
             now.saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
+                && !entry.is_closed()
         });
         if !entries.contains_key(&key)
             && entries.len() >= MAX_DAEMON_CHANNELS
@@ -823,6 +924,7 @@ impl DaemonChannelPool {
             key,
             CachedDaemonChannel {
                 channel,
+                closed,
                 verified_capabilities: None,
                 pod_uid: None,
                 last_used_at: now,
@@ -892,7 +994,7 @@ impl DaemonChannelPool {
         if !ready {
             return false;
         }
-        if !channel_is_healthy(&entry.channel) {
+        if entry.is_closed() || !channel_is_healthy(&entry.channel) {
             entries.remove(&key);
             return false;
         }
@@ -1171,7 +1273,12 @@ pub async fn connect_metal_daemon_channel(
             );
             AppError::Upstream("environment daemon is unavailable".into())
         })?;
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stream)));
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tracked = TrackedMetalStream {
+        inner: stream,
+        closed: std::sync::Arc::clone(&closed),
+    };
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tracked)));
     let env_id_for_evict = environment_id.to_owned();
     let channel = Endpoint::from_static("http://codewire-metal-tunnel")
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
@@ -1211,11 +1318,12 @@ pub async fn connect_metal_daemon_channel(
         tracing::warn!(environment_id, %error, "connect metal-v2 daemon channel failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
-    daemon_channel_pool().insert_at(
+    daemon_channel_pool().insert_with_closed_at(
         environment_id,
         &pool_endpoint,
         budget,
         channel.clone(),
+        Some(closed),
         Instant::now(),
     );
     Ok(channel)

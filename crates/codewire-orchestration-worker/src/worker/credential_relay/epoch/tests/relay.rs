@@ -433,3 +433,28 @@ async fn a_successor_that_extends_by_less_than_its_lead_still_overlaps() {
     drop(fifth);
     relay.stop().await.unwrap();
 }
+
+/// When an environment becomes inadmissible (suspended or quiesced under
+/// `sleep_lock`), any in-flight unadmitted epoch is cancelled immediately so a
+/// peer replica cannot continue dialing `/tunnel/daemon` during a live-fork
+/// pause window.
+#[tokio::test(start_paused = true)]
+async fn becoming_inadmissible_cancels_in_flight_starting_epoch() {
+    let mut relay = Relay::start();
+    let starting = relay.next().await;
+    assert_eq!(starting.started_at, relay.origin);
+
+    relay.set_admissible(false);
+    let drained_at = tokio::time::timeout(Duration::from_secs(5), starting.drained)
+        .await
+        .expect("in-flight starting epoch must cancel on inadmissibility")
+        .expect("drained timestamp sent");
+    assert_eq!(drained_at, relay.at(1));
+
+    // Remains quiet while inadmissible, then resumes immediately once admissible again.
+    relay.none_until(60).await;
+    relay.set_admissible(true);
+    let resumed = relay.next().await;
+    assert_eq!((resumed.started_at, resumed.succeeds), (relay.at(60), None));
+    relay.stop().await.unwrap();
+}

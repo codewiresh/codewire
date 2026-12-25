@@ -508,7 +508,8 @@ pub(super) async fn mark(pool: &PgPool, environment_id: &str) -> Result<(), sqlx
              WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
              RETURNING org_id, id \
          ) \
-         SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id) \
+         SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id), \
+                pg_catalog.pg_notify('credential_relay_bindings', id) \
          FROM updated",
     )
     .bind(environment_id)

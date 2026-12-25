@@ -578,7 +578,11 @@ impl DaemonService for DaemonServiceImpl {
         &self,
         request: Request<Streaming<bridge_v1::CredentialBridgeHostMessage>>,
     ) -> Result<Response<Self::CredentialBridgeStream>, Status> {
-        self.authorize(&request)?;
+        // Background platform maintenance from orchestration's credential_relay
+        // must not cancel an in-flight Suspend during ANSWER_LEAD; while a
+        // suspend is active, `self.credential_bridge` is already held and
+        // refuses new epochs cleanly.
+        self.authorize_without_waking(&request)?;
         self.require_guest()?;
         let relay_attested = request
             .metadata()

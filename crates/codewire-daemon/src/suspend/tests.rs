@@ -966,3 +966,63 @@ async fn note_awake_during_in_flight_refused_ask_pause_still_reports_wake() {
     );
     assert!(bridge.owner_for_test().epoch_token().is_some());
 }
+
+#[tokio::test]
+async fn credential_bridge_during_answer_lead_does_not_cancel_suspend() {
+    use codewire_daemon_proto::codewire::bridge::v1 as bridge_v1;
+    use codewire_daemon_proto::daemon::v1::daemon_service_client::DaemonServiceClient;
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    let temp = tempfile::tempdir().unwrap();
+    let platform = FakePlatform::new(Answer::Ok);
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path()).with_suspend_for_test(suspend(&platform, &cgroups));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(DaemonServiceServer::new(daemon))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+    });
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = DaemonServiceClient::new(channel);
+
+    assert!(
+        client
+            .suspend(suspend_request(Some(TOKEN)))
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+    assert_eq!(platform.calls(), ["hold"]);
+
+    // Mid-ANSWER_LEAD, a peer replica's credential_relay attempts to open a
+    // CredentialBridge stream. It must be refused cleanly without cancelling
+    // the in-flight suspend.
+    tokio::time::sleep(ANSWER_LEAD / 3).await;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<bridge_v1::CredentialBridgeHostMessage>(1);
+    let mut bridge_req = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+    bridge_req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    let err = client.credential_bridge(bridge_req).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    // After ANSWER_LEAD elapses, the suspend proceeds to ask_pause instead of
+    // cancelling and reporting wake.
+    tokio::time::sleep(ANSWER_LEAD + Duration::from_millis(50)).await;
+    assert_eq!(platform.calls(), ["hold", "ask"]);
+
+    server.abort();
+}

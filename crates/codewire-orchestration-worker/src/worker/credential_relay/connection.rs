@@ -48,6 +48,7 @@ pub(super) enum DaemonEndpoint {
     /// wrapped in [`Severable`] so an epoch that fails to drain still severs
     /// its connection immediately.
     MetalV2 {
+        pool: PgPool,
         runtime: Arc<dyn RuntimeDriver>,
         namespace: String,
         environment_id: String,
@@ -116,11 +117,13 @@ impl DaemonEndpoint {
                 connect_endpoint(&endpoint, credential, severed)
             }
             Self::MetalV2 {
+                pool,
                 runtime,
                 namespace,
                 environment_id,
             } => {
                 connect_metal_v2(
+                    pool,
                     runtime.as_ref(),
                     namespace,
                     environment_id,
@@ -143,12 +146,27 @@ pub(super) struct DaemonTarget {
 /// A `metal-v2` daemon client for one epoch over `RuntimeDriver::daemon_stream`
 /// wrapped in [`Severable`].
 async fn connect_metal_v2(
+    pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     namespace: &str,
     environment_id: &str,
     credential: &str,
     severed: CancellationToken,
 ) -> Result<SessionClient, ()> {
+    // Re-check admissibility right before dialing `/tunnel/daemon` so an
+    // in-flight peer-replica epoch cannot race `pg_notify` and wake a
+    // suspended VM or cancel a live-snapshot suspend during `ANSWER_LEAD`.
+    let admissible = tokio::select! {
+        biased;
+        _ = severed.cancelled() => return Err(()),
+        result = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            super::environment_admissible_for_relay(pool, environment_id),
+        ) => result.unwrap_or(false),
+    };
+    if !admissible {
+        return Err(());
+    }
     let placement = Placement::new(namespace);
     let stream = tokio::select! {
         biased;
