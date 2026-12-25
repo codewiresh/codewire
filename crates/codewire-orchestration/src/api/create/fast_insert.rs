@@ -14,13 +14,18 @@ use codewire_server_core::error::{AppError, AppResult};
 use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
 use sqlx::{Postgres, Row, Transaction};
 
-use super::inline_warm::{DirectWarmInsertPlan, InlineWarmPrefetch};
-use super::{InsertEnvironmentParams, build_plain_inserted_environment, insert_refused};
+use super::inline_warm::{DirectWarmInsertPlan, InlineWarmPrefetch, MetalV2InsertPlan};
+use super::{
+    InsertEnvironmentParams, build_plain_inserted_environment,
+    build_plain_inserted_environment_with_selection, insert_refused,
+};
+use crate::api::environment_sources::PreparedCreateSources;
 use crate::api::environments::Environment;
 use crate::sandbox::direct_pool::store::WarmPoolSlotRow;
 use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
 use crate::worker::activity_authority::inline_create_active_run_id;
 use crate::worker::create::direct_warm::DirectWarmPreleasePlan;
+use crate::worker::create::metal_inline::PrecommittedMetalBinding;
 use crate::worker::env_data::EnvironmentRow;
 
 pub(super) enum CombinedPlainDirectInsert {
@@ -425,6 +430,7 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
     preset_id: Option<&str>,
     env_id: &str,
     name: String,
+    check_name_free: bool,
     idle_stop_seconds: i32,
     idle_suspend_seconds: i32,
     idle_hibernate_seconds: i32,
@@ -447,7 +453,8 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
 
     const SQL: &str = r#"WITH name_free AS MATERIALIZED (
                SELECT 1 AS ok
-                WHERE NOT EXISTS (
+                WHERE NOT $46::bool
+                   OR NOT EXISTS (
                     SELECT 1
                       FROM environments
                      WHERE org_id = $2
@@ -574,6 +581,7 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&transition_meta)
         .bind(uuid::Uuid::new_v4().to_string())
+        .bind(check_name_free)
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;
@@ -601,6 +609,296 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
             row: inline_row,
             run_id,
             preset_template_config: None,
+            precommitted_binding: None,
         })),
     })
+}
+
+/// Single-TX credentialed (`--profile`) `metal-v2` create insert (`#8613`).
+///
+/// Folds `environments` (`creating`/gen 1), `environment_access`,
+/// `organization_mutation_leases`, `platform_environment_access_bindings`,
+/// generation-1 `environment_operation_generation_claims`,
+/// `sandbox_environment_backend`, initial logs/journal, AND the pre-committed
+/// `sandbox_workspace_bindings` + `sandbox_egress_enforcement` rows into the
+/// same durable Postgres transaction that runs sharded quota admission —
+/// eliminating both `ActivityAuthority::claim_inline_creating` and the separate
+/// `commit_credentialed_inline_tx1` commit.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_combined_credentialed_metal_v2_insert(
+    transaction: &mut Transaction<'_, Postgres>,
+    p: &InsertEnvironmentParams<'_>,
+    admitted_project_spec: &serde_json::Value,
+    preset_id: Option<&str>,
+    env_id: &str,
+    name: String,
+    idle_stop_seconds: i32,
+    idle_suspend_seconds: i32,
+    idle_hibernate_seconds: i32,
+    prepared_sources: PreparedCreateSources,
+    metal_v2: &MetalV2InsertPlan,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+) -> AppResult<(
+    Environment,
+    Option<Box<InlineWarmPrefetch>>,
+    Vec<crate::api::environment_sources::WithheldCredentialEntry>,
+)> {
+    let backend = p.backend();
+    let run_id = inline_create_active_run_id(env_id);
+    let transition_meta = serde_json::json!({
+        "kind": "state_transition",
+        "from": "pending",
+        "to": "creating",
+    });
+    let lease_id = org_mutation_lease.map(OrganizationMutationLeaseHandle::lease_id);
+    let lease_deadline = org_mutation_lease
+        .map(OrganizationMutationLeaseHandle::deadline_seconds)
+        .unwrap_or(60);
+    let lease_incarnation =
+        org_mutation_lease.and_then(OrganizationMutationLeaseHandle::owner_incarnation);
+    let profile_binding = prepared_sources.profile_binding.as_ref();
+
+    const SQL: &str = r#"WITH env_ins AS (
+               INSERT INTO environments
+                   (id, org_id, created_by, preset_id, type, name,
+                    cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                    shutdown_at, project_spec, source_snapshot_id,
+                    runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                    systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                    labels, visibility,
+                    parent_environment_id, root_environment_id,
+                    spawn_depth, spawn_max_depth, spawn_max_children,
+                    region, cell_id, dedicated_cpu, storage_layout, desktop_wallpaper, cache_scope,
+                    state, environment_operation_generation)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                       CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
+                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+                       $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
+                       'creating', 1)
+               RETURNING id, state, desired_state, recoverable, state_changed_at,
+                         retry_count, environment_operation_generation, shutdown_at,
+                         total_running_seconds, created_at, protected
+           ),
+           access_ins AS (
+               INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
+               SELECT id, $3, 'owner', $3 FROM env_ins
+           ),
+           lease_ins AS (
+               INSERT INTO organization_mutation_leases
+                   (id, organization_id, mutation_class, deadline_at, environment_id, owner_incarnation)
+               SELECT $36, $2, 'environment_runtime_dispatch',
+                      NOW() + ($37 * INTERVAL '1 second'), e.id, $38
+                 FROM env_ins e
+                WHERE $36::text IS NOT NULL
+           ),
+           profile_binding_ins AS (
+               INSERT INTO platform_environment_access_bindings
+                   (environment_id, profile_id, profile_revision,
+                    personal_owner_confirmed_by, personal_owner_confirmed_by_user_token)
+               SELECT e.id, $39, $40, $41, $42
+                 FROM env_ins e
+                WHERE $39::text IS NOT NULL
+           ),
+           claim_ins AS (
+               INSERT INTO environment_operation_generation_claims
+                   (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+               SELECT e.id, $43, 1, 1
+                 FROM env_ins e
+           ),
+           backend_ins AS (
+               INSERT INTO sandbox_environment_backend (environment_id, namespace)
+               SELECT e.id, $44
+                 FROM env_ins e
+               ON CONFLICT (environment_id) DO UPDATE SET namespace = EXCLUDED.namespace
+           ),
+           log_ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata)
+               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
+                 FROM env_ins e
+                 CROSS JOIN (VALUES
+                     ($45, 'ensure_namespace', 'completed', 'Namespace ready', NULL::jsonb),
+                     ($46, 'create_claim', 'started', 'Requesting sandbox', NULL::jsonb),
+                     ($47, 'lifecycle_transition', 'completed',
+                      'state transition pending -> creating', $48::jsonb)
+                 ) AS l(id, phase, status, message, metadata)
+           ),
+           journal_ins AS (
+               INSERT INTO environment_lifecycle_journal
+                   (id, environment_id, kind, actor, phase, status,
+                    from_state, to_state, checkpoint, reason, metadata)
+               SELECT $49, e.id, 'transition', 'lifecycle_service', 'lifecycle_transition',
+                      'completed', 'pending', 'creating', NULL,
+                      'state transition pending -> creating', $48::jsonb
+                 FROM env_ins e
+           )
+           SELECT e.id, e.state, e.desired_state, e.recoverable, e.state_changed_at,
+                  e.retry_count, e.environment_operation_generation, e.shutdown_at,
+                  e.total_running_seconds, e.created_at, e.protected,
+                  (SELECT 1 FROM (SELECT pg_notify('environment_logs', e.id)) AS _n) AS _notified
+             FROM env_ins e"#;
+
+    let row = sqlx::query(SQL)
+        .bind(env_id)
+        .bind(p.org_id)
+        .bind(&p.user.user_id)
+        .bind(preset_id)
+        .bind(p.env_type)
+        .bind(&name)
+        .bind(p.cpu_millicores)
+        .bind(p.memory_mb)
+        .bind(p.disk_gb)
+        .bind(p.isolation_tier)
+        .bind(p.ttl_seconds)
+        .bind(p.ttl_seconds)
+        .bind(admitted_project_spec)
+        .bind(Option::<&str>::None)
+        .bind(backend.as_str())
+        .bind(Option::<&str>::None)
+        .bind(p.body.request_id.as_deref())
+        .bind(idle_stop_seconds)
+        .bind(p.runtime.systemd_workspace)
+        .bind(&p.runtime.profile)
+        .bind(idle_suspend_seconds)
+        .bind(idle_hibernate_seconds)
+        .bind(sqlx::types::Json(&p.body.labels))
+        .bind(p.body.visibility.as_str())
+        .bind(p.body.spawn.parent_environment_id.as_deref())
+        .bind(p.body.spawn.root_environment_id.as_deref())
+        .bind(p.body.spawn.spawn_depth)
+        .bind(p.body.spawn.spawn_max_depth)
+        .bind(p.body.spawn.spawn_max_children)
+        .bind(p.region)
+        .bind(p.cell_id)
+        .bind(p.body.dedicated_cpu)
+        .bind(p.runtime.storage_layout.as_str())
+        .bind(p.body.desktop_wallpaper.as_str())
+        .bind(p.body.cache_scope.as_deref())
+        .bind(lease_id)
+        .bind(lease_deadline)
+        .bind(lease_incarnation)
+        .bind(profile_binding.map(|b| b.profile_id.as_str()))
+        .bind(profile_binding.map(|b| b.profile_revision))
+        .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
+        .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
+        .bind(&run_id)
+        .bind(RUNTIME_PROFILE_METAL_V2)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&transition_meta)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(insert_refused)?;
+
+    let environment = build_plain_inserted_environment_with_selection(
+        &row,
+        p,
+        preset_id,
+        name,
+        idle_stop_seconds,
+        idle_suspend_seconds,
+        idle_hibernate_seconds,
+        p.body.dedicated_cpu || p.isolation_tier == "confidential",
+        Some(prepared_sources.selection),
+    )?;
+
+    let inline_row = crate::worker::env_data::load_environment_in(transaction, env_id)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let precommitted_binding = if let Some(captured) =
+        crate::worker::workspace_binding::pod_scope_capture(&inline_row)
+    {
+        let pre_claim_uid = uuid::Uuid::new_v4().to_string();
+        let vm_id = crate::sandbox::claim_name(env_id);
+        let wants_interception = metal_v2.has_front_doors;
+        let bind_log_id = uuid::Uuid::new_v4().simple().to_string();
+        let bind_meta = serde_json::json!({
+            "duration_ms": 0,
+            "namespace": RUNTIME_PROFILE_METAL_V2,
+            "pod_uid": pre_claim_uid,
+            "inline_bound": true,
+            "interception": wants_interception,
+        });
+        const PRECOMMIT_BIND_SQL: &str = r#"WITH trust_ins AS (
+                   INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
+                   SELECT $1, false
+                    WHERE NOT $9::bool
+                   ON CONFLICT (pod_uid) DO NOTHING
+               ),
+               binding_ins AS (
+                   INSERT INTO sandbox_workspace_bindings
+                       (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                        workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                        managed_credential_clients, credential_scope,
+                        interception, bound_secrets)
+                   VALUES ($1, $2, $3, $4, $5, $5, NULL, $6, $7, $8, 'pod', $9, '[]'::jsonb)
+                   ON CONFLICT (pod_uid) DO NOTHING
+               ),
+               egress_ins AS (
+                   INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+                   VALUES ($1, $2, '', 'disconnected')
+                   ON CONFLICT (pod_uid) DO UPDATE
+                      SET environment_id = EXCLUDED.environment_id,
+                          lockdown_refusal = CASE
+                              WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                              THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+               ),
+               log_ins AS (
+                   INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
+                   VALUES ($10, $2, 'workspace_bind', 'completed', '', $11)
+               ),
+               relay_notify AS (
+                   SELECT pg_notify($12, $2)
+               )
+               UPDATE sandbox_environment_backend
+                  SET sandbox_claim_name = $4,
+                      sandbox_claim_uid = $5,
+                      pod_uid = $1,
+                      bound_at = now()
+                WHERE environment_id = $2
+                  AND namespace = $3"#;
+        let rows_affected = sqlx::query(PRECOMMIT_BIND_SQL)
+            .bind(&pre_claim_uid)
+            .bind(env_id)
+            .bind(RUNTIME_PROFILE_METAL_V2)
+            .bind(&vm_id)
+            .bind(&pre_claim_uid)
+            .bind(captured.operation_generation)
+            .bind(&captured.projection_selection_sha256)
+            .bind(&captured.managed_credential_clients)
+            .bind(wants_interception)
+            .bind(&bind_log_id)
+            .bind(&bind_meta)
+            .bind(crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL)
+            .execute(&mut **transaction)
+            .await?
+            .rows_affected();
+        if rows_affected != 1 {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "sandbox backend row missing during credentialed metal-v2 fast insert"
+            )));
+        }
+        Some(PrecommittedMetalBinding {
+            vm_id,
+            claim_uid: pre_claim_uid,
+            wants_interception,
+            managed_credential_clients: captured.managed_credential_clients,
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        environment,
+        Some(Box::new(InlineWarmPrefetch::PreClaimedMetal {
+            row: Box::new(inline_row),
+            run_id,
+            preset_template_config: None,
+            precommitted_binding,
+        })),
+        prepared_sources.withheld_credentials,
+    ))
 }

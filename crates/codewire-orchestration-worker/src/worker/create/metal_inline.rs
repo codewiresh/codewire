@@ -64,11 +64,22 @@ const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(3);
 /// unavailable or the host key was recorded on another replica.
 const METAL_DAEMON_INITIAL_NOTIFY_WAIT: Duration = Duration::from_millis(25);
 
+/// Credentialed `metal-v2` workspace binding already committed inside
+/// `insert_environment`'s single durable Postgres transaction (#8613).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecommittedMetalBinding {
+    pub vm_id: String,
+    pub claim_uid: String,
+    pub wants_interception: bool,
+    pub managed_credential_clients: String,
+}
+
 /// In-memory context carried from `POST /environments` into the single-pass
 /// `metal-v2` inline create fast path.
 pub struct MetalInlineCreateContext<'a> {
     pub prefetched_row: Option<EnvironmentRow>,
     pub prefetched_template_config: Option<(String, String)>,
+    pub precommitted_binding: Option<PrecommittedMetalBinding>,
     pub org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
     pub created_audit: Option<InlineCreatedAudit>,
     pub accepted_at: Instant,
@@ -108,6 +119,8 @@ pub async fn try_metal_v2_inline_create(
     let env_id = payload.environment_id.as_str();
     let runtime = ctx.require_runtime()?;
 
+    let mut unused_precommitted = inline.precommitted_binding;
+
     let mut row = match inline.prefetched_row {
         Some(mut row) => {
             if row.state == "pending" {
@@ -116,9 +129,16 @@ pub async fn try_metal_v2_inline_create(
             row.operation_generation = authority.operation_generation();
             row
         }
-        None => load_environment(&ctx.pool, env_id).await?,
+        None => match load_environment(&ctx.pool, env_id).await {
+            Ok(row) => row,
+            Err(err) => {
+                release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
+                return Err(err);
+            }
+        },
     };
     if !can_single_pass_metal_inline_create(&row) || pod_scope_capture(&row).is_none() {
+        release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
         return handle_environment_create_before_setup(ctx, payload, authority).await;
     }
 
@@ -144,15 +164,31 @@ pub async fn try_metal_v2_inline_create(
         },
         resolve_creator_git_identity(&ctx.pool, env_id),
     );
-    let (image_ref, template_base) = template_cfg_res?;
-    let intent = environment_rendering_intent(
+    let (image_ref, template_base) = match template_cfg_res {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
+            return Err(err);
+        }
+    };
+    let intent = match environment_rendering_intent(
         &image_ref,
         &template_base,
         &row,
         authority.operation_generation(),
-    )?;
-    runtime.check_rendering(&intent)?;
+    ) {
+        Ok(intent) => intent,
+        Err(err) => {
+            release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = runtime.check_rendering(&intent) {
+        release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
+        return Err(err);
+    }
     if let Err(err) = runtime.check_runtime_profile(&intent) {
+        release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
         anyhow::bail!("runtime profile: {err}");
     }
     let mut claim_opts = environment_claim_opts(
@@ -165,7 +201,20 @@ pub async fn try_metal_v2_inline_create(
     // `SignedInlineBinding` (bound to the per-VM `daemon_token`) and deliver
     // it over `HostedMessage::Tokens` on warm claims (#8109).
     let Some(pre_captured) = pod_scope_capture(&row) else {
+        release_unused_precommitted(&ctx.pool, env_id, unused_precommitted.take()).await;
         return handle_environment_create_before_setup(ctx, payload, authority).await;
+    };
+    let expected_vm_id = claim_opts
+        .claim_name_override
+        .clone()
+        .unwrap_or_else(|| crate::sandbox::claim_name(env_id));
+    let matched_precommitted = match unused_precommitted.take() {
+        Some(pre) if pre.matches(&expected_vm_id, has_credentials, wants_interception) => Some(pre),
+        Some(mismatched) => {
+            release_unused_precommitted(&ctx.pool, env_id, Some(mismatched)).await;
+            None
+        }
+        None => None,
     };
     claim_opts.inline_binding = build_metal_inline_binding_spec(
         &ctx.sandbox_cfg.session_secret,
@@ -174,6 +223,7 @@ pub async fn try_metal_v2_inline_create(
         &pre_captured,
         wants_interception,
         creator_git_identity,
+        matched_precommitted.as_ref().map(|p| p.claim_uid.as_str()),
     );
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
@@ -186,43 +236,53 @@ pub async fn try_metal_v2_inline_create(
         .as_ref()
         .map(|hub| hub.subscribe(env_id));
 
-    // For credentialed inline-bound creates, pre-commit TX1 BEFORE `POST /v1/vms`
-    // using the deterministic `(vm_id, pre_claim_uid)` carried in
-    // `SignedInlineBinding`. Because `cw-metal-worker` delivers the binding over
-    // vsock during `POST /v1/vms`, the guest immediately dials `cw-egress` ->
-    // `EgressService::Admit` -> `EnsureInterceptionCa`; pre-committing TX1
-    // ensures Postgres already has the live `metal-v2` binding row so attempt #1
-    // mints the per-Pod CA without a 503 + 500ms guest backoff, and wakes
-    // `credential_relay_loop` in parallel with `POST /v1/vms`.
+    // For credentialed inline-bound creates, use the binding already
+    // pre-committed inside `insert_environment` (#8613) when present, or
+    // pre-commit TX1 BEFORE `POST /v1/vms` using the deterministic
+    // `(vm_id, pre_claim_uid)` carried in `SignedInlineBinding`. Because
+    // `cw-metal-worker` delivers the binding over vsock during `POST /v1/vms`,
+    // the guest immediately dials `cw-egress` -> `EgressService::Admit` ->
+    // `EnsureInterceptionCa`; having the live `metal-v2` binding row already
+    // committed ensures attempt #1 mints the per-Pod CA without a 503 + 500ms
+    // guest backoff, and wakes `credential_relay_loop` in parallel with
+    // `POST /v1/vms`.
     let bind_started = Instant::now();
     let mut active_managed_clients_encoded = pre_captured.managed_credential_clients.clone();
     let precommitted_credentialed_binding =
         if has_credentials && let Some(spec) = claim_opts.inline_binding.as_ref() {
-            let expected_vm_id = claim_opts
-                .claim_name_override
-                .clone()
-                .unwrap_or_else(|| crate::sandbox::claim_name(env_id));
-            let pre_claim_uid = spec.pod_uid.clone();
-            let (locked_env, captured_clients) = commit_credentialed_inline_tx1(
-                authority,
-                env_id,
-                &expected_vm_id,
-                &pre_claim_uid,
-                wants_interception,
-                None,
-                bind_started,
-            )
-            .await?;
-            row = locked_env;
-            active_managed_clients_encoded = captured_clients;
-            observe_create_stage(
-                StartStage::WorkspaceBind,
-                StartPath::Cold,
-                profile,
-                bind_started.elapsed(),
-            );
-            Some((expected_vm_id, pre_claim_uid))
+            if let Some(pre) = matched_precommitted {
+                active_managed_clients_encoded = pre.managed_credential_clients;
+                observe_create_stage(
+                    StartStage::WorkspaceBind,
+                    StartPath::Cold,
+                    profile,
+                    bind_started.elapsed(),
+                );
+                Some((pre.vm_id, pre.claim_uid))
+            } else {
+                let pre_claim_uid = spec.pod_uid.clone();
+                let (locked_env, captured_clients) = commit_credentialed_inline_tx1(
+                    authority,
+                    env_id,
+                    &expected_vm_id,
+                    &pre_claim_uid,
+                    wants_interception,
+                    None,
+                    bind_started,
+                )
+                .await?;
+                row = locked_env;
+                active_managed_clients_encoded = captured_clients;
+                observe_create_stage(
+                    StartStage::WorkspaceBind,
+                    StartPath::Cold,
+                    profile,
+                    bind_started.elapsed(),
+                );
+                Some((expected_vm_id, pre_claim_uid))
+            }
         } else {
+            release_unused_precommitted(&ctx.pool, env_id, matched_precommitted).await;
             None
         };
 
@@ -674,6 +734,38 @@ async fn resolve_creator_git_identity(
     Some((resolved_email, resolved_name))
 }
 
+impl PrecommittedMetalBinding {
+    pub(crate) fn matches(
+        &self,
+        expected_vm_id: &str,
+        has_credentials: bool,
+        wants_interception: bool,
+    ) -> bool {
+        has_credentials
+            && self.vm_id == expected_vm_id
+            && self.wants_interception == wants_interception
+            && !self.claim_uid.is_empty()
+    }
+}
+
+async fn release_unused_precommitted(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    precommitted: Option<PrecommittedMetalBinding>,
+) {
+    if let Some(pre) = precommitted
+        && let Err(error) =
+            release_precommitted_credentialed_inline_tx1(pool, env_id, &pre.claim_uid).await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            pod_uid = %pre.claim_uid,
+            %error,
+            "failed to release unused pre-committed metal-v2 binding"
+        );
+    }
+}
+
 /// Builds unsigned inline binding inputs for `MetalDriver::claim_with_details`.
 /// Decodes `WorkspaceBindingClients` to its active-client wire encoding (exact
 /// parity with `WorkspaceBindingService::respond`) and strips `CODEWIRE_HOME_ROOT`
@@ -685,6 +777,7 @@ fn build_metal_inline_binding_spec(
     pre_captured: &super::super::workspace_binding::CapturedBootstrap,
     wants_interception: bool,
     creator_git_identity: Option<(String, String)>,
+    precommitted_claim_uid: Option<&str>,
 ) -> Option<crate::sandbox::InlineBindingSpec> {
     let active_managed_clients = if pre_captured.managed_credential_clients.is_empty() {
         String::new()
@@ -695,7 +788,9 @@ fn build_metal_inline_binding_spec(
             .encode()
             .to_owned()
     };
-    let pre_claim_uid = uuid::Uuid::new_v4().to_string();
+    let pre_claim_uid = precommitted_claim_uid
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let daemon_credential = daemon_credential_for(
         session_secret,
         env_id,
@@ -860,11 +955,19 @@ pub(super) async fn release_precommitted_credentialed_inline_tx1(
                   AND released_at IS NULL
            )
            UPDATE sandbox_environment_backend
-              SET pod_uid = NULL,
+              SET sandbox_claim_name = CASE
+                      WHEN sandbox_claim_uid = $1 THEN NULL
+                      ELSE sandbox_claim_name
+                  END,
+                  sandbox_claim_uid = CASE
+                      WHEN sandbox_claim_uid = $1 THEN NULL
+                      ELSE sandbox_claim_uid
+                  END,
+                  pod_uid = NULL,
                   bound_at = NULL
             WHERE environment_id = $2
               AND namespace = $3
-              AND pod_uid = $1"#,
+              AND (pod_uid = $1 OR sandbox_claim_uid = $1)"#,
     )
     .bind(pre_claim_uid)
     .bind(env_id)
@@ -1233,6 +1336,7 @@ mod tests {
             &captured,
             true,
             Some(("dev@codewire.test".to_owned(), "Dev User".to_owned())),
+            None,
         )
         .expect("inline binding spec");
         assert!(spec.interception);
@@ -1362,5 +1466,47 @@ mod tests {
         zero_gen.claim.operation_generation = 0;
         zero_gen.defaults_generation = Some(0);
         assert!(inline_daemon_readiness_from_claim(&zero_gen).is_none());
+    }
+
+    #[test]
+    fn build_metal_inline_binding_spec_reuses_precommitted_claim_uid_and_matches_guards() {
+        let row = sample_metal_row();
+        let captured = super::super::super::workspace_binding::CapturedBootstrap {
+            operation_generation: 1,
+            projection_selection_sha256: Some("b".repeat(64)),
+            managed_credential_clients: String::new(),
+        };
+        const SECRET: &str = "synthetic-session-secret-for-test-only";
+        const ENV_ID: &str = "5f0c6a1e-0000-4000-8000-000000000011";
+        const PRE_UID: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb77";
+
+        let spec = build_metal_inline_binding_spec(
+            SECRET,
+            ENV_ID,
+            &row,
+            &captured,
+            true,
+            None,
+            Some(PRE_UID),
+        )
+        .expect("inline binding spec");
+        assert_eq!(spec.pod_uid, PRE_UID);
+        let expected_token =
+            daemon_credential_for(SECRET, ENV_ID, PRE_UID, WorkspaceCredentialScope::Pod).unwrap();
+        assert_eq!(spec.daemon_credential, expected_token);
+
+        let pre = PrecommittedMetalBinding {
+            vm_id: "sandbox-env-1".to_owned(),
+            claim_uid: PRE_UID.to_owned(),
+            wants_interception: true,
+            managed_credential_clients: String::new(),
+        };
+        assert!(pre.matches("sandbox-env-1", true, true));
+        assert!(!pre.matches("sandbox-env-2", true, true));
+        assert!(!pre.matches("sandbox-env-1", false, true));
+        assert!(!pre.matches("sandbox-env-1", true, false));
+        let mut empty_uid = pre;
+        empty_uid.claim_uid.clear();
+        assert!(!empty_uid.matches("sandbox-env-1", true, true));
     }
 }

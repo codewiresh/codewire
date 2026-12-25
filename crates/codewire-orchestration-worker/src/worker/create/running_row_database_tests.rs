@@ -1348,6 +1348,7 @@ async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Re
 
         let backend_cleared: bool = sqlx::query_scalar(
             "SELECT pod_uid IS NULL AND bound_at IS NULL \
+                AND sandbox_claim_name IS NULL AND sandbox_claim_uid IS NULL \
                FROM sandbox_environment_backend \
               WHERE environment_id = $1 AND namespace = $2",
         )
@@ -1357,7 +1358,7 @@ async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Re
         .await?;
         ensure!(
             backend_cleared,
-            "backend pod_uid and bound_at must be cleared on pre-commit release"
+            "backend pod_uid, bound_at, and claim columns must be cleared on pre-commit release"
         );
 
         // 2. Pre-commit TX1 without host key, then fold SSH host key into TX3.

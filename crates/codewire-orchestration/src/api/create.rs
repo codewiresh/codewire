@@ -1346,6 +1346,7 @@ async fn insert_environment_attempt(
                         preset_id,
                         &pregenerated_env_id,
                         candidate_name.to_owned(),
+                        true,
                         idle_stop_seconds,
                         idle_suspend_seconds,
                         idle_hibernate_seconds,
@@ -1381,16 +1382,67 @@ async fn insert_environment_attempt(
                 environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
                     .await?
             };
-            let mut environment = if host_id.is_none()
+            let explicit_metal_result = if metal_v2.is_some()
+                && host_id.is_none()
                 && (preset_id.is_none() || p.preset_name.is_some())
             {
-                // A brand-new plain K8s environment has zero child rows in any of
-                // the 11 joined tables (`hosts`, `sandbox_environment_backend`,
-                // `platform_environment_access_bindings`, mesh, network policy,
-                // egress enforcement, or tailscale). Returning only the DB-default
-                // columns from `env_ins` avoids an 11-table LEFT JOIN on every
-                // insert while preserving exact field parity (#7140).
-                const PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
+                if let Some(inline_row) = inline_warm::build_plain_inline_row_for_insert(
+                    &pregenerated_env_id,
+                    p.org_id,
+                    &p.user.user_id,
+                    preset_id,
+                    p.env_type,
+                    p.cpu_millicores,
+                    p.memory_mb,
+                    p.disk_gb,
+                    p.isolation_tier,
+                    p.body.dedicated_cpu,
+                    p.ttl_seconds,
+                    &org_state,
+                    &p.runtime,
+                    &p.body.project_spec,
+                ) {
+                    match fast_insert::try_combined_plain_metal_v2_insert(
+                        &mut transaction,
+                        p,
+                        project_spec,
+                        preset_id,
+                        &pregenerated_env_id,
+                        name.clone(),
+                        false,
+                        idle_stop_seconds,
+                        idle_suspend_seconds,
+                        idle_hibernate_seconds,
+                        inline_row,
+                        org_mutation_lease,
+                    )
+                    .await?
+                    {
+                        fast_insert::CombinedPlainDirectInsert::Inserted {
+                            environment,
+                            prefetch,
+                        } => Some((*environment, prefetch)),
+                        fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((environment, prefetch)) = explicit_metal_result {
+                (environment, prefetch, Vec::new())
+            } else {
+                let mut environment = if host_id.is_none()
+                    && (preset_id.is_none() || p.preset_name.is_some())
+                {
+                    // A brand-new plain K8s environment has zero child rows in any of
+                    // the 11 joined tables (`hosts`, `sandbox_environment_backend`,
+                    // `platform_environment_access_bindings`, mesh, network policy,
+                    // egress enforcement, or tailscale). Returning only the DB-default
+                    // columns from `env_ins` avoids an 11-table LEFT JOIN on every
+                    // insert while preserving exact field parity (#7140).
+                    const PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
                        INSERT INTO environments
                            (org_id, created_by, preset_id, type, name,
                             cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
@@ -1425,61 +1477,61 @@ async fn insert_environment_attempt(
                           retry_count, environment_operation_generation, shutdown_at,
                           total_running_seconds, created_at, protected
                      FROM env_ins"#;
-                let row = sqlx::query(PLAIN_INSERT_SQL)
-                    .bind(p.org_id)
-                    .bind(&p.user.user_id)
-                    .bind(preset_id)
-                    .bind(p.env_type)
-                    .bind(&name)
-                    .bind(p.cpu_millicores)
-                    .bind(p.memory_mb)
-                    .bind(p.disk_gb)
-                    .bind(p.isolation_tier)
-                    .bind(p.ttl_seconds)
-                    .bind(p.ttl_seconds)
-                    .bind(project_spec)
-                    .bind(source_snapshot_id)
-                    .bind(backend.as_str())
-                    .bind(host_id.as_deref())
-                    .bind(p.body.request_id.as_deref())
-                    .bind(idle_stop_seconds)
-                    .bind(p.runtime.systemd_workspace)
-                    .bind(&p.runtime.profile)
-                    .bind(idle_suspend_seconds)
-                    .bind(idle_hibernate_seconds)
-                    .bind(sqlx::types::Json(&p.body.labels))
-                    .bind(p.body.visibility.as_str())
-                    .bind(p.body.spawn.parent_environment_id.as_deref())
-                    .bind(p.body.spawn.root_environment_id.as_deref())
-                    .bind(p.body.spawn.spawn_depth)
-                    .bind(p.body.spawn.spawn_max_depth)
-                    .bind(p.body.spawn.spawn_max_children)
-                    .bind(lease_id)
-                    .bind(lease_deadline)
-                    .bind(lease_incarnation)
-                    .bind(&env_region)
-                    .bind(&env_cell_id)
-                    .bind(p.body.dedicated_cpu)
-                    .bind(p.runtime.storage_layout.as_str())
-                    .bind(&pregenerated_env_id)
-                    .bind(p.body.desktop_wallpaper.as_str())
-                    .bind(p.body.cache_scope.as_deref())
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(insert_refused)?;
-                build_plain_inserted_environment(
-                    &row,
-                    p,
-                    preset_id,
-                    name,
-                    idle_stop_seconds,
-                    idle_suspend_seconds,
-                    idle_hibernate_seconds,
-                    p.body.dedicated_cpu || p.isolation_tier == "confidential",
-                )?
-            } else {
-                let sql = format!(
-                    r#"WITH env_ins AS (
+                    let row = sqlx::query(PLAIN_INSERT_SQL)
+                        .bind(p.org_id)
+                        .bind(&p.user.user_id)
+                        .bind(preset_id)
+                        .bind(p.env_type)
+                        .bind(&name)
+                        .bind(p.cpu_millicores)
+                        .bind(p.memory_mb)
+                        .bind(p.disk_gb)
+                        .bind(p.isolation_tier)
+                        .bind(p.ttl_seconds)
+                        .bind(p.ttl_seconds)
+                        .bind(project_spec)
+                        .bind(source_snapshot_id)
+                        .bind(backend.as_str())
+                        .bind(host_id.as_deref())
+                        .bind(p.body.request_id.as_deref())
+                        .bind(idle_stop_seconds)
+                        .bind(p.runtime.systemd_workspace)
+                        .bind(&p.runtime.profile)
+                        .bind(idle_suspend_seconds)
+                        .bind(idle_hibernate_seconds)
+                        .bind(sqlx::types::Json(&p.body.labels))
+                        .bind(p.body.visibility.as_str())
+                        .bind(p.body.spawn.parent_environment_id.as_deref())
+                        .bind(p.body.spawn.root_environment_id.as_deref())
+                        .bind(p.body.spawn.spawn_depth)
+                        .bind(p.body.spawn.spawn_max_depth)
+                        .bind(p.body.spawn.spawn_max_children)
+                        .bind(lease_id)
+                        .bind(lease_deadline)
+                        .bind(lease_incarnation)
+                        .bind(&env_region)
+                        .bind(&env_cell_id)
+                        .bind(p.body.dedicated_cpu)
+                        .bind(p.runtime.storage_layout.as_str())
+                        .bind(&pregenerated_env_id)
+                        .bind(p.body.desktop_wallpaper.as_str())
+                        .bind(p.body.cache_scope.as_deref())
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .map_err(insert_refused)?;
+                    build_plain_inserted_environment(
+                        &row,
+                        p,
+                        preset_id,
+                        name,
+                        idle_stop_seconds,
+                        idle_suspend_seconds,
+                        idle_hibernate_seconds,
+                        p.body.dedicated_cpu || p.isolation_tier == "confidential",
+                    )?
+                } else {
+                    let sql = format!(
+                        r#"WITH env_ins AS (
                            INSERT INTO environments
                                (org_id, created_by, preset_id, type, name,
                                 cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
@@ -1509,69 +1561,70 @@ async fn insert_environment_attempt(
                             WHERE $29::text IS NOT NULL
                        )
                        SELECT {ENV_SELECT_COLS} FROM env_ins e {ENV_SELECT_JOINS}"#
-                );
-                let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(p.org_id)
-                    .bind(&p.user.user_id)
-                    .bind(preset_id)
-                    .bind(p.env_type)
-                    .bind(&name)
-                    .bind(p.cpu_millicores)
-                    .bind(p.memory_mb)
-                    .bind(p.disk_gb)
-                    .bind(p.isolation_tier)
-                    .bind(p.ttl_seconds)
-                    .bind(p.ttl_seconds)
-                    .bind(project_spec)
-                    .bind(source_snapshot_id)
-                    .bind(backend.as_str())
-                    .bind(host_id.as_deref())
-                    .bind(p.body.request_id.as_deref())
-                    .bind(idle_stop_seconds)
-                    .bind(p.runtime.systemd_workspace)
-                    .bind(&p.runtime.profile)
-                    .bind(idle_suspend_seconds)
-                    .bind(idle_hibernate_seconds)
-                    .bind(sqlx::types::Json(&p.body.labels))
-                    .bind(p.body.visibility.as_str())
-                    .bind(p.body.spawn.parent_environment_id.as_deref())
-                    .bind(p.body.spawn.root_environment_id.as_deref())
-                    .bind(p.body.spawn.spawn_depth)
-                    .bind(p.body.spawn.spawn_max_depth)
-                    .bind(p.body.spawn.spawn_max_children)
-                    .bind(lease_id)
-                    .bind(lease_deadline)
-                    .bind(lease_incarnation)
-                    .bind(&env_region)
-                    .bind(&env_cell_id)
-                    .bind(p.body.dedicated_cpu)
-                    .bind(p.runtime.storage_layout.as_str())
-                    .bind(&pregenerated_env_id)
-                    .bind(p.body.desktop_wallpaper.as_str())
-                    .bind(p.body.cache_scope.as_deref())
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(insert_refused)?;
-                scan_environment(&row)?
-            };
-            let prefetch = if host_id.is_none() {
-                let inline_row = inline_warm::build_plain_inline_row(
-                    &environment,
-                    &org_state,
-                    &p.runtime,
-                    &p.body.project_spec,
-                );
-                inline_warm::try_prelease_in_insert_tx(
-                    &mut transaction,
-                    &mut environment,
-                    inline_row,
-                    direct_warm,
-                )
-                .await?
-            } else {
-                None
-            };
-            (environment, prefetch, Vec::new())
+                    );
+                    let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(p.org_id)
+                        .bind(&p.user.user_id)
+                        .bind(preset_id)
+                        .bind(p.env_type)
+                        .bind(&name)
+                        .bind(p.cpu_millicores)
+                        .bind(p.memory_mb)
+                        .bind(p.disk_gb)
+                        .bind(p.isolation_tier)
+                        .bind(p.ttl_seconds)
+                        .bind(p.ttl_seconds)
+                        .bind(project_spec)
+                        .bind(source_snapshot_id)
+                        .bind(backend.as_str())
+                        .bind(host_id.as_deref())
+                        .bind(p.body.request_id.as_deref())
+                        .bind(idle_stop_seconds)
+                        .bind(p.runtime.systemd_workspace)
+                        .bind(&p.runtime.profile)
+                        .bind(idle_suspend_seconds)
+                        .bind(idle_hibernate_seconds)
+                        .bind(sqlx::types::Json(&p.body.labels))
+                        .bind(p.body.visibility.as_str())
+                        .bind(p.body.spawn.parent_environment_id.as_deref())
+                        .bind(p.body.spawn.root_environment_id.as_deref())
+                        .bind(p.body.spawn.spawn_depth)
+                        .bind(p.body.spawn.spawn_max_depth)
+                        .bind(p.body.spawn.spawn_max_children)
+                        .bind(lease_id)
+                        .bind(lease_deadline)
+                        .bind(lease_incarnation)
+                        .bind(&env_region)
+                        .bind(&env_cell_id)
+                        .bind(p.body.dedicated_cpu)
+                        .bind(p.runtime.storage_layout.as_str())
+                        .bind(&pregenerated_env_id)
+                        .bind(p.body.desktop_wallpaper.as_str())
+                        .bind(p.body.cache_scope.as_deref())
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .map_err(insert_refused)?;
+                    scan_environment(&row)?
+                };
+                let prefetch = if host_id.is_none() {
+                    let inline_row = inline_warm::build_plain_inline_row(
+                        &environment,
+                        &org_state,
+                        &p.runtime,
+                        &p.body.project_spec,
+                    );
+                    inline_warm::try_prelease_in_insert_tx(
+                        &mut transaction,
+                        &mut environment,
+                        inline_row,
+                        direct_warm,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                (environment, prefetch, Vec::new())
+            }
         }
     } else {
         let mut admitted = p.body.clone();
@@ -1602,7 +1655,6 @@ async fn insert_environment_attempt(
         } else {
             environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?
         };
-        let profile_binding = prepared_sources.profile_binding.as_ref();
         let can_skip_select_join = source_snapshot_id.is_none()
             && p.body.network.is_none()
             && p.body.network_access.is_none()
@@ -1610,7 +1662,29 @@ async fn insert_environment_attempt(
             && p.body.tailscale.is_none()
             && host_id.is_none()
             && (preset_id.is_none() || p.preset_name.is_some());
-        const NON_PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
+        if let Some(metal_plan) = metal_v2
+            && can_skip_select_join
+            && admitted.project_spec.secrets.is_empty()
+            && admitted.project_spec.credentials.is_some()
+        {
+            fast_insert::try_combined_credentialed_metal_v2_insert(
+                &mut transaction,
+                p,
+                &admitted_project_spec,
+                preset_id,
+                &pregenerated_env_id,
+                name,
+                idle_stop_seconds,
+                idle_suspend_seconds,
+                idle_hibernate_seconds,
+                prepared_sources,
+                metal_plan,
+                org_mutation_lease,
+            )
+            .await?
+        } else {
+            let profile_binding = prepared_sources.profile_binding.as_ref();
+            const NON_PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
                 INSERT INTO environments
                     (org_id, created_by, preset_id, type, name,
                      cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
@@ -1653,144 +1727,147 @@ async fn insert_environment_attempt(
                     retry_count, environment_operation_generation, shutdown_at,
                     total_running_seconds, created_at, protected
                FROM env_ins"#;
-        let row = sqlx::query(NON_PLAIN_INSERT_SQL)
-            .bind(p.org_id)
-            .bind(&p.user.user_id)
-            .bind(preset_id)
-            .bind(p.env_type)
-            .bind(&name)
-            .bind(p.cpu_millicores)
-            .bind(p.memory_mb)
-            .bind(p.disk_gb)
-            .bind(p.isolation_tier)
-            .bind(p.ttl_seconds)
-            .bind(p.ttl_seconds)
-            .bind(&admitted_project_spec)
-            .bind(source_snapshot_id)
-            .bind(backend.as_str())
-            .bind(host_id.as_deref())
-            .bind(p.body.request_id.as_deref())
-            .bind(idle_stop_seconds)
-            .bind(p.runtime.systemd_workspace)
-            .bind(&p.runtime.profile)
-            .bind(idle_suspend_seconds)
-            .bind(idle_hibernate_seconds)
-            .bind(sqlx::types::Json(&p.body.labels))
-            .bind(p.body.visibility.as_str())
-            .bind(p.body.spawn.parent_environment_id.as_deref())
-            .bind(p.body.spawn.root_environment_id.as_deref())
-            .bind(p.body.spawn.spawn_depth)
-            .bind(p.body.spawn.spawn_max_depth)
-            .bind(p.body.spawn.spawn_max_children)
-            .bind(lease_id)
-            .bind(lease_deadline)
-            .bind(lease_incarnation)
-            .bind(&env_region)
-            .bind(&env_cell_id)
-            .bind(p.body.dedicated_cpu)
-            .bind(p.runtime.storage_layout.as_str())
-            .bind(&pregenerated_env_id)
-            .bind(p.body.desktop_wallpaper.as_str())
-            .bind(p.body.cache_scope.as_deref())
-            .bind(profile_binding.map(|b| b.profile_id.as_str()))
-            .bind(profile_binding.map(|b| b.profile_revision))
-            .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
-            .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(insert_refused)?;
-        let environment = if can_skip_select_join {
-            build_plain_inserted_environment_with_selection(
-                &row,
-                p,
-                preset_id,
-                name,
-                idle_stop_seconds,
-                idle_suspend_seconds,
-                idle_hibernate_seconds,
-                p.body.dedicated_cpu || p.isolation_tier == "confidential",
-                Some(prepared_sources.selection),
-            )?
-        } else {
-            let environment_id: String = row.try_get("id")?;
-            if let Some(snapshot_id) = source_snapshot_id {
-                let fork = (p.org_id, snapshot_id, environment_id.as_str());
-                super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork)
-                    .await?;
-            }
-            if let Some(network_id) = p.body.network.as_deref() {
-                // The node takes the environment's name, generated or chosen.
-                if !crate::environment_mesh::valid_node_name(&name) {
-                    return Err(invalid_node_name());
+            let row = sqlx::query(NON_PLAIN_INSERT_SQL)
+                .bind(p.org_id)
+                .bind(&p.user.user_id)
+                .bind(preset_id)
+                .bind(p.env_type)
+                .bind(&name)
+                .bind(p.cpu_millicores)
+                .bind(p.memory_mb)
+                .bind(p.disk_gb)
+                .bind(p.isolation_tier)
+                .bind(p.ttl_seconds)
+                .bind(p.ttl_seconds)
+                .bind(&admitted_project_spec)
+                .bind(source_snapshot_id)
+                .bind(backend.as_str())
+                .bind(host_id.as_deref())
+                .bind(p.body.request_id.as_deref())
+                .bind(idle_stop_seconds)
+                .bind(p.runtime.systemd_workspace)
+                .bind(&p.runtime.profile)
+                .bind(idle_suspend_seconds)
+                .bind(idle_hibernate_seconds)
+                .bind(sqlx::types::Json(&p.body.labels))
+                .bind(p.body.visibility.as_str())
+                .bind(p.body.spawn.parent_environment_id.as_deref())
+                .bind(p.body.spawn.root_environment_id.as_deref())
+                .bind(p.body.spawn.spawn_depth)
+                .bind(p.body.spawn.spawn_max_depth)
+                .bind(p.body.spawn.spawn_max_children)
+                .bind(lease_id)
+                .bind(lease_deadline)
+                .bind(lease_incarnation)
+                .bind(&env_region)
+                .bind(&env_cell_id)
+                .bind(p.body.dedicated_cpu)
+                .bind(p.runtime.storage_layout.as_str())
+                .bind(&pregenerated_env_id)
+                .bind(p.body.desktop_wallpaper.as_str())
+                .bind(p.body.cache_scope.as_deref())
+                .bind(profile_binding.map(|b| b.profile_id.as_str()))
+                .bind(profile_binding.map(|b| b.profile_revision))
+                .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
+                .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(insert_refused)?;
+            let environment = if can_skip_select_join {
+                build_plain_inserted_environment_with_selection(
+                    &row,
+                    p,
+                    preset_id,
+                    name,
+                    idle_stop_seconds,
+                    idle_suspend_seconds,
+                    idle_hibernate_seconds,
+                    p.body.dedicated_cpu || p.isolation_tier == "confidential",
+                    Some(prepared_sources.selection),
+                )?
+            } else {
+                let environment_id: String = row.try_get("id")?;
+                if let Some(snapshot_id) = source_snapshot_id {
+                    let fork = (p.org_id, snapshot_id, environment_id.as_str());
+                    super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork)
+                        .await?;
                 }
-                if let Some(requested_access) = p.body.network_access.as_deref() {
-                    let requested_rank = crate::api::mesh_peer::access_rank(requested_access);
-                    if requested_rank == 0 {
-                        return Err(AppError::BadRequest(
-                            "network_access must be ports, managed, or commands".into(),
-                        ));
+                if let Some(network_id) = p.body.network.as_deref() {
+                    // The node takes the environment's name, generated or chosen.
+                    if !crate::environment_mesh::valid_node_name(&name) {
+                        return Err(invalid_node_name());
                     }
-                    let network_policy: Option<String> = sqlx::query_scalar(
-                        "SELECT peer_access FROM mesh_network_policies \
+                    if let Some(requested_access) = p.body.network_access.as_deref() {
+                        let requested_rank = crate::api::mesh_peer::access_rank(requested_access);
+                        if requested_rank == 0 {
+                            return Err(AppError::BadRequest(
+                                "network_access must be ports, managed, or commands".into(),
+                            ));
+                        }
+                        let network_policy: Option<String> = sqlx::query_scalar(
+                            "SELECT peer_access FROM mesh_network_policies \
                          WHERE org_id = $1 AND network_id = $2",
-                    )
-                    .bind(p.org_id)
-                    .bind(network_id)
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-                    let effective_network_policy = network_policy.as_deref().unwrap_or("managed");
-                    if requested_rank > crate::api::mesh_peer::access_rank(effective_network_policy)
-                    {
-                        return Err(AppError::BadRequest(format!(
+                        )
+                        .bind(p.org_id)
+                        .bind(network_id)
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                        let effective_network_policy =
+                            network_policy.as_deref().unwrap_or("managed");
+                        if requested_rank
+                            > crate::api::mesh_peer::access_rank(effective_network_policy)
+                        {
+                            return Err(AppError::BadRequest(format!(
                             "network_access '{requested_access}' cannot widen above network '{network_id}' policy '{effective_network_policy}'"
                         ).into()));
+                        }
                     }
+                    crate::environment_mesh::insert_attachment_with_access(
+                        &mut transaction,
+                        &environment_id,
+                        &crate::environment_mesh::Attachment {
+                            org_id: p.org_id.to_owned(),
+                            network_id: network_id.to_owned(),
+                            node_name: name.clone(),
+                        },
+                        &p.user.user_id,
+                        p.body.network_access.as_deref(),
+                    )
+                    .await?;
+                } else if p.body.network_access.is_some() {
+                    return Err(AppError::BadRequest(
+                        "network_access requires network to be set".into(),
+                    ));
                 }
-                crate::environment_mesh::insert_attachment_with_access(
-                    &mut transaction,
-                    &environment_id,
-                    &crate::environment_mesh::Attachment {
-                        org_id: p.org_id.to_owned(),
-                        network_id: network_id.to_owned(),
-                        node_name: name.clone(),
-                    },
-                    &p.user.user_id,
-                    p.body.network_access.as_deref(),
-                )
-                .await?;
-            } else if p.body.network_access.is_some() {
-                return Err(AppError::BadRequest(
-                    "network_access requires network to be set".into(),
-                ));
-            }
-            if let Some(reference) = p.body.network_policy.as_deref() {
-                super::network_policies::select_in(
-                    &mut transaction,
-                    p.org_id,
-                    &environment_id,
-                    reference,
-                )
-                .await?;
-            }
-            if let Some(tailscale) = p.body.tailscale.as_ref() {
-                super::tailscale_connections::attach_on_create(
-                    &mut transaction,
-                    p.org_id,
-                    &environment_id,
-                    tailscale,
-                )
-                .await?;
-            }
-            let sql = format!(
-                "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
-            );
-            let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(&environment_id)
-                .fetch_one(&mut *transaction)
-                .await?;
-            scan_environment(&row)?
-        };
-        (environment, None, prepared_sources.withheld_credentials)
+                if let Some(reference) = p.body.network_policy.as_deref() {
+                    super::network_policies::select_in(
+                        &mut transaction,
+                        p.org_id,
+                        &environment_id,
+                        reference,
+                    )
+                    .await?;
+                }
+                if let Some(tailscale) = p.body.tailscale.as_ref() {
+                    super::tailscale_connections::attach_on_create(
+                        &mut transaction,
+                        p.org_id,
+                        &environment_id,
+                        tailscale,
+                    )
+                    .await?;
+                }
+                let sql = format!(
+                    "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
+                );
+                let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(&environment_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                scan_environment(&row)?
+            };
+            (environment, None, prepared_sources.withheld_credentials)
+        }
     };
     if let Some(spec) = p.import_spec {
         super::environment_import::insert_import_in(
@@ -5441,7 +5518,9 @@ credentials: {profile: user/work}
         let quota = admission_quota(&fixture.pool, &fixture.org_id)
             .await
             .unwrap();
-        let plan = inline_warm::MetalV2InsertPlan;
+        let plan = inline_warm::MetalV2InsertPlan {
+            has_front_doors: false,
+        };
         let (env, prefetch, _withheld) = insert_environment_with_inline_row(
             &fixture.pool,
             InsertEnvironmentParams {
@@ -5519,6 +5598,262 @@ credentials: {profile: user/work}
                 .await
                 .unwrap();
         assert_eq!(log_count, 3);
+
+        fixture.cleanup().await;
+    }
+
+    /// #8613: explicit-named plain `metal-v2` create (`--no-profile --name ...`)
+    /// also folds `creating`/gen 1, claim, backend, logs, and journal into 1 TX.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_plain_metal_v2_explicit_name_fast_insert_folds_claim_and_backend_in_single_tx() {
+        let fixture = QuotaFixture::new(4, 10).await;
+        let explicit_name = format!("metal-explicit-{}", generate_short_id());
+        let body = CreateEnvironmentBody {
+            name: Some(explicit_name.clone()),
+            project_spec: codewire_project::ProjectSpec {
+                image: "ghcr.io/example/workspace:v1".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quota = admission_quota(&fixture.pool, &fixture.org_id)
+            .await
+            .unwrap();
+        let plan = inline_warm::MetalV2InsertPlan {
+            has_front_doors: false,
+        };
+        let (env, prefetch, _withheld) = insert_environment_with_inline_row(
+            &fixture.pool,
+            InsertEnvironmentParams {
+                credit_enforcement: CreditEnforcement::Off,
+                org_id: &fixture.org_id,
+                user: &fixture.user,
+                preset_id: None,
+                preset_name: None,
+                env_type: "sandbox",
+                name: Some(explicit_name.clone()),
+                cpu_millicores: 1000,
+                memory_mb: 1024,
+                disk_gb: 20,
+                isolation_tier: "standard",
+                ttl_seconds: Some(1800),
+                body: &body,
+                runtime: RecordedRuntime {
+                    systemd_workspace: false,
+                    profile: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                    storage_layout: Default::default(),
+                },
+                quota,
+                standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
+            },
+            None,
+            Some(&plan),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(env.name.as_deref(), Some(explicit_name.as_str()));
+        assert_eq!(env.state, "creating");
+        assert_eq!(env.operation_generation, 1);
+        match prefetch.map(|b| *b) {
+            Some(inline_warm::InlineWarmPrefetch::PreClaimedMetal {
+                row,
+                precommitted_binding,
+                ..
+            }) => {
+                assert_eq!(row.state, "creating");
+                assert_eq!(row.operation_generation, 1);
+                assert!(precommitted_binding.is_none());
+            }
+            other => panic!(
+                "expected PreClaimedMetal prefetch for explicit-name metal-v2, got {:?}",
+                other.is_some()
+            ),
+        }
+
+        fixture.cleanup().await;
+    }
+
+    /// #8613: credentialed (`--profile`) `metal-v2` create folds `environments`
+    /// (`creating`/gen 1), `platform_environment_access_bindings`, generation-1
+    /// claim, `sandbox_environment_backend`, and pre-committed
+    /// `sandbox_workspace_bindings` + `sandbox_egress_enforcement` into a single
+    /// Postgres transaction.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_credentialed_metal_v2_fast_insert_folds_claim_backend_and_binding_in_single_tx() {
+        let fixture = QuotaFixture::new(4, 10).await;
+        let profile_id = uuid::Uuid::new_v4().to_string();
+        let mut seed_tx = fixture.pool.begin().await.unwrap();
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *seed_tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO platform_access_profiles \
+                (id, user_id, name, current_revision) \
+             VALUES ($1, $2, 'metal-fast-profile', 1)",
+        )
+        .bind(&profile_id)
+        .bind(&fixture.user.user_id)
+        .execute(&mut *seed_tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO platform_access_profile_revisions (profile_id, revision) \
+             VALUES ($1, 1)",
+        )
+        .bind(&profile_id)
+        .execute(&mut *seed_tx)
+        .await
+        .unwrap();
+        seed_tx.commit().await.unwrap();
+
+        let body = CreateEnvironmentBody {
+            confirm_personal_credentials: true,
+            confirmed_with: codewire_platform_credentials::ConfirmedWith::SignIn,
+            project_spec: codewire_project::ProjectSpec {
+                image: "ghcr.io/example/workspace:v1".into(),
+                credentials: Some(codewire_project::CredentialBinding {
+                    profile: format!("platform:id:{profile_id}"),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quota = admission_quota(&fixture.pool, &fixture.org_id)
+            .await
+            .unwrap();
+        let plan = inline_warm::MetalV2InsertPlan {
+            has_front_doors: true,
+        };
+        let (env, prefetch, _withheld) = insert_environment_with_inline_row(
+            &fixture.pool,
+            InsertEnvironmentParams {
+                credit_enforcement: CreditEnforcement::Off,
+                org_id: &fixture.org_id,
+                user: &fixture.user,
+                preset_id: None,
+                preset_name: None,
+                env_type: "sandbox",
+                name: None,
+                cpu_millicores: 1000,
+                memory_mb: 1024,
+                disk_gb: 20,
+                isolation_tier: "standard",
+                ttl_seconds: Some(1800),
+                body: &body,
+                runtime: RecordedRuntime {
+                    systemd_workspace: false,
+                    profile: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                    storage_layout: Default::default(),
+                },
+                quota,
+                standard_runtime: None,
+                region: crate::api::regions::DEFAULT_REGION,
+                cell_id: crate::api::regions::DEFAULT_CELL_ID,
+                import_spec: None,
+            },
+            None,
+            Some(&plan),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(env.state, "creating");
+        assert_eq!(env.operation_generation, 1);
+        let (preclaimed_row, preclaimed_run_id, precommitted) = match prefetch.map(|b| *b) {
+            Some(inline_warm::InlineWarmPrefetch::PreClaimedMetal {
+                row,
+                run_id,
+                precommitted_binding: Some(precommitted),
+                ..
+            }) => (*row, run_id, precommitted),
+            other => panic!(
+                "expected PreClaimedMetal with precommitted_binding, got {:?}",
+                other.is_some()
+            ),
+        };
+        assert_eq!(preclaimed_row.state, "creating");
+        assert_eq!(preclaimed_row.operation_generation, 1);
+        assert!(precommitted.wants_interception);
+        assert_eq!(precommitted.vm_id, crate::sandbox::claim_name(&env.id));
+
+        let claim_run: String = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM environment_operation_generation_claims \
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&env.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim_run, preclaimed_run_id);
+
+        let (backend_ns, backend_pod_uid, backend_claim_uid): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT namespace, pod_uid, sandbox_claim_uid \
+               FROM sandbox_environment_backend WHERE environment_id = $1",
+        )
+        .bind(&env.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            backend_ns,
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        );
+        assert_eq!(
+            backend_pod_uid.as_deref(),
+            Some(precommitted.claim_uid.as_str())
+        );
+        assert_eq!(
+            backend_claim_uid.as_deref(),
+            Some(precommitted.claim_uid.as_str())
+        );
+
+        let (binding_env, binding_interception, binding_released): (String, bool, bool) =
+            sqlx::query_as(
+                "SELECT environment_id, interception, released_at IS NOT NULL \
+                   FROM sandbox_workspace_bindings WHERE pod_uid = $1",
+            )
+            .bind(&precommitted.claim_uid)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(binding_env, env.id);
+        assert!(binding_interception);
+        assert!(!binding_released);
+
+        let mut cleanup_tx = fixture.pool.begin().await.unwrap();
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM platform_environment_access_bindings WHERE environment_id = $1")
+            .bind(&env.id)
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM platform_access_profile_revisions WHERE profile_id = $1")
+            .bind(&profile_id)
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM platform_access_profiles WHERE id = $1")
+            .bind(&profile_id)
+            .execute(&mut *cleanup_tx)
+            .await
+            .unwrap();
+        cleanup_tx.commit().await.unwrap();
 
         fixture.cleanup().await;
     }

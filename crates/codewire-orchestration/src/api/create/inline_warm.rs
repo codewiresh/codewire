@@ -36,7 +36,9 @@ use crate::worker::create::direct_warm::{
     try_claim_and_lease_direct_slot_in_tx_with_preload, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
-use crate::worker::create::metal_inline::{MetalInlineCreateContext, try_metal_v2_inline_create};
+use crate::worker::create::metal_inline::{
+    MetalInlineCreateContext, PrecommittedMetalBinding, try_metal_v2_inline_create,
+};
 use crate::worker::create::{
     CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
     load_environment_template_config_for_runtime, pool_route,
@@ -87,13 +89,38 @@ pub(crate) struct DirectWarmInsertPlan<'a> {
     pub(crate) prewarm_browser: bool,
 }
 
-/// Prepared plain `metal-v2` context verified outside Postgres so
-/// `insert_environment` can atomically insert `environments` (`creating`/gen 1)
-/// + claim generation 1 + insert the `metal-v2` backend row in one commit (#8613).
-pub(crate) struct MetalV2InsertPlan;
+/// Prepared non-confidential `metal-v2` context verified outside Postgres so
+/// `insert_environment` can atomically insert `environments` (`creating`/gen 1),
+/// claim generation 1, insert the `metal-v2` backend row, and (for `--profile`
+/// creates) pre-commit the credentialed workspace binding in one commit (#8613).
+pub(crate) struct MetalV2InsertPlan {
+    pub(crate) has_front_doors: bool,
+}
 
-/// Verifies plain non-confidential `metal-v2` eligibility before
-/// `insert_environment` opens its Postgres transaction (#8613).
+/// Pure eligibility gate for `prepare_metal_v2_insert`, covering both plain
+/// (`--no-profile`) and credentialed (`--profile`) non-confidential `metal-v2`
+/// sandboxes (#8613).
+fn is_metal_v2_fast_insert_eligible(
+    body: &CreateEnvironmentBody,
+    isolation_tier: &str,
+    runtime_profile: &str,
+    has_metal_driver: bool,
+    org_allowed: bool,
+) -> bool {
+    runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && isolation_tier != "confidential"
+        && has_metal_driver
+        && org_allowed
+        && body.placement_host.is_none()
+        && body.source_snapshot_id.is_none()
+        && body.project_spec.secrets.is_empty()
+        && body.network.is_none()
+        && body.network_policy.is_none()
+        && body.tailscale.is_none()
+}
+
+/// Verifies non-confidential `metal-v2` eligibility (both `--no-profile` and
+/// `--profile`) before `insert_environment` opens its Postgres transaction (#8613).
 pub(crate) fn prepare_metal_v2_insert(
     state: &ApiState,
     org_id: &str,
@@ -101,22 +128,18 @@ pub(crate) fn prepare_metal_v2_insert(
     isolation_tier: &str,
     runtime_profile: &str,
 ) -> Option<MetalV2InsertPlan> {
-    if runtime_profile != RUNTIME_PROFILE_METAL_V2 || isolation_tier == "confidential" {
-        return None;
-    }
     let wctx = state.inline_worker.as_ref()?;
     let runtime = wctx.runtime.as_deref()?;
-    if !runtime.has_metal_driver() || !runtime.metal_v2_allowed_for_org(org_id) {
-        return None;
-    }
-    let plain_sandbox = body.placement_host.is_none()
-        && body.source_snapshot_id.is_none()
-        && body.project_spec.secrets.project.is_empty()
-        && body.project_spec.credentials.is_none()
-        && body.network.is_none()
-        && body.network_policy.is_none()
-        && body.tailscale.is_none();
-    plain_sandbox.then_some(MetalV2InsertPlan)
+    let eligible = is_metal_v2_fast_insert_eligible(
+        body,
+        isolation_tier,
+        runtime_profile,
+        runtime.has_metal_driver(),
+        runtime.metal_v2_allowed_for_org(org_id),
+    );
+    eligible.then_some(MetalV2InsertPlan {
+        has_front_doors: wctx.front_doors.is_some(),
+    })
 }
 
 /// Verifies plain direct-warm eligibility and ensures sandbox namespace
@@ -212,13 +235,15 @@ pub(crate) enum InlineWarmPrefetch {
     /// Plain direct-warm candidate already checked inside `insert_environment`
     /// and found no ready slot (or no pool match); skip redundant probes.
     DirectWarmMissed,
-    /// Plain `metal-v2` create already claimed generation 1, transitioned
-    /// `pending -> creating`, and inserted its `metal-v2` backend row
+    /// Non-confidential `metal-v2` create already claimed generation 1,
+    /// transitioned `pending -> creating`, inserted its `metal-v2` backend row,
+    /// and (for `--profile` creates) pre-committed its workspace binding
     /// atomically inside `insert_environment`'s commit (#8613).
     PreClaimedMetal {
         row: Box<EnvironmentRow>,
         run_id: String,
         preset_template_config: Option<(String, String)>,
+        precommitted_binding: Option<PrecommittedMetalBinding>,
     },
     /// Non-preleased prefetch carrying the in-memory candidate row and preset
     /// template config.
@@ -252,13 +277,17 @@ impl InlineWarmPrefetch {
                 Some(Box::new(Self::PreLeasedDirect(preleased)))
             }
             Some(Self::DirectWarmMissed) => Some(Box::new(Self::DirectWarmMissed)),
-            Some(Self::PreClaimedMetal { row, run_id, .. }) => {
-                Some(Box::new(Self::PreClaimedMetal {
-                    row,
-                    run_id,
-                    preset_template_config,
-                }))
-            }
+            Some(Self::PreClaimedMetal {
+                row,
+                run_id,
+                precommitted_binding,
+                ..
+            }) => Some(Box::new(Self::PreClaimedMetal {
+                row,
+                run_id,
+                preset_template_config,
+                precommitted_binding,
+            })),
             Some(Self::Standard { row, .. }) => Self::standard(row, preset_template_config),
             None => Self::standard(None, preset_template_config),
         }
@@ -507,19 +536,25 @@ async fn try_inline_metal_create_inner(
     pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
     let accepted_at = std::time::Instant::now();
-    let (prefetched_row, prefetched_template_config, preclaimed_run_id) = match prefetch.map(|b| *b)
-    {
-        Some(InlineWarmPrefetch::PreClaimedMetal {
-            row,
-            run_id,
-            preset_template_config,
-        }) => (Some(*row), preset_template_config, Some(run_id)),
-        Some(InlineWarmPrefetch::Standard {
-            row,
-            preset_template_config,
-        }) => (row.map(|r| *r), preset_template_config, None),
-        _ => (None, None, None),
-    };
+    let (prefetched_row, prefetched_template_config, preclaimed_run_id, precommitted_binding) =
+        match prefetch.map(|b| *b) {
+            Some(InlineWarmPrefetch::PreClaimedMetal {
+                row,
+                run_id,
+                preset_template_config,
+                precommitted_binding,
+            }) => (
+                Some(*row),
+                preset_template_config,
+                Some(run_id),
+                precommitted_binding,
+            ),
+            Some(InlineWarmPrefetch::Standard {
+                row,
+                preset_template_config,
+            }) => (row.map(|r| *r), preset_template_config, None, None),
+            _ => (None, None, None, None),
+        };
     let created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
 
     let authority = match preclaimed_run_id {
@@ -556,6 +591,7 @@ async fn try_inline_metal_create_inner(
     let inline = MetalInlineCreateContext {
         prefetched_row,
         prefetched_template_config,
+        precommitted_binding,
         org_mutation_lease,
         created_audit,
         accepted_at,
@@ -1206,6 +1242,108 @@ mod tests {
         });
         assert!(!is_inline_metal_v2_eligible(
             &hosted,
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn metal_v2_fast_insert_eligibility_covers_no_profile_and_profile_and_rejects_ineligible() {
+        let plain = CreateEnvironmentBody::default();
+        assert!(is_metal_v2_fast_insert_eligible(
+            &plain,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        // Credentialed (--profile) non-confidential metal-v2 create is eligible (#8613).
+        let mut with_profile = CreateEnvironmentBody::default();
+        with_profile.project_spec.credentials = Some(codewire_project::CredentialBinding {
+            profile: "default".to_owned(),
+        });
+        assert!(is_metal_v2_fast_insert_eligible(
+            &with_profile,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        // Non-metal-v2, confidential, missing driver, or disallowed org are excluded.
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &plain, "standard", "standard", true, true
+        ));
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &plain,
+            "confidential",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &plain,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            false,
+            true
+        ));
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &plain,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            false
+        ));
+
+        // Snapshot, host placement, secrets, network, network_policy, and tailscale are excluded.
+        let mut with_snapshot = plain.clone();
+        with_snapshot.source_snapshot_id = Some("snap-1".to_owned());
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &with_snapshot,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        let mut with_host = plain.clone();
+        with_host.placement_host = Some("host-1".to_owned());
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &with_host,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        let mut with_secrets = with_profile.clone();
+        with_secrets.project_spec.secrets.project = "proj-1".to_owned();
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &with_secrets,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        let mut with_network = plain.clone();
+        with_network.network = Some("mesh-1".to_owned());
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &with_network,
+            "standard",
+            RUNTIME_PROFILE_METAL_V2,
+            true,
+            true
+        ));
+
+        let mut with_policy = plain;
+        with_policy.network_policy = Some("restricted".to_owned());
+        assert!(!is_metal_v2_fast_insert_eligible(
+            &with_policy,
+            "standard",
             RUNTIME_PROFILE_METAL_V2,
             true,
             true
