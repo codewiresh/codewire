@@ -1,8 +1,16 @@
 //! Request limits applied per orchestration replica, on top of the listener's
 //! connection limits (design §3.6):
 //!
-//! - a peer-IP token bucket, checked before any TokenReview, so a flood is
-//!   refused with `resource_exhausted` at no review cost;
+//! - a peer-IP token bucket for standard Pod and unauthenticated requests,
+//!   checked before any TokenReview so a flood is refused with
+//!   `resource_exhausted` at no review cost;
+//! - for `metal-v2` VMs sharing one `cw-metal-worker` Pod IP, a higher
+//!   per-worker-node pre-review cap ([`METAL_PEER_BURST`] /
+//!   [`METAL_PEER_REQUESTS_PER_SECOND`]), a per-peer failed-auth bucket
+//!   (5-token burst, 1/s) that blocks forged `cwmv2.` floods before
+//!   attestation, and a per-verified-VM identity bucket (5-token burst, 1/s)
+//!   so concurrent VMs on one worker never starve each other while a single
+//!   VM's flood is capped;
 //! - at most [`MAX_REVIEWS_IN_FLIGHT`] TokenReviews in flight, where waiting
 //!   longer than [`REVIEW_SLOT_WAIT`] for a slot is `unavailable`;
 //! - one request in flight per reviewed Pod UID;
@@ -22,6 +30,13 @@ use tokio::time::Instant;
 pub const PEER_REQUESTS_PER_SECOND: f64 = 1.0;
 /// Requests one idle peer IP may send at once.
 pub const PEER_BURST: f64 = 5.0;
+/// Sustained `metal-v2` requests per second from one shared `cw-metal-worker`
+/// Pod IP. Individual VMs remain capped at [`PEER_REQUESTS_PER_SECOND`] /
+/// [`PEER_BURST`] in `identities`.
+pub const METAL_PEER_REQUESTS_PER_SECOND: f64 = 64.0;
+/// Burst of `metal-v2` requests from one shared `cw-metal-worker` Pod IP
+/// (matches the 256-VM per-worker density ceiling).
+pub const METAL_PEER_BURST: f64 = 256.0;
 /// Peer buckets tracked at once. Past this, full (idle) buckets are dropped,
 /// and a new peer is refused if every tracked peer is still limited.
 pub const MAX_TRACKED_PEERS: usize = 4096;
@@ -44,6 +59,9 @@ const MAX_TRACKED_RELAY_ENVIRONMENTS: usize = 4096;
 /// All request limits of one replica.
 pub struct RequestLimits {
     peers: PeerRateLimiter,
+    metal_peers: PeerRateLimiter,
+    metal_auth_failures: PeerRateLimiter,
+    identities: RateLimiter<String>,
     reviews: Arc<Semaphore>,
     pods: PodSlots,
     relay_pairs: RelayPairs,
@@ -53,6 +71,17 @@ impl Default for RequestLimits {
     fn default() -> Self {
         Self {
             peers: PeerRateLimiter::new(PEER_REQUESTS_PER_SECOND, PEER_BURST, MAX_TRACKED_PEERS),
+            metal_peers: PeerRateLimiter::new(
+                METAL_PEER_REQUESTS_PER_SECOND,
+                METAL_PEER_BURST,
+                MAX_TRACKED_PEERS,
+            ),
+            metal_auth_failures: PeerRateLimiter::new(
+                PEER_REQUESTS_PER_SECOND,
+                PEER_BURST,
+                MAX_TRACKED_PEERS,
+            ),
+            identities: RateLimiter::new(PEER_REQUESTS_PER_SECOND, PEER_BURST, MAX_TRACKED_PODS),
             reviews: Arc::new(Semaphore::new(MAX_REVIEWS_IN_FLIGHT)),
             pods: PodSlots::default(),
             relay_pairs: RelayPairs::default(),
@@ -63,6 +92,39 @@ impl Default for RequestLimits {
 impl RequestLimits {
     pub fn allow_peer(&self, peer: IpAddr) -> bool {
         self.peers.try_take(peer, Instant::now())
+    }
+
+    /// Pre-review node-level safety cap for syntactically valid `metal-v2`
+    /// requests sharing a `cw-metal-worker` Pod IP.
+    pub fn allow_metal_peer(&self, peer: IpAddr) -> bool {
+        self.metal_peers.try_take(peer, Instant::now())
+    }
+
+    /// Read-only check that `peer` has not exhausted its failed `metal-v2`
+    /// authentication budget, blocking forged-token floods before attestation.
+    pub fn metal_auth_failures_allow(&self, peer: IpAddr) -> bool {
+        self.metal_auth_failures.would_allow(&peer, Instant::now())
+    }
+
+    /// Charges `peer`'s failed `metal-v2` authentication bucket after a
+    /// rejected attestation or peer-IP mismatch.
+    pub fn record_metal_auth_failure(&self, peer: IpAddr) {
+        let _ = self.metal_auth_failures.try_take(peer, Instant::now());
+    }
+
+    /// Read-only check that a previously verified VM identity still has a
+    /// token available, so a flooding VM is rejected before consuming
+    /// worker-node budget or attestation slots without letting forged IDs
+    /// insert into the map.
+    pub fn identity_would_allow(&self, identity_key: &str) -> bool {
+        self.identities.would_allow(identity_key, Instant::now())
+    }
+
+    /// Per-verified-VM fairness bucket for `metal-v2` sandboxes sharing a
+    /// worker Pod IP.
+    pub fn allow_identity(&self, identity_key: &str) -> bool {
+        self.identities
+            .try_take(identity_key.to_owned(), Instant::now())
     }
 
     /// A TokenReview slot, or `None` when none frees within the wait.
@@ -141,6 +203,24 @@ impl<K: Hash + Eq> RateLimiter<K> {
         let elapsed = now.saturating_duration_since(bucket.updated).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.rate).min(self.burst);
         bucket.updated = now;
+    }
+
+    /// Returns `true` when `key` is untracked or has at least one token
+    /// available at `now`, without inserting a new entry or spending a token.
+    pub fn would_allow<Q>(&self, key: &Q, now: Instant) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(bucket) = buckets.get_mut(key) else {
+            return true;
+        };
+        self.refill(bucket, now);
+        bucket.tokens >= 1.0
     }
 
     pub fn try_take(&self, peer: K, now: Instant) -> bool {
@@ -367,6 +447,24 @@ mod tests {
         // Once the tracked peers have refilled, their buckets are dropped.
         assert!(limiter.try_take(peer(3), start + Duration::from_secs(5)));
         assert!(limiter.buckets.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn would_allow_is_read_only_and_tracks_exhaustion_and_refill() {
+        let limiter = RateLimiter::<String>::new(1.0, 2.0, 4);
+        let start = Instant::now();
+        assert!(limiter.would_allow("untracked-vm", start));
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 0);
+
+        assert!(limiter.try_take("vm-a".to_owned(), start));
+        assert!(limiter.would_allow("vm-a", start));
+        assert!(limiter.try_take("vm-a".to_owned(), start));
+        assert!(!limiter.would_allow("vm-a", start));
+        assert!(!limiter.would_allow("vm-a", start + Duration::from_millis(900)));
+        assert!(limiter.would_allow("vm-a", start + Duration::from_millis(1000)));
+        // Sibling identity remains unaffected.
+        assert!(limiter.would_allow("vm-b", start));
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

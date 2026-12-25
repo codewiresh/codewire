@@ -117,6 +117,18 @@ pub fn is_metal_v2_token(token: &str) -> bool {
     token.starts_with(METAL_V2_TOKEN_PREFIX)
 }
 
+/// Parse a syntactically valid `metal-v2` binding or sandbox-API-proxy bearer
+/// token and return its claimed `vm_id` without attesting the secret.
+pub(crate) fn parse_metal_v2_binding_vm_id(token: &str, sandbox_api_proxy: bool) -> Option<&str> {
+    let (kind, vm_id) = parse_metal_v2_token(token)?;
+    let expected = if sandbox_api_proxy {
+        AttestTokenKind::SandboxApiProxy
+    } else {
+        AttestTokenKind::Daemon
+    };
+    (kind == expected).then_some(vm_id)
+}
+
 /// Extract a Bearer token from HTTP `Authorization` headers when it carries
 /// the `metal-v2` scoped credential prefix.
 pub fn metal_v2_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {

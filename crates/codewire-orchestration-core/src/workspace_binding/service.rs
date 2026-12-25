@@ -423,9 +423,6 @@ impl WorkspaceBindingState {
         peer: Option<IpAddr>,
     ) -> Result<Caller, BindError> {
         let peer = peer.ok_or(BindError::Unavailable)?;
-        if !self.limits.allow_peer(peer) {
-            return Err(BindError::ResourceExhausted);
-        }
         self.authenticate_peer(
             headers,
             peer,
@@ -436,8 +433,9 @@ impl WorkspaceBindingState {
         .await
     }
 
-    /// Authenticates `headers` from an already rate-checked `peer`. When
-    /// `live` is true, bypasses positive TokenReview and Pod metadata caches.
+    /// Authenticates `headers` from `peer`, enforcing pre-review and
+    /// per-identity rate limits. When `live` is true, bypasses positive
+    /// TokenReview and Pod metadata caches.
     async fn authenticate_peer(
         &self,
         headers: &HeaderMap,
@@ -446,7 +444,40 @@ impl WorkspaceBindingState {
         take_pod_slot: bool,
         auth_mode: BindingAuthMode,
     ) -> Result<Caller, BindError> {
-        let raw_token = bearer_token(headers).map_err(identity_error)?;
+        let raw_token_opt = bearer_token(headers).ok();
+        let is_metal_request = {
+            let metal_vm_id = raw_token_opt.as_deref().and_then(|token| {
+                self.runtime()
+                    .is_ok_and(|r| r.has_metal_driver())
+                    .then(|| {
+                        crate::runtime::metal::parse_metal_v2_binding_vm_id(
+                            token,
+                            auth_mode == BindingAuthMode::SandboxApiProxy,
+                        )
+                    })
+                    .flatten()
+            });
+            if let Some(vm_id) = metal_vm_id {
+                // Multiple `metal-v2` VMs on one `cw-metal-worker` node share the
+                // worker Pod IP. Gate forged-token floods on the peer's failure
+                // bucket, reject already-throttled VMs before attestation, and cap
+                // total worker-node burst before spending an attestation slot.
+                if !self.limits.metal_auth_failures_allow(peer)
+                    || !self.limits.identity_would_allow(vm_id)
+                    || !self.limits.allow_metal_peer(peer)
+                {
+                    return Err(BindError::ResourceExhausted);
+                }
+                true
+            } else {
+                if !self.limits.allow_peer(peer) {
+                    return Err(BindError::ResourceExhausted);
+                }
+                false
+            }
+        };
+
+        let raw_token = raw_token_opt.ok_or(BindError::Unauthenticated)?;
         let (identity, attested_confidential) = if raw_token
             .starts_with(codewire_daemon_proto::CONFIDENTIAL_ATTESTED_BINDING_TOKEN_PREFIX)
         {
@@ -459,13 +490,11 @@ impl WorkspaceBindingState {
             // §4.1: reject garbage before spending a TokenReview slot.
             // `metal-v2` VMs present scoped `cwmv2.<kind>.<vm_id>.<secret>`
             // tokens attested directly against `cw-metal-worker`, not K8s JWSs.
-            let is_metal_token = crate::runtime::metal::is_metal_v2_token(&raw_token)
-                && self.runtime().is_ok_and(|r| r.has_metal_driver());
-            if !is_metal_token {
+            if !is_metal_request {
                 pre_review_bearer_filter(headers).map_err(identity_error)?;
             }
             // §4.2: TokenReview (or metal-v2 worker attestation) for non-confidential Pods.
-            let identity = {
+            let review_result = {
                 let _slot = self
                     .limits
                     .review_slot()
@@ -473,22 +502,48 @@ impl WorkspaceBindingState {
                     .ok_or(BindError::Unavailable)?;
                 match auth_mode {
                     BindingAuthMode::SandboxApiProxy => {
-                        self.review_sandbox_api_proxy(headers).await?
+                        self.review_sandbox_api_proxy(headers).await
                     }
-                    BindingAuthMode::WorkspaceBinding if live => self.review_live(headers).await?,
-                    BindingAuthMode::WorkspaceBinding => self.review(headers).await?,
+                    BindingAuthMode::WorkspaceBinding if live => self.review_live(headers).await,
+                    BindingAuthMode::WorkspaceBinding => self.review(headers).await,
+                }
+            };
+            let identity = match review_result {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if is_metal_request
+                        && matches!(
+                            error,
+                            BindError::Unauthenticated | BindError::PermissionDenied
+                        )
+                    {
+                        self.limits.record_metal_auth_failure(peer);
+                    }
+                    return Err(error);
                 }
             };
             if auth_mode == BindingAuthMode::SandboxApiProxy
                 && identity.purpose() != PodIdentityPurpose::SandboxApiProxy
             {
+                if is_metal_request {
+                    self.limits.record_metal_auth_failure(peer);
+                }
                 return Err(BindError::PermissionDenied);
             }
             (identity, false)
         };
 
-        // §4.3: the sandbox namespace only, one request per reviewed Pod.
-        self.in_sandbox_namespace(&identity)?;
+        // §4.3: the sandbox namespace only, per-VM fairness for shared-IP
+        // `metal-v2` workers, and one request in flight per reviewed Pod.
+        if let Err(error) = self.in_sandbox_namespace(&identity) {
+            if is_metal_request {
+                self.limits.record_metal_auth_failure(peer);
+            }
+            return Err(error);
+        }
+        if is_metal_request && !self.limits.allow_identity(identity.pod_name()) {
+            return Err(BindError::ResourceExhausted);
+        }
         let slot = if take_pod_slot {
             Some(
                 self.limits
@@ -499,8 +554,18 @@ impl WorkspaceBindingState {
         } else {
             None
         };
-        self.attest_checked(identity, peer, slot, live, attested_confidential)
+        match self
+            .attest_checked(identity, peer, slot, live, attested_confidential)
             .await
+        {
+            Ok(caller) => Ok(caller),
+            Err(error) => {
+                if is_metal_request && error == BindError::PermissionDenied {
+                    self.limits.record_metal_auth_failure(peer);
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn verify_attested_confidential(
@@ -769,9 +834,6 @@ impl WorkspaceBindingState {
         peer: Option<IpAddr>,
     ) -> Result<BoundCaller, BindError> {
         let peer = peer.ok_or(BindError::Unavailable)?;
-        if !self.limits.allow_peer(peer) {
-            return Err(BindError::ResourceExhausted);
-        }
         let caller = self
             .authenticate_peer(headers, peer, true, true, BindingAuthMode::WorkspaceBinding)
             .await?;
@@ -787,9 +849,6 @@ impl WorkspaceBindingState {
         peer: Option<IpAddr>,
     ) -> Result<BoundCaller, BindError> {
         let peer = peer.ok_or(BindError::Unavailable)?;
-        if !self.limits.allow_peer(peer) {
-            return Err(BindError::ResourceExhausted);
-        }
         let caller = self
             .authenticate_peer(headers, peer, true, true, BindingAuthMode::SandboxApiProxy)
             .await?;

@@ -230,7 +230,7 @@ impl TwoPodStore {
                 isolation_tier: "standard".into(),
                 working_directory: String::new(),
                 defaults: None,
-                interception: None,
+                interception: Some(false),
                 bound_hosts: Vec::new(),
                 has_access_profile_binding: true,
                 has_network_policy_assignment: true,
@@ -390,4 +390,402 @@ async fn behind_a_masquerading_node_ip_no_pod_is_served() {
             pod.uid
         );
     }
+}
+
+/// Shared `cw-metal-worker` Pod IP presented by all Metal V2 VMs on one node.
+const METAL_WORKER_IP: Ipv4Addr = Ipv4Addr::new(10, 244, 9, 50);
+const METAL_ATTACKER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 244, 9, 99));
+const METAL_TEST_AUTH_TOKEN: &str = "synthetic-metal-worker-token";
+
+#[derive(Default)]
+struct MetalStore {
+    bound: Mutex<HashMap<String, LiveBinding>>,
+}
+
+impl MetalStore {
+    fn insert(&self, pod_uid: &str, vm_id: &str, env_id: &str) {
+        self.bound.lock().unwrap().insert(
+            pod_uid.to_owned(),
+            LiveBinding {
+                environment_id: env_id.to_owned(),
+                pod_uid: pod_uid.to_owned(),
+                namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                pod_name: vm_id.to_owned(),
+                claim_uid: pod_uid.to_owned(),
+                sandbox_uid: pod_uid.to_owned(),
+                operation_generation: 1,
+                projection_selection_sha256: None,
+                managed_credential_clients: String::new(),
+                credential_scope: WorkspaceCredentialScope::Pod,
+                environment_generation: 1,
+                isolation_tier: "standard".to_owned(),
+                working_directory: String::new(),
+                defaults: None,
+                interception: Some(false),
+                bound_hosts: Vec::new(),
+                has_access_profile_binding: true,
+                has_network_policy_assignment: true,
+                has_lockdown_refusal: true,
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl BindingStore for MetalStore {
+    async fn live_binding(
+        &self,
+        pod_uid: &str,
+        _namespace: &str,
+        _pod_name: &str,
+    ) -> Result<Option<LiveBinding>, BindingStoreUnavailable> {
+        Ok(self.bound.lock().unwrap().get(pod_uid).cloned())
+    }
+
+    async fn record_interception(
+        &self,
+        _pod_uid: &str,
+        decided: bool,
+        _bound_secrets: &[codewire_access::FirstBindSecret],
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Ok(decided)
+    }
+
+    async fn first_bind_secrets(
+        &self,
+        _binding: &LiveBinding,
+    ) -> Result<Vec<codewire_access::FirstBindSecret>, BindingStoreUnavailable> {
+        Ok(Vec::new())
+    }
+
+    async fn record_trust(
+        &self,
+        _pod_uid: &str,
+        ca_given: bool,
+    ) -> Result<bool, BindingStoreUnavailable> {
+        Ok(ca_given)
+    }
+}
+
+struct MetalFairnessHarness {
+    _dir: tempfile::TempDir,
+    state: Arc<WorkspaceBindingState>,
+    store: Arc<MetalStore>,
+    manager: Arc<codewire_metal_worker::manager::MetalVmManager>,
+    attests: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MetalFairnessHarness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl MetalFairnessHarness {
+    async fn start(max_vms: u32) -> Self {
+        use axum::extract::Request as AxumRequest;
+        use axum::middleware::{self, Next};
+        use codewire_metal_worker::cgroup::InMemoryCgroupManager;
+        use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+        use codewire_metal_worker::netns::InMemoryNetnsManager;
+        use codewire_metal_worker::server::{ServerState, build_router};
+        use codewire_metal_worker::vmm::InProcessVmmBackend;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = WorkerConfig {
+            node_name: "metal-node-0".to_owned(),
+            state_root: dir.path().to_path_buf(),
+            kernel_path: dir.path().join("vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 64,
+            total_memory_mib: 65_536,
+            max_vms,
+            uid_base: 230_000,
+        };
+        let manager = Arc::new(
+            MetalVmManager::new(
+                cfg,
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                Arc::new(InProcessVmmBackend::new()),
+            )
+            .expect("MetalVmManager")
+            .with_worker_ip(METAL_WORKER_IP),
+        );
+        let attests = Arc::new(AtomicUsize::new(0));
+        let attests_mw = Arc::clone(&attests);
+        let router = build_router(ServerState {
+            manager: Arc::clone(&manager),
+            auth_token: Arc::new(METAL_TEST_AUTH_TOKEN.to_owned()),
+        })
+        .layer(middleware::from_fn(move |req: AxumRequest, next: Next| {
+            let attests = Arc::clone(&attests_mw);
+            async move {
+                let is_attest =
+                    req.method() == axum::http::Method::POST && req.uri().path() == "/v1/attest";
+                let is_vm_lookup = req.method() == axum::http::Method::GET
+                    && req.uri().path().starts_with("/v1/vms/");
+                if is_attest || is_vm_lookup {
+                    attests.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let driver = Arc::new(
+            crate::runtime::metal::MetalDriver::new(crate::runtime::metal::MetalDriverConfig {
+                endpoints: vec![crate::runtime::metal::MetalWorkerEndpoint {
+                    node_name: "metal-node-0".to_owned(),
+                    base_url: format!("http://{addr}"),
+                }],
+                auth_token: METAL_TEST_AUTH_TOKEN.to_owned(),
+                default_golden_snapshot_id: None,
+                org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")
+                    .expect("org gate"),
+                request_timeout: Duration::from_secs(10),
+                tls: None,
+                epoch_authority: None,
+                default_igvm_path: None,
+                confidential_render: None,
+                r2_gateway_url: None,
+            })
+            .expect("MetalDriver"),
+        );
+        let store = Arc::new(MetalStore::default());
+        let state = Arc::new(
+            WorkspaceBindingState::new(
+                Some(driver),
+                store.clone(),
+                Arc::new(BindingNotifications::default()),
+                NAMESPACE,
+                SECRET,
+            )
+            .with_timing(Duration::from_secs(2), Duration::from_millis(50)),
+        );
+        Self {
+            _dir: dir,
+            state,
+            store,
+            manager,
+            attests,
+            server,
+        }
+    }
+
+    async fn spawn_vm(&self, idx: u8) -> (String, String, HeaderMap) {
+        use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources};
+
+        let env_id = uuid::Uuid::new_v4().to_string();
+        let pod_uid = uuid::Uuid::new_v4().to_string();
+        let vm_id = format!("sandbox-metal-{idx:02}");
+        let daemon_token = format!("cwmv2.daemon.{vm_id}.secret{idx:02}abcdef0123456789abcdef01");
+        let egress_token = format!("cwmv2.egress.{vm_id}.secret{idx:02}abcdef0123456789abcdef01");
+        self.manager
+            .create_vm(CreateVmRequest {
+                vm_id: vm_id.clone(),
+                environment_id: env_id.clone(),
+                organization_id: "org-metal".to_owned(),
+                claim_uid: pod_uid.clone(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                },
+                tenant_vni: Some(100),
+                virtual_ip: Some(Ipv4Addr::new(100, 96, 1, idx.saturating_add(1))),
+                launch_mode: LaunchMode::ColdBoot,
+                image_ref: None,
+                image_digest: None,
+                daemon_token: daemon_token.clone(),
+                egress_token,
+                sandbox_api_token: None,
+                inline_binding: None,
+                confidential: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+            })
+            .await
+            .expect("create metal vm");
+        self.store.insert(&pod_uid, &vm_id, &env_id);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {daemon_token}")).unwrap(),
+        );
+        (vm_id, pod_uid, headers)
+    }
+}
+
+/// 20 concurrent Metal V2 sandboxes sharing one `cw-metal-worker` Pod IP all
+/// bind concurrently with zero `ResourceExhausted` (429) responses.
+#[tokio::test]
+async fn metal_v2_concurrent_binds_sharing_worker_ip_succeed_without_429() {
+    let harness = MetalFairnessHarness::start(32).await;
+    let worker_peer = IpAddr::V4(METAL_WORKER_IP);
+
+    let mut vms = Vec::new();
+    for idx in 0..20u8 {
+        vms.push(harness.spawn_vm(idx).await);
+    }
+
+    let mut tasks = Vec::new();
+    for (_vm_id, pod_uid, headers) in vms {
+        let state = Arc::clone(&harness.state);
+        tasks.push(tokio::spawn(async move {
+            let resp = state.bind(&headers, Some(worker_peer), 0, None).await;
+            (pod_uid, resp)
+        }));
+    }
+
+    for task in tasks {
+        let (expected_uid, result) = task.await.expect("bind task");
+        let resp = result.expect("concurrent metal-v2 bind must not hit 429");
+        assert_eq!(resp.pod_uid, expected_uid);
+    }
+}
+
+/// A single authenticated Metal V2 sandbox flooding from the shared worker IP
+/// is rate-limited with `ResourceExhausted` on request #6+ at zero extra
+/// attestation cost, while sibling sandboxes on the same worker IP bind
+/// cleanly with zero 429s.
+#[tokio::test]
+async fn metal_v2_single_sandbox_flood_is_rate_limited_without_starving_siblings() {
+    let harness = MetalFairnessHarness::start(32).await;
+    let worker_peer = IpAddr::V4(METAL_WORKER_IP);
+
+    let (_, flood_uid, flood_headers) = harness.spawn_vm(0).await;
+    let mut siblings = Vec::new();
+    for idx in 1..=16u8 {
+        siblings.push(harness.spawn_vm(idx).await);
+    }
+
+    // Spend the flooding sandbox's 5-token identity burst.
+    for _ in 0..5 {
+        let resp = harness
+            .state
+            .bind(&flood_headers, Some(worker_peer), 0, None)
+            .await
+            .expect("within per-VM burst");
+        assert_eq!(resp.pod_uid, flood_uid);
+    }
+    let attests_before = harness.attests.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        assert_eq!(
+            harness
+                .state
+                .bind(&flood_headers, Some(worker_peer), 0, None)
+                .await,
+            Err(BindError::ResourceExhausted)
+        );
+    }
+    assert_eq!(
+        harness.attests.load(Ordering::SeqCst),
+        attests_before,
+        "already-throttled VM must be rejected before worker attestation"
+    );
+
+    // All 16 sibling sandboxes on the exact same worker IP still bind cleanly.
+    let mut tasks = Vec::new();
+    for (_vm_id, pod_uid, headers) in siblings {
+        let state = Arc::clone(&harness.state);
+        tasks.push(tokio::spawn(async move {
+            (
+                pod_uid,
+                state.bind(&headers, Some(worker_peer), 0, None).await,
+            )
+        }));
+    }
+    for task in tasks {
+        let (expected_uid, result) = task.await.expect("sibling bind");
+        assert_eq!(
+            result.expect("sibling must not be starved").pod_uid,
+            expected_uid
+        );
+    }
+}
+
+/// Unauthenticated floods (missing/garbage bearer AND forged `cwmv2.` tokens
+/// with distinct fake `vm_id`s) remain rate-limited after 5 attempts at zero
+/// further attestation cost.
+#[tokio::test]
+async fn metal_v2_unauthenticated_and_forged_token_floods_are_rate_limited() {
+    let harness = MetalFairnessHarness::start(8).await;
+
+    // 1. Missing/garbage bearer tokens hit the standard 5-token peer-IP bucket.
+    let garbage_peer = IpAddr::V4(Ipv4Addr::new(10, 244, 9, 98));
+    let mut garbage_headers = HeaderMap::new();
+    garbage_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer not-a-token"),
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            harness
+                .state
+                .bind(&garbage_headers, Some(garbage_peer), 0, None)
+                .await,
+            Err(BindError::Unauthenticated)
+        );
+    }
+    assert_eq!(
+        harness
+            .state
+            .bind(&garbage_headers, Some(garbage_peer), 0, None)
+            .await,
+        Err(BindError::ResourceExhausted)
+    );
+    assert_eq!(harness.attests.load(Ordering::SeqCst), 0);
+
+    // 2. Forged `cwmv2.daemon.<fake-N>.bad` tokens with varying VM IDs are
+    // capped after 5 failed attestations on the peer's failure bucket.
+    for idx in 0..5 {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Bearer cwmv2.daemon.forged-vm-{idx}.badsecret000000000000000000000000"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            harness
+                .state
+                .bind(&headers, Some(METAL_ATTACKER_IP), 0, None)
+                .await,
+            Err(BindError::Unauthenticated)
+        );
+    }
+    let attests_after_burst = harness.attests.load(Ordering::SeqCst);
+    assert_eq!(attests_after_burst, 5);
+
+    for idx in 5..10 {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Bearer cwmv2.daemon.forged-vm-{idx}.badsecret000000000000000000000000"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            harness
+                .state
+                .bind(&headers, Some(METAL_ATTACKER_IP), 0, None)
+                .await,
+            Err(BindError::ResourceExhausted)
+        );
+    }
+    assert_eq!(
+        harness.attests.load(Ordering::SeqCst),
+        attests_after_burst,
+        "forged cwmv2 flood past failure burst must not spend attestation calls"
+    );
 }
