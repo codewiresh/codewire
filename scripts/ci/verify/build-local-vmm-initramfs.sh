@@ -20,11 +20,11 @@ readonly X86_64_RUNC_SHA256='177df879d50c913eb205e898d5c1c05a18f574053c0ce5524c4
 # Official runc v1.5.1 release asset runc.arm64:
 # https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.arm64
 readonly ARM64_RUNC_SHA256='ca70e7dbd6616ca782a59b5d3ac86909123fdaa9fa3f89dcf29051c70eee7ce9'
-# bin/busybox.static from Alpine v3.23 busybox-static 1.37.0-r31. The signed
-# aarch64 APK has SHA-256 b947f70c16c0d8da399b353920749289aa4ecaa565aa40c87109d053d9320188
-# and exact aports commit 8c52e01869b07e2731a88b5744d52829974d0fe9:
-# https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-static-1.37.0-r31.apk
-readonly ARM64_BUSYBOX_SHA256='8fd942e4eb7271171409be6706ced768270bc8006676422e3f92614a3c191421'
+# bin/busybox.static from Alpine v3.23 busybox-static 1.37.0-r34 for aarch64.
+# The signed APK has SHA-256
+# 7da9066dac6d32fd2f308b6f43940efa04c2b96efb139a9900fa322cb65b9363:
+# https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-static-1.37.0-r34.apk
+readonly ARM64_BUSYBOX_SHA256='4d387d7a35f7fd5cec0200b07eec92f48230a76d221842adf0f0a939c4a70927'
 # bin/busybox.static from Alpine v3.23 busybox-static 1.37.0-r34 for x86_64.
 # The signed APK has SHA-256
 # 60c7d4e8d9e4db18d4cc19c9765452c940697a39a75d1d540ce36688b24347dc:

@@ -1716,7 +1716,7 @@ class SourcesTest(unittest.TestCase):
         inputs = sources.load_pins()["initramfs_inputs"]
         script = (ROOT / "scripts/ci/verify/build-local-vmm-initramfs.sh").read_text()
         for target, prefix, arch, busybox_rev, runc in (
-            ("aarch64-unknown-linux-musl", "ARM64", "aarch64", "r31", "arm64"),
+            ("aarch64-unknown-linux-musl", "ARM64", "aarch64", "r34", "arm64"),
             ("x86_64-unknown-linux-musl", "X86_64", "x86_64", "r34", "amd64"),
         ):
             pins = inputs[target]
