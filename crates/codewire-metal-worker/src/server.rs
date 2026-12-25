@@ -879,8 +879,10 @@ async fn resolve_and_open_vm_vsock(
             )));
         }
     };
-    let vsock_target = state.manager.vm_vsock_target(vm_id)?;
+    // Wake a directly-paused (non-confidential, non-migrating) VM BEFORE
+    // checking `vm_vsock_target`, which requires `VmPhase::Running`.
     state.manager.wake_vm_if_paused(vm_id).await?;
+    let vsock_target = state.manager.vm_vsock_target(vm_id)?;
     match open_hybrid_vsock(&vsock_target, vsock_port).await {
         Ok(stream) => Ok(stream),
         Err(first_err) => {

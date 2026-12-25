@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use buffa_types::Timestamp;
+use codewire_orchestration_core::sandbox::template::RUNTIME_PROFILE_METAL_V2;
 use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
 use codewire_proto::codewire::v1::{
     Checkpoint, CheckpointRestoreOperation, CheckpointRestoreState, CheckpointService,
@@ -61,8 +62,11 @@ impl CheckpointService for CheckpointConnectService {
             taken,
         )
         .await;
+        let runtime_profile = self
+            .environment_runtime_profile(request.org_id, request.environment_id)
+            .await;
         connectrpc::Response::ok(CreateCheckpointResponse {
-            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            checkpoint: Some(self.proto_checkpoint(row, runtime_profile.as_deref())).into(),
             ..Default::default()
         })
     }
@@ -78,10 +82,13 @@ impl CheckpointService for CheckpointConnectService {
             list_checkpoints_core(&self.state, &user, request.org_id, request.environment_id)
                 .await
                 .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let runtime_profile = self
+            .environment_runtime_profile(request.org_id, request.environment_id)
+            .await;
         connectrpc::Response::ok(ListCheckpointsResponse {
             checkpoints: rows
                 .into_iter()
-                .map(|row| self.proto_checkpoint(row))
+                .map(|row| self.proto_checkpoint(row, runtime_profile.as_deref()))
                 .collect(),
             ..Default::default()
         })
@@ -103,8 +110,11 @@ impl CheckpointService for CheckpointConnectService {
         )
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let runtime_profile = self
+            .environment_runtime_profile(request.org_id, request.environment_id)
+            .await;
         connectrpc::Response::ok(GetCheckpointResponse {
-            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            checkpoint: Some(self.proto_checkpoint(row, runtime_profile.as_deref())).into(),
             ..Default::default()
         })
     }
@@ -171,22 +181,39 @@ impl CheckpointService for CheckpointConnectService {
         )
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let runtime_profile = self
+            .environment_runtime_profile(request.org_id, request.environment_id)
+            .await;
         connectrpc::Response::ok(DeleteCheckpointResponse {
-            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            checkpoint: Some(self.proto_checkpoint(row, runtime_profile.as_deref())).into(),
             ..Default::default()
         })
     }
 }
 
 impl CheckpointConnectService {
-    fn proto_checkpoint(&self, row: CheckpointRow) -> Checkpoint {
+    async fn environment_runtime_profile(
+        &self,
+        org_id: &str,
+        environment_id: &str,
+    ) -> Option<String> {
+        sqlx::query_scalar("SELECT runtime_profile FROM environments WHERE id = $1 AND org_id = $2")
+            .bind(environment_id)
+            .bind(org_id)
+            .fetch_optional(&self.state.pool)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn proto_checkpoint(&self, row: CheckpointRow, runtime_profile: Option<&str>) -> Checkpoint {
         let current_runtime_digest = self
             .state
             .sandbox_cfg
             .standard_runtime
             .as_ref()
             .and_then(|runtime| runtime.runtime_image_digest());
-        proto_checkpoint(row, current_runtime_digest)
+        proto_checkpoint(row, runtime_profile, current_runtime_digest)
     }
 }
 
@@ -207,16 +234,28 @@ fn proto_timestamp(value: OffsetDateTime) -> Timestamp {
     )
 }
 
-fn proto_checkpoint(row: CheckpointRow, current_runtime_digest: Option<&str>) -> Checkpoint {
+fn proto_checkpoint(
+    row: CheckpointRow,
+    runtime_profile: Option<&str>,
+    current_runtime_digest: Option<&str>,
+) -> Checkpoint {
     let live_checkpoint = row
         .live_checkpoint_record
         .as_ref()
         .and_then(LiveCheckpointMetadata::from_metadata_json)
         .map(|meta| {
+            // Metal V2 checkpoints record the worker's local runtime digest
+            // rather than the K8s `standard` pod-runtime OCI digest; match
+            // `plan_checkpoint_live_restore` so live checkpoints are not
+            // misclassified as cold-only.
             let (restorable_live, unavailable_reason) =
-                match meta.runtime_live_restore_status(current_runtime_digest) {
-                    Ok(()) => (true, String::new()),
-                    Err(reason) => (false, reason.to_owned()),
+                if runtime_profile == Some(RUNTIME_PROFILE_METAL_V2) {
+                    (true, String::new())
+                } else {
+                    match meta.runtime_live_restore_status(current_runtime_digest) {
+                        Ok(()) => (true, String::new()),
+                        Err(reason) => (false, reason.to_owned()),
+                    }
                 };
             SnapshotLiveCheckpoint {
                 memory_bytes: meta.memory_bytes,
@@ -297,7 +336,7 @@ mod tests {
 
     #[test]
     fn proto_checkpoint_maps_metadata_and_runtime_digest_compatibility() {
-        let pending = proto_checkpoint(sample_row(None), None);
+        let pending = proto_checkpoint(sample_row(None), Some("standard"), None);
         assert!(pending.live_checkpoint.as_option().is_none());
         assert_eq!(pending.environment_id, "env-1");
 
@@ -320,7 +359,11 @@ mod tests {
         }
         .to_metadata_json();
 
-        let compatible = proto_checkpoint(sample_row(Some(meta.clone())), Some(&digest_a));
+        let compatible = proto_checkpoint(
+            sample_row(Some(meta.clone())),
+            Some("standard"),
+            Some(&digest_a),
+        );
         let ckpt = compatible
             .live_checkpoint
             .as_option()
@@ -332,7 +375,11 @@ mod tests {
         assert!(ckpt.restorable_live);
         assert!(ckpt.live_restore_unavailable_reason.is_empty());
 
-        let mismatch = proto_checkpoint(sample_row(Some(meta.clone())), Some(&digest_b));
+        let mismatch = proto_checkpoint(
+            sample_row(Some(meta.clone())),
+            Some("standard"),
+            Some(&digest_b),
+        );
         let ckpt = mismatch
             .live_checkpoint
             .as_option()
@@ -343,7 +390,7 @@ mod tests {
             "runtime_image_digest_mismatch"
         );
 
-        let no_runtime = proto_checkpoint(sample_row(Some(meta)), None);
+        let no_runtime = proto_checkpoint(sample_row(Some(meta.clone())), Some("standard"), None);
         let ckpt = no_runtime
             .live_checkpoint
             .as_option()
@@ -353,6 +400,22 @@ mod tests {
             ckpt.live_restore_unavailable_reason,
             "standard_runtime_unavailable"
         );
+
+        // Metal V2 checkpoints remain live-restorable even when the K8s
+        // standard runtime digest differs or is absent.
+        for current in [Some(digest_b.as_str()), None] {
+            let metal = proto_checkpoint(
+                sample_row(Some(meta.clone())),
+                Some(RUNTIME_PROFILE_METAL_V2),
+                current,
+            );
+            let ckpt = metal
+                .live_checkpoint
+                .as_option()
+                .expect("metal-v2 live_checkpoint populated");
+            assert!(ckpt.restorable_live);
+            assert!(ckpt.live_restore_unavailable_reason.is_empty());
+        }
     }
 
     #[test]

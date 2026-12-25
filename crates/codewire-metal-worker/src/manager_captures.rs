@@ -89,12 +89,32 @@ fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Create each directory component of `rel` beneath `base` with `0o700`
 /// permissions so `PrivateRoot::open` admits the staged tree.
+///
+/// Rejects symlinks fail-closed and skips redundant `chmod(2)` when an existing
+/// directory is already `0o700` so callers running without `CAP_FOWNER` never
+/// fail with `EPERM` on a directory already owned by a per-VM UID.
 fn create_private_dir_chain(base: &Path, rel: &Path) -> io::Result<PathBuf> {
     let mut cur = base.to_path_buf();
     for component in rel.components() {
         cur.push(component);
-        fs::create_dir_all(&cur)?;
-        fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-directory {}", cur.display()),
+                    ));
+                }
+                if (meta.permissions().mode() & 0o7777) != 0o700 {
+                    fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+                fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(cur)
 }
@@ -660,9 +680,10 @@ impl MetalVmManager {
         }
 
         // Stage into metal-v2's `engine_root` layout (`vms/<POD_VM_ID>/disks/state.raw`)
-        // with `0o700` private directories and per-VM UID/GID ownership so
-        // `HostedGuestVmmBackend` detects the restored disk and `PrivateRoot::open`
-        // admits it.
+        // with `0o700` private directories while still root-owned, then transfer
+        // ownership of `dest_root/vms` once at the end so `create_private_dir_chain`
+        // never calls `chmod(2)` on a per-VM-UID-owned directory without `CAP_FOWNER`.
+        let mut staged_vms_tree = false;
         if let Some(src_disk) = find_capture_state_disk(&capture_dir) {
             let dst_rel = engine_state_disk_rel_path();
             if let Some(parent_rel) = dst_rel.parent() {
@@ -670,7 +691,7 @@ impl MetalVmManager {
             }
             copy_regular_reflink_or_copy(&src_disk, &dest_root.join(&dst_rel), 0o600)
                 .map_err(WorkerError::Io)?;
-            chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
+            staged_vms_tree = true;
         }
 
         if restore_generation.is_some() {
@@ -699,8 +720,12 @@ impl MetalVmManager {
                 let ckpt_dst = dest_root.join(&ckpt_dst_rel);
                 copy_dir_tree_no_symlinks_with_mode(&ckpt_src, &ckpt_dst, 0o400)
                     .map_err(WorkerError::Io)?;
-                chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
+                staged_vms_tree = true;
             }
+        }
+
+        if staged_vms_tree {
+            chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
         }
 
         Ok(())
@@ -1595,5 +1620,38 @@ mod tests {
             became_running,
             "async live-restore VM must converge to Running"
         );
+    }
+
+    #[test]
+    fn create_private_dir_chain_is_idempotent_and_rejects_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let rel = Path::new("vms/5ead0001-0000-4000-8000-000000000001/checkpoints");
+        let created = create_private_dir_chain(dir.path(), rel).unwrap();
+        assert_eq!(created, dir.path().join(rel));
+        for component in [
+            dir.path().join("vms"),
+            dir.path().join("vms/5ead0001-0000-4000-8000-000000000001"),
+            created.clone(),
+        ] {
+            assert_eq!(
+                fs::symlink_metadata(&component)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700
+            );
+        }
+
+        // Second call over existing 0o700 directories succeeds cleanly without
+        // needing chmod on already-0o700 parents.
+        let again = create_private_dir_chain(dir.path(), rel).unwrap();
+        assert_eq!(again, created);
+
+        // Symlinked intermediate component is rejected fail-closed.
+        let outside = TempDir::new().unwrap();
+        let sym_base = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), sym_base.path().join("vms")).unwrap();
+        assert!(create_private_dir_chain(sym_base.path(), rel).is_err());
     }
 }

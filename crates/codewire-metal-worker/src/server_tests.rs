@@ -593,3 +593,91 @@ async fn readyz_fails_closed_until_warm_pool_boots_and_exports_metrics() {
     assert!(text.contains(&format!("{WARM_POOL_BOOT_FAILURES_METRIC} 1")));
     assert!(text.contains(&format!("{WARM_POOL_CONSECUTIVE_BOOT_FAILURES_METRIC} 0")));
 }
+
+#[tokio::test]
+async fn tunnel_daemon_auto_wakes_paused_vm_and_rejects_stopped_vm() {
+    use crate::types::{CreateVmRequest, LaunchMode, VmPhase, VmResources};
+
+    let (state, _dir) = test_state();
+    let router = build_router(state.clone());
+
+    state
+        .manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-paused-tunnel".into(),
+            environment_id: "env-paused-tunnel".into(),
+            organization_id: "org-1".into(),
+            claim_uid: "claim-paused-tunnel".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "tok-d".into(),
+            egress_token: "tok-e".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+        })
+        .await
+        .expect("create vm");
+
+    // Suspend the VM directly -> VmPhase::Paused.
+    let paused = state
+        .manager
+        .suspend_vm("sandbox-paused-tunnel")
+        .await
+        .expect("suspend vm");
+    assert_eq!(paused.phase, VmPhase::Paused);
+
+    // POST /v1/vms/{id}/tunnel/daemon must wake the paused VM before calling
+    // `vm_vsock_target` (never returning 409 invalid state transition from paused).
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-paused-tunnel/tunnel/daemon")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "paused VM must be woken before tunnel connect rather than returning 409 Conflict"
+    );
+    assert_eq!(
+        state.manager.get_vm("sandbox-paused-tunnel").unwrap().phase,
+        VmPhase::Running
+    );
+
+    // Stopped VMs must still be rejected fail-closed with 409 Conflict.
+    state
+        .manager
+        .stop_vm("sandbox-paused-tunnel")
+        .await
+        .expect("stop vm");
+    let stopped_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-paused-tunnel/tunnel/daemon")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped_resp.status(), StatusCode::CONFLICT);
+}
