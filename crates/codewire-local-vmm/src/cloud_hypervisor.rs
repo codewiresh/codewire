@@ -551,13 +551,13 @@ impl CloudHypervisorConfig {
     }
 
     /// Whether guest RAM is backed by a `MAP_SHARED` anonymous `memfd`
-    /// (`--memory ...,shared=on`). Direct virtio-fs shares require shared
-    /// memory; hosted `standard` VMs also enable it so Cloud Hypervisor v54.0
-    /// writes and restores `vm.snapshot` `memory-ranges` sparsely via
-    /// `SEEK_DATA`/`SEEK_HOLE` rather than densely dumping untouched RAM
-    /// (#7264).
+    /// (`--memory ...,shared=on`). Only direct virtio-fs shares require shared
+    /// memory; hosted VMs without virtio-fs use `shared=off` (`MAP_PRIVATE`)
+    /// so snapshots stay sparse via our Cloud Hypervisor pagemap patch and
+    /// `memory_restore_mode=copyonwrite` maps `memory-ranges` lazily without
+    /// copying guest RAM (#8109).
     pub fn uses_shared_memory(&self) -> bool {
-        !self.virtiofs.is_empty() || self.hosted_egress.is_some()
+        !self.virtiofs.is_empty()
     }
 
     /// Whether this VM attaches the fixed `virtio-balloon` free-page reporting
@@ -1639,7 +1639,7 @@ mod tests {
     }
 
     #[test]
-    fn hosted_standard_vm_enables_shared_memory_and_fixed_free_page_reporting_balloon() {
+    fn hosted_standard_vm_uses_private_memory_and_fixed_free_page_reporting_balloon() {
         let local = config();
         assert!(!local.uses_shared_memory());
         assert!(local.uses_free_page_reporting());
@@ -1664,7 +1664,7 @@ mod tests {
         for mode in [HostedEgressMode::Broker, HostedEgressMode::GuestCarried] {
             let mut hosted = config().with_hosted_egress(Some(mode));
             hosted.memory_mib = 8_192;
-            assert!(hosted.uses_shared_memory());
+            assert!(!hosted.uses_shared_memory());
             assert!(hosted.uses_free_page_reporting());
             let command = hosted.command().unwrap();
             command.validate_allowlist().unwrap();
@@ -1673,7 +1673,7 @@ mod tests {
                 .iter()
                 .map(|argument| argument.to_str().unwrap())
                 .collect::<Vec<_>>();
-            assert!(args.contains(&"size=8192M,shared=on,mergeable=off"));
+            assert!(args.contains(&"size=8192M,shared=off,mergeable=off"));
             let balloon_idx = args
                 .iter()
                 .position(|arg| *arg == "--balloon")
@@ -1844,7 +1844,7 @@ mod tests {
         .with_hosted_egress(Some(HostedEgressMode::Broker))
         .with_hosted_workspace_init(Some(HostedWorkspaceInit::Systemd));
 
-        assert!(unified.uses_shared_memory());
+        assert!(!unified.uses_shared_memory());
         let command = unified.command().unwrap();
         command.validate_allowlist().unwrap();
         let memory = command
@@ -1855,7 +1855,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             memory,
-            format!("size={DEFAULT_MEMORY_MIB}M,shared=on,mergeable=off")
+            format!("size={DEFAULT_MEMORY_MIB}M,shared=off,mergeable=off")
         );
         let disks = command
             .arguments()
@@ -2012,7 +2012,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             mem_val,
-            "size=2048M,hotplug_method=virtio-mem,hotplug_size=30720M,shared=on,mergeable=off"
+            "size=2048M,hotplug_method=virtio-mem,hotplug_size=30720M,shared=off,mergeable=off"
         );
 
         // Invalid headroom bounds must be refused by validation.

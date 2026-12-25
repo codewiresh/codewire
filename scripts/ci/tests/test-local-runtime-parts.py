@@ -1968,6 +1968,14 @@ class SourcesTest(unittest.TestCase):
         self.assertIn("USERFAULTFD_IOC_NEW", external_uffd_patch)
         self.assertIn("InvalidRestoreExternalUffdWithSevSnp", external_uffd_patch)
 
+        cow_fail_closed_patch = (
+            patch_dir
+            / "0003-vmm-allow-cow-restore-with-idle-virtio-mem-and-fail-closed.patch"
+        ).read_text()
+        self.assertIn("RestoreCowUnsupported", cow_fail_closed_patch)
+        self.assertIn("HotplugMethod::VirtioMem", cow_fail_closed_patch)
+        self.assertIn("overlaps_virtio_mem", cow_fail_closed_patch)
+
     def test_sparse_migration_smoke_verifier_enforces_pagemap_and_byte_budget(self):
         smoke_path = ROOT / "scripts/ci/verify/smoke-ch-sparse-migration.py"
         smoke_text = smoke_path.read_text()

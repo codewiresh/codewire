@@ -866,7 +866,7 @@ impl CloudHypervisorRunner {
         let mut target = RestoreTarget {
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,
-            shared_memory: config.uses_shared_memory(),
+            shared_memory: config.uses_shared_memory() || config.hosted_egress.is_some(),
             free_page_reporting: config.uses_free_page_reporting(),
             vsock_cid: config.vsock_cid,
             disks: Default::default(),
@@ -915,7 +915,7 @@ impl CloudHypervisorRunner {
                 })?;
             target = target.with_disk(RestoreDisk::Setup, input.path().join(SETUP_PLACEHOLDER));
         }
-        let rewritten = admit_and_rewrite(&captured, &target).map_err(|error| match error {
+        let admitted = admit_and_rewrite(&captured, &target).map_err(|error| match error {
             crate::cloud_hypervisor_restore::RestoreConfigError::Refused(reason) => {
                 RunnerError::Checkpoint(reason)
             }
@@ -924,7 +924,7 @@ impl CloudHypervisorRunner {
         let written = input.create_regular(Path::new("config.json"), 0o600, true)?;
         written
             .file()
-            .write_all_at(&rewritten, 0)
+            .write_all_at(&admitted.config_json, 0)
             .and_then(|()| written.file().sync_all())
             .and_then(|()| {
                 written
@@ -935,9 +935,12 @@ impl CloudHypervisorRunner {
                 path: input.path().join("config.json"),
                 source,
             })?;
-        let arguments =
-            crate::cloud_hypervisor_restore::restore_arguments(&paths.api_socket, input.path())
-                .map_err(|_| RunnerError::Checkpoint("the restore command is invalid"))?;
+        let arguments = crate::cloud_hypervisor_restore::restore_arguments(
+            &paths.api_socket,
+            input.path(),
+            admitted.memory_restore_mode,
+        )
+        .map_err(|_| RunnerError::Checkpoint("the restore command is invalid"))?;
         Ok(CommandSpec::restore(config.executable.clone(), arguments))
     }
 }

@@ -378,6 +378,27 @@ pub async fn vm_restore(
     put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
 }
 
+/// Restore a Cloud Hypervisor VMM from `source_dir` using fail-closed
+/// `MAP_PRIVATE` copy-on-write (`PUT /api/v1/vm.restore` with
+/// `memory_restore_mode = "CopyOnWrite"`, `prefault = false`).
+pub async fn vm_restore_cow(
+    api_socket: &Path,
+    source_dir: &Path,
+    resume: bool,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let source_url = validate_file_url_path(source_dir, "vm.restore source")?;
+    let body = serde_json::to_vec(&RestorePayload {
+        source_url,
+        prefault: false,
+        memory_restore_mode: Some(MemoryRestoreMode::CopyOnWrite),
+        uffd_socket: None,
+        resume: Some(resume),
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.restore (CopyOnWrite): {err}")))?;
+    put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
+}
+
 /// Restore a bare confined Cloud Hypervisor VMM from `source_dir` with guest
 /// RAM lazily backed by `cw-metal-worker`'s external `UffdBridge` over
 /// `uffd_socket` (`PUT /api/v1/vm.restore` with
@@ -797,6 +818,35 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ch_api_client_supports_vm_restore_cow_with_copyonwrite_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-cow.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let n = conn.read(&mut buf).await.expect("read request");
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write response");
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let snap_dir = dir.path().join("snap-cow");
+        vm_restore_cow(&sock_path, &snap_dir, true, Duration::from_secs(5))
+            .await
+            .expect("vm_restore_cow");
+
+        let req = server.await.expect("join mock server");
+        assert!(req.starts_with("PUT /api/v1/vm.restore HTTP/1.1\r\n"));
+        assert!(req.contains("\"prefault\":false"));
+        assert!(req.contains("\"memory_restore_mode\":\"CopyOnWrite\""));
+        assert!(req.contains("\"resume\":true"));
+        assert!(!req.contains("\"memory_restore_mode\":\"Copy\""));
     }
 
     #[tokio::test]

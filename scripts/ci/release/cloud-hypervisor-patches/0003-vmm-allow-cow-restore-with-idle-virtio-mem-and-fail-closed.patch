@@ -1,0 +1,169 @@
+# Vendored Cloud Hypervisor v55.0 patch: allow MAP_PRIVATE CopyOnWrite restore
+# with idle virtio-mem hotplug headroom and fail closed on CoW incompatibility
+# (For #8109).
+#
+# - Relaxes is_restore_cow_supported() in vmm/src/vm.rs to allow
+#   hotplug_method=virtio-mem when hotplugged_size is 0/None: the virtio-mem
+#   hotplug region is a separate private anonymous GuestRegion untouched by
+#   boot-RAM MAP_PRIVATE CoW mappings.
+# - Guards mmap_cow_saved_regions() in vmm/src/memory_manager.rs so no saved
+#   range can ever overlap a virtio-mem region.
+# - Eliminates the silent CopyOnWrite -> eager Copy downgrade in both Vm::new
+#   and MemoryManager::mmap_cow_saved_regions so requesting CopyOnWrite on an
+#   incompatible configuration fails closed with an error.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 6969ea8..72103e6 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -1130,18 +1130,31 @@ fn fill_saved_regions(
+ 
+     // Restore guest memory by mapping the snapshot file copy-on-write over
+     // the anonymous guest mappings — before any KVM memslot or device
+-    // consumes them, so overlay identity concerns do not apply. Falls back
+-    // to the eager copy whenever a range cannot be mapped safely. The
+-    // snapshot file must remain on disk for the VM lifetime.
++    // consumes them, so overlay identity concerns do not apply. Fails closed
++    // whenever any saved range cannot be mapped safely (including any overlap
++    // with a virtio-mem hotplug region) rather than silently downgrading to
++    // an eager full-RAM copy. The snapshot file must remain on disk for the
++    // VM lifetime.
+     fn mmap_cow_saved_regions(
+         &mut self,
+         file_path: PathBuf,
+         saved_regions: &MemoryRangeTable,
+     ) -> Result<(), Error> {
+         let guest_memory = self.guest_memory.memory();
+-        if !is_restore_cow_compatible(&guest_memory, saved_regions) {
+-            info!("Restore (mode=copyonwrite): guest RAM unsuitable, falling back to copy");
+-            return self.fill_saved_regions(file_path, saved_regions);
++        let overlaps_virtio_mem = self.memory_zones.values().any(|zone| {
++            zone.virtio_mem_zone.as_ref().is_some_and(|vmz| {
++                let vmz_start = vmz.region.start_addr().raw_value();
++                let vmz_end = vmz_start.saturating_add(vmz.region.len());
++                saved_regions.ranges().iter().any(|range| {
++                    let range_end = range.gpa.saturating_add(range.length);
++                    range.gpa < vmz_end && range_end > vmz_start
++                })
++            })
++        });
++        if overlaps_virtio_mem || !is_restore_cow_compatible(&guest_memory, saved_regions) {
++            return Err(Error::SnapshotMmap(io::Error::other(
++                "Restore (mode=copyonwrite): guest RAM unsuitable for MAP_PRIVATE CoW restore",
++            )));
+         }
+         let memory_file = OpenOptions::new()
+             .read(true)
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 9fc5a17..7339eda 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -122,6 +122,10 @@ pub enum Error {
+     #[error("Cannot open kernel file")]
+     KernelFile(#[source] io::Error),
+ 
++    /// Copy-on-write restore was requested for an unsupported VM configuration
++    #[error("Restore (mode=copyonwrite) is not supported for this VM configuration")]
++    RestoreCowUnsupported,
++
+     #[error("Cannot open initramfs file")]
+     InitramfsFile(#[source] io::Error),
+ 
+@@ -457,8 +461,11 @@ pub fn physical_bits(hypervisor: &dyn hypervisor::Hypervisor, max_phys_bits: u8)
+ 
+ // Whether the VM configuration supports the copy-on-write restore path at
+ // runtime. Consumers that rely on guest RAM staying anonymous (DMA pinning,
+-// MADV_DONTNEED zeroing, KSM, per-zone reserve/NUMA replay) keep the eager
+-// copy. Shared and hugepage zones are already rejected per region.
++// MADV_DONTNEED zeroing, KSM, per-zone reserve/NUMA replay) cannot use CoW.
++// Idle virtio-mem headroom (`hotplug_method == VirtioMem` with
++// `hotplugged_size == 0`) is supported because the virtio-mem hotplug region
++// is a separate private anonymous GuestRegion untouched by the boot-RAM CoW
++// overlay. Shared and hugepage memory are rejected here and per region.
+ fn is_restore_cow_supported(config: &VmConfig) -> bool {
+     let mem = &config.memory;
+     // vDPA dma-maps guest RAM into the vhost-vdpa IOTLB, pinning host pages the
+@@ -471,6 +478,8 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
+     let pvmemcontrol = config.pvmemcontrol.is_some();
+     #[cfg(not(feature = "pvmemcontrol"))]
+     let pvmemcontrol = false;
++    let unsupported_hotplug = mem.hotplug_size.is_some()
++        && (mem.hotplug_method != HotplugMethod::VirtioMem || mem.hotplugged_size.unwrap_or(0) > 0);
+     let unsupported_zone = mem.zones.as_ref().is_some_and(|zones| {
+         zones.iter().any(|z| {
+             z.host_numa_node.is_some()
+@@ -483,7 +492,9 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
+     !(passthrough
+         || pvmemcontrol
+         || mem.mergeable
+-        || mem.hotplug_size.is_some()
++        || mem.shared
++        || mem.hugepages
++        || unsupported_hotplug
+         || unsupported_zone)
+ }
+ 
+@@ -1390,14 +1401,11 @@ pub fn new(
+ 
+             let phys_bits = physical_bits(hypervisor.as_ref(), config.cpus.max_phys_bits);
+ 
+-            let mut memory_restore_mode = memory_restore_mode.unwrap_or_default();
++            let memory_restore_mode = memory_restore_mode.unwrap_or_default();
+             if memory_restore_mode == MemoryRestoreMode::CopyOnWrite
+                 && !is_restore_cow_supported(&config)
+             {
+-                warn!(
+-                    "Restore (mode=copyonwrite): requires non-resizable private RAM without passthrough, NUMA binding or KSM, falling back to copy"
+-                );
+-                memory_restore_mode = MemoryRestoreMode::Copy;
++                return Err(Error::RestoreCowUnsupported);
+             }
+ 
+             if let Some(snapshot) = snapshot_from_id(snapshot, MEMORY_MANAGER_SNAPSHOT_ID) {
+@@ -3502,3 +3510,47 @@ fn test_create_fdt_with_devices() {
+         .unwrap();
+     }
+ }
++
++#[cfg(test)]
++mod cow_restore_tests {
++    use super::*;
++
++    fn base_vm_config() -> VmConfig {
++        serde_json::from_str(
++            r#"{"cpus":{"boot_vcpus":2,"max_vcpus":32},"memory":{"size":2147483648,"shared":false,"mergeable":false,"hugepages":false}}"#,
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn test_is_restore_cow_supported_allows_idle_virtio_mem_and_refuses_incompatible_configs() {
++        let plain = base_vm_config();
++        assert!(is_restore_cow_supported(&plain));
++
++        let mut idle_virtio_mem = base_vm_config();
++        idle_virtio_mem.memory.hotplug_method = HotplugMethod::VirtioMem;
++        idle_virtio_mem.memory.hotplug_size = Some(30 * 1024 * 1024 * 1024);
++        idle_virtio_mem.memory.hotplugged_size = None;
++        assert!(is_restore_cow_supported(&idle_virtio_mem));
++
++        idle_virtio_mem.memory.hotplugged_size = Some(0);
++        assert!(is_restore_cow_supported(&idle_virtio_mem));
++
++        let mut plugged_virtio_mem = idle_virtio_mem.clone();
++        plugged_virtio_mem.memory.hotplugged_size = Some(128 * 1024 * 1024);
++        assert!(!is_restore_cow_supported(&plugged_virtio_mem));
++
++        let mut acpi_hotplug = base_vm_config();
++        acpi_hotplug.memory.hotplug_method = HotplugMethod::Acpi;
++        acpi_hotplug.memory.hotplug_size = Some(1024 * 1024 * 1024);
++        assert!(!is_restore_cow_supported(&acpi_hotplug));
++
++        let mut shared_mem = base_vm_config();
++        shared_mem.memory.shared = true;
++        assert!(!is_restore_cow_supported(&shared_mem));
++
++        let mut hugepages_mem = base_vm_config();
++        hugepages_mem.memory.hugepages = true;
++        assert!(!is_restore_cow_supported(&hugepages_mem));
++    }
++}

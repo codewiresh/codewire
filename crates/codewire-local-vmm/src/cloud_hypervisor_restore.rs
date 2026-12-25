@@ -187,12 +187,36 @@ fn admit_balloon(
     }
 }
 
+/// Guest-memory restore mode passed to Cloud Hypervisor `--restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreMemoryMode {
+    CopyOnWrite,
+    Copy,
+}
+
+impl RestoreMemoryMode {
+    pub(crate) fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::CopyOnWrite => "copyonwrite",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+/// Admitted and rewritten `config.json` plus the exact Cloud Hypervisor memory
+/// restore mode compatible with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedRestoreConfig {
+    pub(crate) config_json: Vec<u8>,
+    pub(crate) memory_restore_mode: RestoreMemoryMode,
+}
+
 /// Admit `config` against `target` and return it with every host path the
-/// restoring VM's own.
+/// restoring VM's own, together with the exact memory restore mode.
 pub(crate) fn admit_and_rewrite(
     config: &[u8],
     target: &RestoreTarget,
-) -> Result<Vec<u8>, RestoreConfigError> {
+) -> Result<AdmittedRestoreConfig, RestoreConfigError> {
     if config.len() > MAXIMUM_CONFIG_BYTES {
         return refuse("it is too large");
     }
@@ -232,16 +256,33 @@ pub(crate) fn admit_and_rewrite(
     {
         return refuse("its memory is not the local VM's memory of the recorded size");
     }
-    // Cloud Hypervisor's `memory_restore_mode=copyonwrite` requires plain
-    // private guest RAM (`shared: false`) and silently falls back to an eager
-    // full-RAM copy into a new `memfd` when `shared: true`. Hosted `standard`
-    // VMs enable `shared: true` at boot only so `vm.snapshot` writes
-    // `memory-ranges` sparsely (#7264); when restoring without virtio-fs or
-    // `virtio-mem` hotplug headroom, switch to `shared: false` so `--restore`
-    // maps `memory-ranges` lazily via `MAP_PRIVATE` CoW (#8534).
-    if target.virtiofs.is_empty() && memory.get("hotplug_size").is_none_or(Value::is_null) {
+    // Cloud Hypervisor's `memory_restore_mode=copyonwrite` requires private
+    // guest RAM (`shared: false`). Hosted VMs without virtio-fs now boot with
+    // `shared: false`, and legacy `shared: true` checkpoints are always
+    // rewritten to `shared: false` — including when idle `virtio-mem` hotplug
+    // headroom is configured (#8109, #8534).
+    if target.virtiofs.is_empty() {
         memory.insert("shared".to_owned(), Value::Bool(false));
     }
+    let has_plugged_hotplug = memory
+        .get("hotplugged_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0;
+    let has_non_virtio_mem_hotplug = memory.get("hotplug_size").is_some_and(|v| !v.is_null())
+        && memory.get("hotplug_method").and_then(Value::as_str) != Some("VirtioMem");
+    let memory_restore_mode =
+        if !target.virtiofs.is_empty() || has_plugged_hotplug || has_non_virtio_mem_hotplug {
+            RestoreMemoryMode::Copy
+        } else {
+            if memory.get("shared").and_then(Value::as_bool) != Some(false)
+                || memory.get("mergeable").and_then(Value::as_bool) != Some(false)
+                || memory.get("hugepages").and_then(Value::as_bool) != Some(false)
+            {
+                return refuse("checkpoint memory cannot be restored copy-on-write");
+            }
+            RestoreMemoryMode::CopyOnWrite
+        };
     // Direct shares: exactly the recorded virtio-fs devices, by tag, each
     // rewritten to the restoring VM's own virtiofsd socket.
     match root.get_mut("fs") {
@@ -387,7 +428,12 @@ pub(crate) fn admit_and_rewrite(
     if !only_allowed_paths(&value, &allowed) {
         return refuse("it names a host path the restoring VM does not own");
     }
-    serde_json::to_vec(&value).map_err(|_| RestoreConfigError::Refused("not re-encodable"))
+    serde_json::to_vec(&value)
+        .map(|config_json| AdmittedRestoreConfig {
+            config_json,
+            memory_restore_mode,
+        })
+        .map_err(|_| RestoreConfigError::Refused("not re-encodable"))
 }
 
 fn path_text(path: &Path) -> Result<String, RestoreConfigError> {
@@ -415,25 +461,25 @@ fn only_allowed_paths(value: &Value, allowed: &BTreeSet<String>) -> bool {
 }
 
 /// `cloud-hypervisor --api-socket path=API --restore
-/// source_url=file://IN,prefault=off,memory_restore_mode=copyonwrite,resume=true
+/// source_url=file://IN,prefault=off,memory_restore_mode=<mode>,resume=true
 /// --seccomp true`, and nothing else.
 pub(crate) fn restore_arguments(
     api_socket: &Path,
     source: &Path,
+    memory_restore_mode: RestoreMemoryMode,
 ) -> Result<Vec<OsString>, RestoreConfigError> {
     let api = path_text(api_socket)?;
     let source = path_text(source)?;
     if api.contains(',') || source.contains(',') {
         return refuse("a path holds a comma");
     }
+    let mode = memory_restore_mode.as_cli_value();
     Ok(vec![
         "--api-socket".into(),
         format!("path={api}").into(),
         "--restore".into(),
-        format!(
-            "source_url=file://{source},prefault=off,memory_restore_mode=copyonwrite,resume=true"
-        )
-        .into(),
+        format!("source_url=file://{source},prefault=off,memory_restore_mode={mode},resume=true")
+            .into(),
         "--seccomp".into(),
         "true".into(),
     ])
@@ -503,7 +549,7 @@ mod tests {
 
     fn admit(config: &Value) -> Result<Value, RestoreConfigError> {
         admit_and_rewrite(&serde_json::to_vec(config).unwrap(), &target())
-            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+            .map(|admitted| serde_json::from_slice(&admitted.config_json).unwrap())
     }
 
     #[test]
@@ -541,7 +587,9 @@ mod tests {
             "/engine/image-disks/disks/i/image.raw".into(),
         );
         let rewritten: Value = serde_json::from_slice(
-            &admit_and_rewrite(&serde_json::to_vec(&config).unwrap(), &with_image).unwrap(),
+            &admit_and_rewrite(&serde_json::to_vec(&config).unwrap(), &with_image)
+                .unwrap()
+                .config_json,
         )
         .unwrap();
         assert_eq!(
@@ -617,10 +665,10 @@ mod tests {
             "tag": "cw-direct-00", "socket": "/sock/old/fs/00.sock",
             "num_queues": 1, "queue_size": 1024, "id": "cw-fs-00", "pci_segment": 0
         }]);
-        let admitted: Value = serde_json::from_slice(
-            &admit_and_rewrite(&serde_json::to_vec(&config).unwrap(), &target).unwrap(),
-        )
-        .unwrap();
+        let admitted_cfg =
+            admit_and_rewrite(&serde_json::to_vec(&config).unwrap(), &target).unwrap();
+        assert_eq!(admitted_cfg.memory_restore_mode, RestoreMemoryMode::Copy);
+        let admitted: Value = serde_json::from_slice(&admitted_cfg.config_json).unwrap();
         assert_eq!(admitted["fs"][0]["socket"], "/sock/new/fs/00.sock");
         assert_eq!(admitted["memory"]["shared"], true);
         // Private memory with a share, another tag, or a missing share are refused.
@@ -644,11 +692,15 @@ mod tests {
         // and rewrites it to `shared: false` (when virtio-fs and hotplug_size
         // are absent) so `memory_restore_mode=copyonwrite` maps `memory-ranges`
         // lazily instead of falling back to an eager full-RAM copy (#8534).
-        let admitted_shared: Value = serde_json::from_slice(
-            &admit_and_rewrite(&serde_json::to_vec(&shared_config).unwrap(), &hosted_target)
-                .unwrap(),
-        )
-        .unwrap();
+        let admitted_shared_cfg =
+            admit_and_rewrite(&serde_json::to_vec(&shared_config).unwrap(), &hosted_target)
+                .unwrap();
+        assert_eq!(
+            admitted_shared_cfg.memory_restore_mode,
+            RestoreMemoryMode::CopyOnWrite
+        );
+        let admitted_shared: Value =
+            serde_json::from_slice(&admitted_shared_cfg.config_json).unwrap();
         assert_eq!(admitted_shared["memory"]["shared"], false);
         assert_eq!(admitted_shared["memory"]["mergeable"], false);
         assert_eq!(
@@ -658,10 +710,14 @@ mod tests {
 
         // Case 2: hosted standard target remains backward compatible with
         // legacy pre-#7264 checkpoints (`shared: false`).
-        let admitted_legacy: Value = serde_json::from_slice(
-            &admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &hosted_target).unwrap(),
-        )
-        .unwrap();
+        let admitted_legacy_cfg =
+            admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &hosted_target).unwrap();
+        assert_eq!(
+            admitted_legacy_cfg.memory_restore_mode,
+            RestoreMemoryMode::CopyOnWrite
+        );
+        let admitted_legacy: Value =
+            serde_json::from_slice(&admitted_legacy_cfg.config_json).unwrap();
         assert_eq!(admitted_legacy["memory"]["shared"], false);
         assert_eq!(admitted_legacy["memory"]["mergeable"], false);
 
@@ -716,7 +772,8 @@ mod tests {
         // Hosted standard target admits the exact fixed free-page-reporting balloon.
         let admitted: Value = serde_json::from_slice(
             &admit_and_rewrite(&serde_json::to_vec(&with_balloon).unwrap(), &hosted_target)
-                .unwrap(),
+                .unwrap()
+                .config_json,
         )
         .unwrap();
         assert_eq!(admitted["balloon"]["size"], 0);
@@ -754,6 +811,7 @@ mod tests {
         let arguments = restore_arguments(
             Path::new("/sock/new/api/api.sock"),
             Path::new("/state/vms/new/checkpoints/in"),
+            RestoreMemoryMode::CopyOnWrite,
         )
         .unwrap();
         assert_eq!(
@@ -768,8 +826,34 @@ mod tests {
             ]
             .map(OsString::from)
         );
-        assert!(restore_arguments(Path::new("/a,b"), Path::new("/in")).is_err());
-        assert!(restore_arguments(Path::new("relative"), Path::new("/in")).is_err());
+        let copy_arguments = restore_arguments(
+            Path::new("/sock/new/api/api.sock"),
+            Path::new("/state/vms/new/checkpoints/in"),
+            RestoreMemoryMode::Copy,
+        )
+        .unwrap();
+        assert_eq!(
+            copy_arguments[3],
+            OsString::from(
+                "source_url=file:///state/vms/new/checkpoints/in,prefault=off,memory_restore_mode=copy,resume=true"
+            )
+        );
+        assert!(
+            restore_arguments(
+                Path::new("/a,b"),
+                Path::new("/in"),
+                RestoreMemoryMode::CopyOnWrite
+            )
+            .is_err()
+        );
+        assert!(
+            restore_arguments(
+                Path::new("relative"),
+                Path::new("/in"),
+                RestoreMemoryMode::CopyOnWrite
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -817,7 +901,8 @@ mod tests {
                 &serde_json::to_vec(&unified_config).unwrap(),
                 &unified_target,
             )
-            .unwrap(),
+            .unwrap()
+            .config_json,
         )
         .unwrap();
         assert_eq!(rewritten["disks"].as_array().unwrap().len(), 3);
@@ -847,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_live_resize_hotplug_headroom_in_checkpoint_config() {
+    fn admits_live_resize_hotplug_headroom_in_checkpoint_config_with_cow_restore() {
         let mut with_hotplug = captured();
         with_hotplug["cpus"]["max_vcpus"] = 32.into();
         with_hotplug["memory"]["shared"] = true.into();
@@ -856,15 +941,29 @@ mod tests {
 
         let mut hosted_target = target();
         hosted_target.shared_memory = true;
-        let rewritten: Value = serde_json::from_slice(
-            &admit_and_rewrite(&serde_json::to_vec(&with_hotplug).unwrap(), &hosted_target)
-                .unwrap(),
-        )
-        .unwrap();
+        let admitted =
+            admit_and_rewrite(&serde_json::to_vec(&with_hotplug).unwrap(), &hosted_target).unwrap();
+        assert_eq!(admitted.memory_restore_mode, RestoreMemoryMode::CopyOnWrite);
+        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
         assert_eq!(rewritten["cpus"]["boot_vcpus"], 2);
         assert_eq!(rewritten["cpus"]["max_vcpus"], 32);
-        assert_eq!(rewritten["memory"]["shared"], true);
+        assert_eq!(rewritten["memory"]["shared"], false);
         assert_eq!(rewritten["memory"]["hotplug_method"], "VirtioMem");
         assert_eq!(rewritten["memory"]["hotplug_size"], 32_256 * MIB);
+
+        // Once virtio-mem blocks have actually been hotplugged (`hotplugged_size > 0`),
+        // restore explicitly selects `Copy` instead of requesting `CopyOnWrite`
+        // (which fails closed in Cloud Hypervisor).
+        let mut with_plugged = with_hotplug.clone();
+        with_plugged["memory"]["hotplugged_size"] = (128 * MIB).into();
+        let plugged_admitted =
+            admit_and_rewrite(&serde_json::to_vec(&with_plugged).unwrap(), &hosted_target).unwrap();
+        assert_eq!(
+            plugged_admitted.memory_restore_mode,
+            RestoreMemoryMode::Copy
+        );
+        let plugged_rewritten: Value =
+            serde_json::from_slice(&plugged_admitted.config_json).unwrap();
+        assert_eq!(plugged_rewritten["memory"]["shared"], false);
     }
 }

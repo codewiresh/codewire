@@ -428,6 +428,26 @@ impl CloudHypervisorArgs {
         {
             return Err(WorkerError::Vmm("--seccomp true is mandatory".into()));
         }
+        // Any CLI `--restore` (golden snapshot fork) must request lazy
+        // `MAP_PRIVATE` CoW (`prefault=off`, `memory_restore_mode=copyonwrite`)
+        // and never downgrade to eager full-RAM `copy` (#8109).
+        for (idx, arg) in self.args.iter().enumerate() {
+            let restore_val = if arg == "--restore" {
+                self.args.get(idx + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix("--restore=")
+            };
+            if let Some(value) = restore_val {
+                let parts: Vec<&str> = value.split(',').collect();
+                if !parts.contains(&"memory_restore_mode=copyonwrite")
+                    || !parts.contains(&"prefault=off")
+                {
+                    return Err(WorkerError::Vmm(format!(
+                        "--restore must enforce prefault=off and memory_restore_mode=copyonwrite, got {value:?}"
+                    )));
+                }
+            }
+        }
         // Any `--balloon` flag must match the exact fixed free-page-reporting
         // configuration (zero static inflation, deflate on OOM, free-page
         // reporting enabled). Confidential SEV-SNP forbids `--balloon` below.
@@ -1767,6 +1787,26 @@ mod tests {
         assert!(!built.args.iter().any(|a| a == "--landlock-rules"));
         assert!(built.args.iter().any(|a| a
             == "source_url=file:///var/lib/cw-metal-worker/golden/std-v1,prefault=off,memory_restore_mode=copyonwrite,resume=true"));
+
+        // Downgrading --restore to eager Copy or prefault=on must fail guardrails.
+        let mut downgraded_copy = built.clone();
+        for arg in &mut downgraded_copy.args {
+            if arg.contains("memory_restore_mode=copyonwrite") {
+                *arg = arg.replace(
+                    "memory_restore_mode=copyonwrite",
+                    "memory_restore_mode=copy",
+                );
+            }
+        }
+        assert!(downgraded_copy.validate_guardrails().is_err());
+
+        let mut downgraded_prefault = built;
+        for arg in &mut downgraded_prefault.args {
+            if arg.contains("prefault=off") {
+                *arg = arg.replace("prefault=off", "prefault=on");
+            }
+        }
+        assert!(downgraded_prefault.validate_guardrails().is_err());
     }
 
     #[test]
