@@ -37,6 +37,35 @@ use uuid::Uuid;
 
 use super::MetalDriver;
 
+struct MigratingVmGuard<'a> {
+    driver: &'a MetalDriver,
+    vm_id: String,
+}
+
+impl<'a> MigratingVmGuard<'a> {
+    fn enter(driver: &'a MetalDriver, vm_id: &str) -> Self {
+        driver
+            .migrating_vms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(vm_id.to_owned());
+        Self {
+            driver,
+            vm_id: vm_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for MigratingVmGuard<'_> {
+    fn drop(&mut self) {
+        self.driver
+            .migrating_vms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.vm_id);
+    }
+}
+
 /// Verifiable receipt returned by [`MetalDriver::live_migrate_vm`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveMigrationReceipt {
@@ -223,6 +252,7 @@ impl MetalDriver {
 
         // Step 2: Stream live VM memory & device state (`vm.send-migration`).
         // Any pre-fencing failure rolls back source to Running and aborts target.
+        let _migrating_guard = MigratingVmGuard::enter(self, vm_id);
         sm.begin_state_transfer().context("begin state transfer")?;
         let transfer = match self
             .transfer_source_state(
@@ -328,7 +358,9 @@ impl MetalDriver {
 
         sm.mark_target_unpaused().context("mark target unpaused")?;
         self.record_vm_endpoint(vm_id, target_idx);
+        self.record_env_vm(&committed.record.environment_id, vm_id);
         self.invalidate_verified_claim(vm_id);
+        drop(_migrating_guard);
         sm.mark_completed().context("mark migration completed")?;
 
         Ok(LiveMigrationReceipt {

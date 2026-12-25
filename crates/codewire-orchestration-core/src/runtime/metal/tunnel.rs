@@ -9,7 +9,7 @@
 //! older worker (`405`/`501`, or a non-JSON route `404` when the worker lacks
 //! the `/tunnel/{target}` route during a rolling upgrade).
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 use codewire_metal_worker::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
 use futures_util::StreamExt as _;
 use reqwest::StatusCode;
@@ -25,6 +25,10 @@ use crate::runtime::RuntimeStream;
 const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 16;
 const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
 const H2_TUNNEL_CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum time `open_vm_tunnel` waits for an in-flight live-migration cutover
+/// (~50–150 ms pause) to commit on the target worker (#8109 M2 Option 1).
+const MIGRATION_CUTOVER_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const MIGRATION_CUTOVER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(serde::Deserialize)]
 struct WorkerErrorBody {
@@ -53,6 +57,7 @@ fn classify_h2_tunnel_not_found(content_type: Option<&str>, body: &str) -> H2Tun
 enum H2TunnelOutcome {
     Opened(RuntimeStream),
     VmNotFound,
+    MigratingOrPaused,
     UnsupportedRoute,
 }
 
@@ -85,7 +90,12 @@ impl MetalDriver {
                 }
                 H2TunnelOutcome::VmNotFound => {
                     self.forget_vm_endpoint(&vm_id);
-                    self.forget_env_vm(&vm_id);
+                    if !self.is_vm_migrating(&vm_id) {
+                        self.forget_env_vm(&vm_id);
+                    }
+                }
+                H2TunnelOutcome::MigratingOrPaused => {
+                    self.forget_vm_endpoint(&vm_id);
                 }
             }
         }
@@ -98,39 +108,67 @@ impl MetalDriver {
         vm_id: &str,
         target: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        // Fast path: when `placement_index` already knows the owning worker,
-        // open the multiplexed H2 stream directly with zero pre-tunnel
-        // `GET /v1/vms/{vm_id}` round-trip. The worker itself enforces
-        // `VmPhase::Running`, epoch fencing, and confidential SSH refusal.
-        if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
-            match self.open_h2_tunnel_on(cached_idx, vm_id, target).await? {
+        let cutover_deadline = std::time::Instant::now() + MIGRATION_CUTOVER_RETRY_BUDGET;
+
+        loop {
+            // Fast path: when `placement_index` already knows the owning worker,
+            // open the multiplexed H2 stream directly with zero pre-tunnel
+            // `GET /v1/vms/{vm_id}` round-trip. The worker itself enforces
+            // `VmPhase::Running`, epoch fencing, and confidential SSH refusal.
+            if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
+                match self.open_h2_tunnel_on(cached_idx, vm_id, target).await? {
+                    H2TunnelOutcome::Opened(stream) => return Ok(stream),
+                    H2TunnelOutcome::UnsupportedRoute => {
+                        return self
+                            .open_legacy_upgrade_tunnel_on(cached_idx, vm_id, target)
+                            .await;
+                    }
+                    H2TunnelOutcome::VmNotFound => {
+                        self.forget_vm_endpoint(vm_id);
+                    }
+                    H2TunnelOutcome::MigratingOrPaused => {
+                        self.forget_vm_endpoint(vm_id);
+                        if std::time::Instant::now() < cutover_deadline {
+                            tokio::time::sleep(MIGRATION_CUTOVER_POLL_INTERVAL).await;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let found = self.find_vm(vm_id).await?;
+            let Some((idx, rec)) = found else {
+                if self.is_vm_migrating(vm_id) && std::time::Instant::now() < cutover_deadline {
+                    tokio::time::sleep(MIGRATION_CUTOVER_POLL_INTERVAL).await;
+                    continue;
+                }
+                bail!("metal VM {vm_id} not found");
+            };
+            if matches!(rec.phase, VmPhase::Migrating | VmPhase::Paused)
+                && std::time::Instant::now() < cutover_deadline
+            {
+                tokio::time::sleep(MIGRATION_CUTOVER_POLL_INTERVAL).await;
+                continue;
+            }
+            anyhow::ensure!(
+                rec.phase == VmPhase::Running,
+                "metal VM {vm_id} is in phase {} (expected running)",
+                rec.phase.as_str()
+            );
+            match self.open_h2_tunnel_on(idx, vm_id, target).await? {
                 H2TunnelOutcome::Opened(stream) => return Ok(stream),
                 H2TunnelOutcome::UnsupportedRoute => {
-                    return self
-                        .open_legacy_upgrade_tunnel_on(cached_idx, vm_id, target)
-                        .await;
+                    return self.open_legacy_upgrade_tunnel_on(idx, vm_id, target).await;
                 }
-                H2TunnelOutcome::VmNotFound => {
+                H2TunnelOutcome::VmNotFound | H2TunnelOutcome::MigratingOrPaused => {
                     self.forget_vm_endpoint(vm_id);
+                    if std::time::Instant::now() < cutover_deadline {
+                        tokio::time::sleep(MIGRATION_CUTOVER_POLL_INTERVAL).await;
+                        continue;
+                    }
+                    bail!("metal VM {vm_id} not found");
                 }
             }
-        }
-
-        let (idx, rec) = self
-            .find_vm(vm_id)
-            .await?
-            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        anyhow::ensure!(
-            rec.phase == VmPhase::Running,
-            "metal VM {vm_id} is in phase {} (expected running)",
-            rec.phase.as_str()
-        );
-        match self.open_h2_tunnel_on(idx, vm_id, target).await? {
-            H2TunnelOutcome::Opened(stream) => Ok(stream),
-            H2TunnelOutcome::UnsupportedRoute => {
-                self.open_legacy_upgrade_tunnel_on(idx, vm_id, target).await
-            }
-            H2TunnelOutcome::VmNotFound => bail!("metal VM {vm_id} not found"),
         }
     }
 
@@ -199,6 +237,9 @@ impl MetalDriver {
                     content_type.as_deref(),
                     &body_text,
                 ));
+            }
+            if status == StatusCode::CONFLICT {
+                return Ok(H2TunnelOutcome::MigratingOrPaused);
             }
             if matches!(
                 status,

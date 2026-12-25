@@ -756,3 +756,172 @@ async fn json_vm_not_found_404_does_not_fall_back_to_legacy_connect() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn vsock_h2_tunnel_rides_across_migration_cutover_without_error() {
+    use codewire_metal_worker::migration::EpochAuthority;
+    use codewire_metal_worker::overlay::InMemoryOverlayDataplane;
+
+    let authority = EpochAuthority::generate();
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+    std::fs::write(dir_a.path().join("vmlinux"), b"k").expect("vmlinux a");
+    std::fs::write(dir_b.path().join("vmlinux"), b"k").expect("vmlinux b");
+
+    let mgr_a = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "cutover-node-a".into(),
+                state_root: dir_a.path().to_path_buf(),
+                kernel_path: dir_a.path().join("vmlinux"),
+                snapshot_root: dir_a.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 32,
+                uid_base: 220_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::default()),
+            Some(verifier.clone()),
+        )
+        .expect("mgr a"),
+    );
+    let mgr_b = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "cutover-node-b".into(),
+                state_root: dir_b.path().to_path_buf(),
+                kernel_path: dir_b.path().join("vmlinux"),
+                snapshot_root: dir_b.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 32,
+                uid_base: 220_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::default()),
+            Some(verifier),
+        )
+        .expect("mgr b"),
+    );
+
+    let token = "cutover-tok";
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+    let addr_a = listener_a.local_addr().expect("addr a");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener_a,
+            build_router(ServerState {
+                manager: mgr_a,
+                auth_token: Arc::new(token.to_owned()),
+            }),
+        )
+        .await;
+    });
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let addr_b = listener_b.local_addr().expect("addr b");
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener_b,
+            build_router(ServerState {
+                manager: mgr_b,
+                auth_token: Arc::new(token.to_owned()),
+            }),
+        )
+        .await;
+    });
+
+    let driver = Arc::new(
+        MetalDriver::new_with_overlay(
+            MetalDriverConfig {
+                endpoints: vec![
+                    MetalWorkerEndpoint {
+                        node_name: "cutover-node-a".into(),
+                        base_url: format!("http://{addr_a}"),
+                    },
+                    MetalWorkerEndpoint {
+                        node_name: "cutover-node-b".into(),
+                        base_url: format!("http://{addr_b}"),
+                    },
+                ],
+                auth_token: token.to_owned(),
+                default_golden_snapshot_id: None,
+                org_gate: MetalV2OrgGate::parse("org-cutover").expect("gate"),
+                request_timeout: Duration::from_secs(5),
+                tls: None,
+                epoch_authority: Some(authority.clone()),
+                default_igvm_path: None,
+                r2_gateway_url: None,
+                confidential_render: None,
+            },
+            authority,
+            overlay,
+        )
+        .expect("driver"),
+    );
+
+    // Pin initial claim onto cutover-node-a by temporarily cordoning node-b.
+    driver
+        .cordon_node("cutover-node-b")
+        .await
+        .expect("cordon b");
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-cutover", "env-cutover-1"))
+        .await
+        .expect("claim");
+    let vm_id = created.claim.name.clone();
+    driver
+        .uncordon_node("cutover-node-b")
+        .await
+        .expect("uncordon b");
+
+    // Pre-create a hybrid-vsock echo listener on target node-b so once
+    // migration commits, the retried H2 tunnel connects to node-b's vsock.sock.
+    let target_vm_dir = dir_b.path().join("vms").join(&vm_id);
+    std::fs::create_dir_all(&target_vm_dir).expect("mkdir target vm");
+    let vsock_path = target_vm_dir.join("vsock.sock");
+    let vsock_listener = UnixListener::bind(&vsock_path).expect("bind target vsock");
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = vsock_listener.accept().await {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_ok() {
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(b"OK 7782\n").await;
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let _ = stream.write_all(&buf[..n]).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        }
+    });
+
+    // Live-migrate node-a -> node-b, then open an SSH vsock tunnel immediately
+    // through `ssh_stream` (exercises migration-aware cutover and target routing).
+    let receipt = driver
+        .live_migrate_vm(&vm_id, "cutover-node-b")
+        .await
+        .expect("live migrate");
+    assert_eq!(receipt.target_node, "cutover-node-b");
+
+    let mut stream = driver
+        .ssh_stream(&placement, "env-cutover-1")
+        .await
+        .expect("ssh_stream succeeds on target after cutover");
+    stream
+        .write_all(b"ping-after-cutover")
+        .await
+        .expect("write");
+    stream.shutdown().await.expect("shutdown");
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.expect("read");
+    assert_eq!(echoed, b"ping-after-cutover");
+}

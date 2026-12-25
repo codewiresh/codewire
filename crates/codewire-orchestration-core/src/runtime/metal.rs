@@ -224,6 +224,10 @@ pub struct MetalDriver {
     /// Per-VM scoped tokens retained in memory for zero-disruption live
     /// migration to a peer worker (#8109 M2). Cleared on VM teardown.
     pub(super) vm_credentials: Mutex<HashMap<String, VmMigrationCredentials>>,
+    /// VMs currently inside an active live-migration cutover window so H2
+    /// vsock tunnels retry across the ~50–150 ms pause instead of failing fast
+    /// (#8109 M2 Option 1).
+    pub(super) migrating_vms: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Prometheus counter name tracking `MetalDriver` creates where orchestration
@@ -322,11 +326,19 @@ impl MetalDriver {
             hibernated_uffd: Mutex::new(HashMap::new()),
             verified_claims: Mutex::new(attestation_cache::VerifiedClaimCache::new()),
             vm_credentials: Mutex::new(HashMap::new()),
+            migrating_vms: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
     pub fn shared(config: MetalDriverConfig) -> anyhow::Result<Arc<dyn RuntimeDriver>> {
         Ok(Arc::new(Self::new(config)?))
+    }
+
+    pub(super) fn is_vm_migrating(&self, vm_id: &str) -> bool {
+        self.migrating_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(vm_id)
     }
 
     pub fn org_gate(&self) -> &MetalV2OrgGate {
