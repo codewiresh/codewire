@@ -1,6 +1,7 @@
 //! Cross-node live migration lifecycle methods for [`MetalVmManager`] (#8109 M2).
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
 use time::OffsetDateTime;
@@ -13,11 +14,27 @@ use crate::migration::{
     PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
     TransferMigrationRequest, TransferMigrationResponse, compute_state_digest,
 };
-use crate::migration_tunnel::{MigrationStreamContext, run_source_transfer, start_target_receive};
+use crate::migration_disk::{DiskSyncStats, SourceDiskPass1Session, start_target_disk_receive};
+use crate::migration_tunnel::{
+    MigrationStreamContext, MigrationStreamKey, run_source_transfer, start_target_receive,
+};
 use crate::overlay::derive_tenant_vni;
 use crate::types::{CreateVmRequest, LaunchMode, VmPhase, validate_vm_id};
 
 impl MetalVmManager {
+    fn resolve_vm_writable_disk_path(&self, vm_id: &str, vm_state_dir: &Path) -> PathBuf {
+        if let Some(path) = self.vmm.writable_disk_path(vm_id) {
+            return path;
+        }
+        if let Some(pool) = &self.dm_thin
+            && let Ok(lv) = crate::dm_thin::vm_lv_name(vm_id)
+            && pool.lv_exists(&lv).unwrap_or(false)
+            && let Ok(path) = pool.lv_device_path(&lv)
+        {
+            return path;
+        }
+        vm_state_dir.join("disk.raw")
+    }
     /// Stage a paused receiver VMM on this target worker holding the migrating
     /// VM's stable `(tenant_vni, virtual_ip)`.
     ///
@@ -92,13 +109,15 @@ impl MetalVmManager {
         };
 
         let _ = self.create_vm(create_req).await?;
-        let (handle, vm_state_dir) = {
+        let (handle, vm_state_dir, uid_slot) = {
             let shard = self
                 .shard_for(&req.vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get(&req.vm_id) {
-                Some(ShardSlot::Ready(vm)) => (vm.vmm.clone(), vm.vm_state_dir.clone()),
+                Some(ShardSlot::Ready(vm)) => {
+                    (vm.vmm.clone(), vm.vm_state_dir.clone(), vm.uid_slot)
+                }
                 _ => return Err(WorkerError::NotFound(req.vm_id)),
             }
         };
@@ -112,12 +131,12 @@ impl MetalVmManager {
             Arc::clone(&self.vmm),
             req.vm_id.clone(),
             handle,
-            vm_state_dir,
+            vm_state_dir.clone(),
             self.migration_bind_ip,
             self.migration_advertise_ip,
             self.migration_port_range,
             req.stream_key_hex.as_deref(),
-            stream_ctx,
+            stream_ctx.clone(),
         )
         .await
         {
@@ -129,6 +148,36 @@ impl MetalVmManager {
             }
         };
 
+        let (disk_receiver_url, disk_receive_task) = if req.sync_disk
+            && let Some(key_hex) = req.stream_key_hex.as_deref()
+            && self.vmm.uses_stream_transport()
+        {
+            let target_disk_path = self.resolve_vm_writable_disk_path(&req.vm_id, &vm_state_dir);
+            match start_target_disk_receive(
+                target_disk_path,
+                uid_slot.uid,
+                uid_slot.gid,
+                self.migration_bind_ip,
+                self.migration_advertise_ip,
+                self.migration_port_range,
+                key_hex,
+                stream_ctx,
+            )
+            .await
+            {
+                Ok((disk_url, task)) => (Some(disk_url.to_ch_url()), Some(task)),
+                Err(err) => {
+                    if let Some(task) = receive_task {
+                        task.abort();
+                    }
+                    let _ = self.destroy_vm(&req.vm_id).await;
+                    return Err(err);
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let mut shard = self
             .shard_for(&req.vm_id)
             .lock()
@@ -137,6 +186,9 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => {
                 if let Some(task) = receive_task {
+                    task.abort();
+                }
+                if let Some(task) = disk_receive_task {
                     task.abort();
                 }
                 return Err(WorkerError::NotFound(req.vm_id));
@@ -151,6 +203,7 @@ impl MetalVmManager {
             tenant_vni: req.tenant_vni,
             virtual_ip: req.virtual_ip,
             receive_task,
+            disk_receive_task,
         });
 
         Ok(PrepareMigrationResponse {
@@ -162,6 +215,7 @@ impl MetalVmManager {
             virtual_ip: req.virtual_ip,
             staged_phase: VmPhase::Paused,
             receiver_url: receiver_url.to_ch_url(),
+            disk_receiver_url,
         })
     }
 
@@ -240,22 +294,66 @@ impl MetalVmManager {
             vm_id: vm_id.to_owned(),
             target_epoch,
         };
-        let stats = match run_source_transfer(
-            self.vmm.as_ref(),
-            vm_id,
-            &handle,
-            &vm_state_dir,
-            uid_slot.uid,
-            uid_slot.gid,
-            &destination_url,
-            req.stream_key_hex.as_deref(),
-            stream_ctx,
-        )
-        .await
-        {
+        let mut disk_stats = DiskSyncStats::default();
+        let mut paused_for_transfer = false;
+        let transfer_result: Result<crate::vmm::MigrationTransferStats, WorkerError> = async {
+            if let Some(raw_disk_url) = req.disk_destination_url.as_deref() {
+                let disk_url = MigrationTransportUrl::parse(raw_disk_url)?;
+                let MigrationTransportUrl::EncryptedTunnel(disk_addr) = disk_url else {
+                    return Err(WorkerError::InvalidRequest(
+                        "disk_destination_url must use the encrypted cwmig:// scheme".into(),
+                    ));
+                };
+                let key_hex = req.stream_key_hex.as_deref().ok_or_else(|| {
+                    WorkerError::EpochFencingViolation(
+                        "stream_key_hex is required for cwmig:// two-pass disk sync".into(),
+                    )
+                })?;
+                let key = MigrationStreamKey::from_hex(key_hex)?;
+                let source_disk_path = self.resolve_vm_writable_disk_path(vm_id, &vm_state_dir);
+                let dm_thin_ref = self.dm_thin.as_ref().map(|pool| (pool, vm_id));
+
+                // Pass 1: live disk pre-copy while source VM stays Running.
+                let pass1 = SourceDiskPass1Session::run_pass1(
+                    disk_addr,
+                    &source_disk_path,
+                    dm_thin_ref,
+                    key,
+                    stream_ctx.clone(),
+                )
+                .await?;
+
+                // Pause source vCPUs before Pass-2 dirty disk flush so no guest
+                // writes land after the last dirty block is flushed.
+                self.vmm.pause(vm_id, &handle).await?;
+                paused_for_transfer = true;
+
+                disk_stats = pass1.finish_pass2(&source_disk_path).await?;
+            }
+
+            run_source_transfer(
+                self.vmm.as_ref(),
+                vm_id,
+                &handle,
+                &vm_state_dir,
+                uid_slot.uid,
+                uid_slot.gid,
+                &destination_url,
+                req.stream_key_hex.as_deref(),
+                stream_ctx,
+            )
+            .await
+        }
+        .await;
+
+        let stats = match transfer_result {
             Ok(stats) => stats,
             Err(err) => {
-                // Pre-cutover rollback: source was not fenced, so return to Running.
+                // Pre-cutover rollback: source was not fenced, so resume vCPUs
+                // if paused and return phase to Running.
+                if paused_for_transfer {
+                    let _ = self.vmm.resume(vm_id, &handle).await;
+                }
                 let mut shard = self
                     .shard_for(vm_id)
                     .lock()
@@ -279,6 +377,9 @@ impl MetalVmManager {
             transfer_duration_ms: stats.transfer_duration_ms,
             sparse_pagemap_enabled: stats.sparse_pagemap_enabled,
             state_digest_sha256,
+            disk_bytes_transferred: disk_stats.total_bytes_sent(),
+            disk_pass1_bytes: disk_stats.pass1_bytes_sent,
+            disk_pass2_dirty_bytes: disk_stats.pass2_dirty_bytes_sent,
         })
     }
 
@@ -423,7 +524,7 @@ impl MetalVmManager {
         verifier
             .verify_certificate(&req.certificate, OffsetDateTime::now_utc().unix_timestamp())?;
 
-        let (handle, receive_task) = {
+        let (handle, receive_task, disk_receive_task) = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -486,9 +587,16 @@ impl MetalVmManager {
                     staged.target_epoch
                 )));
             }
-            (vm.vmm.clone(), staged.receive_task.take())
+            (
+                vm.vmm.clone(),
+                staged.receive_task.take(),
+                staged.disk_receive_task.take(),
+            )
         };
 
+        if let Some(disk_task) = disk_receive_task {
+            disk_task.wait_ready(DEFAULT_CH_MIGRATION_TIMEOUT).await?;
+        }
         if let Some(receive_task) = receive_task {
             receive_task
                 .wait_ready(DEFAULT_CH_MIGRATION_TIMEOUT)
@@ -527,13 +635,20 @@ impl MetalVmManager {
         req: AbortMigrationRequest,
     ) -> Result<(), WorkerError> {
         {
-            let shard = self
+            let mut shard = self
                 .shard_for(vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            match shard.get(vm_id) {
-                Some(ShardSlot::Ready(vm)) => match &vm.pending_migration {
-                    Some(staged) if staged.migration_id == req.migration_id => {}
+            match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => match vm.pending_migration.as_mut() {
+                    Some(staged) if staged.migration_id == req.migration_id => {
+                        if let Some(task) = staged.receive_task.take() {
+                            task.abort();
+                        }
+                        if let Some(task) = staged.disk_receive_task.take() {
+                            task.abort();
+                        }
+                    }
                     Some(_) => {
                         return Err(WorkerError::EpochFencingViolation(
                             "abort migration_id mismatch".into(),

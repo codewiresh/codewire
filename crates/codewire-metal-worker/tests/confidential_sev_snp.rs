@@ -355,6 +355,7 @@ async fn sev_snp_node_stages_init_data_enforces_lifecycle_and_tunnel_gates() {
                     expected_epoch: 1,
                     destination_url: "unix:/tmp/mig.sock".into(),
                     stream_key_hex: None,
+                    disk_destination_url: None,
                 },
             )
             .await

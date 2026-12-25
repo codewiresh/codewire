@@ -31,6 +31,7 @@ mod manager_sleep;
 mod manager_uffd;
 pub mod memory_budget;
 pub mod migration;
+pub mod migration_disk;
 pub mod migration_tunnel;
 pub mod mtls;
 pub mod netns;

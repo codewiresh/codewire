@@ -82,7 +82,17 @@ impl BareUffdVmmRegistry {
 
         #[cfg(target_os = "linux")]
         {
-            let handle = self.spawn_confined_linux(spec, &cmd_spec)?;
+            let snapshot_dir = spec
+                .snapshot_dir
+                .as_ref()
+                .ok_or_else(|| WorkerError::Vmm("UFFD lazy wake requires snapshot_dir".into()))?;
+            if !snapshot_dir.exists() {
+                return Err(WorkerError::NotFound(format!(
+                    "snapshot directory {}",
+                    snapshot_dir.display()
+                )));
+            }
+            let handle = self.spawn_confined_linux(spec, &cmd_spec, Some(snapshot_dir))?;
             if let Err(err) =
                 ch_api::wait_for_api_socket(&handle.api_socket, BARE_VMM_API_READY_TIMEOUT).await
             {
@@ -96,6 +106,46 @@ impl BareUffdVmmRegistry {
             let _ = cmd_spec;
             Err(WorkerError::Vmm(
                 "HostedGuestVmmBackend UffdLazyWake requires Linux".into(),
+            ))
+        }
+    }
+
+    /// Spawn a bare confined Cloud Hypervisor VMM awaiting
+    /// `PUT /api/v1/vm.receive-migration` for live migration (#8109 M2).
+    pub async fn launch_bare_receive_migration_vmm(
+        &self,
+        ch_binary: &Path,
+        spec: &VmmLaunchSpec,
+    ) -> Result<VmmHandle, WorkerError> {
+        if spec.confidential.is_some() {
+            return Err(WorkerError::Vmm(
+                "confidential SEV-SNP VMs only support ColdBoot; snapshot fork, UFFD wake, and live migration are forbidden"
+                    .into(),
+            ));
+        }
+        if !matches!(spec.launch_mode, LaunchMode::ReceiveMigration) {
+            return Err(WorkerError::Vmm(
+                "launch_bare_receive_migration_vmm requires LaunchMode::ReceiveMigration".into(),
+            ));
+        }
+        let cmd_spec = CloudHypervisorArgs::build(ch_binary, spec)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let handle = self.spawn_confined_linux(spec, &cmd_spec, None)?;
+            if let Err(err) =
+                ch_api::wait_for_api_socket(&handle.api_socket, BARE_VMM_API_READY_TIMEOUT).await
+            {
+                let _ = self.teardown(&spec.vm_id, &handle).await;
+                return Err(err);
+            }
+            Ok(handle)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cmd_spec;
+            Err(WorkerError::Vmm(
+                "HostedGuestVmmBackend ReceiveMigration requires Linux".into(),
             ))
         }
     }
@@ -138,6 +188,7 @@ impl BareUffdVmmRegistry {
         &self,
         spec: &VmmLaunchSpec,
         cmd_spec: &CloudHypervisorArgs,
+        snapshot_dir: Option<&Path>,
     ) -> Result<VmmHandle, WorkerError> {
         use std::io;
         use std::os::fd::AsRawFd as _;
@@ -151,16 +202,6 @@ impl BareUffdVmmRegistry {
             prepare_metal_vmm_filesystem_domain, prepare_metal_vmm_syscall_filter,
         };
 
-        let snapshot_dir = spec
-            .snapshot_dir
-            .as_ref()
-            .ok_or_else(|| WorkerError::Vmm("UFFD lazy wake requires snapshot_dir".into()))?;
-        if !snapshot_dir.exists() {
-            return Err(WorkerError::NotFound(format!(
-                "snapshot directory {}",
-                snapshot_dir.display()
-            )));
-        }
         std::fs::create_dir_all(&spec.vm_state_dir).map_err(WorkerError::Io)?;
 
         let is_root = crate::fs_guard::is_effective_root();
@@ -196,7 +237,10 @@ impl BareUffdVmmRegistry {
             .map_err(|err| WorkerError::Vmm(format!("invalid VMM UID/GID: {err}")))?;
         let unprivileged_netns = codewire_local_vmm::PreparedVmmNetnsIsolation::prepare();
 
-        let mut read_only_files = vec![PathBuf::from("/dev/urandom"), snapshot_dir.clone()];
+        let mut read_only_files = vec![PathBuf::from("/dev/urandom")];
+        if let Some(snap_dir) = snapshot_dir {
+            read_only_files.push(snap_dir.to_path_buf());
+        }
         if spec.kernel_path.exists() {
             read_only_files.push(spec.kernel_path.clone());
         }
@@ -289,5 +333,67 @@ impl BareUffdVmmRegistry {
             pid,
             api_socket: cmd_spec.api_socket.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::confidential::ConfidentialVmmSpec;
+    use crate::types::{LaunchMode, VmResources};
+    use crate::uid_pool::UidSlot;
+
+    fn sample_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
+        VmmLaunchSpec {
+            vm_id: "vm-rx-test".into(),
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            uid_slot: UidSlot {
+                slot_index: 0,
+                uid: 200_000,
+                gid: 200_000,
+            },
+            vm_state_dir: PathBuf::from("/tmp/vm-rx-test"),
+            kernel_path: PathBuf::from("/opt/codewire/runtime/artifacts/vmlinux"),
+            disk_path: PathBuf::from("/tmp/vm-rx-test/disk.raw"),
+            launch_mode,
+            snapshot_dir: None,
+            cgroup_path: None,
+            netns_path: None,
+            image_ref: None,
+            inline_binding: None,
+            restore_generation: None,
+            confidential: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_migration_rejects_confidential_and_wrong_launch_mode() {
+        let registry = BareUffdVmmRegistry::new();
+        let ch_bin = Path::new("/nonexistent/cloud-hypervisor");
+
+        let mut conf_spec = sample_spec(LaunchMode::ReceiveMigration);
+        conf_spec.confidential = Some(ConfidentialVmmSpec {
+            igvm_path: PathBuf::from("/opt/codewire/stage0.igvm"),
+            init_data_disk_path: PathBuf::from("/tmp/init_data.raw"),
+            host_data_hex: "0".repeat(64),
+        });
+        let err = registry
+            .launch_bare_receive_migration_vmm(ch_bin, &conf_spec)
+            .await
+            .expect_err("SEV-SNP live migration must be rejected");
+        assert!(matches!(err, WorkerError::Vmm(_)));
+
+        let wrong_mode = sample_spec(LaunchMode::ColdBoot);
+        let err = registry
+            .launch_bare_receive_migration_vmm(ch_bin, &wrong_mode)
+            .await
+            .expect_err("non-ReceiveMigration mode must be rejected");
+        assert!(matches!(err, WorkerError::Vmm(_)));
     }
 }

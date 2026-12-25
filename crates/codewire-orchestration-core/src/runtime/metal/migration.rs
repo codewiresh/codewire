@@ -223,6 +223,7 @@ impl MetalDriver {
                 &migration_id,
                 sm.source_epoch,
                 &prepared.receiver_url,
+                prepared.disk_receiver_url.as_deref(),
                 &stream_key_hex,
             )
             .await
@@ -369,6 +370,7 @@ impl MetalDriver {
             egress_token: Uuid::new_v4().to_string(),
             image_digest: source_record.image_digest.clone(),
             stream_key_hex: Some(stream_key_hex.to_owned()),
+            sync_disk: true,
         };
         let url = format!(
             "{}/v1/vms/{}/migrate/prepare",
@@ -389,6 +391,7 @@ impl MetalDriver {
             .with_context(|| format!("decode {url}"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn transfer_source_state(
         &self,
         source_base_url: &str,
@@ -396,6 +399,7 @@ impl MetalDriver {
         migration_id: &str,
         expected_epoch: u64,
         destination_url: &str,
+        disk_destination_url: Option<&str>,
         stream_key_hex: &str,
     ) -> anyhow::Result<TransferMigrationResponse> {
         let url = format!(
@@ -410,6 +414,7 @@ impl MetalDriver {
                 expected_epoch,
                 destination_url: destination_url.to_owned(),
                 stream_key_hex: Some(stream_key_hex.to_owned()),
+                disk_destination_url: disk_destination_url.map(ToOwned::to_owned),
             })
             .send()
             .await

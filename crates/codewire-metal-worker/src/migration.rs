@@ -649,6 +649,11 @@ pub struct PrepareMigrationRequest {
     /// AES-256-GCM cross-node migration stream tunnel (`cwmig://`).
     #[serde(default)]
     pub stream_key_hex: Option<String>,
+    /// When `true` and the worker uses a stream-speaking VMM, bind a second
+    /// one-shot `cwmig://` listener for two-pass local-NVMe writable disk delta
+    /// sync (#8109 M2). Defaults to `false` for rolling-upgrade compatibility.
+    #[serde(default)]
+    pub sync_disk: bool,
 }
 
 impl std::fmt::Debug for PrepareMigrationRequest {
@@ -688,6 +693,10 @@ pub struct PrepareMigrationResponse {
     /// (`unix:<path>` or `tcp:<ip>:<port>`).
     #[serde(default)]
     pub receiver_url: String,
+    /// Optional encrypted `cwmig://` listener URL for two-pass local-NVMe
+    /// writable disk delta sync (#8109 M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_receiver_url: Option<String>,
 }
 
 /// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/transfer`)
@@ -701,6 +710,10 @@ pub struct TransferMigrationRequest {
     /// Required whenever `destination_url` uses the encrypted `cwmig://` tunnel.
     #[serde(default)]
     pub stream_key_hex: Option<String>,
+    /// Optional encrypted `cwmig://` destination URL for two-pass local-NVMe
+    /// writable disk delta sync (#8109 M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_destination_url: Option<String>,
 }
 
 impl std::fmt::Debug for TransferMigrationRequest {
@@ -709,6 +722,7 @@ impl std::fmt::Debug for TransferMigrationRequest {
             .field("migration_id", &self.migration_id)
             .field("expected_epoch", &self.expected_epoch)
             .field("destination_url", &self.destination_url)
+            .field("disk_destination_url", &self.disk_destination_url)
             .field(
                 "stream_key_hex",
                 &self.stream_key_hex.as_ref().map(|_| "[REDACTED]"),
@@ -727,6 +741,12 @@ pub struct TransferMigrationResponse {
     pub transfer_duration_ms: u64,
     pub sparse_pagemap_enabled: bool,
     pub state_digest_sha256: String,
+    #[serde(default)]
+    pub disk_bytes_transferred: u64,
+    #[serde(default)]
+    pub disk_pass1_bytes: u64,
+    #[serde(default)]
+    pub disk_pass2_dirty_bytes: u64,
 }
 
 /// Request sent by `MetalDriver` (`POST /v1/overlay/routes`) to synchronize a

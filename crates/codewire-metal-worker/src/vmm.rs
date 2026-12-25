@@ -791,6 +791,11 @@ pub trait VmmBackend: Send + Sync {
     fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
         None
     }
+    /// Optional override returning the live writable disk path (`state.raw` or
+    /// `dm-thin` LV) for `vm_id` during two-pass local-NVMe live migration.
+    fn writable_disk_path(&self, _vm_id: &str) -> Option<PathBuf> {
+        None
+    }
     /// Fast-path wake of a paused VM before opening an inbound vsock tunnel.
     async fn wake_if_paused(&self, _vm_id: &str) -> Result<(), WorkerError> {
         Ok(())

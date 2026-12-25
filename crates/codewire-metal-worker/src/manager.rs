@@ -163,6 +163,7 @@ pub(crate) struct StagedMigration {
     pub(crate) tenant_vni: u32,
     pub(crate) virtual_ip: Ipv4Addr,
     pub(crate) receive_task: Option<TargetReceiveTask>,
+    pub(crate) disk_receive_task: Option<crate::migration_disk::TargetDiskReceiveTask>,
 }
 
 enum StopVmAcquisition {
@@ -1270,7 +1271,7 @@ impl MetalVmManager {
         {
             let lv_disk_gib = crate::dm_thin::unified_vm_disk_gib(resources.disk_gib);
             match &req.launch_mode {
-                LaunchMode::ColdBoot => {
+                LaunchMode::ColdBoot | LaunchMode::ReceiveMigration => {
                     let vol =
                         pool.ensure_vm_volume(&req.vm_id, lv_disk_gib, uid_slot.uid, uid_slot.gid)?;
                     guard.dm_thin_vm_id = Some(req.vm_id.clone());
@@ -1291,9 +1292,7 @@ impl MetalVmManager {
                         disk_path = vol.device_path;
                     }
                 }
-                LaunchMode::ReceiveMigration
-                | LaunchMode::UffdLazyWake { .. }
-                | LaunchMode::CaptureRestore { .. } => {}
+                LaunchMode::UffdLazyWake { .. } | LaunchMode::CaptureRestore { .. } => {}
             }
         }
         let mut restore_generation = None;

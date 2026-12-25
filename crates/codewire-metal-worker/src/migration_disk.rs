@@ -1,0 +1,1630 @@
+//! Authenticated two-pass local-NVMe writable disk delta sync over `cwmig://`
+//! (#8109 Milestone 2, zero Linstor/DRBD dependency).
+//!
+//! Cloud Hypervisor `vm.send-migration` / `vm.receive-migration` streams guest
+//! RAM and device state, but requires the VM's local writable disk (`state.raw`
+//! / `disk.raw` on XFS or a local `dm-thin` LV) to be byte-identical on the
+//! target node before target unpauses.
+//!
+//! Protocol overview (reusing the `cwmig://` port range `9444..=9460` and the
+//! per-migration 256-bit [`MigrationStreamKey`]):
+//! - **Pass 1 (live pre-copy, VM running):** Snapshot the source writable disk
+//!   via O(1) XFS `FICLONE` (sparse-copy fallback) or LVM `dm-thin` read-only
+//!   snapshot, stream only non-zero allocated 64 KiB blocks over AES-256-GCM
+//!   to the target, record per-block SHA-256 digests in a manifest, and remove
+//!   the temporary Pass-1 snapshot.
+//! - **Pass 2 (pause-time dirty flush, source vCPUs paused):** Scan the paused
+//!   source disk, compare each 64 KiB block against the Pass-1 manifest,
+//!   stream only dirty blocks (`BLOCK_WRITE`) and newly zeroed/punched blocks
+//!   (`BLOCK_ZERO`), `fdatasync` on target, and wait for authenticated EOF.
+
+use std::fs::{self, File, OpenOptions};
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use rand::{RngCore as _, rngs::OsRng};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use zeroize::Zeroize as _;
+
+use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::credentials::chown_if_root;
+use crate::disk_io::copy_regular_reflink_or_sparse;
+use crate::dm_thin::DmThinPool;
+use crate::error::WorkerError;
+use crate::migration_tunnel::{MigrationStreamContext, MigrationStreamKey};
+
+const DISK_PROTOCOL_MAGIC: &[u8; 8] = b"CWDSK01\0";
+const NONCE_LEN: usize = 16;
+const DIR_SOURCE_TO_TARGET: u8 = 1;
+const DIR_TARGET_TO_SOURCE: u8 = 2;
+
+const FRAME_HELLO: u8 = 0x01;
+const FRAME_EOF: u8 = 0x03;
+const FRAME_PASS_START: u8 = 0x10;
+const FRAME_BLOCK_WRITE: u8 = 0x11;
+const FRAME_BLOCK_ZERO: u8 = 0x12;
+const FRAME_PASS_END: u8 = 0x13;
+const FRAME_PASS_ACK: u8 = 0x14;
+
+const CLIENT_HELLO_PAYLOAD: &[u8] = b"cw-disk-client-hello-v1";
+const SERVER_HELLO_PAYLOAD: &[u8] = b"cw-disk-server-hello-v1";
+
+/// Fixed 64 KiB delta-sync block size.
+pub const DISK_SYNC_BLOCK_BYTES: usize = 64 * 1024;
+/// Maximum plaintext payload per AES-256-GCM disk frame (12-byte block header + 64 KiB block).
+const MAX_DISK_FRAME_PLAINTEXT_BYTES: usize = 12 + DISK_SYNC_BLOCK_BYTES;
+/// AES-256-GCM authentication tag size (16 bytes).
+const GCM_TAG_BYTES: usize = 16;
+/// Maximum ciphertext length accepted on the wire.
+const MAX_DISK_FRAME_CIPHERTEXT_BYTES: usize = MAX_DISK_FRAME_PLAINTEXT_BYTES + GCM_TAG_BYTES;
+/// Hard ceiling on migrated logical disk size (16 TiB, matching `VmResources`).
+const MAX_MIGRATION_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// Handshake deadline on the encrypted peer TCP stream.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Telemetry returned once two-pass local-NVMe disk delta sync completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskSyncStats {
+    pub logical_bytes: u64,
+    pub pass1_blocks_sent: u64,
+    pub pass1_bytes_sent: u64,
+    pub pass2_dirty_blocks_sent: u64,
+    pub pass2_dirty_bytes_sent: u64,
+    pub pass2_zeroed_blocks: u64,
+    pub duration_ms: u64,
+}
+
+impl DiskSyncStats {
+    pub const fn total_bytes_sent(&self) -> u64 {
+        self.pass1_bytes_sent
+            .saturating_add(self.pass2_dirty_bytes_sent)
+    }
+}
+
+struct DerivedDiskCiphers {
+    s2t: Aes256Gcm,
+    t2s: Aes256Gcm,
+}
+
+fn derive_disk_ciphers(
+    key: &MigrationStreamKey,
+    client_nonce: &[u8; NONCE_LEN],
+    server_nonce: &[u8; NONCE_LEN],
+    ctx: &MigrationStreamContext,
+) -> DerivedDiskCiphers {
+    let mut s2t_raw = derive_direction_key(
+        b"codewire.metal.disk.s2t.v1\0",
+        key,
+        client_nonce,
+        server_nonce,
+        ctx,
+    );
+    let mut t2s_raw = derive_direction_key(
+        b"codewire.metal.disk.t2s.v1\0",
+        key,
+        client_nonce,
+        server_nonce,
+        ctx,
+    );
+    let s2t = Aes256Gcm::new((&s2t_raw).into());
+    let t2s = Aes256Gcm::new((&t2s_raw).into());
+    s2t_raw.zeroize();
+    t2s_raw.zeroize();
+    DerivedDiskCiphers { s2t, t2s }
+}
+
+fn derive_direction_key(
+    label: &[u8],
+    key: &MigrationStreamKey,
+    client_nonce: &[u8; NONCE_LEN],
+    server_nonce: &[u8; NONCE_LEN],
+    ctx: &MigrationStreamContext,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(label);
+    let mut key_hex = key.to_hex();
+    hasher.update(key_hex.as_bytes());
+    key_hex.zeroize();
+    hasher.update(client_nonce);
+    hasher.update(server_nonce);
+    push_len_prefixed(&mut hasher, ctx.migration_id.as_bytes());
+    push_len_prefixed(&mut hasher, ctx.vm_id.as_bytes());
+    hasher.update(ctx.target_epoch.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn push_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn build_nonce(direction: u8, frame_type: u8, seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0] = direction;
+    nonce[1] = frame_type;
+    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
+
+fn build_aad(direction: u8, frame_type: u8, seq: u64, ctx: &MigrationStreamContext) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(48 + ctx.migration_id.len() + ctx.vm_id.len());
+    aad.extend_from_slice(DISK_PROTOCOL_MAGIC);
+    aad.push(direction);
+    aad.push(frame_type);
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad.extend_from_slice(&ctx.target_epoch.to_be_bytes());
+    let mig_len = u32::try_from(ctx.migration_id.len()).unwrap_or(u32::MAX);
+    aad.extend_from_slice(&mig_len.to_be_bytes());
+    aad.extend_from_slice(ctx.migration_id.as_bytes());
+    let vm_len = u32::try_from(ctx.vm_id.len()).unwrap_or(u32::MAX);
+    aad.extend_from_slice(&vm_len.to_be_bytes());
+    aad.extend_from_slice(ctx.vm_id.as_bytes());
+    aad
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cipher: &Aes256Gcm,
+    direction: u8,
+    frame_type: u8,
+    seq: &mut u64,
+    ctx: &MigrationStreamContext,
+    plaintext: &[u8],
+) -> Result<(), WorkerError> {
+    if plaintext.len() > MAX_DISK_FRAME_PLAINTEXT_BYTES {
+        return Err(WorkerError::Migration(
+            "disk migration frame exceeds maximum plaintext chunk size".into(),
+        ));
+    }
+    let current_seq = *seq;
+    let nonce_bytes = build_nonce(direction, frame_type, current_seq);
+    let aad = build_aad(direction, frame_type, current_seq, ctx);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| WorkerError::Migration("encrypt disk migration frame failed".into()))?;
+    let ct_len = u32::try_from(ciphertext.len())
+        .map_err(|_| WorkerError::Migration("disk migration frame length overflow".into()))?;
+    let mut header = [0u8; 5];
+    header[0] = frame_type;
+    header[1..5].copy_from_slice(&ct_len.to_be_bytes());
+    writer
+        .write_all(&header)
+        .await
+        .map_err(|err| WorkerError::Migration(format!("write disk frame header: {err}")))?;
+    writer
+        .write_all(&ciphertext)
+        .await
+        .map_err(|err| WorkerError::Migration(format!("write disk frame payload: {err}")))?;
+    *seq = current_seq
+        .checked_add(1)
+        .ok_or_else(|| WorkerError::Migration("disk migration frame sequence overflow".into()))?;
+    Ok(())
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cipher: &Aes256Gcm,
+    direction: u8,
+    expected_seq: &mut u64,
+    ctx: &MigrationStreamContext,
+) -> Result<(u8, Vec<u8>), WorkerError> {
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header).await.map_err(|err| {
+        WorkerError::Migration(format!(
+            "read disk frame header (possible stream truncation): {err}"
+        ))
+    })?;
+    let frame_type = header[0];
+    if !matches!(
+        frame_type,
+        FRAME_HELLO
+            | FRAME_EOF
+            | FRAME_PASS_START
+            | FRAME_BLOCK_WRITE
+            | FRAME_BLOCK_ZERO
+            | FRAME_PASS_END
+            | FRAME_PASS_ACK
+    ) {
+        return Err(WorkerError::Migration(format!(
+            "unknown disk migration frame type 0x{frame_type:02x}"
+        )));
+    }
+    let ct_len = usize::try_from(u32::from_be_bytes([
+        header[1], header[2], header[3], header[4],
+    ]))
+    .map_err(|_| WorkerError::Migration("disk frame length overflow".into()))?;
+    if !(GCM_TAG_BYTES..=MAX_DISK_FRAME_CIPHERTEXT_BYTES).contains(&ct_len) {
+        return Err(WorkerError::Migration(format!(
+            "invalid disk ciphertext frame length {ct_len}"
+        )));
+    }
+    let mut ciphertext = vec![0u8; ct_len];
+    reader.read_exact(&mut ciphertext).await.map_err(|err| {
+        WorkerError::Migration(format!(
+            "read disk frame payload (possible stream truncation): {err}"
+        ))
+    })?;
+    let current_seq = *expected_seq;
+    let nonce_bytes = build_nonce(direction, frame_type, current_seq);
+    let aad = build_aad(direction, frame_type, current_seq, ctx);
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            WorkerError::EpochFencingViolation(
+                "disk migration stream authentication failed (wrong key, tampered frame, or context mismatch)"
+                    .into(),
+            )
+        })?;
+    *expected_seq = current_seq
+        .checked_add(1)
+        .ok_or_else(|| WorkerError::Migration("disk migration frame sequence overflow".into()))?;
+    Ok((frame_type, plaintext))
+}
+
+async fn server_handshake(
+    tcp: &mut TcpStream,
+    key: &MigrationStreamKey,
+    ctx: &MigrationStreamContext,
+) -> Result<DerivedDiskCiphers, WorkerError> {
+    let mut client_banner = [0u8; 8 + NONCE_LEN];
+    tcp.read_exact(&mut client_banner).await.map_err(|err| {
+        WorkerError::Migration(format!("read client disk migration banner: {err}"))
+    })?;
+    if &client_banner[..8] != DISK_PROTOCOL_MAGIC {
+        return Err(WorkerError::EpochFencingViolation(
+            "invalid disk migration protocol magic from peer".into(),
+        ));
+    }
+    let mut client_nonce = [0u8; NONCE_LEN];
+    client_nonce.copy_from_slice(&client_banner[8..]);
+
+    let mut server_nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut server_nonce);
+    let mut server_banner = [0u8; 8 + NONCE_LEN];
+    server_banner[..8].copy_from_slice(DISK_PROTOCOL_MAGIC);
+    server_banner[8..].copy_from_slice(&server_nonce);
+    tcp.write_all(&server_banner).await.map_err(|err| {
+        WorkerError::Migration(format!("write server disk migration banner: {err}"))
+    })?;
+
+    let ciphers = derive_disk_ciphers(key, &client_nonce, &server_nonce, ctx);
+    let mut rx_seq = 0u64;
+    let mut tx_seq = 0u64;
+    let (frame_type, payload) =
+        read_frame(tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, ctx).await?;
+    if frame_type != FRAME_HELLO || payload.as_slice() != CLIENT_HELLO_PAYLOAD {
+        return Err(WorkerError::EpochFencingViolation(
+            "invalid authenticated client HELLO on disk migration tunnel".into(),
+        ));
+    }
+    write_frame(
+        tcp,
+        &ciphers.t2s,
+        DIR_TARGET_TO_SOURCE,
+        FRAME_HELLO,
+        &mut tx_seq,
+        ctx,
+        SERVER_HELLO_PAYLOAD,
+    )
+    .await?;
+    tcp.flush()
+        .await
+        .map_err(|err| WorkerError::Migration(format!("flush server disk handshake: {err}")))?;
+    Ok(ciphers)
+}
+
+async fn client_handshake(
+    tcp: &mut TcpStream,
+    key: &MigrationStreamKey,
+    ctx: &MigrationStreamContext,
+) -> Result<DerivedDiskCiphers, WorkerError> {
+    let mut client_nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut client_nonce);
+    let mut client_banner = [0u8; 8 + NONCE_LEN];
+    client_banner[..8].copy_from_slice(DISK_PROTOCOL_MAGIC);
+    client_banner[8..].copy_from_slice(&client_nonce);
+    tcp.write_all(&client_banner).await.map_err(|err| {
+        WorkerError::Migration(format!("write client disk migration banner: {err}"))
+    })?;
+    tcp.flush()
+        .await
+        .map_err(|err| WorkerError::Migration(format!("flush client disk banner: {err}")))?;
+
+    let mut server_banner = [0u8; 8 + NONCE_LEN];
+    tcp.read_exact(&mut server_banner).await.map_err(|err| {
+        WorkerError::Migration(format!("read server disk migration banner: {err}"))
+    })?;
+    if &server_banner[..8] != DISK_PROTOCOL_MAGIC {
+        return Err(WorkerError::EpochFencingViolation(
+            "invalid disk migration protocol magic from server".into(),
+        ));
+    }
+    let mut server_nonce = [0u8; NONCE_LEN];
+    server_nonce.copy_from_slice(&server_banner[8..]);
+
+    let ciphers = derive_disk_ciphers(key, &client_nonce, &server_nonce, ctx);
+    let mut tx_seq = 0u64;
+    let mut rx_seq = 0u64;
+    write_frame(
+        tcp,
+        &ciphers.s2t,
+        DIR_SOURCE_TO_TARGET,
+        FRAME_HELLO,
+        &mut tx_seq,
+        ctx,
+        CLIENT_HELLO_PAYLOAD,
+    )
+    .await?;
+    tcp.flush()
+        .await
+        .map_err(|err| WorkerError::Migration(format!("flush client disk HELLO: {err}")))?;
+    let (frame_type, payload) =
+        read_frame(tcp, &ciphers.t2s, DIR_TARGET_TO_SOURCE, &mut rx_seq, ctx).await?;
+    if frame_type != FRAME_HELLO || payload.as_slice() != SERVER_HELLO_PAYLOAD {
+        return Err(WorkerError::EpochFencingViolation(
+            "invalid authenticated server HELLO on disk migration tunnel".into(),
+        ));
+    }
+    Ok(ciphers)
+}
+
+/// Target-side one-shot encrypted disk delta-sync listener.
+pub struct DiskMigrationServer {
+    listener: TcpListener,
+    advertise_addr: SocketAddr,
+}
+
+impl DiskMigrationServer {
+    /// Bind a one-shot TCP listener within `[port_start..=port_end]` (or OS
+    /// ephemeral port when `port_start == 0`).
+    pub async fn bind_in_port_range(
+        bind_ip: IpAddr,
+        advertise_ip: IpAddr,
+        port_start: u16,
+        port_end: u16,
+    ) -> Result<Self, WorkerError> {
+        if port_start == 0 {
+            let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+                .await
+                .map_err(|err| {
+                    WorkerError::Migration(format!(
+                        "bind disk migration tunnel on {bind_ip}:0: {err}"
+                    ))
+                })?;
+            let local_port = listener
+                .local_addr()
+                .map_err(|err| WorkerError::Migration(format!("read disk tunnel addr: {err}")))?
+                .port();
+            return Ok(Self {
+                listener,
+                advertise_addr: SocketAddr::new(advertise_ip, local_port),
+            });
+        }
+        if port_end < port_start {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid disk migration port range {port_start}..={port_end}"
+            )));
+        }
+        let mut last_err = None;
+        for port in port_start..=port_end {
+            match TcpListener::bind(SocketAddr::new(bind_ip, port)).await {
+                Ok(listener) => {
+                    return Ok(Self {
+                        listener,
+                        advertise_addr: SocketAddr::new(advertise_ip, port),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    return Err(WorkerError::Migration(format!(
+                        "bind disk migration tunnel on {bind_ip}:{port}: {err}"
+                    )));
+                }
+            }
+        }
+        Err(WorkerError::Migration(format!(
+            "all disk migration ports in {bind_ip}:{port_start}..={port_end} are in use ({last_err:?})"
+        )))
+    }
+
+    pub fn advertise_addr(&self) -> SocketAddr {
+        self.advertise_addr
+    }
+
+    pub fn advertise_url(&self) -> MigrationTransportUrl {
+        MigrationTransportUrl::EncryptedTunnel(self.advertise_addr)
+    }
+
+    /// Accept a single authenticated source peer, receive Pass 1 (pre-copy) and
+    /// Pass 2 (pause-time dirty flush) into `target_disk_path`, call
+    /// `fdatasync()`, and verify authenticated EOF.
+    pub async fn accept_and_receive(
+        self,
+        target_disk_path: PathBuf,
+        owner_uid: u32,
+        owner_gid: u32,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+        timeout: Duration,
+    ) -> Result<DiskSyncStats, WorkerError> {
+        let started = Instant::now();
+        let (mut tcp, _peer_addr) = tokio::time::timeout(timeout, self.listener.accept())
+            .await
+            .map_err(|_| {
+                WorkerError::Migration("timed out waiting for source disk migration peer".into())
+            })?
+            .map_err(|err| WorkerError::Migration(format!("accept disk migration peer: {err}")))?;
+        drop(self.listener);
+        let _ = tcp.set_nodelay(true);
+
+        let ciphers =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, server_handshake(&mut tcp, &key, &ctx))
+                .await
+                .map_err(|_| {
+                    WorkerError::Migration("disk migration server handshake timed out".into())
+                })??;
+
+        let target_file = open_target_disk(&target_disk_path, owner_uid, owner_gid)?;
+        let is_block = is_block_device_path(&target_disk_path);
+
+        let mut rx_seq = 1u64;
+        let mut tx_seq = 1u64;
+        let mut stats = DiskSyncStats::default();
+        let mut zero_buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+
+        tokio::time::timeout(timeout, async {
+            for expected_pass in [1u8, 2u8] {
+                let (frame_type, payload) =
+                    read_frame(&mut tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, &ctx)
+                        .await?;
+                if frame_type != FRAME_PASS_START || payload.len() != 13 {
+                    return Err(WorkerError::Migration(format!(
+                        "expected PASS_START({expected_pass}), got frame 0x{frame_type:02x} len {}",
+                        payload.len()
+                    )));
+                }
+                let pass = payload[0];
+                let logical_size = u64::from_be_bytes(
+                    payload[1..9]
+                        .try_into()
+                        .map_err(|_| WorkerError::Migration("malformed logical_size".into()))?,
+                );
+                let block_size = usize::try_from(u32::from_be_bytes(
+                    payload[9..13]
+                        .try_into()
+                        .map_err(|_| WorkerError::Migration("malformed block_size".into()))?,
+                ))
+                .map_err(|_| WorkerError::Migration("block_size overflow".into()))?;
+                if pass != expected_pass {
+                    return Err(WorkerError::Migration(format!(
+                        "out-of-order disk migration pass {pass}, expected {expected_pass}"
+                    )));
+                }
+                if block_size == 0 || block_size > DISK_SYNC_BLOCK_BYTES {
+                    return Err(WorkerError::Migration(format!(
+                        "invalid disk migration block_size {block_size}"
+                    )));
+                }
+                if logical_size > MAX_MIGRATION_DISK_BYTES {
+                    return Err(WorkerError::Migration(format!(
+                        "disk logical_size {logical_size} exceeds maximum {MAX_MIGRATION_DISK_BYTES}"
+                    )));
+                }
+
+                if expected_pass == 1 {
+                    stats.logical_bytes = logical_size;
+                    if is_block {
+                        let dev_size = file_or_block_size(&target_file)?;
+                        if dev_size < logical_size {
+                            return Err(WorkerError::Migration(format!(
+                                "target block device {} ({dev_size} B) is smaller than source disk ({logical_size} B)",
+                                target_disk_path.display()
+                            )));
+                        }
+                    } else {
+                        target_file.set_len(logical_size).map_err(WorkerError::Io)?;
+                    }
+                } else if logical_size != stats.logical_bytes {
+                    return Err(WorkerError::Migration(format!(
+                        "disk logical_size changed between pass 1 ({}) and pass 2 ({logical_size})",
+                        stats.logical_bytes
+                    )));
+                }
+
+                loop {
+                    let (ft, body) = read_frame(
+                        &mut tcp,
+                        &ciphers.s2t,
+                        DIR_SOURCE_TO_TARGET,
+                        &mut rx_seq,
+                        &ctx,
+                    )
+                    .await?;
+                    match ft {
+                        FRAME_BLOCK_WRITE => {
+                            if body.len() < 12 {
+                                return Err(WorkerError::Migration(
+                                    "malformed BLOCK_WRITE header".into(),
+                                ));
+                            }
+                            let offset = u64::from_be_bytes(
+                                body[0..8]
+                                    .try_into()
+                                    .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
+                            );
+                            let raw_len = usize::try_from(u32::from_be_bytes(
+                                body[8..12]
+                                    .try_into()
+                                    .map_err(|_| WorkerError::Migration("malformed raw_len".into()))?,
+                            ))
+                            .unwrap_or(usize::MAX);
+                            let data = &body[12..];
+                            if data.len() != raw_len || raw_len > block_size {
+                                return Err(WorkerError::Migration(
+                                    "BLOCK_WRITE length mismatch".into(),
+                                ));
+                            }
+                            let end = offset.checked_add(u64::try_from(raw_len).unwrap_or(u64::MAX))
+                                .ok_or_else(|| {
+                                    WorkerError::Migration("BLOCK_WRITE offset overflow".into())
+                                })?;
+                            if end > logical_size {
+                                return Err(WorkerError::Migration(
+                                    "BLOCK_WRITE exceeds logical_size".into(),
+                                ));
+                            }
+                            target_file
+                                .write_all_at(data, offset)
+                                .map_err(WorkerError::Io)?;
+                            if expected_pass == 1 {
+                                stats.pass1_blocks_sent = stats.pass1_blocks_sent.saturating_add(1);
+                                stats.pass1_bytes_sent = stats
+                                    .pass1_bytes_sent
+                                    .saturating_add(u64::try_from(raw_len).unwrap_or(0));
+                            } else {
+                                stats.pass2_dirty_blocks_sent =
+                                    stats.pass2_dirty_blocks_sent.saturating_add(1);
+                                stats.pass2_dirty_bytes_sent = stats
+                                    .pass2_dirty_bytes_sent
+                                    .saturating_add(u64::try_from(raw_len).unwrap_or(0));
+                            }
+                        }
+                        FRAME_BLOCK_ZERO => {
+                            if body.len() != 12 {
+                                return Err(WorkerError::Migration(
+                                    "malformed BLOCK_ZERO frame".into(),
+                                ));
+                            }
+                            let offset = u64::from_be_bytes(
+                                body[0..8]
+                                    .try_into()
+                                    .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
+                            );
+                            let len = usize::try_from(u32::from_be_bytes(
+                                body[8..12]
+                                    .try_into()
+                                    .map_err(|_| WorkerError::Migration("malformed len".into()))?,
+                            ))
+                            .unwrap_or(usize::MAX);
+                            if len > block_size {
+                                return Err(WorkerError::Migration(
+                                    "BLOCK_ZERO length exceeds block_size".into(),
+                                ));
+                            }
+                            let end = offset
+                                .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+                                .ok_or_else(|| {
+                                    WorkerError::Migration("BLOCK_ZERO offset overflow".into())
+                                })?;
+                            if end > logical_size {
+                                return Err(WorkerError::Migration(
+                                    "BLOCK_ZERO exceeds logical_size".into(),
+                                ));
+                            }
+                            if zero_buf.len() < len {
+                                zero_buf.resize(len, 0);
+                            }
+                            target_file
+                                .write_all_at(&zero_buf[..len], offset)
+                                .map_err(WorkerError::Io)?;
+                            if expected_pass == 2 {
+                                stats.pass2_zeroed_blocks =
+                                    stats.pass2_zeroed_blocks.saturating_add(1);
+                            }
+                        }
+                        FRAME_PASS_END => {
+                            if body.len() != 17 || body[0] != expected_pass {
+                                return Err(WorkerError::Migration(format!(
+                                    "malformed PASS_END for pass {expected_pass}"
+                                )));
+                            }
+                            if expected_pass == 2 {
+                                // Flush all Pass 1 + Pass 2 writes to NVMe before acknowledging
+                                // so target Cloud Hypervisor sees consistent storage on resume.
+                                target_file.sync_data().map_err(WorkerError::Io)?;
+                            }
+                            write_frame(
+                                &mut tcp,
+                                &ciphers.t2s,
+                                DIR_TARGET_TO_SOURCE,
+                                FRAME_PASS_ACK,
+                                &mut tx_seq,
+                                &ctx,
+                                &[expected_pass, 1],
+                            )
+                            .await?;
+                            tcp.flush().await.map_err(|err| {
+                                WorkerError::Migration(format!("flush disk PASS_ACK: {err}"))
+                            })?;
+                            break;
+                        }
+                        other => {
+                            return Err(WorkerError::Migration(format!(
+                                "unexpected disk migration frame 0x{other:02x} in pass {expected_pass}"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Require explicit authenticated EOF to detect mid-stream truncation.
+            let (eof_type, eof_payload) =
+                read_frame(&mut tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, &ctx).await?;
+            if eof_type != FRAME_EOF || !eof_payload.is_empty() {
+                return Err(WorkerError::Migration(
+                    "expected empty authenticated EOF after disk pass 2".into(),
+                ));
+            }
+            Ok::<(), WorkerError>(())
+        })
+        .await
+        .map_err(|_| WorkerError::Migration("target disk migration receive timed out".into()))??;
+
+        stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(stats)
+    }
+}
+
+/// Background target-side two-pass disk receiver task.
+pub struct TargetDiskReceiveTask {
+    handle: JoinHandle<Result<DiskSyncStats, WorkerError>>,
+}
+
+impl TargetDiskReceiveTask {
+    pub fn abort(&self) {
+        self.handle.abort();
+    }
+
+    pub async fn wait_ready(self, timeout: Duration) -> Result<DiskSyncStats, WorkerError> {
+        tokio::time::timeout(timeout, self.handle)
+            .await
+            .map_err(|_| {
+                WorkerError::Migration(
+                    "timed out waiting for target two-pass disk migration to finish".into(),
+                )
+            })?
+            .map_err(|err| {
+                WorkerError::Migration(format!("target disk migration task aborted: {err}"))
+            })?
+    }
+}
+
+/// Bind a one-shot encrypted `cwmig://` disk receiver listener and spawn the
+/// background two-pass receive task into `target_disk_path`.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_target_disk_receive(
+    target_disk_path: PathBuf,
+    owner_uid: u32,
+    owner_gid: u32,
+    bind_ip: IpAddr,
+    advertise_ip: IpAddr,
+    port_range: (u16, u16),
+    stream_key_hex: &str,
+    ctx: MigrationStreamContext,
+) -> Result<(MigrationTransportUrl, TargetDiskReceiveTask), WorkerError> {
+    let key = MigrationStreamKey::from_hex(stream_key_hex)?;
+    let server =
+        DiskMigrationServer::bind_in_port_range(bind_ip, advertise_ip, port_range.0, port_range.1)
+            .await?;
+    let advertise_url = server.advertise_url();
+    let join_handle = tokio::spawn(async move {
+        server
+            .accept_and_receive(
+                target_disk_path,
+                owner_uid,
+                owner_gid,
+                key,
+                ctx,
+                DEFAULT_CH_MIGRATION_TIMEOUT,
+            )
+            .await
+    });
+    Ok((
+        advertise_url,
+        TargetDiskReceiveTask {
+            handle: join_handle,
+        },
+    ))
+}
+
+/// RAII guard ensuring temporary Pass-1 snapshots (XFS reflink file or LVM
+/// `dm-thin` snapshot) are unconditionally deleted on drop.
+enum Pass1SnapshotGuard {
+    File(PathBuf),
+    DmThin {
+        pool: Arc<DmThinPool>,
+        lv_name: String,
+    },
+}
+
+impl Drop for Pass1SnapshotGuard {
+    fn drop(&mut self) {
+        match self {
+            Self::File(path) => {
+                let _ = fs::remove_file(path);
+            }
+            Self::DmThin { pool, lv_name } => {
+                let _ = pool.remove_lv(lv_name);
+            }
+        }
+    }
+}
+
+/// Active source-side disk sync session after Pass 1 (live pre-copy) succeeded,
+/// ready for Pass 2 (pause-time dirty flush) once the source VM is paused.
+pub struct SourceDiskPass1Session {
+    tcp: TcpStream,
+    ciphers: DerivedDiskCiphers,
+    ctx: MigrationStreamContext,
+    tx_seq: u64,
+    rx_seq: u64,
+    logical_bytes: u64,
+    /// Per-64-KiB-block SHA-256 digest observed during Pass 1 (`None` = all-zero/hole).
+    manifest: Vec<Option<[u8; 32]>>,
+    stats: DiskSyncStats,
+    started: Instant,
+}
+
+impl SourceDiskPass1Session {
+    /// Connect to target's `cwmig://` disk listener, snapshot `source_disk_path`
+    /// while the VM is still running, stream Pass 1 allocated extents, and
+    /// return an open session ready for pause-time Pass 2 dirty flush.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_pass1(
+        target_addr: SocketAddr,
+        source_disk_path: &Path,
+        dm_thin: Option<(&Arc<DmThinPool>, &str)>,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+    ) -> Result<Self, WorkerError> {
+        let started = Instant::now();
+        let mut tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target_addr))
+            .await
+            .map_err(|_| {
+                WorkerError::Migration(format!(
+                    "timed out connecting to target disk migration tunnel {target_addr}"
+                ))
+            })?
+            .map_err(|err| {
+                WorkerError::Migration(format!(
+                    "connect target disk migration tunnel {target_addr}: {err}"
+                ))
+            })?;
+        let _ = tcp.set_nodelay(true);
+
+        let ciphers =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut tcp, &key, &ctx))
+                .await
+                .map_err(|_| {
+                    WorkerError::Migration("disk migration client handshake timed out".into())
+                })??;
+
+        let (snapshot_path, _guard) =
+            create_pass1_snapshot(source_disk_path, dm_thin, &ctx.migration_id)?;
+        let snap_file = open_readonly_disk(&snapshot_path)?;
+        let logical_bytes = file_or_block_size(&snap_file)?;
+        if logical_bytes > MAX_MIGRATION_DISK_BYTES {
+            return Err(WorkerError::Migration(format!(
+                "source disk {} ({logical_bytes} B) exceeds maximum {MAX_MIGRATION_DISK_BYTES} B",
+                source_disk_path.display()
+            )));
+        }
+
+        let block_count = usize::try_from(logical_bytes.div_ceil(DISK_SYNC_BLOCK_BYTES as u64))
+            .map_err(|_| WorkerError::Migration("disk block count overflow".into()))?;
+        let mut manifest: Vec<Option<[u8; 32]>> = vec![None; block_count];
+
+        let mut tx_seq = 1u64;
+        let mut rx_seq = 1u64;
+        send_pass_start(
+            &mut tcp,
+            &ciphers.s2t,
+            &mut tx_seq,
+            &ctx,
+            1,
+            logical_bytes,
+            DISK_SYNC_BLOCK_BYTES,
+        )
+        .await?;
+
+        let mut stats = DiskSyncStats {
+            logical_bytes,
+            ..DiskSyncStats::default()
+        };
+        let is_regular = !is_block_device_path(&snapshot_path);
+        let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+        let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+
+        let data_ranges = allocated_ranges(&snap_file, logical_bytes, is_regular)?;
+        for (range_start, range_end) in data_ranges {
+            let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
+            let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
+            for block_idx in first_block..=last_block {
+                let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+                let len = usize::try_from(
+                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if len == 0 {
+                    continue;
+                }
+                let slice = &mut buf[..len];
+                snap_file
+                    .read_exact_at(slice, offset)
+                    .map_err(WorkerError::Io)?;
+                if is_all_zero(slice) {
+                    continue;
+                }
+                let digest = sha256_bytes(slice);
+                let idx = usize::try_from(block_idx).unwrap_or(0);
+                manifest[idx] = Some(digest);
+
+                frame_buf.clear();
+                frame_buf.extend_from_slice(&offset.to_be_bytes());
+                frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
+                frame_buf.extend_from_slice(slice);
+                write_frame(
+                    &mut tcp,
+                    &ciphers.s2t,
+                    DIR_SOURCE_TO_TARGET,
+                    FRAME_BLOCK_WRITE,
+                    &mut tx_seq,
+                    &ctx,
+                    &frame_buf,
+                )
+                .await?;
+                stats.pass1_blocks_sent = stats.pass1_blocks_sent.saturating_add(1);
+                stats.pass1_bytes_sent = stats
+                    .pass1_bytes_sent
+                    .saturating_add(u64::try_from(len).unwrap_or(0));
+            }
+        }
+
+        send_pass_end(
+            &mut tcp,
+            &ciphers.s2t,
+            &mut tx_seq,
+            &ctx,
+            1,
+            stats.pass1_blocks_sent,
+            stats.pass1_bytes_sent,
+        )
+        .await?;
+        tcp.flush()
+            .await
+            .map_err(|err| WorkerError::Migration(format!("flush disk pass 1: {err}")))?;
+        expect_pass_ack(&mut tcp, &ciphers.t2s, &mut rx_seq, &ctx, 1).await?;
+
+        Ok(Self {
+            tcp,
+            ciphers,
+            ctx,
+            tx_seq,
+            rx_seq,
+            logical_bytes,
+            manifest,
+            stats,
+            started,
+        })
+    }
+
+    /// Execute Pass 2 (pause-time dirty flush) on the paused live
+    /// `source_disk_path`, streaming only dirty or newly-zeroed 64 KiB blocks
+    /// and awaiting target `fdatasync` acknowledgment + authenticated EOF.
+    pub async fn finish_pass2(
+        mut self,
+        source_disk_path: &Path,
+    ) -> Result<DiskSyncStats, WorkerError> {
+        let live_file = open_readonly_disk(source_disk_path)?;
+        let logical_bytes = file_or_block_size(&live_file)?;
+        if logical_bytes != self.logical_bytes {
+            return Err(WorkerError::Migration(format!(
+                "source disk logical size changed during migration ({} -> {logical_bytes})",
+                self.logical_bytes
+            )));
+        }
+
+        send_pass_start(
+            &mut self.tcp,
+            &self.ciphers.s2t,
+            &mut self.tx_seq,
+            &self.ctx,
+            2,
+            logical_bytes,
+            DISK_SYNC_BLOCK_BYTES,
+        )
+        .await?;
+
+        let is_regular = !is_block_device_path(source_disk_path);
+        let data_ranges = allocated_ranges(&live_file, logical_bytes, is_regular)?;
+        let block_count = self.manifest.len();
+        let mut visited_allocated = vec![false; block_count];
+        let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+        let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+
+        for (range_start, range_end) in data_ranges {
+            let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
+            let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
+            for block_idx in first_block..=last_block {
+                let idx = usize::try_from(block_idx).unwrap_or(0);
+                if idx >= block_count || visited_allocated[idx] {
+                    continue;
+                }
+                visited_allocated[idx] = true;
+                let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+                let len = usize::try_from(
+                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if len == 0 {
+                    continue;
+                }
+                let slice = &mut buf[..len];
+                live_file
+                    .read_exact_at(slice, offset)
+                    .map_err(WorkerError::Io)?;
+                if is_all_zero(slice) {
+                    if self.manifest[idx].is_some() {
+                        send_block_zero(
+                            &mut self.tcp,
+                            &self.ciphers.s2t,
+                            &mut self.tx_seq,
+                            &self.ctx,
+                            offset,
+                            len,
+                        )
+                        .await?;
+                        self.stats.pass2_zeroed_blocks =
+                            self.stats.pass2_zeroed_blocks.saturating_add(1);
+                    }
+                    continue;
+                }
+                let digest = sha256_bytes(slice);
+                if self.manifest[idx] == Some(digest) {
+                    continue;
+                }
+                frame_buf.clear();
+                frame_buf.extend_from_slice(&offset.to_be_bytes());
+                frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
+                frame_buf.extend_from_slice(slice);
+                write_frame(
+                    &mut self.tcp,
+                    &self.ciphers.s2t,
+                    DIR_SOURCE_TO_TARGET,
+                    FRAME_BLOCK_WRITE,
+                    &mut self.tx_seq,
+                    &self.ctx,
+                    &frame_buf,
+                )
+                .await?;
+                self.stats.pass2_dirty_blocks_sent =
+                    self.stats.pass2_dirty_blocks_sent.saturating_add(1);
+                self.stats.pass2_dirty_bytes_sent = self
+                    .stats
+                    .pass2_dirty_bytes_sent
+                    .saturating_add(u64::try_from(len).unwrap_or(0));
+            }
+        }
+
+        // Any block that was non-zero in Pass 1 but became a sparse hole in Pass 2
+        // must be explicitly zeroed on target.
+        for (idx, had_data) in self.manifest.iter().enumerate() {
+            if had_data.is_some() && !visited_allocated[idx] {
+                let offset = u64::try_from(idx).unwrap_or(0) * (DISK_SYNC_BLOCK_BYTES as u64);
+                let len = usize::try_from(
+                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if len > 0 {
+                    send_block_zero(
+                        &mut self.tcp,
+                        &self.ciphers.s2t,
+                        &mut self.tx_seq,
+                        &self.ctx,
+                        offset,
+                        len,
+                    )
+                    .await?;
+                    self.stats.pass2_zeroed_blocks =
+                        self.stats.pass2_zeroed_blocks.saturating_add(1);
+                }
+            }
+        }
+
+        send_pass_end(
+            &mut self.tcp,
+            &self.ciphers.s2t,
+            &mut self.tx_seq,
+            &self.ctx,
+            2,
+            self.stats.pass2_dirty_blocks_sent,
+            self.stats.pass2_dirty_bytes_sent,
+        )
+        .await?;
+        self.tcp
+            .flush()
+            .await
+            .map_err(|err| WorkerError::Migration(format!("flush disk pass 2: {err}")))?;
+        expect_pass_ack(
+            &mut self.tcp,
+            &self.ciphers.t2s,
+            &mut self.rx_seq,
+            &self.ctx,
+            2,
+        )
+        .await?;
+
+        write_frame(
+            &mut self.tcp,
+            &self.ciphers.s2t,
+            DIR_SOURCE_TO_TARGET,
+            FRAME_EOF,
+            &mut self.tx_seq,
+            &self.ctx,
+            &[],
+        )
+        .await?;
+        self.tcp
+            .flush()
+            .await
+            .map_err(|err| WorkerError::Migration(format!("flush disk EOF: {err}")))?;
+        let _ = self.tcp.shutdown().await;
+
+        self.stats.duration_ms =
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(self.stats)
+    }
+}
+
+async fn send_pass_start(
+    tcp: &mut TcpStream,
+    cipher: &Aes256Gcm,
+    tx_seq: &mut u64,
+    ctx: &MigrationStreamContext,
+    pass: u8,
+    logical_size: u64,
+    block_size: usize,
+) -> Result<(), WorkerError> {
+    let mut payload = [0u8; 13];
+    payload[0] = pass;
+    payload[1..9].copy_from_slice(&logical_size.to_be_bytes());
+    payload[9..13].copy_from_slice(&u32::try_from(block_size).unwrap_or(0).to_be_bytes());
+    write_frame(
+        tcp,
+        cipher,
+        DIR_SOURCE_TO_TARGET,
+        FRAME_PASS_START,
+        tx_seq,
+        ctx,
+        &payload,
+    )
+    .await
+}
+
+async fn send_block_zero(
+    tcp: &mut TcpStream,
+    cipher: &Aes256Gcm,
+    tx_seq: &mut u64,
+    ctx: &MigrationStreamContext,
+    offset: u64,
+    len: usize,
+) -> Result<(), WorkerError> {
+    let mut payload = [0u8; 12];
+    payload[0..8].copy_from_slice(&offset.to_be_bytes());
+    payload[8..12].copy_from_slice(&u32::try_from(len).unwrap_or(0).to_be_bytes());
+    write_frame(
+        tcp,
+        cipher,
+        DIR_SOURCE_TO_TARGET,
+        FRAME_BLOCK_ZERO,
+        tx_seq,
+        ctx,
+        &payload,
+    )
+    .await
+}
+
+async fn send_pass_end(
+    tcp: &mut TcpStream,
+    cipher: &Aes256Gcm,
+    tx_seq: &mut u64,
+    ctx: &MigrationStreamContext,
+    pass: u8,
+    blocks_sent: u64,
+    bytes_sent: u64,
+) -> Result<(), WorkerError> {
+    let mut payload = [0u8; 17];
+    payload[0] = pass;
+    payload[1..9].copy_from_slice(&blocks_sent.to_be_bytes());
+    payload[9..17].copy_from_slice(&bytes_sent.to_be_bytes());
+    write_frame(
+        tcp,
+        cipher,
+        DIR_SOURCE_TO_TARGET,
+        FRAME_PASS_END,
+        tx_seq,
+        ctx,
+        &payload,
+    )
+    .await
+}
+
+async fn expect_pass_ack(
+    tcp: &mut TcpStream,
+    cipher: &Aes256Gcm,
+    rx_seq: &mut u64,
+    ctx: &MigrationStreamContext,
+    expected_pass: u8,
+) -> Result<(), WorkerError> {
+    let (ft, payload) = read_frame(tcp, cipher, DIR_TARGET_TO_SOURCE, rx_seq, ctx).await?;
+    if ft != FRAME_PASS_ACK || payload.as_slice() != [expected_pass, 1] {
+        return Err(WorkerError::Migration(format!(
+            "unexpected disk PASS_ACK for pass {expected_pass} (frame 0x{ft:02x})"
+        )));
+    }
+    Ok(())
+}
+
+fn create_pass1_snapshot(
+    source_disk_path: &Path,
+    dm_thin: Option<(&Arc<DmThinPool>, &str)>,
+    migration_id: &str,
+) -> Result<(PathBuf, Pass1SnapshotGuard), WorkerError> {
+    if let Some((pool, vm_id)) = dm_thin
+        && is_block_device_path(source_disk_path)
+    {
+        let digest = Sha256::digest(format!("{vm_id}:{migration_id}").as_bytes());
+        let mut suffix = String::with_capacity(12);
+        for b in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let snap_lv = format!("cw-mig-{suffix}");
+        let src_lv = crate::dm_thin::vm_lv_name(vm_id)?;
+        let snap_path = pool.clone_thin_snapshot(&src_lv, &snap_lv, true)?;
+        return Ok((
+            snap_path,
+            Pass1SnapshotGuard::DmThin {
+                pool: Arc::clone(pool),
+                lv_name: snap_lv,
+            },
+        ));
+    }
+
+    let parent = source_disk_path.parent().ok_or_else(|| {
+        WorkerError::Migration(format!(
+            "source disk {} has no parent directory",
+            source_disk_path.display()
+        ))
+    })?;
+    let digest = Sha256::digest(migration_id.as_bytes());
+    let mut suffix = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let snap_path = parent.join(format!(".mig-pass1-{suffix}.raw"));
+    if snap_path.exists() {
+        let _ = fs::remove_file(&snap_path);
+    }
+    copy_regular_reflink_or_sparse(source_disk_path, &snap_path, 0o600, false)
+        .map_err(WorkerError::Io)?;
+    Ok((snap_path.clone(), Pass1SnapshotGuard::File(snap_path)))
+}
+
+fn open_readonly_disk(path: &Path) -> Result<File, WorkerError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut opts = OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_CLOEXEC);
+        if !is_block_device_path(path) {
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        opts.open(path).map_err(WorkerError::Io)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        File::open(path).map_err(WorkerError::Io)
+    }
+}
+
+fn open_target_disk(path: &Path, owner_uid: u32, owner_gid: u32) -> Result<File, WorkerError> {
+    if is_block_device_path(path) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            return OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(path)
+                .map_err(WorkerError::Io);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(WorkerError::Io);
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(WorkerError::Io)?;
+    }
+    let file = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(WorkerError::Io)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(WorkerError::Io)?
+        }
+    };
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(WorkerError::Io)?;
+    chown_if_root(path, owner_uid, owner_gid)?;
+    Ok(file)
+}
+
+fn is_block_device_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn file_or_block_size(file: &File) -> Result<u64, WorkerError> {
+    let len = file.metadata().map_err(WorkerError::Io)?.len();
+    if len > 0 {
+        return Ok(len);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `file` is a live open file descriptor; `lseek` does not
+        // dereference any pointers.
+        let end = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };
+        if end >= 0 {
+            return Ok(u64::try_from(end).unwrap_or(0));
+        }
+    }
+    Ok(0)
+}
+
+/// Enumerate allocated data extents using `SEEK_DATA`/`SEEK_HOLE` on regular
+/// files, falling back to `[(0, logical_bytes)]` on block devices.
+fn allocated_ranges(
+    file: &File,
+    logical_bytes: u64,
+    is_regular: bool,
+) -> Result<Vec<(u64, u64)>, WorkerError> {
+    if logical_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    if is_regular {
+        use std::os::unix::io::AsRawFd as _;
+        let mut ranges = Vec::new();
+        let mut offset = 0u64;
+        while offset < logical_bytes {
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| WorkerError::Migration("SEEK_DATA offset overflow".into()))?;
+            // SAFETY: `file` is a live open file descriptor; `lseek` does not
+            // dereference any pointers.
+            let data_rc = unsafe { libc::lseek(file.as_raw_fd(), off, libc::SEEK_DATA) };
+            if data_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    break;
+                }
+                return Ok(vec![(0, logical_bytes)]);
+            }
+            let start = u64::try_from(data_rc).unwrap_or(logical_bytes);
+            if start >= logical_bytes {
+                break;
+            }
+            // SAFETY: `file` is a live open file descriptor; `lseek` does not
+            // dereference any pointers.
+            let hole_rc = unsafe { libc::lseek(file.as_raw_fd(), data_rc, libc::SEEK_HOLE) };
+            let end = if hole_rc < 0 {
+                logical_bytes
+            } else {
+                u64::try_from(hole_rc)
+                    .unwrap_or(logical_bytes)
+                    .min(logical_bytes)
+            };
+            if end > start {
+                ranges.push((start, end));
+            }
+            offset = end;
+        }
+        return Ok(ranges);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, is_regular);
+    Ok(vec![(0, logical_bytes)])
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    chunks.iter().all(|c| *c == [0u8; 8]) && rem.iter().all(|&b| b == 0)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn test_ctx() -> MigrationStreamContext {
+        MigrationStreamContext {
+            migration_id: "mig-disk-1".into(),
+            vm_id: "sandbox-disk-1".into(),
+            target_epoch: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_pass_sparse_disk_sync_transfers_only_allocated_and_dirty_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src-state.raw");
+        let dst_path = dir.path().join("dst-state.raw");
+
+        // Create a 4 MiB sparse disk with only 2 allocated 64 KiB blocks (128 KiB total).
+        let logical_size: u64 = 4 * 1024 * 1024;
+        {
+            let f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&src_path)
+                .expect("create src");
+            f.set_len(logical_size).expect("set_len");
+            f.write_all_at(&[0xAA; DISK_SYNC_BLOCK_BYTES], 0)
+                .expect("write block 0");
+            f.write_all_at(&[0xBB; DISK_SYNC_BLOCK_BYTES], 2 * 1024 * 1024)
+                .expect("write block 32");
+        }
+
+        let key = MigrationStreamKey::generate();
+        let ctx = test_ctx();
+        let meta = fs::metadata(dir.path()).expect("stat dir");
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (url, rx_task) = start_target_disk_receive(
+            dst_path.clone(),
+            meta.uid(),
+            meta.gid(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (0, 0),
+            &key.to_hex(),
+            ctx.clone(),
+        )
+        .await
+        .expect("start target disk receive");
+
+        let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+            panic!("expected cwmig:// URL");
+        };
+
+        // Pass 1: live pre-copy while VM is running.
+        let session = SourceDiskPass1Session::run_pass1(addr, &src_path, None, key, ctx)
+            .await
+            .expect("pass 1");
+
+        // Simulate guest writes between Pass 1 and pause:
+        // - dirty block 0 (modify first 4 KiB)
+        // - allocate brand-new block at 3 MiB
+        // - zero out block at 2 MiB
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&src_path)
+                .expect("open src");
+            f.write_all_at(&[0xCC; 4096], 0).expect("dirty block 0");
+            f.write_all_at(&[0xDD; DISK_SYNC_BLOCK_BYTES], 3 * 1024 * 1024)
+                .expect("new block 48");
+            f.write_all_at(&[0x00; DISK_SYNC_BLOCK_BYTES], 2 * 1024 * 1024)
+                .expect("zero block 32");
+        }
+
+        // Pass 2: pause-time dirty flush.
+        let tx_stats = session.finish_pass2(&src_path).await.expect("pass 2");
+        let rx_stats = rx_task
+            .wait_ready(Duration::from_secs(10))
+            .await
+            .expect("rx ready");
+
+        assert_eq!(tx_stats.logical_bytes, logical_size);
+        assert_eq!(tx_stats.pass1_blocks_sent, 2);
+        assert_eq!(tx_stats.pass1_bytes_sent, 2 * DISK_SYNC_BLOCK_BYTES as u64);
+        assert_eq!(tx_stats.pass2_dirty_blocks_sent, 2);
+        assert_eq!(
+            tx_stats.pass2_dirty_bytes_sent,
+            2 * DISK_SYNC_BLOCK_BYTES as u64
+        );
+        assert_eq!(tx_stats.pass2_zeroed_blocks, 1);
+        assert_eq!(rx_stats.pass1_blocks_sent, tx_stats.pass1_blocks_sent);
+        assert_eq!(
+            rx_stats.pass2_dirty_blocks_sent,
+            tx_stats.pass2_dirty_blocks_sent
+        );
+        assert_eq!(rx_stats.pass2_zeroed_blocks, 1);
+
+        // Verify bit-for-bit equality of the entire 4 MiB image.
+        let src_bytes = fs::read(&src_path).expect("read src");
+        let dst_bytes = fs::read(&dst_path).expect("read dst");
+        assert_eq!(src_bytes, dst_bytes);
+    }
+
+    #[tokio::test]
+    async fn disk_sync_rejects_wrong_key_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src.raw");
+        let dst_path = dir.path().join("dst.raw");
+        fs::write(&src_path, vec![0x42; DISK_SYNC_BLOCK_BYTES]).expect("write src");
+
+        let server_key = MigrationStreamKey::generate();
+        let wrong_key = MigrationStreamKey::generate();
+        let ctx = test_ctx();
+        let meta = fs::metadata(dir.path()).expect("stat dir");
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (url, rx_task) = start_target_disk_receive(
+            dst_path,
+            meta.uid(),
+            meta.gid(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (0, 0),
+            &server_key.to_hex(),
+            ctx.clone(),
+        )
+        .await
+        .expect("start receive");
+        let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+            panic!("expected cwmig://");
+        };
+
+        let err = SourceDiskPass1Session::run_pass1(addr, &src_path, None, wrong_key, ctx)
+            .await
+            .err()
+            .expect("wrong key must fail");
+        assert!(matches!(
+            err,
+            WorkerError::EpochFencingViolation(_) | WorkerError::Migration(_)
+        ));
+        let rx_err = rx_task
+            .wait_ready(Duration::from_secs(5))
+            .await
+            .expect_err("server must reject wrong key");
+        assert!(matches!(rx_err, WorkerError::EpochFencingViolation(_)));
+    }
+
+    #[tokio::test]
+    async fn disk_sync_rejects_mid_stream_truncation_without_eof() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dst_path = dir.path().join("dst-trunc.raw");
+        let key = MigrationStreamKey::generate();
+        let ctx = test_ctx();
+        let meta = fs::metadata(dir.path()).expect("stat dir");
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (url, rx_task) = start_target_disk_receive(
+            dst_path,
+            meta.uid(),
+            meta.gid(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (0, 0),
+            &key.to_hex(),
+            ctx.clone(),
+        )
+        .await
+        .expect("start receive");
+        let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+            panic!("expected cwmig://");
+        };
+
+        let mut tcp = TcpStream::connect(addr).await.expect("connect");
+        let ciphers = client_handshake(&mut tcp, &key, &ctx)
+            .await
+            .expect("handshake");
+        let mut tx_seq = 1u64;
+        send_pass_start(
+            &mut tcp,
+            &ciphers.s2t,
+            &mut tx_seq,
+            &ctx,
+            1,
+            DISK_SYNC_BLOCK_BYTES as u64,
+            DISK_SYNC_BLOCK_BYTES,
+        )
+        .await
+        .expect("send pass 1 start");
+        // Drop TCP connection mid-stream without PASS_END or EOF.
+        drop(tcp);
+
+        let rx_err = rx_task
+            .wait_ready(Duration::from_secs(5))
+            .await
+            .expect_err("truncated disk stream must fail closed");
+        assert!(matches!(rx_err, WorkerError::Migration(_)));
+    }
+}

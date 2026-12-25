@@ -404,6 +404,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             egress_token: "dst-egress-secret".into(),
             image_digest: None,
             stream_key_hex: None,
+            sync_disk: false,
         })
         .await
         .expect("prepare target");
@@ -628,6 +629,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
                 egress_token: "dst-egress".into(),
                 image_digest: None,
                 stream_key_hex: None,
+                sync_disk: false,
             })
             .await,
         Err(WorkerError::Migration(_))
@@ -655,6 +657,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             egress_token: "dst-egress".into(),
             image_digest: None,
             stream_key_hex: None,
+            sync_disk: false,
         })
         .await
         .expect("prepare target");
@@ -670,6 +673,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
                     expected_epoch: 1,
                     destination_url: prepared.receiver_url.clone(),
                     stream_key_hex: None,
+                    disk_destination_url: None,
                 },
             )
             .await,
@@ -1052,6 +1056,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             egress_token: "lag-dst-egress".into(),
             image_digest: None,
             stream_key_hex: None,
+            sync_disk: false,
         })
         .await
         .expect("prepare target");
@@ -1063,6 +1068,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
                 expected_epoch: 1,
                 destination_url: prepared.receiver_url,
                 stream_key_hex: None,
+                disk_destination_url: None,
             },
         )
         .await
@@ -1420,6 +1426,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
             egress_token: "egress-stream-tok-2".into(),
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
+            sync_disk: false,
         }),
     )
     .await
@@ -1439,6 +1446,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
                 expected_epoch: 1,
                 destination_url: prepared.receiver_url.clone(),
                 stream_key_hex: Some(stream_key_hex),
+                disk_destination_url: None,
             },
         )
         .await
@@ -1567,6 +1575,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             egress_token: "tok-e2".into(),
             image_digest: None,
             stream_key_hex: None,
+            sync_disk: false,
         })
         .await
         .expect_err("missing stream_key_hex must fail closed");
@@ -1603,6 +1612,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             egress_token: "tok-e2".into(),
             image_digest: None,
             stream_key_hex: Some(target_key.to_hex()),
+            sync_disk: false,
         })
         .await
         .expect("stage target");
@@ -1615,6 +1625,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
                 expected_epoch: 1,
                 destination_url: prepared.receiver_url,
                 stream_key_hex: Some(wrong_key.to_hex()),
+                disk_destination_url: None,
             },
         )
         .await

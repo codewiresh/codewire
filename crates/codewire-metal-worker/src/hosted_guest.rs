@@ -3137,6 +3137,20 @@ impl VmmBackend for HostedGuestVmmBackend {
             });
         }
 
+        if matches!(spec.launch_mode, LaunchMode::ReceiveMigration) {
+            let ch_binary = self.cloud_hypervisor_binary();
+            let handle = self
+                .bare_uffd_vms
+                .launch_bare_receive_migration_vmm(&ch_binary, spec)
+                .await?;
+            return Ok(crate::vmm::VmmLaunchOutcome {
+                handle,
+                claim_uid_override: None,
+                tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+                inline_binding_fallback: None,
+            });
+        }
+
         let creds_dir = spec.vm_state_dir.join("credentials");
         let daemon_token =
             crate::fs_guard::read_regular_to_string_no_follow(&creds_dir.join("daemon.token"))
@@ -3747,6 +3761,20 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .map(|(root, _)| root.clone())
+    }
+
+    fn writable_disk_path(&self, vm_id: &str) -> Option<PathBuf> {
+        if let Some(pool) = &self.dm_thin
+            && let Ok(lv) = crate::dm_thin::vm_lv_name(vm_id)
+            && pool.lv_exists(&lv).unwrap_or(false)
+            && let Ok(path) = pool.lv_device_path(&lv)
+        {
+            return Some(path);
+        }
+        let root = self.vm_volume_root(vm_id)?;
+        let state_disk =
+            codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(&root);
+        state_disk.exists().then_some(state_disk)
     }
 
     fn prepare_restored_volume_root(
