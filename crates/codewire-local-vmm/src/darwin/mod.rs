@@ -163,8 +163,32 @@ pub(crate) enum VzHelperProblem {
 /// or unentitled helper fails with its reason rather than as an opaque VMM
 /// start failure. Admission still verifies its exact bytes afterwards.
 pub(crate) fn vz_helper_problem(helper: &Path) -> Option<VzHelperProblem> {
-    if !helper.is_file() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(metadata) = std::fs::metadata(helper) else {
         return Some(VzHelperProblem::Missing);
+    };
+    if !metadata.is_file() {
+        return Some(VzHelperProblem::Missing);
+    }
+    type CacheKey = (PathBuf, u64, u64, u64, (i64, i64), (i64, i64));
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<CacheKey>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let key: CacheKey = (
+        helper.to_path_buf(),
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        (metadata.ctime(), metadata.ctime_nsec()),
+        (metadata.mtime(), metadata.mtime_nsec()),
+    );
+    if cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&key)
+    {
+        return None;
     }
     let output = crate::swept_command("/usr/bin/codesign", &[])
         .args(["-d", "--entitlements", "-", "--xml"])
@@ -180,7 +204,18 @@ pub(crate) fn vz_helper_problem(helper: &Path) -> Option<VzHelperProblem> {
                 .windows(VIRTUALIZATION_ENTITLEMENT.len())
                 .any(|window| window == VIRTUALIZATION_ENTITLEMENT)
     });
-    (!entitled).then_some(VzHelperProblem::Unentitled)
+    if entitled {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key);
+        None
+    } else {
+        Some(VzHelperProblem::Unentitled)
+    }
 }
 
 const VIRTUALIZATION_ENTITLEMENT: &[u8] = b"com.apple.security.virtualization";

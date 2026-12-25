@@ -54,7 +54,8 @@ const PROTOCOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// `codewire.clock=rtc`: the guest follows the VM's RTC, which reads the host's
 /// time, because Virtualization.framework stops the guest's clocks while the VM
 /// does not run, such as during host sleep.
-const GUEST_KERNEL_CMDLINE: &str = "console=ttyS0 rdinit=/init panic=-1 psi=1 codewire.clock=rtc";
+const GUEST_KERNEL_CMDLINE: &str =
+    "console=ttyS0 rdinit=/init panic=-1 psi=1 quiet codewire.clock=rtc";
 /// `VMConfiguration.schemaVersion` in the helper. Schema 2 added `shares`;
 /// schema 3 adds the control channel and the checkpoint files (#4654), and is
 /// written only to a helper whose `protocol` command reports it.

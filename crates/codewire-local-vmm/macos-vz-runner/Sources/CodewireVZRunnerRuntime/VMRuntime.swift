@@ -148,7 +148,7 @@ import Foundation
       result.storageDevices = try request.disks.map { disk in
         let attachment = try VZDiskImageStorageDeviceAttachment(
           url: URL(fileURLWithPath: disk.path), readOnly: disk.readOnly,
-          cachingMode: .automatic, synchronizationMode: .full)
+          cachingMode: .automatic, synchronizationMode: .fsync)
         let device = VZVirtioBlockDeviceConfiguration(attachment: attachment)
         device.blockDeviceIdentifier = disk.serial
         return device

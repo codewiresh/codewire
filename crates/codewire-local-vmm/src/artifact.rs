@@ -968,9 +968,53 @@ impl ArtifactLock {
     /// inputs are admitted.
     #[cfg(target_os = "macos")]
     pub(crate) fn admit_host_tools(&self, root_path: &Path) -> Result<(), ArtifactError> {
+        type CacheKey = (PathBuf, Vec<u8>);
+        type CacheMap = std::collections::HashMap<CacheKey, (AdmittedE2fsprogs, AdmittedGit)>;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheMap>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache_key = serde_json::to_vec(self)
+            .ok()
+            .map(|lock_bytes| (root_path.to_path_buf(), lock_bytes));
+        if let Some(key) = &cache_key {
+            let cached = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+                .cloned();
+            if let Some((e2fsprogs, git)) = cached {
+                let valid = e2fsprogs.mkfs_ext4.revalidate().is_ok()
+                    && e2fsprogs.e2fsck.revalidate().is_ok()
+                    && e2fsprogs.resize2fs.revalidate().is_ok()
+                    && e2fsprogs.debugfs.revalidate().is_ok()
+                    && e2fsprogs
+                        .dumpe2fs
+                        .as_ref()
+                        .is_none_or(|artifact| artifact.revalidate().is_ok())
+                    && e2fsprogs.mke2fs_conf.revalidate().is_ok()
+                    && git.git.revalidate().is_ok()
+                    && git.git_remote_https.revalidate().is_ok();
+                if valid {
+                    return Ok(());
+                }
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(key);
+            }
+        }
         self.validate_metadata()?;
         let root = PrivateRoot::open(root_path).map_err(ArtifactError::ConfinedPath)?;
-        self.admit_tools(&root).map(|_| ())
+        let tools = self.admit_tools(&root)?;
+        if let Some(key) = cache_key {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, tools);
+        }
+        Ok(())
     }
 
     /// The runtime's git and helper directory, admitted against this lock
