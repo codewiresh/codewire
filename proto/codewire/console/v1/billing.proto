@@ -220,6 +220,8 @@ message GetPublicRatesResponse {
   int64 gvisor_cpu_nano_eur_per_vcpu_hour = 7;
   int64 reserved_cpu_nano_eur_per_vcpu_hour = 8;
   int64 confidential_cpu_nano_eur_per_vcpu_hour = 9;
+  // Per GiB-hour of stored hosted snapshot storage.
+  int64 snapshot_storage_nano_eur_per_gib_hour = 10;
 }
 
 message GetBillingOverviewRequest {
@@ -327,6 +329,10 @@ message CreditRates {
   int64 gvisor_cpu_nano_eur_per_vcpu_hour = 4;
   int64 reserved_cpu_nano_eur_per_vcpu_hour = 5;
   int64 confidential_cpu_nano_eur_per_vcpu_hour = 6;
+  // Per GiB-hour of disk while a Sandbox is suspended or hibernated.
+  int64 parked_storage_nano_eur_per_gib_hour = 7;
+  // Per GiB-hour of stored hosted snapshot storage.
+  int64 snapshot_storage_nano_eur_per_gib_hour = 8;
 }
 
 message UpdateAutoTopUpRequest {

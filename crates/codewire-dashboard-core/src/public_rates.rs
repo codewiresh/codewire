@@ -192,6 +192,8 @@ pub struct Rates {
     confidential_cpu: u64,
     memory: u64,
     disk: u64,
+    parked_storage: u64,
+    snapshot_storage: u64,
     gvisor_compute_multiplier_bps: u32,
     plans: Vec<PublicPlanLimits>,
 }
@@ -318,6 +320,8 @@ async fn read(state: &AppState) -> Option<Rates> {
         .ok()
         .filter(|&v| v > 0 || cpu == 0)
         .unwrap_or(cpu);
+    let parked_storage = u64::try_from(response.parked_storage_nano_eur_per_gib_hour).ok()?;
+    let snapshot_storage = u64::try_from(response.snapshot_storage_nano_eur_per_gib_hour).ok()?;
     Some(Rates {
         cpu,
         gvisor_cpu,
@@ -325,6 +329,8 @@ async fn read(state: &AppState) -> Option<Rates> {
         confidential_cpu,
         memory: u64::try_from(response.memory_nano_eur_per_gib_hour).ok()?,
         disk: u64::try_from(response.disk_nano_eur_per_gib_hour).ok()?,
+        parked_storage,
+        snapshot_storage,
         gvisor_compute_multiplier_bps,
         plans,
     })
@@ -341,6 +347,8 @@ pub struct PricingRatesView {
     pub confidential_cpu: String,
     pub memory: String,
     pub disk: String,
+    pub parked_storage: String,
+    pub snapshot_storage: String,
     /// The default size's hourly cost of each resource and their total, as
     /// the calculator writes them ("$0.072").
     pub cpu_cost: String,
@@ -373,6 +381,8 @@ impl PricingRatesView {
             confidential_cpu: rate_euros(rates.confidential_cpu),
             memory: rate_euros(rates.memory),
             disk: rate_euros(rates.disk),
+            parked_storage: rate_euros(rates.parked_storage),
+            snapshot_storage: rate_euros(rates.snapshot_storage),
             cpu_cost: cost_text(cpu_cost),
             memory_cost: cost_text(memory_cost),
             disk_cost: cost_text(disk_cost),
@@ -442,6 +452,8 @@ pub fn fixture_rates() -> PricingRatesView {
         confidential_cpu: 55_000_000,
         memory: 5_000_000,
         disk: 100_000,
+        parked_storage: 0,
+        snapshot_storage: 0,
         gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
         plans: Vec::new(),
     })
@@ -464,6 +476,8 @@ mod tests {
             confidential_cpu: 55_000_000,
             memory: 14_100_000,
             disk: 87_000,
+            parked_storage: 0,
+            snapshot_storage: 0,
             gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
             plans: Vec::new(),
         }
@@ -477,6 +491,8 @@ mod tests {
             confidential_cpu: 55_000_000,
             memory: 14_100_000,
             disk: 87_000,
+            parked_storage: 0,
+            snapshot_storage: 0,
             gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
             plans: Vec::new(),
         }

@@ -156,6 +156,7 @@ impl BillingService for BillingConnectService {
             memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
+            snapshot_storage_nano_eur_per_gib_hour: rates.snapshot_storage_nano_eur_per_gib_hour,
             gvisor_compute_multiplier_bps: rates.gvisor_compute_multiplier_bps,
             plans,
             ..Default::default()
@@ -723,6 +724,11 @@ fn proto_billing_overview(value: BillingOverviewResponse) -> AppResult<GetBillin
                 .confidential_cpu_per_vcpu_hour,
             memory_nano_eur_per_gib_hour: value.credit.rates.memory_per_gib_hour,
             disk_nano_eur_per_gib_hour: value.credit.rates.disk_per_gib_hour,
+            parked_storage_nano_eur_per_gib_hour: value.credit.rates.parked_storage_per_gib_hour,
+            snapshot_storage_nano_eur_per_gib_hour: value
+                .credit
+                .rates
+                .snapshot_storage_per_gib_hour,
             ..Default::default()
         })
         .into(),

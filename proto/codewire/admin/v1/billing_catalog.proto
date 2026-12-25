@@ -381,6 +381,8 @@ message RateCard {
   int64 gvisor_cpu_nano_eur_per_vcpu_hour = 9;
   int64 reserved_cpu_nano_eur_per_vcpu_hour = 10;
   int64 confidential_cpu_nano_eur_per_vcpu_hour = 11;
+  // Per GiB-hour of stored hosted snapshot storage.
+  int64 snapshot_storage_nano_eur_per_gib_hour = 12;
 }
 
 message ListRateCardsResponse {
@@ -403,6 +405,9 @@ message UpdateRateCardRequest {
   optional int64 gvisor_cpu_nano_eur_per_vcpu_hour = 8;
   optional int64 reserved_cpu_nano_eur_per_vcpu_hour = 9;
   optional int64 confidential_cpu_nano_eur_per_vcpu_hour = 10;
+  // Optional stored snapshot storage rate in nano-euros per GiB-hour. When
+  // omitted, the card's stored rate is preserved.
+  optional int64 snapshot_storage_nano_eur_per_gib_hour = 11;
 }
 
 message UpdateRateCardResponse {

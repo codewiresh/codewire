@@ -24,7 +24,7 @@ pub const MAX_GVISOR_MULTIPLIER_BPS: i32 = 10_000;
 /// The card that is never charged; the call refuses any rate above 0 on it.
 const UNLIMITED: &str = "unlimited";
 
-/// One of a card's seven unit rates.
+/// One of a card's eight unit rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rate {
     Cpu,
@@ -34,10 +34,11 @@ pub enum Rate {
     Memory,
     Disk,
     Storage,
+    SnapshotStorage,
 }
 
 impl Rate {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Cpu,
         Self::GvisorCpu,
         Self::ReservedCpu,
@@ -45,6 +46,7 @@ impl Rate {
         Self::Memory,
         Self::Disk,
         Self::Storage,
+        Self::SnapshotStorage,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,6 +58,7 @@ impl Rate {
             Self::Memory => "Memory, per GiB-hour",
             Self::Disk => "Disk, per GiB-hour",
             Self::Storage => "Storage while suspended or hibernated, per GiB-hour",
+            Self::SnapshotStorage => "Snapshot storage, per GiB-hour",
         }
     }
 
@@ -69,6 +72,7 @@ impl Rate {
             Self::Memory => "memory",
             Self::Disk => "disk",
             Self::Storage => "storage",
+            Self::SnapshotStorage => "snapshot_storage",
         }
     }
 }
@@ -84,6 +88,7 @@ pub struct Rates {
     pub memory: i64,
     pub disk: i64,
     pub storage: i64,
+    pub snapshot_storage: i64,
     pub gvisor_multiplier_bps: i32,
 }
 
@@ -97,6 +102,7 @@ impl Default for Rates {
             memory: 0,
             disk: 0,
             storage: 0,
+            snapshot_storage: 0,
             gvisor_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
         }
     }
@@ -112,6 +118,7 @@ impl Rates {
             Rate::Memory => self.memory,
             Rate::Disk => self.disk,
             Rate::Storage => self.storage,
+            Rate::SnapshotStorage => self.snapshot_storage,
         }
     }
 
@@ -423,6 +430,7 @@ pub async fn update_rate_card(
         memory_nano_eur_per_gib_hour: rates.memory,
         disk_nano_eur_per_gib_hour: rates.disk,
         parked_storage_nano_eur_per_gib_hour: rates.storage,
+        snapshot_storage_nano_eur_per_gib_hour: Some(rates.snapshot_storage),
         gvisor_compute_multiplier_bps: Some(rates.gvisor_multiplier_bps),
         ..Default::default()
     };
@@ -573,6 +581,7 @@ fn card_view(card: RateCard) -> RateCardView {
             memory: card.memory_nano_eur_per_gib_hour,
             disk: card.disk_nano_eur_per_gib_hour,
             storage: card.parked_storage_nano_eur_per_gib_hour,
+            snapshot_storage: card.snapshot_storage_nano_eur_per_gib_hour,
             gvisor_multiplier_bps: card.gvisor_compute_multiplier_bps,
         },
     )
@@ -791,6 +800,7 @@ mod tests {
                 memory: 14_100_000,
                 disk: 87_000,
                 storage: 0,
+                snapshot_storage: 0,
                 gvisor_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
             },
         );

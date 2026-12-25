@@ -11,6 +11,7 @@ const REGULAR: Rates = Rates {
     memory_per_gib_hour: 16_000_000,
     disk_per_gib_hour: 100_000,
     parked_storage_per_gib_hour: 0,
+    snapshot_storage_per_gib_hour: 0,
     gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
 };
 

@@ -71,6 +71,8 @@ pub(in crate::routes) struct ReviewSubmission {
     now_memory: i64,
     now_disk: i64,
     now_storage: i64,
+    #[serde(default)]
+    now_snapshot_storage: i64,
     #[serde(default = "default_gvisor_bps")]
     now_gvisor_bps: i32,
     cpu: String,
@@ -83,6 +85,8 @@ pub(in crate::routes) struct ReviewSubmission {
     memory: String,
     disk: String,
     storage: String,
+    #[serde(default)]
+    snapshot_storage: Option<String>,
     #[serde(default)]
     gvisor_percent: Option<String>,
 }
@@ -104,6 +108,8 @@ pub(in crate::routes) struct UpdateSubmission {
     memory_nano: i64,
     disk_nano: i64,
     storage_nano: i64,
+    #[serde(default)]
+    snapshot_storage_nano: Option<i64>,
     #[serde(default)]
     gvisor_bps: Option<i32>,
     #[serde(default)]
@@ -210,6 +216,10 @@ pub(in crate::routes) async fn review(
         .confidential_cpu
         .clone()
         .unwrap_or_else(|| card.fields[3].value.clone());
+    let snapshot_storage_text = submission
+        .snapshot_storage
+        .clone()
+        .unwrap_or_else(|| card.fields[7].value.clone());
     let typed = [
         &submission.cpu,
         &gvisor_cpu_text,
@@ -218,6 +228,7 @@ pub(in crate::routes) async fn review(
         &submission.memory,
         &submission.disk,
         &submission.storage,
+        &snapshot_storage_text,
     ];
     let amounts = typed.map(|text| rate_nano(text));
     let gvisor_multiplier_bps = match submission.gvisor_percent.as_deref() {
@@ -233,6 +244,7 @@ pub(in crate::routes) async fn review(
             Some(memory),
             Some(disk),
             Some(storage),
+            Some(snapshot_storage),
         ],
         Some(gvisor_multiplier_bps),
     ) = (amounts, gvisor_multiplier_bps)
@@ -261,6 +273,7 @@ pub(in crate::routes) async fn review(
         memory,
         disk,
         storage,
+        snapshot_storage,
         gvisor_multiplier_bps,
     };
     let Some(review) = PriceReviewView::new(&card, new) else {
@@ -306,6 +319,7 @@ pub(in crate::routes) async fn update(
         memory: submission.memory_nano,
         disk: submission.disk_nano,
         storage: submission.storage_nano,
+        snapshot_storage: submission.snapshot_storage_nano.unwrap_or(0),
         gvisor_multiplier_bps: submission
             .gvisor_bps
             .unwrap_or(DEFAULT_GVISOR_MULTIPLIER_BPS),
@@ -339,6 +353,9 @@ pub(in crate::routes) async fn update(
         confidential_cpu: submission
             .confidential_cpu_nano
             .unwrap_or(current.rates.confidential_cpu),
+        snapshot_storage: submission
+            .snapshot_storage_nano
+            .unwrap_or(current.rates.snapshot_storage),
         gvisor_multiplier_bps: submission
             .gvisor_bps
             .unwrap_or(current.rates.gvisor_multiplier_bps),
@@ -541,6 +558,7 @@ fn submitted_card(submission: &ReviewSubmission) -> Option<RateCardView> {
         memory: submission.now_memory,
         disk: submission.now_disk,
         storage: submission.now_storage,
+        snapshot_storage: submission.now_snapshot_storage,
         gvisor_multiplier_bps: submission.now_gvisor_bps,
     };
     let display_name = submission.display_name.trim();

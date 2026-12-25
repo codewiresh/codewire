@@ -179,7 +179,7 @@ class PublicPlanDefinition(_message.Message):
     def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., max_creates_per_minute: _Optional[int] = ..., max_creates_per_hour: _Optional[int] = ..., max_starts_per_minute: _Optional[int] = ...) -> None: ...
 
 class GetPublicRatesResponse(_message.Message):
-    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "gvisor_compute_multiplier_bps", "plans", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour")
+    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "gvisor_compute_multiplier_bps", "plans", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour", "snapshot_storage_nano_eur_per_gib_hour")
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     MEMORY_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     DISK_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
@@ -189,6 +189,7 @@ class GetPublicRatesResponse(_message.Message):
     GVISOR_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     RESERVED_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     CONFIDENTIAL_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     cpu_nano_eur_per_vcpu_hour: int
     memory_nano_eur_per_gib_hour: int
     disk_nano_eur_per_gib_hour: int
@@ -198,7 +199,8 @@ class GetPublicRatesResponse(_message.Message):
     gvisor_cpu_nano_eur_per_vcpu_hour: int
     reserved_cpu_nano_eur_per_vcpu_hour: int
     confidential_cpu_nano_eur_per_vcpu_hour: int
-    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ..., plans: _Optional[_Iterable[_Union[PublicPlanDefinition, _Mapping]]] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ...) -> None: ...
+    snapshot_storage_nano_eur_per_gib_hour: int
+    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ..., plans: _Optional[_Iterable[_Union[PublicPlanDefinition, _Mapping]]] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., snapshot_storage_nano_eur_per_gib_hour: _Optional[int] = ...) -> None: ...
 
 class GetBillingOverviewRequest(_message.Message):
     __slots__ = ("org_id",)
@@ -301,20 +303,24 @@ class PaymentCard(_message.Message):
     def __init__(self, brand: _Optional[str] = ..., last4: _Optional[str] = ..., exp_month: _Optional[int] = ..., exp_year: _Optional[int] = ...) -> None: ...
 
 class CreditRates(_message.Message):
-    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour")
+    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "gvisor_cpu_nano_eur_per_vcpu_hour", "reserved_cpu_nano_eur_per_vcpu_hour", "confidential_cpu_nano_eur_per_vcpu_hour", "parked_storage_nano_eur_per_gib_hour", "snapshot_storage_nano_eur_per_gib_hour")
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     MEMORY_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     DISK_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     GVISOR_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     RESERVED_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     CONFIDENTIAL_CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
+    PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     cpu_nano_eur_per_vcpu_hour: int
     memory_nano_eur_per_gib_hour: int
     disk_nano_eur_per_gib_hour: int
     gvisor_cpu_nano_eur_per_vcpu_hour: int
     reserved_cpu_nano_eur_per_vcpu_hour: int
     confidential_cpu_nano_eur_per_vcpu_hour: int
-    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ...) -> None: ...
+    parked_storage_nano_eur_per_gib_hour: int
+    snapshot_storage_nano_eur_per_gib_hour: int
+    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., gvisor_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., reserved_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., confidential_cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., snapshot_storage_nano_eur_per_gib_hour: _Optional[int] = ...) -> None: ...
 
 class UpdateAutoTopUpRequest(_message.Message):
     __slots__ = ("org_id", "enabled", "amount_cents")

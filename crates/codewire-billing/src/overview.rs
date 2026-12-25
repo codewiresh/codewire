@@ -66,6 +66,8 @@ pub struct CreditRates {
     pub confidential_cpu_per_vcpu_hour: i64,
     pub memory_per_gib_hour: i64,
     pub disk_per_gib_hour: i64,
+    pub parked_storage_per_gib_hour: i64,
+    pub snapshot_storage_per_gib_hour: i64,
 }
 
 /// An organization's prepaid compute credit (#3381). The card's name is never
@@ -361,6 +363,8 @@ async fn credit_overview(
         i64,
         i64,
         i64,
+        i64,
+        i64,
         bool,
         i32,
         Option<OffsetDateTime>,
@@ -374,6 +378,8 @@ async fn credit_overview(
                r.reserved_cpu_nano_eur_per_vcpu_hour,
                r.confidential_cpu_nano_eur_per_vcpu_hour,
                r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
+               r.parked_storage_nano_eur_per_gib_hour,
+               r.snapshot_storage_nano_eur_per_gib_hour,
                COALESCE((SELECT balance_nano_eur FROM billing_credit_balances
                          WHERE organization_id = o.id), 0),
                o.auto_top_up_enabled,
@@ -398,6 +404,8 @@ async fn credit_overview(
         confidential_cpu,
         memory,
         disk,
+        parked_storage,
+        snapshot_storage,
         balance,
         enabled,
         cents,
@@ -447,6 +455,14 @@ async fn credit_overview(
             ),
             memory_per_gib_hour: apply_usage_discount_bps(memory, effective_discount_bps),
             disk_per_gib_hour: apply_usage_discount_bps(disk, effective_discount_bps),
+            parked_storage_per_gib_hour: apply_usage_discount_bps(
+                parked_storage,
+                effective_discount_bps,
+            ),
+            snapshot_storage_per_gib_hour: apply_usage_discount_bps(
+                snapshot_storage,
+                effective_discount_bps,
+            ),
         },
         unmetered,
         usage_discount_bps: effective_discount_bps,

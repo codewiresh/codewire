@@ -410,13 +410,15 @@ pub struct RateCardRates {
     pub parked_storage_nano_eur_per_gib_hour: i64,
     /// Per GiB-hour of active stored Codewire Cache above the plan's included quota.
     pub cache_storage_nano_eur_per_gib_hour: i64,
+    /// Per GiB-hour of stored hosted snapshot storage.
+    pub snapshot_storage_nano_eur_per_gib_hour: i64,
     /// gVisor compute (CPU + memory) multiplier in basis points (`0..=10_000`).
     pub gvisor_compute_multiplier_bps: i32,
 }
 
 impl RateCardRates {
     /// Each unit rate by its column name, which is also its request field.
-    fn named_unit_rates(self) -> [(&'static str, i64); 8] {
+    fn named_unit_rates(self) -> [(&'static str, i64); 9] {
         [
             (
                 "cpu_nano_eur_per_vcpu_hour",
@@ -450,6 +452,10 @@ impl RateCardRates {
                 "cache_storage_nano_eur_per_gib_hour",
                 self.cache_storage_nano_eur_per_gib_hour,
             ),
+            (
+                "snapshot_storage_nano_eur_per_gib_hour",
+                self.snapshot_storage_nano_eur_per_gib_hour,
+            ),
         ]
     }
 }
@@ -466,6 +472,7 @@ pub struct RateCardUpdate {
     pub disk_nano_eur_per_gib_hour: i64,
     pub parked_storage_nano_eur_per_gib_hour: i64,
     pub cache_storage_nano_eur_per_gib_hour: Option<i64>,
+    pub snapshot_storage_nano_eur_per_gib_hour: Option<i64>,
     pub gvisor_compute_multiplier_bps: Option<i32>,
 }
 
@@ -482,6 +489,9 @@ impl From<RateCardRates> for RateCardUpdate {
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
             cache_storage_nano_eur_per_gib_hour: Some(rates.cache_storage_nano_eur_per_gib_hour),
+            snapshot_storage_nano_eur_per_gib_hour: Some(
+                rates.snapshot_storage_nano_eur_per_gib_hour,
+            ),
             gvisor_compute_multiplier_bps: Some(rates.gvisor_compute_multiplier_bps),
         }
     }
@@ -507,6 +517,7 @@ pub async fn list_rate_cards_core(pool: &PgPool) -> AppResult<Vec<RateCard>> {
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   cache_storage_nano_eur_per_gib_hour,
+                  snapshot_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             ORDER BY rate_card"#,
@@ -530,6 +541,7 @@ pub async fn regular_rates_core<'e>(
                   memory_nano_eur_per_gib_hour,
                   disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour,
                   cache_storage_nano_eur_per_gib_hour,
+                  snapshot_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps
              FROM billing_rate_cards
             WHERE rate_card = 'regular'"#,
@@ -604,6 +616,9 @@ pub async fn update_rate_card_core(
         cache_storage_nano_eur_per_gib_hour: update
             .cache_storage_nano_eur_per_gib_hour
             .unwrap_or(0),
+        snapshot_storage_nano_eur_per_gib_hour: update
+            .snapshot_storage_nano_eur_per_gib_hour
+            .unwrap_or(0),
         gvisor_compute_multiplier_bps: update
             .gvisor_compute_multiplier_bps
             .unwrap_or(crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS),
@@ -622,6 +637,7 @@ pub async fn update_rate_card_core(
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   cache_storage_nano_eur_per_gib_hour,
+                  snapshot_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             WHERE rate_card = $1
@@ -656,6 +672,9 @@ pub async fn update_rate_card_core(
         cache_storage_nano_eur_per_gib_hour: update
             .cache_storage_nano_eur_per_gib_hour
             .unwrap_or(previous.rates.cache_storage_nano_eur_per_gib_hour),
+        snapshot_storage_nano_eur_per_gib_hour: update
+            .snapshot_storage_nano_eur_per_gib_hour
+            .unwrap_or(previous.rates.snapshot_storage_nano_eur_per_gib_hour),
         gvisor_compute_multiplier_bps: update
             .gvisor_compute_multiplier_bps
             .unwrap_or(previous.rates.gvisor_compute_multiplier_bps),
@@ -695,7 +714,8 @@ pub async fn update_rate_card_core(
                   disk_nano_eur_per_gib_hour = $7,
                   parked_storage_nano_eur_per_gib_hour = $8,
                   cache_storage_nano_eur_per_gib_hour = $9,
-                  gvisor_compute_multiplier_bps = $10,
+                  snapshot_storage_nano_eur_per_gib_hour = $10,
+                  gvisor_compute_multiplier_bps = $11,
                   updated_at = NOW()
             WHERE rate_card = $1
         RETURNING rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
@@ -705,6 +725,7 @@ pub async fn update_rate_card_core(
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
                   parked_storage_nano_eur_per_gib_hour,
                   cache_storage_nano_eur_per_gib_hour,
+                  snapshot_storage_nano_eur_per_gib_hour,
                   gvisor_compute_multiplier_bps, updated_at"#,
     )
     .bind(rate_card)
@@ -716,6 +737,7 @@ pub async fn update_rate_card_core(
     .bind(rates.disk_nano_eur_per_gib_hour)
     .bind(rates.parked_storage_nano_eur_per_gib_hour)
     .bind(rates.cache_storage_nano_eur_per_gib_hour)
+    .bind(rates.snapshot_storage_nano_eur_per_gib_hour)
     .bind(rates.gvisor_compute_multiplier_bps)
     .fetch_one(&mut *transaction)
     .await
@@ -1566,6 +1588,7 @@ mod tests {
             disk_nano_eur_per_gib_hour: -1,
             parked_storage_nano_eur_per_gib_hour: 0,
             cache_storage_nano_eur_per_gib_hour: 0,
+            snapshot_storage_nano_eur_per_gib_hour: 0,
             gvisor_compute_multiplier_bps: crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         let issues = |rate_card| {
@@ -1642,6 +1665,10 @@ mod tests {
             cpu_nano_eur_per_vcpu_hour: before.rates.cpu_nano_eur_per_vcpu_hour + 1,
             parked_storage_nano_eur_per_gib_hour: before.rates.parked_storage_nano_eur_per_gib_hour
                 + 5,
+            snapshot_storage_nano_eur_per_gib_hour: before
+                .rates
+                .snapshot_storage_nano_eur_per_gib_hour
+                + 11,
             ..before.rates
         };
         let updated = update_rate_card_core(&pool, &actor, "regular", rates, before.updated_at)
@@ -1662,6 +1689,10 @@ mod tests {
                     "parked_storage_nano_eur_per_gib_hour": {
                         "previous_value": before.rates.parked_storage_nano_eur_per_gib_hour,
                         "value": rates.parked_storage_nano_eur_per_gib_hour,
+                    },
+                    "snapshot_storage_nano_eur_per_gib_hour": {
+                        "previous_value": before.rates.snapshot_storage_nano_eur_per_gib_hour,
+                        "value": rates.snapshot_storage_nano_eur_per_gib_hour,
                     },
                 },
             }),
@@ -1768,6 +1799,7 @@ mod tests {
             disk_nano_eur_per_gib_hour: 3,
             parked_storage_nano_eur_per_gib_hour: 4,
             cache_storage_nano_eur_per_gib_hour: 8,
+            snapshot_storage_nano_eur_per_gib_hour: 9,
             gvisor_compute_multiplier_bps: 7_500,
         };
         sqlx::query(
@@ -1778,6 +1810,7 @@ mod tests {
                     memory_nano_eur_per_gib_hour = $2, disk_nano_eur_per_gib_hour = $3, \
                     parked_storage_nano_eur_per_gib_hour = $4, \
                     cache_storage_nano_eur_per_gib_hour = $9, \
+                    snapshot_storage_nano_eur_per_gib_hour = $10, \
                     gvisor_compute_multiplier_bps = $5 \
               WHERE rate_card = 'regular'",
         )
@@ -1790,6 +1823,7 @@ mod tests {
         .bind(changed.reserved_cpu_nano_eur_per_vcpu_hour)
         .bind(changed.confidential_cpu_nano_eur_per_vcpu_hour)
         .bind(changed.cache_storage_nano_eur_per_gib_hour)
+        .bind(changed.snapshot_storage_nano_eur_per_gib_hour)
         .execute(&mut *transaction)
         .await
         .unwrap();

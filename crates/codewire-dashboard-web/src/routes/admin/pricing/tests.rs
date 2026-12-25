@@ -627,9 +627,11 @@ async fn gvisor_multiplier_and_plan_limits_can_be_reviewed_saved_and_guarded() {
             .contains("<input type=\"hidden\" name=\"gvisor_bps\" value=\"7500\">")
     );
 
-    // Updating sends gvisor_compute_multiplier_bps on UpdateRateCardRequest.
+    // Updating sends gvisor_compute_multiplier_bps and snapshot_storage_nano_eur_per_gib_hour on UpdateRateCardRequest.
     let mut gvisor_update = update_form("43800000");
     gvisor_update.push(("gvisor_bps", "7500"));
+    gvisor_update.push(("snapshot_storage_nano", "138889"));
+    gvisor_update.push(("confirm_increase", "yes"));
     let saved_card = post(&dashboard, UPDATE, &gvisor_update).await;
     assert_eq!(
         saved_card.status,
@@ -640,6 +642,10 @@ async fn gvisor_multiplier_and_plan_limits_can_be_reviewed_saved_and_guarded() {
     let updates = calls.updates.lock().unwrap().clone();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].gvisor_compute_multiplier_bps, Some(7_500));
+    assert_eq!(
+        updates[0].snapshot_storage_nano_eur_per_gib_hour,
+        Some(138_889)
+    );
 
     // Updating a plan definition sends UpdatePlanDefinitionRequest with expected limits.
     let plan_form = [

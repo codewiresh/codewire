@@ -618,6 +618,8 @@ impl BillingCatalogService for BillingCatalogConnectService {
                 disk_nano_eur_per_gib_hour: request.disk_nano_eur_per_gib_hour,
                 parked_storage_nano_eur_per_gib_hour: request.parked_storage_nano_eur_per_gib_hour,
                 cache_storage_nano_eur_per_gib_hour: None,
+                snapshot_storage_nano_eur_per_gib_hour: request
+                    .snapshot_storage_nano_eur_per_gib_hour,
                 gvisor_compute_multiplier_bps: request.gvisor_compute_multiplier_bps,
             },
             expected_updated_at,
@@ -885,6 +887,7 @@ fn proto_rate_card(card: catalog_admin::RateCard) -> ProtoRateCard {
         memory_nano_eur_per_gib_hour: card.rates.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: card.rates.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: card.rates.parked_storage_nano_eur_per_gib_hour,
+        snapshot_storage_nano_eur_per_gib_hour: card.rates.snapshot_storage_nano_eur_per_gib_hour,
         gvisor_compute_multiplier_bps: card.rates.gvisor_compute_multiplier_bps,
         updated_at: Some(Timestamp::from_unix(
             card.updated_at.unix_timestamp(),

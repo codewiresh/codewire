@@ -142,12 +142,16 @@ Every price is a row of `billing_rate_cards`, one per rate card: Regular
 and Unlimited (#5782). Per-organization custom discounts live on
 `organizations.usage_discount_bps` (`0..=10000`, where `3000` is `30%` off)
 and scale every metered unit-hour rate on `Regular` (all vCPU tiers, memory,
-disk, parked storage, and cache storage overage) across metering, Billing
-page rate displays, and runway estimates. `Unlimited` is always `0`.
+disk, parked storage, snapshot storage, and cache storage overage) across
+metering, Billing page rate displays, and runway estimates. `Unlimited` is
+always `0`.
 
 - **What a card holds:** a vCPU-hour, a GiB-hour of memory and a GiB-hour of
-  disk while a Sandbox runs, and a GiB-hour of storage while it is suspended
-  or hibernated (#5484), in nano-dollars (`USD`, migrated from EUR in #6659).
+  disk while a Sandbox runs, a GiB-hour of storage while it is suspended
+  or hibernated (#5484), and a GiB-hour of stored hosted snapshot storage
+  (`snapshot_storage_nano_eur_per_gib_hour`, initialized at parity with
+  `parked_storage_nano_eur_per_gib_hour` and independently configurable), in
+  nano-dollars (`USD`, migrated from EUR in #6659).
   The storage rate starts at 0 on every card. Unlimited's rates are all 0 and
   stay 0. No rate is negative or above $10 a unit-hour; the call and the
   database both refuse one, so a price typed with extra zeros can't reach
@@ -204,6 +208,19 @@ Metering draws each organization's running usage from its active
 `$0`. Organizations on the `unlimited` rate card, and self-hosted deployments
 without Stripe configured, bypass plan gating and quotas. Local VMs
 (`cw create --local`) remain free with no account or plan required.
+
+## Stored snapshot storage metering
+
+Every ready hosted snapshot (`hosted_snapshots.state = 'ready'` with
+`size_bytes > 0`) is metered per GiB-hour on the same 60-second credit draw
+loop as `sandbox_running_sessions`, using the snapshot's recorded billed size
+(`hosted_snapshots.size_bytes`, which excludes internal PVC headroom) at
+`billing_rate_cards.snapshot_storage_nano_eur_per_gib_hour` (scaled by
+`organizations.usage_discount_bps`; `0` on `unlimited`). Each snapshot tracks
+its own `hosted_snapshots.credit_drawn_through` watermark inside the same
+transaction as the `usage` ledger draw so restarts and concurrent ticks never
+double-charge. Snapshots in `capturing`, `failed`, or `deleting` state—and
+deleted snapshots—accrue nothing.
 
 ## Build cache storage metering (#7880)
 

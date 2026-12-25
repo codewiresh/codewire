@@ -156,6 +156,8 @@ pub struct Rates {
     pub disk_per_gib_hour: i64,
     /// A GiB-hour of disk while a Sandbox is suspended.
     pub parked_storage_per_gib_hour: i64,
+    /// A GiB-hour of stored hosted snapshot storage.
+    pub snapshot_storage_per_gib_hour: i64,
     /// Legacy gVisor compute multiplier in basis points (`0..=10_000`), kept
     /// for wire compatibility. Explicit tier vCPU rates govern per-tier billing.
     pub gvisor_compute_multiplier_bps: i32,
@@ -191,6 +193,10 @@ impl Rates {
             disk_per_gib_hour: apply_usage_discount_bps(self.disk_per_gib_hour, discount_bps),
             parked_storage_per_gib_hour: apply_usage_discount_bps(
                 self.parked_storage_per_gib_hour,
+                discount_bps,
+            ),
+            snapshot_storage_per_gib_hour: apply_usage_discount_bps(
+                self.snapshot_storage_per_gib_hour,
                 discount_bps,
             ),
             gvisor_compute_multiplier_bps: self.gvisor_compute_multiplier_bps,
@@ -241,10 +247,42 @@ pub struct SessionWindow {
 }
 
 const HOUR_MICROSECONDS: i128 = 3_600_000_000;
+const BYTES_PER_GIB: i128 = 1_073_741_824;
 // Millicores per vCPU, MiB per GiB, one hour in microseconds, and the basis
 // point denominator share one denominator, so the sum is divided, and rounded
 // down, once.
 const DENOMINATOR: i128 = 1_000 * 1_024 * HOUR_MICROSECONDS * (BASIS_POINTS_FULL as i128);
+const SNAPSHOT_DENOMINATOR: i128 = BYTES_PER_GIB * HOUR_MICROSECONDS;
+
+/// One ready stored snapshot's billed size and the time to draw for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotWindow {
+    /// Recorded billed snapshot size in bytes (`hosted_snapshots.size_bytes`),
+    /// never inflated for internal PVC headroom.
+    pub size_bytes: i64,
+    pub microseconds: i64,
+}
+
+/// What stored snapshots cost at `rate_nano_eur_per_gib_hour`, in nano-euros,
+/// rounded down once across all windows.
+pub fn snapshot_storage_usage_nano_eur(
+    rate_nano_eur_per_gib_hour: i64,
+    windows: &[SnapshotWindow],
+) -> i64 {
+    let rate = i128::from(rate_nano_eur_per_gib_hour.max(0));
+    if rate == 0 {
+        return 0;
+    }
+    let numerator: i128 = windows
+        .iter()
+        .map(|window| {
+            let bytes = i128::from(window.size_bytes.max(0));
+            let time = i128::from(window.microseconds.max(0));
+            bytes.saturating_mul(rate).saturating_mul(time)
+        })
+        .sum();
+    i64::try_from(numerator / SNAPSHOT_DENOMINATOR).unwrap_or(i64::MAX)
+}
 
 /// What the windows cost at `rates`, in nano-euros, rounded down. A paused
 /// window costs only its disk, at the storage rate.
@@ -282,13 +320,19 @@ pub struct DrawSummary {
     pub drawn_nano_eur: i64,
 }
 
-/// Draws every organization with due sessions. A failed organization is
-/// logged and drawn again on the next run, from the same watermarks.
+/// Draws every organization with due sessions or ready stored snapshots. A
+/// failed organization is logged and drawn again on the next run, from the same
+/// watermarks.
 pub async fn draw_due_usage(pool: &PgPool) -> anyhow::Result<DrawSummary> {
     let organizations: Vec<String> = sqlx::query_scalar(
-        r#"SELECT DISTINCT organization_id FROM sandbox_running_sessions
-           WHERE ended_at IS NULL OR credit_drawn_through IS NULL
-              OR credit_drawn_through < ended_at"#,
+        r#"SELECT DISTINCT organization_id FROM (
+               SELECT organization_id FROM sandbox_running_sessions
+               WHERE ended_at IS NULL OR credit_drawn_through IS NULL
+                  OR credit_drawn_through < ended_at
+               UNION
+               SELECT org_id AS organization_id FROM hosted_snapshots
+               WHERE state = 'ready' AND size_bytes > 0
+           ) due"#,
     )
     .fetch_all(pool)
     .await
@@ -309,11 +353,12 @@ pub async fn draw_due_usage(pool: &PgPool) -> anyhow::Result<DrawSummary> {
     Ok(summary)
 }
 
-/// Draws one organization's due sessions, each through its end or, while it
-/// is open, its last observation, and returns the amount drawn, in nano-euros.
+/// Draws one organization's due sessions (each through its end or, while it is
+/// open, its last observation) and ready stored snapshots (through `now`), and
+/// returns the total amount drawn, in nano-euros.
 pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::Result<i64> {
     let mut transaction = pool.begin().await?;
-    type RateCardRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i32);
+    type RateCardRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i64, i32);
     let card: Option<RateCardRow> = sqlx::query_as(
         r#"SELECT o.rate_card, o.usage_discount_bps,
                   r.cpu_nano_eur_per_vcpu_hour,
@@ -322,6 +367,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
                   r.confidential_cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
                   r.parked_storage_nano_eur_per_gib_hour,
+                  r.snapshot_storage_nano_eur_per_gib_hour,
                   r.gvisor_compute_multiplier_bps
            FROM organizations o
            JOIN billing_rate_cards r ON r.rate_card = o.rate_card
@@ -340,6 +386,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         memory,
         disk,
         parked_storage,
+        snapshot_storage,
         gvisor_multiplier_bps,
     )) = card
     else {
@@ -381,7 +428,29 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         .into_iter()
         .filter(|(_, _, _, _, from, to, _, _)| to > from)
         .collect();
-    if due.is_empty() {
+
+    type SnapshotRow = (String, i64, OffsetDateTime, OffsetDateTime);
+    let due_snapshots: Vec<SnapshotRow> = sqlx::query_as(
+        r#"SELECT id, size_bytes,
+                  COALESCE(credit_drawn_through, updated_at),
+                  $2
+           FROM hosted_snapshots
+           WHERE org_id = $1
+             AND state = 'ready'
+             AND size_bytes > 0
+           ORDER BY id
+           FOR UPDATE"#,
+    )
+    .bind(organization_id)
+    .bind(now)
+    .fetch_all(&mut *transaction)
+    .await?;
+    let due_snapshots: Vec<SnapshotRow> = due_snapshots
+        .into_iter()
+        .filter(|(_, _, from, to)| to > from)
+        .collect();
+
+    if due.is_empty() && due_snapshots.is_empty() {
         transaction.commit().await?;
         return Ok(0);
     }
@@ -400,6 +469,13 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
             },
         )
         .collect();
+    let snapshot_windows: Vec<SnapshotWindow> = due_snapshots
+        .iter()
+        .map(|(_, size_bytes, from, to)| SnapshotWindow {
+            size_bytes: *size_bytes,
+            microseconds: i64::try_from((*to - *from).whole_microseconds()).unwrap_or(i64::MAX),
+        })
+        .collect();
     let rates = Rates {
         cpu_per_vcpu_hour: cpu,
         gvisor_cpu_per_vcpu_hour: gvisor_cpu,
@@ -408,17 +484,31 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         memory_per_gib_hour: memory,
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
+        snapshot_storage_per_gib_hour: snapshot_storage,
         gvisor_compute_multiplier_bps: gvisor_multiplier_bps,
     }
     .with_discount_bps(usage_discount_bps);
     let amount = if rate_card == UNLIMITED_RATE_CARD {
         0
     } else {
-        usage_nano_eur(rates, &windows)
+        usage_nano_eur(rates, &windows).saturating_add(snapshot_storage_usage_nano_eur(
+            rates.snapshot_storage_per_gib_hour,
+            &snapshot_windows,
+        ))
     };
     if amount > 0 {
-        let started = due.iter().map(|row| row.4).min().unwrap_or(now);
-        let ended = due.iter().map(|row| row.5).max().unwrap_or(now);
+        let started = due
+            .iter()
+            .map(|row| row.4)
+            .chain(due_snapshots.iter().map(|row| row.2))
+            .min()
+            .unwrap_or(now);
+        let ended = due
+            .iter()
+            .map(|row| row.5)
+            .chain(due_snapshots.iter().map(|row| row.3))
+            .max()
+            .unwrap_or(now);
         let idempotency_key = format!("usage:{}", crate::time_util::format_rfc3339_micros(now));
         record_usage_draw(
             &mut transaction,
@@ -431,18 +521,34 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         )
         .await?;
     }
-    let ids: Vec<String> = due.iter().map(|row| row.0.clone()).collect();
-    let through: Vec<OffsetDateTime> = due.iter().map(|row| row.5).collect();
-    sqlx::query(
-        r#"UPDATE sandbox_running_sessions s
-           SET credit_drawn_through = d.through
-           FROM UNNEST($1::text[], $2::timestamptz[]) AS d(id, through)
-           WHERE s.id = d.id"#,
-    )
-    .bind(&ids)
-    .bind(&through)
-    .execute(&mut *transaction)
-    .await?;
+    if !due.is_empty() {
+        let ids: Vec<String> = due.iter().map(|row| row.0.clone()).collect();
+        let through: Vec<OffsetDateTime> = due.iter().map(|row| row.5).collect();
+        sqlx::query(
+            r#"UPDATE sandbox_running_sessions s
+               SET credit_drawn_through = d.through
+               FROM UNNEST($1::text[], $2::timestamptz[]) AS d(id, through)
+               WHERE s.id = d.id"#,
+        )
+        .bind(&ids)
+        .bind(&through)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    if !due_snapshots.is_empty() {
+        let snap_ids: Vec<String> = due_snapshots.iter().map(|row| row.0.clone()).collect();
+        let snap_through: Vec<OffsetDateTime> = due_snapshots.iter().map(|row| row.3).collect();
+        sqlx::query(
+            r#"UPDATE hosted_snapshots s
+               SET credit_drawn_through = d.through
+               FROM UNNEST($1::text[], $2::timestamptz[]) AS d(id, through)
+               WHERE s.id = d.id"#,
+        )
+        .bind(&snap_ids)
+        .bind(&snap_through)
+        .execute(&mut *transaction)
+        .await?;
+    }
     transaction.commit().await?;
     record_draw_metrics(rates, &rate_card, &windows);
     Ok(amount)
@@ -1892,6 +1998,7 @@ mod tests {
         memory_per_gib_hour: 16_000_000,
         disk_per_gib_hour: 100_000,
         parked_storage_per_gib_hour: 0,
+        snapshot_storage_per_gib_hour: 0,
         gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
     };
     const HOUR: i64 = 3_600_000_000;
@@ -2001,6 +2108,7 @@ mod tests {
             memory_per_gib_hour: 8_000_000,
             disk_per_gib_hour: 50_000,
             parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 0,
             gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         assert_eq!(
@@ -2015,6 +2123,7 @@ mod tests {
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 0,
             gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         assert_eq!(
@@ -2392,6 +2501,181 @@ mod tests {
             "{cpu} {memory} {disk}"
         );
         cleanup(&pool, fixture).await;
+    }
+
+    #[tokio::test]
+    async fn db_ready_snapshots_accrue_at_snapshot_storage_rate_and_stop_on_delete_or_failure() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let fixture = seed(&pool, "regular").await;
+        let unlimited_fixture = seed(&pool, "unlimited").await;
+        let gib = 1_i64 << 30;
+
+        let (orig_parked, orig_snapshot): (i64, i64) = sqlx::query_as(
+            "SELECT parked_storage_nano_eur_per_gib_hour, \
+                    snapshot_storage_nano_eur_per_gib_hour \
+             FROM billing_rate_cards WHERE rate_card = 'regular'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let rate_a: i64 = 150_000;
+        let rate_b: i64 = 240_000;
+        sqlx::query(
+            "UPDATE billing_rate_cards \
+             SET snapshot_storage_nano_eur_per_gib_hour = $1 \
+             WHERE rate_card = 'regular'",
+        )
+        .bind(rate_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Ready 20 GiB snapshot (1h old), plus capturing and failed snapshots that must accrue 0.
+        let ready_id = format!("{}-snap-ready", fixture.organization_id);
+        let capturing_id = format!("{}-snap-capturing", fixture.organization_id);
+        let failed_id = format!("{}-snap-failed", fixture.organization_id);
+        let unlim_id = format!("{}-snap-unlim", unlimited_fixture.organization_id);
+        sqlx::query(
+            "INSERT INTO hosted_snapshots \
+                (id, org_id, created_by, source_environment_id, name, state, failure_code, \
+                 size_bytes, created_at, updated_at, credit_drawn_through) \
+             VALUES \
+                ($1, $2, $3, 'env-gone', 'snap-ready', 'ready', NULL, $4, \
+                 now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour'), \
+                ($5, $2, $3, 'env-gone', 'snap-capturing', 'capturing', NULL, $4, \
+                 now() - interval '1 hour', now() - interval '1 hour', NULL), \
+                ($6, $2, $3, 'env-gone', 'snap-failed', 'failed', 'capture_failed', $4, \
+                 now() - interval '1 hour', now() - interval '1 hour', NULL), \
+                ($7, $8, $9, 'env-gone', 'snap-unlim', 'ready', NULL, $4, \
+                 now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour')",
+        )
+        .bind(&ready_id)
+        .bind(&fixture.organization_id)
+        .bind(&fixture.user_id)
+        .bind(20 * gib)
+        .bind(&capturing_id)
+        .bind(&failed_id)
+        .bind(&unlim_id)
+        .bind(&unlimited_fixture.organization_id)
+        .bind(&unlimited_fixture.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // First draw via draw_due_usage (no sandbox sessions exist for this org).
+        let summary = draw_due_usage(&pool).await.unwrap();
+        assert!(summary.organizations >= 2);
+        let balance_after_first: i64 = sqlx::query_scalar(
+            "SELECT balance_nano_eur FROM billing_credit_balances WHERE organization_id = $1",
+        )
+        .bind(&fixture.organization_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // ~20 GiB * 1h * 150_000 = 3_000_000 nano-EUR (allow small clock drift between INSERT and draw).
+        let expected_first = 20 * rate_a;
+        assert!(
+            (-balance_after_first - expected_first).abs() < 20_000,
+            "expected ~{expected_first}, got {}",
+            -balance_after_first
+        );
+
+        // Unlimited org drew 0, but its watermark moved forward.
+        let unlim_entries = ledger(&pool, &unlimited_fixture).await;
+        assert!(unlim_entries.is_empty());
+        let unlim_wm: OffsetDateTime =
+            sqlx::query_scalar("SELECT credit_drawn_through FROM hosted_snapshots WHERE id = $1")
+                .bind(&unlim_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            (OffsetDateTime::now_utc() - unlim_wm).whole_seconds().abs() < 10,
+            "unlimited snapshot watermark must still advance"
+        );
+
+        // Change snapshot_storage independently from parked_storage and backdate watermark 1h.
+        sqlx::query(
+            "UPDATE billing_rate_cards \
+             SET snapshot_storage_nano_eur_per_gib_hour = $1 \
+             WHERE rate_card = 'regular'",
+        )
+        .bind(rate_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let current_parked: i64 = sqlx::query_scalar(
+            "SELECT parked_storage_nano_eur_per_gib_hour FROM billing_rate_cards \
+             WHERE rate_card = 'regular'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(current_parked, orig_parked);
+
+        sqlx::query(
+            "UPDATE hosted_snapshots \
+             SET credit_drawn_through = now() - interval '1 hour' \
+             WHERE id = $1",
+        )
+        .bind(&ready_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let second = draw_organization(&pool, &fixture.organization_id)
+            .await
+            .unwrap();
+        let expected_second = 20 * rate_b;
+        assert!(
+            (second - expected_second).abs() < 20_000,
+            "expected ~{expected_second} at updated rate, got {second}"
+        );
+
+        // Transitioning to deleting (and then deleting) stops accrual immediately.
+        sqlx::query(
+            "UPDATE hosted_snapshots \
+             SET state = 'deleting', credit_drawn_through = now() - interval '1 hour' \
+             WHERE id = $1",
+        )
+        .bind(&ready_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            draw_organization(&pool, &fixture.organization_id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id IN ($1, $2)")
+            .bind(&fixture.organization_id)
+            .bind(&unlimited_fixture.organization_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            draw_organization(&pool, &fixture.organization_id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Restore original regular rate card value before cleanup.
+        sqlx::query(
+            "UPDATE billing_rate_cards \
+             SET snapshot_storage_nano_eur_per_gib_hour = $1 \
+             WHERE rate_card = 'regular'",
+        )
+        .bind(orig_snapshot)
+        .execute(&pool)
+        .await
+        .unwrap();
+        cleanup(&pool, fixture).await;
+        cleanup(&pool, unlimited_fixture).await;
     }
 
     /// The fixture's sessions were last observed `minutes` after they started.
@@ -3679,6 +3963,89 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_storage_usage_prices_exact_gib_hours_and_discounts_cleanly() {
+        let gib = 1_i64 << 30;
+        let rate = 120_000;
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                rate,
+                &[SnapshotWindow {
+                    size_bytes: 20 * gib,
+                    microseconds: HOUR,
+                }]
+            ),
+            20 * rate
+        );
+        // Two half-hour windows sum before rounding down once.
+        let half_hour = HOUR / 2;
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                101,
+                &[
+                    SnapshotWindow {
+                        size_bytes: gib,
+                        microseconds: half_hour,
+                    },
+                    SnapshotWindow {
+                        size_bytes: gib,
+                        microseconds: half_hour,
+                    },
+                ]
+            ),
+            101
+        );
+        // Zero/negative inputs never produce a negative charge.
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                0,
+                &[SnapshotWindow {
+                    size_bytes: gib,
+                    microseconds: HOUR
+                }]
+            ),
+            0
+        );
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                -rate,
+                &[SnapshotWindow {
+                    size_bytes: gib,
+                    microseconds: HOUR
+                }]
+            ),
+            0
+        );
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                rate,
+                &[SnapshotWindow {
+                    size_bytes: -gib,
+                    microseconds: HOUR
+                }]
+            ),
+            0
+        );
+        assert_eq!(
+            snapshot_storage_usage_nano_eur(
+                rate,
+                &[SnapshotWindow {
+                    size_bytes: gib,
+                    microseconds: -HOUR
+                }]
+            ),
+            0
+        );
+        assert_eq!(snapshot_storage_usage_nano_eur(rate, &[]), 0);
+
+        let discounted = Rates {
+            snapshot_storage_per_gib_hour: 200_000,
+            ..REGULAR
+        }
+        .with_discount_bps(3_000);
+        assert_eq!(discounted.snapshot_storage_per_gib_hour, 140_000);
+    }
+
+    #[test]
     fn four_tier_hourly_pricing_matches_rate_schedule() {
         let regular = Rates {
             cpu_per_vcpu_hour: 10_000_000,
@@ -3688,6 +4055,7 @@ mod tests {
             memory_per_gib_hour: 5_000_000,
             disk_per_gib_hour: 100_000,
             parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 0,
             gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         let hour = |cpu_millicores: i32, runtime_tier: RuntimeTier| {
@@ -3741,6 +4109,7 @@ mod tests {
             memory_per_gib_hour: 5_000_000,
             disk_per_gib_hour: 100_000,
             parked_storage_per_gib_hour: 50_000,
+            snapshot_storage_per_gib_hour: 50_000,
             gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         let gvisor_secs_before = billed_sandbox_seconds_metric()

@@ -730,15 +730,17 @@ async fn without_a_credential_billing_answers_only_its_public_reads() {
         eprintln!("DATABASE_URL unset; skipping GetPublicRates' answer");
         return;
     }
-    let (cpu, memory, disk, parked, gvisor_bps): (i64, i64, i64, i64, i32) = sqlx::query_as(
-        "SELECT cpu_nano_eur_per_vcpu_hour, memory_nano_eur_per_gib_hour, \
-                disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour, \
-                gvisor_compute_multiplier_bps \
-           FROM billing_rate_cards WHERE rate_card = 'regular'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("read Regular's rates");
+    let (cpu, memory, disk, parked, snapshot, gvisor_bps): (i64, i64, i64, i64, i64, i32) =
+        sqlx::query_as(
+            "SELECT cpu_nano_eur_per_vcpu_hour, memory_nano_eur_per_gib_hour, \
+                    disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour, \
+                    snapshot_storage_nano_eur_per_gib_hour, \
+                    gvisor_compute_multiplier_bps \
+               FROM billing_rate_cards WHERE rate_card = 'regular'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read Regular's rates");
     let expected_plan_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM billing_plan_definitions")
             .fetch_one(&pool)
@@ -759,9 +761,10 @@ async fn without_a_credential_billing_answers_only_its_public_reads() {
                 rates.memory_nano_eur_per_gib_hour,
                 rates.disk_nano_eur_per_gib_hour,
                 rates.parked_storage_nano_eur_per_gib_hour,
+                rates.snapshot_storage_nano_eur_per_gib_hour,
                 rates.gvisor_compute_multiplier_bps,
             ),
-            (cpu, memory, disk, parked, gvisor_bps)
+            (cpu, memory, disk, parked, snapshot, gvisor_bps)
         );
         assert_eq!(rates.plans.len() as i64, expected_plan_count);
         for (plan_key, cpm, cph, spm) in [

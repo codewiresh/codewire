@@ -47,7 +47,7 @@ pub struct HourCost {
 
 /// The rates the organization is charged now; zero on Unlimited.
 pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
-    type RateRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i32);
+    type RateRow = (String, i32, i64, i64, i64, i64, i64, i64, i64, i64, i32);
     let (
         rate_card,
         usage_discount_bps,
@@ -58,6 +58,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
         memory,
         disk,
         parked_storage,
+        snapshot_storage,
         gvisor_compute_multiplier_bps,
     ): RateRow = sqlx::query_as(
         r#"SELECT o.rate_card, o.usage_discount_bps,
@@ -67,6 +68,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
                   r.confidential_cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
                   r.parked_storage_nano_eur_per_gib_hour,
+                  r.snapshot_storage_nano_eur_per_gib_hour,
                   r.gvisor_compute_multiplier_bps
            FROM organizations o
            JOIN billing_rate_cards r ON r.rate_card = o.rate_card
@@ -85,6 +87,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 0,
             gvisor_compute_multiplier_bps,
         });
     }
@@ -96,6 +99,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
         memory_per_gib_hour: memory,
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
+        snapshot_storage_per_gib_hour: snapshot_storage,
         gvisor_compute_multiplier_bps,
     }
     .with_discount_bps(usage_discount_bps))
