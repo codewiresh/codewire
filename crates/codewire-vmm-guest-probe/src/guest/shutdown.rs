@@ -202,9 +202,10 @@ pub(super) fn terminate_systemd_workspace(
     if std::fs::read_link("/proc/self/ns/pid").ok().as_deref() == Some(namespace.as_path()) {
         return;
     }
-    // Signal the guest-init-spawned hosted daemon alongside `systemd` so
-    // active sessions get clean teardown while systemd stops user and system
-    // units.
+    // Signal the guest-init-spawned hosted daemon and the init.scope
+    // credential forwarder alongside `systemd` so active sessions and
+    // init.scope processes exit promptly instead of stalling systemd's
+    // graceful shutdown.
     for pid in processes() {
         if pid == container_init
             || pid_namespace(pid).as_deref() != Some(namespace.as_path())
@@ -212,10 +213,15 @@ pub(super) fn terminate_systemd_workspace(
         {
             continue;
         }
-        if std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| {
-            cmd.windows(b"__hosted-daemon".len())
-                .any(|w| w == b"__hosted-daemon")
-        }) {
+        let signal_now = is_credential_forwarder(pid, container_init)
+            || std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| {
+                cmd.windows(b"__hosted-daemon".len())
+                    .any(|w| w == b"__hosted-daemon")
+                    || cmd == b"sleep\0infinity\0"
+                    || cmd == b"/bin/sleep\0infinity\0"
+                    || cmd == b"/usr/bin/sleep\0infinity\0"
+            });
+        if signal_now {
             // SAFETY: `pid` is a validated live process in the workspace
             // container's PID namespace.
             unsafe {

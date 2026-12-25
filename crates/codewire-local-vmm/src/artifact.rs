@@ -832,6 +832,44 @@ impl ArtifactLock {
     }
 
     pub async fn admit(&self, root_path: &Path) -> Result<AdmittedArtifacts, ArtifactError> {
+        type CacheKey = (PathBuf, Vec<u8>);
+        type CacheMap = std::collections::HashMap<CacheKey, AdmittedArtifacts>;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheMap>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache_key = serde_json::to_vec(self)
+            .ok()
+            .map(|lock_bytes| (root_path.to_path_buf(), lock_bytes));
+        if let Some(key) = &cache_key {
+            let cached = {
+                let guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get(key).cloned()
+            };
+            if let Some(admitted) = cached {
+                if admitted.revalidate().is_ok() {
+                    return Ok(admitted);
+                }
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(key);
+            }
+        }
+        let admitted = self.admit_uncached(root_path).await?;
+        if let Some(key) = cache_key {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, admitted.clone());
+        }
+        Ok(admitted)
+    }
+
+    async fn admit_uncached(&self, root_path: &Path) -> Result<AdmittedArtifacts, ArtifactError> {
         let architecture = self.validate_metadata()?;
         let root = PrivateRoot::open(root_path).map_err(ArtifactError::ConfinedPath)?;
         #[cfg(target_os = "linux")]

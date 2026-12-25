@@ -862,7 +862,13 @@ pub async fn run_daemon() -> Result<()> {
             move || init_daemon_runtime_publisher(seed_for_init.clone()),
         );
         tokio::select! {
-            result = daemon => result.context("serve authenticated guest daemon over AF_VSOCK"),
+            result = daemon => {
+                result.context("serve authenticated guest daemon over AF_VSOCK")?;
+                // Exit promptly on clean SIGTERM shutdown rather than waiting
+                // for Tokio's blocking pool if a background Gen 1 cw-runtime
+                // copy/seal task is still running.
+                std::process::exit(0);
+            }
             result = serve_publisher => {
                 result.context("serve trusted runtime publisher")?;
                 bail!("trusted runtime publisher exited")
