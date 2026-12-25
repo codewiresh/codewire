@@ -643,6 +643,13 @@ pub struct PrepareMigrationRequest {
     pub virtual_ip: Ipv4Addr,
     pub daemon_token: String,
     pub egress_token: String,
+    /// Optional host-only Sandbox API token (`cwmv2.sandbox-api.<vm_id>.<secret>`)
+    /// preserved across live migration so `<vsock_socket>_7785` stays authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_api_token: Option<String>,
+    /// Optional guest SSH host public key preserved verbatim across migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key_openssh: Option<String>,
     #[serde(default)]
     pub image_digest: Option<String>,
     /// Optional hex-encoded 256-bit per-migration secret for the authenticated
@@ -670,6 +677,11 @@ impl std::fmt::Debug for PrepareMigrationRequest {
             .field("virtual_ip", &self.virtual_ip)
             .field("daemon_token", &"[REDACTED]")
             .field("egress_token", &"[REDACTED]")
+            .field(
+                "sandbox_api_token",
+                &self.sandbox_api_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("host_public_key_openssh", &self.host_public_key_openssh)
             .field(
                 "stream_key_hex",
                 &self.stream_key_hex.as_ref().map(|_| "[REDACTED]"),

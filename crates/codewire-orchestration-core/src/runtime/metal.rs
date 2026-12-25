@@ -168,6 +168,14 @@ fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
     Some((kind, vm_id))
 }
 
+/// Per-VM scoped credentials cached by [`MetalDriver`] so live migration
+/// preserves `daemon_token`, `egress_token`, and `sandbox_api_token` on target.
+pub(super) struct VmMigrationCredentials {
+    pub(super) daemon_token: zeroize::Zeroizing<String>,
+    pub(super) egress_token: zeroize::Zeroizing<String>,
+    pub(super) sandbox_api_token: Option<zeroize::Zeroizing<String>>,
+}
+
 /// [`RuntimeDriver`] talking directly to `cw-metal-worker` DaemonSet nodes
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
@@ -208,6 +216,9 @@ pub struct MetalDriver {
     /// (`VmRecord` and inline interception decision) so `attested_pod` avoids
     /// redundant cross-WAN `GET /v1/vms/{vm_id}` calls (#8109).
     verified_claims: Mutex<attestation_cache::VerifiedClaimCache>,
+    /// Per-VM scoped tokens retained in memory for zero-disruption live
+    /// migration to a peer worker (#8109 M2). Cleared on VM teardown.
+    pub(super) vm_credentials: Mutex<HashMap<String, VmMigrationCredentials>>,
 }
 
 /// Prometheus counter name tracking `MetalDriver` creates where orchestration
@@ -305,6 +316,7 @@ impl MetalDriver {
             prepared_restores: Mutex::new(HashMap::new()),
             hibernated_uffd: Mutex::new(HashMap::new()),
             verified_claims: Mutex::new(attestation_cache::VerifiedClaimCache::new()),
+            vm_credentials: Mutex::new(HashMap::new()),
         })
     }
 
@@ -857,6 +869,13 @@ impl RuntimeClaims for MetalDriver {
                 signed
             })
         };
+        let cached_creds = VmMigrationCredentials {
+            daemon_token: zeroize::Zeroizing::new(daemon_token.clone()),
+            egress_token: zeroize::Zeroizing::new(egress_token.clone()),
+            sandbox_api_token: sandbox_api_token
+                .as_ref()
+                .map(|t| zeroize::Zeroizing::new(t.clone())),
+        };
         let req = CreateVmRequest {
             vm_id: vm_id.clone(),
             environment_id: claim.environment_id.clone(),
@@ -939,6 +958,10 @@ impl RuntimeClaims for MetalDriver {
             );
         }
 
+        self.vm_credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(record.vm_id.clone(), cached_creds);
         self.register_initial_overlay_route(&record, idx).await?;
         self.record_vm_endpoint(&record.vm_id, idx);
         self.record_env_vm(&record.environment_id, &record.vm_id);

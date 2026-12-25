@@ -87,6 +87,7 @@ impl MetalVmManager {
             });
         }
 
+        let host_public_key_openssh = req.host_public_key_openssh.clone();
         let create_req = CreateVmRequest {
             vm_id: req.vm_id.clone(),
             environment_id: req.environment_id,
@@ -97,7 +98,7 @@ impl MetalVmManager {
             launch_mode: LaunchMode::ReceiveMigration,
             daemon_token: req.daemon_token,
             egress_token: req.egress_token,
-            sandbox_api_token: None,
+            sandbox_api_token: req.sandbox_api_token,
             image_digest: req.image_digest,
             image_ref: None,
             virtual_ip: Some(req.virtual_ip),
@@ -195,6 +196,9 @@ impl MetalVmManager {
             }
         };
         vm.record.phase = VmPhase::Paused;
+        if host_public_key_openssh.is_some() {
+            vm.record.host_public_key_openssh = host_public_key_openssh;
+        }
         vm.pending_migration = Some(StagedMigration {
             migration_id: req.migration_id.clone(),
             source_node: req.source_node,

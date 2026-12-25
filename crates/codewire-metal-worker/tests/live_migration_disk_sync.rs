@@ -282,6 +282,8 @@ async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
             virtual_ip: vip,
             daemon_token: "daemon-tok".into(),
             egress_token: "egress-tok".into(),
+            sandbox_api_token: Some("cwmv2.sandbox-api.sandbox-m2.secret".into()),
+            host_public_key_openssh: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey".into()),
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: true,
@@ -366,6 +368,10 @@ async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
     assert!(committed.fenced_before_unpause);
     assert_eq!(committed.active_epoch, 2);
     assert_eq!(committed.record.phase, VmPhase::Running);
+    assert_eq!(
+        committed.record.host_public_key_openssh.as_deref(),
+        Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey")
+    );
     assert_eq!(dst_vmm.resume_calls.load(Ordering::SeqCst), 1);
 
     // Verify RAM stream + local-NVMe disk arrived bit-for-bit identically.
@@ -457,6 +463,8 @@ async fn pre_fence_transfer_failure_resumes_source_and_aborts_target_cleanly() {
             virtual_ip: vip,
             daemon_token: "daemon-tok".into(),
             egress_token: "egress-tok".into(),
+            sandbox_api_token: Some("cwmv2.sandbox-api.sandbox-m2.secret".into()),
+            host_public_key_openssh: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey".into()),
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: true,

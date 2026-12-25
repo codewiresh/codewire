@@ -110,7 +110,11 @@ impl MetalDriver {
                 ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
             })
             .context("issue initial epoch-1 certificate")?;
-        let owner_ip = node_overlay_ip(node_idx);
+        let owner_ip = resolve_worker_overlay_ip(
+            record.worker_ip,
+            &self.config.endpoints[node_idx].base_url,
+            node_idx,
+        );
         let update = self
             .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
@@ -119,13 +123,17 @@ impl MetalDriver {
         // EpochVerifier (e.g. M1 single-node mode) reject overlay sync while
         // M2-enabled workers immediately install the epoch-1 route.
         let _ = self
-            .sync_overlay_route_to_workers(&cert, owner_ip, DEFAULT_GENEVE_PORT)
+            .sync_overlay_route_to_workers(&cert, owner_ip, DEFAULT_GENEVE_PORT, None)
             .await;
         Ok(update)
     }
 
     pub(super) async fn remove_overlay_route_for_vm(&self, record: &VmRecord) {
         self.sessions.close_vm_sessions(&record.vm_id);
+        self.vm_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&record.vm_id);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let Ok(cert) = self.epoch_authority.issue_certificate(EpochIssueParams {
             vm_id: record.vm_id.clone(),
@@ -282,12 +290,17 @@ impl MetalDriver {
                 ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
             })
             .context("mint target epoch certificate")?;
-        let target_node_ip = node_overlay_ip(target_idx);
+        let target_node_ip = resolve_worker_overlay_ip(None, &target_ep.base_url, target_idx);
         self.overlay
             .upsert_route(&cert, target_node_ip, DEFAULT_GENEVE_PORT, now)
             .context("commit epoch-fenced overlay cutover")?;
         let synced_worker_nodes = self
-            .sync_overlay_route_to_workers(&cert, target_node_ip, DEFAULT_GENEVE_PORT)
+            .sync_overlay_route_to_workers(
+                &cert,
+                target_node_ip,
+                DEFAULT_GENEVE_PORT,
+                Some(&target_ep.node_name),
+            )
             .await?;
         let session_handoff = self
             .sessions
@@ -352,6 +365,23 @@ impl MetalDriver {
         target_epoch: u64,
         stream_key_hex: &str,
     ) -> anyhow::Result<PrepareMigrationResponse> {
+        let (daemon_token, egress_token, sandbox_api_token) = {
+            let creds = self
+                .vm_credentials
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match creds.get(&source_record.vm_id) {
+                Some(cached) => (
+                    cached.daemon_token.as_str().to_owned(),
+                    cached.egress_token.as_str().to_owned(),
+                    cached
+                        .sandbox_api_token
+                        .as_ref()
+                        .map(|t| t.as_str().to_owned()),
+                ),
+                None => (Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), None),
+            }
+        };
         let prepare_req = PrepareMigrationRequest {
             migration_id: migration_id.to_owned(),
             vm_id: source_record.vm_id.clone(),
@@ -366,8 +396,10 @@ impl MetalDriver {
             target_epoch,
             tenant_vni: source_record.tenant_vni,
             virtual_ip: source_record.virtual_ip,
-            daemon_token: Uuid::new_v4().to_string(),
-            egress_token: Uuid::new_v4().to_string(),
+            daemon_token,
+            egress_token,
+            sandbox_api_token,
+            host_public_key_openssh: source_record.host_public_key_openssh.clone(),
             image_digest: source_record.image_digest.clone(),
             stream_key_hex: Some(stream_key_hex.to_owned()),
             sync_disk: true,
@@ -461,6 +493,7 @@ impl MetalDriver {
         cert: &EpochCertificate,
         owner_node_ip: Ipv4Addr,
         geneve_port: u16,
+        required_target_node: Option<&str>,
     ) -> anyhow::Result<usize> {
         let req = SyncOverlayRouteRequest {
             certificate: cert.clone(),
@@ -470,20 +503,35 @@ impl MetalDriver {
         let mut synced = 0usize;
         for ep in &self.config.endpoints {
             let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
-            let _: OverlayRouteEntry = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.config.auth_token)
-                .json(&req)
-                .send()
-                .await
-                .with_context(|| format!("POST {url}"))?
-                .error_for_status()
-                .with_context(|| format!("POST {url} status"))?
-                .json()
-                .await
-                .with_context(|| format!("decode {url}"))?;
-            synced = synced.saturating_add(1);
+            let is_required = required_target_node.is_none_or(|target| ep.node_name == target);
+            let res: anyhow::Result<OverlayRouteEntry> = async {
+                self.client
+                    .post(&url)
+                    .bearer_auth(&self.config.auth_token)
+                    .json(&req)
+                    .send()
+                    .await
+                    .with_context(|| format!("POST {url}"))?
+                    .error_for_status()
+                    .with_context(|| format!("POST {url} status"))?
+                    .json()
+                    .await
+                    .with_context(|| format!("decode {url}"))
+            }
+            .await;
+            match res {
+                Ok(_) => synced = synced.saturating_add(1),
+                Err(err) if is_required => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        node = %ep.node_name,
+                        vm_id = %cert.vm_id,
+                        epoch = cert.epoch,
+                        error = %err,
+                        "overlay route sync to non-target peer failed; continuing cutover"
+                    );
+                }
+            }
         }
         Ok(synced)
     }
@@ -556,6 +604,28 @@ impl MetalDriver {
     }
 }
 
+/// Resolve the real IPv4 underlay address for a worker endpoint: prefers the
+/// worker-reported `worker_ip`, then parses an IPv4 literal from `base_url`,
+/// falling back to deterministic `10.240.0.0/16` when only a hostname is known.
+pub(super) fn resolve_worker_overlay_ip(
+    worker_ip: Option<Ipv4Addr>,
+    base_url: &str,
+    endpoint_idx: usize,
+) -> Ipv4Addr {
+    if let Some(ip) = worker_ip
+        && !ip.is_unspecified()
+    {
+        return ip;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(base_url)
+        && let Some(url::Host::Ipv4(ip)) = parsed.host()
+        && !ip.is_unspecified()
+    {
+        return ip;
+    }
+    node_overlay_ip(endpoint_idx)
+}
+
 /// Deterministic underlay IPv4 address for worker endpoint `idx` in `10.240.0.0/16`
 /// when Geneve peer underlay IPs are not explicitly configured.
 fn node_overlay_ip(endpoint_idx: usize) -> Ipv4Addr {
@@ -568,4 +638,33 @@ fn node_overlay_ip(endpoint_idx: usize) -> Ipv4Addr {
         u8::try_from(octet3).unwrap_or(0),
         u8::try_from(octet4).unwrap_or(1),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_worker_overlay_ip_prefers_worker_ip_then_url_ip_then_fallback() {
+        assert_eq!(
+            resolve_worker_overlay_ip(
+                Some(Ipv4Addr::new(10, 60, 240, 1)),
+                "https://10.60.240.9:9443",
+                0,
+            ),
+            Ipv4Addr::new(10, 60, 240, 1)
+        );
+        assert_eq!(
+            resolve_worker_overlay_ip(None, "https://10.60.240.2:9443", 0),
+            Ipv4Addr::new(10, 60, 240, 2)
+        );
+        assert_eq!(
+            resolve_worker_overlay_ip(
+                Some(Ipv4Addr::UNSPECIFIED),
+                "https://worker-a.internal:9443",
+                3
+            ),
+            Ipv4Addr::new(10, 240, 0, 4)
+        );
+    }
 }
