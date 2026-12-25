@@ -612,6 +612,22 @@ if command -v flock >/dev/null 2>&1; then
   slot_waiter=(env -u CODEWIRE_CPU_SLOT CODEWIRE_CPU_SLOT_DIR="$slots" CODEWIRE_CPU_SLOT_ONLY=1
     "$ROOT/scripts/dev/workstation-cpu.sh" build --)
   build_slot() { "${slot_waiter[@]}" "$@"; }
+  in_line() { [ "$(find "$slots/queue" -type f 2>/dev/null | wc -l)" -eq "$1" ]; }
+  until_true() { for _ in $(seq 1 600); do "$@" && return 0; sleep 0.1; done; return 1; } # a hang guard
+  # Concurrent holders take slots in arbitrary order, so refill waits must check
+  # all three locks, an empty queue and all three holder files before starting waiters.
+  all_slots_held() {
+    ! flock -n "$slots/1.lock" true &&
+      ! flock -n "$slots/2.lock" true &&
+      ! flock -n "$slots/3.lock" true &&
+      in_line 0 &&
+      [ "$(cat "$slots"/[123].holder 2>/dev/null | grep -c 'sleep 300')" -eq 3 ]
+  }
+  all_slots_free() {
+    flock -n "$slots/1.lock" true &&
+      flock -n "$slots/2.lock" true &&
+      flock -n "$slots/3.lock" true
+  }
   slot_survivors() { # SLOT_DIR -> prints "PID CMD" for any live process using SLOT_DIR
     local dir="$1" path pid cmd
     [ -d /proc ] || return 0
@@ -667,11 +683,7 @@ if command -v flock >/dev/null 2>&1; then
     start_slot_holder "$slots"
     holders+=("$REPLY")
   done
-  for _ in $(seq 1 600); do # a hang guard, not a time budget
-    [ "$(cat "$slots"/[123].holder 2>/dev/null | grep -c 'sleep 300')" -eq 3 ] && break
-    sleep 0.1
-  done
-  [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] || fail 'three builds did not take the three slots'
+  until_true all_slots_held || fail 'three builds did not take the three slots'
   "${slot_waiter[@]}" sh -c 'echo ran' >"$TMP/fourth.out" 2>"$TMP/fourth.err" &
   fourth=$!
   track_pid "$fourth"
@@ -692,11 +704,7 @@ if command -v flock >/dev/null 2>&1; then
   # arrives later runs after the first, and a --first waiter before both.
   start_slot_holder "$slots"
   holders[1]=$REPLY
-  for _ in $(seq 1 600); do # a hang guard, not a time budget
-    [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] && ! flock -n "$slots/1.lock" true &&
-      ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true && break
-    sleep 0.1
-  done
+  until_true all_slots_held || fail 'the three slots were not all held again'
   : >"$TMP/order"
   "${slot_waiter[@]}" sh -c "echo early >>'$TMP/order'" &
   early=$!
@@ -727,10 +735,7 @@ if command -v flock >/dev/null 2>&1; then
   # background a function is a subshell, and stopping it would leave the build.
   start_slot_holder "$slots"
   holders[1]=$REPLY
-  for _ in $(seq 1 600); do # a hang guard, not a time budget
-    ! flock -n "$slots/1.lock" true && ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true && break
-    sleep 0.1
-  done
+  until_true all_slots_held || fail 'the three slots were not all held again'
   : >"$TMP/order"
   "${slot_waiter[@]}" sh -c "echo early >>'$TMP/order'" &
   early=$!
@@ -827,12 +832,9 @@ if command -v flock >/dev/null 2>&1; then
   # were cleared away takes a new ticket and is still served.
   # Started as a command, not through a function: in the background a function
   # is a subshell, and a signal sent to it would not reach the build.
-  in_line() { [ "$(find "$slots/queue" -type f 2>/dev/null | wc -l)" -eq "$1" ]; }
-  until_true() { for _ in $(seq 1 600); do "$@" && return 0; sleep 0.1; done; return 1; } # a hang guard
   start_slot_holder "$slots"
   holders[1]=$REPLY
-  until_true eval '! flock -n "$slots/1.lock" true && ! flock -n "$slots/2.lock" true && ! flock -n "$slots/3.lock" true' ||
-    fail 'the three slots were not all held again'
+  until_true all_slots_held || fail 'the three slots were not all held again'
   # While a waiter's signal traps, or the forwarding trap of a running build,
   # are set it runs no command or process
   # substitution: under bash 5.2 a trap that runs while one is being parsed
@@ -899,7 +901,7 @@ RACE
   chmod +x "$TMP/race-bin/mv"
   start_slot_holder "$slots"
   holders[1]=$REPLY
-  until_true eval '! flock -n "$slots/2.lock" true' || fail 'slot 2 was not held again'
+  until_true all_slots_held || fail 'the three slots were not all held again'
   env PATH="$TMP/race-bin:$PATH" "${slot_waiter[@]}" sh -c "echo raced >'$TMP/raced'" &
   raced=$!
   track_pid "$raced"
@@ -912,12 +914,7 @@ RACE
   [ "$(cat "$TMP/raced")" = raced ] || fail 'the raced waiter did not run its build'
   in_line 0 || fail 'a served waiter left its ticket in the line'
   stop_pids "${holders[0]}" "${holders[2]}"
-  for _ in $(seq 1 600); do # a hang guard, not a time budget
-    [ "$(cat "$slots"/[123].holder | grep -c 'sleep 300')" -eq 3 ] || break
-    flock -n "$slots/1.lock" true && flock -n "$slots/2.lock" true && flock -n "$slots/3.lock" true && break
-    sleep 0.1
-  done
-  flock -n "$slots/1.lock" true && flock -n "$slots/3.lock" true || fail 'a stopped build kept its slot'
+  until_true all_slots_free || fail 'a stopped build kept its slot'
   grep -Eq "^[0-9T:Z-]+	[123]	[0-9]+	[0-9]+	0	.*	sh -c echo ran\$" "$slots/times.tsv" ||
     fail "the waiting build's wait and run time were not logged: $(cat "$slots/times.tsv")"
   # Neither a passing run nor one cut short by failure or INT/TERM may leave
