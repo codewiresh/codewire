@@ -14,8 +14,10 @@ description = "Codewire OIDC provider service — wires the codewire-oidc librar
 # `otel`: a sign-in's requests export OpenTelemetry spans when
 # OTEL_EXPORTER_OTLP_ENDPOINT is set (codewire-server-core/src/obs.rs).
 codewire-server-core = { workspace = true, features = ["otel"] }
+codewire-protected-store = { workspace = true, features = ["platform"] }
 codewire-oidc = { workspace = true, features = ["axum"] }
 codewire-email = { workspace = true }
+kube = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }

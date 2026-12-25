@@ -74,7 +74,8 @@ fn parse_command(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Com
 async fn rewrap_signing_keks() -> anyhow::Result<()> {
     let database_url = codewire_server_core::config::database_url_from_env()
         .map_err(|_| anyhow::anyhow!("jwk-rewrap failure_class=missing-database-url"))?;
-    let keyring = codewire_idp::SigningKekKeyring::from_env()
+    let keyring = codewire_idp::SigningKeyEnvelopeProvider::from_env()
+        .await
         .map_err(|_| anyhow::anyhow!("jwk-rewrap failure_class=keyring-invalid"))?;
     let pool = codewire_server_core::db::connect(&database_url)
         .await
@@ -147,7 +148,7 @@ async fn serve() -> anyhow::Result<()> {
     let pool = codewire_server_core::db::connect_published(&cfg.database_url, "main").await?;
     let idp_cfg = codewire_idp::IdpConfig::from_env()?;
     let email = codewire_email::EmailClient::from_env().await?;
-    let signing_keyring = codewire_idp::SigningKekKeyring::from_env()?;
+    let signing_keyring = codewire_idp::SigningKeyEnvelopeProvider::from_env().await?;
 
     // Seed built-in public clients. Existing registrations converge their
     // grants and scope allowlists intentionally.

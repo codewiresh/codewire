@@ -14,7 +14,7 @@ use sqlx::PgPool;
 
 use crate::{
     McpClientStore, PgAuthorizationStore, PgDeviceAuthorizationStore, PgKeyStore,
-    PgTokenCustomizer, PgTokenStore, PgUserAuthenticator, SigningKekKeyring,
+    PgTokenCustomizer, PgTokenStore, PgUserAuthenticator, SigningKeyEnvelopeProvider,
     auth_session::{SignupEmailDomainPolicy, SignupInvitePolicy, SignupMode},
     mcp_clients::{DEFAULT_DCR_MAX_UNCLAIMED_CLIENTS, DEFAULT_DCR_UNUSED_GRACE_SECS},
     oauth_rate_limit::{OAuthInitiationRateLimiter, OAuthInitiationRateLimits},
@@ -184,7 +184,7 @@ impl IdpConfig {
 pub async fn build_provider(
     pool: PgPool,
     cfg: &IdpConfig,
-    keyring: SigningKekKeyring,
+    keyring: impl Into<SigningKeyEnvelopeProvider>,
     capability_hmac_secret: impl Into<String>,
 ) -> anyhow::Result<Provider> {
     let keys = PgKeyStore::new(pool.clone(), keyring);

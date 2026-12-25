@@ -1,7 +1,14 @@
 //! [`KeyStore`] over the `jwks` table.
 //!
-//! Signing-capable rows contain a versioned AES-GCM envelope. Retired rows are
-//! public-only; the final schema has no raw private-JWK column.
+//! Signing-capable rows contain a versioned AES-GCM or OpenBao Transit
+//! envelope. Retired rows are public-only; the final schema has no raw
+//! private-JWK column. Unwrapped signing seeds are cached in RAM keyed by
+//! `(kid, kek_id, ciphertext)` so `active_signer()` incurs zero per-token
+//! OpenBao RTT on the hot path and tolerates brief OpenBao blips.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use codewire_oidc::{KeyStore, PublicJwk, SigningKey, StoreError, StoreResult};
@@ -9,9 +16,14 @@ use codewire_server_core::migrate::application_migrator;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use sqlx::migrate::Migrate;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use zeroize::Zeroizing;
 
 use crate::jwk;
-use crate::jwk_envelope::{JwkEnvelope, SigningKekKeyring};
+use crate::jwk_envelope::{FORMAT_V2, JwkEnvelope, SigningKeyEnvelopeProvider};
+
+const DEFAULT_SIGNER_CACHE_TTL: Duration = Duration::from_secs(300);
+const DEFAULT_SIGNER_CACHE_STALE_GRACE: Duration = Duration::from_secs(900);
+const MAX_CACHED_SIGNERS: usize = 16;
 
 // "cwidpsig". This is distinct from the long-lived orchestration and billing
 // leader locks; it serializes only the empty-registry create-or-adopt
@@ -67,17 +79,47 @@ impl JwkRow {
     }
 }
 
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct SignerCacheKey {
+    kid: String,
+    kek_id: String,
+    ciphertext: Vec<u8>,
+}
+
+struct CachedSigner {
+    secret_key: Zeroizing<[u8; 32]>,
+    public_key: [u8; 32],
+    cached_at: Instant,
+}
+
 /// `KeyStore` backed by the `jwks` Postgres table.
 #[derive(Clone)]
 pub struct PgKeyStore {
     pool: PgPool,
-    keyring: SigningKekKeyring,
+    provider: SigningKeyEnvelopeProvider,
+    signer_cache: Arc<RwLock<HashMap<SignerCacheKey, CachedSigner>>>,
+    cache_ttl: Duration,
+    cache_stale_grace: Duration,
 }
 
 impl PgKeyStore {
-    /// Wrap a connection pool and the idp-only signing KEK keyring.
-    pub fn new(pool: PgPool, keyring: SigningKekKeyring) -> Self {
-        Self { pool, keyring }
+    /// Wrap a connection pool and the idp-only signing KEK provider (local
+    /// keyring or OpenBao Transit with optional dual-read fallback).
+    pub fn new(pool: PgPool, provider: impl Into<SigningKeyEnvelopeProvider>) -> Self {
+        Self {
+            pool,
+            provider: provider.into(),
+            signer_cache: Arc::new(RwLock::new(HashMap::new())),
+            cache_ttl: DEFAULT_SIGNER_CACHE_TTL,
+            cache_stale_grace: DEFAULT_SIGNER_CACHE_STALE_GRACE,
+        }
+    }
+
+    /// Override the RAM signer cache TTL and transient-blip stale grace window.
+    pub fn with_cache_policy(mut self, ttl: Duration, stale_grace: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self.cache_stale_grace = stale_grace;
+        self
     }
 
     /// Authenticate and atomically rewrap every signing-capable JWK row under
@@ -133,7 +175,7 @@ impl PgKeyStore {
         .map_err(|_| rewrap_failure("row-read"))?;
 
         let mut report = SigningKekRewrapReport {
-            active_kek_id: self.keyring.active_id().to_owned(),
+            active_kek_id: self.provider.active_id().to_owned(),
             total: rows.len(),
             signing: 0,
             rewrapped: 0,
@@ -155,20 +197,15 @@ impl PgKeyStore {
             let public = jwk::parse_public_key(&row.id, &row.public_key)
                 .map(|key| key.public_key)
                 .map_err(|_| rewrap_failure("public-jwk-invalid"))?;
-            let seed = self
-                .keyring
-                .decrypt(&row.id, &public, &envelope)
-                .map_err(|_| rewrap_failure("envelope-invalid"))?;
+            let replacement = match self.provider.rewrap(&row.id, &public, &envelope).await {
+                Ok(Some(replacement)) => replacement,
+                Ok(None) => {
+                    report.already_active += 1;
+                    continue;
+                }
+                Err(_) => return Err(rewrap_failure("envelope-invalid")),
+            };
 
-            if envelope.kek_id == self.keyring.active_id() {
-                report.already_active += 1;
-                continue;
-            }
-
-            let replacement = self
-                .keyring
-                .encrypt(&row.id, &public, &seed)
-                .map_err(|_| rewrap_failure("envelope-encryption"))?;
             let updated = sqlx::query(
                 "UPDATE jwks \
                     SET private_key_ciphertext = $1, private_key_nonce = $2, \
@@ -189,18 +226,34 @@ impl PgKeyStore {
             report.rewrapped += 1;
         }
 
-        let non_active: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM jwks \
-              WHERE num_nonnulls( \
-                        private_key_ciphertext, private_key_nonce, \
-                        private_key_kek_id, private_key_format \
-                    ) = 4 \
-                AND private_key_kek_id IS DISTINCT FROM $1",
-        )
-        .bind(self.keyring.active_id())
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| rewrap_failure("active-kek-assertion"))?;
+        let non_active: i64 = if self.provider.is_transit() {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM jwks \
+                  WHERE num_nonnulls( \
+                            private_key_ciphertext, private_key_nonce, \
+                            private_key_kek_id, private_key_format \
+                        ) = 4 \
+                    AND (private_key_format IS DISTINCT FROM $1 \
+                         OR private_key_kek_id NOT LIKE 'transit:v%')",
+            )
+            .bind(FORMAT_V2)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| rewrap_failure("active-kek-assertion"))?
+        } else {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM jwks \
+                  WHERE num_nonnulls( \
+                            private_key_ciphertext, private_key_nonce, \
+                            private_key_kek_id, private_key_format \
+                        ) = 4 \
+                    AND private_key_kek_id IS DISTINCT FROM $1",
+            )
+            .bind(self.provider.active_id())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| rewrap_failure("active-kek-assertion"))?
+        };
         if non_active != 0 {
             return Err(rewrap_failure("non-active-envelope-remains"));
         }
@@ -213,9 +266,13 @@ impl PgKeyStore {
     }
 
     /// Authenticate every signing-capable row before the replica becomes
-    /// ready. Public-only history is left untouched and remains publishable
-    /// without a KEK read.
+    /// ready, warming the RAM signer cache. Public-only history is left
+    /// untouched and remains publishable without a KEK read.
     pub async fn validate_envelopes(&self) -> StoreResult<usize> {
+        self.provider
+            .verify_authority()
+            .await
+            .map_err(StoreError::new)?;
         let rows = sqlx::query_as::<_, JwkRow>(
             "SELECT id, public_key, private_key_ciphertext, \
                     private_key_nonce, private_key_kek_id, private_key_format \
@@ -233,7 +290,7 @@ impl PgKeyStore {
                     return Err(row_failure("partial-envelope", &row.id, None, None));
                 }
                 EnvelopeState::Complete(envelope) => {
-                    self.decrypt_row(&row, &envelope)?;
+                    self.decrypt_row(&row, &envelope).await?;
                     validated += 1;
                 }
             }
@@ -251,11 +308,11 @@ impl PgKeyStore {
     ) -> StoreResult<SigningKey> {
         use rand::RngCore;
 
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *seed);
         let signer = Ed25519SigningKey::from_bytes(&seed);
         let secret = signer.to_bytes().to_vec();
-        let public = signer.verifying_key().to_bytes().to_vec();
+        let public = signer.verifying_key().to_bytes();
         let kid = format!(
             "codewire-{}",
             time::OffsetDateTime::now_utc().unix_timestamp()
@@ -263,8 +320,9 @@ impl PgKeyStore {
         let public_json = jwk::encode_public_key(&kid, &public)
             .map_err(|_| row_failure("jwk-encoding", &kid, None, None))?;
         let envelope = self
-            .keyring
+            .provider
             .encrypt(&kid, &public, &secret)
+            .await
             .map_err(StoreError::new)?;
 
         let inserted = sqlx::query(
@@ -285,10 +343,11 @@ impl PgKeyStore {
         .map_err(StoreError::new)?;
 
         if inserted.rows_affected() > 0 {
+            self.cache_insert(&kid, &envelope, seed, public);
             return Ok(SigningKey {
                 kid,
                 secret_key: secret,
-                public_key: public,
+                public_key: public.to_vec(),
             });
         }
 
@@ -298,7 +357,7 @@ impl PgKeyStore {
             .row_by_id(transaction, &kid)
             .await?
             .ok_or_else(|| row_failure("insert-winner-missing", &kid, None, None))?;
-        self.signer_from_row(row)
+        self.signer_from_row(row).await
     }
 
     async fn row_by_id(
@@ -317,9 +376,9 @@ impl PgKeyStore {
         .map_err(StoreError::new)
     }
 
-    fn signer_from_row(&self, row: JwkRow) -> StoreResult<SigningKey> {
+    async fn signer_from_row(&self, row: JwkRow) -> StoreResult<SigningKey> {
         match row.envelope_state() {
-            EnvelopeState::Complete(envelope) => self.decrypt_row(&row, &envelope),
+            EnvelopeState::Complete(envelope) => self.decrypt_row(&row, &envelope).await,
             EnvelopeState::Partial => Err(row_failure("partial-envelope", &row.id, None, None)),
             EnvelopeState::PublicOnly => {
                 Err(row_failure("public-only-active-row", &row.id, None, None))
@@ -327,23 +386,102 @@ impl PgKeyStore {
         }
     }
 
-    fn public_bytes(&self, row: &JwkRow) -> StoreResult<Vec<u8>> {
-        jwk::parse_public_key(&row.id, &row.public_key)
+    fn public_bytes(&self, row: &JwkRow) -> StoreResult<[u8; 32]> {
+        let bytes = jwk::parse_public_key(&row.id, &row.public_key)
             .map(|key| key.public_key)
+            .map_err(|_| row_failure("public-jwk-invalid", &row.id, None, None))?;
+        bytes
+            .as_slice()
+            .try_into()
             .map_err(|_| row_failure("public-jwk-invalid", &row.id, None, None))
     }
 
-    fn decrypt_row(&self, row: &JwkRow, envelope: &JwkEnvelope) -> StoreResult<SigningKey> {
+    fn cache_lookup(
+        &self,
+        key: &SignerCacheKey,
+        expected_public: &[u8; 32],
+        max_age: Duration,
+    ) -> Option<SigningKey> {
+        let guard = self.signer_cache.read().ok()?;
+        let entry = guard.get(key)?;
+        if entry.public_key == *expected_public && entry.cached_at.elapsed() <= max_age {
+            Some(SigningKey {
+                kid: key.kid.clone(),
+                secret_key: entry.secret_key.to_vec(),
+                public_key: entry.public_key.to_vec(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn cache_insert(
+        &self,
+        kid: &str,
+        envelope: &JwkEnvelope,
+        seed: Zeroizing<[u8; 32]>,
+        public_key: [u8; 32],
+    ) {
+        let Ok(mut guard) = self.signer_cache.write() else {
+            return;
+        };
+        if guard.len() >= MAX_CACHED_SIGNERS {
+            let grace = self.cache_stale_grace;
+            guard.retain(|_, entry| entry.cached_at.elapsed() <= grace);
+            if guard.len() >= MAX_CACHED_SIGNERS {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            SignerCacheKey {
+                kid: kid.to_owned(),
+                kek_id: envelope.kek_id.clone(),
+                ciphertext: envelope.ciphertext.clone(),
+            },
+            CachedSigner {
+                secret_key: seed,
+                public_key,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    async fn decrypt_row(&self, row: &JwkRow, envelope: &JwkEnvelope) -> StoreResult<SigningKey> {
         let public = self.public_bytes(row)?;
-        let seed = self
-            .keyring
-            .decrypt(&row.id, &public, envelope)
-            .map_err(StoreError::new)?;
-        Ok(SigningKey {
+        let cache_key = SignerCacheKey {
             kid: row.id.clone(),
-            secret_key: seed.to_vec(),
-            public_key: public,
-        })
+            kek_id: envelope.kek_id.clone(),
+            ciphertext: envelope.ciphertext.clone(),
+        };
+        if let Some(cached) = self.cache_lookup(&cache_key, &public, self.cache_ttl) {
+            return Ok(cached);
+        }
+        match self.provider.decrypt(&row.id, &public, envelope).await {
+            Ok(seed) => {
+                let signer = SigningKey {
+                    kid: row.id.clone(),
+                    secret_key: seed.to_vec(),
+                    public_key: public.to_vec(),
+                };
+                self.cache_insert(&row.id, envelope, seed, public);
+                Ok(signer)
+            }
+            Err(error) => {
+                if error.is_transient_unavailable()
+                    && let Some(stale) =
+                        self.cache_lookup(&cache_key, &public, self.cache_stale_grace)
+                {
+                    tracing::warn!(
+                        failure_class = error.failure_class(),
+                        kid = %row.id,
+                        kek_id = %envelope.kek_id,
+                        "serving cached IdP signer during transient OpenBao blip"
+                    );
+                    return Ok(stale);
+                }
+                Err(StoreError::new(error))
+            }
+        }
     }
 }
 
@@ -366,7 +504,7 @@ impl KeyStore for PgKeyStore {
         .await
         .map_err(StoreError::new)?;
         if let Some(row) = row {
-            return self.signer_from_row(row);
+            return self.signer_from_row(row).await;
         }
 
         // A first signer needs a single durable winner. Re-check under the
@@ -392,7 +530,7 @@ impl KeyStore for PgKeyStore {
         .await
         .map_err(StoreError::new)?;
         let signer = match row {
-            Some(row) => self.signer_from_row(row),
+            Some(row) => self.signer_from_row(row).await,
             None => {
                 let registry_nonempty: bool =
                     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jwks)")
@@ -559,4 +697,157 @@ async fn has_final_jwk_schema(conn: &mut PgConnection) -> StoreResult<bool> {
     .fetch_one(conn)
     .await
     .map_err(|_| rewrap_failure("schema-validation"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::jwk_envelope::{EnvelopeError, TransitEnvelopeClient};
+
+    struct CountingTransit {
+        decrypt_calls: AtomicU64,
+        fail_class: Mutex<Option<&'static str>>,
+    }
+
+    impl CountingTransit {
+        fn new() -> Self {
+            Self {
+                decrypt_calls: AtomicU64::new(0),
+                fail_class: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TransitEnvelopeClient for CountingTransit {
+        async fn verify_authority(&self) -> Result<(), EnvelopeError> {
+            Ok(())
+        }
+
+        async fn encrypt(
+            &self,
+            plaintext: &[u8; 32],
+            context_b64: &str,
+        ) -> Result<String, EnvelopeError> {
+            let mut combined = Vec::from(plaintext.as_slice());
+            combined.extend_from_slice(context_b64.as_bytes());
+            Ok(format!(
+                "vault:v1:{}",
+                base64::engine::general_purpose::STANDARD.encode(combined)
+            ))
+        }
+
+        async fn decrypt(
+            &self,
+            ciphertext: &str,
+            context_b64: &str,
+        ) -> Result<Zeroizing<[u8; 32]>, EnvelopeError> {
+            self.decrypt_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(class) = *self.fail_class.lock().unwrap() {
+                return Err(EnvelopeError::keyring(class, None));
+            }
+            let payload = ciphertext
+                .split_once(':')
+                .and_then(|(_, rest)| rest.split_once(':'))
+                .map(|(_, body)| body)
+                .ok_or_else(|| EnvelopeError::keyring("invalid-openbao-ciphertext", None))?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .map_err(|_| EnvelopeError::keyring("openbao-decrypt-rejected", None))?;
+            if decoded.len() < 32 || &decoded[32..] != context_b64.as_bytes() {
+                return Err(EnvelopeError::keyring("openbao-decrypt-rejected", None));
+            }
+            let seed: [u8; 32] = decoded[..32].try_into().unwrap();
+            Ok(Zeroizing::new(seed))
+        }
+
+        async fn rewrap(
+            &self,
+            ciphertext: &str,
+            context_b64: &str,
+        ) -> Result<String, EnvelopeError> {
+            let seed = self.decrypt(ciphertext, context_b64).await?;
+            self.encrypt(&seed, context_b64).await
+        }
+    }
+
+    #[tokio::test]
+    async fn signer_cache_avoids_hot_path_rtt_invalidates_on_rotation_and_tolerates_blips() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let transit = Arc::new(CountingTransit::new());
+        let provider = SigningKeyEnvelopeProvider::transit(transit.clone(), None);
+        let store = PgKeyStore::new(pool, provider.clone())
+            .with_cache_policy(Duration::from_millis(60), Duration::from_secs(5));
+
+        let seed = [42u8; 32];
+        let public = Ed25519SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let public_json = jwk::encode_public_key("codewire-cache-1", &public).unwrap();
+        let envelope = provider
+            .encrypt("codewire-cache-1", &public, &seed)
+            .await
+            .unwrap();
+        let row = JwkRow {
+            id: "codewire-cache-1".into(),
+            public_key: public_json,
+            private_key_ciphertext: Some(envelope.ciphertext.clone()),
+            private_key_nonce: Some(envelope.nonce.clone()),
+            private_key_kek_id: Some(envelope.kek_id.clone()),
+            private_key_format: Some(envelope.format),
+        };
+
+        // First decrypt misses cache and hits Transit once.
+        let first = store.decrypt_row(&row, &envelope).await.unwrap();
+        assert_eq!(first.secret_key, seed);
+        assert_eq!(transit.decrypt_calls.load(Ordering::Relaxed), 1);
+
+        // Subsequent hot-path decrypts hit RAM cache with zero Transit RTT.
+        for _ in 0..5 {
+            let cached = store.decrypt_row(&row, &envelope).await.unwrap();
+            assert_eq!(cached.secret_key, seed);
+        }
+        assert_eq!(transit.decrypt_calls.load(Ordering::Relaxed), 1);
+
+        // Wait past short TTL, then simulate a transient OpenBao blip: cached
+        // signer is still served within the stale grace window.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        *transit.fail_class.lock().unwrap() = Some("openbao-decrypt-unavailable");
+        let during_blip = store.decrypt_row(&row, &envelope).await.unwrap();
+        assert_eq!(during_blip.secret_key, seed);
+        assert_eq!(transit.decrypt_calls.load(Ordering::Relaxed), 2);
+
+        // Non-transient rejection fails closed even within the grace window.
+        *transit.fail_class.lock().unwrap() = Some("openbao-decrypt-rejected");
+        assert!(store.decrypt_row(&row, &envelope).await.is_err());
+
+        // Clear fault and rotate to a new key: cache key misses and unwraps new key.
+        *transit.fail_class.lock().unwrap() = None;
+        let seed2 = [99u8; 32];
+        let public2 = Ed25519SigningKey::from_bytes(&seed2)
+            .verifying_key()
+            .to_bytes();
+        let public_json2 = jwk::encode_public_key("codewire-cache-2", &public2).unwrap();
+        let envelope2 = provider
+            .encrypt("codewire-cache-2", &public2, &seed2)
+            .await
+            .unwrap();
+        let row2 = JwkRow {
+            id: "codewire-cache-2".into(),
+            public_key: public_json2,
+            private_key_ciphertext: Some(envelope2.ciphertext.clone()),
+            private_key_nonce: Some(envelope2.nonce.clone()),
+            private_key_kek_id: Some(envelope2.kek_id.clone()),
+            private_key_format: Some(envelope2.format),
+        };
+        let rotated = store.decrypt_row(&row2, &envelope2).await.unwrap();
+        assert_eq!(rotated.secret_key, seed2);
+    }
 }

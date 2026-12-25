@@ -68,7 +68,10 @@ pub use auth_requests::PgAuthorizationStore;
 pub use clients::PgClientStore;
 pub use customizer::PgTokenCustomizer;
 pub use device_authorizations::PgDeviceAuthorizationStore;
-pub use jwk_envelope::SigningKekKeyring;
+pub use jwk_envelope::{
+    OpenBaoTransitSigningClient, OpenBaoTransitSigningConfig, SigningKekKeyring,
+    SigningKeyEnvelopeProvider, TransitEnvelopeClient,
+};
 pub use keys::{PgKeyStore, SigningKekRewrapReport};
 pub use mcp_clients::McpClientStore;
 pub use service::{IdpConfig, build_provider};
