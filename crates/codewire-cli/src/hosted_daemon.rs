@@ -219,14 +219,17 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     )
     .await?;
     #[cfg(not(target_os = "linux"))]
-    let (bound, check) = bind_with_check_and_pause(
-        || hosted_binding::bind_until_accepted(&client, &config),
-        check,
-        WARM_IDLE_PAUSE_GRACE,
-        WARM_RESUME_BIND_GRACE,
-        pause_unbound,
-    )
-    .await?;
+    let (bound, check, inline_bound) = {
+        let (bound, check) = bind_with_check_and_pause(
+            || hosted_binding::bind_until_accepted(&client, &config),
+            check,
+            WARM_IDLE_PAUSE_GRACE,
+            WARM_RESUME_BIND_GRACE,
+            pause_unbound,
+        )
+        .await?;
+        (bound, check, false)
+    };
     #[cfg(target_os = "linux")]
     let (config, bound, inline_bound, bind_host_key) = {
         let mut cfg = config;
@@ -342,6 +345,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             timing,
             #[cfg(target_os = "linux")]
             recorded_host_key,
+            inline_bound,
             paths,
             bound,
             daemon_config,
@@ -805,6 +809,9 @@ struct BoundServe {
     /// The host key the bind already recorded, as its public line.
     #[cfg(target_os = "linux")]
     recorded_host_key: Option<String>,
+    /// Whether this daemon bound via a signed inline vsock binding rather than
+    /// `BindWorkspace` RPC.
+    inline_bound: bool,
     paths: codewire_daemon::hosted_state::HostedStatePaths,
     bound: hosted_binding::BoundWorkspace,
     daemon_config: codewire_daemon::Config,
@@ -842,6 +849,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         timing,
         #[cfg(target_os = "linux")]
         recorded_host_key,
+        inline_bound,
         paths,
         bound,
         daemon_config,
@@ -870,6 +878,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             .map(|grant| grant.app_ports().clone())
             .unwrap_or_default(),
     );
+    let _ = &inline_bound;
     #[allow(unused_mut, unused_assignments)]
     let mut confidential = false;
     #[cfg(target_os = "linux")]
@@ -902,7 +911,10 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                 environment_id: bound.binding.environment_id(),
                 generation: bound.binding.operation_generation(),
                 daemon_credential: bound.binding.daemon_credential().clone(),
-                grant: bound.access.clone(),
+                grant: hosted_access::InitialAccessGrant::from_binding(
+                    bound.access.clone(),
+                    inline_bound,
+                ),
                 daemon_port,
                 exec_shell: exec_shell.clone(),
                 measured,

@@ -414,7 +414,7 @@ impl HostedHibernate {
                 environment_id: bound.binding.environment_id(),
                 generation: bound.binding.operation_generation(),
                 daemon_credential: bound.binding.daemon_credential().clone(),
-                grant: bound.access.clone(),
+                grant: hosted_access::InitialAccessGrant::from_binding(bound.access.clone(), false),
                 daemon_port: self.config.daemon_port,
                 exec_shell: self.config.exec_shell.clone(),
                 measured: self.config.measured,

@@ -50,6 +50,8 @@ use crate::hosted_binding::{AttemptError, BindingClient};
 
 const RECORD_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const RECORD_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const INITIAL_GRANT_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const INITIAL_GRANT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const BOUND_NOTIFY_ATTEMPTS: u32 = 3;
 const BOUND_NOTIFY_RETRY: Duration = Duration::from_millis(200);
 const VM_CONFIDENTIAL_ENV: &str = "CODEWIRE_VM_CONFIDENTIAL";
@@ -155,13 +157,35 @@ fn control_plane_error(error: AttemptError) -> ControlPlaneError {
     }
 }
 
+/// How workspace access obtains its tailnet grant.
+pub(crate) enum InitialAccessGrant {
+    /// Already carried by `BindWorkspaceResponse`.
+    Provided(Box<WorkspaceAccessGrant>),
+    /// Inline vsock binding omits `WorkspaceAccess` to keep warm claims
+    /// single-pass; fetch the authoritative grant asynchronously via
+    /// `RefreshAccess` once bound without blocking SSH readiness.
+    FetchViaRefresh,
+    /// Binding carried no tailnet access; serve SSH only.
+    None,
+}
+
+impl InitialAccessGrant {
+    pub(crate) fn from_binding(grant: Option<WorkspaceAccessGrant>, inline_bound: bool) -> Self {
+        match grant {
+            Some(grant) => Self::Provided(Box::new(grant)),
+            None if inline_bound => Self::FetchViaRefresh,
+            None => Self::None,
+        }
+    }
+}
+
 /// The accepted binding's identity, as workspace access needs it.
 pub(crate) struct BoundAccess {
     pub environment_id: Uuid,
     pub generation: u64,
     pub daemon_credential: DaemonAuthToken,
-    /// The tailnet grant; without one the daemon serves SSH only.
-    pub grant: Option<WorkspaceAccessGrant>,
+    /// The tailnet grant or how to obtain it; `InitialAccessGrant::None` serves SSH only.
+    pub grant: InitialAccessGrant,
     /// The daemon's own gRPC port, never served as an application port.
     pub daemon_port: Option<u16>,
     /// The workspace's default shell, which runs SSH exec command lines.
@@ -255,100 +279,49 @@ pub(crate) async fn serve(
     let mesh_plane: Arc<dyn MeshControlPlane> = plane.clone();
     let tailscale_plane: Arc<BindingClient> = plane.clone();
     let plane: Arc<dyn AccessControlPlane> = plane;
-    let grants = bound
-        .grant
-        .map(|grant| AccessGrants::new(plane.clone(), grant));
-    let recorded_generation = grants
-        .as_ref()
-        .map(|grants| grants.current().operation_generation());
-    let start_grant_tasks = || match &grants {
-        Some(grants) => {
-            tokio::spawn(grants.clone().keep_fresh_with_trigger(
-                codewire_daemon::tailscale::access_refresh_notify(),
-                shutdown.clone(),
-            ));
-            // Every grant restates the application ports; pushes replace
-            // them in between.
-            tokio::spawn(restate_app_ports(
-                grants.subscribe(),
-                app_ports.clone(),
-                shutdown.clone(),
-            ));
-            // The sandbox identity token files follow each grant's list
-            // (#4664), minting through the socket's cache.
-            tokio::spawn(codewire_daemon::identity_files::serve(
-                paths.identity_files.clone(),
-                grants.subscribe(),
-                bound.identity_tokens.clone(),
-                shutdown.clone(),
-            ));
-            // Managed unprivileged userspace Tailscale client (#5741).
-            tokio::spawn(codewire_daemon::tailscale::serve(
-                grants.subscribe(),
-                bound.identity_tokens.clone(),
-                Arc::new(HostedTailscaleReporter(tailscale_plane.clone())),
-                shutdown.clone(),
-            ));
-            let reserved_ports = unserved_application_ports(&platform);
-            // The environment's node in its hosted Mesh network, when the
-            // grant names one (#3350): separate keys, socket and coordinator.
-            let mesh_timing = MeshTiming::default();
-            let (current_membership, membership) = watch::channel(MeshConnectState::NotJoined);
-            tokio::spawn(daemon_mesh::run(
-                DaemonMeshConfig {
-                    environment_id: bound.environment_id,
-                    reserved_ports: reserved_ports.clone(),
-                    timing: mesh_timing,
-                    quiet: quiet.clone(),
-                },
-                grants.subscribe(),
-                mesh_plane,
-                Arc::new(MemberTailnetJoiner::new(bound.platform.clone())),
-                app_ports.subscribe(),
-                current_membership,
-                shutdown.clone(),
-            ));
-            spawn_mesh_connect_socket(
-                &paths,
-                membership,
-                mesh_timing.connect_rejoin_wait,
-                shutdown.clone(),
-            );
-            if tailnet_host_terminated_from_env() {
-                tracing::info!(
-                    "workspace tailnet is host-terminated in pod-runtime; skipping guest tailnet"
-                );
-            } else {
-                let tailnet = daemon_tailnet::run(
-                    DaemonTailnetConfig {
-                        environment_id: bound.environment_id,
-                        udp_listen_addr: SocketAddr::from((
-                            Ipv4Addr::UNSPECIFIED,
-                            WORKSPACE_TAILNET_UDP_PORT,
-                        )),
-                        inherited_udp_socket: None,
-                        reserved_ports,
-                        platform: bound.platform.clone(),
-                        quiet: quiet.clone(),
-                    },
-                    grants.clone(),
-                    plane.clone(),
-                    Arc::new(tailnet_coordinator(bound.measured, bound.platform.as_ref())),
-                    Arc::new(TailnetSsh {
-                        config: ssh_config,
-                        runners,
-                    }),
-                    app_ports.subscribe(),
-                    shutdown.clone(),
-                );
-                tokio::spawn(async move {
-                    if let Err(error) = tailnet.await {
-                        tracing::error!(error = %format!("{error:#}"), "workspace tailnet stopped");
-                    }
-                });
-            }
+    let grant_ctx = GrantTaskContext {
+        environment_id: bound.environment_id,
+        measured: bound.measured,
+        platform: bound.platform,
+        identity_tokens: bound.identity_tokens,
+        paths: paths.clone(),
+        reserved_ports: unserved_application_ports(&platform),
+        tailnet_ssh: TailnetSsh {
+            config: ssh_config,
+            runners,
+        },
+        plane: plane.clone(),
+        mesh_plane,
+        tailscale_plane,
+        app_ports,
+        quiet,
+        public_key: public_key.clone(),
+        shutdown: shutdown.clone(),
+    };
+    let initial_grant = bound.grant;
+    let start_grant_tasks = move || match initial_grant {
+        InitialAccessGrant::Provided(grant) => spawn_grant_tasks(grant_ctx, *grant),
+        InitialAccessGrant::FetchViaRefresh => {
+            tokio::spawn(async move {
+                let mut shutdown = grant_ctx.shutdown.clone();
+                if let Some(grant) = fetch_initial_grant_until_accepted(
+                    grant_ctx.plane.as_ref(),
+                    INITIAL_GRANT_INITIAL_BACKOFF,
+                    INITIAL_GRANT_MAX_BACKOFF,
+                    &mut shutdown,
+                )
+                .await
+                {
+                    tracing::info!(
+                        "fetched initial workspace tailnet access grant after inline bind"
+                    );
+                    spawn_grant_tasks(grant_ctx, grant);
+                }
+            });
         }
-        None => tracing::info!("binding carries no tailnet access; serving SSH only"),
+        InitialAccessGrant::None => {
+            tracing::info!("binding carries no tailnet access; serving SSH only");
+        }
     };
 
     let recorded = if bound.recorded_host_key.as_deref() == Some(public_key.as_str()) {
@@ -372,13 +345,6 @@ pub(crate) async fn serve(
         // refused.
         tracing::error!("workspace SSH host key refused for this Pod; access is not ready");
     }
-    record_host_key_per_generation_of(
-        grants,
-        recorded_generation,
-        plane,
-        public_key,
-        shutdown.clone(),
-    );
     if let Some(ssh) = ssh {
         ssh.await
             .context("workspace SSH listener task")?
@@ -387,6 +353,174 @@ pub(crate) async fn serve(
         let mut shutdown = shutdown;
         let _ = shutdown.wait_for(|stopped| *stopped).await;
         Ok(())
+    }
+}
+
+struct GrantTaskContext {
+    environment_id: Uuid,
+    measured: bool,
+    platform: Option<codewire_workspace_access::platform::DaemonPlatform>,
+    identity_tokens: crate::hosted_identity::SandboxTokens,
+    paths: HostedStatePaths,
+    reserved_ports: std::collections::BTreeSet<u16>,
+    tailnet_ssh: TailnetSsh,
+    plane: Arc<dyn AccessControlPlane>,
+    mesh_plane: Arc<dyn MeshControlPlane>,
+    tailscale_plane: Arc<BindingClient>,
+    app_ports: AppPortsSender,
+    quiet: codewire_workspace_access::quiet::PlatformQuiet,
+    public_key: String,
+    shutdown: watch::Receiver<bool>,
+}
+
+fn spawn_grant_tasks(ctx: GrantTaskContext, grant: WorkspaceAccessGrant) {
+    let initial_ports = grant.app_ports().clone();
+    ctx.app_ports.send_if_modified(|current| {
+        let changed = *current != initial_ports;
+        *current = initial_ports;
+        changed
+    });
+    let recorded_generation = grant.operation_generation();
+    let grants = AccessGrants::new(ctx.plane.clone(), grant);
+    tokio::spawn(grants.clone().keep_fresh_with_trigger(
+        codewire_daemon::tailscale::access_refresh_notify(),
+        ctx.shutdown.clone(),
+    ));
+    // Every grant restates the application ports; pushes replace
+    // them in between.
+    tokio::spawn(restate_app_ports(
+        grants.subscribe(),
+        ctx.app_ports.clone(),
+        ctx.shutdown.clone(),
+    ));
+    // The sandbox identity token files follow each grant's list
+    // (#4664), minting through the socket's cache.
+    tokio::spawn(codewire_daemon::identity_files::serve(
+        ctx.paths.identity_files.clone(),
+        grants.subscribe(),
+        ctx.identity_tokens.clone(),
+        ctx.shutdown.clone(),
+    ));
+    // Managed unprivileged userspace Tailscale client (#5741).
+    tokio::spawn(codewire_daemon::tailscale::serve(
+        grants.subscribe(),
+        ctx.identity_tokens,
+        Arc::new(HostedTailscaleReporter(ctx.tailscale_plane)),
+        ctx.shutdown.clone(),
+    ));
+    // The environment's node in its hosted Mesh network, when the
+    // grant names one (#3350): separate keys, socket and coordinator.
+    let mesh_timing = MeshTiming::default();
+    let (current_membership, membership) = watch::channel(MeshConnectState::NotJoined);
+    tokio::spawn(daemon_mesh::run(
+        DaemonMeshConfig {
+            environment_id: ctx.environment_id,
+            reserved_ports: ctx.reserved_ports.clone(),
+            timing: mesh_timing,
+            quiet: ctx.quiet.clone(),
+        },
+        grants.subscribe(),
+        ctx.mesh_plane,
+        Arc::new(MemberTailnetJoiner::new(ctx.platform.clone())),
+        ctx.app_ports.subscribe(),
+        current_membership,
+        ctx.shutdown.clone(),
+    ));
+    spawn_mesh_connect_socket(
+        &ctx.paths,
+        membership,
+        mesh_timing.connect_rejoin_wait,
+        ctx.shutdown.clone(),
+    );
+    if tailnet_host_terminated_from_env() {
+        tracing::info!(
+            "workspace tailnet is host-terminated in pod-runtime; skipping guest tailnet"
+        );
+    } else {
+        let tailnet = daemon_tailnet::run(
+            DaemonTailnetConfig {
+                environment_id: ctx.environment_id,
+                udp_listen_addr: SocketAddr::from((
+                    Ipv4Addr::UNSPECIFIED,
+                    WORKSPACE_TAILNET_UDP_PORT,
+                )),
+                inherited_udp_socket: None,
+                reserved_ports: ctx.reserved_ports,
+                platform: ctx.platform.clone(),
+                quiet: ctx.quiet,
+            },
+            grants.clone(),
+            ctx.plane.clone(),
+            Arc::new(tailnet_coordinator(ctx.measured, ctx.platform.as_ref())),
+            Arc::new(ctx.tailnet_ssh),
+            ctx.app_ports.subscribe(),
+            ctx.shutdown.clone(),
+        );
+        tokio::spawn(async move {
+            if let Err(error) = tailnet.await {
+                tracing::error!(error = %format!("{error:#}"), "workspace tailnet stopped");
+            }
+        });
+    }
+    record_host_key_per_generation_of(
+        Some(grants),
+        Some(recorded_generation),
+        ctx.plane,
+        ctx.public_key,
+        ctx.shutdown,
+    );
+}
+
+/// Fetches the initial `WorkspaceAccessGrant` via `RefreshAccess` after an
+/// inline vsock binding. Retries retryable control-plane errors (such as
+/// `NotFound` while deferred TX3 commits the binding row) with bounded
+/// exponential backoff, and fails closed on permanent refusal or shutdown.
+async fn fetch_initial_grant_until_accepted(
+    plane: &dyn AccessControlPlane,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<WorkspaceAccessGrant> {
+    let mut backoff = initial_backoff;
+    loop {
+        if *shutdown.borrow() {
+            return None;
+        }
+        let result = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            result = plane.refresh_access() => result,
+        };
+        match result {
+            Ok(grant) => return Some(grant),
+            Err(ControlPlaneError::Refused) => {
+                tracing::error!(
+                    "initial workspace tailnet access grant refused after inline bind; serving SSH only"
+                );
+                return None;
+            }
+            Err(ControlPlaneError::Retryable) => {
+                tracing::debug!(
+                    retry_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                    "initial workspace tailnet access grant not ready yet; retrying"
+                );
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
     }
 }
 
@@ -713,5 +847,147 @@ mod tests {
         ] {
             assert_eq!(control_plane_error(error), ControlPlaneError::Retryable);
         }
+    }
+
+    fn sample_grant(generation: i64) -> WorkspaceAccessGrant {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now();
+        let expires =
+            i64::try_from(now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + 600)
+                .unwrap();
+        WorkspaceAccessGrant::validate(
+            &codewire_daemon::access::AccessFields {
+                peer_token: "test-peer-token",
+                peer_token_expires_at: expires,
+                operation_generation: generation,
+                coordinator_url: "https://coordinator.example.test",
+                direct_udp_endpoints: &[],
+                peer_relay_endpoints: &[],
+                app_ports: &[8080],
+                mesh: None,
+                identity_files: None,
+                tailscale: None,
+            },
+            now,
+        )
+        .expect("valid sample grant")
+    }
+
+    #[test]
+    fn initial_access_grant_selects_fetch_via_refresh_only_for_inline_without_grant() {
+        let grant = sample_grant(1);
+        assert!(matches!(
+            InitialAccessGrant::from_binding(Some(grant.clone()), false),
+            InitialAccessGrant::Provided(_)
+        ));
+        assert!(matches!(
+            InitialAccessGrant::from_binding(Some(grant), true),
+            InitialAccessGrant::Provided(_)
+        ));
+        assert!(matches!(
+            InitialAccessGrant::from_binding(None, true),
+            InitialAccessGrant::FetchViaRefresh
+        ));
+        assert!(matches!(
+            InitialAccessGrant::from_binding(None, false),
+            InitialAccessGrant::None
+        ));
+    }
+
+    struct RefreshPlane {
+        answers: Mutex<Vec<Result<WorkspaceAccessGrant, ControlPlaneError>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl AccessControlPlane for RefreshPlane {
+        async fn record_host_key(&self, _public_key: &str) -> Result<(), ControlPlaneError> {
+            unreachable!("not called by initial grant fetch")
+        }
+
+        async fn refresh_access(&self) -> Result<WorkspaceAccessGrant, ControlPlaneError> {
+            *self.calls.lock().unwrap() += 1;
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                Err(ControlPlaneError::Retryable)
+            } else {
+                answers.remove(0)
+            }
+        }
+
+        async fn allocate_peer_relay(
+            &self,
+            _disco_keys: [String; 2],
+            _relay_generation: u32,
+        ) -> Result<PeerRelayAllocation, ControlPlaneError> {
+            unreachable!("not called by initial grant fetch")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_initial_grant_succeeds_immediately_and_retries_retryable_errors() {
+        let grant = sample_grant(2);
+        let calls = Arc::new(Mutex::new(0));
+        let plane = RefreshPlane {
+            answers: Mutex::new(vec![
+                Err(ControlPlaneError::Retryable),
+                Err(ControlPlaneError::Retryable),
+                Ok(grant.clone()),
+            ]),
+            calls: calls.clone(),
+        };
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let fetched = fetch_initial_grant_until_accepted(
+            &plane,
+            Duration::from_millis(25),
+            Duration::from_secs(5),
+            &mut shutdown_rx,
+        )
+        .await;
+        assert_eq!(fetched, Some(grant));
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_initial_grant_stops_fail_closed_on_refusal() {
+        let calls = Arc::new(Mutex::new(0));
+        let plane = RefreshPlane {
+            answers: Mutex::new(vec![Err(ControlPlaneError::Refused), Ok(sample_grant(1))]),
+            calls: calls.clone(),
+        };
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let fetched = fetch_initial_grant_until_accepted(
+            &plane,
+            Duration::from_millis(25),
+            Duration::from_secs(5),
+            &mut shutdown_rx,
+        )
+        .await;
+        assert_eq!(fetched, None);
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_initial_grant_cancels_cleanly_on_shutdown() {
+        let calls = Arc::new(Mutex::new(0));
+        let plane = RefreshPlane {
+            answers: Mutex::new(vec![Err(ControlPlaneError::Retryable)]),
+            calls: calls.clone(),
+        };
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            fetch_initial_grant_until_accepted(
+                &plane,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                &mut shutdown_rx,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        shutdown_tx.send_replace(true);
+        let fetched = task.await.expect("fetch task");
+        assert_eq!(fetched, None);
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 }
