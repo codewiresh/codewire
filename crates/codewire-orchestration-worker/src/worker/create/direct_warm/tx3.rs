@@ -573,10 +573,10 @@ async fn apply_deferred_metal_inline_binding_in_tx(
            ),
            host_key_ins AS (
                INSERT INTO sandbox_ssh_host_keys
-                   (environment_id, operation_generation, pod_uid, public_key_openssh)
+                   (environment_id, operation_generation, pod_uid, public_key)
                SELECT $2, $6, $1, $9
                 WHERE $9::text IS NOT NULL
-               ON CONFLICT (environment_id, operation_generation) DO NOTHING
+               ON CONFLICT (pod_uid) DO NOTHING
            )
            UPDATE sandbox_environment_backend
               SET sandbox_claim_name = $10,

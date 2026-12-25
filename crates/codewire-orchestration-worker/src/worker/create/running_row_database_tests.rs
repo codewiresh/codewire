@@ -1099,3 +1099,209 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
     .await;
     db.finish(result).await
 }
+
+async fn seed_pending_metal_inline_env(
+    db: &TestDatabase,
+    env_id: &str,
+) -> Result<ActivityAuthority> {
+    const METAL_CREATOR: &str = "metal-inline-host-key-creator";
+    const METAL_ORG: &str = "metal-inline-host-key-org";
+    const METAL_PRESET: &str = "metal-inline-host-key-preset";
+    db.user(METAL_CREATOR).await?;
+    db.organization(METAL_ORG).await?;
+    let project = to_value(codewire_project::ProjectSpec::default())?;
+    sqlx::query(
+        "INSERT INTO environment_presets(id,org_id,name,slug,project_spec) \
+         VALUES ($1,$2,'Metal inline','metal-inline',$3) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(METAL_PRESET)
+    .bind(METAL_ORG)
+    .bind(&project)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO environments \
+         (id,org_id,created_by,preset_id,type,state,desired_state,runtime_profile,project_spec) \
+         VALUES ($1,$2,$3,$4,'sandbox','pending','started',$5,$6)",
+    )
+    .bind(env_id)
+    .bind(METAL_ORG)
+    .bind(METAL_CREATOR)
+    .bind(METAL_PRESET)
+    .bind(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+    .bind(&project)
+    .execute(&db.pool)
+    .await?;
+    ActivityAuthority::claim_inline_creating(
+        &db.pool,
+        env_id,
+        &format!("inline-create-{env_id}"),
+        1,
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_plain_metal_inline_bound_tx3_records_ssh_host_key_and_prunes_released_keys()
+-> Result<()> {
+    const ENV_PLAIN: &str = "550e8400-e29b-41d4-a716-446655440101";
+    const POD_PLAIN: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb01";
+    const POD_STALE: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb99";
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    const OTHER_HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHoVDsBGpvXjHq1Mc3BJ6ANWjUtpnGxFp1yfCaeHRu3T";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let authority = seed_pending_metal_inline_env(&db, ENV_PLAIN).await?;
+
+        sqlx::query(
+            "INSERT INTO sandbox_ssh_host_keys \
+             (environment_id, operation_generation, pod_uid, public_key) \
+             VALUES ($1, 1, $2, $3)",
+        )
+        .bind(ENV_PLAIN)
+        .bind(POD_STALE)
+        .bind(OTHER_HOST_KEY)
+        .execute(&db.pool)
+        .await?;
+
+        let outcome = super::direct_warm::commit_single_pass_create_tx3(
+            &authority,
+            super::direct_warm::SinglePassCreateTx3Input {
+                target: super::direct_warm::SinglePassCreateTarget {
+                    namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                    claim_name: "cw-metal-plain".to_owned(),
+                    claim_uid: POD_PLAIN.to_owned(),
+                    pod_name: "cw-metal-plain".to_owned(),
+                    pod_uid: POD_PLAIN.to_owned(),
+                    pod_ip: "100.96.0.42".to_owned(),
+                },
+                proven_pod_uid: POD_PLAIN.to_owned(),
+                gateway_meta: None,
+                daemon_ready: true,
+                defaults_generation: Some(1),
+                daemon_msg_meta: None,
+                accepted: Some(std::time::Duration::from_millis(25)),
+                org_mutation_lease_id: None,
+                created_audit_event: None,
+                deferred_metal_binding: Some(super::direct_warm::DeferredMetalInlineBinding {
+                    operation_generation: 1,
+                    projection_selection_sha256: None,
+                    managed_credential_clients: String::new(),
+                    host_public_key_openssh: Some(HOST_KEY.to_owned()),
+                    bind_duration_ms: 1,
+                }),
+            },
+        )
+        .await?;
+        ensure!(outcome.handover.setup_completed());
+
+        let rows: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT pod_uid, operation_generation, public_key \
+               FROM sandbox_ssh_host_keys \
+              WHERE environment_id = $1 \
+              ORDER BY pod_uid",
+        )
+        .bind(ENV_PLAIN)
+        .fetch_all(&db.pool)
+        .await?;
+        ensure!(
+            rows == vec![(POD_PLAIN.to_owned(), 1, HOST_KEY.to_owned())],
+            "expected only the new inline-bound host key, got {rows:?}"
+        );
+
+        let recorded =
+            crate::workspace_binding::current_host_key_with_pod(&db.pool, ENV_PLAIN).await?;
+        ensure!(
+            recorded == Some((1, POD_PLAIN.to_owned(), HOST_KEY.to_owned())),
+            "expected current_host_key_with_pod to return the recorded inline key, got {recorded:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_credentialed_metal_inline_bound_tx1_records_ssh_host_key_and_is_idempotent()
+-> Result<()> {
+    const ENV_CRED: &str = "550e8400-e29b-41d4-a716-446655440102";
+    const POD_CRED: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb02";
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    const OTHER_HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHoVDsBGpvXjHq1Mc3BJ6ANWjUtpnGxFp1yfCaeHRu3T";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let authority = seed_pending_metal_inline_env(&db, ENV_CRED).await?;
+
+        let (_row, _clients) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_CRED,
+            "cw-metal-cred",
+            POD_CRED,
+            true,
+            Some(HOST_KEY),
+            std::time::Instant::now(),
+        )
+        .await?;
+
+        let (pod_uid, generation, public_key): (String, i64, String) = sqlx::query_as(
+            "SELECT pod_uid, operation_generation, public_key \
+               FROM sandbox_ssh_host_keys \
+              WHERE environment_id = $1",
+        )
+        .bind(ENV_CRED)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(pod_uid == POD_CRED);
+        ensure!(generation == 1);
+        ensure!(public_key == HOST_KEY);
+
+        let interception: bool = sqlx::query_scalar(
+            "SELECT interception FROM sandbox_workspace_bindings WHERE pod_uid = $1",
+        )
+        .bind(POD_CRED)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(interception);
+
+        let (_row, _clients) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_CRED,
+            "cw-metal-cred",
+            POD_CRED,
+            true,
+            Some(OTHER_HOST_KEY),
+            std::time::Instant::now(),
+        )
+        .await?;
+
+        let stored_key: String =
+            sqlx::query_scalar("SELECT public_key FROM sandbox_ssh_host_keys WHERE pod_uid = $1")
+                .bind(POD_CRED)
+                .fetch_one(&db.pool)
+                .await?;
+        ensure!(
+            stored_key == HOST_KEY,
+            "expected write-once host key to be preserved, got {stored_key}"
+        );
+
+        let recorded =
+            crate::workspace_binding::current_host_key_with_pod(&db.pool, ENV_CRED).await?;
+        ensure!(
+            recorded == Some((1, POD_CRED.to_owned(), HOST_KEY.to_owned())),
+            "expected current_host_key_with_pod to return the recorded inline key, got {recorded:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

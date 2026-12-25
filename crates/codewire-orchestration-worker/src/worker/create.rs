@@ -1581,7 +1581,35 @@ async fn run_environment_create(
                     if result.rows_affected() != 1 {
                         anyhow::bail!("sandbox backend row missing during claim bookkeeping");
                     }
+                    if created.inline_bound
+                        && let Some(host_key) = created
+                            .host_public_key_openssh
+                            .as_deref()
+                            .filter(|key| crate::workspace_binding::valid_host_key(key))
+                    {
+                        sqlx::query(
+                            "INSERT INTO sandbox_ssh_host_keys
+                                (environment_id, operation_generation, pod_uid, public_key)
+                             VALUES ($1, $2, $3, $4)
+                             ON CONFLICT (pod_uid) DO NOTHING",
+                        )
+                        .bind(env_id)
+                        .bind(authority.operation_generation())
+                        .bind(&claim_uid)
+                        .bind(host_key)
+                        .execute(&mut **guard.transaction())
+                        .await?;
+                    }
                     guard.commit().await?;
+                    if created.inline_bound
+                        && created
+                            .host_public_key_openssh
+                            .as_deref()
+                            .is_some_and(crate::workspace_binding::valid_host_key)
+                        && let Some(hub) = &ctx.host_key_notifications
+                    {
+                        hub.notify(env_id);
+                    }
                     Ok::<_, anyhow::Error>((created_claim_name, claim_uid))
                 }
                 .await;

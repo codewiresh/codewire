@@ -604,7 +604,7 @@ fn build_metal_inline_binding_spec(
 /// `metal-v2` VM in one Postgres transaction right after `POST /v1/vms` so
 /// `EgressService::Admit` sees the bound `interception` decision on attempt #1
 /// and `credential_relay_loop` prepares the relay immediately (#8109).
-async fn commit_credentialed_inline_tx1(
+pub(super) async fn commit_credentialed_inline_tx1(
     authority: &ActivityAuthority,
     env_id: &str,
     vm_id: &str,
@@ -654,12 +654,24 @@ async fn commit_credentialed_inline_tx1(
                           WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
                           THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
            ),
+           pruned_keys AS (
+               DELETE FROM sandbox_ssh_host_keys k
+                WHERE $9::text IS NOT NULL
+                  AND k.environment_id = $2
+                  AND k.pod_uid <> $1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sandbox_workspace_bindings w
+                       WHERE w.environment_id = k.environment_id
+                         AND w.pod_uid = k.pod_uid
+                         AND w.released_at IS NULL
+                  )
+           ),
            host_key_ins AS (
                INSERT INTO sandbox_ssh_host_keys
-                   (environment_id, operation_generation, pod_uid, public_key_openssh)
+                   (environment_id, operation_generation, pod_uid, public_key)
                SELECT $2, $6, $1, $9
                 WHERE $9::text IS NOT NULL
-               ON CONFLICT (environment_id, operation_generation) DO NOTHING
+               ON CONFLICT (pod_uid) DO NOTHING
            ),
            log_ins AS (
                INSERT INTO environment_logs (id, environment_id, phase, status, message, metadata)
