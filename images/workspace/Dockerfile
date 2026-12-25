@@ -186,6 +186,9 @@ RUN set -euo pipefail; \
     install -D -m 0755 "$binaries/tailscaled" /out/tailscaled; \
     rm -rf /tmp/gopath /tmp/gocache
 
+# Metal V2 sandboxes boot directly from this baked cw binary (including inline
+# vsock bind and initial WorkspaceAccess grant fetch; #8109, #8707), so changes
+# to hosted daemon startup require refreshing this image definition.
 FROM scratch AS codewire-verified-cw
 
 FROM scratch AS cw-builder-amd64
