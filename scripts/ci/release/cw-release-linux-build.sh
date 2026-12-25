@@ -33,12 +33,18 @@ esac
 [ -n "${CW_RELEASE_SOURCE_SHA:-}" ] || unset CW_RELEASE_SOURCE_SHA
 [ -n "${CW_RELEASE_TAG_OBJECT_SHA:-}" ] || unset CW_RELEASE_TAG_OBJECT_SHA
 [ -n "${CARGO_BUILD_JOBS:-}" ] || unset CARGO_BUILD_JOBS
-# Bound ThinLTO codegen units to 16 (Cargo's release default). Raising this to
-# 32 increased LLVM ThinLTO IR duplication and peak RSS enough to OOM-kill
-# codewire-cli-bin (signal 9) on the shared 20 GiB x86_64 builder (cli-release
-# run 133662 job 1046909); 16 units still saturates 8-16 Cargo jobs without
-# disabling thin LTO.
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+# Bound ThinLTO codegen units per target to match each builder's RAM budget:
+# - aarch64-unknown-linux-gnu runs alone on the 32 GiB arm64 builder (16 units).
+# - x86_64-unknown-linux-musl shares the 20 GiB x86_64 builder; 16 units with
+#   8 Cargo jobs OOM-killed codewire-cli-bin (signal 9) during ThinLTO linking
+#   (cli-release runs 136019 and 136188). 4 units (paired with 4 Cargo jobs in
+#   build-cw-linux.sh) cuts ThinLTO IR duplication and peak RSS comfortably
+#   under the 20 GiB cap without disabling thin LTO.
+case "$target" in
+  x86_64-unknown-linux-musl) default_codegen_units=4 ;;
+  aarch64-unknown-linux-gnu) default_codegen_units=16 ;;
+esac
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-$default_codegen_units}"
 
 # warm: the builder's per-target Cargo target directory, kept between main
 # builds, plus local disk sccache and Zig caches (so mtime touches below never

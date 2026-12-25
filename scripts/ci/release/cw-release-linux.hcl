@@ -48,7 +48,7 @@ variable "CODEWIRE_CARGO_BUILD_JOBS" {
 
 variable "CW_RELEASE_CARGO_BUILD_JOBS" {
   # The cw compile's own bound, per target from build-cw-linux.sh
-  # (16 on dedicated ci-arm64-builder, 8 on ams3-1-trusted-builder-large-0).
+  # (16 on dedicated ci-arm64-builder, 4 on ams3-1-trusted-builder-large-0).
   default = ""
 }
 

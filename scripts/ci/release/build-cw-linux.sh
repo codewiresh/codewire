@@ -37,11 +37,14 @@ readonly CW_RELEASE_TARGET_CACHE_DEFAULT='warm'
 # - x86_64-unknown-linux-musl builds on ams3-1-trusted-builder-large-0 (60 vCPU
 #   burst, 20 GiB RAM, max-parallelism 3), which is shared with build-windows
 #   (8 jobs) and concurrent Dev image builds (TRUSTED_BUILDKIT_CARGO_BUILD_JOBS=8).
-#   At 12 jobs with 32 ThinLTO codegen units, codewire-cli-bin OOM-killed under
-#   signal 9 (cli-release run 133662 job 1046909); 8 jobs matches the builder's
-#   established per-step bound and leaves headroom for concurrent builds.
+#   At 8 jobs with 16 ThinLTO codegen units, codewire-cli-bin still OOM-killed
+#   under signal 9 (cli-release runs 136019 and 136188) because rustc spawns up
+#   to CARGO_BUILD_JOBS concurrent LLVM ThinLTO backend threads during the final
+#   link. Bounding x86_64 to 4 jobs (paired with 4 ThinLTO codegen units in
+#   cw-release-linux-build.sh) halves peak ThinLTO RSS and keeps the compile
+#   comfortably under the 20 GiB builder cap.
 # The in-job recovery does not use these: its Cargo takes the runner's default.
-readonly CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT=8
+readonly CW_RELEASE_X86_64_CARGO_JOBS_DEFAULT=4
 readonly CW_RELEASE_ARM64_CARGO_JOBS_DEFAULT=16
 
 die() {

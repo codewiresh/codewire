@@ -128,7 +128,7 @@ grep -q 'extraheader\|AUTHORIZATION\|remote\.' "$work/bake-record" && fail "the 
 grep -q '^has_runtime=0 runtime=.*/no-runtime$' "$work/bake-record" || fail "a run without a runtime passed one"
 grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credentials outlived the builder login"
 [ -z "$(find "$work" -maxdepth 1 -name 'codewire-cw-release.*')" ] || fail "the client left its private work directory behind"
-grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=8 cw_jobs=8" "$work/bake-record" ||
+grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=8 cw_jobs=4" "$work/bake-record" ||
   fail "the bake variables are not the release's: $(cat "$work/bake-record")"
 grep -Fxq 'zig=0.15.2 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f zigbuild=0.23.0' "$work/bake-record" ||
   fail "the tool pins are not local-runtime-sources.json's"
@@ -283,8 +283,8 @@ stale="$(find . -path ./.git -prune -o ! -newer "$FAKE_COMPILED_LATER" -print | 
 [ -z "$stale" ] || { echo "stale source mtime: $stale" >&2; exit 9; }
 [ -z "$(find .git -newer "$FAKE_COMPILED_LATER" -print -quit)" ] || { echo ".git was touched" >&2; exit 9; }
 [ "$CARGO_TARGET_DIR" = "$FAKE_WARM_TARGET" ] || { echo "not the warm target" >&2; exit 9; }
-[ "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" = "16" ] || {
-  echo "unexpected CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-unset}" >&2
+[ "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}" = "${FAKE_EXPECTED_CGU:?}" ] || {
+  echo "unexpected CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-unset} (expected $FAKE_EXPECTED_CGU)" >&2
   exit 9
 }
 mkdir -p dist/cw-release
@@ -299,21 +299,29 @@ age_source() {
   touch -d '2002-01-01 00:00:00' "$inbuild/compiled-later"
 }
 run_inbuild() {
-  local script="$1" out="$2"
+  local script="$1" out="$2" target="${3:-aarch64-unknown-linux-gnu}" expected_cgu="${4:-16}"
   rm -rf "$inbuild/src/dist"
   env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work" \
     CW_RELEASE_SRC="$inbuild/src" CW_RELEASE_SCRIPTS="$inbuild/scripts" CW_RELEASE_OUT="$out" \
     CW_RELEASE_WARM_TARGET="$inbuild/target" FAKE_WARM_TARGET="$inbuild/target" \
-    FAKE_COMPILED_LATER="$inbuild/compiled-later" CW_RELEASE_TARGET=aarch64-unknown-linux-gnu \
+    FAKE_COMPILED_LATER="$inbuild/compiled-later" FAKE_EXPECTED_CGU="$expected_cgu" \
+    CW_RELEASE_TARGET="$target" \
     CW_RELEASE_VERSION=v1.2.3 CW_RELEASE_HAS_RUNTIME=0 CW_RELEASE_TARGET_CACHE=warm "$script"
 }
 age_source
-run_inbuild "$ROOT/scripts/ci/release/cw-release-linux-build.sh" "$inbuild/out" >"$work/inbuild.log" 2>&1 ||
-  { cat "$work/inbuild.log" >&2; fail "the in-build packaging failed"; }
+run_inbuild "$ROOT/scripts/ci/release/cw-release-linux-build.sh" "$inbuild/out" aarch64-unknown-linux-gnu 16 >"$work/inbuild.log" 2>&1 ||
+  { cat "$work/inbuild.log" >&2; fail "the in-build packaging failed for arm64"; }
 [ "$(cd "$inbuild/out" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')" = \
   "cw-v1.2.3-aarch64-unknown-linux-gnu cw-v1.2.3-aarch64-unknown-linux-gnu.admitted cw-v1.2.3-aarch64-unknown-linux-gnu.sha256 " ] ||
   fail "the in-build export is not the executable and its two records"
 (cd "$inbuild/out" && sha256sum -c --quiet cw-v1.2.3-aarch64-unknown-linux-gnu.sha256) || fail "the in-build SHA-256 record is wrong"
+age_source
+run_inbuild "$ROOT/scripts/ci/release/cw-release-linux-build.sh" "$inbuild/out-x86" x86_64-unknown-linux-musl 4 >"$work/inbuild-x86.log" 2>&1 ||
+  { cat "$work/inbuild-x86.log" >&2; fail "the in-build packaging failed for x86_64"; }
+[ "$(cd "$inbuild/out-x86" && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')" = \
+  "cw-v1.2.3-x86_64-unknown-linux-musl cw-v1.2.3-x86_64-unknown-linux-musl.admitted cw-v1.2.3-x86_64-unknown-linux-musl.sha256 " ] ||
+  fail "the in-build x86_64 export is not the executable and its two records"
+(cd "$inbuild/out-x86" && sha256sum -c --quiet cw-v1.2.3-x86_64-unknown-linux-musl.sha256) || fail "the in-build x86_64 SHA-256 record is wrong"
 # Mutation: without the touch, the clone's old mtimes reach cargo.
 # shellcheck disable=SC2016 # the literal line to remove
 grep -v '^find "\$src" -path "\$src/.git" -prune -o -exec touch -h {} +$' \
