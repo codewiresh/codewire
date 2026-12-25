@@ -416,7 +416,7 @@ index 15e66b308..ec0da54d8 100644
  /// Create a userfaultfd file descriptor and perform the API handshake.
  ///
  /// Prefers `/dev/userfaultfd` (no capability/sysctl requirements, just file
-@@ -646,3 +679,264 @@ pub(crate) fn page_present(addr: u64) -> Result<bool, Error> {
+@@ -646,3 +679,270 @@ pub(crate) fn page_present(addr: u64) -> Result<bool, Error> {
      }
      Ok(vec & 1 != 0)
  }
@@ -474,13 +474,17 @@ index 15e66b308..ec0da54d8 100644
 +            return Err(Error::other("SCM_RIGHTS control buffer too small"));
 +        }
 +        msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
-+        msg.msg_controllen = space;
++        msg.msg_controllen = space
++            .try_into()
++            .map_err(|_| Error::other("SCM_RIGHTS control length overflow"))?;
 +        // SAFETY: `msg_control` is properly aligned and sized for one `cmsghdr` + `c_int`.
 +        unsafe {
 +            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
 +            (*cmsg).cmsg_level = libc::SOL_SOCKET;
 +            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
++            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32)
++                .try_into()
++                .map_err(|_| Error::other("SCM_RIGHTS cmsg length overflow"))?;
 +            std::ptr::copy_nonoverlapping(
 +                (&raw const raw_fd).cast::<u8>(),
 +                libc::CMSG_DATA(cmsg),
@@ -519,7 +523,9 @@ index 15e66b308..ec0da54d8 100644
 +    msg.msg_iov = &raw mut iov;
 +    msg.msg_iovlen = 1;
 +    msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
-+    msg.msg_controllen = size_of_val(&cmsg_storage);
++    msg.msg_controllen = size_of_val(&cmsg_storage)
++        .try_into()
++        .map_err(|_| Error::other("SCM_RIGHTS control length overflow"))?;
 +
 +    // SAFETY: `sock_fd` is a valid connected Unix socket and `buf`/`cmsg_storage`
 +    // are live writable buffers for the duration of `recvmsg`.
