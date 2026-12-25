@@ -313,6 +313,30 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.live_migrate_metal_vm(vm_id, target_node).await
     }
 
+    async fn cordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        self.metal.cordon_metal_node(node_name).await
+    }
+
+    async fn uncordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        self.metal.uncordon_metal_node(node_name).await
+    }
+
+    async fn drain_metal_node(
+        &self,
+        node_name: &str,
+        max_concurrency: usize,
+    ) -> anyhow::Result<super::metal::MetalNodeDrainReport> {
+        self.metal
+            .drain_metal_node(node_name, max_concurrency)
+            .await
+    }
+
     async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<super::metal::VmTelemetrySnapshot>> {
         self.metal.list_metal_telemetry().await
     }

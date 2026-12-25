@@ -373,6 +373,18 @@ pub struct NodeCapacity {
     /// this node, used by `MetalScheduler` for org-scoped host spreading (#8536).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_vms_by_org: BTreeMap<String, u32>,
+    /// True when this worker has been cordoned for maintenance/drain (`POST /v1/node/cordon`),
+    /// refusing new non-migration VM placement (#8109 M2).
+    #[serde(default)]
+    pub cordoned: bool,
+}
+
+/// Response returned by `POST /v1/node/cordon` and `POST /v1/node/uncordon`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCordonResponse {
+    pub node_name: String,
+    pub cordoned: bool,
+    pub active_vms: u32,
 }
 
 /// HTTP Upgrade protocol token used for authenticated `MetalDriver` <->

@@ -785,6 +785,103 @@ async fn metal_driver_concurrent_multi_tenant_live_migrations_soak() {
 }
 
 #[tokio::test]
+async fn cordon_drain_migrates_all_vms_verifies_zero_remaining_and_uncordons() {
+    let authority = EpochAuthority::generate();
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let (_dir_a, url_a) =
+        spawn_named_test_worker("drain-node-0", "drain-token", Some(verifier.clone())).await;
+    let (_dir_b, url_b) =
+        spawn_named_test_worker("drain-node-1", "drain-token", Some(verifier)).await;
+
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "drain-node-0".into(),
+                    base_url: url_a,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "drain-node-1".into(),
+                    base_url: url_b,
+                },
+            ],
+            auth_token: "drain-token".into(),
+            default_golden_snapshot_id: Some("std-v1".into()),
+            org_gate: MetalV2OrgGate::parse("org-drain").expect("parse gate"),
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: Some(authority.clone()),
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        },
+        authority,
+        overlay,
+    )
+    .expect("construct MetalDriver");
+
+    // Cordon node-1 briefly so all 3 VMs land on node-0.
+    let c1 = driver.cordon_node("drain-node-1").await.expect("cordon 1");
+    assert!(c1.cordoned);
+
+    let placement = Placement::new("metal-v2");
+    for idx in 0..3 {
+        driver
+            .claim_with_details(
+                &placement,
+                &sample_claim("org-drain", &format!("env-drain-{idx}")),
+            )
+            .await
+            .expect("claim VM on node-0");
+    }
+    assert_eq!(
+        driver
+            .list_vms_on_node("drain-node-0")
+            .await
+            .expect("list node-0")
+            .len(),
+        3
+    );
+
+    // Uncordon node-1, then drain node-0 with concurrency 2.
+    let u1 = driver
+        .uncordon_node("drain-node-1")
+        .await
+        .expect("uncordon 1");
+    assert!(!u1.cordoned);
+
+    let report = driver
+        .drain_node("drain-node-0", 2)
+        .await
+        .expect("drain node-0");
+    assert!(report.cordoned);
+    assert!(report.ready_for_reboot);
+    assert_eq!(report.migrated.len(), 3);
+    assert!(report.failed.is_empty());
+    assert!(report.unmigratable_vms.is_empty());
+    assert!(report.unplaced_vms.is_empty());
+    assert_eq!(report.remaining_active_vms, 0);
+    assert_eq!(
+        driver
+            .list_vms_on_node("drain-node-1")
+            .await
+            .expect("list node-1")
+            .len(),
+        3
+    );
+
+    // Uncordon node-0 after simulated Talos reboot.
+    let u0 = driver
+        .uncordon_node("drain-node-0")
+        .await
+        .expect("uncordon 0");
+    assert!(!u0.cordoned);
+    assert_eq!(u0.active_vms, 0);
+}
+
+#[tokio::test]
 async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() {
     use codewire_metal_worker::uffd::{ChunkDescriptor, ChunkManifest, sha256_hex};
     use codewire_metal_worker::uffd_peer::FaultResolutionKind;

@@ -435,6 +435,41 @@ pub trait RuntimeLifecycle: Send + Sync {
         )
     }
 
+    /// Cordon a `metal-v2` worker node so no new VMs are placed on it (#8109 M2).
+    async fn cordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        let _ = node_name;
+        anyhow::bail!(
+            "metal-v2 node cordon requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Uncordon a `metal-v2` worker node after maintenance/reboot (#8109 M2).
+    async fn uncordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        let _ = node_name;
+        anyhow::bail!(
+            "metal-v2 node uncordon requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Cordon `node_name`, live-migrate all running non-confidential VMs off it
+    /// with bounded parallelism, and verify 0 active VMs remain (#8109 M2).
+    async fn drain_metal_node(
+        &self,
+        node_name: &str,
+        max_concurrency: usize,
+    ) -> anyhow::Result<metal::MetalNodeDrainReport> {
+        let _ = (node_name, max_concurrency);
+        anyhow::bail!(
+            "metal-v2 node drain requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
     /// Fetch host-side VM telemetry snapshots across all configured `metal-v2`
     /// worker nodes (#8552). Non-metal drivers return an empty list.
     async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<metal::VmTelemetrySnapshot>> {

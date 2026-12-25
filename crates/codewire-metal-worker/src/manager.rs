@@ -437,6 +437,8 @@ pub struct MetalVmManager {
     pub(crate) capture_clearer: Option<Arc<crate::manager_captures::CaptureClearer>>,
     /// Optional host-side `<vsock_socket>_7785` Sandbox API proxy config (#8587).
     pub(crate) sandbox_api_proxy: Option<Arc<crate::api_proxy::MetalApiProxyConfig>>,
+    /// True when this node is cordoned for maintenance/drain (#8109 M2).
+    pub(crate) cordoned: std::sync::atomic::AtomicBool,
 }
 
 impl MetalVmManager {
@@ -536,6 +538,7 @@ impl MetalVmManager {
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
             sandbox_api_proxy: None,
+            cordoned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1076,6 +1079,12 @@ impl MetalVmManager {
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmRecord, WorkerError> {
+        if self.is_cordoned() && !matches!(req.launch_mode, LaunchMode::ReceiveMigration) {
+            return Err(WorkerError::CapacityExhausted(format!(
+                "node {} is cordoned for maintenance; refusing new VM placement",
+                self.config.node_name
+            )));
+        }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let (prepared, guard) = match self
             .prepare_create_vm(req.clone(), |vm_id| ProvisioningGuard::new(self, vm_id))
@@ -1182,6 +1191,12 @@ impl MetalVmManager {
 
         let mut guard = make_guard(req.vm_id.clone());
 
+        if self.is_cordoned() && !matches!(req.launch_mode, LaunchMode::ReceiveMigration) {
+            return Err(WorkerError::CapacityExhausted(format!(
+                "node {} is cordoned for maintenance; refusing new VM placement",
+                self.config.node_name
+            )));
+        }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let warm_credit = self.reserve_capacity_with_warm_credit(
             req.resources.vcpus,
@@ -2495,6 +2510,32 @@ impl MetalVmManager {
         }
     }
 
+    /// Whether this node is currently cordoned for maintenance/drain.
+    pub fn is_cordoned(&self) -> bool {
+        self.cordoned.load(Ordering::Acquire)
+    }
+
+    /// Cordon this worker so new non-migration VM creates are rejected with
+    /// `503 CapacityExceeded` and `MetalScheduler` excludes this node.
+    pub fn cordon_node(&self) -> crate::types::NodeCordonResponse {
+        self.cordoned.store(true, Ordering::Release);
+        crate::types::NodeCordonResponse {
+            node_name: self.config.node_name.clone(),
+            cordoned: true,
+            active_vms: self.active_vms.load(Ordering::Acquire),
+        }
+    }
+
+    /// Uncordon this worker to resume normal VM placement.
+    pub fn uncordon_node(&self) -> crate::types::NodeCordonResponse {
+        self.cordoned.store(false, Ordering::Release);
+        crate::types::NodeCordonResponse {
+            node_name: self.config.node_name.clone(),
+            cordoned: false,
+            active_vms: self.active_vms.load(Ordering::Acquire),
+        }
+    }
+
     pub fn capacity(&self) -> NodeCapacity {
         self.capacity_with_inline_async_access(self.vmm.cached_inline_async_access())
     }
@@ -2553,6 +2594,7 @@ impl MetalVmManager {
             warm_pool,
             cached_oci_images,
             active_vms_by_org,
+            cordoned: self.is_cordoned(),
         }
     }
 }

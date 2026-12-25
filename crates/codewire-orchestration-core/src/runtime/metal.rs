@@ -73,6 +73,11 @@ pub use config::{
     CW_METAL_V2_ALLOWED_ORGS_ENV, CW_METAL_WORKER_ENDPOINTS_ENV, MetalDriverConfig,
     MetalWorkerEndpoint,
 };
+mod drain;
+pub use drain::{
+    DEFAULT_METAL_DRAIN_CONCURRENCY, MAX_METAL_DRAIN_CONCURRENCY, MetalDrainMigrationFailure,
+    MetalNodeDrainReport,
+};
 mod migration;
 pub use migration::LiveMigrationReceipt;
 mod resize;
@@ -1049,6 +1054,28 @@ impl RuntimeLifecycle for MetalDriver {
         target_node: &str,
     ) -> anyhow::Result<LiveMigrationReceipt> {
         self.live_migrate_vm(vm_id, target_node).await
+    }
+
+    async fn cordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        self.cordon_node(node_name).await
+    }
+
+    async fn uncordon_metal_node(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+        self.uncordon_node(node_name).await
+    }
+
+    async fn drain_metal_node(
+        &self,
+        node_name: &str,
+        max_concurrency: usize,
+    ) -> anyhow::Result<MetalNodeDrainReport> {
+        self.drain_node(node_name, max_concurrency).await
     }
 
     async fn list_metal_telemetry(&self) -> anyhow::Result<Vec<VmTelemetrySnapshot>> {

@@ -104,6 +104,8 @@ pub struct ServerState {
 fn build_control_plane_routes() -> Router<ServerState> {
     Router::new()
         .route("/v1/capacity", get(capacity))
+        .route("/v1/node/cordon", post(cordon_node))
+        .route("/v1/node/uncordon", post(uncordon_node))
         .route("/v1/telemetry", get(list_telemetry))
         .route("/v1/vms", get(list_vms).post(create_vm))
         .route("/v1/vms/{vm_id}", get(get_vm).delete(destroy_vm))
@@ -297,6 +299,22 @@ async fn capacity(
 ) -> Result<Json<NodeCapacity>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.capacity_async().await))
+}
+
+async fn cordon_node(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::types::NodeCordonResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.cordon_node()))
+}
+
+async fn uncordon_node(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::types::NodeCordonResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.uncordon_node()))
 }
 
 async fn list_telemetry(

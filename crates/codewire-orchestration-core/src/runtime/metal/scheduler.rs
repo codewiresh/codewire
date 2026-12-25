@@ -162,7 +162,7 @@ impl MetalScheduler {
                     && snapshot
                         .capacity
                         .as_ref()
-                        .is_some_and(|cap| cap.sev_snp_capable)
+                        .is_some_and(|cap| cap.sev_snp_capable && !cap.cordoned)
             })
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
@@ -276,6 +276,9 @@ impl MetalScheduler {
             let Some(cap) = snapshot.capacity.as_ref() else {
                 continue;
             };
+            if cap.cordoned {
+                continue;
+            }
             if require_sev_snp && !cap.sev_snp_capable {
                 continue;
             }
