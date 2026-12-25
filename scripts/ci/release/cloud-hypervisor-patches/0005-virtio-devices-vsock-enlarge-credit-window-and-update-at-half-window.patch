@@ -1,0 +1,31 @@
+# Vendored Cloud Hypervisor v55.0 patch: enlarge virtio-vsock stream credit
+# window to 256 KiB and trigger credit updates at half-window (For #8109).
+#
+# - Raises CONN_TX_BUF_SIZE from 64 KiB to 256 KiB (matching Linux
+#   VIRTIO_VSOCK_DEFAULT_BUF_SIZE; TxBuf still allocates lazily on backpressure).
+# - Raises CONN_CREDIT_UPDATE_THRESHOLD from 4 KiB to CONN_TX_BUF_SIZE / 2
+#   (128 KiB) so bulk guest->host streaming stays pipelined instead of stalling
+#   at zero credit every 60 KiB.
+diff --git a/virtio-devices/src/vsock/csm/mod.rs b/virtio-devices/src/vsock/csm/mod.rs
+index b915e17f9..955a599aa 100644
+--- a/virtio-devices/src/vsock/csm/mod.rs
++++ b/virtio-devices/src/vsock/csm/mod.rs
+@@ -17,12 +17,14 @@
+ pub(super) use connection::VsockConnection;
+ 
+ pub(super) mod defs {
+-    /// Vsock connection TX buffer capacity.
+-    pub(crate) const CONN_TX_BUF_SIZE: u32 = 64 * 1024;
++    /// Vsock connection TX buffer capacity (matches Linux `VIRTIO_VSOCK_DEFAULT_BUF_SIZE`;
++    /// allocated lazily on backpressure).
++    pub(crate) const CONN_TX_BUF_SIZE: u32 = 256 * 1024;
+ 
+     /// When the guest thinks we have less than this amount of free buffer space,
+-    /// we will send them a credit update packet.
+-    pub(crate) const CONN_CREDIT_UPDATE_THRESHOLD: u32 = 4 * 1024;
++    /// we will send them a credit update packet. Updating at half the window keeps
++    /// bulk streaming pipelined without stalling the guest at zero credit.
++    pub(crate) const CONN_CREDIT_UPDATE_THRESHOLD: u32 = CONN_TX_BUF_SIZE / 2;
+ 
+     /// Connection request timeout, in millis.
+     pub(crate) const CONN_REQUEST_TIMEOUT_MS: u64 = 2000;

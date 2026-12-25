@@ -1,0 +1,26 @@
+# Vendored Cloud Hypervisor v55.0 patch: backport upstream commit cf09b2c8a
+# ("virtio-devices: vsock: Allocate muxer maps lazily") (For #8109).
+#
+# Avoids pre-allocating conn_map, listener_map, and local_port_map for
+# MAX_CONNECTIONS (1023) entries on every VM startup when most sandboxes hold
+# only a handful of active vsock connections (~270 KiB VMM heap saved per VM).
+diff --git a/virtio-devices/src/vsock/unix/muxer.rs b/virtio-devices/src/vsock/unix/muxer.rs
+index 6e0bc643c..bfacf5c94 100644
+--- a/virtio-devices/src/vsock/unix/muxer.rs
++++ b/virtio-devices/src/vsock/unix/muxer.rs
+@@ -437,12 +437,12 @@ pub fn new(cid: u32, host_sock_path: String, socket_type: SocketType) -> Result<
+             host_sock_path,
+             epoll_file,
+             rxq: MuxerRxQ::new(),
+-            conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
+-            listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
++            conn_map: HashMap::new(),
++            listener_map: HashMap::new(),
+             partial_command_map: Default::default(),
+             killq: MuxerKillQ::new(),
+             local_port_last: (1u32 << 30) - 1,
+-            local_port_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
++            local_port_map: HashMap::new(),
+         };
+ 
+         muxer.add_listener(muxer.host_sock.as_raw_fd(), EpollListener::HostSock)?;

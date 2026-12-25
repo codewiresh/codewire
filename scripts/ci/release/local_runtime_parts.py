@@ -75,6 +75,8 @@ PARTS = {
             "scripts/ci/release/cloud-hypervisor-patches/0001-vmm-support-sparse-migration-and-snapshots-for-MAP_PRIVATE.patch",
             "scripts/ci/release/cloud-hypervisor-patches/0002-vmm-support-external-uffd-vm-restore-handover.patch",
             "scripts/ci/release/cloud-hypervisor-patches/0003-vmm-allow-cow-restore-with-idle-virtio-mem-and-fail-closed.patch",
+            "scripts/ci/release/cloud-hypervisor-patches/0004-virtio-devices-vsock-allocate-muxer-maps-lazily.patch",
+            "scripts/ci/release/cloud-hypervisor-patches/0005-virtio-devices-vsock-enlarge-credit-window-and-update-at-half-window.patch",
             "scripts/ci/release/runtime-container.sh",
         ),
         "pins": (

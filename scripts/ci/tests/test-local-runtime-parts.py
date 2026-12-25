@@ -1976,6 +1976,21 @@ class SourcesTest(unittest.TestCase):
         self.assertIn("HotplugMethod::VirtioMem", cow_fail_closed_patch)
         self.assertIn("overlaps_virtio_mem", cow_fail_closed_patch)
 
+        lazy_muxer_patch = (
+            patch_dir
+            / "0004-virtio-devices-vsock-allocate-muxer-maps-lazily.patch"
+        ).read_text()
+        self.assertIn("conn_map: HashMap::new()", lazy_muxer_patch)
+        self.assertIn("listener_map: HashMap::new()", lazy_muxer_patch)
+        self.assertIn("local_port_map: HashMap::new()", lazy_muxer_patch)
+
+        vsock_window_patch = (
+            patch_dir
+            / "0005-virtio-devices-vsock-enlarge-credit-window-and-update-at-half-window.patch"
+        ).read_text()
+        self.assertIn("CONN_TX_BUF_SIZE: u32 = 256 * 1024", vsock_window_patch)
+        self.assertIn("CONN_CREDIT_UPDATE_THRESHOLD: u32 = CONN_TX_BUF_SIZE / 2", vsock_window_patch)
+
     def test_sparse_migration_smoke_verifier_enforces_pagemap_and_byte_budget(self):
         smoke_path = ROOT / "scripts/ci/verify/smoke-ch-sparse-migration.py"
         smoke_text = smoke_path.read_text()
