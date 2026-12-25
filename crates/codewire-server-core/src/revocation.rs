@@ -713,8 +713,10 @@ impl Fence {
     /// registration or is seen by the re-read, which refuses.
     ///
     /// A stream into an organization's environment also has its membership
-    /// and the organization re-read here, on `pool`, the primary: a removal
-    /// or a deletion between admission and registration refuses it.
+    /// and the organization re-read here in parallel with `recheck`, on
+    /// `pool`, the primary: a removal or a deletion between admission and
+    /// registration refuses it, and one committed concurrently with the
+    /// re-read either refuses admission or reaches the registered watch.
     pub async fn admit(
         &self,
         pool: &PgPool,

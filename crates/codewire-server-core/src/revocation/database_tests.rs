@@ -953,7 +953,8 @@ async fn a_deletion_start_ends_every_members_streams_into_the_organization() {
 
 /// A removal committed between the caller's admission and the stream's
 /// registration is seen by the registration's re-read (cw-security, ruling
-/// (c)), on the pool the admission registers with.
+/// (c)), on the pool the admission registers with, and a removal committed
+/// concurrently with the parallel re-reads is never missed on either side.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn a_removal_between_admission_and_registration_refuses_the_stream() {
@@ -962,17 +963,32 @@ async fn a_removal_between_admission_and_registration_refuses_the_stream() {
     let owner = account(&pool, "race_owner").await;
     let member = account(&pool, "race_member").await;
     let shared = organization_of(&pool, &[&owner, &member]).await;
-    // The caller's own check admitted the member; the removal commits while
-    // the stream's credential is read again.
-    let refused = fence
-        .admit(
-            &pool,
-            &session(&member.user_id, &member.session_id).in_organization(&shared),
-            async {
-                remove_member(&pool, &shared, &member.user_id).await;
-                Ok(())
-            },
-        )
-        .await;
+    let admitted = session(&member.user_id, &member.session_id).in_organization(&shared);
+
+    // The caller's own check admitted the member; the removal commits before
+    // the stream registers, while the session itself stays valid.
+    remove_member(&pool, &shared, &member.user_id).await;
+    let refused = fence.admit(&pool, &admitted, async { Ok(()) }).await;
     assert_eq!(refused.err(), Some(Refused::NotMember));
+
+    // Re-invited, then removed concurrently while `recheck` and the
+    // membership re-read run in parallel after registration: either the
+    // membership re-read sees the removal and refuses admission, or the
+    // registered snapshot preceded it and the revocation log ends the watch.
+    add_member(&pool, &shared, &member.user_id, "member").await;
+    let mut cursor = LogCursor::default();
+    backstop(&fence, &pool, &mut cursor).await;
+    match fence
+        .admit(&pool, &admitted, async {
+            remove_member(&pool, &shared, &member.user_id).await;
+            Ok(())
+        })
+        .await
+    {
+        Err(refused) => assert_eq!(refused, Refused::NotMember),
+        Ok(watch) => {
+            backstop(&fence, &pool, &mut cursor).await;
+            assert_eq!(revoked_now(&watch), Some(Revocation::Membership));
+        }
+    }
 }
