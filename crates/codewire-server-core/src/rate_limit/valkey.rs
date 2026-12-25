@@ -18,7 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-use super::batch::take_for_user_batched_with_default;
+use super::batch::{
+    take_for_org_batched_with_default, take_for_user_batched_with_default,
+    take_for_user_in_org_batched_with_default,
+};
 use super::{Decision, Limit, counted};
 
 /// Primary environment variable configuring the Valkey rate-limit endpoint.
@@ -61,6 +64,19 @@ if c2 == 1 then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
 local t2 = redis.call('PTTL', KEYS[2])
 if t2 < 0 then redis.call('PEXPIRE', KEYS[2], ARGV[2]) t2 = tonumber(ARGV[2]) end
 return {c1, t1, c2, t2}"#;
+
+/// Atomic fixed-window counter script for N keys (for example, per-user and
+/// per-org burst + hourly buckets) in a single Valkey round-trip.
+const FIXED_WINDOW_MANY_LUA: &str = r#"local res = {}
+for i = 1, #KEYS do
+  local c = redis.call('INCR', KEYS[i])
+  if c == 1 then redis.call('PEXPIRE', KEYS[i], ARGV[i]) end
+  local t = redis.call('PTTL', KEYS[i])
+  if t < 0 then redis.call('PEXPIRE', KEYS[i], ARGV[i]) t = tonumber(ARGV[i]) end
+  res[#res + 1] = c
+  res[#res + 1] = t
+end
+return res"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValkeyRateLimitError {
@@ -368,6 +384,42 @@ impl PooledConn {
         let t2 = self.read_i64().await?;
         Ok(((c1, t1), (c2, t2)))
     }
+
+    async fn eval_fixed_window_many(
+        &mut self,
+        items: &[(String, i64)],
+    ) -> Result<Vec<(i64, i64)>, ValkeyRateLimitError> {
+        let numkeys = items.len().to_string();
+        let windows: Vec<String> = items.iter().map(|(_, ms)| ms.to_string()).collect();
+        let mut args: Vec<&str> = Vec::with_capacity(3 + items.len() * 2);
+        args.push("EVAL");
+        args.push(FIXED_WINDOW_MANY_LUA);
+        args.push(&numkeys);
+        for (key, _) in items {
+            args.push(key.as_str());
+        }
+        for window in &windows {
+            args.push(window.as_str());
+        }
+        self.send_command(&args).await?;
+        let header = self.read_line().await?;
+        if let Some(err) = header.strip_prefix('-') {
+            return Err(ValkeyRateLimitError::Server(err.to_owned()));
+        }
+        let expected = format!("*{}", items.len() * 2);
+        if header != expected {
+            return Err(ValkeyRateLimitError::Protocol(format!(
+                "expected {expected} array reply, got {header:?}"
+            )));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for _ in 0..items.len() {
+            let count = self.read_i64().await?;
+            let pttl_ms = self.read_i64().await?;
+            out.push((count, pttl_ms));
+        }
+        Ok(out)
+    }
 }
 
 fn decision_from_valkey(
@@ -550,6 +602,37 @@ impl ValkeyRateLimiter {
             decision_from_valkey(c2, t2, second.1, now),
         ))
     }
+
+    /// Atomically increments `items` (`(key_without_namespace, window_secs, effective_max)`)
+    /// in a single Valkey round-trip.
+    pub async fn take_many(
+        &self,
+        items: &[(String, i64, i32)],
+    ) -> Result<Vec<Decision>, ValkeyRateLimitError> {
+        let prepared: Vec<(String, i64)> = items
+            .iter()
+            .map(|(key, window_secs, _)| {
+                (
+                    format!("{KEY_NAMESPACE_PREFIX}{key}"),
+                    window_secs.saturating_mul(1_000).max(1_000),
+                )
+            })
+            .collect();
+        let results = self
+            .run_pooled(|conn| {
+                let prepared = prepared.clone();
+                Box::pin(async move { conn.eval_fixed_window_many(&prepared).await })
+            })
+            .await?;
+        let now = OffsetDateTime::now_utc();
+        Ok(results
+            .into_iter()
+            .zip(items.iter())
+            .map(|((count, pttl_ms), (_, _, effective_max))| {
+                decision_from_valkey(count, pttl_ms, *effective_max, now)
+            })
+            .collect())
+    }
 }
 
 /// Exposes Valkey hit/fallback series at zero for hot-path limits before any
@@ -664,6 +747,161 @@ pub async fn take_pair_for_user_with_valkey_fallback(
         take_for_user_batched_with_default(pool, first_limit, user_id, first_default_max),
         take_for_user_batched_with_default(pool, second_limit, user_id, second_default_max),
     )
+}
+
+/// Counts one request against both per-user and per-org buckets for `limit`
+/// atomically via Valkey when configured and healthy, falling back cleanly to
+/// concurrent Postgres counters (fail-closed) whenever Valkey is unconfigured
+/// or unavailable. Returns `(user_decision, org_decision)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn take_for_user_and_org_with_valkey_fallback(
+    valkey: Option<&ValkeyRateLimiter>,
+    pool: &PgPool,
+    limit: &Limit,
+    user_id: &str,
+    org_id: &str,
+    user_effective_max: i32,
+    org_effective_max: i32,
+    tier_default_max: i32,
+) -> Result<(Decision, Decision), sqlx::Error> {
+    if let Some(client) = valkey {
+        let items = [
+            (limit.key(user_id), limit.window_secs, user_effective_max),
+            (limit.org_key(org_id), limit.window_secs, org_effective_max),
+        ];
+        match client.take_many(&items).await {
+            Ok(decisions) if decisions.len() == 2 => {
+                record_valkey_hit(limit);
+                let user_decision = counted(limit, Ok(decisions[0]))?;
+                let org_decision = counted(limit, Ok(decisions[1]))?;
+                return Ok((user_decision, org_decision));
+            }
+            Ok(decisions) => {
+                let error = ValkeyRateLimitError::Protocol(format!(
+                    "expected 2 decisions from valkey, got {}",
+                    decisions.len()
+                ));
+                record_valkey_error(limit, &error);
+                tracing::warn!(
+                    %error,
+                    limit = limit.name,
+                    "valkey user+org rate limit reply truncated; falling back to postgres"
+                );
+            }
+            Err(error) => {
+                record_valkey_error(limit, &error);
+                tracing::warn!(
+                    %error,
+                    limit = limit.name,
+                    "valkey user+org rate limit unavailable; falling back to postgres"
+                );
+            }
+        }
+    }
+    record_valkey_fallback(limit);
+    tokio::try_join!(
+        take_for_user_in_org_batched_with_default(pool, limit, user_id, org_id, tier_default_max),
+        take_for_org_batched_with_default(pool, limit, org_id, tier_default_max),
+    )
+}
+
+/// Counts one request against two limits (`first`, `second`) for both `user_id`
+/// and `org_id` (4 buckets) atomically in a single Valkey round-trip when
+/// configured and healthy, falling back cleanly to concurrent Postgres counters
+/// (fail-closed) whenever Valkey is unconfigured or unavailable.
+///
+/// Each tuple is `(limit, user_effective_max, org_effective_max, tier_default_max)`.
+/// Returns `((first_user, second_user), (first_org, second_org))`.
+pub async fn take_pair_for_user_and_org_with_valkey_fallback(
+    valkey: Option<&ValkeyRateLimiter>,
+    pool: &PgPool,
+    first: (&Limit, i32, i32, i32),
+    second: (&Limit, i32, i32, i32),
+    user_id: &str,
+    org_id: &str,
+) -> Result<((Decision, Decision), (Decision, Decision)), sqlx::Error> {
+    let (first_limit, first_user_max, first_org_max, first_tier_default) = first;
+    let (second_limit, second_user_max, second_org_max, second_tier_default) = second;
+    if let Some(client) = valkey {
+        let items = [
+            (
+                first_limit.key(user_id),
+                first_limit.window_secs,
+                first_user_max,
+            ),
+            (
+                second_limit.key(user_id),
+                second_limit.window_secs,
+                second_user_max,
+            ),
+            (
+                first_limit.org_key(org_id),
+                first_limit.window_secs,
+                first_org_max,
+            ),
+            (
+                second_limit.org_key(org_id),
+                second_limit.window_secs,
+                second_org_max,
+            ),
+        ];
+        match client.take_many(&items).await {
+            Ok(decisions) if decisions.len() == 4 => {
+                record_valkey_hit(first_limit);
+                record_valkey_hit(second_limit);
+                let u1 = counted(first_limit, Ok(decisions[0]))?;
+                let u2 = counted(second_limit, Ok(decisions[1]))?;
+                let o1 = counted(first_limit, Ok(decisions[2]))?;
+                let o2 = counted(second_limit, Ok(decisions[3]))?;
+                return Ok(((u1, u2), (o1, o2)));
+            }
+            Ok(decisions) => {
+                let error = ValkeyRateLimitError::Protocol(format!(
+                    "expected 4 decisions from valkey, got {}",
+                    decisions.len()
+                ));
+                record_valkey_error(first_limit, &error);
+                record_valkey_error(second_limit, &error);
+                tracing::warn!(
+                    %error,
+                    first_limit = first_limit.name,
+                    second_limit = second_limit.name,
+                    "valkey paired user+org rate limit reply truncated; falling back to postgres"
+                );
+            }
+            Err(error) => {
+                record_valkey_error(first_limit, &error);
+                record_valkey_error(second_limit, &error);
+                tracing::warn!(
+                    %error,
+                    first_limit = first_limit.name,
+                    second_limit = second_limit.name,
+                    "valkey paired user+org rate limit unavailable; falling back to postgres"
+                );
+            }
+        }
+    }
+    record_valkey_fallback(first_limit);
+    record_valkey_fallback(second_limit);
+    let (u1, u2, o1, o2) = tokio::try_join!(
+        take_for_user_in_org_batched_with_default(
+            pool,
+            first_limit,
+            user_id,
+            org_id,
+            first_tier_default,
+        ),
+        take_for_user_in_org_batched_with_default(
+            pool,
+            second_limit,
+            user_id,
+            org_id,
+            second_tier_default,
+        ),
+        take_for_org_batched_with_default(pool, first_limit, org_id, first_tier_default),
+        take_for_org_batched_with_default(pool, second_limit, org_id, second_tier_default),
+    )?;
+    Ok(((u1, u2), (o1, o2)))
 }
 
 #[cfg(test)]

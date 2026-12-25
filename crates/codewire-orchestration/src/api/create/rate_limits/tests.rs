@@ -64,7 +64,7 @@ fn active_paid_plans_and_org_subscriptions_use_plan_definition_limits() {
         ("ultra", 720, 15_000, 720),
     ] {
         for status in ["active", "trialing", "past_due"] {
-            let expected = SandboxRatePolicy::Bounded(SandboxRateLimits {
+            let expected = SandboxRatePolicy::bounded_uniform(SandboxRateLimits {
                 creates_per_minute: cpm,
                 creates_per_hour: cph,
                 starts_per_minute: spm,
@@ -106,7 +106,7 @@ fn active_paid_plans_and_org_subscriptions_use_plan_definition_limits() {
 fn card_on_file_exempt_and_unlimited_rate_card_policies() {
     assert_eq!(
         classify_sandbox_rate_policy(facts("none", "none", false, true, "regular", None)),
-        SandboxRatePolicy::Bounded(SandboxRateLimits::CARD_ON_FILE)
+        SandboxRatePolicy::bounded_uniform(SandboxRateLimits::CARD_ON_FILE)
     );
     assert_eq!(
         classify_sandbox_rate_policy(facts(
@@ -117,7 +117,7 @@ fn card_on_file_exempt_and_unlimited_rate_card_policies() {
             "regular",
             Some((25, 250, 25))
         )),
-        SandboxRatePolicy::Bounded(SandboxRateLimits {
+        SandboxRatePolicy::bounded_uniform(SandboxRateLimits {
             creates_per_minute: 25,
             creates_per_hour: 250,
             starts_per_minute: 25,
@@ -132,7 +132,7 @@ fn card_on_file_exempt_and_unlimited_rate_card_policies() {
             "regular",
             Some((800, 18_000, 800))
         )),
-        SandboxRatePolicy::Bounded(SandboxRateLimits {
+        SandboxRatePolicy::bounded_uniform(SandboxRateLimits {
             creates_per_minute: 800,
             creates_per_hour: 18_000,
             starts_per_minute: 800,
@@ -252,25 +252,16 @@ async fn spawn_mock_valkey_pair_server() -> (u16, tokio::task::JoinHandle<()>) {
                                 (entry.0, (entry.2 - elapsed).max(1))
                             }
                         };
-                        let reply = if numkeys == 2 {
-                            let (c1, t1) = bump(
-                                args.get(3).cloned().unwrap_or_default(),
-                                args.get(5).and_then(|s| s.parse().ok()).unwrap_or(60_000),
-                            );
-                            let (c2, t2) = bump(
-                                args.get(4).cloned().unwrap_or_default(),
-                                args.get(6)
-                                    .and_then(|s| s.parse().ok())
-                                    .unwrap_or(3_600_000),
-                            );
-                            format!("*4\r\n:{c1}\r\n:{t1}\r\n:{c2}\r\n:{t2}\r\n")
-                        } else {
-                            let (c, t) = bump(
-                                args.get(3).cloned().unwrap_or_default(),
-                                args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60_000),
-                            );
-                            format!("*2\r\n:{c}\r\n:{t}\r\n")
-                        };
+                        let mut reply = format!("*{}\r\n", numkeys * 2);
+                        for idx in 0..numkeys {
+                            let key = args.get(3 + idx).cloned().unwrap_or_default();
+                            let window_ms = args
+                                .get(3 + numkeys + idx)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(60_000);
+                            let (c, t) = bump(key, window_ms);
+                            reply.push_str(&format!(":{c}\r\n:{t}\r\n"));
+                        }
                         let _ = w.write_all(reply.as_bytes()).await;
                     } else {
                         let _ = w.write_all(b"+OK\r\n").await;
@@ -296,7 +287,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     closed_pool.close().await;
 
     // 1. Burst (per-minute) cap trips at 3rd create when hourly is higher.
-    let burst_policy = SandboxRatePolicy::Bounded(SandboxRateLimits {
+    let burst_policy = SandboxRatePolicy::bounded_uniform(SandboxRateLimits {
         creates_per_minute: 2,
         creates_per_hour: 10,
         starts_per_minute: 2,
@@ -305,6 +296,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
         take_create_limits_with_defaults_and_valkey(
             &closed_pool,
             "valkey-burst-user",
+            "valkey-burst-org",
             burst_policy,
             Some(&valkey),
         )
@@ -314,6 +306,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     let burst_err = take_create_limits_with_defaults_and_valkey(
         &closed_pool,
         "valkey-burst-user",
+        "valkey-burst-org",
         burst_policy,
         Some(&valkey),
     )
@@ -336,7 +329,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     }
 
     // 2. Hourly cap trips when hourly < per-minute.
-    let hourly_policy = SandboxRatePolicy::Bounded(SandboxRateLimits {
+    let hourly_policy = SandboxRatePolicy::bounded_uniform(SandboxRateLimits {
         creates_per_minute: 50,
         creates_per_hour: 2,
         starts_per_minute: 10,
@@ -345,6 +338,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
         take_create_limits_with_defaults_and_valkey(
             &closed_pool,
             "valkey-hourly-user",
+            "valkey-hourly-org",
             hourly_policy,
             Some(&valkey),
         )
@@ -354,6 +348,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     let hourly_err = take_create_limits_with_defaults_and_valkey(
         &closed_pool,
         "valkey-hourly-user",
+        "valkey-hourly-org",
         hourly_policy,
         Some(&valkey),
     )
@@ -375,6 +370,65 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
         other => panic!("unexpected error: {other:?}"),
     }
 
+    // 2b. Per-org cap trips across distinct users sharing an organization.
+    let shared_org_policy = SandboxRatePolicy::Bounded {
+        user: SandboxRateLimits {
+            creates_per_minute: 10,
+            creates_per_hour: 60,
+            starts_per_minute: 10,
+        },
+        org: SandboxRateLimits {
+            creates_per_minute: 2,
+            creates_per_hour: 60,
+            starts_per_minute: 10,
+        },
+        tier_default: SandboxRateLimits::FREE,
+    };
+    take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-org-user-a",
+        "valkey-shared-org",
+        shared_org_policy,
+        Some(&valkey),
+    )
+    .await
+    .expect("first user in shared org admitted");
+    take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-org-user-b",
+        "valkey-shared-org",
+        shared_org_policy,
+        Some(&valkey),
+    )
+    .await
+    .expect("second user in shared org admitted");
+    let org_err = take_create_limits_with_defaults_and_valkey(
+        &closed_pool,
+        "valkey-org-user-c",
+        "valkey-shared-org",
+        shared_org_policy,
+        Some(&valkey),
+    )
+    .await
+    .expect_err("third user must trip per-org burst cap");
+    match org_err {
+        codewire_server_core::AppError::Coded {
+            status,
+            code,
+            detail,
+        } => {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(code, "rate_limited");
+            assert!(
+                detail.starts_with(
+                    "at most 2 organization sandbox creates a minute; try again after "
+                ),
+                "{detail}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
     // 3. Unlimited policy bypasses Valkey and Postgres completely.
     let unreachable_ep = rate_limit::ValkeyEndpoint::parse("valkey://127.0.0.1:1", None).unwrap();
     let down_valkey = rate_limit::ValkeyRateLimiter::with_options(
@@ -385,6 +439,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     take_create_limits_with_defaults_and_valkey(
         &closed_pool,
         "valkey-unlimited-user",
+        "valkey-unlimited-org",
         SandboxRatePolicy::Unlimited,
         Some(&down_valkey),
     )
@@ -395,6 +450,7 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
     let err = take_create_limits_with_defaults_and_valkey(
         &closed_pool,
         "valkey-down-user",
+        "valkey-down-org",
         SandboxRatePolicy::FREE,
         Some(&down_valkey),
     )

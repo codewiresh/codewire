@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse, UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse, UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -165,6 +165,12 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_org_rate_limit_override(self, request: SetOrgRateLimitOverrideRequest, ctx: RequestContext[SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse]) -> SetOrgRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def clear_org_rate_limit_override(self, request: ClearOrgRateLimitOverrideRequest, ctx: RequestContext[ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse]) -> ClearOrgRateLimitOverrideResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_metal_vm_telemetry(self, request: GetMetalVmTelemetryRequest, ctx: RequestContext[GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse]) -> GetMetalVmTelemetryResponse:
@@ -632,6 +638,26 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.clear_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrgRateLimitOverride": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetOrgRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrgRateLimitOverrideRequest,
+                        output=SetOrgRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_org_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/ClearOrgRateLimitOverride": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ClearOrgRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearOrgRateLimitOverrideRequest,
+                        output=ClearOrgRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.clear_org_rate_limit_override,
                 ),
                 "/codewire.admin.v1.AdminService/GetMetalVmTelemetry": Endpoint.unary(
                     method=MethodInfo(
@@ -1619,6 +1645,46 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def set_org_rate_limit_override(
+        self,
+        request: SetOrgRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrgRateLimitOverrideResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrgRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrgRateLimitOverrideRequest,
+                output=SetOrgRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def clear_org_rate_limit_override(
+        self,
+        request: ClearOrgRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearOrgRateLimitOverrideResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearOrgRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearOrgRateLimitOverrideRequest,
+                output=ClearOrgRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def get_metal_vm_telemetry(
         self,
         request: GetMetalVmTelemetryRequest,
@@ -1832,6 +1898,12 @@ class AdminServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def clear_user_rate_limit_override(self, request: ClearUserRateLimitOverrideRequest, ctx: RequestContext[ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse]) -> ClearUserRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def set_org_rate_limit_override(self, request: SetOrgRateLimitOverrideRequest, ctx: RequestContext[SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse]) -> SetOrgRateLimitOverrideResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def clear_org_rate_limit_override(self, request: ClearOrgRateLimitOverrideRequest, ctx: RequestContext[ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse]) -> ClearOrgRateLimitOverrideResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def get_metal_vm_telemetry(self, request: GetMetalVmTelemetryRequest, ctx: RequestContext[GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse]) -> GetMetalVmTelemetryResponse:
@@ -2297,6 +2369,26 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.clear_user_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrgRateLimitOverride": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetOrgRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrgRateLimitOverrideRequest,
+                        output=SetOrgRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_org_rate_limit_override,
+                ),
+                "/codewire.admin.v1.AdminService/ClearOrgRateLimitOverride": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ClearOrgRateLimitOverride",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ClearOrgRateLimitOverrideRequest,
+                        output=ClearOrgRateLimitOverrideResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.clear_org_rate_limit_override,
                 ),
                 "/codewire.admin.v1.AdminService/GetMetalVmTelemetry": EndpointSync.unary(
                     method=MethodInfo(
@@ -3235,6 +3327,44 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=ClearUserRateLimitOverrideRequest,
                 output=ClearUserRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_org_rate_limit_override(
+        self,
+        request: SetOrgRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrgRateLimitOverrideResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrgRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrgRateLimitOverrideRequest,
+                output=SetOrgRateLimitOverrideResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def clear_org_rate_limit_override(
+        self,
+        request: ClearOrgRateLimitOverrideRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ClearOrgRateLimitOverrideResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ClearOrgRateLimitOverride",
+                service_name="codewire.admin.v1.AdminService",
+                input=ClearOrgRateLimitOverrideRequest,
+                output=ClearOrgRateLimitOverrideResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

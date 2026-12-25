@@ -1132,15 +1132,17 @@ class CompleteNodeMaintenanceResponse(_message.Message):
     def __init__(self, run: _Optional[_Union[NodeMaintenanceRun, _Mapping]] = ...) -> None: ...
 
 class GetRateLimitsRequest(_message.Message):
-    __slots__ = ("user_query", "active_window_limit")
+    __slots__ = ("user_query", "active_window_limit", "org_query")
     USER_QUERY_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_WINDOW_LIMIT_FIELD_NUMBER: _ClassVar[int]
+    ORG_QUERY_FIELD_NUMBER: _ClassVar[int]
     user_query: str
     active_window_limit: int
-    def __init__(self, user_query: _Optional[str] = ..., active_window_limit: _Optional[int] = ...) -> None: ...
+    org_query: str
+    def __init__(self, user_query: _Optional[str] = ..., active_window_limit: _Optional[int] = ..., org_query: _Optional[str] = ...) -> None: ...
 
 class GlobalRateLimit(_message.Message):
-    __slots__ = ("name", "key_prefix", "window_secs", "default_max", "paid_default_max", "per_user", "override_max", "updated_by", "updated_at")
+    __slots__ = ("name", "key_prefix", "window_secs", "default_max", "paid_default_max", "per_user", "override_max", "updated_by", "updated_at", "per_org")
     NAME_FIELD_NUMBER: _ClassVar[int]
     KEY_PREFIX_FIELD_NUMBER: _ClassVar[int]
     WINDOW_SECS_FIELD_NUMBER: _ClassVar[int]
@@ -1150,6 +1152,7 @@ class GlobalRateLimit(_message.Message):
     OVERRIDE_MAX_FIELD_NUMBER: _ClassVar[int]
     UPDATED_BY_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    PER_ORG_FIELD_NUMBER: _ClassVar[int]
     name: str
     key_prefix: str
     window_secs: int
@@ -1159,7 +1162,8 @@ class GlobalRateLimit(_message.Message):
     override_max: int
     updated_by: str
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, name: _Optional[str] = ..., key_prefix: _Optional[str] = ..., window_secs: _Optional[int] = ..., default_max: _Optional[int] = ..., paid_default_max: _Optional[int] = ..., per_user: bool = ..., override_max: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    per_org: bool
+    def __init__(self, name: _Optional[str] = ..., key_prefix: _Optional[str] = ..., window_secs: _Optional[int] = ..., default_max: _Optional[int] = ..., paid_default_max: _Optional[int] = ..., per_user: bool = ..., override_max: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., per_org: bool = ...) -> None: ...
 
 class UserRateLimitOverride(_message.Message):
     __slots__ = ("user_id", "user_email", "user_name", "name", "max_requests", "updated_by", "updated_at")
@@ -1179,6 +1183,24 @@ class UserRateLimitOverride(_message.Message):
     updated_at: _timestamp_pb2.Timestamp
     def __init__(self, user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., user_name: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class OrgRateLimitOverride(_message.Message):
+    __slots__ = ("org_id", "org_name", "org_slug", "name", "max_requests", "updated_by", "updated_at")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    ORG_NAME_FIELD_NUMBER: _ClassVar[int]
+    ORG_SLUG_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAX_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_BY_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    org_name: str
+    org_slug: str
+    name: str
+    max_requests: int
+    updated_by: str
+    updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, org_id: _Optional[str] = ..., org_name: _Optional[str] = ..., org_slug: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ..., updated_by: _Optional[str] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class RateLimitUserMatch(_message.Message):
     __slots__ = ("user_id", "email", "name")
     USER_ID_FIELD_NUMBER: _ClassVar[int]
@@ -1189,8 +1211,18 @@ class RateLimitUserMatch(_message.Message):
     name: str
     def __init__(self, user_id: _Optional[str] = ..., email: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
 
+class RateLimitOrgMatch(_message.Message):
+    __slots__ = ("org_id", "name", "slug")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SLUG_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    name: str
+    slug: str
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ...) -> None: ...
+
 class ActiveRateLimitWindow(_message.Message):
-    __slots__ = ("key", "limit_name", "subject", "user_id", "user_email", "count", "effective_cap", "cap_source", "window_secs", "resets_at")
+    __slots__ = ("key", "limit_name", "subject", "user_id", "user_email", "count", "effective_cap", "cap_source", "window_secs", "resets_at", "org_id", "org_name")
     KEY_FIELD_NUMBER: _ClassVar[int]
     LIMIT_NAME_FIELD_NUMBER: _ClassVar[int]
     SUBJECT_FIELD_NUMBER: _ClassVar[int]
@@ -1201,6 +1233,8 @@ class ActiveRateLimitWindow(_message.Message):
     CAP_SOURCE_FIELD_NUMBER: _ClassVar[int]
     WINDOW_SECS_FIELD_NUMBER: _ClassVar[int]
     RESETS_AT_FIELD_NUMBER: _ClassVar[int]
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    ORG_NAME_FIELD_NUMBER: _ClassVar[int]
     key: str
     limit_name: str
     subject: str
@@ -1211,19 +1245,25 @@ class ActiveRateLimitWindow(_message.Message):
     cap_source: str
     window_secs: int
     resets_at: _timestamp_pb2.Timestamp
-    def __init__(self, key: _Optional[str] = ..., limit_name: _Optional[str] = ..., subject: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., count: _Optional[int] = ..., effective_cap: _Optional[int] = ..., cap_source: _Optional[str] = ..., window_secs: _Optional[int] = ..., resets_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    org_id: str
+    org_name: str
+    def __init__(self, key: _Optional[str] = ..., limit_name: _Optional[str] = ..., subject: _Optional[str] = ..., user_id: _Optional[str] = ..., user_email: _Optional[str] = ..., count: _Optional[int] = ..., effective_cap: _Optional[int] = ..., cap_source: _Optional[str] = ..., window_secs: _Optional[int] = ..., resets_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., org_id: _Optional[str] = ..., org_name: _Optional[str] = ...) -> None: ...
 
 class GetRateLimitsResponse(_message.Message):
-    __slots__ = ("global_limits", "user_overrides", "active_windows", "matching_users")
+    __slots__ = ("global_limits", "user_overrides", "active_windows", "matching_users", "org_overrides", "matching_orgs")
     GLOBAL_LIMITS_FIELD_NUMBER: _ClassVar[int]
     USER_OVERRIDES_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_WINDOWS_FIELD_NUMBER: _ClassVar[int]
     MATCHING_USERS_FIELD_NUMBER: _ClassVar[int]
+    ORG_OVERRIDES_FIELD_NUMBER: _ClassVar[int]
+    MATCHING_ORGS_FIELD_NUMBER: _ClassVar[int]
     global_limits: _containers.RepeatedCompositeFieldContainer[GlobalRateLimit]
     user_overrides: _containers.RepeatedCompositeFieldContainer[UserRateLimitOverride]
     active_windows: _containers.RepeatedCompositeFieldContainer[ActiveRateLimitWindow]
     matching_users: _containers.RepeatedCompositeFieldContainer[RateLimitUserMatch]
-    def __init__(self, global_limits: _Optional[_Iterable[_Union[GlobalRateLimit, _Mapping]]] = ..., user_overrides: _Optional[_Iterable[_Union[UserRateLimitOverride, _Mapping]]] = ..., active_windows: _Optional[_Iterable[_Union[ActiveRateLimitWindow, _Mapping]]] = ..., matching_users: _Optional[_Iterable[_Union[RateLimitUserMatch, _Mapping]]] = ...) -> None: ...
+    org_overrides: _containers.RepeatedCompositeFieldContainer[OrgRateLimitOverride]
+    matching_orgs: _containers.RepeatedCompositeFieldContainer[RateLimitOrgMatch]
+    def __init__(self, global_limits: _Optional[_Iterable[_Union[GlobalRateLimit, _Mapping]]] = ..., user_overrides: _Optional[_Iterable[_Union[UserRateLimitOverride, _Mapping]]] = ..., active_windows: _Optional[_Iterable[_Union[ActiveRateLimitWindow, _Mapping]]] = ..., matching_users: _Optional[_Iterable[_Union[RateLimitUserMatch, _Mapping]]] = ..., org_overrides: _Optional[_Iterable[_Union[OrgRateLimitOverride, _Mapping]]] = ..., matching_orgs: _Optional[_Iterable[_Union[RateLimitOrgMatch, _Mapping]]] = ...) -> None: ...
 
 class SetGlobalRateLimitRequest(_message.Message):
     __slots__ = ("name", "max_requests")
@@ -1286,6 +1326,40 @@ class ClearUserRateLimitOverrideResponse(_message.Message):
     name: str
     cleared: bool
     def __init__(self, user_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: bool = ...) -> None: ...
+
+class SetOrgRateLimitOverrideRequest(_message.Message):
+    __slots__ = ("org_id", "name", "max_requests")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MAX_REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    name: str
+    max_requests: int
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., max_requests: _Optional[int] = ...) -> None: ...
+
+class SetOrgRateLimitOverrideResponse(_message.Message):
+    __slots__ = ("org_override",)
+    ORG_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
+    org_override: OrgRateLimitOverride
+    def __init__(self, org_override: _Optional[_Union[OrgRateLimitOverride, _Mapping]] = ...) -> None: ...
+
+class ClearOrgRateLimitOverrideRequest(_message.Message):
+    __slots__ = ("org_id", "name")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    name: str
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
+
+class ClearOrgRateLimitOverrideResponse(_message.Message):
+    __slots__ = ("org_id", "name", "cleared")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    CLEARED_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    name: str
+    cleared: bool
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., cleared: bool = ...) -> None: ...
 
 class MigrateEnvironmentRequest(_message.Message):
     __slots__ = ("environment_id", "target_node", "sync_timeout_seconds")

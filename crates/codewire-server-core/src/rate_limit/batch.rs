@@ -22,13 +22,24 @@ use super::{Decision, DefaultTier, Limit, counted, from_unix_timestamp_millis};
 const MAX_BATCH_SIZE: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BatchScope {
+    User {
+        user_id: String,
+        org_id: Option<String>,
+    },
+    Org {
+        org_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BatchKey {
     /// Identity of the `PgPool`'s shared `PgConnectOptions` allocation so
     /// distinct test pools never coalesce across separate databases while
     /// clones of the same pool always coalesce together.
     pool_id: usize,
     limit_name: &'static str,
-    user_id: String,
+    scope: BatchScope,
 }
 
 type WaiterTx = oneshot::Sender<Result<Decision, String>>;
@@ -69,50 +80,93 @@ struct BatchConsumeRow {
 /// Atomically resolves any configured override/setting, reads
 /// `clock_timestamp()`, and increments `rate_limit.count` by `delta` (`>= 1`)
 /// in one Postgres round trip.
-async fn consume_n_for_user(
+async fn consume_n(
     connection: &mut PgConnection,
     limit: &Limit,
-    user_id: &str,
+    scope: &BatchScope,
     delta: i32,
 ) -> Result<(BatchConsumeRow, i64), sqlx::Error> {
-    let key = limit.key(user_id);
-    let override_user = limit.per_user.then_some(user_id);
     let window_ms = limit.window_secs.saturating_mul(1_000);
-    let row: BatchConsumeRow = sqlx::query_as(
-        r#"WITH params AS MATERIALIZED (
-               SELECT COALESCE(
-                          (SELECT max_requests FROM rate_limit_overrides
-                            WHERE user_id = $2 AND name = $3),
-                          (SELECT max_requests FROM rate_limit_settings
-                            WHERE name = $3)
-                      ) AS configured_max,
-                      (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint AS now_ms
-           ),
-           upserted AS (
-               INSERT INTO rate_limit (id, key, count, last_request)
-               SELECT $1, $4, $5, params.now_ms
-                 FROM params
-               ON CONFLICT (key) DO UPDATE SET
-                   count = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
-                                THEN $5
-                                ELSE rate_limit.count + $5 END,
-                   last_request = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
-                                       THEN (SELECT now_ms FROM params)
-                                       ELSE rate_limit.last_request END
-               RETURNING count, last_request
-           )
-           SELECT upserted.count, upserted.last_request, params.configured_max, params.now_ms
-             FROM upserted
-             CROSS JOIN params"#,
-    )
-    .bind(uuid::Uuid::new_v4().simple().to_string())
-    .bind(override_user)
-    .bind(limit.name)
-    .bind(&key)
-    .bind(delta)
-    .bind(window_ms)
-    .fetch_one(connection)
-    .await?;
+    let row: BatchConsumeRow = match scope {
+        BatchScope::User { user_id, org_id } => {
+            let key = limit.key(user_id);
+            let override_user = limit.per_user.then_some(user_id.as_str());
+            let override_org = org_id.as_deref().filter(|_| limit.per_org);
+            sqlx::query_as(
+                r#"WITH params AS MATERIALIZED (
+                       SELECT COALESCE(
+                                  (SELECT max_requests FROM rate_limit_overrides
+                                    WHERE user_id = $2 AND name = $3),
+                                  (SELECT max_requests FROM org_rate_limit_overrides
+                                    WHERE org_id = $7 AND name = $3),
+                                  (SELECT max_requests FROM rate_limit_settings
+                                    WHERE name = $3)
+                              ) AS configured_max,
+                              (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint AS now_ms
+                   ),
+                   upserted AS (
+                       INSERT INTO rate_limit (id, key, count, last_request)
+                       SELECT $1, $4, $5, params.now_ms
+                         FROM params
+                       ON CONFLICT (key) DO UPDATE SET
+                           count = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
+                                        THEN $5
+                                        ELSE rate_limit.count + $5 END,
+                           last_request = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
+                                               THEN (SELECT now_ms FROM params)
+                                               ELSE rate_limit.last_request END
+                       RETURNING count, last_request
+                   )
+                   SELECT upserted.count, upserted.last_request, params.configured_max, params.now_ms
+                     FROM upserted
+                     CROSS JOIN params"#,
+            )
+            .bind(uuid::Uuid::new_v4().simple().to_string())
+            .bind(override_user)
+            .bind(limit.name)
+            .bind(&key)
+            .bind(delta)
+            .bind(window_ms)
+            .bind(override_org)
+            .fetch_one(connection)
+            .await?
+        }
+        BatchScope::Org { org_id } => {
+            let key = limit.org_key(org_id);
+            let override_org = limit.per_org.then_some(org_id.as_str());
+            sqlx::query_as(
+                r#"WITH params AS MATERIALIZED (
+                       SELECT (SELECT max_requests FROM org_rate_limit_overrides
+                                WHERE org_id = $2 AND name = $3) AS configured_max,
+                              (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint AS now_ms
+                   ),
+                   upserted AS (
+                       INSERT INTO rate_limit (id, key, count, last_request)
+                       SELECT $1, $4, $5, params.now_ms
+                         FROM params
+                       ON CONFLICT (key) DO UPDATE SET
+                           count = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
+                                        THEN $5
+                                        ELSE rate_limit.count + $5 END,
+                           last_request = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
+                                               THEN (SELECT now_ms FROM params)
+                                               ELSE rate_limit.last_request END
+                       RETURNING count, last_request
+                   )
+                   SELECT upserted.count, upserted.last_request, params.configured_max, params.now_ms
+                     FROM upserted
+                     CROSS JOIN params"#,
+            )
+            .bind(uuid::Uuid::new_v4().simple().to_string())
+            .bind(override_org)
+            .bind(limit.name)
+            .bind(&key)
+            .bind(delta)
+            .bind(window_ms)
+            .fetch_one(connection)
+            .await?
+        }
+    };
     Ok((row, window_ms))
 }
 
@@ -143,7 +197,20 @@ pub(super) async fn take_one_for_user(
     user_id: &str,
     default_max: i32,
 ) -> Result<Decision, sqlx::Error> {
-    let result = consume_n_for_user(connection, limit, user_id, 1)
+    let scope = BatchScope::User {
+        user_id: user_id.to_owned(),
+        org_id: None,
+    };
+    take_one_for_scope(connection, limit, &scope, default_max).await
+}
+
+async fn take_one_for_scope(
+    connection: &mut PgConnection,
+    limit: &Limit,
+    scope: &BatchScope,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
+    let result = consume_n(connection, limit, scope, 1)
         .await
         .map(|(row, window_ms)| decision_from_row(&row, window_ms, row.count, default_max));
     counted(limit, result)
@@ -230,7 +297,12 @@ fn take_next_batch(key: &BatchKey, queue: &Arc<Mutex<KeyQueue>>) -> Option<Vec<W
     Some(guard.pending.drain(..take).collect())
 }
 
-async fn execute_follower_batch(pool: &PgPool, limit: &Limit, user_id: &str, waiters: Vec<Waiter>) {
+async fn execute_follower_batch(
+    pool: &PgPool,
+    limit: &Limit,
+    scope: &BatchScope,
+    waiters: Vec<Waiter>,
+) {
     let Ok(delta) = i32::try_from(waiters.len()) else {
         for waiter in waiters {
             // Receiver may have been dropped on client disconnect.
@@ -240,7 +312,7 @@ async fn execute_follower_batch(pool: &PgPool, limit: &Limit, user_id: &str, wai
     };
     let result = async {
         let mut conn = pool.acquire().await?;
-        consume_n_for_user(&mut conn, limit, user_id, delta).await
+        consume_n(&mut conn, limit, scope, delta).await
     }
     .await;
 
@@ -279,7 +351,7 @@ async fn drain_pending_batches(
         armed: true,
     };
     while let Some(waiters) = take_next_batch(&key, &queue) {
-        execute_follower_batch(&pool, &limit, &key.user_id, waiters).await;
+        execute_follower_batch(&pool, &limit, &key.scope, waiters).await;
     }
     guard.disarm();
 }
@@ -322,10 +394,70 @@ pub async fn take_for_user_batched_with_default(
     user_id: &str,
     default_max: i32,
 ) -> Result<Decision, sqlx::Error> {
+    take_for_scope_batched_with_default(
+        pool,
+        limit,
+        BatchScope::User {
+            user_id: user_id.to_owned(),
+            org_id: None,
+        },
+        default_max,
+    )
+    .await
+}
+
+/// Counts one request by `user_id` within `org_id` against `limit`, resolving
+/// `rate_limit_overrides` -> `org_rate_limit_overrides` -> `rate_limit_settings`
+/// -> `default_max`.
+pub async fn take_for_user_in_org_batched_with_default(
+    pool: &PgPool,
+    limit: &Limit,
+    user_id: &str,
+    org_id: &str,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
+    take_for_scope_batched_with_default(
+        pool,
+        limit,
+        BatchScope::User {
+            user_id: user_id.to_owned(),
+            org_id: Some(org_id.to_owned()),
+        },
+        default_max,
+    )
+    .await
+}
+
+/// Counts one request for organization `org_id` against `limit` under the
+/// org-scoped key (`<key_prefix>:org:<org_id>`), resolving
+/// `org_rate_limit_overrides` -> `default_max`.
+pub async fn take_for_org_batched_with_default(
+    pool: &PgPool,
+    limit: &Limit,
+    org_id: &str,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
+    take_for_scope_batched_with_default(
+        pool,
+        limit,
+        BatchScope::Org {
+            org_id: org_id.to_owned(),
+        },
+        default_max,
+    )
+    .await
+}
+
+async fn take_for_scope_batched_with_default(
+    pool: &PgPool,
+    limit: &Limit,
+    scope: BatchScope,
+    default_max: i32,
+) -> Result<Decision, sqlx::Error> {
     let key = BatchKey {
         pool_id: pool_identity(pool),
         limit_name: limit.name,
-        user_id: user_id.to_owned(),
+        scope,
     };
 
     let (queue, follower_rx) = {
@@ -370,7 +502,7 @@ pub async fn take_for_user_batched_with_default(
     };
 
     let leader_result = match pool.acquire().await {
-        Ok(mut conn) => take_one_for_user(&mut conn, limit, user_id, default_max).await,
+        Ok(mut conn) => take_one_for_scope(&mut conn, limit, &key.scope, default_max).await,
         Err(error) => counted(limit, Err(error)),
     };
 
@@ -390,9 +522,9 @@ pub async fn take_for_user_batched_with_default(
                 queue: Arc::clone(&queue),
                 armed: true,
             };
-            execute_follower_batch(&pool, &limit, &key.user_id, first_batch).await;
+            execute_follower_batch(&pool, &limit, &key.scope, first_batch).await;
             while let Some(waiters) = take_next_batch(&key, &queue) {
-                execute_follower_batch(&pool, &limit, &key.user_id, waiters).await;
+                execute_follower_batch(&pool, &limit, &key.scope, waiters).await;
             }
             drain_guard.disarm();
         });

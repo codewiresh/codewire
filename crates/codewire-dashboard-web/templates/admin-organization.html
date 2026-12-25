@@ -126,6 +126,53 @@
           </div>
         </section>
 
+        <section class="cw-section" aria-labelledby="org-rate-limits-heading" data-admin-org-rate-limits>
+          <header class="cw-section-header"><div><h2 id="org-rate-limits-heading" class="cw-section-title">Rate limit overrides</h2><p class="cw-section-description">Per-organization rate limit caps for this organization. Overrides take precedence over plan defaults; setting 0 blocks the action. Per-user limits remain enforced alongside organization limits.</p></div></header>
+          <div class="cw-admin-section">
+            {% if organization.rate_limits_unavailable %}
+            <p class="cw-alert cw-alert--error" role="alert">Rate limit overrides can't be loaded right now.</p>
+            {% else %}
+            <form class="cw-form" method="post" action="/admin/organizations/_actions/rate-limits/set" aria-label="Set a per-organization rate limit override" data-org-detail-rate-limit-form>
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <input type="hidden" name="org_id" value="{{ organization.id }}">
+              <div class="cw-form-grid">
+                <div class="cw-field">
+                  <label class="cw-label" for="org-detail-rate-limit-name">Limit</label>
+                  <select class="cw-select" id="org-detail-rate-limit-name" name="name" required>
+                    {% if organization.per_org_rate_limit_names.is_empty() %}
+                    <option value="sandbox_create">sandbox_create</option>
+                    <option value="sandbox_create_hourly">sandbox_create_hourly</option>
+                    <option value="sandbox_start">sandbox_start</option>
+                    <option value="snapshot_create">snapshot_create</option>
+                    {% else %}
+                    {% for name in organization.per_org_rate_limit_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+                    {% endif %}
+                  </select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="org-detail-rate-limit-max">Max requests</label>
+                  <input class="cw-input" id="org-detail-rate-limit-max" name="max_requests" type="number" min="0" step="1" required placeholder="e.g. 500">
+                </div>
+              </div>
+              <p class="cw-muted">Saving applies immediately to Valkey and Postgres rate limits and writes an audit entry.</p>
+              <div class="cw-form-action"><button class="cw-button" type="submit">Save rate limit override</button></div>
+            </form>
+            {% if organization.rate_limit_overrides.is_empty() %}
+            <p class="cw-muted">No custom per-organization rate limit overrides. Plan defaults apply.</p>
+            {% else %}
+            <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Limit</th><th scope="col">Override</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead><tbody>
+              {% for ov in organization.rate_limit_overrides %}<tr>
+                <td><code>{{ ov.name }}</code></td>
+                <td><span class="cw-status cw-status--quiet" data-tone="warning">{{ ov.max_requests }}</span></td>
+                <td><time datetime="{{ ov.updated_at_iso }}">{{ ov.updated_display }}</time><span class="cw-access-email">{{ ov.updated_by }}</span></td>
+                <td><form method="post" action="/admin/organizations/_actions/rate-limits/clear"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="org_id" value="{{ organization.id }}"><input type="hidden" name="name" value="{{ ov.name }}"><button class="cw-text-action cw-text-action--danger" type="submit"><span>Remove</span><span class="cw-sr-only"> {{ ov.name }} override</span></button></form></td>
+              </tr>{% endfor %}
+            </tbody></table></div>
+            {% endif %}
+            {% endif %}
+          </div>
+        </section>
+
         <section class="cw-section" aria-labelledby="credit-heading">
           <header class="cw-section-header"><div><h2 id="credit-heading" class="cw-section-title">Rate card and credit</h2><p class="cw-section-description">Regular draws running sandboxes from prepaid credit (with any organization usage discount applied) and refuses creates and starts without it. Unlimited is never charged and has no quota.</p></div></header>
           <div class="cw-admin-section">

@@ -2293,8 +2293,13 @@ pub(crate) async fn create_environment_with_withheld_core(
         }
     };
 
-    rate_limits::take_create_limits_with_defaults(pool, &user.user_id, org_admission.rate_limits)
-        .await?;
+    rate_limits::take_create_limits_with_defaults(
+        pool,
+        &user.user_id,
+        org_id,
+        org_admission.rate_limits,
+    )
+    .await?;
 
     ensure_current_platform_runtime_support(&body)?;
     validate_environment_repository_mounts(&body.project_spec.repositories)?;

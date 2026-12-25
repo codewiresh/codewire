@@ -140,29 +140,16 @@ async fn spawn_mock_valkey(options: MockOptions) -> MockValkeyServer {
                                 .get(2)
                                 .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(1);
-                            let reply = if numkeys == 2 {
-                                let k1 = args.get(3).cloned().unwrap_or_default();
-                                let k2 = args.get(4).cloned().unwrap_or_default();
-                                let w1 = args
-                                    .get(5)
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .unwrap_or(60_000);
-                                let w2 = args
-                                    .get(6)
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .unwrap_or(3_600_000);
-                                let (c1, t1) = bump_mock_counter(&counters, k1, w1);
-                                let (c2, t2) = bump_mock_counter(&counters, k2, w2);
-                                format!("*4\r\n:{c1}\r\n:{t1}\r\n:{c2}\r\n:{t2}\r\n")
-                            } else {
-                                let key = args.get(3).cloned().unwrap_or_default();
+                            let mut reply = format!("*{}\r\n", numkeys * 2);
+                            for idx in 0..numkeys {
+                                let key = args.get(3 + idx).cloned().unwrap_or_default();
                                 let window_ms = args
-                                    .get(4)
+                                    .get(3 + numkeys + idx)
                                     .and_then(|s| s.parse::<i64>().ok())
                                     .unwrap_or(60_000);
                                 let (count, pttl) = bump_mock_counter(&counters, key, window_ms);
-                                format!("*2\r\n:{count}\r\n:{pttl}\r\n")
-                            };
+                                reply.push_str(&format!(":{count}\r\n:{pttl}\r\n"));
+                            }
                             let _ = w.write_all(reply.as_bytes()).await;
                             conn_evals += 1;
                             if options.drop_after_evals == Some(conn_evals) {
@@ -378,6 +365,7 @@ async fn valkey_fallback_fails_closed_and_records_prometheus_metrics() {
         default_max: 1,
         paid_default_max: None,
         per_user: true,
+        per_org: true,
     };
 
     let hits = || {
@@ -504,6 +492,7 @@ fn expose_valkey_limits_registers_zero_hit_and_fallback_series() {
         default_max: 10,
         paid_default_max: None,
         per_user: true,
+        per_org: false,
     };
 
     expose_valkey_limits(&[&EXPOSED]);
@@ -519,4 +508,50 @@ fn expose_valkey_limits_registers_zero_hit_and_fallback_series() {
         );
         assert!(rendered.contains(&series), "{series} in {rendered}");
     }
+}
+
+#[tokio::test]
+async fn valkey_user_and_org_pair_enforces_both_buckets_in_one_round_trip() {
+    let server = spawn_mock_valkey(MockOptions::default()).await;
+    let ep = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{}", server.port), None).unwrap();
+    let client = ValkeyRateLimiter::with_options(ep, 2, Duration::from_secs(1));
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+        .unwrap();
+    closed_pool.close().await;
+
+    // Org cap is 3/min; each user has cap 10/min. Two users share the org cap.
+    for user in ["u1", "u2", "u1"] {
+        let ((u_min, u_hr), (o_min, o_hr)) = take_pair_for_user_and_org_with_valkey_fallback(
+            Some(&client),
+            &closed_pool,
+            (&SANDBOX_CREATE, 10, 3, 10),
+            (&SANDBOX_CREATE_HOURLY, 60, 60, 60),
+            user,
+            "shared-org",
+        )
+        .await
+        .unwrap();
+        assert!(u_min.allowed && u_hr.allowed && o_min.allowed && o_hr.allowed);
+    }
+    // 4th request from u2 is allowed for u2 (count 2/10) but refused for shared-org (count 4/3).
+    let ((u_min, u_hr), (o_min, o_hr)) = take_pair_for_user_and_org_with_valkey_fallback(
+        Some(&client),
+        &closed_pool,
+        (&SANDBOX_CREATE, 10, 3, 10),
+        (&SANDBOX_CREATE_HOURLY, 60, 60, 60),
+        "u2",
+        "shared-org",
+    )
+    .await
+    .unwrap();
+    assert!(u_min.allowed && u_hr.allowed && o_hr.allowed);
+    assert!(!o_min.allowed);
+    assert_eq!(o_min.count, 4);
+    assert_eq!(o_min.max, 3);
+    assert_eq!(
+        server.eval_calls.load(Ordering::Relaxed),
+        4,
+        "each 4-bucket check must use exactly one Valkey EVAL round-trip"
+    );
 }

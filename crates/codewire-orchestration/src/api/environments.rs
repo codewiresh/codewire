@@ -1266,7 +1266,8 @@ pub(crate) async fn take_user_rate_limit(
 }
 
 /// As [`take_user_rate_limit`], bypassing completely for active organizations
-/// on `rate_card = 'unlimited'`.
+/// on `rate_card = 'unlimited'`, and enforcing per-org limits alongside
+/// per-user limits for org-scoped limits (`limit.per_org`).
 pub(crate) async fn take_org_user_rate_limit(
     pool: &PgPool,
     org_id: &str,
@@ -1277,7 +1278,30 @@ pub(crate) async fn take_org_user_rate_limit(
     if is_org_unlimited_rate_card(pool, org_id).await? {
         return Ok(());
     }
-    take_user_rate_limit(pool, limit, user_id, what).await
+    if !limit.per_org {
+        return take_user_rate_limit(pool, limit, user_id, what).await;
+    }
+    let (user_decision, org_decision) = tokio::try_join!(
+        rate_limit::take_for_user_in_org_batched_with_default(
+            pool,
+            limit,
+            user_id,
+            org_id,
+            limit.default_max,
+        ),
+        rate_limit::take_for_org_batched_with_default(pool, limit, org_id, limit.default_max),
+    )
+    .map_err(|error| {
+        tracing::error!(%error, limit = limit.name, "rate limit unavailable");
+        coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rate_limit_unavailable",
+            "request limits are temporarily unavailable; try again shortly",
+        )
+    })?;
+    enforce_rate_limit_decision(user_decision, limit, user_id, what)?;
+    let org_what = format!("organization {what}");
+    enforce_rate_limit_decision(org_decision, limit, org_id, &org_what)
 }
 
 /// As [`take_user_rate_limit`], selecting the fallback default cap from `tier`
@@ -1322,27 +1346,31 @@ pub(crate) async fn take_user_rate_limit_with_default(
     enforce_rate_limit_decision(decision, limit, user_id, what)
 }
 
-/// Counts one hot-path rate-limited operation against Valkey when configured
-/// (`CODEWIRE_RATE_LIMIT_VALKEY_URL`), falling back cleanly to Postgres
-/// (fail-closed) when Valkey is unconfigured or unavailable (#8613).
-/// Callers must have already folded any `rate_limit_overrides` /
-/// `rate_limit_settings` into `effective_max`.
-pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
+/// Counts one hot-path operation against both per-user and per-org buckets
+/// for `limit` atomically in Valkey when configured, falling back to
+/// concurrent Postgres counters when Valkey is unconfigured or unavailable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn take_user_and_org_rate_limit_with_valkey_or_default(
     valkey: Option<&rate_limit::ValkeyRateLimiter>,
     pool: &PgPool,
     limit: &rate_limit::Limit,
     user_id: &str,
-    effective_max: i32,
-    default_max: i32,
+    org_id: &str,
+    user_effective_max: i32,
+    org_effective_max: i32,
+    tier_default_max: i32,
     what: &str,
+    org_what: &str,
 ) -> AppResult<()> {
-    let decision = rate_limit::take_for_user_with_valkey_fallback(
+    let (user_decision, org_decision) = rate_limit::take_for_user_and_org_with_valkey_fallback(
         valkey,
         pool,
         limit,
         user_id,
-        effective_max,
-        default_max,
+        org_id,
+        user_effective_max,
+        org_effective_max,
+        tier_default_max,
     )
     .await
     .map_err(|error| {
@@ -1353,38 +1381,47 @@ pub(crate) async fn take_user_rate_limit_with_valkey_or_default(
             "request limits are temporarily unavailable; try again shortly",
         )
     })?;
-    enforce_rate_limit_decision(decision, limit, user_id, what)
+    enforce_rate_limit_decision(user_decision, limit, user_id, what)?;
+    enforce_rate_limit_decision(org_decision, limit, org_id, org_what)
 }
 
-/// Counts one hot-path operation against two limits atomically in Valkey when
-/// configured, falling back to concurrent Postgres counters when Valkey is
-/// unconfigured or unavailable (#8613).
-pub(crate) async fn take_user_rate_limit_pair_with_valkey_or_default(
+/// Counts one hot-path operation against two limits for both per-user and
+/// per-org buckets (4 counters) atomically in Valkey when configured, falling
+/// back to concurrent Postgres counters when Valkey is unconfigured or
+/// unavailable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn take_user_and_org_rate_limit_pair_with_valkey_or_default(
     valkey: Option<&rate_limit::ValkeyRateLimiter>,
     pool: &PgPool,
-    first: (&rate_limit::Limit, i32, i32),
-    second: (&rate_limit::Limit, i32, i32),
+    first: (&rate_limit::Limit, i32, i32, i32),
+    second: (&rate_limit::Limit, i32, i32, i32),
     user_id: &str,
+    org_id: &str,
     what: &str,
+    org_what: &str,
 ) -> AppResult<()> {
-    let (first_decision, second_decision) =
-        rate_limit::take_pair_for_user_with_valkey_fallback(valkey, pool, first, second, user_id)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    %error,
-                    first_limit = first.0.name,
-                    second_limit = second.0.name,
-                    "rate limit unavailable"
-                );
-                coded(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "rate_limit_unavailable",
-                    "request limits are temporarily unavailable; try again shortly",
-                )
-            })?;
-    enforce_rate_limit_decision(first_decision, first.0, user_id, what)?;
-    enforce_rate_limit_decision(second_decision, second.0, user_id, what)
+    let ((first_user, second_user), (first_org, second_org)) =
+        rate_limit::take_pair_for_user_and_org_with_valkey_fallback(
+            valkey, pool, first, second, user_id, org_id,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                %error,
+                first_limit = first.0.name,
+                second_limit = second.0.name,
+                "rate limit unavailable"
+            );
+            coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rate_limit_unavailable",
+                "request limits are temporarily unavailable; try again shortly",
+            )
+        })?;
+    enforce_rate_limit_decision(first_user, first.0, user_id, what)?;
+    enforce_rate_limit_decision(second_user, second.0, user_id, what)?;
+    enforce_rate_limit_decision(first_org, first.0, org_id, org_what)?;
+    enforce_rate_limit_decision(second_org, second.0, org_id, org_what)
 }
 
 fn enforce_rate_limit_decision(

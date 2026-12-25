@@ -14,11 +14,13 @@ use axum::{
 use buffa::Message as _;
 use codewire_admin_proto::codewire::admin::v1::{
     ActiveRateLimitWindow, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse,
+    ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse,
     ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, GetRateLimitsResponse,
-    GlobalRateLimit, ListPlanDefinitionsResponse, PlanDefinition, RateLimitUserMatch,
-    SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetUserRateLimitOverrideRequest,
-    SetUserRateLimitOverrideResponse, UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse,
-    UserRateLimitOverride,
+    GlobalRateLimit, ListPlanDefinitionsResponse, OrgRateLimitOverride, PlanDefinition,
+    RateLimitOrgMatch, RateLimitUserMatch, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse,
+    SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse,
+    SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, UpdatePlanDefinitionRequest,
+    UpdatePlanDefinitionResponse, UserRateLimitOverride,
 };
 use serde_json::json;
 
@@ -30,6 +32,10 @@ const GLOBAL_SET: &str = "/admin/rate-limits/_actions/global/set";
 const GLOBAL_CLEAR: &str = "/admin/rate-limits/_actions/global/clear";
 const OVERRIDE_SET: &str = "/admin/rate-limits/_actions/override/set";
 const OVERRIDE_CLEAR: &str = "/admin/rate-limits/_actions/override/clear";
+const ORG_OVERRIDE_SET: &str = "/admin/rate-limits/_actions/org-override/set";
+const ORG_OVERRIDE_CLEAR: &str = "/admin/rate-limits/_actions/org-override/clear";
+const ORG_DETAIL_OVERRIDE_SET: &str = "/admin/organizations/_actions/rate-limits/set";
+const ORG_DETAIL_OVERRIDE_CLEAR: &str = "/admin/organizations/_actions/rate-limits/clear";
 const PLAN_UPDATE: &str = "/admin/rate-limits/_actions/plan/update";
 const ACCOUNTS_OVERRIDE_CLEAR: &str = "/admin/accounts/_actions/rate-limit/clear";
 
@@ -55,6 +61,8 @@ struct Calls {
     global_clears: Arc<Mutex<Vec<ClearGlobalRateLimitRequest>>>,
     override_sets: Arc<Mutex<Vec<SetUserRateLimitOverrideRequest>>>,
     override_clears: Arc<Mutex<Vec<ClearUserRateLimitOverrideRequest>>>,
+    org_override_sets: Arc<Mutex<Vec<SetOrgRateLimitOverrideRequest>>>,
+    org_override_clears: Arc<Mutex<Vec<ClearOrgRateLimitOverrideRequest>>>,
     plan_updates: Arc<Mutex<Vec<UpdatePlanDefinitionRequest>>>,
 }
 
@@ -167,6 +175,7 @@ fn sample_rate_limits() -> GetRateLimitsResponse {
                 default_max: 10,
                 paid_default_max: Some(120),
                 per_user: true,
+                per_org: true,
                 override_max: None,
                 ..Default::default()
             },
@@ -176,6 +185,7 @@ fn sample_rate_limits() -> GetRateLimitsResponse {
                 window_secs: 60,
                 default_max: 10,
                 per_user: true,
+                per_org: true,
                 override_max: Some(25),
                 updated_by: Some("admin-1".into()),
                 updated_at: Some(updated.clone()).into(),
@@ -189,26 +199,57 @@ fn sample_rate_limits() -> GetRateLimitsResponse {
             name: "sandbox_create".into(),
             max_requests: 250,
             updated_by: "admin-1".into(),
+            updated_at: Some(updated.clone()).into(),
+            ..Default::default()
+        }],
+        org_overrides: vec![OrgRateLimitOverride {
+            org_id: "org-acme".into(),
+            org_name: "Acme Lab".into(),
+            org_slug: "acme-lab".into(),
+            name: "sandbox_create".into(),
+            max_requests: 500,
+            updated_by: "admin-1".into(),
             updated_at: Some(updated).into(),
             ..Default::default()
         }],
-        active_windows: vec![ActiveRateLimitWindow {
-            key: "env_create:user-alice".into(),
-            limit_name: "sandbox_create".into(),
-            subject: "user-alice".into(),
-            user_id: Some("user-alice".into()),
-            user_email: Some("alice@example.test".into()),
-            count: 250,
-            effective_cap: Some(250),
-            cap_source: "user_override".into(),
-            window_secs: 60,
-            resets_at: Some(resets).into(),
-            ..Default::default()
-        }],
+        active_windows: vec![
+            ActiveRateLimitWindow {
+                key: "env_create:user-alice".into(),
+                limit_name: "sandbox_create".into(),
+                subject: "user-alice".into(),
+                user_id: Some("user-alice".into()),
+                user_email: Some("alice@example.test".into()),
+                count: 250,
+                effective_cap: Some(250),
+                cap_source: "user_override".into(),
+                window_secs: 60,
+                resets_at: Some(resets.clone()).into(),
+                ..Default::default()
+            },
+            ActiveRateLimitWindow {
+                key: "env_create:org:org-acme".into(),
+                limit_name: "sandbox_create".into(),
+                subject: "org:org-acme".into(),
+                org_id: Some("org-acme".into()),
+                org_name: Some("Acme Lab".into()),
+                count: 420,
+                effective_cap: Some(500),
+                cap_source: "org_override".into(),
+                window_secs: 60,
+                resets_at: Some(resets).into(),
+                ..Default::default()
+            },
+        ],
         matching_users: vec![RateLimitUserMatch {
             user_id: "user-alice".into(),
             email: "alice@example.test".into(),
             name: "Alice Ops".into(),
+            ..Default::default()
+        }],
+        matching_orgs: vec![RateLimitOrgMatch {
+            org_id: "org-acme".into(),
+            name: "Acme Lab".into(),
+            slug: "acme-lab".into(),
             ..Default::default()
         }],
         ..Default::default()
@@ -303,6 +344,26 @@ async fn start(scenario: Scenario) -> (TestServer, TestServer, Calls) {
                         return proto(
                             ClearUserRateLimitOverrideResponse {
                                 user_id: "user-alice".into(),
+                                name: "sandbox_create".into(),
+                                cleared: true,
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        );
+                    }
+                    if path.ends_with("/SetOrgRateLimitOverride") {
+                        recorded.org_override_sets.lock().unwrap().push(
+                            SetOrgRateLimitOverrideRequest::decode_from_slice(&body).unwrap(),
+                        );
+                        return proto(SetOrgRateLimitOverrideResponse::default().encode_to_vec());
+                    }
+                    if path.ends_with("/ClearOrgRateLimitOverride") {
+                        recorded.org_override_clears.lock().unwrap().push(
+                            ClearOrgRateLimitOverrideRequest::decode_from_slice(&body).unwrap(),
+                        );
+                        return proto(
+                            ClearOrgRateLimitOverrideResponse {
+                                org_id: "org-acme".into(),
                                 name: "sandbox_create".into(),
                                 cleared: true,
                                 ..Default::default()
@@ -730,4 +791,126 @@ async fn admin_rate_limits_mutations_forward_requests_and_accounts_shows_overrid
     )
     .await;
     assert_eq!(stale.location, "/admin/rate-limits/?error=plan-stale");
+}
+
+#[tokio::test]
+async fn per_org_rate_limit_override_actions_on_rate_limits_and_org_detail_pages() {
+    let (dashboard, _up, calls) = start(ADMIN).await;
+
+    let page = get(&dashboard, "/admin/rate-limits/").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Per-organization overrides"));
+    assert!(page.body.contains("data-org-override-form"));
+    assert!(page.body.contains("Acme Lab"));
+    assert!(
+        page.body
+            .contains("href=\"/admin/organizations/org-acme/\"")
+    );
+    assert!(page.body.contains("Org override"));
+
+    // 1. Set & clear from /admin/rate-limits/
+    let saved = post_form(
+        &dashboard,
+        ORG_OVERRIDE_SET,
+        &[
+            ("_csrf", CSRF),
+            ("org_id", "org-acme"),
+            ("name", "sandbox_create"),
+            ("max_requests", "500"),
+            ("org_q", "acme"),
+        ],
+        Some(ORIGIN),
+        Some(CSRF),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        saved.location,
+        "/admin/rate-limits/?message=org-override-saved&limit=sandbox_create&org_q=acme"
+    );
+    {
+        let sets = calls.org_override_sets.lock().unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].org_id, "org-acme");
+        assert_eq!(sets[0].name, "sandbox_create");
+        assert_eq!(sets[0].max_requests, 500);
+    }
+
+    let cleared = post_form(
+        &dashboard,
+        ORG_OVERRIDE_CLEAR,
+        &[
+            ("_csrf", CSRF),
+            ("org_id", "org-acme"),
+            ("name", "sandbox_create"),
+            ("org_q", "acme"),
+        ],
+        Some(ORIGIN),
+        Some(CSRF),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        cleared.location,
+        "/admin/rate-limits/?message=org-override-cleared&limit=sandbox_create&org_q=acme"
+    );
+
+    // 2. Set & clear from /admin/organizations/{org_id}/
+    let detail_saved = post_form(
+        &dashboard,
+        ORG_DETAIL_OVERRIDE_SET,
+        &[
+            ("_csrf", CSRF),
+            ("org_id", "org-acme"),
+            ("name", "sandbox_create_hourly"),
+            ("max_requests", "2500"),
+        ],
+        Some(ORIGIN),
+        Some(CSRF),
+    )
+    .await;
+    assert_eq!(detail_saved.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        detail_saved.location,
+        "/admin/organizations/org-acme/?message=rate-limit-saved"
+    );
+
+    let detail_bad = post_form(
+        &dashboard,
+        ORG_DETAIL_OVERRIDE_SET,
+        &[
+            ("_csrf", CSRF),
+            ("org_id", "org-acme"),
+            ("name", "sandbox_create_hourly"),
+            ("max_requests", "-5"),
+        ],
+        Some(ORIGIN),
+        Some(CSRF),
+    )
+    .await;
+    assert_eq!(detail_bad.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        detail_bad.location,
+        "/admin/organizations/org-acme/?error=rate-limit-invalid-count"
+    );
+
+    let detail_cleared = post_form(
+        &dashboard,
+        ORG_DETAIL_OVERRIDE_CLEAR,
+        &[
+            ("_csrf", CSRF),
+            ("org_id", "org-acme"),
+            ("name", "sandbox_create_hourly"),
+        ],
+        Some(ORIGIN),
+        Some(CSRF),
+    )
+    .await;
+    assert_eq!(detail_cleared.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        detail_cleared.location,
+        "/admin/organizations/org-acme/?message=rate-limit-cleared"
+    );
+    assert_eq!(calls.count("SetOrgRateLimitOverride"), 2);
+    assert_eq!(calls.count("ClearOrgRateLimitOverride"), 2);
 }

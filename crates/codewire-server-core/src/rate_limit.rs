@@ -15,14 +15,20 @@ use time::{OffsetDateTime, UtcOffset};
 mod batch;
 pub mod valkey;
 pub use batch::{
-    take_for_user_batched, take_for_user_batched_for_tier, take_for_user_batched_with_default,
+    take_for_org_batched_with_default, take_for_user_batched, take_for_user_batched_for_tier,
+    take_for_user_batched_with_default, take_for_user_in_org_batched_with_default,
 };
 pub use valkey::{
     VALKEY_RATE_LIMIT_PASSWORD_ENV, VALKEY_RATE_LIMIT_URL_ALIAS_ENV, VALKEY_RATE_LIMIT_URL_ENV,
     ValkeyEndpoint, ValkeyRateLimitError, ValkeyRateLimiter, expose_valkey_limits,
-    global_valkey_rate_limiter, take_for_user_with_valkey_fallback,
+    global_valkey_rate_limiter, take_for_user_and_org_with_valkey_fallback,
+    take_for_user_with_valkey_fallback, take_pair_for_user_and_org_with_valkey_fallback,
     take_pair_for_user_with_valkey_fallback,
 };
+
+/// Subject prefix inside `rate_limit.key` (`<key_prefix>:org:<org_id>`) that
+/// separates per-organization counters from per-user counters.
+pub const ORG_SUBJECT_PREFIX: &str = "org:";
 
 /// Organization billing tier that selects a tier-aware limit's fallback code
 /// default when neither `rate_limit_overrides` nor `rate_limit_settings`
@@ -54,12 +60,20 @@ pub struct Limit {
     pub paid_default_max: Option<i32>,
     /// Counted per user, so a per-user override applies.
     pub per_user: bool,
+    /// Counted per organization, so a per-organization override applies.
+    pub per_org: bool,
 }
 
 impl Limit {
     /// The `rate_limit` key for `subject`, such as a user id.
     pub fn key(&self, subject: &str) -> String {
         format!("{}:{subject}", self.key_prefix)
+    }
+
+    /// The `rate_limit` key for organization `org_id`, namespaced under
+    /// [`ORG_SUBJECT_PREFIX`] so it never collides with per-user keys.
+    pub fn org_key(&self, org_id: &str) -> String {
+        format!("{}:{ORG_SUBJECT_PREFIX}{org_id}", self.key_prefix)
     }
 
     /// The code default for `tier` when neither `rate_limit_overrides` nor
@@ -81,6 +95,7 @@ pub const SANDBOX_CREATE: Limit = Limit {
     default_max: 10,
     paid_default_max: Some(120),
     per_user: true,
+    per_org: true,
 };
 
 /// Sandbox creates per user in an hour (#3297 item 17, #7338): 60/hr for
@@ -93,6 +108,7 @@ pub const SANDBOX_CREATE_HOURLY: Limit = Limit {
     default_max: 60,
     paid_default_max: Some(1_000),
     per_user: true,
+    per_org: true,
 };
 
 /// Sandbox starts per user, as before named limits.
@@ -103,6 +119,7 @@ pub const SANDBOX_START: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: true,
+    per_org: true,
 };
 
 /// Snapshot creates per user, as before named limits.
@@ -113,6 +130,7 @@ pub const SNAPSHOT_CREATE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: true,
+    per_org: true,
 };
 
 /// In-place checkpoint restores per user (#6819). Not in [`LIMITS`], so no
@@ -124,6 +142,7 @@ pub const ENVIRONMENT_RESTORE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// Account deletions one admin may ask for in an hour (#4541). Not in
@@ -136,6 +155,7 @@ pub const ADMIN_ACCOUNT_DELETE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// Organization deletions one admin may ask for in an hour (#4541). Not in
@@ -148,6 +168,7 @@ pub const ADMIN_ORGANIZATION_DELETE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// User tokens one user may exchange in an hour (#5688). `cw auth token` is
@@ -160,6 +181,7 @@ pub const USER_TOKEN_ISSUE: Limit = Limit {
     default_max: 30,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// Card setups one organization may start in an hour (#4750). Adding a card
@@ -172,6 +194,7 @@ pub const CARD_SETUP_ORGANIZATION: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Card setups one user may start in a day, across all their organizations
@@ -184,6 +207,7 @@ pub const CARD_SETUP_USER: Limit = Limit {
     default_max: 20,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// Card setups started from one client address in an hour (#4901): an IPv4
@@ -201,6 +225,7 @@ pub const CARD_SETUP_ADDRESS: Limit = Limit {
     default_max: 60,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Email and provider sign-ups across the whole site (#3297), counted after
@@ -212,6 +237,7 @@ pub const SIGNUP: Limit = Limit {
     default_max: 100,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Email and provider sign-ups from one client address (#3297): an IPv4
@@ -227,6 +253,7 @@ pub const SIGNUP_ADDRESS: Limit = Limit {
     default_max: 30,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Organizations one user creates in a day (#3297 item 17). Each new
@@ -239,6 +266,7 @@ pub const ORG_CREATE: Limit = Limit {
     default_max: 5,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 /// Password-reset email to one address (#3297 item 11): the reset link, or,
@@ -252,6 +280,7 @@ pub const MAIL_PASSWORD_RESET: Limit = Limit {
     default_max: 3,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Verification email to one address (#3297 item 11): sent at sign-up, again
@@ -264,6 +293,7 @@ pub const MAIL_VERIFICATION: Limit = Limit {
     default_max: 3,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Public invitation-link lookups per client address (#3840): a token is
@@ -276,6 +306,7 @@ pub const INVITATION_LOOKUP: Limit = Limit {
     default_max: 30,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// The operator's sign-up notices (#5358), counted site-wide under one
@@ -288,6 +319,7 @@ pub const OPERATOR_NOTICE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// The operator's feedback emails (#5466), counted like
@@ -300,6 +332,7 @@ pub const OPERATOR_FEEDBACK_NOTICE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Billing's credit purchase notices to the operator (#5358), counted like
@@ -311,6 +344,7 @@ pub const OPERATOR_PURCHASE_NOTICE: Limit = Limit {
     default_max: 10,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Audit rows written for one API key's permission refusals on one method
@@ -324,6 +358,7 @@ pub const API_KEY_REFUSED_AUDIT: Limit = Limit {
     default_max: 1,
     paid_default_max: None,
     per_user: false,
+    per_org: false,
 };
 
 /// Every named limit, in the order an admin sees them.
@@ -338,6 +373,7 @@ pub const AUDIT_GROUPED_READ: Limit = Limit {
     default_max: 30,
     paid_default_max: None,
     per_user: true,
+    per_org: false,
 };
 
 pub const LIMITS: &[Limit] = &[
@@ -726,6 +762,7 @@ mod tests {
             default_max: 1,
             paid_default_max: None,
             per_user: false,
+            per_org: false,
         };
         let refusals = || {
             crate::metrics::rate_limit_refusals()

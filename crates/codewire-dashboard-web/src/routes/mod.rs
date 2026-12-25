@@ -365,6 +365,14 @@ fn admin_routes() -> Router<AppState> {
             post(admin::organization_suspension::unsuspend_organization),
         )
         .route(
+            "/admin/organizations/_actions/rate-limits/set",
+            post(admin::rate_limits::set_org_override_from_organization),
+        )
+        .route(
+            "/admin/organizations/_actions/rate-limits/clear",
+            post(admin::rate_limits::clear_org_override_from_organization),
+        )
+        .route(
             "/admin/organizations/{organization_id}",
             get(slash_redirect),
         )
@@ -422,6 +430,14 @@ fn admin_routes() -> Router<AppState> {
         .route(
             "/admin/rate-limits/_actions/override/clear",
             post(admin::rate_limits::clear_user_override),
+        )
+        .route(
+            "/admin/rate-limits/_actions/org-override/set",
+            post(admin::rate_limits::set_org_override),
+        )
+        .route(
+            "/admin/rate-limits/_actions/org-override/clear",
+            post(admin::rate_limits::clear_org_override),
         )
         .route(
             "/admin/rate-limits/_actions/plan/update",

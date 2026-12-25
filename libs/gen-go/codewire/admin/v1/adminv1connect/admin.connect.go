@@ -164,6 +164,12 @@ const (
 	// AdminServiceClearUserRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
 	// ClearUserRateLimitOverride RPC.
 	AdminServiceClearUserRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/ClearUserRateLimitOverride"
+	// AdminServiceSetOrgRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
+	// SetOrgRateLimitOverride RPC.
+	AdminServiceSetOrgRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/SetOrgRateLimitOverride"
+	// AdminServiceClearOrgRateLimitOverrideProcedure is the fully-qualified name of the AdminService's
+	// ClearOrgRateLimitOverride RPC.
+	AdminServiceClearOrgRateLimitOverrideProcedure = "/codewire.admin.v1.AdminService/ClearOrgRateLimitOverride"
 	// AdminServiceGetMetalVmTelemetryProcedure is the fully-qualified name of the AdminService's
 	// GetMetalVmTelemetry RPC.
 	AdminServiceGetMetalVmTelemetryProcedure = "/codewire.admin.v1.AdminService/GetMetalVmTelemetry"
@@ -366,6 +372,14 @@ type AdminServiceClient interface {
 	// ClearUserRateLimitOverride removes one user's per-user
 	// rate_limit_overrides row and writes an audit entry if a row was removed.
 	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
+	// SetOrgRateLimitOverride sets or replaces one organization's per-org
+	// org_rate_limit_overrides row for an org-scoped limit in rate_limit::LIMITS
+	// and writes an audit entry.
+	SetOrgRateLimitOverride(context.Context, *connect.Request[v1.SetOrgRateLimitOverrideRequest]) (*connect.Response[v1.SetOrgRateLimitOverrideResponse], error)
+	// ClearOrgRateLimitOverride removes one organization's per-org
+	// org_rate_limit_overrides row and writes an audit entry if a row was
+	// removed.
+	ClearOrgRateLimitOverride(context.Context, *connect.Request[v1.ClearOrgRateLimitOverrideRequest]) (*connect.Response[v1.ClearOrgRateLimitOverrideResponse], error)
 	// GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
 	// Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
 	// details for one Metal V2 sandbox (#8552).
@@ -672,6 +686,18 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrgRateLimitOverride: connect.NewClient[v1.SetOrgRateLimitOverrideRequest, v1.SetOrgRateLimitOverrideResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrgRateLimitOverrideProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrgRateLimitOverride")),
+			connect.WithClientOptions(opts...),
+		),
+		clearOrgRateLimitOverride: connect.NewClient[v1.ClearOrgRateLimitOverrideRequest, v1.ClearOrgRateLimitOverrideResponse](
+			httpClient,
+			baseURL+AdminServiceClearOrgRateLimitOverrideProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ClearOrgRateLimitOverride")),
+			connect.WithClientOptions(opts...),
+		),
 		getMetalVmTelemetry: connect.NewClient[v1.GetMetalVmTelemetryRequest, v1.GetMetalVmTelemetryResponse](
 			httpClient,
 			baseURL+AdminServiceGetMetalVmTelemetryProcedure,
@@ -746,6 +772,8 @@ type adminServiceClient struct {
 	clearGlobalRateLimit              *connect.Client[v1.ClearGlobalRateLimitRequest, v1.ClearGlobalRateLimitResponse]
 	setUserRateLimitOverride          *connect.Client[v1.SetUserRateLimitOverrideRequest, v1.SetUserRateLimitOverrideResponse]
 	clearUserRateLimitOverride        *connect.Client[v1.ClearUserRateLimitOverrideRequest, v1.ClearUserRateLimitOverrideResponse]
+	setOrgRateLimitOverride           *connect.Client[v1.SetOrgRateLimitOverrideRequest, v1.SetOrgRateLimitOverrideResponse]
+	clearOrgRateLimitOverride         *connect.Client[v1.ClearOrgRateLimitOverrideRequest, v1.ClearOrgRateLimitOverrideResponse]
 	getMetalVmTelemetry               *connect.Client[v1.GetMetalVmTelemetryRequest, v1.GetMetalVmTelemetryResponse]
 	throttleMetalVm                   *connect.Client[v1.ThrottleMetalVmRequest, v1.ThrottleMetalVmResponse]
 	quarantineMetalVm                 *connect.Client[v1.QuarantineMetalVmRequest, v1.QuarantineMetalVmResponse]
@@ -984,6 +1012,16 @@ func (c *adminServiceClient) ClearUserRateLimitOverride(ctx context.Context, req
 	return c.clearUserRateLimitOverride.CallUnary(ctx, req)
 }
 
+// SetOrgRateLimitOverride calls codewire.admin.v1.AdminService.SetOrgRateLimitOverride.
+func (c *adminServiceClient) SetOrgRateLimitOverride(ctx context.Context, req *connect.Request[v1.SetOrgRateLimitOverrideRequest]) (*connect.Response[v1.SetOrgRateLimitOverrideResponse], error) {
+	return c.setOrgRateLimitOverride.CallUnary(ctx, req)
+}
+
+// ClearOrgRateLimitOverride calls codewire.admin.v1.AdminService.ClearOrgRateLimitOverride.
+func (c *adminServiceClient) ClearOrgRateLimitOverride(ctx context.Context, req *connect.Request[v1.ClearOrgRateLimitOverrideRequest]) (*connect.Response[v1.ClearOrgRateLimitOverrideResponse], error) {
+	return c.clearOrgRateLimitOverride.CallUnary(ctx, req)
+}
+
 // GetMetalVmTelemetry calls codewire.admin.v1.AdminService.GetMetalVmTelemetry.
 func (c *adminServiceClient) GetMetalVmTelemetry(ctx context.Context, req *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error) {
 	return c.getMetalVmTelemetry.CallUnary(ctx, req)
@@ -1192,6 +1230,14 @@ type AdminServiceHandler interface {
 	// ClearUserRateLimitOverride removes one user's per-user
 	// rate_limit_overrides row and writes an audit entry if a row was removed.
 	ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error)
+	// SetOrgRateLimitOverride sets or replaces one organization's per-org
+	// org_rate_limit_overrides row for an org-scoped limit in rate_limit::LIMITS
+	// and writes an audit entry.
+	SetOrgRateLimitOverride(context.Context, *connect.Request[v1.SetOrgRateLimitOverrideRequest]) (*connect.Response[v1.SetOrgRateLimitOverrideResponse], error)
+	// ClearOrgRateLimitOverride removes one organization's per-org
+	// org_rate_limit_overrides row and writes an audit entry if a row was
+	// removed.
+	ClearOrgRateLimitOverride(context.Context, *connect.Request[v1.ClearOrgRateLimitOverrideRequest]) (*connect.Response[v1.ClearOrgRateLimitOverrideResponse], error)
 	// GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
 	// Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
 	// details for one Metal V2 sandbox (#8552).
@@ -1494,6 +1540,18 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("ClearUserRateLimitOverride")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrgRateLimitOverrideHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrgRateLimitOverrideProcedure,
+		svc.SetOrgRateLimitOverride,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrgRateLimitOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceClearOrgRateLimitOverrideHandler := connect.NewUnaryHandler(
+		AdminServiceClearOrgRateLimitOverrideProcedure,
+		svc.ClearOrgRateLimitOverride,
+		connect.WithSchema(adminServiceMethods.ByName("ClearOrgRateLimitOverride")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceGetMetalVmTelemetryHandler := connect.NewUnaryHandler(
 		AdminServiceGetMetalVmTelemetryProcedure,
 		svc.GetMetalVmTelemetry,
@@ -1609,6 +1667,10 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetUserRateLimitOverrideHandler.ServeHTTP(w, r)
 		case AdminServiceClearUserRateLimitOverrideProcedure:
 			adminServiceClearUserRateLimitOverrideHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrgRateLimitOverrideProcedure:
+			adminServiceSetOrgRateLimitOverrideHandler.ServeHTTP(w, r)
+		case AdminServiceClearOrgRateLimitOverrideProcedure:
+			adminServiceClearOrgRateLimitOverrideHandler.ServeHTTP(w, r)
 		case AdminServiceGetMetalVmTelemetryProcedure:
 			adminServiceGetMetalVmTelemetryHandler.ServeHTTP(w, r)
 		case AdminServiceThrottleMetalVmProcedure:
@@ -1800,6 +1862,14 @@ func (UnimplementedAdminServiceHandler) SetUserRateLimitOverride(context.Context
 
 func (UnimplementedAdminServiceHandler) ClearUserRateLimitOverride(context.Context, *connect.Request[v1.ClearUserRateLimitOverrideRequest]) (*connect.Response[v1.ClearUserRateLimitOverrideResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ClearUserRateLimitOverride is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrgRateLimitOverride(context.Context, *connect.Request[v1.SetOrgRateLimitOverrideRequest]) (*connect.Response[v1.SetOrgRateLimitOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrgRateLimitOverride is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ClearOrgRateLimitOverride(context.Context, *connect.Request[v1.ClearOrgRateLimitOverrideRequest]) (*connect.Response[v1.ClearOrgRateLimitOverrideResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ClearOrgRateLimitOverride is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) GetMetalVmTelemetry(context.Context, *connect.Request[v1.GetMetalVmTelemetryRequest]) (*connect.Response[v1.GetMetalVmTelemetryResponse], error) {

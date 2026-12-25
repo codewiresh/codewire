@@ -628,6 +628,9 @@ pub struct AdminOrganizationView {
     pub used_cpu: String,
     pub used_memory: String,
     pub api_keys: Vec<AdminApiKeyRow>,
+    pub rate_limit_overrides: Vec<rate_limits::OrgRateLimitOverrideView>,
+    pub per_org_rate_limit_names: Vec<String>,
+    pub rate_limits_unavailable: bool,
 }
 
 impl AdminOrganizationView {
@@ -1464,6 +1467,9 @@ pub async fn organization(
         active_sandboxes: usage.active_sandboxes,
         used_cpu: cpu_text(usage.cpu_millicores),
         used_memory: memory_text(usage.memory_mb),
+        rate_limit_overrides: Vec::new(),
+        per_org_rate_limit_names: Vec::new(),
+        rate_limits_unavailable: false,
         api_keys: response
             .api_keys
             .into_iter()

@@ -24,7 +24,7 @@
         <div class="cw-context-layout">
           {% let admin_section = "rate-limits" %}{% include "admin-nav.html" %}
           <div class="cw-context-main cw-context-main--wide cw-admin-stack">
-        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Rate limits</h1><p>Inspect and adjust global limits, per-user overrides, plan defaults, and live active windows.</p></div></header>
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Rate limits</h1><p>Inspect and adjust global limits, per-organization overrides, per-user overrides, plan defaults, and live active windows.</p></div></header>
         {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
         {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
 
@@ -90,6 +90,54 @@
             {% endif %}
           </div>
         </section>
+
+        <section class="cw-section" aria-labelledby="org-overrides-heading">
+          <header class="cw-section-header"><div><h2 id="org-overrides-heading" class="cw-section-title">Per-organization overrides</h2><p class="cw-section-description">Override org-scoped limits for an organization to raise aggregate capacity or throttle abuse. Takes precedence over plan defaults.</p></div></header>
+          <div class="cw-admin-section">
+            <form class="cw-filter-form" method="get" action="/admin/rate-limits/">
+              <div class="cw-field"><label class="cw-label" for="rate-limit-org-search">Filter or search organization</label><input class="cw-input" id="rate-limit-org-search" name="org_q" type="search" value="{{ page.org_query }}" placeholder="Name, slug, or organization ID"></div>
+              <button class="cw-button cw-button--outline" type="submit">Search</button>
+              {% if !page.org_query.is_empty() %}<a class="cw-button cw-button--outline" href="/admin/rate-limits/">Clear</a>{% endif %}
+            </form>
+
+            <form class="cw-form" method="post" action="/admin/rate-limits/_actions/org-override/set" data-org-override-form>
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="org_q" value="{{ page.org_query }}">
+              <div class="cw-form-grid">
+                <div class="cw-field">
+                  <label class="cw-label" for="override-org-id">Organization</label>
+                  {% if !page.matching_orgs.is_empty() %}
+                  <select class="cw-select" id="override-org-id" name="org_id" required>{% for matched in page.matching_orgs %}<option value="{{ matched.org_id }}">{{ matched.label }}</option>{% endfor %}</select>
+                  {% else %}
+                  <input class="cw-input" id="override-org-id" name="org_id" type="text" value="{{ page.prefill_org_id }}" required placeholder="Search above or enter organization ID">
+                  {% endif %}
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="org-override-limit-name">Limit</label>
+                  <select class="cw-select" id="org-override-limit-name" name="name" required>{% for name in page.per_org_limit_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}</select>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="org-override-max-requests">Max requests</label>
+                  <input class="cw-input" id="org-override-max-requests" name="max_requests" type="number" min="0" step="1" required placeholder="e.g. 500">
+                </div>
+              </div>
+              <button class="cw-button" type="submit">Save org override</button>
+            </form>
+
+            {% if page.org_overrides.is_empty() %}
+            <p class="cw-muted">{% if page.org_query.is_empty() %}No active per-organization overrides.{% else %}No active per-organization overrides match “{{ page.org_query }}”.{% endif %}</p>
+            {% else %}
+            <div class="cw-table-wrap cw-table-shell--plain"><table class="cw-table"><thead><tr><th scope="col">Organization</th><th scope="col">Limit</th><th scope="col">Override</th><th scope="col">Updated</th><th scope="col">Action</th></tr></thead><tbody>
+              {% for ov in page.org_overrides %}<tr>
+                <td><a href="/admin/organizations/{{ ov.org_id }}/"><strong>{{ ov.org_name }}</strong></a><span class="cw-access-email"><code>{{ ov.org_slug }}</code></span></td>
+                <td><code>{{ ov.name }}</code></td>
+                <td><span class="cw-status cw-status--quiet" data-tone="warning">{{ ov.max_requests }}</span></td>
+                <td><time datetime="{{ ov.updated_at_iso }}">{{ ov.updated_display }}</time><span class="cw-access-email">{{ ov.updated_by }}</span></td>
+                <td><form method="post" action="/admin/rate-limits/_actions/org-override/clear"><input type="hidden" name="_csrf" value="{{ page.csrf_token }}"><input type="hidden" name="org_id" value="{{ ov.org_id }}"><input type="hidden" name="name" value="{{ ov.name }}"><input type="hidden" name="org_q" value="{{ page.org_query }}"><button class="cw-text-action cw-text-action--danger" type="submit"><span>Remove</span><span class="cw-sr-only"> {{ ov.name }} for {{ ov.org_name }}</span></button></form></td>
+              </tr>{% endfor %}
+            </tbody></table></div>
+            {% endif %}
+          </div>
+        </section>
         {% endif %}
 
         {% if !page.plans_unavailable && !page.plans.is_empty() %}
@@ -128,7 +176,7 @@
             {% for window in page.active_windows %}<tr>
               <td><code>{{ window.key }}</code></td>
               <td><code>{{ window.limit_name }}</code></td>
-              <td>{% if window.has_user_link %}<a href="/admin/accounts/?account={{ window.user_id }}">{{ window.subject_display }}</a>{% else %}<code>{{ window.subject_display }}</code>{% endif %}</td>
+              <td>{% if window.has_org_link %}<a href="/admin/organizations/{{ window.org_id }}/">{{ window.subject_display }}</a> <span class="cw-badge">Org</span>{% else if window.has_user_link %}<a href="/admin/accounts/?account={{ window.user_id }}">{{ window.subject_display }}</a>{% else %}<code>{{ window.subject_display }}</code>{% endif %}</td>
               <td><span class="cw-status cw-status--quiet" data-tone="{{ window.usage_tone }}">{{ window.usage_summary }}</span></td>
               <td>{{ window.cap_display }} <span class="cw-badge" data-tone="{{ window.source_tone }}">{{ window.source_label }}</span></td>
               <td><time datetime="{{ window.resets_at_iso }}">{{ window.resets_at_display }}</time></td>

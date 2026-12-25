@@ -27,6 +27,9 @@ fn the_administrator_descriptor_set_holds_both_administrator_services() {
         .get_service_by_name(ADMIN_SERVICE_SERVICE_NAME)
         .expect("AdminService descriptor");
     for method in [
+        "GetRateLimits",
+        "SetOrgRateLimitOverride",
+        "ClearOrgRateLimitOverride",
         "GetMetalVmTelemetry",
         "ThrottleMetalVm",
         "QuarantineMetalVm",

@@ -4,9 +4,10 @@
 use axum::http::HeaderValue;
 use buffa_types::Timestamp;
 use codewire_admin_proto::codewire::admin::v1::{
-    ActiveRateLimitWindow, ClearGlobalRateLimitRequest, ClearUserRateLimitOverrideRequest,
-    GetRateLimitsRequest, GlobalRateLimit, RateLimitUserMatch, SetGlobalRateLimitRequest,
-    SetUserRateLimitOverrideRequest, UserRateLimitOverride,
+    ActiveRateLimitWindow, ClearGlobalRateLimitRequest, ClearOrgRateLimitOverrideRequest,
+    ClearUserRateLimitOverrideRequest, GetRateLimitsRequest, GlobalRateLimit, OrgRateLimitOverride,
+    RateLimitOrgMatch, RateLimitUserMatch, SetGlobalRateLimitRequest,
+    SetOrgRateLimitOverrideRequest, SetUserRateLimitOverrideRequest, UserRateLimitOverride,
 };
 use connectrpc::ConnectError;
 
@@ -19,6 +20,7 @@ pub struct GlobalRateLimitView {
     pub window_label: String,
     pub scope_label: &'static str,
     pub per_user: bool,
+    pub per_org: bool,
     pub default_summary: String,
     pub has_override: bool,
     pub override_display: String,
@@ -41,8 +43,26 @@ pub struct UserRateLimitOverrideView {
 }
 
 #[derive(Debug, Clone)]
+pub struct OrgRateLimitOverrideView {
+    pub org_id: String,
+    pub org_name: String,
+    pub org_slug: String,
+    pub name: String,
+    pub max_requests: i32,
+    pub updated_by: String,
+    pub updated_at_iso: String,
+    pub updated_display: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct RateLimitUserMatchView {
     pub user_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RateLimitOrgMatchView {
+    pub org_id: String,
     pub label: String,
 }
 
@@ -52,6 +72,8 @@ pub struct ActiveRateLimitWindowView {
     pub limit_name: String,
     pub user_id: String,
     pub has_user_link: bool,
+    pub org_id: String,
+    pub has_org_link: bool,
     pub subject_display: String,
     pub usage_summary: String,
     pub usage_tone: &'static str,
@@ -66,9 +88,12 @@ pub struct ActiveRateLimitWindowView {
 pub struct RateLimitsOverviewView {
     pub global_limits: Vec<GlobalRateLimitView>,
     pub per_user_limit_names: Vec<String>,
+    pub per_org_limit_names: Vec<String>,
     pub user_overrides: Vec<UserRateLimitOverrideView>,
+    pub org_overrides: Vec<OrgRateLimitOverrideView>,
     pub active_windows: Vec<ActiveRateLimitWindowView>,
     pub matching_users: Vec<RateLimitUserMatchView>,
+    pub matching_orgs: Vec<RateLimitOrgMatchView>,
 }
 
 #[derive(Debug, Default)]
@@ -77,14 +102,19 @@ pub struct RateLimitsPageView {
     pub message: String,
     pub error: String,
     pub user_query: String,
+    pub org_query: String,
     pub prefill_user_id: String,
+    pub prefill_org_id: String,
     pub rate_limits_unavailable: bool,
     pub plans_unavailable: bool,
     pub global_limits: Vec<GlobalRateLimitView>,
     pub per_user_limit_names: Vec<String>,
+    pub per_org_limit_names: Vec<String>,
     pub user_overrides: Vec<UserRateLimitOverrideView>,
+    pub org_overrides: Vec<OrgRateLimitOverrideView>,
     pub active_windows: Vec<ActiveRateLimitWindowView>,
     pub matching_users: Vec<RateLimitUserMatchView>,
+    pub matching_orgs: Vec<RateLimitOrgMatchView>,
     pub plans: Vec<PlanDefinitionView>,
 }
 
@@ -94,9 +124,27 @@ pub async fn get_rate_limits(
     user_query: String,
     active_window_limit: i32,
 ) -> Result<RateLimitsOverviewView, ConnectError> {
+    get_rate_limits_with_org_query(
+        state,
+        cookie,
+        user_query,
+        String::new(),
+        active_window_limit,
+    )
+    .await
+}
+
+pub async fn get_rate_limits_with_org_query(
+    state: &AppState,
+    cookie: HeaderValue,
+    user_query: String,
+    org_query: String,
+    active_window_limit: i32,
+) -> Result<RateLimitsOverviewView, ConnectError> {
     let response = admin_client(state, cookie)
         .get_rate_limits(GetRateLimitsRequest {
             user_query,
+            org_query,
             active_window_limit,
             ..Default::default()
         })
@@ -113,10 +161,20 @@ pub async fn get_rate_limits(
         .filter(|limit| limit.per_user)
         .map(|limit| limit.name.clone())
         .collect();
+    let per_org_limit_names: Vec<String> = global_limits
+        .iter()
+        .filter(|limit| limit.per_org)
+        .map(|limit| limit.name.clone())
+        .collect();
     let user_overrides = response
         .user_overrides
         .into_iter()
         .map(user_override_view)
+        .collect();
+    let org_overrides = response
+        .org_overrides
+        .into_iter()
+        .map(org_override_view)
         .collect();
     let active_windows = response
         .active_windows
@@ -128,13 +186,21 @@ pub async fn get_rate_limits(
         .into_iter()
         .map(user_match_view)
         .collect();
+    let matching_orgs = response
+        .matching_orgs
+        .into_iter()
+        .map(org_match_view)
+        .collect();
 
     Ok(RateLimitsOverviewView {
         global_limits,
         per_user_limit_names,
+        per_org_limit_names,
         user_overrides,
+        org_overrides,
         active_windows,
         matching_users,
+        matching_orgs,
     })
 }
 
@@ -204,6 +270,41 @@ pub async fn clear_user_rate_limit_override(
     Ok(response.cleared)
 }
 
+pub async fn set_org_rate_limit_override(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    name: String,
+    max_requests: i32,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_org_rate_limit_override(SetOrgRateLimitOverrideRequest {
+            org_id,
+            name,
+            max_requests,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn clear_org_rate_limit_override(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    name: String,
+) -> Result<bool, ConnectError> {
+    let response = admin_client(state, cookie)
+        .clear_org_rate_limit_override(ClearOrgRateLimitOverrideRequest {
+            org_id,
+            name,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.cleared)
+}
+
 fn global_limit_view(limit: GlobalRateLimit) -> GlobalRateLimitView {
     let window_label = format_window_secs(limit.window_secs);
     let default_summary = match limit.paid_default_max {
@@ -216,11 +317,18 @@ fn global_limit_view(limit: GlobalRateLimit) -> GlobalRateLimitView {
     };
     let (updated_at_iso, updated_display) =
         format_optional_timestamp(limit.updated_at.into_option());
+    let scope_label = match (limit.per_user, limit.per_org) {
+        (true, true) => "Per user & org",
+        (true, false) => "Per user",
+        (false, true) => "Per org",
+        (false, false) => "Global",
+    };
     GlobalRateLimitView {
         name: limit.name,
         window_label,
-        scope_label: if limit.per_user { "Per user" } else { "Global" },
+        scope_label,
         per_user: limit.per_user,
+        per_org: limit.per_org,
         default_summary,
         has_override,
         override_display,
@@ -255,6 +363,26 @@ fn user_override_view(item: UserRateLimitOverride) -> UserRateLimitOverrideView 
     }
 }
 
+fn org_override_view(item: OrgRateLimitOverride) -> OrgRateLimitOverrideView {
+    let org_name = if item.org_name.trim().is_empty() {
+        item.org_id.clone()
+    } else {
+        item.org_name
+    };
+    let (updated_at_iso, updated_display) =
+        format_optional_timestamp(item.updated_at.into_option());
+    OrgRateLimitOverrideView {
+        org_id: item.org_id,
+        org_name,
+        org_slug: item.org_slug,
+        name: item.name,
+        max_requests: item.max_requests,
+        updated_by: item.updated_by,
+        updated_at_iso,
+        updated_display,
+    }
+}
+
 fn user_match_view(item: RateLimitUserMatch) -> RateLimitUserMatchView {
     let label = if item.name.trim().is_empty() {
         format!("{} ({})", item.email, item.user_id)
@@ -267,17 +395,35 @@ fn user_match_view(item: RateLimitUserMatch) -> RateLimitUserMatchView {
     }
 }
 
+fn org_match_view(item: RateLimitOrgMatch) -> RateLimitOrgMatchView {
+    let label = if item.slug.trim().is_empty() {
+        format!("{} ({})", item.name, item.org_id)
+    } else {
+        format!("{} ({}) — {}", item.name, item.slug, item.org_id)
+    };
+    RateLimitOrgMatchView {
+        org_id: item.org_id,
+        label,
+    }
+}
+
 fn active_window_view(window: ActiveRateLimitWindow) -> ActiveRateLimitWindowView {
-    let (has_user_link, user_id, subject_display) = match window.user_id {
-        Some(uid) if !uid.is_empty() => {
+    let (has_user_link, user_id, has_org_link, org_id, subject_display) =
+        if let Some(oid) = window.org_id.filter(|id| !id.is_empty()) {
+            let label = window
+                .org_name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| oid.clone());
+            (false, String::new(), true, oid, label)
+        } else if let Some(uid) = window.user_id.filter(|id| !id.is_empty()) {
             let label = window
                 .user_email
                 .filter(|email| !email.trim().is_empty())
                 .unwrap_or_else(|| uid.clone());
-            (true, uid, label)
-        }
-        _ => (false, String::new(), window.subject),
-    };
+            (true, uid, false, String::new(), label)
+        } else {
+            (false, String::new(), false, String::new(), window.subject)
+        };
     let (usage_summary, usage_tone, cap_display) = match window.effective_cap {
         Some(cap) => {
             let tone = if window.count >= cap {
@@ -300,6 +446,7 @@ fn active_window_view(window: ActiveRateLimitWindow) -> ActiveRateLimitWindowVie
     };
     let (source_label, source_tone) = match window.cap_source.as_str() {
         "user_override" => ("User override", "purple"),
+        "org_override" => ("Org override", "purple"),
         "global_setting" => ("Global override", "warning"),
         "plan_default" => ("Plan default", "info"),
         "unlimited" => ("Unlimited", "success"),
@@ -315,6 +462,8 @@ fn active_window_view(window: ActiveRateLimitWindow) -> ActiveRateLimitWindowVie
         limit_name: window.limit_name,
         user_id,
         has_user_link,
+        org_id,
+        has_org_link,
         subject_display,
         usage_summary,
         usage_tone,

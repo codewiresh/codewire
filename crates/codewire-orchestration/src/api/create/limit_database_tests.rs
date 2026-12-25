@@ -157,17 +157,30 @@ async fn db_free_org_stays_capped_at_ten_per_minute_and_sixty_per_hour() -> anyh
             "{detail}"
         );
 
-        // Lifting only the per-minute setting proves the free hourly cap stays at 60/hr.
-        set_count(pool, "sandbox_create", 200).await?;
+        // Lifting only the per-minute setting on a fresh free org proves the
+        // free hourly cap stays at 60/hr.
+        seed_org(
+            pool,
+            "free-hr-no-card-org",
+            "free-hr-user",
+            OrgBillingSeed::FREE,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_rate_limit_overrides (org_id, name, max_requests, updated_by) \
+             VALUES ('free-hr-no-card-org', 'sandbox_create', 200, 'admin')",
+        )
+        .execute(pool)
+        .await?;
         for n in 0..60 {
             anyhow::ensure!(
-                refusal(take_create_limits(pool, "free-hr-user", "free-no-card-org").await)
+                refusal(take_create_limits(pool, "free-hr-user", "free-hr-no-card-org").await)
                     .is_none(),
                 "free org hourly create {n} was refused"
             );
         }
         let (code, detail) =
-            refusal(take_create_limits(pool, "free-hr-user", "free-no-card-org").await)
+            refusal(take_create_limits(pool, "free-hr-user", "free-hr-no-card-org").await)
                 .ok_or_else(|| anyhow::anyhow!("61st hourly create on free org was admitted"))?;
         anyhow::ensure!(code == "rate_limited", "{code}");
         anyhow::ensure!(
@@ -462,11 +475,13 @@ async fn db_plan_rate_limits_honor_org_subscriptions_and_live_plan_definition_up
         let ctx = load_create_org_admission_context(pool, &auth_os_pro, "os-pro-org").await?;
         anyhow::ensure!(
             ctx.rate_limits
-                == rate_limits::SandboxRatePolicy::Bounded(rate_limits::SandboxRateLimits {
-                    creates_per_minute: 120,
-                    creates_per_hour: 1_200,
-                    starts_per_minute: 120,
-                }),
+                == rate_limits::SandboxRatePolicy::bounded_uniform(
+                    rate_limits::SandboxRateLimits {
+                        creates_per_minute: 120,
+                        creates_per_hour: 1_200,
+                        starts_per_minute: 120,
+                    },
+                ),
             "expected Pro rate limits from active org_subscriptions in admission context, got {:?}",
             ctx.rate_limits
         );
@@ -590,7 +605,7 @@ async fn db_plan_rate_limits_honor_org_subscriptions_and_live_plan_definition_up
             };
             let ctx = load_create_org_admission_context(pool, &auth, org_id).await?;
             anyhow::ensure!(
-                ctx.rate_limits == rate_limits::SandboxRatePolicy::Bounded(expected),
+                ctx.rate_limits == rate_limits::SandboxRatePolicy::bounded_uniform(expected),
                 "{org_id} admission context expected {expected:?}, got {:?}",
                 ctx.rate_limits
             );
@@ -723,7 +738,26 @@ async fn db_rate_limit_overrides_and_settings_precedence_over_paid_tier() -> any
             "{detail}"
         );
 
-        // 3. Per-user override still wins over global rate_limit_settings (130 > 15).
+        // 3. Per-user override still wins over global rate_limit_settings (130 > 15)
+        // when the organization's own cap permits it (via org override).
+        seed_org(
+            pool,
+            "precedence-boosted-org",
+            "boosted-paid",
+            OrgBillingSeed {
+                plan: "pro",
+                status: "active",
+                has_payment_method: true,
+                ..OrgBillingSeed::FREE
+            },
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_rate_limit_overrides (org_id, name, max_requests, updated_by) \
+             VALUES ('precedence-boosted-org', 'sandbox_create', 200, 'admin')",
+        )
+        .execute(pool)
+        .await?;
         sqlx::query(
             "INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by) \
              VALUES ('boosted-paid', 'sandbox_create', 130, 'admin')",
@@ -732,13 +766,13 @@ async fn db_rate_limit_overrides_and_settings_precedence_over_paid_tier() -> any
         .await?;
         for n in 0..130 {
             anyhow::ensure!(
-                refusal(take_create_limits(pool, "boosted-paid", "precedence-paid-org").await)
+                refusal(take_create_limits(pool, "boosted-paid", "precedence-boosted-org").await)
                     .is_none(),
                 "boosted user create {n} was refused"
             );
         }
         let (code, detail) =
-            refusal(take_create_limits(pool, "boosted-paid", "precedence-paid-org").await)
+            refusal(take_create_limits(pool, "boosted-paid", "precedence-boosted-org").await)
                 .ok_or_else(|| anyhow::anyhow!("boosted user exceeded 130/min override"))?;
         anyhow::ensure!(code == "rate_limited", "{code}");
         anyhow::ensure!(
@@ -1186,6 +1220,7 @@ async fn db_unlimited_rate_card_is_never_rate_limited_on_create_hourly_or_start(
                     rate_limits::take_create_limits_with_defaults(
                         pool,
                         "unlimited-user",
+                        "unlimited-org",
                         ctx.rate_limits,
                     )
                     .await
@@ -1258,11 +1293,13 @@ async fn db_valkey_unreachable_falls_back_to_postgres_and_enforces_exact_caps() 
             1,
             std::time::Duration::from_millis(50),
         );
-        let policy = rate_limits::SandboxRatePolicy::Bounded(rate_limits::SandboxRateLimits {
-            creates_per_minute: 2,
-            creates_per_hour: 10,
-            starts_per_minute: 2,
-        });
+        let policy = rate_limits::SandboxRatePolicy::bounded_uniform(
+            rate_limits::SandboxRateLimits {
+                creates_per_minute: 2,
+                creates_per_hour: 10,
+                starts_per_minute: 2,
+            },
+        );
 
         let fallbacks_before = codewire_server_core::metrics::rate_limit_valkey_total()
             .with_label_values(&[
@@ -1277,6 +1314,7 @@ async fn db_valkey_unreachable_falls_back_to_postgres_and_enforces_exact_caps() 
                     rate_limits::take_create_limits_with_defaults_and_valkey(
                         pool,
                         "valkey-fallback-user",
+                        "valkey-fallback-org",
                         policy,
                         Some(&down_valkey),
                     )
@@ -1290,6 +1328,7 @@ async fn db_valkey_unreachable_falls_back_to_postgres_and_enforces_exact_caps() 
             rate_limits::take_create_limits_with_defaults_and_valkey(
                 pool,
                 "valkey-fallback-user",
+                "valkey-fallback-org",
                 policy,
                 Some(&down_valkey),
             )
@@ -1311,6 +1350,129 @@ async fn db_valkey_unreachable_falls_back_to_postgres_and_enforces_exact_caps() 
         anyhow::ensure!(
             fallbacks_after >= fallbacks_before + 3,
             "expected at least 3 fallback metric increments, before={fallbacks_before}, after={fallbacks_after}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_per_org_rate_limit_overrides_enforce_shared_caps_and_preserve_user_limits()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        for user in [
+            "org-rl-u1",
+            "org-rl-u2",
+            "org-rl-boosted-u1",
+            "org-rl-boosted-u2",
+        ] {
+            seed_user(pool, user).await?;
+        }
+        // 1. Two users in a free org share the org's 10/min default cap.
+        seed_org(pool, "shared-free-org", "org-rl-u1", OrgBillingSeed::FREE).await?;
+        for n in 0..6 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "org-rl-u1", "shared-free-org").await).is_none(),
+                "u1 create {n} was refused"
+            );
+        }
+        for n in 0..4 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "org-rl-u2", "shared-free-org").await).is_none(),
+                "u2 create {n} was refused"
+            );
+        }
+        let (code, detail) =
+            refusal(take_create_limits(pool, "org-rl-u2", "shared-free-org").await)
+                .ok_or_else(|| anyhow::anyhow!("11th org create was admitted"))?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail
+                .starts_with("at most 10 organization sandbox creates a minute; try again after "),
+            "{detail}"
+        );
+
+        // 2. Per-org override throttles a Pro org down to 2 starts/min across members.
+        seed_org(
+            pool,
+            "throttled-pro-org",
+            "org-rl-u1",
+            OrgBillingSeed {
+                plan: "pro",
+                status: "active",
+                has_payment_method: true,
+                ..OrgBillingSeed::FREE
+            },
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_rate_limit_overrides (org_id, name, max_requests, updated_by) \
+             VALUES ('throttled-pro-org', 'sandbox_start', 2, 'admin')",
+        )
+        .execute(pool)
+        .await?;
+        anyhow::ensure!(
+            refusal(take_start_limit(pool, "org-rl-u1", "throttled-pro-org").await).is_none()
+        );
+        anyhow::ensure!(
+            refusal(take_start_limit(pool, "org-rl-u2", "throttled-pro-org").await).is_none()
+        );
+        let (code, detail) =
+            refusal(take_start_limit(pool, "org-rl-u2", "throttled-pro-org").await)
+                .ok_or_else(|| anyhow::anyhow!("3rd throttled org start was admitted"))?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail.starts_with("at most 2 organization sandbox starts a minute; try again after "),
+            "{detail}"
+        );
+
+        // 3. Per-org override boosts a Free org to 15/min, while a per-user
+        // override of 2/min still throttles one individual member.
+        seed_org(
+            pool,
+            "boosted-free-org",
+            "org-rl-boosted-u1",
+            OrgBillingSeed::FREE,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_rate_limit_overrides (org_id, name, max_requests, updated_by) \
+             VALUES ('boosted-free-org', 'sandbox_create', 15, 'admin')",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by) \
+             VALUES ('org-rl-boosted-u2', 'sandbox_create', 2, 'admin')",
+        )
+        .execute(pool)
+        .await?;
+        for n in 0..12 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "org-rl-boosted-u1", "boosted-free-org").await)
+                    .is_none(),
+                "boosted org create {n} was refused"
+            );
+        }
+        // Individual user override stops org-rl-boosted-u2 at 2/min while org has 3 left.
+        for n in 0..2 {
+            anyhow::ensure!(
+                refusal(take_create_limits(pool, "org-rl-boosted-u2", "boosted-free-org").await)
+                    .is_none(),
+                "u2 create {n} was refused"
+            );
+        }
+        let (code, detail) =
+            refusal(take_create_limits(pool, "org-rl-boosted-u2", "boosted-free-org").await)
+                .ok_or_else(|| anyhow::anyhow!("u2 exceeded per-user override of 2"))?;
+        anyhow::ensure!(code == "rate_limited", "{code}");
+        anyhow::ensure!(
+            detail.starts_with("at most 2 sandbox creates a minute; try again after "),
+            "{detail}"
         );
         Ok(())
     }

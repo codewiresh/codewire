@@ -8,8 +8,9 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 
 use super::super::rate_limits::{
-    EffectiveCapSource, clear_global_rate_limit_core, clear_user_rate_limit_override_core,
-    get_rate_limits_core, set_global_rate_limit_core, set_user_rate_limit_override_core,
+    EffectiveCapSource, clear_global_rate_limit_core, clear_org_rate_limit_override_core,
+    clear_user_rate_limit_override_core, get_rate_limits_core, set_global_rate_limit_core,
+    set_org_rate_limit_override_core, set_user_rate_limit_override_core,
 };
 use codewire_server_core::AppError;
 
@@ -56,7 +57,7 @@ async fn db_global_rate_limits_list_set_clear_enforce_and_audit() -> Result<()> 
         seed(&db).await?;
         let pool = &db.pool;
 
-        let initial = get_rate_limits_core(pool, "", 100)
+        let initial = get_rate_limits_core(pool, "", "", 100)
             .await
             .map_err(app_error)?;
         ensure!(initial.global_limits.len() == rate_limit::LIMITS.len());
@@ -180,7 +181,7 @@ async fn db_user_overrides_search_set_throttle_clear_and_audit() -> Result<()> {
         ));
 
         // Search filters overrides and matching users; LIKE metacharacters are escaped.
-        let search_alice = get_rate_limits_core(pool, "alice.ops", 100)
+        let search_alice = get_rate_limits_core(pool, "alice.ops", "", 100)
             .await
             .map_err(app_error)?;
         ensure!(search_alice.user_overrides.len() == 1);
@@ -192,7 +193,7 @@ async fn db_user_overrides_search_set_throttle_clear_and_audit() -> Result<()> {
                 .any(|u| u.user_id == ALICE)
         );
 
-        let search_percent = get_rate_limits_core(pool, "100%", 100)
+        let search_percent = get_rate_limits_core(pool, "100%", "", 100)
             .await
             .map_err(app_error)?;
         ensure!(search_percent.user_overrides.is_empty());
@@ -288,7 +289,7 @@ async fn db_live_active_windows_resolve_caps_filter_expired_and_sort_by_utilizat
         .execute(pool)
         .await?;
 
-        let overview = get_rate_limits_core(pool, "", 100)
+        let overview = get_rate_limits_core(pool, "", "", 100)
             .await
             .map_err(app_error)?;
 
@@ -332,6 +333,121 @@ async fn db_live_active_windows_resolve_caps_filter_expired_and_sort_by_utilizat
         ensure!(signup.cap_source == EffectiveCapSource::Default);
         ensure!(signup.user_id.is_none());
 
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_org_rate_limit_overrides_set_search_active_window_clear_and_audit() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let pool = &db.pool;
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, billing_plan, billing_status) \
+             VALUES ('org-alpha', 'Alpha Robotics', 'alpha-robotics', $1, 'pro', 'active'), \
+                    ('org-beta', 'Beta Studio', 'beta-studio', $1, 'free', 'none')",
+        )
+        .bind(ALICE)
+        .execute(pool)
+        .await?;
+
+        // Non-org and fixed limits are rejected.
+        ensure!(
+            set_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "signup", 50)
+                .await
+                .is_err()
+        );
+        ensure!(
+            set_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "org_create", 50)
+                .await
+                .is_err()
+        );
+        ensure!(
+            set_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "environment_restore", 50)
+                .await
+                .is_err()
+        );
+        ensure!(
+            set_org_rate_limit_override_core(pool, ADMIN, "org-missing", "sandbox_create", 50)
+                .await
+                .is_err()
+        );
+
+        let saved =
+            set_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "sandbox_create", 400)
+                .await
+                .map_err(app_error)?;
+        ensure!(saved.org_id == "org-alpha");
+        ensure!(saved.org_name == "Alpha Robotics");
+        ensure!(saved.org_slug == "alpha-robotics");
+        ensure!(saved.max_requests == 400);
+
+        // Record active org counters so get_rate_limits resolves both OrgOverride and PlanDefault.
+        let now_ms = codewire_orchestration_core::time_util::unix_timestamp_millis(
+            OffsetDateTime::now_utc(),
+        );
+        sqlx::query(
+            "INSERT INTO rate_limit (id, key, count, last_request) \
+             VALUES ('rl-org-1', $1, 200, $3), ('rl-org-2', $2, 5, $3)",
+        )
+        .bind(rate_limit::SANDBOX_CREATE.org_key("org-alpha"))
+        .bind(rate_limit::SANDBOX_START.org_key("org-alpha"))
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
+
+        let overview = get_rate_limits_core(pool, "", "alpha", 100)
+            .await
+            .map_err(app_error)?;
+        ensure!(overview.org_overrides.len() == 1);
+        ensure!(overview.org_overrides[0].org_id == "org-alpha");
+        ensure!(overview.matching_orgs.len() == 1);
+        ensure!(overview.matching_orgs[0].org_id == "org-alpha");
+
+        let create_win = overview
+            .active_windows
+            .iter()
+            .find(|w| w.key == rate_limit::SANDBOX_CREATE.org_key("org-alpha"))
+            .expect("org sandbox_create window present");
+        ensure!(create_win.org_id.as_deref() == Some("org-alpha"));
+        ensure!(create_win.org_name.as_deref() == Some("Alpha Robotics"));
+        ensure!(create_win.effective_cap == Some(400));
+        ensure!(create_win.cap_source == EffectiveCapSource::OrgOverride);
+
+        let start_win = overview
+            .active_windows
+            .iter()
+            .find(|w| w.key == rate_limit::SANDBOX_START.org_key("org-alpha"))
+            .expect("org sandbox_start window present");
+        ensure!(start_win.effective_cap == Some(120));
+        ensure!(start_win.cap_source == EffectiveCapSource::PlanDefault);
+
+        // Clear removes row and audits once; second clear is a no-op.
+        ensure!(
+            clear_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "sandbox_create")
+                .await
+                .map_err(app_error)?
+        );
+        ensure!(
+            !clear_org_rate_limit_override_core(pool, ADMIN, "org-alpha", "sandbox_create")
+                .await
+                .map_err(app_error)?
+        );
+
+        let audits = audit_entries(pool).await?;
+        let actions: Vec<&str> = audits.iter().map(|(a, _, _)| a.as_str()).collect();
+        ensure!(
+            actions
+                == vec![
+                    "admin.rate_limit.org_override_set",
+                    "admin.rate_limit.org_override_clear",
+                ],
+            "unexpected audit actions: {actions:?}"
+        );
         Ok(())
     }
     .await;

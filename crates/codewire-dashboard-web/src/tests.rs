@@ -1222,6 +1222,7 @@ fn unsafe_organization(has_explicit_quota: bool) -> AdminOrganizationView {
             expires: "Never".into(),
             disabled: false,
         }],
+        ..Default::default()
     }
 }
 

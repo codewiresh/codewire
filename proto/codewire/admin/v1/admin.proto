@@ -303,6 +303,18 @@ service AdminService {
   rpc ClearUserRateLimitOverride(ClearUserRateLimitOverrideRequest)
       returns (ClearUserRateLimitOverrideResponse);
 
+  // SetOrgRateLimitOverride sets or replaces one organization's per-org
+  // org_rate_limit_overrides row for an org-scoped limit in rate_limit::LIMITS
+  // and writes an audit entry.
+  rpc SetOrgRateLimitOverride(SetOrgRateLimitOverrideRequest)
+      returns (SetOrgRateLimitOverrideResponse);
+
+  // ClearOrgRateLimitOverride removes one organization's per-org
+  // org_rate_limit_overrides row and writes an audit entry if a row was
+  // removed.
+  rpc ClearOrgRateLimitOverride(ClearOrgRateLimitOverrideRequest)
+      returns (ClearOrgRateLimitOverrideResponse);
+
   // GetMetalVmTelemetry returns live host-measured cgroup v2, PSI, Cloud
   // Hypervisor vm.counters, TAP drop, containment state, and anti-abuse score
   // details for one Metal V2 sandbox (#8552).
@@ -1136,6 +1148,9 @@ message GetRateLimitsRequest {
   // Maximum active rate_limit windows to return. Zero selects the default of
   // 100; values above 500 are capped at 500.
   int32 active_window_limit = 2;
+  // Optional substring filter matching organization name, slug, or id for
+  // per-org overrides and matching_orgs.
+  string org_query = 3;
 }
 
 message GlobalRateLimit {
@@ -1149,6 +1164,7 @@ message GlobalRateLimit {
   optional int32 override_max = 7;
   optional string updated_by = 8;
   google.protobuf.Timestamp updated_at = 9;
+  bool per_org = 10;
 }
 
 message UserRateLimitOverride {
@@ -1161,10 +1177,26 @@ message UserRateLimitOverride {
   google.protobuf.Timestamp updated_at = 7;
 }
 
+message OrgRateLimitOverride {
+  string org_id = 1;
+  string org_name = 2;
+  string org_slug = 3;
+  string name = 4;
+  int32 max_requests = 5;
+  string updated_by = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
 message RateLimitUserMatch {
   string user_id = 1;
   string email = 2;
   string name = 3;
+}
+
+message RateLimitOrgMatch {
+  string org_id = 1;
+  string name = 2;
+  string slug = 3;
 }
 
 message ActiveRateLimitWindow {
@@ -1176,11 +1208,14 @@ message ActiveRateLimitWindow {
   int32 count = 6;
   // Effective cap in force for this window, when known.
   optional int32 effective_cap = 7;
-  // Where effective_cap came from: "user_override", "global_setting",
-  // "plan_default", "unlimited", "default", "fixed", or "unknown".
+  // Where effective_cap came from: "user_override", "org_override",
+  // "global_setting", "plan_default", "unlimited", "default", "fixed", or
+  // "unknown".
   string cap_source = 8;
   int64 window_secs = 9;
   google.protobuf.Timestamp resets_at = 10;
+  optional string org_id = 11;
+  optional string org_name = 12;
 }
 
 message GetRateLimitsResponse {
@@ -1188,6 +1223,8 @@ message GetRateLimitsResponse {
   repeated UserRateLimitOverride user_overrides = 2;
   repeated ActiveRateLimitWindow active_windows = 3;
   repeated RateLimitUserMatch matching_users = 4;
+  repeated OrgRateLimitOverride org_overrides = 5;
+  repeated RateLimitOrgMatch matching_orgs = 6;
 }
 
 message SetGlobalRateLimitRequest {
@@ -1225,6 +1262,27 @@ message ClearUserRateLimitOverrideRequest {
 
 message ClearUserRateLimitOverrideResponse {
   string user_id = 1;
+  string name = 2;
+  bool cleared = 3;
+}
+
+message SetOrgRateLimitOverrideRequest {
+  string org_id = 1;
+  string name = 2;
+  int32 max_requests = 3;
+}
+
+message SetOrgRateLimitOverrideResponse {
+  OrgRateLimitOverride org_override = 1;
+}
+
+message ClearOrgRateLimitOverrideRequest {
+  string org_id = 1;
+  string name = 2;
+}
+
+message ClearOrgRateLimitOverrideResponse {
+  string org_id = 1;
   string name = 2;
   bool cleared = 3;
 }

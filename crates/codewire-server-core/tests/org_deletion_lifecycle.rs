@@ -2124,6 +2124,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Sharded per-organization active environment quota usage buckets
             // go with their organization (0149).
             "org_quota_usage_buckets:cascade",
+            // Per-organization rate-limit overrides go with their organization (0167).
+            "org_rate_limit_overrides:cascade",
             "org_subscriptions:cascade",
             "platform_access_profiles:cascade",
             "platform_credentials:cascade",

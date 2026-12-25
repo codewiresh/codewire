@@ -761,10 +761,32 @@ pub(super) async fn organization(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let organization = match admin_connect::organization(&state, cookie, &organization_id).await {
-        Ok(organization) => organization,
-        Err(error) => return admin_connect_error(error, &continuation, &headers),
-    };
+    let mut organization =
+        match admin_connect::organization(&state, cookie.clone(), &organization_id).await {
+            Ok(organization) => organization,
+            Err(error) => return admin_connect_error(error, &continuation, &headers),
+        };
+    match admin_connect::rate_limits::get_rate_limits_with_org_query(
+        &state,
+        cookie,
+        String::new(),
+        organization.id.clone(),
+        1,
+    )
+    .await
+    {
+        Ok(overview) => {
+            organization.rate_limit_overrides = overview
+                .org_overrides
+                .into_iter()
+                .filter(|item| item.org_id == organization.id)
+                .collect();
+            organization.per_org_rate_limit_names = overview.per_org_limit_names;
+        }
+        Err(_) => {
+            organization.rate_limits_unavailable = true;
+        }
+    }
     let token = page_csrf_token(&headers);
     let credit_key = uuid::Uuid::new_v4().simple().to_string();
     with_csrf_cookie(
@@ -1521,6 +1543,8 @@ fn quota_message(value: &str) -> &'static str {
         "usage-discount-saved" => "Usage discount saved.",
         "billing-plan-saved" => "Billing plan saved.",
         "credit-adjusted" => "Credit adjusted.",
+        "rate-limit-saved" => "Organization rate-limit override saved.",
+        "rate-limit-cleared" => "Organization rate-limit override removed.",
         other => organization_suspension::message(other),
     }
 }
@@ -1552,6 +1576,10 @@ fn quota_error(value: &str) -> &'static str {
             "Organization changes are temporarily unavailable; try again."
         }
         "confidential-unavailable" => "Confidential environments are temporarily unavailable.",
+        "rate-limit-invalid" => {
+            "That rate-limit change is not allowed. Only org-scoped limits can be overridden."
+        }
+        "rate-limit-invalid-count" => "Enter a whole number 0 or greater for the rate limit.",
         other => organization_suspension::error(other),
     }
 }

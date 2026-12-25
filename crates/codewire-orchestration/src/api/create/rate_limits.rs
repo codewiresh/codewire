@@ -18,8 +18,8 @@ use codewire_server_core::rate_limit;
 use sqlx::PgPool;
 
 use super::super::environments::{
-    coded, take_user_rate_limit_pair_with_valkey_or_default,
-    take_user_rate_limit_with_valkey_or_default,
+    coded, take_user_and_org_rate_limit_pair_with_valkey_or_default,
+    take_user_and_org_rate_limit_with_valkey_or_default,
 };
 
 /// Per-organization fallback sandbox create and start caps when neither
@@ -72,11 +72,26 @@ pub(crate) enum SandboxRatePolicy {
     /// Active organizations on `rate_card = 'unlimited'` are never rate limited
     /// on `sandbox_create`, `sandbox_create_hourly`, or `sandbox_start`.
     Unlimited,
-    Bounded(SandboxRateLimits),
+    Bounded {
+        /// Effective per-user caps (`user_override > org_override > global_setting > tier_default`).
+        user: SandboxRateLimits,
+        /// Effective per-organization caps (`org_override > tier_default`).
+        org: SandboxRateLimits,
+        /// Organization tier/plan fallback defaults (used by Postgres fallback).
+        tier_default: SandboxRateLimits,
+    },
 }
 
 impl SandboxRatePolicy {
-    pub(crate) const FREE: Self = Self::Bounded(SandboxRateLimits::FREE);
+    pub(crate) const FREE: Self = Self::bounded_uniform(SandboxRateLimits::FREE);
+
+    pub(crate) const fn bounded_uniform(limits: SandboxRateLimits) -> Self {
+        Self::Bounded {
+            user: limits,
+            org: limits,
+            tier_default: limits,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,7 +123,9 @@ pub(crate) fn classify_sandbox_rate_policy(facts: OrgRateLimitFacts<'_>) -> Sand
         return SandboxRatePolicy::Unlimited;
     }
     if facts.billing_exempt {
-        return SandboxRatePolicy::Bounded(facts.plan_limits.unwrap_or(SandboxRateLimits::EXEMPT));
+        return SandboxRatePolicy::bounded_uniform(
+            facts.plan_limits.unwrap_or(SandboxRateLimits::EXEMPT),
+        );
     }
     let active_plan = match (facts.sub_plan, facts.sub_status) {
         (Some(plan), Some(status)) => active_paid_plan_key(plan, status),
@@ -117,10 +134,12 @@ pub(crate) fn classify_sandbox_rate_policy(facts: OrgRateLimitFacts<'_>) -> Sand
     if active_plan.is_some()
         && let Some(limits) = facts.plan_limits
     {
-        return SandboxRatePolicy::Bounded(limits);
+        return SandboxRatePolicy::bounded_uniform(limits);
     }
     if facts.has_payment_method {
-        SandboxRatePolicy::Bounded(facts.plan_limits.unwrap_or(SandboxRateLimits::CARD_ON_FILE))
+        SandboxRatePolicy::bounded_uniform(
+            facts.plan_limits.unwrap_or(SandboxRateLimits::CARD_ON_FILE),
+        )
     } else {
         SandboxRatePolicy::FREE
     }
@@ -163,24 +182,61 @@ struct OrgRateLimitRow {
     plan_creates_per_minute: Option<i32>,
     plan_creates_per_hour: Option<i32>,
     plan_starts_per_minute: Option<i32>,
-    override_creates_per_minute: Option<i32>,
-    override_creates_per_hour: Option<i32>,
-    override_starts_per_minute: Option<i32>,
+    user_override_creates_per_minute: Option<i32>,
+    user_override_creates_per_hour: Option<i32>,
+    user_override_starts_per_minute: Option<i32>,
+    org_override_creates_per_minute: Option<i32>,
+    org_override_creates_per_hour: Option<i32>,
+    org_override_starts_per_minute: Option<i32>,
+    global_creates_per_minute: Option<i32>,
+    global_creates_per_hour: Option<i32>,
+    global_starts_per_minute: Option<i32>,
 }
 
-fn apply_limit_overrides(
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RateLimitOverrides {
+    pub(crate) user_cpm: Option<i32>,
+    pub(crate) user_cph: Option<i32>,
+    pub(crate) user_spm: Option<i32>,
+    pub(crate) org_cpm: Option<i32>,
+    pub(crate) org_cph: Option<i32>,
+    pub(crate) org_spm: Option<i32>,
+    pub(crate) global_cpm: Option<i32>,
+    pub(crate) global_cph: Option<i32>,
+    pub(crate) global_spm: Option<i32>,
+}
+
+pub(crate) fn apply_limit_overrides(
     policy: SandboxRatePolicy,
-    override_cpm: Option<i32>,
-    override_cph: Option<i32>,
-    override_spm: Option<i32>,
+    overrides: RateLimitOverrides,
 ) -> SandboxRatePolicy {
     match policy {
         SandboxRatePolicy::Unlimited => SandboxRatePolicy::Unlimited,
-        SandboxRatePolicy::Bounded(limits) => SandboxRatePolicy::Bounded(SandboxRateLimits {
-            creates_per_minute: override_cpm.unwrap_or(limits.creates_per_minute),
-            creates_per_hour: override_cph.unwrap_or(limits.creates_per_hour),
-            starts_per_minute: override_spm.unwrap_or(limits.starts_per_minute),
-        }),
+        SandboxRatePolicy::Bounded { tier_default, .. } => SandboxRatePolicy::Bounded {
+            user: SandboxRateLimits {
+                creates_per_minute: overrides
+                    .user_cpm
+                    .or(overrides.org_cpm)
+                    .or(overrides.global_cpm)
+                    .unwrap_or(tier_default.creates_per_minute),
+                creates_per_hour: overrides
+                    .user_cph
+                    .or(overrides.org_cph)
+                    .or(overrides.global_cph)
+                    .unwrap_or(tier_default.creates_per_hour),
+                starts_per_minute: overrides
+                    .user_spm
+                    .or(overrides.org_spm)
+                    .or(overrides.global_spm)
+                    .unwrap_or(tier_default.starts_per_minute),
+            },
+            org: SandboxRateLimits {
+                creates_per_minute: overrides.org_cpm.unwrap_or(tier_default.creates_per_minute),
+                creates_per_hour: overrides.org_cph.unwrap_or(tier_default.creates_per_hour),
+                starts_per_minute: overrides.org_spm.unwrap_or(tier_default.starts_per_minute),
+            },
+            tier_default,
+        },
     }
 }
 
@@ -196,24 +252,33 @@ async fn resolve_sandbox_rate_policy(
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_create'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_create')
-                  ) AS override_creates_per_minute,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_create_hourly'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_create_hourly')
-                  ) AS override_creates_per_hour,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_start'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_start')
-                  ) AS override_starts_per_minute
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_create')
+                      AS user_override_creates_per_minute,
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_create_hourly')
+                      AS user_override_creates_per_hour,
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_start')
+                      AS user_override_starts_per_minute,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_create')
+                      AS org_override_creates_per_minute,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_create_hourly')
+                      AS org_override_creates_per_hour,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_start')
+                      AS org_override_starts_per_minute,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_create')
+                      AS global_creates_per_minute,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_create_hourly')
+                      AS global_creates_per_hour,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_start')
+                      AS global_starts_per_minute
              FROM organizations o
              LEFT JOIN org_subscriptions os ON os.org_id = o.id
              LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
@@ -250,9 +315,17 @@ async fn resolve_sandbox_rate_policy(
             });
             apply_limit_overrides(
                 base,
-                row.override_creates_per_minute,
-                row.override_creates_per_hour,
-                row.override_starts_per_minute,
+                RateLimitOverrides {
+                    user_cpm: row.user_override_creates_per_minute,
+                    user_cph: row.user_override_creates_per_hour,
+                    user_spm: row.user_override_starts_per_minute,
+                    org_cpm: row.org_override_creates_per_minute,
+                    org_cph: row.org_override_creates_per_hour,
+                    org_spm: row.org_override_starts_per_minute,
+                    global_cpm: row.global_creates_per_minute,
+                    global_cph: row.global_creates_per_hour,
+                    global_spm: row.global_starts_per_minute,
+                },
             )
         }
         None => SandboxRatePolicy::FREE,
@@ -280,9 +353,15 @@ struct CreateOrgAdmissionRow {
     plan_creates_per_minute: Option<i32>,
     plan_creates_per_hour: Option<i32>,
     plan_starts_per_minute: Option<i32>,
-    override_creates_per_minute: Option<i32>,
-    override_creates_per_hour: Option<i32>,
-    override_starts_per_minute: Option<i32>,
+    user_override_creates_per_minute: Option<i32>,
+    user_override_creates_per_hour: Option<i32>,
+    user_override_starts_per_minute: Option<i32>,
+    org_override_creates_per_minute: Option<i32>,
+    org_override_creates_per_hour: Option<i32>,
+    org_override_starts_per_minute: Option<i32>,
+    global_creates_per_minute: Option<i32>,
+    global_creates_per_hour: Option<i32>,
+    global_starts_per_minute: Option<i32>,
 }
 
 pub(super) struct CreateOrgAdmissionContext {
@@ -355,24 +434,33 @@ pub(super) async fn load_create_org_admission_context(
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_create'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_create')
-                  ) AS override_creates_per_minute,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_create_hourly'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_create_hourly')
-                  ) AS override_creates_per_hour,
-                  COALESCE(
-                      (SELECT max_requests FROM rate_limit_overrides
-                        WHERE user_id = $2 AND name = 'sandbox_start'),
-                      (SELECT max_requests FROM rate_limit_settings
-                        WHERE name = 'sandbox_start')
-                  ) AS override_starts_per_minute
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_create')
+                      AS user_override_creates_per_minute,
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_create_hourly')
+                      AS user_override_creates_per_hour,
+                  (SELECT max_requests FROM rate_limit_overrides
+                    WHERE user_id = $2 AND name = 'sandbox_start')
+                      AS user_override_starts_per_minute,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_create')
+                      AS org_override_creates_per_minute,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_create_hourly')
+                      AS org_override_creates_per_hour,
+                  (SELECT max_requests FROM org_rate_limit_overrides
+                    WHERE org_id = $1 AND name = 'sandbox_start')
+                      AS org_override_starts_per_minute,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_create')
+                      AS global_creates_per_minute,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_create_hourly')
+                      AS global_creates_per_hour,
+                  (SELECT max_requests FROM rate_limit_settings
+                    WHERE name = 'sandbox_start')
+                      AS global_starts_per_minute
              FROM org_members m
              JOIN organizations o ON o.id = m.org_id
              LEFT JOIN environment_quotas q ON q.org_id = o.id
@@ -418,9 +506,17 @@ pub(super) async fn load_create_org_admission_context(
         });
         apply_limit_overrides(
             base,
-            row.override_creates_per_minute,
-            row.override_creates_per_hour,
-            row.override_starts_per_minute,
+            RateLimitOverrides {
+                user_cpm: row.user_override_creates_per_minute,
+                user_cph: row.user_override_creates_per_hour,
+                user_spm: row.user_override_starts_per_minute,
+                org_cpm: row.org_override_creates_per_minute,
+                org_cph: row.org_override_creates_per_hour,
+                org_spm: row.org_override_starts_per_minute,
+                global_cpm: row.global_creates_per_minute,
+                global_cph: row.global_creates_per_hour,
+                global_spm: row.global_starts_per_minute,
+            },
         )
     } else {
         SandboxRatePolicy::FREE
@@ -451,31 +547,35 @@ pub(super) async fn load_create_org_admission_context(
     })
 }
 
-/// Counts one Sandbox create against both of its limits (#3297, #7338, #7536):
-/// per-minute (`sandbox_create`) and per-hour (`sandbox_create_hourly`),
-/// bypassing completely on `rate_card = 'unlimited'` and otherwise selecting
-/// the fallback defaults from `org_id`'s plan and billing state in Postgres.
+/// Counts one Sandbox create against both per-user and per-org limits (#3297,
+/// #7338, #7536): per-minute (`sandbox_create`) and per-hour
+/// (`sandbox_create_hourly`), bypassing completely on `rate_card = 'unlimited'`
+/// and otherwise selecting the fallback defaults from `org_id`'s plan and
+/// billing state in Postgres.
 pub(crate) async fn take_create_limits(
     pool: &PgPool,
     user_id: &str,
     org_id: &str,
 ) -> AppResult<()> {
     let policy = resolve_sandbox_rate_policy(pool, org_id, user_id).await?;
-    take_create_limits_with_defaults(pool, user_id, policy).await
+    take_create_limits_with_defaults(pool, user_id, org_id, policy).await
 }
 
-/// Counts one Sandbox create against both rate limits atomically in Valkey
-/// when configured (`CODEWIRE_RATE_LIMIT_VALKEY_URL`), falling back to
-/// concurrent Postgres counters using the already-loaded [`SandboxRatePolicy`]
-/// from the pre-insert admission query (#7140, #7536, #8613).
+/// Counts one Sandbox create against per-user and per-org rate limits
+/// atomically in Valkey when configured (`CODEWIRE_RATE_LIMIT_VALKEY_URL`),
+/// falling back to concurrent Postgres counters using the already-loaded
+/// [`SandboxRatePolicy`] from the pre-insert admission query (#7140, #7536,
+/// #8613).
 pub(crate) async fn take_create_limits_with_defaults(
     pool: &PgPool,
     user_id: &str,
+    org_id: &str,
     policy: SandboxRatePolicy,
 ) -> AppResult<()> {
     take_create_limits_with_defaults_and_valkey(
         pool,
         user_id,
+        org_id,
         policy,
         rate_limit::global_valkey_rate_limiter(),
     )
@@ -485,34 +585,44 @@ pub(crate) async fn take_create_limits_with_defaults(
 pub(crate) async fn take_create_limits_with_defaults_and_valkey(
     pool: &PgPool,
     user_id: &str,
+    org_id: &str,
     policy: SandboxRatePolicy,
     valkey: Option<&rate_limit::ValkeyRateLimiter>,
 ) -> AppResult<()> {
-    let SandboxRatePolicy::Bounded(limits) = policy else {
+    let SandboxRatePolicy::Bounded {
+        user,
+        org,
+        tier_default,
+    } = policy
+    else {
         return Ok(());
     };
-    take_user_rate_limit_pair_with_valkey_or_default(
+    take_user_and_org_rate_limit_pair_with_valkey_or_default(
         valkey,
         pool,
         (
             &rate_limit::SANDBOX_CREATE,
-            limits.creates_per_minute,
-            limits.creates_per_minute,
+            user.creates_per_minute,
+            org.creates_per_minute,
+            tier_default.creates_per_minute,
         ),
         (
             &rate_limit::SANDBOX_CREATE_HOURLY,
-            limits.creates_per_hour,
-            limits.creates_per_hour,
+            user.creates_per_hour,
+            org.creates_per_hour,
+            tier_default.creates_per_hour,
         ),
         user_id,
+        org_id,
         "sandbox creates",
+        "organization sandbox creates",
     )
     .await
 }
 
-/// Counts one Sandbox start against `sandbox_start` (#7536, #8613), bypassing
-/// completely on `rate_card = 'unlimited'` and otherwise scaling the fallback
-/// cap by `org_id`'s plan and billing state.
+/// Counts one Sandbox start against `sandbox_start` for both `user_id` and
+/// `org_id` (#7536, #8613), bypassing completely on `rate_card = 'unlimited'`
+/// and otherwise scaling the fallback cap by `org_id`'s plan and billing state.
 pub(crate) async fn take_start_limit(pool: &PgPool, user_id: &str, org_id: &str) -> AppResult<()> {
     take_start_limit_with_valkey(
         pool,
@@ -529,19 +639,25 @@ pub(crate) async fn take_start_limit_with_valkey(
     org_id: &str,
     valkey: Option<&rate_limit::ValkeyRateLimiter>,
 ) -> AppResult<()> {
-    let SandboxRatePolicy::Bounded(limits) =
-        resolve_sandbox_rate_policy(pool, org_id, user_id).await?
+    let SandboxRatePolicy::Bounded {
+        user,
+        org,
+        tier_default,
+    } = resolve_sandbox_rate_policy(pool, org_id, user_id).await?
     else {
         return Ok(());
     };
-    take_user_rate_limit_with_valkey_or_default(
+    take_user_and_org_rate_limit_with_valkey_or_default(
         valkey,
         pool,
         &rate_limit::SANDBOX_START,
         user_id,
-        limits.starts_per_minute,
-        limits.starts_per_minute,
+        org_id,
+        user.starts_per_minute,
+        org.starts_per_minute,
+        tier_default.starts_per_minute,
         "sandbox starts",
+        "organization sandbox starts",
     )
     .await
 }

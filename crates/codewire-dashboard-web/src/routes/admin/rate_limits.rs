@@ -12,7 +12,8 @@ use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
 
 use super::{
-    ACCOUNTS_PATH, account_redirect, admin_action_page_context_for, admin_context, valid_identifier,
+    ACCOUNTS_PATH, account_redirect, admin_action_page_context_for, admin_context,
+    admin_redirect_to, organization_path, valid_identifier, valid_organization_id,
 };
 use crate::{
     admin_connect::{
@@ -40,7 +41,11 @@ pub(in crate::routes) struct RateLimitsQuery {
     #[serde(default)]
     q: String,
     #[serde(default)]
+    org_q: String,
+    #[serde(default)]
     user: String,
+    #[serde(default)]
+    org_id: String,
     #[serde(default)]
     message: String,
     #[serde(default)]
@@ -90,6 +95,27 @@ pub(in crate::routes) struct UserOverrideClearSubmission {
 }
 
 #[derive(Debug, Deserialize)]
+pub(in crate::routes) struct OrgOverrideSetSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    org_id: String,
+    name: String,
+    max_requests: String,
+    #[serde(default)]
+    org_q: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(in crate::routes) struct OrgOverrideClearSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    org_id: String,
+    name: String,
+    #[serde(default)]
+    org_q: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(in crate::routes) struct PlanRateLimitsUpdateSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -119,25 +145,44 @@ pub(in crate::routes) async fn page(
         };
     let token = page_csrf_token(&headers);
     let user_query = bounded_query(&query.q);
+    let org_query = bounded_query(&query.org_q);
     let prefill_user_id = if valid_identifier(&query.user) {
         query.user.clone()
+    } else {
+        String::new()
+    };
+    let prefill_org_id = if valid_organization_id(&query.org_id) {
+        query.org_id.clone()
     } else {
         String::new()
     };
     let mut page = RateLimitsPageView {
         csrf_token: token.clone(),
         user_query: user_query.clone(),
+        org_query: org_query.clone(),
         prefill_user_id,
+        prefill_org_id,
         ..Default::default()
     };
 
-    match rate_limits::get_rate_limits(&state, cookie.clone(), user_query, 100).await {
+    match rate_limits::get_rate_limits_with_org_query(
+        &state,
+        cookie.clone(),
+        user_query,
+        org_query,
+        100,
+    )
+    .await
+    {
         Ok(overview) => {
             page.global_limits = overview.global_limits;
             page.per_user_limit_names = overview.per_user_limit_names;
+            page.per_org_limit_names = overview.per_org_limit_names;
             page.user_overrides = overview.user_overrides;
+            page.org_overrides = overview.org_overrides;
             page.active_windows = overview.active_windows;
             page.matching_users = overview.matching_users;
+            page.matching_orgs = overview.matching_orgs;
         }
         Err(error) if error.code == ErrorCode::Unauthenticated => {
             return login_redirect(RATE_LIMITS_PATH, &headers);
@@ -386,6 +431,200 @@ pub(in crate::routes) async fn clear_user_override_from_accounts(
     }
 }
 
+/// Sets a per-organization rate-limit override from `/admin/rate-limits/`.
+pub(in crate::routes) async fn set_org_override(
+    State(state): State<AppState>,
+    Query(query): Query<RateLimitsQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<OrgOverrideSetSubmission>,
+) -> Response {
+    let (_, cookie) = match admin_action_page_context_for(
+        &state,
+        &headers,
+        &submission.csrf,
+        &query.org,
+        RATE_LIMITS_PATH,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let org_q = bounded_query(&submission.org_q);
+    if !valid_organization_id(&submission.org_id) {
+        return rate_limits_redirect_with_org_query(
+            &[("error", "org-not-found")],
+            &org_q,
+            &headers,
+        );
+    }
+    let Some(name) = valid_limit_name(&submission.name) else {
+        return rate_limits_redirect_with_org_query(&[("error", "invalid")], &org_q, &headers);
+    };
+    let Some(max_requests) = parse_non_negative_i32(&submission.max_requests) else {
+        return rate_limits_redirect_with_org_query(
+            &[("error", "invalid-count")],
+            &org_q,
+            &headers,
+        );
+    };
+    match rate_limits::set_org_rate_limit_override(
+        &state,
+        cookie,
+        submission.org_id,
+        name.to_owned(),
+        max_requests,
+    )
+    .await
+    {
+        Ok(()) => rate_limits_redirect_with_org_query(
+            &[("message", "org-override-saved"), ("limit", name)],
+            &org_q,
+            &headers,
+        ),
+        Err(error) => action_error_with_org_query(&error, &org_q, &headers),
+    }
+}
+
+/// Clears a per-organization rate-limit override from `/admin/rate-limits/`.
+pub(in crate::routes) async fn clear_org_override(
+    State(state): State<AppState>,
+    Query(query): Query<RateLimitsQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<OrgOverrideClearSubmission>,
+) -> Response {
+    let (_, cookie) = match admin_action_page_context_for(
+        &state,
+        &headers,
+        &submission.csrf,
+        &query.org,
+        RATE_LIMITS_PATH,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let org_q = bounded_query(&submission.org_q);
+    if !valid_organization_id(&submission.org_id) {
+        return rate_limits_redirect_with_org_query(
+            &[("error", "org-not-found")],
+            &org_q,
+            &headers,
+        );
+    }
+    let Some(name) = valid_limit_name(&submission.name) else {
+        return rate_limits_redirect_with_org_query(&[("error", "invalid")], &org_q, &headers);
+    };
+    match rate_limits::clear_org_rate_limit_override(
+        &state,
+        cookie,
+        submission.org_id,
+        name.to_owned(),
+    )
+    .await
+    {
+        Ok(true) => rate_limits_redirect_with_org_query(
+            &[("message", "org-override-cleared"), ("limit", name)],
+            &org_q,
+            &headers,
+        ),
+        Ok(false) => {
+            rate_limits_redirect_with_org_query(&[("message", "unchanged")], &org_q, &headers)
+        }
+        Err(error) => action_error_with_org_query(&error, &org_q, &headers),
+    }
+}
+
+/// Sets a per-organization rate-limit override from `/admin/organizations/{org_id}/`.
+pub(in crate::routes) async fn set_org_override_from_organization(
+    State(state): State<AppState>,
+    Query(query): Query<super::AdminQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<OrgOverrideSetSubmission>,
+) -> Response {
+    if !valid_organization_id(&submission.org_id) {
+        return error_page(WebError::NotFound);
+    }
+    let path = organization_path(&submission.org_id);
+    let (_, cookie) =
+        match admin_action_page_context_for(&state, &headers, &submission.csrf, &query.org, &path)
+            .await
+        {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let Some(name) = valid_limit_name(&submission.name) else {
+        return admin_redirect_to(&path, "", "rate-limit-invalid", &headers);
+    };
+    let Some(max_requests) = parse_non_negative_i32(&submission.max_requests) else {
+        return admin_redirect_to(&path, "", "rate-limit-invalid-count", &headers);
+    };
+    match rate_limits::set_org_rate_limit_override(
+        &state,
+        cookie,
+        submission.org_id,
+        name.to_owned(),
+        max_requests,
+    )
+    .await
+    {
+        Ok(()) => admin_redirect_to(&path, "rate-limit-saved", "", &headers),
+        Err(error) => match error.code {
+            ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+            ErrorCode::PermissionDenied => error_page(WebError::Forbidden),
+            ErrorCode::NotFound => admin_redirect_to(&path, "", "not-found", &headers),
+            ErrorCode::InvalidArgument => {
+                admin_redirect_to(&path, "", "rate-limit-invalid", &headers)
+            }
+            _ => admin_redirect_to(&path, "", "unavailable", &headers),
+        },
+    }
+}
+
+/// Clears a per-organization rate-limit override from `/admin/organizations/{org_id}/`.
+pub(in crate::routes) async fn clear_org_override_from_organization(
+    State(state): State<AppState>,
+    Query(query): Query<super::AdminQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<OrgOverrideClearSubmission>,
+) -> Response {
+    if !valid_organization_id(&submission.org_id) {
+        return error_page(WebError::NotFound);
+    }
+    let path = organization_path(&submission.org_id);
+    let (_, cookie) =
+        match admin_action_page_context_for(&state, &headers, &submission.csrf, &query.org, &path)
+            .await
+        {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let Some(name) = valid_limit_name(&submission.name) else {
+        return admin_redirect_to(&path, "", "rate-limit-invalid", &headers);
+    };
+    match rate_limits::clear_org_rate_limit_override(
+        &state,
+        cookie,
+        submission.org_id,
+        name.to_owned(),
+    )
+    .await
+    {
+        Ok(true) => admin_redirect_to(&path, "rate-limit-cleared", "", &headers),
+        Ok(false) => admin_redirect_to(&path, "features-unchanged", "", &headers),
+        Err(error) => match error.code {
+            ErrorCode::Unauthenticated => login_redirect(&path, &headers),
+            ErrorCode::PermissionDenied => error_page(WebError::Forbidden),
+            ErrorCode::NotFound => admin_redirect_to(&path, "", "not-found", &headers),
+            ErrorCode::InvalidArgument => {
+                admin_redirect_to(&path, "", "rate-limit-invalid", &headers)
+            }
+            _ => admin_redirect_to(&path, "", "unavailable", &headers),
+        },
+    }
+}
+
 pub(in crate::routes) async fn update_plan(
     State(state): State<AppState>,
     Query(query): Query<RateLimitsQuery>,
@@ -493,6 +732,20 @@ fn action_error_with_query(error: &ConnectError, q: &str, headers: &HeaderMap) -
     }
 }
 
+fn action_error_with_org_query(error: &ConnectError, org_q: &str, headers: &HeaderMap) -> Response {
+    match error.code {
+        ErrorCode::Unauthenticated => login_redirect(RATE_LIMITS_PATH, headers),
+        ErrorCode::PermissionDenied => error_page(WebError::Forbidden),
+        ErrorCode::NotFound => {
+            rate_limits_redirect_with_org_query(&[("error", "org-not-found")], org_q, headers)
+        }
+        ErrorCode::InvalidArgument => {
+            rate_limits_redirect_with_org_query(&[("error", "invalid")], org_q, headers)
+        }
+        _ => rate_limits_redirect_with_org_query(&[("error", "unavailable")], org_q, headers),
+    }
+}
+
 fn rate_limits_redirect(params: &[(&str, &str)], headers: &HeaderMap) -> Response {
     rate_limits_redirect_with_query(params, "", headers)
 }
@@ -510,6 +763,29 @@ fn rate_limits_redirect_with_query(
     }
     if !q.is_empty() {
         serializer.append_pair("q", q);
+    }
+    let query = serializer.finish();
+    let target = if query.is_empty() {
+        RATE_LIMITS_PATH.to_owned()
+    } else {
+        format!("{RATE_LIMITS_PATH}?{query}")
+    };
+    redirect(target, headers)
+}
+
+fn rate_limits_redirect_with_org_query(
+    params: &[(&str, &str)],
+    org_q: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in params {
+        if !value.is_empty() {
+            serializer.append_pair(name, value);
+        }
+    }
+    if !org_q.is_empty() {
+        serializer.append_pair("org_q", org_q);
     }
     let query = serializer.finish();
     let target = if query.is_empty() {
@@ -577,6 +853,14 @@ fn message_text(code: &str, limit: &str, plan: &str) -> String {
             Some(name) => format!("Per-user override removed for {name}."),
             None => "Per-user override removed.".to_owned(),
         },
+        "org-override-saved" => match valid_limit_name(limit) {
+            Some(name) => format!("Per-organization override saved for {name}."),
+            None => "Per-organization override saved.".to_owned(),
+        },
+        "org-override-cleared" => match valid_limit_name(limit) {
+            Some(name) => format!("Per-organization override removed for {name}."),
+            None => "Per-organization override removed.".to_owned(),
+        },
         "plan-saved" => match plan {
             "payg" => "Pay as you go rate limits saved.".to_owned(),
             "pro" => "Pro rate limits saved.".to_owned(),
@@ -596,6 +880,7 @@ fn error_text(code: &str) -> &'static str {
         }
         "invalid-count" => "Enter a whole number 0 or greater.",
         "user-not-found" => "That account could not be found.",
+        "org-not-found" => "That organization could not be found.",
         "plan-invalid" => "Plan rate limits must be positive whole numbers (at least 1).",
         "plan-stale" => "This plan changed since you opened it. Reload and try again.",
         "unavailable" => RATE_LIMITS_UNAVAILABLE,
