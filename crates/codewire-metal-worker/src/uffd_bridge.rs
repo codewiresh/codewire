@@ -28,6 +28,13 @@ use crate::uffd_scheduler::DownloadScheduler;
 /// `SCM_RIGHTS` handover over `<vm_state_dir>/uffd.sock`.
 pub const DEFAULT_UFFD_HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default bounded concurrency for concurrent `AsyncFd` UFFD demand-fault
+/// resolution workers (#8109, #8538).
+pub const DEFAULT_UFFD_FAULT_CONCURRENCY: usize = 16;
+
+/// Hard upper bound on concurrent UFFD demand-fault resolution workers per VM.
+pub const MAX_UFFD_FAULT_CONCURRENCY: usize = 64;
+
 /// Handshake request sent by `cw-metal-worker` to a restoring VMM over
 /// `uffd.sock` (optionally carrying an open `/dev/userfaultfd` descriptor via
 /// `SCM_RIGHTS` so the VMM can call `USERFAULTFD_IOC_NEW` while
@@ -99,19 +106,28 @@ pub enum UffdBridgeMode {
 #[cfg(target_os = "linux")]
 mod kernel_bridge {
     use std::io;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::FatalFaultCallback;
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+    use tokio::sync::{Semaphore, watch};
+    use tokio::task::{JoinHandle, JoinSet};
+
+    use super::{DEFAULT_UFFD_FAULT_CONCURRENCY, FatalFaultCallback, MAX_UFFD_FAULT_CONCURRENCY};
     use crate::error::WorkerError;
     use crate::uffd::linux_uffd::LinuxUffdSession;
     use crate::uffd::{HOST_PAGE_SIZE, UffdPager};
 
+    /// Maximum `UffdMsg` events drained per `read(2)` syscall.
+    const UFFD_READ_BATCH_SIZE: usize = 32;
+
     /// RAII anonymous `MAP_PRIVATE | MAP_ANONYMOUS` guest-RAM mapping.
     ///
     /// Note: any [`LinuxUffdSession`] registered over this mapping MUST be
-    /// dropped before [`AnonymousGuestMapping`] is unmapped.
+    /// unregistered before [`AnonymousGuestMapping`] is unmapped.
     pub struct AnonymousGuestMapping {
         ptr: NonNull<u8>,
         len: usize,
@@ -172,117 +188,286 @@ mod kernel_bridge {
         }
     }
 
-    fn abort_on_fatal_fault(
-        session: &LinuxUffdSession,
-        pager: &UffdPager,
-        stop_flag: &AtomicBool,
-        fatal_error: &Mutex<Option<String>>,
-        on_fatal_fault: Option<&FatalFaultCallback>,
-        reason: String,
-    ) {
-        {
-            let mut slot = fatal_error.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(reason.clone());
-            }
-        }
-        stop_flag.store(true, Ordering::Release);
-        pager.cancel();
-        // Unregister immediately so the kernel wakes any vCPU/thread blocked in
-        // `handle_userfault()` instead of leaving it permanently deadlocked.
-        session.unregister();
-        if let Some(cb) = on_fatal_fault {
-            cb(&reason);
+    /// Wrapper keeping `Arc<LinuxUffdSession>` alive for the exact lifetime of
+    /// its `tokio::io::unix::AsyncFd` epoll registration.
+    struct UffdFdRef(Arc<LinuxUffdSession>);
+
+    impl AsRawFd for UffdFdRef {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.raw_fd()
         }
     }
 
-    /// Spawn a dedicated OS fault-loop thread polling `session` and dispatching
-    /// each `UFFD_EVENT_PAGEFAULT` into `pager.handle_demand_fault(...)` on
-    /// `rt_handle`.
+    /// Running fault-dispatcher handle (direct Tokio task on multi-threaded
+    /// runtimes, or dedicated single-thread Tokio reactor thread when invoked
+    /// from a `current_thread` runtime so synchronous `read_guest_bytes` calls
+    /// in unit tests never deadlock).
+    pub enum FaultLoopHandle {
+        Task(JoinHandle<()>),
+        Thread(std::thread::JoinHandle<()>),
+    }
+
+    #[derive(Clone)]
+    struct FaultDispatcherContext {
+        session: Arc<LinuxUffdSession>,
+        pager: Arc<UffdPager>,
+        stop_flag: Arc<AtomicBool>,
+        stop_tx: watch::Sender<bool>,
+        fatal_error: Arc<Mutex<Option<String>>>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        mapping: Option<Arc<AnonymousGuestMapping>>,
+        concurrency: usize,
+    }
+
+    impl FaultDispatcherContext {
+        fn is_stopped(&self) -> bool {
+            self.stop_flag.load(Ordering::Acquire) || self.pager.is_cancelled()
+        }
+
+        fn abort_fatal(&self, reason: String) {
+            let first_abort = !self.stop_flag.swap(true, Ordering::AcqRel);
+            {
+                let mut slot = self
+                    .fatal_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(reason.clone());
+                }
+            }
+            let _ = self.stop_tx.send_replace(true);
+            self.pager.cancel();
+            if first_abort && let Some(cb) = self.on_fatal_fault.as_ref() {
+                cb(&reason);
+            }
+            // Unregister immediately so the kernel wakes any vCPU/thread
+            // blocked in `handle_userfault()` instead of deadlocking.
+            self.session.unregister();
+        }
+    }
+
+    fn spawn_fault_worker(
+        in_flight: &mut JoinSet<()>,
+        ctx: FaultDispatcherContext,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        guest_offset: u64,
+    ) {
+        in_flight.spawn(async move {
+            let _permit = permit;
+            let _mapping_guard = ctx.mapping.as_ref().map(Arc::clone);
+            if ctx.is_stopped() {
+                return;
+            }
+            if let Err(err) = ctx.pager.handle_demand_fault(guest_offset).await {
+                if ctx.stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let reason = format!(
+                    "kernel UFFD demand fault resolution failed at offset {guest_offset}: {err}"
+                );
+                tracing::warn!(
+                    snapshot_id = %ctx.pager.manifest().snapshot_id,
+                    guest_offset,
+                    error = %err,
+                    "kernel UFFD demand fault resolution failed; unregistering UFFD region"
+                );
+                ctx.abort_fatal(reason);
+            }
+        });
+    }
+
+    async fn run_async_fault_loop(async_fd: AsyncFd<UffdFdRef>, ctx: FaultDispatcherContext) {
+        let mut stop_rx = ctx.stop_tx.subscribe();
+        let permits = Arc::new(Semaphore::new(ctx.concurrency));
+        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut batch: Vec<u64> = Vec::with_capacity(UFFD_READ_BATCH_SIZE);
+
+        'outer: loop {
+            while let Some(joined) = in_flight.try_join_next() {
+                if let Err(err) = joined
+                    && err.is_panic()
+                {
+                    ctx.abort_fatal(format!("kernel UFFD fault worker panicked: {err}"));
+                    break 'outer;
+                }
+            }
+            if ctx.is_stopped() {
+                break;
+            }
+
+            let mut guard = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Err(err) = joined && err.is_panic() {
+                        ctx.abort_fatal(format!("kernel UFFD fault worker panicked: {err}"));
+                        break;
+                    }
+                    continue;
+                }
+                readable = async_fd.readable() => match readable {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let reason = format!("kernel UFFD AsyncFd readable error: {err}");
+                        tracing::warn!(
+                            snapshot_id = %ctx.pager.manifest().snapshot_id,
+                            error = %err,
+                            "kernel UFFD AsyncFd readable error; unregistering UFFD region"
+                        );
+                        ctx.abort_fatal(reason);
+                        break;
+                    }
+                },
+            };
+
+            loop {
+                if ctx.is_stopped() {
+                    break 'outer;
+                }
+                batch.clear();
+                match guard.try_io(|inner| {
+                    inner
+                        .get_ref()
+                        .0
+                        .try_read_pagefault_batch(&mut batch, UFFD_READ_BATCH_SIZE)
+                }) {
+                    Ok(Ok(_count)) => {
+                        for &guest_offset in &batch {
+                            if ctx.is_stopped() {
+                                break 'outer;
+                            }
+                            let permit = tokio::select! {
+                                biased;
+                                _ = stop_rx.changed() => break 'outer,
+                                acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                                    Ok(p) => p,
+                                    Err(_) => break 'outer,
+                                },
+                            };
+                            if ctx.is_stopped() {
+                                break 'outer;
+                            }
+                            spawn_fault_worker(&mut in_flight, ctx.clone(), permit, guest_offset);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let reason = format!("kernel UFFD fault loop read error: {err}");
+                        tracing::warn!(
+                            snapshot_id = %ctx.pager.manifest().snapshot_id,
+                            error = %err,
+                            "kernel UFFD fault loop read error; unregistering UFFD region"
+                        );
+                        ctx.abort_fatal(reason);
+                        break 'outer;
+                    }
+                    Err(_would_block) => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        in_flight.abort_all();
+    }
+
+    /// Spawn a bounded concurrent `AsyncFd` UFFD fault dispatcher.
+    ///
+    /// On multi-threaded Tokio runtimes (production `cw-metal-worker`), the
+    /// `AsyncFd` dispatcher and its bounded fault workers run directly on
+    /// `rt_handle` with zero dedicated OS threads. On `current_thread` runtimes
+    /// (e.g. default `#[tokio::test]`), it hosts the same async `AsyncFd`
+    /// dispatcher on a dedicated single-thread Tokio reactor so synchronous
+    /// `read_guest_bytes()` calls on the test thread cannot deadlock.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_fault_loop(
         session: Arc<LinuxUffdSession>,
         pager: Arc<UffdPager>,
         stop_flag: Arc<AtomicBool>,
+        stop_tx: watch::Sender<bool>,
         fatal_error: Arc<Mutex<Option<String>>>,
         on_fatal_fault: Option<FatalFaultCallback>,
+        mapping: Option<Arc<AnonymousGuestMapping>>,
+        concurrency: usize,
         rt_handle: tokio::runtime::Handle,
-    ) -> Result<std::thread::JoinHandle<()>, WorkerError> {
-        std::thread::Builder::new()
-            .name(format!("uffd-fault-{}", pager.manifest().snapshot_id))
+    ) -> Result<FaultLoopHandle, WorkerError> {
+        let bounded_concurrency = concurrency
+            .clamp(1, MAX_UFFD_FAULT_CONCURRENCY)
+            .max(1.min(DEFAULT_UFFD_FAULT_CONCURRENCY));
+        let ctx = FaultDispatcherContext {
+            session: Arc::clone(&session),
+            pager,
+            stop_flag,
+            stop_tx,
+            fatal_error,
+            on_fatal_fault,
+            mapping,
+            concurrency: bounded_concurrency,
+        };
+
+        if rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            let _enter = rt_handle.enter();
+            // SAFETY: `UffdFdRef` holds an `Arc<LinuxUffdSession>` whose
+            // `OwnedFd` stays open and valid until after `AsyncFd` drops.
+            let async_fd =
+                unsafe { AsyncFd::register_with_interest(UffdFdRef(session), Interest::READABLE) }
+                    .map_err(|err| WorkerError::Uffd(format!("register UFFD AsyncFd: {err}")))?;
+            let task = rt_handle.spawn(run_async_fault_loop(async_fd, ctx));
+            return Ok(FaultLoopHandle::Task(task));
+        }
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), WorkerError>>(1);
+        let thread_name = format!("uffd-async-{}", ctx.pager.manifest().snapshot_id);
+        let thread = std::thread::Builder::new()
+            .name(thread_name)
             .spawn(move || {
-                while !stop_flag.load(Ordering::Acquire) && !pager.is_cancelled() {
-                    match session.poll_readable(25) {
-                        Ok(false) => continue,
-                        Ok(true) => loop {
-                            if stop_flag.load(Ordering::Acquire) || pager.is_cancelled() {
-                                break;
-                            }
-                            match session.try_read_pagefault_offset() {
-                                Ok(Some(guest_offset)) => {
-                                    if let Err(err) =
-                                        rt_handle.block_on(pager.handle_demand_fault(guest_offset))
-                                    {
-                                        let reason = format!(
-                                            "kernel UFFD demand fault resolution failed at offset {guest_offset}: {err}"
-                                        );
-                                        tracing::warn!(
-                                            snapshot_id = %pager.manifest().snapshot_id,
-                                            guest_offset,
-                                            error = %err,
-                                            "kernel UFFD demand fault resolution failed; unregistering UFFD region"
-                                        );
-                                        abort_on_fatal_fault(
-                                            &session,
-                                            &pager,
-                                            &stop_flag,
-                                            &fatal_error,
-                                            on_fatal_fault.as_ref(),
-                                            reason,
-                                        );
-                                        return;
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    let reason = format!("kernel UFFD fault loop read error: {err}");
-                                    tracing::warn!(
-                                        snapshot_id = %pager.manifest().snapshot_id,
-                                        error = %err,
-                                        "kernel UFFD fault loop read error; unregistering UFFD region"
-                                    );
-                                    abort_on_fatal_fault(
-                                        &session,
-                                        &pager,
-                                        &stop_flag,
-                                        &fatal_error,
-                                        on_fatal_fault.as_ref(),
-                                        reason,
-                                    );
-                                    return;
-                                }
-                            }
-                        },
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(WorkerError::Uffd(format!(
+                            "build UFFD AsyncFd runtime: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    // SAFETY: `UffdFdRef` holds an `Arc<LinuxUffdSession>` whose
+                    // `OwnedFd` stays open and valid until after `AsyncFd` drops.
+                    let async_fd = match unsafe {
+                        AsyncFd::register_with_interest(UffdFdRef(session), Interest::READABLE)
+                    } {
+                        Ok(fd) => {
+                            let _ = ready_tx.send(Ok(()));
+                            fd
+                        }
                         Err(err) => {
-                            let reason = format!("kernel UFFD poll error: {err}");
-                            tracing::warn!(
-                                snapshot_id = %pager.manifest().snapshot_id,
-                                error = %err,
-                                "kernel UFFD poll error; unregistering UFFD region"
-                            );
-                            abort_on_fatal_fault(
-                                &session,
-                                &pager,
-                                &stop_flag,
-                                &fatal_error,
-                                on_fatal_fault.as_ref(),
-                                reason,
-                            );
+                            let _ = ready_tx.send(Err(WorkerError::Uffd(format!(
+                                "register UFFD AsyncFd: {err}"
+                            ))));
                             return;
                         }
-                    }
-                }
+                    };
+                    run_async_fault_loop(async_fd, ctx).await;
+                });
             })
-            .map_err(|err| WorkerError::Uffd(format!("spawn UFFD fault-loop thread: {err}")))
+            .map_err(|err| WorkerError::Uffd(format!("spawn UFFD AsyncFd thread: {err}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(FaultLoopHandle::Thread(thread)),
+            Ok(Err(err)) => {
+                // Join the thread that exited immediately on setup failure.
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(WorkerError::Uffd(
+                    "UFFD AsyncFd thread terminated before initialization".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -293,16 +478,17 @@ pub struct UffdBridge {
     mode: UffdBridgeMode,
     pager: Arc<UffdPager>,
     stop_flag: Arc<AtomicBool>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
     fatal_error: Arc<Mutex<Option<String>>>,
     prefetch_task: Mutex<Option<JoinHandle<Result<UffdPagerStats, WorkerError>>>>,
     #[cfg(target_os = "linux")]
-    fault_thread: Option<std::thread::JoinHandle<()>>,
+    fault_loop: Mutex<Option<kernel_bridge::FaultLoopHandle>>,
     #[cfg(target_os = "linux")]
     _kernel_session: Option<Arc<crate::uffd::linux_uffd::LinuxUffdSession>>,
     // Field drop order: `_kernel_session` MUST be declared before `_mapping` so
     // `UFFDIO_UNREGISTER` runs before `munmap`.
     #[cfg(target_os = "linux")]
-    _mapping: Option<kernel_bridge::AnonymousGuestMapping>,
+    _mapping: Option<Arc<kernel_bridge::AnonymousGuestMapping>>,
     in_memory_resolver: Option<Arc<InMemoryPageResolver>>,
 }
 
@@ -409,14 +595,15 @@ impl UffdBridge {
             WorkerError::Uffd("manifest total_memory_bytes exceeds host usize".into())
         })?;
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
         let fatal_error = Arc::new(Mutex::new(None));
 
         #[cfg(target_os = "linux")]
         if capability.supported {
-            let mapping = kernel_bridge::AnonymousGuestMapping::allocate(total_mem)?;
+            let mapping = Arc::new(kernel_bridge::AnonymousGuestMapping::allocate(total_mem)?);
             // SAFETY: `mapping` is a valid, page-aligned anonymous mapping of
-            // `total_mem` bytes, and `UffdBridge` drops `_kernel_session`
-            // (and joins `fault_thread`) before dropping `_mapping`.
+            // `total_mem` bytes, and `UffdBridge` (and every fault task) keeps
+            // `Arc<AnonymousGuestMapping>` alive until after `UFFDIO_UNREGISTER`.
             let session = Arc::new(unsafe {
                 crate::uffd::linux_uffd::LinuxUffdSession::register_region(
                     mapping.base_addr(),
@@ -433,12 +620,15 @@ impl UffdBridge {
             }
             let pager = Arc::new(pager);
             let rt_handle = tokio::runtime::Handle::current();
-            let fault_thread = kernel_bridge::spawn_fault_loop(
+            let fault_loop = kernel_bridge::spawn_fault_loop(
                 Arc::clone(&session),
                 Arc::clone(&pager),
                 Arc::clone(&stop_flag),
+                stop_tx.clone(),
                 Arc::clone(&fatal_error),
                 on_fatal_fault,
+                Some(Arc::clone(&mapping)),
+                DEFAULT_UFFD_FAULT_CONCURRENCY,
                 rt_handle,
             )?;
             let prefetch_task = if spawn_background_prefetch {
@@ -453,9 +643,10 @@ impl UffdBridge {
                 mode: UffdBridgeMode::KernelUffd,
                 pager,
                 stop_flag,
+                stop_tx,
                 fatal_error,
                 prefetch_task: Mutex::new(prefetch_task),
-                fault_thread: Some(fault_thread),
+                fault_loop: Mutex::new(Some(fault_loop)),
                 _kernel_session: Some(session),
                 _mapping: Some(mapping),
                 in_memory_resolver: None,
@@ -493,10 +684,11 @@ impl UffdBridge {
                     mode: UffdBridgeMode::InMemoryFallback,
                     pager,
                     stop_flag,
+                    stop_tx,
                     fatal_error,
                     prefetch_task: Mutex::new(prefetch_task),
                     #[cfg(target_os = "linux")]
-                    fault_thread: None,
+                    fault_loop: Mutex::new(None),
                     #[cfg(target_os = "linux")]
                     _kernel_session: None,
                     #[cfg(target_os = "linux")]
@@ -562,14 +754,18 @@ impl UffdBridge {
         }
         let pager = Arc::new(pager);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
         let fatal_error = Arc::new(Mutex::new(None));
         let rt_handle = tokio::runtime::Handle::current();
-        let fault_thread = kernel_bridge::spawn_fault_loop(
+        let fault_loop = kernel_bridge::spawn_fault_loop(
             Arc::clone(&session),
             Arc::clone(&pager),
             Arc::clone(&stop_flag),
+            stop_tx.clone(),
             Arc::clone(&fatal_error),
             on_fatal_fault,
+            None,
+            DEFAULT_UFFD_FAULT_CONCURRENCY,
             rt_handle,
         )?;
         let prefetch_task = if spawn_background_prefetch {
@@ -584,9 +780,10 @@ impl UffdBridge {
             mode: UffdBridgeMode::ExternalKernelUffd,
             pager,
             stop_flag,
+            stop_tx,
             fatal_error,
             prefetch_task: Mutex::new(prefetch_task),
-            fault_thread: Some(fault_thread),
+            fault_loop: Mutex::new(Some(fault_loop)),
             _kernel_session: Some(session),
             _mapping: None,
             in_memory_resolver: None,
@@ -693,6 +890,7 @@ impl UffdBridge {
     /// kernel UFFD region without requiring `&mut self`.
     pub fn cancel_and_abort(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        let _ = self.stop_tx.send_replace(true);
         self.pager.cancel();
         if let Some(handle) = self
             .prefetch_task
@@ -703,19 +901,40 @@ impl UffdBridge {
             handle.abort();
         }
         #[cfg(target_os = "linux")]
+        {
+            let guard = self
+                .fault_loop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(kernel_bridge::FaultLoopHandle::Task(task)) = guard.as_ref() {
+                task.abort();
+            }
+        }
+        #[cfg(target_os = "linux")]
         if let Some(session) = &self._kernel_session {
             session.unregister();
         }
     }
 
-    /// Stop background prefetch and the kernel fault-loop thread cleanly.
+    /// Stop background prefetch and the kernel fault-loop cleanly.
     pub fn shutdown(&mut self) {
         self.cancel_and_abort();
         #[cfg(target_os = "linux")]
-        if let Some(thread) = self.fault_thread.take() {
-            // Join errors indicate the fault thread panicked; nothing further to
-            // recover during teardown because the UFFD region is unregistered.
-            let _ = thread.join();
+        if let Some(handle) = self
+            .fault_loop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            match handle {
+                kernel_bridge::FaultLoopHandle::Task(task) => task.abort(),
+                kernel_bridge::FaultLoopHandle::Thread(thread) => {
+                    // Join errors indicate the fault thread panicked; nothing
+                    // further to recover during teardown because the UFFD
+                    // region is unregistered.
+                    let _ = thread.join();
+                }
+            }
         }
     }
 }

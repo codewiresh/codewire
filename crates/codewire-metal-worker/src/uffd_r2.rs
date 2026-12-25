@@ -965,7 +965,22 @@ impl ChunkSource for R2AeadChunkSource {
             .ok_or_else(|| WorkerError::NotFound(format!("{snapshot_id}:chunk:{chunk_index}")))?;
         let key = r2_chunk_object_key(&self.key_prefix, organization_id, snapshot_id, chunk_index)?;
         let sealed = self.store.get_object(&key).await?;
-        let decrypted = if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
+        let decrypted = if sealed.len() > 64 * 1024 {
+            let dek = self.dek.clone();
+            let org_id = organization_id.to_owned();
+            let snap_id = snapshot_id.to_owned();
+            let chunk_size_bytes = self.manifest.chunk_size_bytes;
+            let desc = desc.clone();
+            tokio::task::spawn_blocking(move || {
+                if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
+                    decrypt_r2_chunk_v2(&dek, &org_id, &snap_id, chunk_size_bytes, &desc, &sealed)
+                } else {
+                    decrypt_r2_chunk(&dek, &org_id, &snap_id, &desc, &sealed)
+                }
+            })
+            .await
+            .map_err(|err| WorkerError::Uffd(format!("R2 chunk decrypt task join failed: {err}")))?
+        } else if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
             decrypt_r2_chunk_v2(
                 &self.dek,
                 organization_id,

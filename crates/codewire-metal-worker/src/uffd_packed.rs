@@ -20,12 +20,8 @@
 //!   each bounded to this logical chunk's PFN range
 //! - `[4 + page_count * 4 ..]`: contiguous non-zero 4 KiB pages (`page_count * 4096` bytes)
 
-use std::io::Read as _;
-
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
@@ -33,6 +29,7 @@ use crate::uffd::{ChunkDescriptor, HOST_PAGE_SIZE, MAX_CHUNK_BYTES, MIN_CHUNK_BY
 use crate::uffd_r2::{
     R2_AEAD_TAG_BYTES, R2_AES_256_KEY_BYTES, R2_BASE_NONCE_BYTES, validate_org_id,
 };
+pub use crate::uffd_zstd::{compress_zstd_level1, decompress_zstd_bounded, zstd_backend_name};
 
 /// Fixed 8-byte binary header magic for zero-stripped zstd-packed AEAD chunks.
 pub const R2_CHUNK_MAGIC_V2: [u8; 8] = *b"CWUFD02\0";
@@ -285,36 +282,6 @@ pub fn unpack_nonzero_pages(
     }
 
     Ok(logical)
-}
-
-/// Compress bytes using pure-Rust Zstandard level 1 (`CompressionLevel::Fastest`).
-pub fn compress_zstd_level1(input: &[u8]) -> Vec<u8> {
-    compress_to_vec(input, CompressionLevel::Fastest)
-}
-
-/// Decompress a Zstandard frame with a strict maximum output byte cap
-/// (zip-bomb defense). Fails closed immediately if decoded output exceeds
-/// `max_bytes` or if the frame is malformed.
-pub fn decompress_zstd_bounded(
-    compressed: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, WorkerError> {
-    let cap = max_bytes.min(MAX_PACKED_UNCOMPRESSED_BYTES);
-    let mut decoder = StreamingDecoder::new(compressed).map_err(|err| {
-        WorkerError::EpochFencingViolation(format!("invalid zstd frame header: {err}"))
-    })?;
-    let limit = u64::try_from(cap.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut out = Vec::new();
-    let mut limited = (&mut decoder).take(limit);
-    limited.read_to_end(&mut out).map_err(|err| {
-        WorkerError::EpochFencingViolation(format!("zstd decompression failed: {err}"))
-    })?;
-    if out.len() > cap {
-        return Err(WorkerError::EpochFencingViolation(format!(
-            "decompressed CWUFD02 payload exceeds strict cap of {cap} bytes (zip-bomb defense)"
-        )));
-    }
-    Ok(out)
 }
 
 /// Encode canonical length-prefixed AAD for `CWUFD02\0` binding

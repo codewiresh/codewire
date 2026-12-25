@@ -648,6 +648,29 @@ pub mod linux_uffd {
             total_memory_bytes: u64,
         ) -> Result<Self, WorkerError> {
             validate_uffd_regions(&regions, total_memory_bytes)?;
+            // Ensure `O_NONBLOCK` is set so Tokio `AsyncFd` never blocks the
+            // reactor thread even if an external VMM passed a blocking fd.
+            // SAFETY: `fd` is a valid owned descriptor; `F_GETFL`/`F_SETFL`
+            // toggle only the non-blocking status flag.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(WorkerError::Uffd(format!(
+                    "fcntl(F_GETFL) on external uffd failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            if (flags & libc::O_NONBLOCK) == 0 {
+                // SAFETY: `fd` is a valid owned descriptor and `flags | O_NONBLOCK`
+                // preserves all existing status flags.
+                let set_rc =
+                    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                if set_rc < 0 {
+                    return Err(WorkerError::Uffd(format!(
+                        "fcntl(F_SETFL, O_NONBLOCK) on external uffd failed: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+            }
             let mut api = UffdioApi {
                 api: UFFD_API,
                 features: 0,
@@ -733,6 +756,10 @@ pub mod linux_uffd {
             self.fd.as_raw_fd()
         }
 
+        pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            std::os::fd::AsFd::as_fd(&self.fd)
+        }
+
         pub fn regions(&self) -> &[UffdRegionMapping] {
             &self.regions
         }
@@ -749,35 +776,59 @@ pub mod linux_uffd {
             usize::try_from(total).unwrap_or(usize::MAX)
         }
 
-        /// Non-blocking read of one pending `UFFD_EVENT_PAGEFAULT` from the
-        /// kernel, returning the fault's snapshot guest-RAM offset (`Ok(None)`
-        /// on `EAGAIN`/`EWOULDBLOCK`).
-        pub fn try_read_pagefault_offset(&self) -> Result<Option<u64>, WorkerError> {
-            let mut msg = std::mem::MaybeUninit::<UffdMsg>::zeroed();
+        /// Non-blocking batch read of up to `max_batch` pending
+        /// `UFFD_EVENT_PAGEFAULT` messages in a single `read(2)` syscall.
+        ///
+        /// Returns `Err(io::ErrorKind::WouldBlock)` when no faults are queued so
+        /// `tokio::io::unix::AsyncFd::readable()` + `try_io` clears epoll
+        /// readiness cleanly. Returns `Ok(Err(WorkerError))` on any protocol,
+        /// alignment, or I/O error so the caller can fail closed.
+        pub fn try_read_pagefault_batch(
+            &self,
+            out: &mut Vec<u64>,
+            max_batch: usize,
+        ) -> io::Result<Result<usize, WorkerError>> {
+            const STACK_BATCH_CAP: usize = 32;
+            let cap = max_batch.clamp(1, STACK_BATCH_CAP);
+            let msg_size = std::mem::size_of::<UffdMsg>();
+            let mut msgs = [std::mem::MaybeUninit::<UffdMsg>::zeroed(); STACK_BATCH_CAP];
             // SAFETY: `self.fd` is a valid non-blocking userfaultfd descriptor
-            // and `msg` points to a writable `UffdMsg` buffer matching kernel ABI.
+            // and `msgs[..cap]` is writable memory of `cap * sizeof(UffdMsg)` bytes.
             let n = unsafe {
                 libc::read(
                     self.fd.as_raw_fd(),
-                    msg.as_mut_ptr().cast::<libc::c_void>(),
-                    std::mem::size_of::<UffdMsg>(),
+                    msgs.as_mut_ptr().cast::<libc::c_void>(),
+                    cap * msg_size,
                 )
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(None);
+                    return Err(err);
                 }
-                return Err(WorkerError::Uffd(format!("read uffd_msg failed: {err}")));
+                return Ok(Err(WorkerError::Uffd(format!(
+                    "read uffd_msg batch failed: {err}"
+                ))));
             }
-            if n as usize != std::mem::size_of::<UffdMsg>() {
-                return Err(WorkerError::Uffd(format!(
-                    "short uffd_msg read: got {n} bytes, expected {}",
-                    std::mem::size_of::<UffdMsg>()
-                )));
+            let n_usize = usize::try_from(n).unwrap_or(0);
+            if n_usize == 0 || !n_usize.is_multiple_of(msg_size) {
+                return Ok(Err(WorkerError::Uffd(format!(
+                    "short uffd_msg batch read: got {n} bytes (expected non-zero multiple of {msg_size})"
+                ))));
             }
-            // SAFETY: Kernel wrote a complete `UffdMsg` into `msg`.
-            let msg = unsafe { msg.assume_init() };
+            let count = n_usize / msg_size;
+            for slot in msgs.iter().take(count) {
+                // SAFETY: Kernel wrote `count` complete `UffdMsg` structs.
+                let msg = unsafe { slot.assume_init() };
+                match self.resolve_pagefault_msg(msg) {
+                    Ok(offset) => out.push(offset),
+                    Err(err) => return Ok(Err(err)),
+                }
+            }
+            Ok(Ok(count))
+        }
+
+        fn resolve_pagefault_msg(&self, msg: UffdMsg) -> Result<u64, WorkerError> {
             if msg.event != UFFD_EVENT_PAGEFAULT {
                 return Err(WorkerError::Uffd(format!(
                     "unexpected userfaultfd event code {}",
@@ -788,12 +839,25 @@ pub mod linux_uffd {
             for region in &self.regions {
                 let end = region.host_addr.saturating_add(region.len);
                 if addr >= region.host_addr && addr < end {
-                    return Ok(Some(region.snapshot_offset + (addr - region.host_addr)));
+                    return Ok(region.snapshot_offset + (addr - region.host_addr));
                 }
             }
             Err(WorkerError::Uffd(format!(
                 "UFFD fault address 0x{addr:x} outside registered regions"
             )))
+        }
+
+        /// Non-blocking read of one pending `UFFD_EVENT_PAGEFAULT` from the
+        /// kernel, returning the fault's snapshot guest-RAM offset (`Ok(None)`
+        /// on `EAGAIN`/`EWOULDBLOCK`).
+        pub fn try_read_pagefault_offset(&self) -> Result<Option<u64>, WorkerError> {
+            let mut batch = Vec::with_capacity(1);
+            match self.try_read_pagefault_batch(&mut batch, 1) {
+                Ok(Ok(_)) => Ok(batch.pop()),
+                Ok(Err(err)) => Err(err),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(err) => Err(WorkerError::Uffd(format!("read uffd_msg failed: {err}"))),
+            }
         }
 
         /// Poll the `userfaultfd` descriptor for readability up to `timeout_ms`.

@@ -48,6 +48,7 @@ pub mod uffd_peer;
 pub mod uffd_r2;
 pub mod uffd_scheduler;
 pub mod uffd_snapshot;
+pub mod uffd_zstd;
 pub mod uid_pool;
 pub mod vmm;
 pub(crate) mod vmm_teardown;
