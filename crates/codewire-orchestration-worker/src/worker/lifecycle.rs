@@ -414,6 +414,7 @@ pub async fn handle_environment_stop(
                     .and_then(|s| s.stop_reason.as_deref()),
             )
             .await;
+            hibernate::maybe_upload_metal_v2_uffd_hibernate(runtime, &env, &arm_outcome).await;
             let previous = authority
                 .run_while_authoritative_for_states(
                     STOP_MUTATION_STATES,
@@ -733,6 +734,15 @@ async fn restart_workspace_bootstrap_with_restore(
     authority
         .run_external_mutation(states, runtime.reconcile_identity(&claim))
         .await?;
+    if authority
+        .run_external_mutation(
+            states,
+            hibernate::try_wake_metal_v2_uffd(runtime, env, restore_plan),
+        )
+        .await?
+    {
+        return Ok(());
+    }
     let restore_generation =
         hibernate::prepare_start_restore_generation(&ctx.pool, &env.id, restore_plan).await;
     authority

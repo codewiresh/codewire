@@ -354,6 +354,7 @@ impl MetalDriver {
         self.register_initial_overlay_route(&record, target_idx)
             .await?;
         self.record_vm_endpoint(&record.vm_id, target_idx);
+        self.record_env_vm(&record.environment_id, &record.vm_id);
 
         let uffd_stats = self
             .fetch_vm_uffd_stats_on(target_idx, &record.vm_id)
@@ -447,7 +448,7 @@ impl MetalDriver {
         Ok(Some(stats))
     }
 
-    fn pick_target_endpoint_avoiding(&self, avoid_idx: Option<usize>) -> usize {
+    pub(super) fn pick_target_endpoint_avoiding(&self, avoid_idx: Option<usize>) -> usize {
         let len = self.config.endpoints.len();
         let candidate = self.pick_endpoint_index();
         if len > 1 && avoid_idx == Some(candidate) {

@@ -291,6 +291,20 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.uffd_lazy_wake_metal_vm(req).await
     }
 
+    async fn hibernate_metal_vm_to_r2(
+        &self,
+        req: super::metal::MetalUffdHibernateRequest,
+    ) -> anyhow::Result<super::metal::MetalUffdHibernateOutcome> {
+        self.metal.hibernate_metal_vm_to_r2(req).await
+    }
+
+    async fn wake_metal_vm_from_r2_uffd(
+        &self,
+        req: super::metal::MetalUffdWakeRequest,
+    ) -> anyhow::Result<super::metal::MetalUffdWakeOutcome> {
+        self.metal.wake_metal_vm_from_r2_uffd(req).await
+    }
+
     async fn live_migrate_metal_vm(
         &self,
         vm_id: &str,

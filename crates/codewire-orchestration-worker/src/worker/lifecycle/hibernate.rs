@@ -9,9 +9,15 @@ use time::OffsetDateTime;
 use crate::daemon_rpc::{DaemonHibernate, environment_daemon_hibernate_for_worker};
 use crate::env_data::EnvironmentRow;
 use crate::hibernate_records::{self, HibernateRamBlobRef, HibernateRecord, HibernatedRecord};
+use crate::runtime::metal::{
+    MetalUffdHibernateOutcome, MetalUffdHibernateRequest, MetalUffdWakeOutcome,
+    MetalUffdWakeRequest,
+};
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::direct_pool::PodRamBlobDownloadEnv;
-use crate::sandbox::template::{StandardStorageLayout, supports_vm_sleep};
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_METAL_V2, StandardStorageLayout, supports_vm_sleep,
+};
 use crate::worker::WorkerContext;
 use crate::worker::activity_authority::ActivityAuthority;
 use codewire_orchestration_core::ram_blob::{
@@ -343,6 +349,133 @@ pub(super) async fn arm_pre_stop_hibernate(
         pod_name,
         pending_ram_blob,
     })
+}
+
+/// When a `metal-v2` non-confidential Sandbox has an armed hibernate and R2
+/// UFFD is configured on the runtime (`CW_METAL_R2_GATEWAY_URL`), captures a
+/// sparse indexed snapshot on the owning worker and streams its AEAD-encrypted
+/// RAM chunks to R2 (`POST /v1/snapshots/{id}/upload-r2`). Falls back cleanly
+/// to the existing local hibernate/stop path when unconfigured or on error, and
+/// refuses confidential SEV-SNP fail-closed (#8538, #8539).
+pub(super) async fn maybe_upload_metal_v2_uffd_hibernate(
+    runtime: &dyn RuntimeDriver,
+    env: &EnvironmentRow,
+    arm_outcome: &ArmHibernateOutcome,
+) {
+    if env.runtime_profile != RUNTIME_PROFILE_METAL_V2
+        || env.isolation_tier == "confidential"
+        || arm_outcome.armed().is_none()
+        || !runtime.metal_r2_uffd_enabled()
+    {
+        return;
+    }
+    let req = MetalUffdHibernateRequest {
+        environment_id: env.id.clone(),
+        organization_id: env.org_id.clone(),
+        operation_generation: env.operation_generation,
+        key_prefix: None,
+    };
+    match runtime.hibernate_metal_vm_to_r2(req).await {
+        Ok(MetalUffdHibernateOutcome::Uploaded(receipt)) => {
+            tracing::info!(
+                environment_id = %env.id,
+                vm_id = %receipt.vm_id,
+                snapshot_id = %receipt.snapshot_id,
+                source_node = %receipt.source_node,
+                uploaded_chunks = receipt.uploaded_chunks,
+                total_ciphertext_bytes = receipt.total_ciphertext_bytes,
+                "environment.stop: uploaded metal-v2 sparse hibernate snapshot to R2 for UFFD wake"
+            );
+        }
+        Ok(MetalUffdHibernateOutcome::Unconfigured) => {}
+        Ok(MetalUffdHibernateOutcome::NotFound) => {
+            tracing::debug!(
+                environment_id = %env.id,
+                "environment.stop: metal-v2 VM not found for R2 UFFD snapshot upload; continuing local stop"
+            );
+        }
+        Ok(MetalUffdHibernateOutcome::Forbidden { reason }) => {
+            tracing::warn!(
+                environment_id = %env.id,
+                reason = %reason,
+                "environment.stop: metal-v2 R2 UFFD hibernate refused fail-closed"
+            );
+        }
+        Ok(MetalUffdHibernateOutcome::Fallback { reason }) => {
+            tracing::warn!(
+                environment_id = %env.id,
+                reason = %reason,
+                "environment.stop: metal-v2 R2 UFFD hibernate fell back to local hibernate/stop"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                environment_id = %env.id,
+                error = %error,
+                "environment.stop: metal-v2 R2 UFFD hibernate failed; falling back to local hibernate/stop"
+            );
+        }
+    }
+}
+
+/// Attempts a cross-host `LaunchMode::UffdLazyWake` restore from R2 for a
+/// hibernated non-confidential `metal-v2` Sandbox when `CW_METAL_R2_GATEWAY_URL`
+/// is configured (#8538, #8539). Returns `Ok(true)` when the VM has been woken
+/// via UFFD (so local `scale_up` is skipped), `Ok(false)` to fall back cleanly
+/// to local hibernate restore, or `Err` on fail-closed refusal.
+pub(super) async fn try_wake_metal_v2_uffd(
+    runtime: &dyn RuntimeDriver,
+    env: &EnvironmentRow,
+    restore_plan: &StartRestorePlan,
+) -> anyhow::Result<bool> {
+    if env.runtime_profile != RUNTIME_PROFILE_METAL_V2
+        || env.isolation_tier == "confidential"
+        || !matches!(restore_plan, StartRestorePlan::Restore { .. })
+        || !runtime.metal_r2_uffd_enabled()
+    {
+        return Ok(false);
+    }
+    let req = MetalUffdWakeRequest {
+        environment_id: env.id.clone(),
+        organization_id: env.org_id.clone(),
+        operation_generation: env.operation_generation,
+        target_node_name: None,
+        image_digest: None,
+        claim_name_override: None,
+    };
+    match runtime.wake_metal_vm_from_r2_uffd(req).await {
+        Ok(MetalUffdWakeOutcome::Woken(receipt)) => {
+            tracing::info!(
+                environment_id = %env.id,
+                vm_id = %receipt.vm_id,
+                target_node = %receipt.target_node,
+                snapshot_id = %receipt.snapshot_id,
+                present_chunks = receipt.uffd_stats.present_chunks,
+                "environment.start: woke hibernated metal-v2 VM via R2 UffdLazyWake"
+            );
+            Ok(true)
+        }
+        Ok(MetalUffdWakeOutcome::UnconfiguredOrNoSnapshot) => Ok(false),
+        Ok(MetalUffdWakeOutcome::Forbidden { reason }) => {
+            anyhow::bail!("metal-v2 R2 UFFD lazy wake refused: {reason}")
+        }
+        Ok(MetalUffdWakeOutcome::Fallback { reason }) => {
+            tracing::warn!(
+                environment_id = %env.id,
+                reason = %reason,
+                "environment.start: metal-v2 R2 UFFD wake fell back to local restore"
+            );
+            Ok(false)
+        }
+        Err(error) => {
+            tracing::warn!(
+                environment_id = %env.id,
+                error = %error,
+                "environment.start: metal-v2 R2 UFFD wake errored; falling back to local restore"
+            );
+            Ok(false)
+        }
+    }
 }
 
 /// Step 2 (after `scale_down` delivers SIGTERM, running concurrently with
@@ -1282,5 +1415,112 @@ mod tests {
         }
         .await;
         db.finish(result).await
+    }
+
+    fn sample_metal_env(isolation_tier: &str) -> EnvironmentRow {
+        EnvironmentRow {
+            id: "env-metal-uffd".into(),
+            org_id: "org-metal".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            state: "stopping".into(),
+            desired_state: "stopped".into(),
+            external_cleanup_completed_at: None,
+            cpu_millicores: 2000,
+            memory_mb: 1024,
+            disk_gb: 20,
+            source_snapshot_id: None,
+            isolation_tier: isolation_tier.into(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: RUNTIME_PROFILE_METAL_V2.into(),
+            storage_layout: StandardStorageLayout::Filesystem,
+            systemd_environments_enabled: false,
+            never_ran: false,
+            ttl_seconds: None,
+            project_spec: codewire_project::ProjectSpec::default(),
+            operation_generation: 4,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(codewire_access::ManagedCredentialClients::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn metal_v2_uffd_lifecycle_helpers_gate_on_r2_config_and_refuse_confidential() {
+        let armed = ArmHibernateOutcome::Armed(ArmedHibernate {
+            reason: "user",
+            pod_name: "sandbox-env-metal-uffd".into(),
+            pending_ram_blob: None,
+        });
+        let restore_plan = StartRestorePlan::Restore {
+            restore_generation: 4,
+            ram_blob: None,
+        };
+
+        // 1. Unconfigured R2 UFFD: neither hibernate nor wake calls the metal UFFD hooks.
+        let unconf_rt = crate::runtime::fake::FakeRuntimeDriver::default();
+        let std_env = sample_metal_env("standard");
+        maybe_upload_metal_v2_uffd_hibernate(&unconf_rt, &std_env, &armed).await;
+        assert!(
+            !try_wake_metal_v2_uffd(&unconf_rt, &std_env, &restore_plan)
+                .await
+                .unwrap()
+        );
+        assert!(unconf_rt.uffd_hibernate_calls.lock().unwrap().is_empty());
+        assert!(unconf_rt.uffd_wake_calls.lock().unwrap().is_empty());
+
+        // 2. Confidential SEV-SNP: skipped/refused even when R2 UFFD is enabled.
+        let conf_rt = crate::runtime::fake::FakeRuntimeDriver {
+            has_metal: true,
+            metal_r2_uffd_enabled: true,
+            ..Default::default()
+        };
+        let conf_env = sample_metal_env("confidential");
+        maybe_upload_metal_v2_uffd_hibernate(&conf_rt, &conf_env, &armed).await;
+        assert!(
+            !try_wake_metal_v2_uffd(&conf_rt, &conf_env, &restore_plan)
+                .await
+                .unwrap()
+        );
+        assert!(conf_rt.uffd_hibernate_calls.lock().unwrap().is_empty());
+        assert!(conf_rt.uffd_wake_calls.lock().unwrap().is_empty());
+
+        // 3. Configured R2 UFFD on non-confidential metal-v2: dispatches both
+        //    hibernate upload and wake, and surfaces Forbidden fail-closed.
+        let enabled_rt = crate::runtime::fake::FakeRuntimeDriver {
+            has_metal: true,
+            metal_r2_uffd_enabled: true,
+            ..Default::default()
+        };
+        maybe_upload_metal_v2_uffd_hibernate(&enabled_rt, &std_env, &armed).await;
+        assert_eq!(enabled_rt.uffd_hibernate_calls.lock().unwrap().len(), 1);
+
+        // ColdStart never invokes UFFD wake.
+        assert!(
+            !try_wake_metal_v2_uffd(&enabled_rt, &std_env, &StartRestorePlan::ColdStart)
+                .await
+                .unwrap()
+        );
+        assert!(enabled_rt.uffd_wake_calls.lock().unwrap().is_empty());
+
+        // Fallback outcome falls back cleanly (Ok(false)).
+        *enabled_rt.uffd_wake_outcome.lock().unwrap() = Some(Ok(MetalUffdWakeOutcome::Fallback {
+            reason: "r2-timeout".into(),
+        }));
+        assert!(
+            !try_wake_metal_v2_uffd(&enabled_rt, &std_env, &restore_plan)
+                .await
+                .unwrap()
+        );
+        assert_eq!(enabled_rt.uffd_wake_calls.lock().unwrap().len(), 1);
+
+        // Forbidden outcome fails closed (Err).
+        *enabled_rt.uffd_wake_outcome.lock().unwrap() = Some(Ok(MetalUffdWakeOutcome::Forbidden {
+            reason: "confidential SEV-SNP forbidden".into(),
+        }));
+        let err = try_wake_metal_v2_uffd(&enabled_rt, &std_env, &restore_plan)
+            .await
+            .expect_err("Forbidden wake must fail closed");
+        assert!(err.to_string().contains("confidential"));
     }
 }

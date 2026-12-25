@@ -85,6 +85,11 @@ pub use tls::{
     CW_METAL_TLS_CLIENT_KEY_PATH_ENV, MetalTlsConfig,
 };
 mod tunnel;
+mod uffd_hibernate;
+pub use uffd_hibernate::{
+    MetalUffdHibernateOutcome, MetalUffdHibernateReceipt, MetalUffdHibernateRequest,
+    MetalUffdWakeOutcome, MetalUffdWakeRequest,
+};
 mod uffd_wake;
 pub use uffd_wake::{
     R2WakeSource, UffdLazyWakeReceipt, UffdLazyWakeRequest, UploadSnapshotR2Params,
@@ -184,6 +189,9 @@ pub struct MetalDriver {
         Mutex<HashMap<String, codewire_metal_worker::confidential::ConfidentialLaunchSpec>>,
     /// Staged capture restore specs recorded by `prepare_cold_claim` keyed by `vm_id`.
     prepared_restores: Mutex<HashMap<String, snapshots::PreparedMetalRestore>>,
+    /// Staged R2 UFFD hibernate metadata recorded by `hibernate_vm_to_r2` and
+    /// consumed by `wake_vm_from_r2_uffd`, keyed by `environment_id`.
+    hibernated_uffd: Mutex<HashMap<String, uffd_hibernate::StagedUffdHibernate>>,
     /// Bounded, short-TTL positive cache of verified local claim state
     /// (`VmRecord` and inline interception decision) so `attested_pod` avoids
     /// redundant cross-WAN `GET /v1/vms/{vm_id}` calls (#8109).
@@ -283,6 +291,7 @@ impl MetalDriver {
             sessions: Arc::new(SessionRegistry::new()),
             prepared_confidential: Mutex::new(HashMap::new()),
             prepared_restores: Mutex::new(HashMap::new()),
+            hibernated_uffd: Mutex::new(HashMap::new()),
             verified_claims: Mutex::new(attestation_cache::VerifiedClaimCache::new()),
         })
     }
@@ -979,6 +988,20 @@ impl RuntimeLifecycle for MetalDriver {
         self.uffd_lazy_wake_vm(req).await
     }
 
+    async fn hibernate_metal_vm_to_r2(
+        &self,
+        req: MetalUffdHibernateRequest,
+    ) -> anyhow::Result<MetalUffdHibernateOutcome> {
+        self.hibernate_vm_to_r2(req).await
+    }
+
+    async fn wake_metal_vm_from_r2_uffd(
+        &self,
+        req: MetalUffdWakeRequest,
+    ) -> anyhow::Result<MetalUffdWakeOutcome> {
+        self.wake_vm_from_r2_uffd(req).await
+    }
+
     async fn live_migrate_metal_vm(
         &self,
         vm_id: &str,
@@ -1317,6 +1340,7 @@ impl RuntimeLifecycle for MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&vm_id);
+        self.forget_hibernated_uffd(teardown.environment_id);
         Ok(())
     }
 

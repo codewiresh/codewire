@@ -146,6 +146,17 @@ pub struct FakeRuntimeDriver {
     pub direct_suspend_outcome: Mutex<Option<Result<super::DirectVmSleepOutcome, String>>>,
     /// Scripted outcome for `direct_resume_vm` (`None` returns `Unsupported`).
     pub direct_resume_outcome: Mutex<Option<Result<super::DirectVmSleepOutcome, String>>>,
+    /// Whether `metal_r2_uffd_enabled()` reports `true` on this fake driver.
+    pub metal_r2_uffd_enabled: bool,
+    /// Recorded `hibernate_metal_vm_to_r2` requests.
+    pub uffd_hibernate_calls: Mutex<Vec<super::metal::MetalUffdHibernateRequest>>,
+    /// Recorded `wake_metal_vm_from_r2_uffd` requests.
+    pub uffd_wake_calls: Mutex<Vec<super::metal::MetalUffdWakeRequest>>,
+    /// Scripted outcome for `hibernate_metal_vm_to_r2` (`None` returns `Unconfigured`).
+    pub uffd_hibernate_outcome:
+        Mutex<Option<Result<super::metal::MetalUffdHibernateOutcome, String>>>,
+    /// Scripted outcome for `wake_metal_vm_from_r2_uffd` (`None` returns `UnconfiguredOrNoSnapshot`).
+    pub uffd_wake_outcome: Mutex<Option<Result<super::metal::MetalUffdWakeOutcome, String>>>,
 }
 
 #[async_trait]
@@ -469,6 +480,34 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
 
     fn has_metal_driver(&self) -> bool {
         self.has_metal
+    }
+
+    fn metal_r2_uffd_enabled(&self) -> bool {
+        self.metal_r2_uffd_enabled
+    }
+
+    async fn hibernate_metal_vm_to_r2(
+        &self,
+        req: super::metal::MetalUffdHibernateRequest,
+    ) -> anyhow::Result<super::metal::MetalUffdHibernateOutcome> {
+        self.uffd_hibernate_calls.lock().unwrap().push(req);
+        match self.uffd_hibernate_outcome.lock().unwrap().clone() {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            None => Ok(super::metal::MetalUffdHibernateOutcome::Unconfigured),
+        }
+    }
+
+    async fn wake_metal_vm_from_r2_uffd(
+        &self,
+        req: super::metal::MetalUffdWakeRequest,
+    ) -> anyhow::Result<super::metal::MetalUffdWakeOutcome> {
+        self.uffd_wake_calls.lock().unwrap().push(req);
+        match self.uffd_wake_outcome.lock().unwrap().clone() {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            None => Ok(super::metal::MetalUffdWakeOutcome::UnconfiguredOrNoSnapshot),
+        }
     }
 
     async fn direct_suspend_vm(

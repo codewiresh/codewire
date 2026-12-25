@@ -398,6 +398,30 @@ pub trait RuntimeLifecycle: Send + Sync {
         )
     }
 
+    /// Hibernate a `metal-v2` VM by capturing a sparse snapshot and uploading
+    /// its AEAD-encrypted RAM chunks to the configured R2 gateway (#8538/#8539).
+    /// Non-metal drivers and unconfigured gateways return
+    /// [`metal::MetalUffdHibernateOutcome::Unconfigured`].
+    async fn hibernate_metal_vm_to_r2(
+        &self,
+        req: metal::MetalUffdHibernateRequest,
+    ) -> anyhow::Result<metal::MetalUffdHibernateOutcome> {
+        let _ = req;
+        Ok(metal::MetalUffdHibernateOutcome::Unconfigured)
+    }
+
+    /// Wake a hibernated `metal-v2` VM from its staged R2 UFFD snapshot via
+    /// `LaunchMode::UffdLazyWake` (#8538/#8539). Non-metal drivers and
+    /// unconfigured gateways return
+    /// [`metal::MetalUffdWakeOutcome::UnconfiguredOrNoSnapshot`].
+    async fn wake_metal_vm_from_r2_uffd(
+        &self,
+        req: metal::MetalUffdWakeRequest,
+    ) -> anyhow::Result<metal::MetalUffdWakeOutcome> {
+        let _ = req;
+        Ok(metal::MetalUffdWakeOutcome::UnconfiguredOrNoSnapshot)
+    }
+
     /// Execute a cryptographically epoch-fenced live migration of a `metal-v2`
     /// VM onto `target_node` (#8109 M2). Non-metal drivers fail closed.
     async fn live_migrate_metal_vm(
