@@ -339,14 +339,14 @@ where
                 .backend
                 .validation_error(violations, request_id.as_deref()));
         }
-        let revoked = self
-            .backend
-            .admit_stream(&ctx, &request.org_id, &request.environment_id)
-            .await?;
-        let daemon = self
-            .backend
-            .daemon(&ctx, &request.org_id, &request.environment_id)
-            .await?;
+        let (revoked, daemon) = tokio::join!(
+            self.backend
+                .admit_stream(&ctx, &request.org_id, &request.environment_id),
+            self.backend
+                .daemon(&ctx, &request.org_id, &request.environment_id),
+        );
+        let revoked = revoked?;
+        let daemon = daemon?;
         daemon
             .require_ready(&[DAEMON_CAPABILITY_FILES])
             .await
@@ -436,14 +436,14 @@ where
             self.backend
                 .validation_error(vec![violation], request_id.as_deref())
         })?;
-        let revoked = self
-            .backend
-            .admit_stream(&ctx, &header.org_id, &header.environment_id)
-            .await?;
-        let daemon = self
-            .backend
-            .daemon(&ctx, &header.org_id, &header.environment_id)
-            .await?;
+        let (revoked, daemon) = tokio::join!(
+            self.backend
+                .admit_stream(&ctx, &header.org_id, &header.environment_id),
+            self.backend
+                .daemon(&ctx, &header.org_id, &header.environment_id),
+        );
+        let revoked = revoked?;
+        let daemon = daemon?;
         daemon
             .require_ready(&[DAEMON_CAPABILITY_FILES])
             .await
@@ -529,14 +529,14 @@ where
             self.backend
                 .validation_error(vec![violation], request_id.as_deref())
         })?;
-        let revoked = self
-            .backend
-            .admit_stream(&ctx, &header.org_id, &header.environment_id)
-            .await?;
-        let daemon = self
-            .backend
-            .daemon(&ctx, &header.org_id, &header.environment_id)
-            .await?;
+        let (revoked, daemon) = tokio::join!(
+            self.backend
+                .admit_stream(&ctx, &header.org_id, &header.environment_id),
+            self.backend
+                .daemon(&ctx, &header.org_id, &header.environment_id),
+        );
+        let revoked = revoked?;
+        let daemon = daemon?;
         daemon
             .require_ready(&[DAEMON_CAPABILITY_FILES])
             .await
@@ -795,7 +795,7 @@ async fn upload_to_daemon<B: FileBackend>(
             staging.abort().await;
             return Err(upload_canceled());
         }
-        if let Err(error) = staged.push(&staging.client, &chunk).await {
+        if let Err(error) = staged.push_owned(&staging.client, chunk).await {
             staged.abort().await;
             staging.abort().await;
             return Err(backend.daemon_error(error, request_id.as_deref()));
@@ -944,7 +944,7 @@ async fn upload_part_to_daemon<B: FileBackend>(
             truncate_staged_to_written(&daemon, &mut staged).await;
             return Err(upload_canceled());
         }
-        if let Err(error) = staged.push(&daemon, &chunk).await {
+        if let Err(error) = staged.push_owned(&daemon, chunk).await {
             truncate_staged_to_written(&daemon, &mut staged).await;
             return Err(daemon_error(error));
         }

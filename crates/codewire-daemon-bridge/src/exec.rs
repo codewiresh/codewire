@@ -85,6 +85,11 @@ pub trait ExecBackend: Clone + Send + Sync + 'static {
         org_id: &str,
         environment_id: &str,
     ) -> Result<DaemonClient, connectrpc::ConnectError>;
+
+    /// Called once both stream admission (if any) and daemon resolution have
+    /// succeeded, so best-effort audit hooks never fire for rejected requests
+    /// when `admit_stream` and `daemon` run concurrently.
+    fn on_exec_admitted(&self, _ctx: &RequestContext, _org_id: &str, _environment_id: &str) {}
 }
 
 #[derive(Clone)]
@@ -137,6 +142,8 @@ where
             .backend
             .daemon(&ctx, &request.org_id, &request.environment_id)
             .await?;
+        self.backend
+            .on_exec_admitted(&ctx, &request.org_id, &request.environment_id);
         let start = daemon_start(
             request.command,
             request.working_dir,
@@ -213,14 +220,16 @@ where
             self.backend
                 .validation_error(violations, request_id.as_deref())
         })?;
-        let revoked = self
-            .backend
-            .admit_stream(&ctx, &request.org_id, &request.environment_id)
-            .await?;
-        let daemon = self
-            .backend
-            .daemon(&ctx, &request.org_id, &request.environment_id)
-            .await?;
+        let (revoked, daemon) = tokio::join!(
+            self.backend
+                .admit_stream(&ctx, &request.org_id, &request.environment_id),
+            self.backend
+                .daemon(&ctx, &request.org_id, &request.environment_id),
+        );
+        let revoked = revoked?;
+        let daemon = daemon?;
+        self.backend
+            .on_exec_admitted(&ctx, &request.org_id, &request.environment_id);
         let session = daemon
             .start_run_closed_stdin(daemon_start(
                 request.command,
@@ -306,14 +315,16 @@ where
             self.backend
                 .validation_error(violations, request_id.as_deref())
         })?;
-        let revoked = self
-            .backend
-            .admit_stream(&ctx, &start.org_id, &start.environment_id)
-            .await?;
-        let daemon = self
-            .backend
-            .daemon(&ctx, &start.org_id, &start.environment_id)
-            .await?;
+        let (revoked, daemon) = tokio::join!(
+            self.backend
+                .admit_stream(&ctx, &start.org_id, &start.environment_id),
+            self.backend
+                .daemon(&ctx, &start.org_id, &start.environment_id),
+        );
+        let revoked = revoked?;
+        let daemon = daemon?;
+        self.backend
+            .on_exec_admitted(&ctx, &start.org_id, &start.environment_id);
         let session = daemon
             .start_run(daemon_start(
                 start.command,
@@ -1317,6 +1328,176 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+        harness.shutdown().await;
+    }
+
+    #[derive(Clone)]
+    struct ConcurrentExecBackend {
+        daemon: DaemonClient,
+        barrier: Arc<tokio::sync::Barrier>,
+        admit_err: Option<connectrpc::ErrorCode>,
+        daemon_err: Option<connectrpc::ErrorCode>,
+        admitted_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ExecBackend for ConcurrentExecBackend {
+        fn authorize(&self, _ctx: &RequestContext) -> Result<(), connectrpc::ConnectError> {
+            Ok(())
+        }
+
+        async fn admit_stream(
+            &self,
+            _ctx: &RequestContext,
+            _org_id: &str,
+            _environment_id: &str,
+        ) -> Result<Option<crate::drain::EndSignal>, connectrpc::ConnectError> {
+            self.barrier.wait().await;
+            if let Some(code) = self.admit_err {
+                return Err(connectrpc::ConnectError::new(code, "access revoked"));
+            }
+            Ok(None)
+        }
+
+        fn validation_error(
+            &self,
+            _violations: Vec<FieldViolation>,
+            _request_id: Option<&str>,
+        ) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::invalid_argument("invalid")
+        }
+
+        fn daemon_error(
+            &self,
+            error: DaemonClientError,
+            _request_id: Option<&str>,
+        ) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::internal(format!("{error:?}"))
+        }
+
+        fn timeout_error(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::deadline_exceeded("timeout")
+        }
+
+        fn output_limit_error(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::resource_exhausted("output limit")
+        }
+
+        fn invalid_daemon_frame(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::internal("invalid frame")
+        }
+
+        async fn daemon(
+            &self,
+            _ctx: &RequestContext,
+            _org_id: &str,
+            _environment_id: &str,
+        ) -> Result<DaemonClient, connectrpc::ConnectError> {
+            self.barrier.wait().await;
+            if let Some(code) = self.daemon_err {
+                return Err(connectrpc::ConnectError::new(code, "daemon unavailable"));
+            }
+            Ok(self.daemon.clone())
+        }
+
+        fn on_exec_admitted(&self, _ctx: &RequestContext, _org_id: &str, _environment_id: &str) {
+            self.admitted_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_exec_runs_admit_stream_and_daemon_concurrently() {
+        let harness = DaemonHarness::spawn().await;
+        let admitted_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ConcurrentExecBackend {
+            daemon: harness.client().await,
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            admit_err: None,
+            daemon_err: None,
+            admitted_calls: Arc::clone(&admitted_calls),
+        };
+        let bridge = ExecBridge::new(backend);
+        let message = proto::StreamExecRequest {
+            org_id: "org-1".into(),
+            environment_id: "env-1".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            ..Default::default()
+        };
+        let body = bytes::Bytes::from(buffa::Message::encode_to_vec(&message));
+        let view = proto::StreamExecRequest::decode_view(&body).expect("decode stream exec view");
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            proto::ExecService::stream_exec(
+                &bridge,
+                RequestContext::default(),
+                ServiceRequest::from_parts(&view, &body),
+            ),
+        )
+        .await
+        .expect("admit_stream and daemon must run concurrently")
+        .expect("stream exec started")
+        .body;
+
+        let mut exit_code = None;
+        while let Some(item) = stream.next().await {
+            if let proto::StreamExecResponse {
+                event: Some(proto::stream_exec_response::Event::ExitCode(code)),
+                ..
+            } = item.expect("stream frame")
+            {
+                exit_code = Some(code);
+            }
+        }
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(
+            admitted_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "on_exec_admitted must fire once after both admission and daemon succeed"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_exec_preserves_admit_error_precedence_and_skips_on_exec_admitted() {
+        let harness = DaemonHarness::spawn().await;
+        let admitted_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ConcurrentExecBackend {
+            daemon: harness.client().await,
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            admit_err: Some(connectrpc::ErrorCode::Unauthenticated),
+            daemon_err: Some(connectrpc::ErrorCode::Unavailable),
+            admitted_calls: Arc::clone(&admitted_calls),
+        };
+        let bridge = ExecBridge::new(backend);
+        let message = proto::StreamExecRequest {
+            org_id: "org-1".into(),
+            environment_id: "env-1".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            ..Default::default()
+        };
+        let body = bytes::Bytes::from(buffa::Message::encode_to_vec(&message));
+        let view = proto::StreamExecRequest::decode_view(&body).expect("decode stream exec view");
+        let err = match tokio::time::timeout(
+            Duration::from_secs(5),
+            proto::ExecService::stream_exec(
+                &bridge,
+                RequestContext::default(),
+                ServiceRequest::from_parts(&view, &body),
+            ),
+        )
+        .await
+        .expect("admit_stream and daemon must run concurrently")
+        {
+            Ok(_) => panic!("expected unauthenticated error from admit_stream"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, connectrpc::ErrorCode::Unauthenticated);
+        assert_eq!(
+            admitted_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "on_exec_admitted must not fire when admit_stream rejects"
+        );
         harness.shutdown().await;
     }
 }

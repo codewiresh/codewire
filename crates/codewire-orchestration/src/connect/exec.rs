@@ -131,9 +131,27 @@ impl ExecBackend for PlatformExecBackend {
             resolve_environment_daemon_target(&self.state, &user, &org_id, &environment_id)
                 .await
                 .map_err(|error| render(&error, request_id(ctx)))?;
-        // Access is already granted by `resolve_environment_daemon_target`;
-        // record the best-effort Exec audit fold on the bounded background lane
-        // so Exec/StreamExec never stall on synchronous audit DB round-trips.
+        connect_environment_daemon_bridge_client(&self.state, &target)
+            .await
+            .map_err(|error| render(&error, request_id(ctx)))
+    }
+
+    fn on_exec_admitted(&self, ctx: &RequestContext, org_id: &str, environment_id: &str) {
+        let Ok(caller) = auth_caller(ctx) else {
+            return;
+        };
+        let (user, org_id) = match caller {
+            codewire_server_core::connect::AuthenticatedCaller::User(user) => {
+                (user.clone(), org_id.to_owned())
+            }
+            codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => (
+                super::sandbox_self::sandbox_acting_user(sandbox),
+                sandbox.org_id.clone(),
+            ),
+        };
+        // Access and stream admission are already granted; record the
+        // best-effort Exec audit fold on the bounded background lane so
+        // Exec/StreamExec never stall on synchronous audit DB round-trips.
         super::audit::spawn_exec_access_for_org(
             self.state.clone(),
             codewire_server_core::connect::auth_context(ctx)
@@ -142,11 +160,8 @@ impl ExecBackend for PlatformExecBackend {
             user,
             ctx.headers().clone(),
             org_id,
-            environment_id,
+            environment_id.to_owned(),
         );
-        connect_environment_daemon_bridge_client(&self.state, &target)
-            .await
-            .map_err(|error| render(&error, request_id(ctx)))
     }
 }
 

@@ -105,6 +105,28 @@ impl StagedWrites {
         Ok(())
     }
 
+    /// Owned counterpart of [`Self::push`] that avoids copying chunk buffers
+    /// when `self.buffer` is empty (e.g. 512 KiB chunks from `cw cp`).
+    pub(super) async fn push_owned(
+        &mut self,
+        daemon: &DaemonClient,
+        bytes: Vec<u8>,
+    ) -> Result<(), DaemonClientError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.buffer.is_empty() {
+            if bytes.len() < UPLOAD_WRITE_BYTES {
+                self.buffer = bytes;
+                return Ok(());
+            }
+            if bytes.len() <= UPLOAD_MAX_WRITE_BYTES {
+                return self.dispatch(daemon, bytes).await;
+            }
+        }
+        self.push(daemon, &bytes).await
+    }
+
     /// Writes whatever is buffered and waits for every in-flight batch to finish.
     pub(super) async fn flush(&mut self, daemon: &DaemonClient) -> Result<(), DaemonClientError> {
         while !self.buffer.is_empty() {

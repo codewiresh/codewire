@@ -722,10 +722,14 @@ impl Fence {
         recheck: impl Future<Output = Result<(), Refused>>,
     ) -> Result<Watch, Refused> {
         let watch = self.register(admitted, current_snapshot(pool).await?);
-        recheck.await?;
-        if let Some(org_id) = &admitted.organization {
-            recheck_membership(pool, &admitted.user_id, org_id).await?;
-        }
+        let (recheck_result, membership_result) = tokio::join!(recheck, async {
+            match admitted.organization.as_deref() {
+                Some(org_id) => recheck_membership(pool, &admitted.user_id, org_id).await,
+                None => Ok(()),
+            }
+        });
+        recheck_result?;
+        membership_result?;
         Ok(watch)
     }
 
