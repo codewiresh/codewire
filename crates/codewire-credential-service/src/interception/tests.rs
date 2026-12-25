@@ -333,3 +333,114 @@ async fn every_sweep_pass_logs_one_line_whether_or_not_it_found_anything() {
     assert!(all[1].contains("complete=false"), "{}", all[1]);
     sweep.shutdown().await;
 }
+
+#[derive(Default)]
+struct CountingPods {
+    reads: Mutex<HashMap<String, PodRead>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingPods {
+    fn set(&self, name: &str, read: PodRead) {
+        self.reads.lock().unwrap().insert(name.to_owned(), read);
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PodReader for Arc<CountingPods> {
+    async fn read(&self, namespace: &str, name: &str) -> PodRead {
+        assert_eq!(namespace, "sandboxes");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reads
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or(PodRead::NotFound)
+    }
+}
+
+struct CountingMetalVms {
+    reply: Mutex<MetalVmRead>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingMetalVms {
+    fn new(reply: MetalVmRead) -> Arc<Self> {
+        Arc::new(Self {
+            reply: Mutex::new(reply),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, reply: MetalVmRead) {
+        *self.reply.lock().unwrap() = reply;
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MetalVmReader for Arc<CountingMetalVms> {
+    async fn read(&self, _uid: &str, _name: &str) -> MetalVmRead {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reply.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn sandbox_prefixed_metal_vm_skips_k8s_pod_lookup_and_preserves_fallback() {
+    let k8s = Arc::new(CountingPods::default());
+    let pods = SandboxPods::new(k8s.clone(), "sandboxes".to_owned());
+    let metal = CountingMetalVms::new(MetalVmRead::Found {
+        name: "sandbox-env-1".to_owned(),
+    });
+
+    // 1. Metal V2 VM (`sandbox-*`) hits Postgres first with zero K8s API calls.
+    let checked = check_intercepted_pod(&pods, &metal, POD, "sandbox-env-1")
+        .await
+        .expect("metal-v2 VM admitted");
+    assert_eq!(checked.namespace, METAL_V2_NAMESPACE);
+    assert_eq!(checked.name, "sandbox-env-1");
+    assert_eq!(checked.uid, POD);
+    assert_eq!(metal.call_count(), 1);
+    assert_eq!(k8s.call_count(), 0);
+
+    // 2. K8s Pod with `sandbox-*` prefix falls back to K8s when metal returns NotFound.
+    metal.set(MetalVmRead::NotFound);
+    k8s.set("sandbox-k8s-1", running(POD));
+    let checked = check_intercepted_pod(&pods, &metal, POD, "sandbox-k8s-1")
+        .await
+        .expect("k8s fallback admitted");
+    assert_eq!(checked.namespace, "sandboxes");
+    assert_eq!(checked.name, "sandbox-k8s-1");
+    assert_eq!(k8s.call_count(), 1);
+
+    // 3. When metal lookup is Unavailable and K8s returns NotFound, fail closed with Unavailable.
+    metal.set(MetalVmRead::Unavailable);
+    let err = check_intercepted_pod(&pods, &metal, POD, "sandbox-missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, InterceptionCaError::Unavailable));
+
+    // 4. When metal lookup is Unavailable but K8s has a live broker Pod, still admit it.
+    let checked = check_intercepted_pod(&pods, &metal, POD, "sandbox-k8s-1")
+        .await
+        .expect("k8s pod still admitted when metal reader is unavailable");
+    assert_eq!(checked.namespace, "sandboxes");
+
+    // 5. Non-`sandbox-*` Pod (e.g. K8s warm pool) checks K8s first with zero metal calls.
+    let metal_before = metal.call_count();
+    k8s.set("cw-dpool-1", running(POD));
+    let checked = check_intercepted_pod(&pods, &metal, POD, "cw-dpool-1")
+        .await
+        .expect("warm pool pod admitted via K8s");
+    assert_eq!(checked.namespace, "sandboxes");
+    assert_eq!(metal.call_count(), metal_before);
+}

@@ -458,6 +458,63 @@ impl<R: PodReader, M: MetalVmReader> PlatformInterceptionCas<R, M> {
             store,
         }
     }
+
+    async fn check_checked_pod(
+        &self,
+        pod_uid: &str,
+        pod_name: &str,
+    ) -> Result<CheckedPod, InterceptionCaError> {
+        check_intercepted_pod(&self.pods, &self.metal_vms, pod_uid, pod_name).await
+    }
+}
+
+/// Resolves a live broker-mode K8s Pod or bound `metal-v2` VM for
+/// `EnsureInterceptionCa`. `metal-v2` VMs always use the `sandbox-` prefix, so
+/// checking `metal_vms` first avoids a guaranteed Kubernetes API 404 round-trip
+/// on every `metal-v2` interception handshake while preserving full fallback to
+/// Kubernetes Pods of the same prefix.
+async fn check_intercepted_pod<R: PodReader, M: MetalVmReader>(
+    pods: &SandboxPods<R>,
+    metal_vms: &M,
+    pod_uid: &str,
+    pod_name: &str,
+) -> Result<CheckedPod, InterceptionCaError> {
+    if pod_name.starts_with("sandbox-") {
+        let metal_unavailable = match metal_vms.read(pod_uid, pod_name).await {
+            MetalVmRead::Found { name } => {
+                return Ok(CheckedPod {
+                    uid: pod_uid.to_owned(),
+                    namespace: METAL_V2_NAMESPACE.to_owned(),
+                    name,
+                    restoring: false,
+                });
+            }
+            MetalVmRead::NotFound => false,
+            MetalVmRead::Unavailable => true,
+        };
+        return match pods.check(pod_uid, pod_name).await {
+            Ok(checked) => Ok(checked),
+            Err(PodRefusal::NotFoundOrOtherUid) if metal_unavailable => {
+                Err(InterceptionCaError::Unavailable)
+            }
+            Err(refusal) => Err(pod_refusal(refusal)),
+        };
+    }
+
+    match pods.check(pod_uid, pod_name).await {
+        Ok(checked) => Ok(checked),
+        Err(PodRefusal::NotFoundOrOtherUid) => match metal_vms.read(pod_uid, pod_name).await {
+            MetalVmRead::Found { name } => Ok(CheckedPod {
+                uid: pod_uid.to_owned(),
+                namespace: METAL_V2_NAMESPACE.to_owned(),
+                name,
+                restoring: false,
+            }),
+            MetalVmRead::NotFound => Err(InterceptionCaError::Denied),
+            MetalVmRead::Unavailable => Err(InterceptionCaError::Unavailable),
+        },
+        Err(refusal) => Err(pod_refusal(refusal)),
+    }
 }
 
 #[async_trait]
@@ -465,22 +522,7 @@ impl<R: PodReader + 'static, M: MetalVmReader + 'static> InterceptionCas
     for PlatformInterceptionCas<R, M>
 {
     async fn ensure(&self, pod_uid: &str, pod_name: &str) -> Result<Vec<u8>, InterceptionCaError> {
-        let checked = match self.pods.check(pod_uid, pod_name).await {
-            Ok(checked) => checked,
-            Err(PodRefusal::NotFoundOrOtherUid) => {
-                match self.metal_vms.read(pod_uid, pod_name).await {
-                    MetalVmRead::Found { name } => CheckedPod {
-                        uid: pod_uid.to_owned(),
-                        namespace: METAL_V2_NAMESPACE.to_owned(),
-                        name,
-                        restoring: false,
-                    },
-                    MetalVmRead::NotFound => return Err(InterceptionCaError::Denied),
-                    MetalVmRead::Unavailable => return Err(InterceptionCaError::Unavailable),
-                }
-            }
-            Err(refusal) => return Err(pod_refusal(refusal)),
-        };
+        let checked = self.check_checked_pod(pod_uid, pod_name).await?;
         self.store
             .ensure_interception_ca(checked.intercepted())
             .await

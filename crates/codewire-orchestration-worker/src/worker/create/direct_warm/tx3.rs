@@ -454,6 +454,7 @@ pub(in super::super) struct SinglePassCreateTx3Input {
     pub org_mutation_lease_id: Option<String>,
     pub created_audit_event: Option<crate::audit::Event>,
     pub deferred_metal_binding: Option<DeferredMetalInlineBinding>,
+    pub inline_host_key: Option<String>,
 }
 
 pub(in super::super) struct DirectCreateTx3Input {
@@ -521,9 +522,46 @@ pub(in super::super) async fn commit_direct_create_tx3(
             org_mutation_lease_id: input.org_mutation_lease_id,
             created_audit_event: input.created_audit_event,
             deferred_metal_binding: None,
+            inline_host_key: None,
         },
     )
     .await
+}
+
+/// Records an inline-bound `metal-v2` VM's SSH host public key inside TX3 when
+/// TX1 was pre-committed before `POST /v1/vms` (before `TokensAck` returned the
+/// host key), pruning any stale released keys for the environment in one query.
+async fn apply_inline_host_key_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    env_id: &str,
+    operation_generation: i64,
+    pod_uid: &str,
+    host_public_key_openssh: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"WITH pruned_keys AS (
+               DELETE FROM sandbox_ssh_host_keys k
+                WHERE k.environment_id = $1
+                  AND k.pod_uid <> $2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sandbox_workspace_bindings w
+                       WHERE w.environment_id = k.environment_id
+                         AND w.pod_uid = k.pod_uid
+                         AND w.released_at IS NULL
+                  )
+           )
+           INSERT INTO sandbox_ssh_host_keys
+               (environment_id, operation_generation, pod_uid, public_key)
+           VALUES ($1, $3, $2, $4)
+           ON CONFLICT (pod_uid) DO NOTHING"#,
+    )
+    .bind(env_id)
+    .bind(pod_uid)
+    .bind(operation_generation)
+    .bind(host_public_key_openssh)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Folds the `metal-v2` inline-bound workspace binding, plain interception
@@ -651,6 +689,15 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
             })),
             input.accepted,
         );
+    } else if let Some(host_key) = input.inline_host_key.as_deref() {
+        apply_inline_host_key_in_tx(
+            &mut tx,
+            env_id,
+            final_env.operation_generation,
+            &pod_uid,
+            host_key,
+        )
+        .await?;
     }
     let eligible_noop_setup = can_fast_path_noop_setup(
         &final_env,

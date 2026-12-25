@@ -1196,6 +1196,7 @@ async fn db_plain_metal_inline_bound_tx3_records_ssh_host_key_and_prunes_release
                     host_public_key_openssh: Some(HOST_KEY.to_owned()),
                     bind_duration_ms: 1,
                 }),
+                inline_host_key: None,
             },
         )
         .await?;
@@ -1299,6 +1300,108 @@ async fn db_credentialed_metal_inline_bound_tx1_records_ssh_host_key_and_is_idem
         ensure!(
             recorded == Some((1, POD_CRED.to_owned(), HOST_KEY.to_owned())),
             "expected current_host_key_with_pod to return the recorded inline key, got {recorded:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Result<()> {
+    const ENV_PRE: &str = "550e8400-e29b-41d4-a716-446655440103";
+    const POD_PRE_RELEASED: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb03";
+    const POD_PRE_ACTIVE: &str = "7e7b20f6-0bd2-4f11-8b16-9c239851eb04";
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let authority = seed_pending_metal_inline_env(&db, ENV_PRE).await?;
+
+        // 1. Pre-commit TX1 without a host key, then release on fallback/error.
+        let (_row, _clients) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_PRE,
+            "sandbox-pre",
+            POD_PRE_RELEASED,
+            true,
+            None,
+            std::time::Instant::now(),
+        )
+        .await?;
+        super::metal_inline::release_precommitted_credentialed_inline_tx1(
+            &db.pool,
+            ENV_PRE,
+            POD_PRE_RELEASED,
+        )
+        .await?;
+
+        let released: bool = sqlx::query_scalar(
+            "SELECT released_at IS NOT NULL FROM sandbox_workspace_bindings WHERE pod_uid = $1",
+        )
+        .bind(POD_PRE_RELEASED)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(released, "pre-committed binding must be marked released");
+
+        let backend_cleared: bool = sqlx::query_scalar(
+            "SELECT pod_uid IS NULL AND bound_at IS NULL \
+               FROM sandbox_environment_backend \
+              WHERE environment_id = $1 AND namespace = $2",
+        )
+        .bind(ENV_PRE)
+        .bind(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            backend_cleared,
+            "backend pod_uid and bound_at must be cleared on pre-commit release"
+        );
+
+        // 2. Pre-commit TX1 without host key, then fold SSH host key into TX3.
+        let (_row, _clients) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_PRE,
+            "sandbox-pre",
+            POD_PRE_ACTIVE,
+            true,
+            None,
+            std::time::Instant::now(),
+        )
+        .await?;
+        let outcome = super::direct_warm::commit_single_pass_create_tx3(
+            &authority,
+            super::direct_warm::SinglePassCreateTx3Input {
+                target: super::direct_warm::SinglePassCreateTarget {
+                    namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2.to_owned(),
+                    claim_name: "sandbox-pre".to_owned(),
+                    claim_uid: POD_PRE_ACTIVE.to_owned(),
+                    pod_name: "sandbox-pre".to_owned(),
+                    pod_uid: POD_PRE_ACTIVE.to_owned(),
+                    pod_ip: "100.96.0.43".to_owned(),
+                },
+                proven_pod_uid: POD_PRE_ACTIVE.to_owned(),
+                gateway_meta: None,
+                daemon_ready: true,
+                defaults_generation: Some(1),
+                daemon_msg_meta: None,
+                accepted: Some(std::time::Duration::from_millis(25)),
+                org_mutation_lease_id: None,
+                created_audit_event: None,
+                deferred_metal_binding: None,
+                inline_host_key: Some(HOST_KEY.to_owned()),
+            },
+        )
+        .await?;
+        ensure!(outcome.handover.setup_completed());
+
+        let recorded =
+            crate::workspace_binding::current_host_key_with_pod(&db.pool, ENV_PRE).await?;
+        ensure!(
+            recorded == Some((1, POD_PRE_ACTIVE.to_owned(), HOST_KEY.to_owned())),
+            "expected TX3 to record pre-committed inline host key, got {recorded:?}"
         );
         Ok(())
     }

@@ -178,12 +178,78 @@ pub async fn try_metal_v2_inline_create(
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
     let profile = start_profile(&ctx.sandbox_cfg, &row);
+
+    // Subscribe to host-key notifications BEFORE TX1 commits so we never miss
+    // a fast `BindWorkspace` / `RecordHostKey` notification on this replica.
+    let host_key_notify = ctx
+        .host_key_notifications
+        .as_ref()
+        .map(|hub| hub.subscribe(env_id));
+
+    // For credentialed inline-bound creates, pre-commit TX1 BEFORE `POST /v1/vms`
+    // using the deterministic `(vm_id, pre_claim_uid)` carried in
+    // `SignedInlineBinding`. Because `cw-metal-worker` delivers the binding over
+    // vsock during `POST /v1/vms`, the guest immediately dials `cw-egress` ->
+    // `EgressService::Admit` -> `EnsureInterceptionCa`; pre-committing TX1
+    // ensures Postgres already has the live `metal-v2` binding row so attempt #1
+    // mints the per-Pod CA without a 503 + 500ms guest backoff, and wakes
+    // `credential_relay_loop` in parallel with `POST /v1/vms`.
+    let bind_started = Instant::now();
+    let mut active_managed_clients_encoded = pre_captured.managed_credential_clients.clone();
+    let precommitted_credentialed_binding =
+        if has_credentials && let Some(spec) = claim_opts.inline_binding.as_ref() {
+            let expected_vm_id = claim_opts
+                .claim_name_override
+                .clone()
+                .unwrap_or_else(|| crate::sandbox::claim_name(env_id));
+            let pre_claim_uid = spec.pod_uid.clone();
+            let (locked_env, captured_clients) = commit_credentialed_inline_tx1(
+                authority,
+                env_id,
+                &expected_vm_id,
+                &pre_claim_uid,
+                wants_interception,
+                None,
+                bind_started,
+            )
+            .await?;
+            row = locked_env;
+            active_managed_clients_encoded = captured_clients;
+            observe_create_stage(
+                StartStage::WorkspaceBind,
+                StartPath::Cold,
+                profile,
+                bind_started.elapsed(),
+            );
+            Some((expected_vm_id, pre_claim_uid))
+        } else {
+            None
+        };
+
     let claim_started = Instant::now();
 
     // Launch the VM on `cw-metal-worker` outside any Postgres transaction so
     // DB connections are never held across VM boot/restore latency.
-    let created =
-        await_external_mutation(runtime.claim_with_details(&placement, &claim_opts)).await?;
+    let created = match await_external_mutation(runtime.claim_with_details(&placement, &claim_opts))
+        .await
+    {
+        Ok(created) => created,
+        Err(err) => {
+            if let Some((_, pre_claim_uid)) = precommitted_credentialed_binding.as_ref()
+                && let Err(cleanup_err) =
+                    release_precommitted_credentialed_inline_tx1(&ctx.pool, env_id, pre_claim_uid)
+                        .await
+            {
+                tracing::warn!(
+                    environment_id = env_id,
+                    pod_uid = %pre_claim_uid,
+                    error = %cleanup_err,
+                    "failed to release pre-committed credentialed metal-v2 binding after claim error"
+                );
+            }
+            return Err(err);
+        }
+    };
     let claim_elapsed = claim_started.elapsed();
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
     let vm_id = created.claim.name;
@@ -200,25 +266,48 @@ pub async fn try_metal_v2_inline_create(
         claim_elapsed,
     );
 
-    // Subscribe to host-key notifications BEFORE TX1 commits so we never miss
-    // a fast `BindWorkspace` / `RecordHostKey` notification on this replica.
-    let host_key_notify = ctx
-        .host_key_notifications
-        .as_ref()
-        .map(|hub| hub.subscribe(env_id));
+    let precommit_matched = match precommitted_credentialed_binding.as_ref() {
+        Some((expected_vm_id, pre_claim_uid))
+            if inline_bound && vm_id == *expected_vm_id && claim_uid == *pre_claim_uid =>
+        {
+            true
+        }
+        Some((_, pre_claim_uid)) => {
+            release_precommitted_credentialed_inline_tx1(&ctx.pool, env_id, pre_claim_uid).await?;
+            false
+        }
+        None => false,
+    };
 
     // When `inline_bound = true` and plain (`!has_credentials`), `MetalDriver`
     // already delivered `SignedInlineBinding` over vsock and no `EgressService::Admit`
     // binding lookup is required before readiness: skip TX1 and fold the
     // workspace-binding, trust, egress, host-key, and claim rows into TX3 (#8613).
     //
-    // When `inline_bound = true` and `has_credentials`, commit TX1 now with
-    // `interception = wants_interception` so `EgressService::Admit` sees the live
-    // binding immediately (minting the per-Pod CA on attempt #1) and
-    // `credential_relay_loop` prepares the relay without waiting for the 1s tick (#8109).
-    let bind_started = Instant::now();
-    let mut active_managed_clients_encoded = pre_captured.managed_credential_clients.clone();
-    let deferred_metal_binding = if inline_bound && !has_credentials {
+    // When `inline_bound = true` and `has_credentials`, TX1 was normally
+    // pre-committed above; only commit here if the worker returned a different
+    // `(vm_id, claim_uid)` (for example, a 409 conflict adopting an existing VM).
+    let mut tx3_inline_host_key: Option<String> = None;
+    let deferred_metal_binding = if precommit_matched {
+        if let Some(host_key) = inline_host_key.as_deref() {
+            if claimed_member_ip.is_none() {
+                record_inline_host_key(
+                    &ctx.pool,
+                    env_id,
+                    row.operation_generation,
+                    &claim_uid,
+                    host_key,
+                )
+                .await?;
+            } else {
+                tx3_inline_host_key = Some(host_key.to_owned());
+            }
+            if let Some(hub) = &ctx.host_key_notifications {
+                hub.notify(env_id);
+            }
+        }
+        None
+    } else if inline_bound && !has_credentials {
         let Some(captured) = pod_scope_capture(&row) else {
             anyhow::bail!("metal-v2 inline create: workspace bootstrap capture missing");
         };
@@ -469,6 +558,7 @@ pub async fn try_metal_v2_inline_create(
                 .map(|handle| handle.lease_id().to_owned()),
             created_audit_event,
             deferred_metal_binding,
+            inline_host_key: tx3_inline_host_key,
         },
     )
     .await?;
@@ -710,6 +800,72 @@ pub(super) async fn commit_credentialed_inline_tx1(
     );
     tx.commit().await?;
     Ok((locked_env, captured.managed_credential_clients))
+}
+
+/// Releases an unused pre-committed credentialed `metal-v2` TX1 binding when
+/// `POST /v1/vms` fails, falls back to non-inline bind, or adopts an existing
+/// VM under a different `claim_uid`.
+pub(super) async fn release_precommitted_credentialed_inline_tx1(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    pre_claim_uid: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"WITH rel AS (
+               UPDATE sandbox_workspace_bindings
+                  SET released_at = now()
+                WHERE pod_uid = $1
+                  AND environment_id = $2
+                  AND released_at IS NULL
+           )
+           UPDATE sandbox_environment_backend
+              SET pod_uid = NULL,
+                  bound_at = NULL
+            WHERE environment_id = $2
+              AND namespace = $3
+              AND pod_uid = $1"#,
+    )
+    .bind(pre_claim_uid)
+    .bind(env_id)
+    .bind(RUNTIME_PROFILE_METAL_V2)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records an inline-bound VM's SSH host public key immediately when
+/// `claimed_member_ip` was absent and `prove_access_fast` must run before TX3.
+async fn record_inline_host_key(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    operation_generation: i64,
+    pod_uid: &str,
+    host_public_key_openssh: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"WITH pruned_keys AS (
+               DELETE FROM sandbox_ssh_host_keys k
+                WHERE k.environment_id = $1
+                  AND k.pod_uid <> $2
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sandbox_workspace_bindings w
+                       WHERE w.environment_id = k.environment_id
+                         AND w.pod_uid = k.pod_uid
+                         AND w.released_at IS NULL
+                  )
+           )
+           INSERT INTO sandbox_ssh_host_keys
+               (environment_id, operation_generation, pod_uid, public_key)
+           VALUES ($1, $3, $2, $4)
+           ON CONFLICT (pod_uid) DO NOTHING"#,
+    )
+    .bind(env_id)
+    .bind(pod_uid)
+    .bind(operation_generation)
+    .bind(host_public_key_openssh)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Fail-closed check before TX3 on credentialed inline-bound `metal-v2` VMs:
