@@ -13,4 +13,4 @@ resources:
 
 images:
   - name: git.example.com/codewire/kvm-device-plugin
-    digest: sha256:10cfe53a1a8df775e7c3fb54d84b3cb29346e1a9bc2ddb6695edfa65d707019d
+    digest: sha256:a8e40486939183d731a7f4928d65ef21f73c40370eb994eb3deb2e2e83205c8a
