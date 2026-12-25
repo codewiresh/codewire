@@ -580,8 +580,13 @@ mod tests {
     // SHA-384 of 0165_org_host_spread_node_name.sql (#8536).
     const APPLIED_ORG_HOST_SPREAD_NODE_NAME_CHECKSUM: &str = "d60ac96fe3a33179bad1a7020158a0225eef23ccf52efb8b8c1d148aaf8cd685d7e9a9d6af4f69f845df5038f501168f";
 
+    // Applying the full embedded migration history from an empty database can
+    // exceed the 5s production `MIGRATION_LOCK_TIMEOUT` on loaded CI runners,
+    // canceling waiting connections on `pg_advisory_lock` before the first
+    // finishes. Keep a bounded timeout here so concurrent startup tests verify
+    // advisory-lock serialization; the 5s fast-fail budget is tested below.
     async fn startup(database_url: String) -> anyhow::Result<()> {
-        ensure_schema(&database_url).await
+        ensure_schema_with_lock_timeout(&database_url, Duration::from_secs(60)).await
     }
 
     #[tokio::test]
