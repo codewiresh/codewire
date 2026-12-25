@@ -896,6 +896,7 @@ run_paths_case dev_delivery_trigger push refs/heads/main false \
   scripts/ci/tests/test-rerun-dev-publish.py \
   scripts/ci/deploy/rerun-egress-pin-propose.py \
   scripts/ci/deploy/rerun-metal-worker-pin-propose.py \
+  scripts/ci/deploy/rerun-pod-runtime-pin-propose.py \
   scripts/ci/tests/test-rerun-egress-pin-propose.py
 run_paths_case dev_delivery_failure_recovery pull_request refs/pull/6173/head false \
   'deploy policy security security_js' \
@@ -2396,6 +2397,8 @@ run_paths_case workspace_image_pin_proposal pull_request refs/pull/2255/head fal
   scripts/ci/images/metal-worker-image-pin.py \
   scripts/ci/tests/test-propose-metal-worker-image-pin.sh \
   scripts/ci/tests/test-metal-worker-image-pin-verify.sh \
+  scripts/ci/images/propose-pod-runtime-image-pin.sh \
+  scripts/ci/tests/test-propose-pod-runtime-image-pin.sh \
   scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh \
   scripts/ci/tests/test-fetch-openbao-workspace-pin-bot-token.sh
 # The owner-dispatched SDK releases select the release proofs (#3512); each

@@ -753,9 +753,10 @@ grep -Fq 'CODEWIRE_POD_RUNTIME_CANDIDATE: ${{ needs.build-pod-runtime-image.outp
 source_check_line="$(grep -n 'pod-runtime-image-tag.sh source-digest' <<<"$pod_sign_job" | cut -d: -f1)"
 sign_line="$(grep -n 'sign-runtime-image-set.sh --pod-runtime' <<<"$pod_sign_job" | cut -d: -f1)"
 tag_line="$(grep -n 'pod-runtime-image-tag.sh tag' <<<"$pod_sign_job" | cut -d: -f1)"
-[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
-  ((source_check_line < sign_line && sign_line < tag_line)) ||
-  fail 'the pod-runtime sign job does not check the source tag, then sign, then tag, in that order'
+trigger_line="$(grep -n 'rerun-pod-runtime-pin-propose.py' <<<"$pod_sign_job" | cut -d: -f1)"
+[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" && -n "$trigger_line" ]] &&
+  ((source_check_line < sign_line && sign_line < tag_line && tag_line < trigger_line)) ||
+  fail 'the pod-runtime sign job does not check the source tag, then sign, then tag, then trigger pin proposal, in that order'
 # The /dev/kvm device plugin's image (#6202) is built and signed the same way:
 # only on the run that holds the delivery turn, never delivered, and signed
 # only after main CI's verdict, as the build reported it.

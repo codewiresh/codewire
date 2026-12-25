@@ -2151,6 +2151,7 @@ run_release() {
   scripts/ci/tests/test-egress-image-pin-verify.sh
   scripts/ci/tests/test-propose-metal-worker-image-pin.sh
   scripts/ci/tests/test-metal-worker-image-pin-verify.sh
+  scripts/ci/tests/test-propose-pod-runtime-image-pin.sh
   scripts/ci/tests/test-pod-runtime-image-pin.sh
   scripts/ci/tests/test-kvm-device-plugin-image-pin.sh
   scripts/ci/tests/test-fetch-openbao-workspace-pin-bot-token.sh

@@ -759,6 +759,41 @@ jobs:
             GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
             scripts/ci/images/propose-metal-worker-image-pin.sh
 
+  # The pod-runtime pin (#8109). Dev delivery builds, signs, and OS-scans the
+  # image; this proposes it as the pin once a main-CI-verified signature and
+  # OS-package scan pass name a source on main with main's pod-runtime inputs.
+  # Same bot and branch rules as the workspace, egress, and metal-worker pins:
+  # it opens or updates one pull request and cannot merge.
+  propose-pod-runtime-image-pin:
+    # zizmor: ignore[excessive-permissions] This exact protected job reads only the workspace-pin bot token and the Harbor pull credential, just in time.
+    name: Propose the signed pod-runtime image pin
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 20
+    if: ${{ github.event_name == 'push' }}
+    env:
+      OPENBAO_ROLE: codewire-source-support-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-support-publisher
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Propose the pin as the workspace-pin bot
+        env:
+          CODEWIRE_REQUIRE_OS_SCAN: ${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}
+        run: |
+          set -euo pipefail
+          bot_work="$(mktemp -d "$RUNNER_TEMP/pod-runtime-pin-bot.XXXXXX")"
+          trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
+          scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin "$bot_work/git-signing.token"
+          WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
+            scripts/ci/images/propose-pod-runtime-image-pin.sh
+
   # A commit whose base and workspace fingerprints equal the published pair's
   # the planner validated gets that pair's exact indexes under its own commit
   # tag, in Harbor and the GHCR mirror, with the join's publisher identity: no

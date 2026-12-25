@@ -2791,6 +2791,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-rerun-dev-publish.py|\
       scripts/ci/deploy/rerun-egress-pin-propose.py|\
       scripts/ci/deploy/rerun-metal-worker-pin-propose.py|\
+      scripts/ci/deploy/rerun-pod-runtime-pin-propose.py|\
       scripts/ci/tests/test-rerun-egress-pin-propose.py|\
       scripts/ci/deploy/wait-for-dev-delivery-turn.py|\
       scripts/ci/tests/test-wait-for-dev-delivery-turn.py|\
@@ -3006,7 +3007,9 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/metal-worker-image-pin.py|\
       scripts/ci/tests/test-propose-metal-worker-image-pin.sh|\
       scripts/ci/tests/test-metal-worker-image-pin-verify.sh|\
+      scripts/ci/images/propose-pod-runtime-image-pin.sh|\
       scripts/ci/images/pod-runtime-image-pin.py|\
+      scripts/ci/tests/test-propose-pod-runtime-image-pin.sh|\
       scripts/ci/tests/test-pod-runtime-image-pin.sh|\
       scripts/ci/images/kvm-device-plugin-image-pin.py|\
       scripts/ci/tests/test-kvm-device-plugin-image-pin.sh|\

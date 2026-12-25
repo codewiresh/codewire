@@ -1536,6 +1536,16 @@ jobs:
           set -euo pipefail
           scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
 
+      # Trigger support-images.yaml's pin proposal immediately after the
+      # verified fp- tag is published, keeping the bot token bound solely to
+      # support-images.yaml on push to main (zero trust widening).
+      - name: Trigger pod-runtime image pin proposal
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ci/deploy/rerun-pod-runtime-pin-propose.py
+
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then
   # pushed and signed here, and never delivered: only a merged pin of

@@ -14,6 +14,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts/ci/deploy/rerun-egress-pin-propose.py"
 METAL_WORKER_SCRIPT = ROOT / "scripts/ci/deploy/rerun-metal-worker-pin-propose.py"
+POD_RUNTIME_SCRIPT = ROOT / "scripts/ci/deploy/rerun-pod-runtime-pin-propose.py"
 WORKFLOW = ROOT / ".gitea/workflows/deploy-dev.yaml"
 SHA = "426f278a03de913092b12b58f0b43af10fbdcb43"
 
@@ -29,6 +30,7 @@ def load_module(path: Path = SCRIPT, name: str = "codewire_ci_rerun_egress_pin_p
 
 mod = load_module()
 mw_mod = load_module(METAL_WORKER_SCRIPT, "codewire_ci_rerun_metal_worker_pin_propose")
+pr_mod = load_module(POD_RUNTIME_SCRIPT, "codewire_ci_rerun_pod_runtime_pin_propose")
 
 
 class FakeAPI:
@@ -191,6 +193,42 @@ class RerunEgressPinProposeTest(unittest.TestCase):
         self.assertTrue(step.get("continue-on-error"))
         self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
         self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-metal-worker-pin-propose.py")
+
+    def test_pod_runtime_reruns_when_propose_finished_before_signing(self) -> None:
+        api = FakeAPI(
+            [support_run()],
+            [[{"id": 968249, "name": pr_mod.PROPOSE_JOB, "status": "completed", "conclusion": "success"}]],
+            logs="pod-runtime image pin: no signed image of fingerprint abc yet; Dev delivery signs one after main CI verifies it\n",
+        )
+        messages: list[str] = []
+        rc = pr_mod.trigger(api, SHA, log=messages.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.posts, ["/actions/jobs/968249/rerun"])
+        self.assertTrue(any("pod-runtime signing completed" in m for m in messages))
+
+    def test_pod_runtime_skips_rerun_when_already_proposed(self) -> None:
+        api = FakeAPI(
+            [support_run()],
+            [[{"id": 968249, "name": pr_mod.PROPOSE_JOB, "status": "completed", "conclusion": "success"}]],
+            logs="pod-runtime image pin: opened proposal #12 for sha256:abc\n",
+        )
+        messages: list[str] = []
+        rc = pr_mod.trigger(api, SHA, log=messages.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.posts, [])
+        self.assertTrue(any("already handled" in m for m in messages))
+
+    def test_deploy_dev_workflow_wires_pod_runtime_trigger_after_fp_tag(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["sign-pod-runtime-image"]["steps"]
+        names = [s.get("name", "") for s in steps]
+        tag_idx = names.index("Publish the pod-runtime fingerprint tag")
+        trigger_idx = names.index("Trigger pod-runtime image pin proposal")
+        self.assertGreater(trigger_idx, tag_idx)
+        step = steps[trigger_idx]
+        self.assertTrue(step.get("continue-on-error"))
+        self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
+        self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-pod-runtime-pin-propose.py")
 
 
 if __name__ == "__main__":
