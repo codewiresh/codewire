@@ -1213,7 +1213,10 @@ run_paths_case ci_done_measures pull_request refs/pull/3144/head false \
 run_paths_case test_coverage_tooling pull_request refs/pull/6931/head false \
   'policy security security_js' \
   .gitea/workflows/coverage.yaml \
+  .config/coverage-ratchet.json \
   scripts/dev/coverage.py \
+  scripts/dev/coverage-rustc-wrapper.sh \
+  scripts/dev/coverage_diff_gate.py \
   scripts/dev/coverage-sdk-ts.mjs \
   scripts/dev/coverage_sdk_python.py \
   scripts/ci/tests/test-coverage.py

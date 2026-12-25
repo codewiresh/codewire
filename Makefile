@@ -33,6 +33,8 @@ help:
 	@echo "  make test-ui      - Run Playwright UI tests"
 	@echo "  make coverage     - Collect unit test coverage (Rust workspace + Go/TS/Python SDKs)"
 	@echo "  make coverage-all - Collect unit + Postgres DB test coverage (Rust workspace + SDKs)"
+	@echo "  make coverage-diff - Run >=90% diff-coverage + ratchet gate scoped to changed crates"
+	@echo "  make coverage-ratchet-update - Monotonically raise .config/coverage-ratchet.json floors"
 	@echo "  make test-ui-dashboard-ssr - Alias for the canonical Rust browser proof"
 	@echo "  make test-ui-kind - Run the complete Rust dashboard suite against interactive Kind"
 	@echo "  make e2e-kind     - Run the isolated Rust-owned Kind product gate"
@@ -720,7 +722,7 @@ sdk-e2e-rust:
 	cargo run --locked -p codewire --example run_agent
 
 # Test coverage (Rust workspace + Go/TS/Python SDKs; artifacts under .tmp/coverage)
-.PHONY: coverage coverage-all coverage-rust coverage-go coverage-ts coverage-python
+.PHONY: coverage coverage-all coverage-rust coverage-go coverage-ts coverage-python coverage-diff coverage-ratchet-check coverage-ratchet-update
 
 coverage:
 	python3 -B scripts/dev/coverage.py $(COVERAGE_ARGS)
@@ -739,3 +741,12 @@ coverage-ts:
 
 coverage-python:
 	python3 -B scripts/dev/coverage.py --python $(COVERAGE_ARGS)
+
+coverage-diff:
+	python3 -B scripts/dev/coverage.py --changed-since $(or $(BASE_REF),origin/main) --diff-gate --ratchet-check $(COVERAGE_ARGS)
+
+coverage-ratchet-check:
+	python3 -B scripts/dev/coverage.py --ratchet-check $(COVERAGE_ARGS)
+
+coverage-ratchet-update:
+	python3 -B scripts/dev/coverage.py --ratchet-update $(COVERAGE_ARGS)

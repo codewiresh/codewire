@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import json
 import os
 import re
@@ -31,12 +32,26 @@ from pathlib import Path
 from typing import Any
 
 
+def _load_diff_gate_module() -> Any:
+    path = Path(__file__).resolve().with_name("coverage_diff_gate.py")
+    spec = importlib.util.spec_from_file_location("coverage_diff_gate", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+diff_gate = _load_diff_gate_module()
+
+
 RUST_IGNORE_REGEX = (
     r"(/\.cargo/|/rustc/|/target/|/\.tmp/"
     r"|/crates/codewire-workspace-hack/"
     r"|/crates/[^/]+/(tests|benches|examples)/"
-    r"|/crates/[^/]+/src/(.*/)?tests/"
+    r"|/crates/[^/]+/src/(.*/)?(tests|database_tests)/"
     r"|/crates/[^/]+/src/(.*/)?(tests|[^/]+_tests|test_support|test_helpers|testing)\.rs$"
+    r"|/crates/[^/]+/src/bin/[^/]*smoke[^/]*(\.rs|/)"
     r"|/build\.rs$)"
 )
 
@@ -276,6 +291,70 @@ def collect_stray_profraws(root: Path, dest_dir: Path) -> int:
     return moved
 
 
+def resolve_inner_rustc_wrapper(root: Path, env: dict[str, str]) -> str | None:
+    """Resolve an inner compiler cache wrapper for third-party dependencies."""
+    if env.get("CODEWIRE_LOCAL_RUST_CACHE") == "off":
+        return None
+    existing = env.get("RUSTC_WRAPPER", "").strip()
+    wrapper_script = str((root / "scripts" / "dev" / "coverage-rustc-wrapper.sh").resolve())
+    if existing and str(Path(existing).resolve()) != wrapper_script:
+        if os.path.isfile(existing) and os.access(existing, os.X_OK):
+            return existing
+        resolved = shutil.which(existing)
+        if resolved:
+            return resolved
+    if env.get("CODEWIRE_LOCAL_SCCACHE_BIN") and env.get("CODEWIRE_LOCAL_SCCACHE_TMPDIR"):
+        local_wrapper = root / "scripts" / "ci" / "verify" / "local-rust-cache-rustc.sh"
+        if local_wrapper.is_file() and os.access(local_wrapper, os.X_OK):
+            return str(local_wrapper)
+    sccache = shutil.which("sccache")
+    if sccache:
+        return sccache
+    return None
+
+
+def configure_rust_coverage_env(
+    root: Path,
+    base_env: dict[str, str],
+    target_dir: Path,
+    exec_tmpdir: Path,
+    instrument_deps: bool,
+    scoped_crates: list[str] | None,
+) -> dict[str, str]:
+    """Build environment for Rust coverage, defaulting to workspace-only instrumentation."""
+    build_env = base_env.copy()
+    build_env["CARGO_TARGET_DIR"] = str(target_dir)
+    build_env["CARGO_INCREMENTAL"] = "0"
+    build_env["TMPDIR"] = str(exec_tmpdir)
+    # Suppress build-script and proc-macro .profraw emission during compilation.
+    build_env["LLVM_PROFILE_FILE"] = "/dev/null"
+    # Prevent instrumented rustc/llvm tools from stalling on offline debuginfod.
+    build_env.pop("DEBUGINFOD_URLS", None)
+
+    if instrument_deps:
+        base_rustflags = build_env.get("RUSTFLAGS", "").strip()
+        build_env["RUSTFLAGS"] = f"{base_rustflags} -C instrument-coverage".strip()
+        build_env.pop("CODEWIRE_COVERAGE_CRATES", None)
+        build_env.pop("CODEWIRE_COVERAGE_INNER_RUSTC_WRAPPER", None)
+    else:
+        wrapper = root / "scripts" / "dev" / "coverage-rustc-wrapper.sh"
+        if not wrapper.is_file():
+            raise RuntimeError(f"Missing workspace coverage wrapper: {wrapper}")
+        inner = resolve_inner_rustc_wrapper(root, base_env)
+        build_env["RUSTC_WRAPPER"] = str(wrapper)
+        build_env["CODEWIRE_COVERAGE_REPO_ROOT"] = str(root.resolve())
+        if inner:
+            build_env["CODEWIRE_COVERAGE_INNER_RUSTC_WRAPPER"] = inner
+        else:
+            build_env.pop("CODEWIRE_COVERAGE_INNER_RUSTC_WRAPPER", None)
+        if scoped_crates:
+            build_env["CODEWIRE_COVERAGE_CRATES"] = ",".join(sorted(set(scoped_crates)))
+        else:
+            build_env.pop("CODEWIRE_COVERAGE_CRATES", None)
+
+    return build_env
+
+
 def run_rust_coverage(
     root: Path,
     out_dir: Path,
@@ -285,6 +364,7 @@ def run_rust_coverage(
     html: bool,
     keep_profraw: bool,
     no_fail_fast: bool,
+    instrument_deps: bool = False,
 ) -> tuple[dict[str, Any], int]:
     llvm_profdata, llvm_cov = find_llvm_tools()
     rust_out = out_dir / "rust"
@@ -294,19 +374,16 @@ def run_rust_coverage(
     profraw_dir.mkdir(parents=True, exist_ok=True)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    base_rustflags = os.environ.get("RUSTFLAGS", "").strip()
-    cov_rustflags = f"{base_rustflags} -C instrument-coverage".strip()
     exec_tmpdir = ensure_exec_tmpdir(out_dir)
-
-    build_env = os.environ.copy()
-    build_env["CARGO_TARGET_DIR"] = str(target_dir)
-    build_env["CARGO_INCREMENTAL"] = "0"
-    build_env["RUSTFLAGS"] = cov_rustflags
-    build_env["TMPDIR"] = str(exec_tmpdir)
-    # Suppress build-script and proc-macro .profraw emission during compilation.
-    build_env["LLVM_PROFILE_FILE"] = "/dev/null"
-    # Prevent instrumented rustc/llvm tools from stalling on offline debuginfod.
-    build_env.pop("DEBUGINFOD_URLS", None)
+    scoped_crates = packages if (packages and not include_db) else None
+    build_env = configure_rust_coverage_env(
+        root=root,
+        base_env=os.environ.copy(),
+        target_dir=target_dir,
+        exec_tmpdir=exec_tmpdir,
+        instrument_deps=instrument_deps,
+        scoped_crates=scoped_crates,
+    )
 
     pkg_args: list[str] = []
     if packages:
@@ -509,10 +586,14 @@ def run_rust_coverage(
         bucket["regions_covered"] += s["regions"]["covered"]
         bucket["regions_total"] += s["regions"]["count"]
 
+    pure_prod = diff_gate.compute_pure_prod_from_lcov(lcov_path, root)
+    pure_by_crate = pure_prod["components"]
+
     expected_crates = packages if packages else workspace_crate_names(root)
     crate_rows = []
     for name in sorted(set(expected_crates) | set(crates_agg)):
         bucket = crates_agg.get(name)
+        pp = pure_by_crate.get(name, {})
         if bucket is None:
             crate_rows.append(
                 {
@@ -521,6 +602,9 @@ def run_rust_coverage(
                     "lines_covered": 0,
                     "lines_total": 0,
                     "line_percent": 0.0,
+                    "pure_prod_lines_covered": 0,
+                    "pure_prod_lines_total": 0,
+                    "pure_prod_line_percent": 0.0,
                     "functions_covered": 0,
                     "functions_total": 0,
                     "function_percent": 0.0,
@@ -537,6 +621,12 @@ def run_rust_coverage(
                 "lines_covered": bucket["lines_covered"],
                 "lines_total": bucket["lines_total"],
                 "line_percent": pct(bucket["lines_covered"], bucket["lines_total"]),
+                "pure_prod_lines_covered": pp.get("prod_covered", bucket["lines_covered"]),
+                "pure_prod_lines_total": pp.get("prod_total", bucket["lines_total"]),
+                "pure_prod_line_percent": pp.get(
+                    "pure_prod_line_percent",
+                    pct(bucket["lines_covered"], bucket["lines_total"]),
+                ),
                 "functions_covered": bucket["functions_covered"],
                 "functions_total": bucket["functions_total"],
                 "function_percent": pct(bucket["functions_covered"], bucket["functions_total"]),
@@ -549,16 +639,23 @@ def run_rust_coverage(
     lines_tot = totals_raw.get("lines", {})
     funcs_tot = totals_raw.get("functions", {})
     regions_tot = totals_raw.get("regions", {})
+    pp_tot = pure_prod["totals"]
 
     summary = {
         "component": "rust",
         "mode": "unit+db" if include_db else "unit",
+        "instrumentation": "all-deps" if instrument_deps else "workspace-only",
         "unit_status": "passed" if unit_res.returncode == 0 else f"failed (exit {unit_res.returncode})",
         "db_status": db_status,
         "binaries_measured": len(binaries),
         "lines_covered": lines_tot.get("covered", 0),
         "lines_total": lines_tot.get("count", 0),
         "line_percent": round(float(lines_tot.get("percent", 0.0)), 2),
+        "pure_prod_lines_covered": pp_tot["prod_covered"],
+        "pure_prod_lines_total": pp_tot["prod_total"],
+        "pure_prod_line_percent": pp_tot["pure_prod_line_percent"],
+        "inline_test_lines_total": pp_tot["inline_test_total"],
+        "inflation_pp": pp_tot["inflation_pp"],
         "functions_covered": funcs_tot.get("covered", 0),
         "functions_total": funcs_tot.get("count", 0),
         "function_percent": round(float(funcs_tot.get("percent", 0.0)), 2),
@@ -792,10 +889,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         status = r["unit_status"]
         if r["db_status"] != "skipped":
             status = f"unit: {r['unit_status']}, db: {r['db_status']}"
+        secondary = f"fn {r['function_percent']:.2f}% / reg {r['region_percent']:.2f}%"
+        if "pure_prod_line_percent" in r:
+            secondary = f"prod {r['pure_prod_line_percent']:.2f}% / " + secondary
         lines.append(
             f"| Rust workspace | **{r['line_percent']:.2f}%** | "
             f"{r['lines_covered']:,} / {r['lines_total']:,} | "
-            f"fn {r['function_percent']:.2f}% / reg {r['region_percent']:.2f}% | {status} |"
+            f"{secondary} | {status} |"
         )
     if "sdk-go" in comps:
         g = comps["sdk-go"]
@@ -889,6 +989,36 @@ def main() -> int:
         action="store_true",
         help="Continue generating coverage report even if a test suite fails (still exits non-zero)",
     )
+    parser.add_argument(
+        "--instrument-deps",
+        action="store_true",
+        help="Instrument third-party dependencies globally via RUSTFLAGS instead of workspace-only RUSTC_WRAPPER",
+    )
+    parser.add_argument(
+        "--changed-since",
+        default=None,
+        help="Scope measurement strictly to Rust crates and SDKs changed since git ref (e.g. origin/main)",
+    )
+    parser.add_argument(
+        "--diff-gate",
+        action="store_true",
+        help="Enforce PR diff-coverage floor (>=90%% default) on added/modified production lines since --changed-since",
+    )
+    parser.add_argument(
+        "--ratchet-config",
+        default=".config/coverage-ratchet.json",
+        help="Path to monotonic ratchet config (default: .config/coverage-ratchet.json)",
+    )
+    parser.add_argument(
+        "--ratchet-check",
+        action="store_true",
+        help="Fail if any measured crate or SDK drops below its ratchet floor beyond tolerance",
+    )
+    parser.add_argument(
+        "--ratchet-update",
+        action="store_true",
+        help="Monotonically raise ratchet floors in --ratchet-config from measured coverage",
+    )
     args = parser.parse_args()
 
     root = repo_root()
@@ -897,11 +1027,34 @@ def main() -> int:
         out_dir = (root / out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    ratchet_path = Path(args.ratchet_config)
+    if not ratchet_path.is_absolute():
+        ratchet_path = (root / ratchet_path).resolve()
+    ratchet_cfg: dict[str, Any] | None = None
+    if args.diff_gate or args.ratchet_check or args.ratchet_update:
+        ratchet_cfg = diff_gate.load_ratchet_config(ratchet_path)
+
+    base_ref = args.changed_since or ("origin/main" if args.diff_gate else None)
+    packages = list(args.package)
     any_selected = args.rust or args.go or args.ts or args.python
     want_rust = args.rust or not any_selected
     want_go = args.go or not any_selected
     want_ts = args.ts or not any_selected
     want_python = args.python or not any_selected
+
+    if base_ref and not any_selected and not packages:
+        changed_paths = diff_gate.git_changed_paths(root, base_ref)
+        excluded = set((ratchet_cfg or {}).get("excluded_crates", []))
+        changed = diff_gate.changed_components_from_paths(changed_paths, excluded_crates=excluded)
+        packages = changed["rust_crates"]
+        want_rust = bool(packages)
+        want_go = "sdk-go" in changed["sdks"]
+        want_ts = "sdk-ts" in changed["sdks"]
+        want_python = "sdk-python" in changed["sdks"]
+        print(
+            f"[coverage] changed since {base_ref}: rust={packages or 'none'}, sdks={changed['sdks'] or 'none'}",
+            flush=True,
+        )
 
     components: dict[str, Any] = {}
     lcov_subdirs: list[str] = []
@@ -913,11 +1066,12 @@ def main() -> int:
             root=root,
             out_dir=out_dir,
             target_dir=target_dir,
-            packages=args.package,
+            packages=packages,
             include_db=args.include_db,
             html=args.html,
             keep_profraw=args.keep_profraw,
             no_fail_fast=args.no_fail_fast,
+            instrument_deps=args.instrument_deps,
         )
         components["rust"] = rust_summary
         lcov_subdirs.append("rust")
@@ -947,15 +1101,65 @@ def main() -> int:
 
     merge_lcov_files(out_dir, lcov_subdirs)
 
+    diff_result: dict[str, Any] | None = None
+    ratchet_result: dict[str, Any] | None = None
+    ratchet_bumps: list[dict[str, Any]] = []
+
+    if ratchet_cfg is not None:
+        combined_lcov = out_dir / "lcov.info"
+        measured_percents: dict[str, float] = {}
+        if "rust" in components:
+            for row in components["rust"]["crates"]:
+                if row["pure_prod_lines_total"] > 0:
+                    measured_percents[row["crate"]] = row["pure_prod_line_percent"]
+        for sdk_key in ("sdk-go", "sdk-ts", "sdk-python"):
+            if sdk_key in components:
+                measured_percents[sdk_key] = float(components[sdk_key]["line_percent"])
+
+        rust_mode = "unit+db" if args.include_db else "unit"
+        if args.diff_gate and base_ref:
+            diff_text = diff_gate.git_diff_unified(root, base_ref)
+            added = diff_gate.parse_unified_diff_added_lines(diff_text)
+            diff_result = diff_gate.evaluate_diff_coverage(
+                repo_root=root,
+                lcov_path=combined_lcov,
+                added_by_file=added,
+                min_percent=float(ratchet_cfg.get("pr_diff_min_percent", 90.0)),
+                max_ignore_percent=float(ratchet_cfg.get("max_ignore_annotation_percent", 1.0)),
+            )
+            if not diff_result["passed"] and worst_rc == 0:
+                worst_rc = 1
+
+        if args.ratchet_check:
+            ratchet_result = diff_gate.check_ratchet(measured_percents, ratchet_cfg, rust_mode=rust_mode)
+            if not ratchet_result["passed"] and worst_rc == 0:
+                worst_rc = 1
+
+        if args.ratchet_update and worst_rc == 0:
+            updated_cfg, ratchet_bumps = diff_gate.update_ratchet(
+                measured_percents, ratchet_cfg, rust_mode=rust_mode
+            )
+            if ratchet_bumps:
+                ratchet_path.write_text(json.dumps(updated_cfg, indent=2) + "\n", encoding="utf-8")
+                print(
+                    f"[coverage] auto-ratcheted {len(ratchet_bumps)} floor(s) in {ratchet_path}",
+                    flush=True,
+                )
+
     report = {
         "schema": "codewire.coverage/v1",
         "commit": git_head_sha(root),
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "rust_mode": ("unit+db" if args.include_db else "unit") if want_rust else "none",
         "components": components,
+        "diff_gate": diff_result,
+        "ratchet_check": ratchet_result,
+        "ratchet_bumps": ratchet_bumps,
     }
     (out_dir / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     markdown = render_markdown(report)
+    if diff_result is not None or ratchet_result is not None:
+        markdown = markdown + "\n" + diff_gate.render_gate_markdown(diff_result, ratchet_result)
     (out_dir / "summary.md").write_text(markdown, encoding="utf-8")
 
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")

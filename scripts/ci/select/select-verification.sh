@@ -1064,7 +1064,9 @@ if [ "$event_selected" = false ]; then
       scripts/ci/select/last-scheduled-run.py|\
       scripts/ci/tests/test-last-scheduled-run.py|\
       scripts/ci/tests/test-ci-done-measures.py|\
-      scripts/dev/coverage.py|scripts/dev/coverage-sdk-ts.mjs|\
+      .config/coverage-ratchet.json|\
+      scripts/dev/coverage.py|scripts/dev/coverage-rustc-wrapper.sh|\
+      scripts/dev/coverage_diff_gate.py|scripts/dev/coverage-sdk-ts.mjs|\
       scripts/dev/coverage_sdk_python.py|scripts/ci/tests/test-coverage.py|\
       scripts/ci/verify/scan-credential-canaries.py|\
       scripts/ci/tests/test-scan-credential-canaries.py|\

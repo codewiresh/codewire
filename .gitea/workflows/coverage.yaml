@@ -8,6 +8,19 @@ name: Test coverage
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Coverage mode (baseline or diff-gate)
+        required: false
+        default: baseline
+        type: choice
+        options:
+          - baseline
+          - diff-gate
+      base_ref:
+        description: Git base ref when mode=diff-gate
+        required: false
+        default: origin/main
+        type: string
       include_db:
         description: Include Postgres database test suites in Rust coverage
         required: false
@@ -41,7 +54,7 @@ jobs:
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'diff-gate' && 0 || 1 }}
           persist-credentials: false
 
       - name: Select the warm Rust cache
@@ -74,7 +87,8 @@ jobs:
             echo "using system llvm-profdata and llvm-cov"
             exit 0
           fi
-          rustup component add llvm-tools
+          echo "::error::llvm-profdata and llvm-cov are missing from the sealed runner image; bake rustup component llvm-tools into the runner image"
+          exit 1
 
       - name: Install Go and Node toolchains for SDK coverage
         env:
@@ -100,23 +114,29 @@ jobs:
 
       - name: Collect test coverage
         env:
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'baseline' }}
+          BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || 'origin/main' }}
           COMPONENTS: ${{ github.event_name == 'workflow_dispatch' && inputs.components || 'all' }}
           INCLUDE_DB: ${{ github.event_name == 'workflow_dispatch' && inputs.include_db || 'true' }}
         run: |
           set -euo pipefail
           out_dir="$RUNNER_TEMP/coverage"
-          args=(--out "$out_dir" --target-dir "$CARGO_TARGET_DIR/coverage" --no-fail-fast)
-          case "$COMPONENTS" in
-            all) ;;
-            rust) args+=(--rust) ;;
-            sdks) args+=(--go --ts --python) ;;
-            *)
-              echo "::error::unsupported components value: $COMPONENTS"
-              exit 2
-              ;;
-          esac
-          if [ "$COMPONENTS" != sdks ] && [ "$INCLUDE_DB" = true ]; then
-            args+=(--include-db)
+          args=(--out "$out_dir" --target-dir "$CARGO_TARGET_DIR/coverage" --ratchet-config .config/coverage-ratchet.json --ratchet-check --no-fail-fast)
+          if [ "$MODE" = diff-gate ]; then
+            args+=(--changed-since "$BASE_REF" --diff-gate)
+          else
+            case "$COMPONENTS" in
+              all) ;;
+              rust) args+=(--rust) ;;
+              sdks) args+=(--go --ts --python) ;;
+              *)
+                echo "::error::unsupported components value: $COMPONENTS"
+                exit 2
+                ;;
+            esac
+            if [ "$COMPONENTS" != sdks ] && [ "$INCLUDE_DB" = true ]; then
+              args+=(--include-db)
+            fi
           fi
           python3 -B scripts/dev/coverage.py "${args[@]}"
 
