@@ -317,6 +317,7 @@ async fn wait_for_api_socket(
     timeout: Duration,
 ) -> Result<ChApiClient, RunnerError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = crate::ch_api::SOCKET_POLL_INITIAL;
     loop {
         if process.is_exited()? {
             return Err(RunnerError::ExitedDuringStart);
@@ -326,10 +327,12 @@ async fn wait_for_api_socket(
             let expected_peer = process.identity().clone();
             return Ok(ChApiClient::new(&paths.api_socket)?.with_expected_peer(expected_peer));
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(RunnerError::StartTimeout);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = crate::ch_api::next_socket_poll_delay(delay);
     }
 }
 
@@ -340,6 +343,7 @@ async fn wait_for_vsock_socket(
     timeout: Duration,
 ) -> Result<HybridVsockTarget, RunnerError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = crate::ch_api::SOCKET_POLL_INITIAL;
     loop {
         if process.is_exited()? {
             return Err(RunnerError::ExitedDuringStart);
@@ -352,9 +356,11 @@ async fn wait_for_vsock_socket(
                     .with_expected_peer(expected_peer),
             );
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(RunnerError::StartTimeout);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = crate::ch_api::next_socket_poll_delay(delay);
     }
 }

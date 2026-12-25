@@ -4519,6 +4519,7 @@ async fn wait_for_endpoints_with_timeout(
     timeout: Duration,
 ) -> Result<(ChApiClient, HybridVsockTarget), RunnerError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = crate::ch_api::SOCKET_POLL_INITIAL;
     loop {
         if process.is_exited()? {
             return Err(RunnerError::ExitedDuringStart);
@@ -4533,10 +4534,12 @@ async fn wait_for_endpoints_with_timeout(
                 .with_expected_peer(expected_peer);
             return Ok((api, hybrid));
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(RunnerError::StartTimeout);
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = crate::ch_api::next_socket_poll_delay(delay);
     }
 }
 

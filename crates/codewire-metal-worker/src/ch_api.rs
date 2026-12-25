@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,77 @@ pub const DEFAULT_CH_MIGRATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum response body read from Cloud Hypervisor's local API socket.
 const MAX_CH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Initial and ceiling backoff intervals when waiting for `ch.sock` readiness.
+const SOCKET_POLL_INITIAL: Duration = Duration::from_micros(150);
+const SOCKET_POLL_MAX: Duration = Duration::from_millis(5);
+
+fn next_socket_poll_delay(current: Duration) -> Duration {
+    (current * 2).min(SOCKET_POLL_MAX)
+}
+
+/// Maximum number of idle keep-alive UDS connections retained across VMs.
+const MAX_POOLED_CONNECTIONS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketInode {
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketInode {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+struct PooledStream {
+    inode: Option<SocketInode>,
+    stream: UnixStream,
+}
+
+fn connection_pool() -> &'static Mutex<HashMap<PathBuf, PooledStream>> {
+    static POOL: OnceLock<Mutex<HashMap<PathBuf, PooledStream>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_pooled_stream(api_socket: &Path) -> Option<UnixStream> {
+    let entry = connection_pool()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(api_socket)?;
+    let current = SocketInode::from_path(api_socket);
+    if entry.inode.is_some() && entry.inode == current {
+        Some(entry.stream)
+    } else {
+        None
+    }
+}
+
+fn store_pooled_stream(api_socket: &Path, stream: UnixStream) {
+    let inode = SocketInode::from_path(api_socket);
+    let mut pool = connection_pool()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.len() >= MAX_POOLED_CONNECTIONS
+        && !pool.contains_key(api_socket)
+        && let Some(evict_key) = pool.keys().next().cloned()
+    {
+        pool.remove(&evict_key);
+    }
+    pool.insert(api_socket.to_path_buf(), PooledStream { inode, stream });
+}
+
+fn evict_pooled_stream(api_socket: &Path) {
+    connection_pool()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(api_socket);
+}
 
 /// Validated transport endpoint passed to Cloud Hypervisor's
 /// `vm.receive-migration` (`receiver_url`) and `vm.send-migration`
@@ -423,22 +496,27 @@ pub async fn vm_restore_with_uffd(
     put_json(api_socket, "/api/v1/vm.restore", Some(&body), timeout).await
 }
 
-/// Poll until Cloud Hypervisor's API socket (`ch.sock`) accepts connections,
-/// returning an error if `timeout` elapses first.
+/// Wait until Cloud Hypervisor's API socket (`ch.sock`) accepts connections,
+/// using fast exponential backoff (`150µs`..`5ms`) and seeding the established
+/// stream into the keep-alive pool for the first API call.
 pub async fn wait_for_api_socket(api_socket: &Path, timeout: Duration) -> Result<(), WorkerError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = SOCKET_POLL_INITIAL;
     loop {
-        if UnixStream::connect(api_socket).await.is_ok() {
+        if let Ok(stream) = UnixStream::connect(api_socket).await {
+            store_pooled_stream(api_socket, stream);
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(WorkerError::Vmm(format!(
                 "Cloud Hypervisor API socket {} did not become ready within {}ms",
                 api_socket.display(),
                 timeout.as_millis()
             )));
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(delay.min(deadline - now)).await;
+        delay = next_socket_poll_delay(delay);
     }
 }
 
@@ -524,18 +602,14 @@ async fn send_http_inner(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, WorkerError> {
-    let mut stream = UnixStream::connect(api_socket).await.map_err(|err| {
-        WorkerError::Vmm(format!(
-            "connect Cloud Hypervisor socket {}: {err}",
-            api_socket.display()
-        ))
-    })?;
+    let close_after = matches!(path, "/api/v1/vm.shutdown" | "/api/v1/vmm.shutdown");
+    let connection_hdr = if close_after { "close" } else { "keep-alive" };
 
     let payload = body.unwrap_or(&[]);
     let mut request = Vec::with_capacity(192 + payload.len());
     request.extend_from_slice(
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: {connection_hdr}\r\nContent-Length: {}\r\n",
             payload.len()
         )
         .as_bytes(),
@@ -546,20 +620,35 @@ async fn send_http_inner(
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(payload);
 
-    stream.write_all(&request).await.map_err(|err| {
-        WorkerError::Vmm(format!(
-            "write Cloud Hypervisor API {path} on {}: {err}",
-            api_socket.display()
-        ))
-    })?;
-    stream.flush().await.map_err(|err| {
-        WorkerError::Vmm(format!(
-            "flush Cloud Hypervisor API {path} on {}: {err}",
-            api_socket.display()
-        ))
-    })?;
+    // Try a pooled keep-alive stream first; only retry on a fresh UDS
+    // connection when the pooled stream failed before any response bytes
+    // arrived (stale idle-close), never after partial response bytes.
+    let (raw, reusable, stream) = if let Some(mut pooled) = take_pooled_stream(api_socket) {
+        match exchange_http(&mut pooled, api_socket, path, &request).await {
+            Ok((raw, reusable)) => (raw, reusable, pooled),
+            Err(ExchangeError::StaleConnection(_)) => {
+                let mut fresh = connect_ch_socket(api_socket).await?;
+                let (raw, reusable) = exchange_http(&mut fresh, api_socket, path, &request)
+                    .await
+                    .map_err(ExchangeError::into_worker_error)?;
+                (raw, reusable, fresh)
+            }
+            Err(ExchangeError::Fatal(err)) => return Err(err),
+        }
+    } else {
+        let mut fresh = connect_ch_socket(api_socket).await?;
+        let (raw, reusable) = exchange_http(&mut fresh, api_socket, path, &request)
+            .await
+            .map_err(ExchangeError::into_worker_error)?;
+        (raw, reusable, fresh)
+    };
 
-    let raw = read_http_response(&mut stream, api_socket, path).await?;
+    if close_after {
+        evict_pooled_stream(api_socket);
+        drop(stream);
+    } else if reusable {
+        store_pooled_stream(api_socket, stream);
+    }
 
     let status = parse_http_status(&raw)?;
     if (200..300).contains(&status) {
@@ -575,17 +664,63 @@ async fn send_http_inner(
     )))
 }
 
+enum ExchangeError {
+    StaleConnection(WorkerError),
+    Fatal(WorkerError),
+}
+
+impl ExchangeError {
+    fn into_worker_error(self) -> WorkerError {
+        match self {
+            Self::StaleConnection(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
+async fn connect_ch_socket(api_socket: &Path) -> Result<UnixStream, WorkerError> {
+    UnixStream::connect(api_socket).await.map_err(|err| {
+        WorkerError::Vmm(format!(
+            "connect Cloud Hypervisor socket {}: {err}",
+            api_socket.display()
+        ))
+    })
+}
+
+async fn exchange_http(
+    stream: &mut UnixStream,
+    api_socket: &Path,
+    path: &str,
+    request: &[u8],
+) -> Result<(Vec<u8>, bool), ExchangeError> {
+    stream.write_all(request).await.map_err(|err| {
+        ExchangeError::StaleConnection(WorkerError::Vmm(format!(
+            "write Cloud Hypervisor API {path} on {}: {err}",
+            api_socket.display()
+        )))
+    })?;
+    stream.flush().await.map_err(|err| {
+        ExchangeError::StaleConnection(WorkerError::Vmm(format!(
+            "flush Cloud Hypervisor API {path} on {}: {err}",
+            api_socket.display()
+        )))
+    })?;
+    read_http_response(stream, api_socket, path).await
+}
+
 /// Read a single HTTP/1.1 response from Cloud Hypervisor's `micro_http` UDS
 /// server without waiting for EOF on persistent keep-alive connections.
+/// Returns `(raw_response, keep_alive_reusable)`.
 async fn read_http_response(
     stream: &mut UnixStream,
     api_socket: &Path,
     path: &str,
-) -> Result<Vec<u8>, WorkerError> {
+) -> Result<(Vec<u8>, bool), ExchangeError> {
     let mut raw = Vec::with_capacity(256);
     let mut buf = [0_u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
+    let mut server_requested_close = false;
+    let mut saw_eof = false;
 
     loop {
         if let Some(target) = expected_total
@@ -599,12 +734,24 @@ async fn read_http_response(
         }
         let max_read = (MAX_CH_RESPONSE_BYTES - raw.len()).min(buf.len());
         let n = stream.read(&mut buf[..max_read]).await.map_err(|err| {
-            WorkerError::Vmm(format!(
+            let worker_err = WorkerError::Vmm(format!(
                 "read Cloud Hypervisor API {path} response on {}: {err}",
                 api_socket.display()
-            ))
+            ));
+            if raw.is_empty() {
+                ExchangeError::StaleConnection(worker_err)
+            } else {
+                ExchangeError::Fatal(worker_err)
+            }
         })?;
         if n == 0 {
+            if raw.is_empty() {
+                return Err(ExchangeError::StaleConnection(WorkerError::Vmm(format!(
+                    "Cloud Hypervisor API {path} closed connection before response on {}",
+                    api_socket.display()
+                ))));
+            }
+            saw_eof = true;
             break;
         }
         raw.extend_from_slice(&buf[..n]);
@@ -614,17 +761,38 @@ async fn read_http_response(
         {
             let body_start = idx + 4;
             header_end = Some(body_start);
-            let status = parse_http_status(&raw[..idx])?;
+            let status = parse_http_status(&raw[..idx]).map_err(ExchangeError::Fatal)?;
+            server_requested_close = has_connection_close(&raw[..idx]);
             if (100..200).contains(&status) || status == 204 || status == 304 {
                 expected_total = Some(body_start);
-            } else if let Some(content_len) = parse_content_length(&raw[..idx])? {
+            } else if let Some(content_len) =
+                parse_content_length(&raw[..idx]).map_err(ExchangeError::Fatal)?
+            {
                 let total = body_start.saturating_add(content_len);
                 expected_total = Some(total.min(MAX_CH_RESPONSE_BYTES));
             }
         }
     }
 
-    Ok(raw)
+    let reusable = !saw_eof
+        && !server_requested_close
+        && expected_total
+            .is_some_and(|target| raw.len() == target && target < MAX_CH_RESPONSE_BYTES);
+    Ok((raw, reusable))
+}
+
+fn has_connection_close(headers: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(headers) else {
+        return true;
+    };
+    text.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    })
 }
 
 fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, WorkerError> {
@@ -911,34 +1079,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ch_api_client_returns_immediately_on_keepalive_uds_without_eof() {
+    async fn ch_api_client_reuses_keepalive_uds_and_closes_on_shutdown() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock_path = dir.path().join("ch-keepalive.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
 
-        // Simulate Cloud Hypervisor's micro_http keep-alive behavior: write the
-        // HTTP/1.1 response and intentionally keep the UDS connection open
-        // without sending EOF.
+        // Simulate Cloud Hypervisor's micro_http keep-alive behavior: handle
+        // multiple sequential HTTP/1.1 requests on a single accepted UDS
+        // connection until shutdown closes it, then accept a fresh connection
+        // for the next call.
         let server = tokio::spawn(async move {
-            let mut held_conns = Vec::new();
-            let responses = [
+            let mut accepts = 0_usize;
+            // Connection 1: vm.pause -> vm.resume -> vmm.shutdown (3 requests on 1 UDS).
+            let (mut conn1, _) = listener.accept().await.expect("accept conn1");
+            accepts += 1;
+            let conn1_responses = [
                 b"HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\n\r\n".as_slice(),
                 b"HTTP/1.1 200 OK\r\nServer: Cloud Hypervisor API\r\nContent-Length: 2\r\n\r\n{}"
                     .as_slice(),
                 b"HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\n\r\n".as_slice(),
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nmigration failed"
-                    .as_slice(),
             ];
-            for resp in responses {
-                let (mut conn, _) = listener.accept().await.expect("accept");
+            for resp in conn1_responses {
                 let mut buf = vec![0_u8; 4096];
-                let _ = conn.read(&mut buf).await.expect("read request");
-                conn.write_all(resp).await.expect("write response");
-                conn.flush().await.expect("flush response");
-                held_conns.push(conn);
+                let n = conn1.read(&mut buf).await.expect("read request on conn1");
+                assert!(n > 0, "expected request bytes on persistent UDS");
+                conn1.write_all(resp).await.expect("write response");
+                conn1.flush().await.expect("flush response");
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            drop(held_conns);
+            // Connection 2: after vmm.shutdown evicted the pooled stream, the
+            // next call opens a new UDS connection.
+            let (mut conn2, _) = listener.accept().await.expect("accept conn2");
+            accepts += 1;
+            let mut buf = vec![0_u8; 4096];
+            let n = conn2.read(&mut buf).await.expect("read request on conn2");
+            assert!(n > 0);
+            conn2
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nmigration failed",
+                )
+                .await
+                .expect("write 500 response");
+            conn2.flush().await.expect("flush 500 response");
+            (accepts, conn1, conn2)
         });
 
         tokio::time::timeout(Duration::from_secs(2), vm_pause(&sock_path))
@@ -963,7 +1145,120 @@ mod tests {
         assert!(err.to_string().contains("HTTP 500"));
         assert!(err.to_string().contains("migration failed"));
 
-        server.abort();
+        let (accepts, _conn1, _conn2) = server.await.expect("join mock server");
+        assert_eq!(
+            accepts, 2,
+            "pause, resume, and vmm.shutdown should share 1 UDS; post-shutdown call opens 2nd"
+        );
+    }
+
+    #[tokio::test]
+    async fn ch_api_wait_for_api_socket_wakes_with_fast_backoff_and_seeds_pool() {
+        let mut delay = SOCKET_POLL_INITIAL;
+        let mut schedule = Vec::new();
+        for _ in 0..7 {
+            schedule.push(delay);
+            delay = next_socket_poll_delay(delay);
+        }
+        assert_eq!(
+            schedule,
+            vec![
+                Duration::from_micros(150),
+                Duration::from_micros(300),
+                Duration::from_micros(600),
+                Duration::from_micros(1_200),
+                Duration::from_micros(2_400),
+                Duration::from_micros(4_800),
+                Duration::from_millis(5),
+            ]
+        );
+        assert_eq!(
+            next_socket_poll_delay(Duration::from_millis(5)),
+            SOCKET_POLL_MAX
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-ready.sock");
+        let bind_path = sock_path.clone();
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let listener = UnixListener::bind(&bind_path).expect("bind delayed ch.sock");
+            let (mut conn, _) = listener.accept().await.expect("accept seeded conn");
+            let mut buf = vec![0_u8; 4096];
+            let n = conn.read(&mut buf).await.expect("read request");
+            assert!(n > 0);
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write response");
+            conn.flush().await.expect("flush response");
+        });
+
+        wait_for_api_socket(&sock_path, Duration::from_secs(1))
+            .await
+            .expect("wait_for_api_socket");
+        // The seeded stream from wait_for_api_socket handles vm_pause directly
+        // without a second accept().
+        vm_pause(&sock_path)
+            .await
+            .expect("vm_pause on seeded stream");
+        server.await.expect("join mock server");
+    }
+
+    #[tokio::test]
+    async fn ch_api_does_not_replay_pooled_request_after_partial_response_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-no-replay.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept conn1");
+            accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0_u8; 4096];
+            // Request 1 succeeds and populates the keep-alive pool.
+            let n = conn.read(&mut buf).await.expect("read req1");
+            assert!(n > 0);
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write resp1");
+            conn.flush().await.expect("flush resp1");
+
+            // Request 2 arrives on the pooled stream; write malformed/partial
+            // response bytes and close. Client must fail without replaying.
+            let n = conn.read(&mut buf).await.expect("read req2");
+            assert!(n > 0);
+            conn.write_all(b"NOT_HTTP\r\n\r\n")
+                .await
+                .expect("write partial/malformed resp2");
+            conn.flush().await.expect("flush resp2");
+            drop(conn);
+
+            // Confirm no second connection is attempted.
+            let extra = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+            if extra.is_ok() {
+                accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        vm_pause(&sock_path).await.expect("req1 seeds pool");
+        let err = vm_resume(&sock_path)
+            .await
+            .expect_err("malformed response after bytes must fail without replay");
+        assert!(
+            err.to_string()
+                .contains("invalid Cloud Hypervisor HTTP status")
+                || err
+                    .to_string()
+                    .contains("malformed Cloud Hypervisor HTTP status")
+        );
+        server.await.expect("join mock server");
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must not open a second connection or replay after partial response bytes"
+        );
     }
 
     #[tokio::test]

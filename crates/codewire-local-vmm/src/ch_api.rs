@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 
 use crate::linux::path::{PathError, SocketIdentity};
 use crate::linux::process::ProcessIdentity;
@@ -14,6 +16,12 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const SOCKET_POLL_INITIAL: Duration = Duration::from_micros(150);
+pub(crate) const SOCKET_POLL_MAX: Duration = Duration::from_millis(5);
+
+pub(crate) fn next_socket_poll_delay(current: Duration) -> Duration {
+    (current * 2).min(SOCKET_POLL_MAX)
+}
 
 #[derive(Debug, Clone)]
 pub struct ChApiClient {
@@ -22,6 +30,7 @@ pub struct ChApiClient {
     request_timeout: Duration,
     identity: SocketIdentity,
     expected_peer: Option<ProcessIdentity>,
+    connection: Arc<Mutex<Option<UnixStream>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,6 +139,7 @@ impl ChApiClient {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             identity,
             expected_peer: None,
+            connection: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -313,6 +323,22 @@ impl ChApiClient {
             .await
     }
 
+    async fn connect_verified(&self) -> Result<UnixStream, ChApiError> {
+        self.identity.revalidate(&self.socket)?;
+        let stream = tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| ChApiError::ConnectTimeout)?
+            .map_err(|_| ChApiError::Connect)?;
+        if let Some(expected_peer) = &self.expected_peer {
+            let _peer = crate::linux::supervisor_peer::admit_known_birth_socket(
+                stream.as_fd(),
+                expected_peer,
+            )
+            .map_err(|_| ChApiError::PeerIdentity)?;
+        }
+        Ok(stream)
+    }
+
     async fn request_within(
         &self,
         method: Method,
@@ -323,31 +349,31 @@ impl ChApiClient {
         if body.len() > MAX_BODY_BYTES {
             return Err(ChApiError::EncodeRequest);
         }
-        self.identity.revalidate(&self.socket)?;
-        let mut stream =
-            tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
-                .await
-                .map_err(|_| ChApiError::ConnectTimeout)?
-                .map_err(|_| ChApiError::Connect)?;
-        if let Some(expected_peer) = &self.expected_peer {
-            let _peer = crate::linux::supervisor_peer::admit_known_birth_socket(
-                stream.as_fd(),
-                expected_peer,
-            )
-            .map_err(|_| ChApiError::PeerIdentity)?;
+        let close_after = matches!(endpoint, Endpoint::VmShutdown | Endpoint::VmmShutdown);
+        let request = build_request(method, endpoint, body, close_after);
+        let mut guard = self.connection.lock().await;
+
+        if let Some(mut pooled) = guard.take() {
+            match exchange_once(&mut pooled, &request, request_timeout).await {
+                Ok(response) => {
+                    if !close_after && !response.server_close {
+                        *guard = Some(pooled);
+                    }
+                    return Ok(response);
+                }
+                Err(ExchangeError::StaleConnection) => {}
+                Err(ExchangeError::Fatal(err)) => return Err(err),
+            }
         }
 
-        let request = build_request(method, endpoint, body);
-        tokio::time::timeout(request_timeout, async {
-            stream
-                .write_all(&request)
-                .await
-                .map_err(|_| ChApiError::Io)?;
-            stream.flush().await.map_err(|_| ChApiError::Io)?;
-            read_response(&mut stream).await
-        })
-        .await
-        .map_err(|_| ChApiError::RequestTimeout)?
+        let mut stream = self.connect_verified().await?;
+        let response = exchange_once(&mut stream, &request, request_timeout)
+            .await
+            .map_err(ExchangeError::into_api_error)?;
+        if !close_after && !response.server_close {
+            *guard = Some(stream);
+        }
+        Ok(response)
     }
 }
 
@@ -438,9 +464,44 @@ impl Endpoint {
     }
 }
 
-fn build_request(method: Method, endpoint: Endpoint, body: &[u8]) -> Vec<u8> {
+enum ExchangeError {
+    StaleConnection,
+    Fatal(ChApiError),
+}
+
+impl ExchangeError {
+    fn into_api_error(self) -> ChApiError {
+        match self {
+            Self::StaleConnection => ChApiError::Io,
+            Self::Fatal(err) => err,
+        }
+    }
+}
+
+async fn exchange_once(
+    stream: &mut UnixStream,
+    request: &[u8],
+    request_timeout: Duration,
+) -> Result<HttpResponse, ExchangeError> {
+    tokio::time::timeout(request_timeout, async {
+        stream
+            .write_all(request)
+            .await
+            .map_err(|_| ExchangeError::StaleConnection)?;
+        stream
+            .flush()
+            .await
+            .map_err(|_| ExchangeError::StaleConnection)?;
+        read_response(stream).await
+    })
+    .await
+    .map_err(|_| ExchangeError::Fatal(ChApiError::RequestTimeout))?
+}
+
+fn build_request(method: Method, endpoint: Endpoint, body: &[u8], close: bool) -> Vec<u8> {
+    let connection = if close { "close" } else { "keep-alive" };
     let mut request = format!(
-        "{} {} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
         method.as_str(),
         endpoint.path(),
         body.len()
@@ -453,66 +514,101 @@ fn build_request(method: Method, endpoint: Endpoint, body: &[u8]) -> Vec<u8> {
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
+    server_close: bool,
 }
 
-async fn read_response(stream: &mut UnixStream) -> Result<HttpResponse, ChApiError> {
-    let mut received = Vec::<u8>::new();
+async fn read_response(stream: &mut UnixStream) -> Result<HttpResponse, ExchangeError> {
+    let mut received = Vec::<u8>::with_capacity(256);
+    let mut chunk = [0_u8; 2048];
     let header_end = loop {
+        if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
         if received.len() >= MAX_HEADER_BYTES {
-            return Err(ChApiError::MalformedResponse);
+            return Err(ExchangeError::Fatal(ChApiError::MalformedResponse));
         }
-        let mut byte = [0_u8; 1];
-        let count = stream.read(&mut byte).await.map_err(|_| ChApiError::Io)?;
+        let max_read = (MAX_HEADER_BYTES - received.len()).min(chunk.len());
+        let count = stream.read(&mut chunk[..max_read]).await.map_err(|_| {
+            if received.is_empty() {
+                ExchangeError::StaleConnection
+            } else {
+                ExchangeError::Fatal(ChApiError::Io)
+            }
+        })?;
         if count == 0 {
-            return Err(ChApiError::MalformedResponse);
+            return Err(if received.is_empty() {
+                ExchangeError::StaleConnection
+            } else {
+                ExchangeError::Fatal(ChApiError::MalformedResponse)
+            });
         }
-        received.push(byte[0]);
-        if received.ends_with(b"\r\n\r\n") {
-            break received.len();
-        }
+        received.extend_from_slice(&chunk[..count]);
     };
 
-    let header =
-        std::str::from_utf8(&received[..header_end]).map_err(|_| ChApiError::MalformedResponse)?;
+    let header = std::str::from_utf8(&received[..header_end])
+        .map_err(|_| ExchangeError::Fatal(ChApiError::MalformedResponse))?;
     let mut lines = header[..header.len() - 4].split("\r\n");
-    let status_line = lines.next().ok_or(ChApiError::MalformedResponse)?;
+    let status_line = lines
+        .next()
+        .ok_or(ExchangeError::Fatal(ChApiError::MalformedResponse))?;
     let mut status_parts = status_line.split_ascii_whitespace();
     if status_parts.next() != Some("HTTP/1.1") {
-        return Err(ChApiError::MalformedResponse);
+        return Err(ExchangeError::Fatal(ChApiError::MalformedResponse));
     }
     let status = status_parts
         .next()
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|value| (100..=599).contains(value))
-        .ok_or(ChApiError::MalformedResponse)?;
+        .ok_or(ExchangeError::Fatal(ChApiError::MalformedResponse))?;
 
     let mut content_length = None::<usize>;
+    let mut server_close = false;
     for line in lines {
-        let (name, value) = line.split_once(':').ok_or(ChApiError::MalformedResponse)?;
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(ExchangeError::Fatal(ChApiError::MalformedResponse))?;
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(ChApiError::MalformedResponse);
+            return Err(ExchangeError::Fatal(ChApiError::MalformedResponse));
+        }
+        if name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        {
+            server_close = true;
         }
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(ChApiError::MalformedResponse);
+                return Err(ExchangeError::Fatal(ChApiError::MalformedResponse));
             }
             let length = value
                 .trim()
                 .parse::<usize>()
                 .ok()
                 .filter(|length| *length <= MAX_BODY_BYTES)
-                .ok_or(ChApiError::MalformedResponse)?;
+                .ok_or(ExchangeError::Fatal(ChApiError::MalformedResponse))?;
             content_length = Some(length);
         }
     }
 
     let content_length = content_length.unwrap_or(0);
+    let already = &received[header_end..];
+    if already.len() > content_length {
+        return Err(ExchangeError::Fatal(ChApiError::MalformedResponse));
+    }
     let mut body = vec![0_u8; content_length];
-    stream
-        .read_exact(&mut body)
-        .await
-        .map_err(|_| ChApiError::MalformedResponse)?;
-    Ok(HttpResponse { status, body })
+    body[..already.len()].copy_from_slice(already);
+    if already.len() < content_length {
+        stream
+            .read_exact(&mut body[already.len()..])
+            .await
+            .map_err(|_| ExchangeError::Fatal(ChApiError::MalformedResponse))?;
+    }
+    Ok(HttpResponse {
+        status,
+        body,
+        server_close,
+    })
 }
 
 #[cfg(test)]
@@ -808,5 +904,58 @@ mod tests {
             Err(ChApiError::PeerIdentity)
         ));
         assert_eq!(server.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn client_reuses_keepalive_uds_and_recovers_from_idle_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut accepts = 0_usize;
+            // Connection 1 handles two sequential keep-alive requests, then closes.
+            let (mut conn1, _) = listener.accept().await.unwrap();
+            accepts += 1;
+            for resp in [
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            ] {
+                let mut req = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    conn1.read_exact(&mut byte).await.unwrap();
+                    req.push(byte[0]);
+                }
+                assert!(String::from_utf8_lossy(&req).contains("Connection: keep-alive\r\n"));
+                conn1.write_all(resp).await.unwrap();
+                conn1.flush().await.unwrap();
+            }
+            drop(conn1);
+
+            // Connection 2 is opened automatically after conn1 closed while idle.
+            let (mut conn2, _) = listener.accept().await.unwrap();
+            accepts += 1;
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                conn2.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            assert!(String::from_utf8_lossy(&req).contains("Connection: close\r\n"));
+            conn2
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            accepts
+        });
+
+        let client = ChApiClient::new(socket).unwrap();
+        client.ping().await.unwrap();
+        client.pause().await.unwrap();
+        // Server dropped conn1; shutdown_vmm must transparently reconnect.
+        client.shutdown_vmm().await.unwrap();
+        assert_eq!(server.await.unwrap(), 2);
     }
 }
