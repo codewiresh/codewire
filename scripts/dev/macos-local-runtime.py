@@ -551,12 +551,15 @@ def read_components(directories) -> list:
 
 
 def pack(kernel: Path, initramfs: Path, e2fsprogs: Path, git: Path, release: Path, cw_runtime=None,
-         revision: str = "", components=(), signed_helper=None) -> Path:
+         revision: str = "", components=(), signed_helper=None, unsigned_helper=None) -> Path:
     """Write the release directory for this Mac's runtime into `release`.
 
     `signed_helper` is a release's Developer ID-signed helper, packed as is;
-    without it the helper is built here and signed ad hoc."""
+    `unsigned_helper` is a prebuilt unsigned helper signed ad hoc (dry runs);
+    without either the helper is built here and signed ad hoc."""
     require_host()
+    if signed_helper is not None and unsigned_helper is not None:
+        raise InstallError("pass --helper or --unsigned-helper, not both")
     components = read_components(components)
     check_kernel(kernel)
     check_initramfs(initramfs)
@@ -568,7 +571,12 @@ def pack(kernel: Path, initramfs: Path, e2fsprogs: Path, git: Path, release: Pat
     if release.exists():
         raise InstallError("%s already exists; pack into a new directory" % release)
     revision = source_revision(revision)
-    helper = signed_helper if signed_helper is not None else build_helper()
+    if signed_helper is not None:
+        helper = signed_helper
+    elif unsigned_helper is not None:
+        helper = unsigned_helper
+    else:
+        helper = build_helper()
     private_directory(release)
     signed = release / ("." + PRODUCT)
     stage_copy(helper, signed)
@@ -618,10 +626,10 @@ def pack(kernel: Path, initramfs: Path, e2fsprogs: Path, git: Path, release: Pat
 
 
 def install(kernel: Path, initramfs: Path, e2fsprogs: Path, git: Path, replace: bool, cw: str,
-            cw_runtime=None, revision: str = "", signed_helper=None) -> int:
+            cw_runtime=None, revision: str = "", signed_helper=None, unsigned_helper=None) -> int:
     with tempfile.TemporaryDirectory(prefix="cw-local-runtime-") as scratch:
         release = pack(kernel, initramfs, e2fsprogs, git, Path(scratch) / "release", cw_runtime, revision,
-                       signed_helper=signed_helper)
+                       signed_helper=signed_helper, unsigned_helper=unsigned_helper)
         run([cw, "setup", "--local", "--from", str(release)] + (["--replace"] if replace else []))
     return 0
 
@@ -646,6 +654,9 @@ def main(argv=None) -> int:
     parser.add_argument("--helper", default="",
                         help="absolute path to a release's Developer ID-signed VZ helper (sign-macos-helper.sh); "
                              "without it the helper is built here and signed ad hoc")
+    parser.add_argument("--unsigned-helper", default="",
+                        help="absolute path to a prebuilt unsigned VZ helper to sign ad hoc (dry runs; "
+                             "mutually exclusive with --helper)")
     args = parser.parse_args(argv)
     try:
         kernel = input_file(args.kernel, "KERNEL")
@@ -661,16 +672,19 @@ def main(argv=None) -> int:
             cw_runtime = Path(args.cw_runtime)
             if not cw_runtime.is_absolute() or not cw_runtime.is_dir():
                 raise InstallError("CW_RUNTIME must be an absolute directory: %s" % args.cw_runtime)
+        if args.helper and args.unsigned_helper:
+            raise InstallError("pass --helper or --unsigned-helper, not both")
         signed_helper = input_file(args.helper, "HELPER") if args.helper else None
+        unsigned_helper = input_file(args.unsigned_helper, "UNSIGNED_HELPER") if args.unsigned_helper else None
         if args.pack:
             release = Path(args.pack)
             if not release.is_absolute():
                 raise InstallError("--pack must be an absolute path: %s" % args.pack)
             pack(kernel, initramfs, e2fsprogs, git, release, cw_runtime, args.source_revision,
-                 [Path(directory) for directory in args.components], signed_helper)
+                 [Path(directory) for directory in args.components], signed_helper, unsigned_helper)
             return 0
         return install(kernel, initramfs, e2fsprogs, git, args.replace, args.cw, cw_runtime,
-                       args.source_revision, signed_helper)
+                       args.source_revision, signed_helper, unsigned_helper)
     except (InstallError, OSError) as error:
         print("macos-local-runtime: ERROR: %s" % error, file=sys.stderr)
         return 1

@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 usage: build-local-runtime.sh linux --source-sha SHA --version VERSION --output DIR
        build-local-runtime.sh helper --output DIR
-       build-local-runtime.sh macos --linux DIR --source-sha SHA [--helper DIR] --output DIR
+       build-local-runtime.sh macos --linux DIR --source-sha SHA [--helper DIR | --dry-run-unsigned-helper FILE] --output DIR
        build-local-runtime.sh linux|macos --check
 
 Builds the local VM runtime a release's cws embed, from this checkout: the
@@ -83,12 +83,13 @@ log() {
 mode="${1:-}"
 [ -n "$mode" ] || { usage >&2; exit 2; }
 shift
-linux_dir="" source_sha="" version="" output="" check="" helper_dir=""
+linux_dir="" source_sha="" version="" output="" check="" helper_dir="" dry_run_unsigned_helper=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=1; shift ;;
     --linux) linux_dir="${2:-}"; shift 2 ;;
     --helper) helper_dir="${2:-}"; shift 2 ;;
+    --dry-run-unsigned-helper) dry_run_unsigned_helper="${2:-}"; shift 2 ;;
     --source-sha) source_sha="${2:-}"; shift 2 ;;
     --version) version="${2:-}"; shift 2 ;;
     --output) output="${2:-}"; shift 2 ;;
@@ -107,15 +108,26 @@ case "$mode" in
            case "$linux_dir" in /*) [ -d "$linux_dir" ] || die "--linux is not a directory" ;; *) die "--linux must be absolute" ;; esac
          [ -n "$check" ] || [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || die "--source-sha must be the release commit"
          [ -z "$helper_dir" ] ||
-           case "$helper_dir" in /*) [ -d "$helper_dir" ] || die "--helper is not a directory" ;; *) die "--helper must be absolute" ;; esac ;;
+           case "$helper_dir" in /*) [ -d "$helper_dir" ] || die "--helper is not a directory" ;; *) die "--helper must be absolute" ;; esac
+         if [ -n "$dry_run_unsigned_helper" ]; then
+           [ -z "$helper_dir" ] || die "pass --helper or --dry-run-unsigned-helper, not both"
+           [ "${LOCAL_RUNTIME_NO_BUILD:-}" = 1 ] ||
+             die "--dry-run-unsigned-helper is only allowed with LOCAL_RUNTIME_NO_BUILD=1 (dry run)"
+           case "$dry_run_unsigned_helper" in
+             /*) [ -f "$dry_run_unsigned_helper" ] && [ ! -L "$dry_run_unsigned_helper" ] ||
+                   die "--dry-run-unsigned-helper is not a regular file" ;;
+             *) die "--dry-run-unsigned-helper must be absolute" ;;
+           esac
+         fi ;;
   helper) [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "the helper is built on an Apple silicon Mac"
-          [ -z "$check$linux_dir$source_sha$helper_dir" ] || die "helper takes only --output" ;;
+          [ -z "$check$linux_dir$source_sha$helper_dir$dry_run_unsigned_helper" ] || die "helper takes only --output" ;;
   *) die "mode must be linux, helper or macos" ;;
 esac
 [ "$mode" = linux ] || [ -z "$version" ] || die "--version is for the linux side"
 [ "$mode" = macos ] || [ -z "$helper_dir" ] || die "--helper is for the macos side"
+[ "$mode" = macos ] || [ -z "$dry_run_unsigned_helper" ] || die "--dry-run-unsigned-helper is for the macos side"
 if [ -n "$check" ]; then
-  [ -z "$output$linux_dir$source_sha$version" ] || die "--check takes no other argument"
+  [ -z "$output$linux_dir$source_sha$version$helper_dir$dry_run_unsigned_helper" ] || die "--check takes no other argument"
 else
   case "$output" in /*) ;; *) die "--output must be an absolute path" ;; esac
   [ ! -e "$output" ] || die "output already exists"
@@ -742,7 +754,18 @@ for name in parts.PARTS[sys.argv[2]]["outputs"]:
       "$release_dir" "$part" "$work/$part-parent/out/bundle" "$output/$part"
     record "$part" "$recipe" "$output/$part"
   done
-  signed_helper "$output/vz-runner-macos"
+  local helper_args=()
+  if [ -n "$dry_run_unsigned_helper" ]; then
+    # Dry-run fallback when vz-runner-macos is not yet cached: pack the
+    # freshly built unsigned helper with an ad-hoc signature so the Mac walk
+    # exercises the new helper code without widening release signing trust or
+    # writing a cache record.
+    log "vz-runner-macos not cached; dry run ad-hoc signs the helper built in this run (no cache record written)"
+    helper_args=(--unsigned-helper "$dry_run_unsigned_helper")
+  else
+    signed_helper "$output/vz-runner-macos"
+    helper_args=(--helper "$output/vz-runner-macos/codewire-vz-runner")
+  fi
   python3 "$release_dir/local_runtime_sources.py" fetch --side macos --output "$output/sources"
   # The macOS target, with the aarch64 cw runtime the Linux job built.
   local cw_runtime=()
@@ -751,7 +774,7 @@ for name in parts.PARTS[sys.argv[2]]["outputs"]:
     --kernel "$linux_dir/kernel/Image-$(pin sources linux version)-codewire7" \
     --initramfs "$linux_dir/initramfs.cpio" \
     --e2fsprogs "$output/e2fsprogs-macos" --git "$output/git-macos" \
-    --helper "$output/vz-runner-macos/codewire-vz-runner" \
+    "${helper_args[@]}" \
     --components "$linux_dir/sources" --components "$output/sources" \
     ${cw_runtime[@]+"${cw_runtime[@]}"} \
     --pack "$work/runtime-macos" --source-revision "$source_sha"

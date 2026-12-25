@@ -461,6 +461,8 @@ def check(text, ci_text):
          in runtime_build,
          "the runtime's Linux side does not build its cws from the selected release commit and version")
     need("LOCAL_RUNTIME_NO_BUILD" not in text, "a release refuses to build an uncached runtime part")
+    need("--dry-run-unsigned-helper" not in text and "--unsigned-helper" not in text,
+         "a release packs an unsigned VZ helper")
     need(not runner_targets_sealed(text), "a Linux runner job needs a Rust target or rustup change its sealed "
          f"toolchain lacks: {runner_targets_sealed(text)}")
     for upload, job in (("Hand the Linux side to the macOS build", runtime),
@@ -1162,6 +1164,9 @@ MUTATIONS = {
         '--set "source_sha=$SOURCE_SHA"', '--set "source_sha=$GITHUB_SHA"', 1),
     "signed helper not packed": lambda t: t.replace(
         '            helper=(--helper "$work/vz-runner-signed")\n', "", 1),
+    "release packs an unsigned helper": lambda t: t.replace(
+        '            helper=(--helper "$work/vz-runner-signed")\n',
+        '            helper=(--dry-run-unsigned-helper "$work/vz-runner-signed/codewire-vz-runner")\n', 1),
     "cw Apple keys not shredded": lambda t: nth_replace(t, "          trap cleanup_macos_keys EXIT\n", "", 2),
     "cw Apple keys outlive signing": lambda t: nth_replace(
         t, "          cleanup_macos_keys\n          trap - EXIT\n", "          trap - EXIT\n", 2),
@@ -1741,6 +1746,15 @@ def check_dry_run(text, release):
     need("vz-runner-signed" not in pack and "--helper" not in pack and "vz-runner" not in darwin
          and "vz-runner" not in assemble,
          "the dry run packs a helper no release signed")
+    # On a vz-runner-macos cache miss, pack-runtime downloads the verified
+    # unsigned helper from build-helper-darwin and ad-hoc signs it for the
+    # dry-run Mac VM walk (never writing a cache record or widening trust).
+    need("name: cw-dry-run-vz-runner-unsigned-${{ github.run_id }}" in pack
+         and "UNSIGNED_HELPER_SHA256: ${{ needs.build-helper-darwin.outputs.unsigned_sha256 }}" in mac_build
+         and '[ "$(shasum -a 256 .vz-runner-unsigned/codewire-vz-runner | cut -c1-64)" = "$UNSIGNED_HELPER_SHA256" ]'
+         in mac_build
+         and 'helper=(--dry-run-unsigned-helper "$PWD/.vz-runner-unsigned/codewire-vz-runner")' in mac_build,
+         "the dry run does not bind and ad-hoc pack an uncached unsigned VZ helper")
     release_jobs = jobs(release)
     release_header, header = release.split("\njobs:\n", 1)[0], text.split("\njobs:\n", 1)[0]
     pins = [re.findall(r"^  (RCODESIGN_[A-Z0-9_]+: \S+)$", part, re.M) for part in (release_header, header)]
@@ -1891,6 +1905,10 @@ DRY_RUN_MUTATIONS = {
         "          LOCAL_RUNTIME_NO_BUILD=1 scripts/ci/release/build-local-runtime.sh macos --linux \"$work/linux\" \\\n",
         "          LOCAL_RUNTIME_NO_BUILD=1 scripts/ci/release/build-local-runtime.sh macos --linux \"$work/linux\" \\\n"
         "            --helper \"$PWD/vz-runner-signed\" \\\n", 1),
+    "unbound dry-run unsigned helper in pack-runtime": lambda t: in_job(
+        t, "pack-runtime",
+        '[ "$(shasum -a 256 .vz-runner-unsigned/codewire-vz-runner | cut -c1-64)" = "$UNSIGNED_HELPER_SHA256" ]',
+        "true"),
     "dry-run helper signing with the real rcodesign": lambda t: t.replace(
         'scripts/ci/release/sign-macos-helper.sh "$stand_in/bin/rcodesign" "$stand_in/keys"',
         'scripts/ci/release/sign-macos-helper.sh .rcodesign/rcodesign "$stand_in/keys"', 1),

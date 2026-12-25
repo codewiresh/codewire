@@ -27,7 +27,8 @@ name: cw four-target dry run
 # missing part is a warning: the next release builds it. The Developer
 # ID-signed VZ helper (#1905) is one of them: a helper whose recipe no release
 # signed yet is built and passed through the release's helper signing job with
-# the stand-in, and never packed.
+# the stand-in, and packed ad hoc in dry runs so the Mac VM walk exercises the
+# new helper before a release signs and caches it.
 
 on:
   push:
@@ -441,8 +442,8 @@ jobs:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
     # The release's helper signing job with the recording rcodesign stand-in
     # and synthetic keys. It signs nothing, holds no credential and reaches no
-    # Apple service, and nothing packs what it hands back: the macOS build
-    # packs only a helper a release signed.
+    # Apple service, and nothing packs what it hands back: on a cache miss the
+    # dry-run macOS pack ad-hoc signs the verified unsigned helper instead.
     name: Sign the VZ helper with the rcodesign stand-in (never signs)
     needs: [protected-main, build-helper-darwin]
     if: needs.build-helper-darwin.outputs.superseded == 'false'
@@ -533,11 +534,19 @@ jobs:
           name: cw-dry-run-runtime-linux-${{ github.run_id }}
           path: .local-runtime-linux
 
+      - name: Receive the unsigned VZ helper for dry-run packing
+        if: steps.superseded.outputs.superseded == 'false' && needs.build-runtime-linux.outputs.present == 'true' && needs.build-helper-darwin.outputs.unsigned_sha256 != ''
+        uses: noel/actions-download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59
+        with:
+          name: cw-dry-run-vz-runner-unsigned-${{ github.run_id }}
+          path: .vz-runner-unsigned
+
       - name: Build the local VM runtime from cached parts
         id: runtime
         if: steps.superseded.outputs.superseded == 'false' && needs.build-runtime-linux.outputs.present == 'true'
         env:
           LINUX_SHA256: ${{ needs.build-runtime-linux.outputs.linux_sha256 }}
+          UNSIGNED_HELPER_SHA256: ${{ needs.build-helper-darwin.outputs.unsigned_sha256 }}
         run: |
           set -euo pipefail
           [[ "$LINUX_SHA256" =~ ^[0-9a-f]{64}$ ]]
@@ -545,9 +554,15 @@ jobs:
           work="${RUNNER_TEMP:?}/codewire-local-runtime"
           mkdir -m 0700 "$work"
           tar -xf .local-runtime-linux/runtime-linux.tar -C "$work"
+          helper=()
+          if [ -n "$UNSIGNED_HELPER_SHA256" ]; then
+            [[ "$UNSIGNED_HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            [ "$(shasum -a 256 .vz-runner-unsigned/codewire-vz-runner | cut -c1-64)" = "$UNSIGNED_HELPER_SHA256" ]
+            helper=(--dry-run-unsigned-helper "$PWD/.vz-runner-unsigned/codewire-vz-runner")
+          fi
           status=0
           LOCAL_RUNTIME_NO_BUILD=1 scripts/ci/release/build-local-runtime.sh macos --linux "$work/linux" \
-            --source-sha "$SOURCE_SHA" --output "$work/macos" || status=$?
+            --source-sha "$SOURCE_SHA" ${helper[@]+"${helper[@]}"} --output "$work/macos" || status=$?
           case "$status" in
             0) mkdir -m 0700 .local-runtime
                cp -R "$work/macos/runtime/." .local-runtime/

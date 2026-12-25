@@ -565,6 +565,29 @@ class PackTests(unittest.TestCase):
         self.assertIn([runtime.CODESIGN, "--verify", "--strict", "-R=" + runtime.DEVELOPER_ID_REQUIREMENT,
                        str(self.release / ("." + runtime.PRODUCT))], self.tools.calls)
 
+    def test_packs_an_unsigned_helper_signed_ad_hoc(self):
+        helper = self.inputs / "codewire-vz-runner-unsigned"
+        helper.write_bytes(macho(b"prebuilt-unsigned"))
+        status, _stdout, stderr = self.pack("--unsigned-helper", str(helper))
+        self.assertEqual(status, 0, stderr)
+        files = self.snapshot()
+        lock = json.loads(files[runtime.LOCAL_RUNTIME_DOCUMENT])["targets"]["macos-aarch64"]["lock"]
+        self.assertEqual(files["blobs/sha256/" + lock["vz_runner"]["sha256"]],
+                         signed(macho(b"prebuilt-unsigned")))
+        # Skips swift build, ad-hoc signs the supplied binary, never checks Developer ID.
+        self.assertFalse([call for call in self.tools.calls if call[0] == runtime.SWIFT])
+        self.assertIn([runtime.CODESIGN, "--force", "--sign", "-", "--options", "runtime",
+                       "--identifier", runtime.HELPER_IDENTIFIER, "--entitlements", str(runtime.ENTITLEMENTS),
+                       str(self.release / ("." + runtime.PRODUCT))], self.tools.calls)
+        self.assertFalse([call for call in self.tools.calls if "-R=" + runtime.DEVELOPER_ID_REQUIREMENT in call])
+        # Passing both --helper and --unsigned-helper is refused before effects.
+        shutil.rmtree(self.release)
+        dev_helper = developer_id_helper(self.inputs / "codewire-vz-runner-dev")
+        status, _stdout, stderr = self.pack("--helper", str(dev_helper), "--unsigned-helper", str(helper))
+        self.assertEqual(status, 1)
+        self.assertIn("pass --helper or --unsigned-helper, not both", stderr)
+        self.assertFalse((self.release / runtime.LOCAL_RUNTIME_DOCUMENT).exists())
+
     def test_a_release_helper_must_be_codewire_s_developer_id_signature(self):
         other = runtime.ENTITLEMENTS.read_bytes().replace(
             b"</dict>", b"  <key>com.apple.security.cs.disable-library-validation</key>\n  <true/>\n</dict>")
@@ -604,7 +627,7 @@ class PackTests(unittest.TestCase):
         options = re.findall(r'parser\.add_argument\("(--[a-z0-9-]+)"', SOURCE.read_text())
         self.assertEqual(sorted(options), ["--components", "--cw", "--cw-runtime", "--e2fsprogs", "--git",
                                            "--helper", "--initramfs", "--kernel", "--pack", "--replace",
-                                           "--source-revision"])
+                                           "--source-revision", "--unsigned-helper"])
         self.assertEqual(runtime.DEVELOPER_ID_REQUIREMENT,
                          'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] '
                          'and certificate leaf[field.1.2.840.113635.100.6.1.13] '

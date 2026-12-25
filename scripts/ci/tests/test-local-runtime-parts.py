@@ -509,15 +509,35 @@ class BuildScriptTest(unittest.TestCase):
     def test_the_macos_side_packs_only_a_signed_helper(self):
         # #1905: the release's macOS side never builds or signs the helper. It
         # packs one signed in this run or cached, and the pack holds it to the
-        # Developer ID requirement (macos-local-runtime.py --helper).
+        # Developer ID requirement (macos-local-runtime.py --helper). Only a
+        # dry run with LOCAL_RUNTIME_NO_BUILD=1 may pass --dry-run-unsigned-helper
+        # (no cache record written).
         script = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
         macos = script.split("\nmacos() {\n", 1)[1].split("\n}\n", 1)[0]
         signed = script.split("\nsigned_helper() {\n", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('  signed_helper "$output/vz-runner-macos"\n', macos)
-        self.assertIn('    --helper "$output/vz-runner-macos/codewire-vz-runner" \\\n', macos)
+        self.assertIn('    signed_helper "$output/vz-runner-macos"\n', macos)
+        self.assertIn('    helper_args=(--helper "$output/vz-runner-macos/codewire-vz-runner")\n', macos)
+        self.assertIn('    helper_args=(--unsigned-helper "$dry_run_unsigned_helper")\n', macos)
+        self.assertIn('[ "${LOCAL_RUNTIME_NO_BUILD:-}" = 1 ] ||\n'
+                      '             die "--dry-run-unsigned-helper is only allowed with LOCAL_RUNTIME_NO_BUILD=1 (dry run)"',
+                      script)
         self.assertNotIn("codesign", script)
         self.assertNotIn("swift", macos + signed)
         self.assertIn('die "the signed VZ helper (recipe $recipe) is not cached', signed)
+        # Outside macos mode, --dry-run-unsigned-helper is refused.
+        base = fx.scratch("runtime-dry-run-helper.")
+        self.addCleanup(shutil.rmtree, base)
+        dummy = base / "codewire-vz-runner"
+        dummy.write_bytes(b"dummy")
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3",
+             "--dry-run-unsigned-helper", str(dummy), "--output", str(base / "out")],
+            capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--dry-run-unsigned-helper is for the macos side", result.stderr)
 
 
 class GuestRootBuilderTest(unittest.TestCase):
