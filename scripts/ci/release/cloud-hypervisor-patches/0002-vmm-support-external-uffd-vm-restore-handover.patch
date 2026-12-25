@@ -1,0 +1,703 @@
+# Vendored Cloud Hypervisor v55.0 patch: external UFFD memory handover on
+# PUT /api/v1/vm.restore (For #8538, For #8109).
+#
+# - Adds MemoryRestoreMode::ExternalUffd ("ExternalUffd" in JSON,
+#   memory_restore_mode=external_uffd on CLI) and RestoreConfig::uffd_socket.
+# - Refuses prefault=true, missing/stray uffd_socket, postcopy-incompatible
+#   devices, and confidential SEV-SNP VMs fail-closed during RestoreConfig
+#   validation and MemoryManager::new_from_snapshot.
+# - Connects to uffd_socket, receives {"op":"create_uffd"} + optional
+#   /dev/userfaultfd fd over SCM_RIGHTS, mints a userfaultfd via
+#   USERFAULTFD_IOC_NEW (keeping SYS_userfaultfd unused/denied in seccomp),
+#   sends guest RAM region mappings + userfaultfd fd back to cw-metal-worker,
+#   and waits for {"status":"ready"} before resuming vCPUs.
+# - Does not open memory-ranges on disk so cold cross-host wakes work with
+#   only config.json and state.json staged locally.
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 86d0212a9..a27706f38 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -541,6 +541,16 @@ pub enum ValidationError {
+     /// Invalid to set both 'mergeable' and 'shared' for memory
+     #[error("Invalid to set both 'mergeable' and 'shared' for memory")]
+     InvalidSharedMemoryWithMergeable,
++    /// External UFFD restore requires a uffd_socket path
++    #[error("'memory_restore_mode=external_uffd' requires 'uffd_socket'")]
++    InvalidRestoreExternalUffdMissingSocket,
++    /// uffd_socket is only valid with ExternalUffd restore mode
++    #[error("'uffd_socket' requires 'memory_restore_mode=external_uffd'")]
++    InvalidRestoreUffdSocketWithoutExternalUffd,
++    /// External UFFD restore is forbidden for confidential SEV-SNP VMs
++    #[cfg(feature = "sev_snp")]
++    #[error("'memory_restore_mode=external_uffd' is not supported with SEV-SNP")]
++    InvalidRestoreExternalUffdWithSevSnp,
+     /// More than one update was specified for one or more MemoryZone
+     #[error("Multiple updates for the same zone defined")]
+     MultipleMemoryZoneUpdates,
+@@ -3068,6 +3078,9 @@ pub enum MemoryRestoreMode {
+     /// Restore by mapping the snapshot memory file copy-on-write, sharing the
+     /// page cache across VMs restored from the same snapshot.
+     CopyOnWrite,
++    /// Restore lazily by handing a userfaultfd descriptor and guest RAM
++    /// region table to an external pager over a Unix domain socket.
++    ExternalUffd,
+ }
+ 
+ #[derive(Debug, Error)]
+@@ -3085,6 +3098,7 @@ fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+             "ondemand" => Ok(Self::OnDemand),
+             "ondemand_no_background_fetch_pages" => Ok(Self::OnDemandNoBackgroundFetchPages),
+             "copyonwrite" => Ok(Self::CopyOnWrite),
++            "external_uffd" => Ok(Self::ExternalUffd),
+             _ => Err(MemoryRestoreModeParseError::InvalidValue(s.to_owned())),
+         }
+     }
+@@ -3116,6 +3130,8 @@ pub struct RestoreConfig {
+     pub prefault: bool,
+     #[serde(default)]
+     pub memory_restore_mode: MemoryRestoreMode,
++    #[serde(default)]
++    pub uffd_socket: Option<PathBuf>,
+     /// Deprecated: use `external_fds` with network targets instead.
+     #[serde(default)]
+     pub net_fds: Option<Vec<RestoredNetConfig>>,
+@@ -3175,6 +3191,7 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             .add("source_url")
+             .add("prefault")
+             .add("memory_restore_mode")
++            .add("uffd_socket")
+             .add("net_fds")
+             .add("vfio_fds")
+             .add("iommufd_fd")
+@@ -3203,6 +3220,7 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             .convert::<MemoryRestoreMode>("memory_restore_mode")
+             .map_err(Error::ParseRestore)?
+             .unwrap_or_default();
++        let uffd_socket = parser.get("uffd_socket").map(PathBuf::from);
+         let mut net_fds = parser
+             .convert::<TupleList<String, Vec<u64>>>("net_fds")
+             .map_err(Error::ParseRestore)?
+@@ -3287,6 +3305,7 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             source_url,
+             prefault,
+             memory_restore_mode,
++            uffd_socket,
+             net_fds,
+             vfio_fds,
+             iommufd_fd,
+@@ -3305,11 +3324,29 @@ pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
+ 
+         if matches!(
+             self.memory_restore_mode,
+-            MemoryRestoreMode::OnDemand | MemoryRestoreMode::OnDemandNoBackgroundFetchPages
++            MemoryRestoreMode::OnDemand
++                | MemoryRestoreMode::OnDemandNoBackgroundFetchPages
++                | MemoryRestoreMode::ExternalUffd
+         ) {
+             vm_config.check_postcopy_incompatible_device()?;
+         }
+ 
++        if self.memory_restore_mode == MemoryRestoreMode::ExternalUffd {
++            if self
++                .uffd_socket
++                .as_ref()
++                .is_none_or(|path| path.as_os_str().is_empty())
++            {
++                return Err(ValidationError::InvalidRestoreExternalUffdMissingSocket);
++            }
++            #[cfg(feature = "sev_snp")]
++            if vm_config.is_sev_snp_enabled() {
++                return Err(ValidationError::InvalidRestoreExternalUffdWithSevSnp);
++            }
++        } else if self.uffd_socket.is_some() {
++            return Err(ValidationError::InvalidRestoreUffdSocketWithoutExternalUffd);
++        }
++
+         vm_config.validate_fds(&self.external_fds)?;
+ 
+         let unique_zones = self
+@@ -7411,6 +7448,78 @@ fn test_restore_config_validation() {
+         );
+     }
+ 
++    #[test]
++    fn test_restore_config_external_uffd_parsing_and_validation() {
++        let json_cfg: RestoreConfig = serde_json::from_str(
++            r#"{"source_url":"file:///tmp/snap","prefault":false,"memory_restore_mode":"ExternalUffd","uffd_socket":"/tmp/uffd.sock","resume":true}"#,
++        )
++        .unwrap();
++        assert_eq!(json_cfg.memory_restore_mode, MemoryRestoreMode::ExternalUffd);
++        assert_eq!(json_cfg.uffd_socket, Some(PathBuf::from("/tmp/uffd.sock")));
++        assert!(json_cfg.resume);
++
++        // SAFETY: No file descriptors are passed in this CLI string.
++        let cli_cfg = unsafe {
++            RestoreConfig::parse(
++                "source_url=file:///tmp/snap,memory_restore_mode=external_uffd,uffd_socket=/tmp/uffd.sock,resume=on",
++            )
++        }
++        .unwrap();
++        assert_eq!(cli_cfg.memory_restore_mode, MemoryRestoreMode::ExternalUffd);
++        assert_eq!(cli_cfg.uffd_socket, Some(PathBuf::from("/tmp/uffd.sock")));
++
++        let vm_cfg: VmConfig =
++            serde_json::from_str(r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"memory":{"size":134217728}}"#)
++                .unwrap();
++        json_cfg.validate(&vm_cfg).unwrap();
++
++        #[cfg(feature = "sev_snp")]
++        {
++            let sev_cfg: VmConfig = serde_json::from_str(
++                r#"{"cpus":{"boot_vcpus":1,"max_vcpus":1},"memory":{"size":134217728},"platform":{"sev_snp":true}}"#,
++            )
++            .unwrap();
++            assert_eq!(
++                json_cfg.validate(&sev_cfg),
++                Err(ValidationError::InvalidRestoreExternalUffdWithSevSnp)
++            );
++        }
++
++        let missing_sock = RestoreConfig {
++            source_url: PathBuf::from("file:///tmp/snap"),
++            memory_restore_mode: MemoryRestoreMode::ExternalUffd,
++            uffd_socket: None,
++            ..Default::default()
++        };
++        assert_eq!(
++            missing_sock.validate(&vm_cfg),
++            Err(ValidationError::InvalidRestoreExternalUffdMissingSocket)
++        );
++
++        let stray_sock = RestoreConfig {
++            source_url: PathBuf::from("file:///tmp/snap"),
++            memory_restore_mode: MemoryRestoreMode::Copy,
++            uffd_socket: Some(PathBuf::from("/tmp/uffd.sock")),
++            ..Default::default()
++        };
++        assert_eq!(
++            stray_sock.validate(&vm_cfg),
++            Err(ValidationError::InvalidRestoreUffdSocketWithoutExternalUffd)
++        );
++
++        let prefault_ext = RestoreConfig {
++            source_url: PathBuf::from("file:///tmp/snap"),
++            prefault: true,
++            memory_restore_mode: MemoryRestoreMode::ExternalUffd,
++            uffd_socket: Some(PathBuf::from("/tmp/uffd.sock")),
++            ..Default::default()
++        };
++        assert_eq!(
++            prefault_ext.validate(&vm_cfg),
++            Err(ValidationError::InvalidRestorePrefaultWithOnDemand)
++        );
++    }
++
+     #[test]
+     fn test_restore_config_vfio_fds_validation() {
+         let fd: ExternalFd = test_fd().into();
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index eed0caf1e..e41be0eb9 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -2076,6 +2076,7 @@ fn vm_restore(
+         vm_config: Arc<Mutex<VmConfig>>,
+         prefault: bool,
+         memory_restore_mode: MemoryRestoreMode,
++        uffd_socket: Option<&std::path::Path>,
+     ) -> result::Result<(), VmError> {
+         match &self.vm {
+             VmOwnership::Owned(_) => Err(VmError::VmAlreadyCreated),
+@@ -2128,6 +2129,7 @@ fn vm_restore(
+                     Some(source_url),
+                     Some(prefault),
+                     Some(memory_restore_mode),
++                    uffd_socket,
+                 )?;
+ 
+                 {
+@@ -2536,6 +2538,7 @@ fn vm_boot(&mut self) -> result::Result<(), VmError> {
+                             None,
+                             None,
+                             None,
++                            None,
+                         )?;
+ 
+                         let r = vm.boot();
+@@ -2648,6 +2651,7 @@ fn vm_restore(&mut self, mut restore_cfg: RestoreConfig) -> result::Result<(), V
+                     vm_config,
+                     restore_cfg.prefault,
+                     restore_cfg.memory_restore_mode,
++                    restore_cfg.uffd_socket.as_deref(),
+                 )
+                 .and_then(|()| {
+                     if restore_cfg.resume {
+@@ -2746,6 +2750,7 @@ fn vm_reboot(&mut self) -> result::Result<(), VmError> {
+             None,
+             None,
+             None,
++            None,
+         )?;
+ 
+         // And we boot it
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index f3b610e4b..6969ea8ae 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -1481,6 +1481,56 @@ fn spawn_uffd_handler(
+         Ok(())
+     }
+ 
++    /// Hand guest RAM regions and a freshly minted `userfaultfd` descriptor
++    /// over `uffd_socket` to an external pager (`cw-metal-worker`) without
++    /// opening `memory-ranges` on disk or invoking `SYS_userfaultfd`.
++    fn restore_by_external_uffd(
++        &mut self,
++        uffd_socket: &Path,
++        saved_regions: &MemoryRangeTable,
++    ) -> Result<(), Error> {
++        if saved_regions.is_empty() {
++            return Ok(());
++        }
++
++        let guest_memory = self.guest_memory.memory();
++        let base_page_size = get_page_size();
++        if saved_regions.ranges().iter().any(|range| {
++            !range.gpa.is_multiple_of(base_page_size)
++                || !range.length.is_multiple_of(base_page_size)
++        }) {
++            return Err(UffdError::UnalignedRanges.into());
++        }
++
++        let mut regions = Vec::with_capacity(saved_regions.ranges().len());
++        let mut snapshot_offset: u64 = 0;
++        for range in saved_regions.ranges() {
++            let host_addr = guest_memory
++                .get_slice(GuestAddress(range.gpa), range.length as usize)
++                .and_then(|_| guest_memory.get_host_address(GuestAddress(range.gpa)))
++                .map_err(|e| UffdError::GpaTranslation {
++                    gpa: range.gpa,
++                    source: e,
++                })? as u64;
++            regions.push(uffd::ExternalUffdRegion {
++                host_addr,
++                len: range.length,
++                snapshot_offset,
++            });
++            snapshot_offset = snapshot_offset
++                .checked_add(range.length)
++                .ok_or(UffdError::UnalignedRanges)?;
++        }
++
++        uffd::perform_external_handover(uffd_socket, &regions).map_err(UffdError::Create)?;
++        info!(
++            "External UFFD restore: handed over {} region(s) via {}",
++            regions.len(),
++            uffd_socket.display()
++        );
++        Ok(())
++    }
++
+     fn required_uffd_features(&self, uffd_requires_minor_mode: bool) -> u64 {
+         let mut features = 0u64;
+         if self.memory_zones.values().any(|z| z.shared || !z.hugepages) {
+@@ -2520,6 +2570,7 @@ pub fn new_from_snapshot(
+         source_url: Option<&str>,
+         prefault: bool,
+         memory_restore_mode: MemoryRestoreMode,
++        uffd_socket: Option<&Path>,
+         phys_bits: u8,
+         exit_evt: &EventFd,
+         #[cfg(feature = "sev_snp")] sev_snp_enabled: bool,
+@@ -2555,6 +2606,25 @@ pub fn new_from_snapshot(
+                             exit_evt,
+                         )?;
+                     }
++                    MemoryRestoreMode::ExternalUffd => {
++                        #[cfg(feature = "sev_snp")]
++                        if sev_snp_enabled {
++                            return Err(UffdError::Create(io::Error::new(
++                                io::ErrorKind::PermissionDenied,
++                                "external UFFD restore is forbidden for SEV-SNP VMs",
++                            ))
++                            .into());
++                        }
++                        let socket = uffd_socket.ok_or_else(|| {
++                            UffdError::Create(io::Error::new(
++                                io::ErrorKind::InvalidInput,
++                                "ExternalUffd restore requires uffd_socket",
++                            ))
++                        })?;
++                        mm.lock()
++                            .unwrap()
++                            .restore_by_external_uffd(socket, &mem_snapshot.memory_ranges)?;
++                    }
+                     MemoryRestoreMode::CopyOnWrite => mm
+                         .lock()
+                         .unwrap()
+diff --git a/vmm/src/uffd.rs b/vmm/src/uffd.rs
+index 15e66b308..ec0da54d8 100644
+--- a/vmm/src/uffd.rs
++++ b/vmm/src/uffd.rs
+@@ -17,8 +17,12 @@
+ use std::io::{self, Error, Read};
+ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+ use std::os::unix::fs::FileExt;
++use std::os::unix::net::UnixStream;
++use std::path::Path;
++use std::time::Duration;
+ use std::{fmt, thread};
+ 
++use serde::{Deserialize, Serialize};
+ use vm_allocator::page_size::get_page_size;
+ use vm_migration::protocol::{MemoryRange, Request, Response, Status};
+ 
+@@ -76,18 +80,11 @@ pub(crate) struct UffdMsg {
+ 
+ const _: () = assert!(size_of::<UffdMsg>() == 32);
+ 
+-/// Try to obtain a userfaultfd via /dev/userfaultfd (Linux 6.1+).
+-///
+-/// This bypasses the capability and sysctl checks that gate the syscall,
+-/// requiring only file permissions on the device node.
+-fn try_dev_userfaultfd() -> Result<OwnedFd, Error> {
+-    let dev = OpenOptions::new()
+-        .read(true)
+-        .write(true)
+-        .open("/dev/userfaultfd")?;
++/// Try to obtain a userfaultfd via an already-open `/dev/userfaultfd` fd.
++fn create_raw_from_dev_fd(dev: BorrowedFd<'_>) -> Result<OwnedFd, Error> {
+     let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+     // SAFETY: USERFAULTFD_IOC_NEW on a valid /dev/userfaultfd fd returns a new
+-    // userfaultfd file descriptor.
++    // userfaultfd file descriptor bound to the calling process's address space.
+     let fd = unsafe {
+         libc::ioctl(
+             dev.as_raw_fd(),
+@@ -102,6 +99,42 @@ fn try_dev_userfaultfd() -> Result<OwnedFd, Error> {
+     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+ }
+ 
++/// Try to obtain a userfaultfd via /dev/userfaultfd (Linux 6.1+).
++///
++/// This bypasses the capability and sysctl checks that gate the syscall,
++/// requiring only file permissions on the device node.
++fn try_dev_userfaultfd() -> Result<OwnedFd, Error> {
++    let dev = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open("/dev/userfaultfd")?;
++    create_raw_from_dev_fd(dev.as_fd())
++}
++
++/// Obtain an uninitialized userfaultfd descriptor (prior to `UFFDIO_API`).
++///
++/// When `dev_uffd` is provided by an external supervisor over `SCM_RIGHTS`,
++/// mints the userfaultfd strictly via `USERFAULTFD_IOC_NEW` without invoking
++/// `SYS_userfaultfd` (which remains denied under seccomp confinement).
++fn create_raw(dev_uffd: Option<BorrowedFd<'_>>) -> Result<OwnedFd, Error> {
++    if let Some(dev) = dev_uffd {
++        return create_raw_from_dev_fd(dev);
++    }
++    match try_dev_userfaultfd() {
++        Ok(fd) => Ok(fd),
++        Err(_) => {
++            // SAFETY: `userfaultfd` syscall with O_CLOEXEC | O_NONBLOCK flags.
++            let raw =
++                unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK) };
++            if raw < 0 {
++                return Err(Error::last_os_error());
++            }
++            // SAFETY: the syscall returned a valid fd above.
++            Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
++        }
++    }
++}
++
+ /// Create a userfaultfd file descriptor and perform the API handshake.
+ ///
+ /// Prefers `/dev/userfaultfd` (no capability/sysctl requirements, just file
+@@ -646,3 +679,264 @@ pub(crate) fn page_present(addr: u64) -> Result<bool, Error> {
+     }
+     Ok(vec & 1 != 0)
+ }
++
++const EXTERNAL_UFFD_HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
++const EXTERNAL_UFFD_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
++
++#[derive(Deserialize)]
++struct ExternalUffdRequest {
++    op: String,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct ExternalUffdRegion {
++    pub host_addr: u64,
++    pub len: u64,
++    pub snapshot_offset: u64,
++}
++
++#[derive(Serialize)]
++struct ExternalUffdMessage<'a> {
++    regions: &'a [ExternalUffdRegion],
++}
++
++#[derive(Deserialize)]
++struct ExternalUffdAck {
++    status: String,
++}
++
++fn send_msg_with_optional_fd(
++    sock_fd: libc::c_int,
++    payload: &[u8],
++    fd: Option<libc::c_int>,
++) -> Result<(), Error> {
++    if payload.is_empty() {
++        return Err(Error::new(
++            io::ErrorKind::InvalidInput,
++            "external UFFD handover payload must be non-empty",
++        ));
++    }
++    let mut iov = libc::iovec {
++        iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
++        iov_len: payload.len(),
++    };
++    let mut cmsg_storage = [0usize; 8];
++    // SAFETY: Zero-initialized `msghdr` has all optional pointers null.
++    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
++    msg.msg_iov = &raw mut iov;
++    msg.msg_iovlen = 1;
++
++    if let Some(raw_fd) = fd {
++        // SAFETY: `CMSG_SPACE` is a pure size calculation on `sizeof(c_int)`.
++        let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
++        if space > size_of_val(&cmsg_storage) {
++            return Err(Error::other("SCM_RIGHTS control buffer too small"));
++        }
++        msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
++        msg.msg_controllen = space;
++        // SAFETY: `msg_control` is properly aligned and sized for one `cmsghdr` + `c_int`.
++        unsafe {
++            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
++            (*cmsg).cmsg_level = libc::SOL_SOCKET;
++            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
++            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
++            std::ptr::copy_nonoverlapping(
++                (&raw const raw_fd).cast::<u8>(),
++                libc::CMSG_DATA(cmsg),
++                size_of::<libc::c_int>(),
++            );
++        }
++    }
++
++    // SAFETY: `sock_fd` is a valid connected Unix socket and `msg` points to
++    // live stack buffers for the duration of `sendmsg`.
++    let n = unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) };
++    if n < 0 {
++        return Err(Error::last_os_error());
++    }
++    if n as usize != payload.len() {
++        return Err(Error::new(
++            io::ErrorKind::WriteZero,
++            format!("short external UFFD sendmsg: {n} of {} bytes", payload.len()),
++        ));
++    }
++    Ok(())
++}
++
++fn recv_msg_with_optional_fd(
++    sock_fd: libc::c_int,
++    max_bytes: usize,
++) -> Result<(Vec<u8>, Option<OwnedFd>), Error> {
++    let mut buf = vec![0u8; max_bytes];
++    let mut iov = libc::iovec {
++        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
++        iov_len: buf.len(),
++    };
++    let mut cmsg_storage = [0usize; 8];
++    // SAFETY: Zero-initialized `msghdr` has all optional pointers null.
++    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
++    msg.msg_iov = &raw mut iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = cmsg_storage.as_mut_ptr().cast::<libc::c_void>();
++    msg.msg_controllen = size_of_val(&cmsg_storage);
++
++    // SAFETY: `sock_fd` is a valid connected Unix socket and `buf`/`cmsg_storage`
++    // are live writable buffers for the duration of `recvmsg`.
++    let n = unsafe { libc::recvmsg(sock_fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
++    if n < 0 {
++        return Err(Error::last_os_error());
++    }
++    if n == 0 {
++        return Err(Error::new(
++            io::ErrorKind::UnexpectedEof,
++            "external UFFD handover socket closed before message arrived",
++        ));
++    }
++    buf.truncate(n as usize);
++
++    let mut received_fd: Option<OwnedFd> = None;
++    // SAFETY: Iterating kernel-populated control messages within `msg_control`.
++    unsafe {
++        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
++        while !cmsg.is_null() {
++            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
++                let mut raw_fd: libc::c_int = -1;
++                std::ptr::copy_nonoverlapping(
++                    libc::CMSG_DATA(cmsg),
++                    (&raw mut raw_fd).cast::<u8>(),
++                    size_of::<libc::c_int>(),
++                );
++                if raw_fd >= 0 && received_fd.is_none() {
++                    received_fd = Some(OwnedFd::from_raw_fd(raw_fd));
++                } else if raw_fd >= 0 {
++                    let _ = libc::close(raw_fd);
++                }
++            }
++            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
++        }
++    }
++
++    Ok((buf, received_fd))
++}
++
++/// Complete the external UFFD `SCM_RIGHTS` handover over `socket_path`.
++///
++/// 1. Connects to `socket_path` and reads `{"op":"create_uffd"}` plus an
++///    optional `/dev/userfaultfd` descriptor.
++/// 2. Creates a raw `userfaultfd` bound to this VMM's address space via
++///    `USERFAULTFD_IOC_NEW` (keeping `SYS_userfaultfd` unused).
++/// 3. Sends `{"regions":[...]}` plus the `userfaultfd` descriptor back to the
++///    external pager and drops our local handle.
++/// 4. Waits for `{"status":"ready"}` before returning so `UFFDIO_API` and
++///    `UFFDIO_REGISTER` are active before guest vCPUs resume.
++pub(crate) fn perform_external_handover(
++    socket_path: &Path,
++    regions: &[ExternalUffdRegion],
++) -> Result<(), Error> {
++    perform_external_handover_with(socket_path, regions, create_raw)
++}
++
++fn perform_external_handover_with<F>(
++    socket_path: &Path,
++    regions: &[ExternalUffdRegion],
++    create_uffd: F,
++) -> Result<(), Error>
++where
++    F: FnOnce(Option<BorrowedFd<'_>>) -> Result<OwnedFd, Error>,
++{
++    let stream = UnixStream::connect(socket_path)?;
++    stream.set_read_timeout(Some(EXTERNAL_UFFD_HANDOVER_TIMEOUT))?;
++    stream.set_write_timeout(Some(EXTERNAL_UFFD_HANDOVER_TIMEOUT))?;
++
++    let (req_bytes, dev_uffd) =
++        recv_msg_with_optional_fd(stream.as_raw_fd(), EXTERNAL_UFFD_MAX_PAYLOAD_BYTES)?;
++    let req: ExternalUffdRequest = serde_json::from_slice(&req_bytes)
++        .map_err(|e| Error::new(io::ErrorKind::InvalidData, format!("decode UFFD req: {e}")))?;
++    if req.op != "create_uffd" {
++        return Err(Error::new(
++            io::ErrorKind::InvalidData,
++            format!("unexpected external UFFD handover op {:?}", req.op),
++        ));
++    }
++
++    let uffd_fd = create_uffd(dev_uffd.as_ref().map(|fd| fd.as_fd()))?;
++    drop(dev_uffd);
++
++    let msg_bytes = serde_json::to_vec(&ExternalUffdMessage { regions })
++        .map_err(|e| Error::new(io::ErrorKind::InvalidData, format!("encode UFFD msg: {e}")))?;
++    send_msg_with_optional_fd(stream.as_raw_fd(), &msg_bytes, Some(uffd_fd.as_raw_fd()))?;
++    drop(uffd_fd);
++
++    let (ack_bytes, extra_fd) =
++        recv_msg_with_optional_fd(stream.as_raw_fd(), EXTERNAL_UFFD_MAX_PAYLOAD_BYTES)?;
++    drop(extra_fd);
++    let ack: ExternalUffdAck = serde_json::from_slice(&ack_bytes)
++        .map_err(|e| Error::new(io::ErrorKind::InvalidData, format!("decode UFFD ack: {e}")))?;
++    if ack.status != "ready" {
++        return Err(Error::new(
++            io::ErrorKind::InvalidData,
++            format!("unexpected external UFFD handover status {:?}", ack.status),
++        ));
++    }
++
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::unix::net::UnixListener;
++
++    use super::*;
++
++    #[test]
++    fn external_uffd_handover_exchanges_fds_regions_and_ready_ack() {
++        let dir = tempfile::tempdir().unwrap();
++        let sock_path = dir.path().join("uffd.sock");
++        let listener = UnixListener::bind(&sock_path).unwrap();
++
++        let regions = vec![
++            ExternalUffdRegion {
++                host_addr: 0x1000_0000,
++                len: 0x0020_0000,
++                snapshot_offset: 0,
++            },
++            ExternalUffdRegion {
++                host_addr: 0x2000_0000,
++                len: 0x0010_0000,
++                snapshot_offset: 0x0020_0000,
++            },
++        ];
++
++        let peer = thread::spawn(move || {
++            let (conn, _) = listener.accept().unwrap();
++            let (dummy_r, dummy_w) = UnixStream::pair().unwrap();
++            send_msg_with_optional_fd(
++                conn.as_raw_fd(),
++                br#"{"op":"create_uffd"}"#,
++                Some(dummy_r.as_raw_fd()),
++            )
++            .unwrap();
++            drop((dummy_r, dummy_w));
++
++            let (payload, maybe_fd) =
++                recv_msg_with_optional_fd(conn.as_raw_fd(), EXTERNAL_UFFD_MAX_PAYLOAD_BYTES)
++                    .unwrap();
++            assert!(maybe_fd.is_some(), "expected transferred uffd fd");
++            let val: serde_json::Value = serde_json::from_slice(&payload).unwrap();
++            assert_eq!(val["regions"].as_array().unwrap().len(), 2);
++            assert_eq!(val["regions"][0]["host_addr"], 0x1000_0000_u64);
++            assert_eq!(val["regions"][1]["snapshot_offset"], 0x0020_0000_u64);
++
++            send_msg_with_optional_fd(conn.as_raw_fd(), br#"{"status":"ready"}"#, None).unwrap();
++        });
++
++        perform_external_handover_with(&sock_path, &regions, |dev_fd| {
++            assert!(dev_fd.is_some(), "expected dev_uffd fd from peer");
++            let (a, _b) = UnixStream::pair()?;
++            Ok(OwnedFd::from(a))
++        })
++        .unwrap();
++
++        peer.join().unwrap();
++    }
++}
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index f0618eade..9fc5a1701 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -1350,6 +1350,7 @@ pub fn new(
+         source_url: Option<&str>,
+         prefault: Option<bool>,
+         memory_restore_mode: Option<MemoryRestoreMode>,
++        uffd_socket: Option<&std::path::Path>,
+     ) -> Result<Self> {
+         trace_scoped!("Vm::new");
+ 
+@@ -1407,6 +1408,7 @@ pub fn new(
+                     source_url,
+                     prefault.unwrap_or(false),
+                     memory_restore_mode,
++                    uffd_socket,
+                     phys_bits,
+                     &exit_evt,
+                     #[cfg(feature = "sev_snp")]

@@ -1960,6 +1960,14 @@ class SourcesTest(unittest.TestCase):
         self.assertIn("/proc/self/pagemap", sparse_patch)
         self.assertIn('landlock.add_rule_with_access(pagemap_path, "r")', sparse_patch)
 
+        external_uffd_patch = (
+            patch_dir / "0002-vmm-support-external-uffd-vm-restore-handover.patch"
+        ).read_text()
+        self.assertIn("ExternalUffd", external_uffd_patch)
+        self.assertIn("uffd_socket", external_uffd_patch)
+        self.assertIn("USERFAULTFD_IOC_NEW", external_uffd_patch)
+        self.assertIn("InvalidRestoreExternalUffdWithSevSnp", external_uffd_patch)
+
     def test_sparse_migration_smoke_verifier_enforces_pagemap_and_byte_budget(self):
         smoke_path = ROOT / "scripts/ci/verify/smoke-ch-sparse-migration.py"
         smoke_text = smoke_path.read_text()

@@ -73,6 +73,7 @@ PARTS = {
         "files": (
             "scripts/ci/release/build-runtime-cloud-hypervisor.sh",
             "scripts/ci/release/cloud-hypervisor-patches/0001-vmm-support-sparse-migration-and-snapshots-for-MAP_PRIVATE.patch",
+            "scripts/ci/release/cloud-hypervisor-patches/0002-vmm-support-external-uffd-vm-restore-handover.patch",
             "scripts/ci/release/runtime-container.sh",
         ),
         "pins": (
