@@ -128,11 +128,33 @@ pub fn prove_pod_interface() -> anyhow::Result<()> {
 /// no table `1000` rules/routes, #8581) when the authenticated platform-dial
 /// relay is active, or shared-namespace Pod-table routing otherwise.
 fn verify_routing() -> Result<(), routing::RoutingError> {
-    if codewire_network_session::hosted::platform_dial::is_installed() {
-        routing::verify_isolated_workspace()
+    verify_routing_for(
+        codewire_network_session::hosted::platform_dial::is_installed(),
+        routing::verify_isolated_workspace,
+        routing::verify,
+    )
+}
+
+fn verify_routing_for(
+    platform_dial_installed: bool,
+    verify_isolated: impl FnOnce() -> Result<(), routing::RoutingError>,
+    verify_shared: impl FnOnce() -> Result<(), routing::RoutingError>,
+) -> Result<(), routing::RoutingError> {
+    if platform_dial_installed {
+        verify_isolated()
     } else {
-        routing::verify()
+        verify_shared()
     }
+}
+
+/// Runs the routing readback (isolated workspace when the guest platform-dial
+/// relay is installed, shared-namespace Pod table otherwise) followed by the
+/// lockdown probes.
+async fn run_self_check(
+    routing_log: &Mutex<RoundLog<String>>,
+    cluster_dns: Option<Ipv4Addr>,
+) -> SelfCheck {
+    after_routing(verify_routing, routing_log, pod_probes(cluster_dns)).await
 }
 
 /// The kernel command line this daemon's kernel booted with.
@@ -393,7 +415,7 @@ impl EgressHandle {
             run_with_local(
                 &config,
                 &connector,
-                || after_routing(verify_routing, &routing_log, pod_probes(dns)),
+                || run_self_check(&routing_log, dns),
                 tun,
                 Some(local_bridge),
                 &mut events,
@@ -484,7 +506,7 @@ pub(crate) async fn start_with_inline_activation(
         // routing/probe checks or the cw-egress Admit RTT on plain creates.
         let mut preboot_ok = false;
         if tokio::fs::try_exists(token_path).await.ok() == Some(false) {
-            match after_routing(verify_routing, &routing_log, pod_probes(dns)).await {
+            match run_self_check(&routing_log, dns).await {
                 SelfCheck::Passed => {
                     preboot_ok = true;
                     self_check_passed.store(true, std::sync::atomic::Ordering::Release);
@@ -553,7 +575,7 @@ pub(crate) async fn start_with_inline_activation(
         run_with_local_pinned(
             &config,
             &connector,
-            || after_routing(routing::verify, &routing_log, pod_probes(dns)),
+            || run_self_check(&routing_log, dns),
             tun_task,
             Some(local_bridge),
             initial_pinned,
@@ -600,7 +622,7 @@ pub(crate) async fn start_image_pull(
         run(
             &config,
             &connector,
-            || after_routing(verify_routing, &routing_log, pod_probes(cluster_dns)),
+            || run_self_check(&routing_log, cluster_dns),
             tun_task,
             &mut events,
         )
@@ -657,7 +679,7 @@ where
         run_with_local(
             &config,
             &connector,
-            || after_routing(routing::verify, &routing_log, pod_probes(dns)),
+            || run_self_check(&routing_log, dns),
             tun,
             Some(local_bridge),
             &mut events,
@@ -1098,6 +1120,66 @@ mod tests {
             after_routing(verify, &log, async { SelfCheck::Passed }).await,
             SelfCheck::Failed(SelfCheckFailure::Routing)
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_platform_dial_routing_verification_does_not_require_eth0_in_workspace_netns()
+    {
+        let log = Mutex::new(RoundLog::default());
+        // Isolated broker-mode workspace namespaces have no `eth0` link (#8581):
+        // shared-namespace verification would fail with `PodInterface("eth0", "no link")`.
+        let passed = after_routing(
+            || {
+                verify_routing_for(
+                    true,
+                    || Ok(()),
+                    || Err(routing::RoutingError::PodInterface("eth0", "no link")),
+                )
+            },
+            &log,
+            async { SelfCheck::Passed },
+        )
+        .await;
+        assert_eq!(passed, SelfCheck::Passed);
+
+        // An isolated workspace routing error still fails closed as `Routing`.
+        let failed_isolated = after_routing(
+            || {
+                verify_routing_for(
+                    true,
+                    || {
+                        Err(routing::RoutingError::PodInterface(
+                            "eth0",
+                            "present in the isolated workspace namespace",
+                        ))
+                    },
+                    || Ok(()),
+                )
+            },
+            &log,
+            async { SelfCheck::Passed },
+        )
+        .await;
+        assert_eq!(
+            failed_isolated,
+            SelfCheck::Failed(SelfCheckFailure::Routing)
+        );
+
+        // Without the platform-dial relay, shared-namespace verification runs and
+        // still fails closed when `eth0` is missing.
+        let failed_shared = after_routing(
+            || {
+                verify_routing_for(
+                    false,
+                    || Ok(()),
+                    || Err(routing::RoutingError::PodInterface("eth0", "no link")),
+                )
+            },
+            &log,
+            async { SelfCheck::Passed },
+        )
+        .await;
+        assert_eq!(failed_shared, SelfCheck::Failed(SelfCheckFailure::Routing));
     }
 
     #[tokio::test]
