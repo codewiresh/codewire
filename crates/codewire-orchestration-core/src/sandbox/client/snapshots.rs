@@ -3,7 +3,6 @@
 //! move them whole. Every call is idempotent, keyed by the snapshot's id.
 
 use super::*;
-use crate::sandbox::shadow_warm_pool_name;
 use crate::sandbox::snapshots::{
     CaptureKind, ClearingOpts, LABEL_SOURCE_VOLUME_MODE, VolumeMode, clearing_capture_name,
     clearing_capture_volume_name, kept_capture_name, raw_capture_name,
@@ -349,13 +348,8 @@ impl SandboxClient {
             .await
     }
 
-    /// Stop the clearing Pod for `kind` + `capture_id` and wait until it is
+    /// Delete the clearing Pod for `kind` + `capture_id` and wait until it is
     /// gone, which is when its filesystem is unmounted.
-    ///
-    /// For a legacy `SandboxClaim` clearing Pod, suspends its `Sandbox` CR so
-    /// the controller removes the Pod without restarting it. For a direct
-    /// clearing Pod (no `Sandbox` CR, 404), deletes the Pod directly before
-    /// waiting for it to be absent.
     pub async fn stop_clearing_capture_pod(
         &self,
         kind: CaptureKind,
@@ -363,19 +357,8 @@ impl SandboxClient {
         timeout: Duration,
     ) -> anyhow::Result<()> {
         let name = clearing_capture_name(kind, capture_id);
-        let patch = serde_json::json!({ "spec": { "operatingMode": "Suspended" } });
         let pods = self.pods();
-        match self
-            .sandboxes()
-            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await
-        {
-            Ok(_) => {}
-            Err(kube::Error::Api(error)) if error.code == 404 => {
-                delete_object("clearing Pod", &pods, &name).await?;
-            }
-            Err(error) => return Err(anyhow::anyhow!("suspend clearing Sandbox: {error}")),
-        }
+        delete_object("clearing Pod", &pods, &name).await?;
         let wait = async {
             while pods
                 .get_opt(&name)
@@ -392,9 +375,8 @@ impl SandboxClient {
             .map_err(|_| anyhow::anyhow!("clearing Pod was not gone in time"))?
     }
 
-    /// Stop the clearing Sandbox's Pod and wait until it is gone, which is when
-    /// its filesystem is unmounted. Suspending, not deleting, so the controller
-    /// doesn't start a new one. An already absent Sandbox is done.
+    /// Delete the clearing Pod for a snapshot and wait until it is gone, which
+    /// is when its filesystem is unmounted.
     pub async fn stop_clearing_pod(
         &self,
         snapshot_id: &str,
@@ -404,9 +386,9 @@ impl SandboxClient {
             .await
     }
 
-    /// Delete a capture's objects for `kind` + `capture_id`: its clearing
-    /// Sandbox, its volume and the raw snapshot, and with [`KeptSnapshot::Delete`]
-    /// the kept one too.
+    /// Delete a capture's objects for `kind` + `capture_id`: its clearing Pod,
+    /// its volume and the raw snapshot, and with [`KeptSnapshot::Delete`] the
+    /// kept one too.
     pub async fn delete_capture_objects_for(
         &self,
         kind: CaptureKind,
@@ -433,7 +415,6 @@ impl SandboxClient {
         if kept == KeptSnapshot::Delete {
             note(delete_object("VolumeSnapshot", &snapshots, &kept_name).await);
         }
-        note(delete_object("clearing SandboxClaim", &self.claims, &name).await);
         note(delete_object("clearing Pod", &pods, &name).await);
         note(delete_object("clearing volume", &volumes, &volume).await);
         note(delete_object("VolumeSnapshot", &snapshots, &raw).await);
@@ -455,16 +436,6 @@ impl SandboxClient {
         note(volume_gone);
         note(raw_gone);
 
-        // The controller reads these while a claim exists, so they go last.
-        note(
-            delete_object(
-                "clearing SandboxWarmPool",
-                &self.warm_pools(),
-                &shadow_warm_pool_name(&name),
-            )
-            .await,
-        );
-        note(delete_object("clearing SandboxTemplate", &self.templates(), &name).await);
         first_error.map_or(Ok(()), Err)
     }
 
@@ -583,12 +554,7 @@ mod tests {
             snapshots_key(raw_snapshot_name(ID)),
             snapshots_key(kept_snapshot_name(ID)),
             volume_key(),
-            ("sandboxclaims".to_owned(), clearing_name(ID)),
-            ("sandboxtemplates".to_owned(), clearing_name(ID)),
-            (
-                "sandboxwarmpools".to_owned(),
-                shadow_warm_pool_name(&clearing_name(ID)),
-            ),
+            ("pods".to_owned(), clearing_name(ID)),
         ] {
             state.objects.insert(key);
         }

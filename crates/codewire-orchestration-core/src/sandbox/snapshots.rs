@@ -8,8 +8,8 @@
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 
+use super::LABEL_TYPE;
 use super::template::SANDBOX_SERVICE_ACCOUNT;
-use super::{EXTENSIONS_API_VERSION, LABEL_TYPE};
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_CODEWIRE: &str = "codewire";
@@ -80,12 +80,12 @@ pub fn raw_capture_name(kind: CaptureKind, capture_id: &str) -> String {
     format!("{}{capture_id}-raw", kind.prefix())
 }
 
-/// The clearing template and claim (and thus Sandbox/Pod) for `kind` + `capture_id`.
+/// The clearing Pod name for `kind` + `capture_id`.
 pub fn clearing_capture_name(kind: CaptureKind, capture_id: &str) -> String {
     format!("{}{capture_id}-clear", kind.prefix())
 }
 
-/// The clearing PVC created from the clearing template for `kind` + `capture_id`.
+/// The clearing PVC name for `kind` + `capture_id`.
 pub fn clearing_capture_volume_name(kind: CaptureKind, capture_id: &str) -> String {
     format!("workspace-{}", clearing_capture_name(kind, capture_id))
 }
@@ -101,12 +101,12 @@ pub fn raw_snapshot_name(snapshot_id: &str) -> String {
     raw_capture_name(CaptureKind::Snapshot, snapshot_id)
 }
 
-/// The clearing template and claim, and so its Sandbox and Pod.
+/// The clearing Pod name for a snapshot.
 pub fn clearing_name(snapshot_id: &str) -> String {
     clearing_capture_name(CaptureKind::Snapshot, snapshot_id)
 }
 
-/// The volume the controller creates from the clearing template.
+/// The clearing PVC name for a snapshot.
 pub fn clearing_volume_name(snapshot_id: &str) -> String {
     clearing_capture_volume_name(CaptureKind::Snapshot, snapshot_id)
 }
@@ -224,16 +224,31 @@ pub struct ClearingOpts<'a> {
     pub volume_mode: VolumeMode,
 }
 
-/// The template of a clearing Sandbox: one container that clears a restore of
-/// the raw snapshot and exits.
+/// Rendered direct clearing PVC + Pod pair: one container that clears a
+/// restore of the raw snapshot and exits, isolated by the zero-egress
+/// `cw-snapshot-clearing` NetworkPolicy.
+#[derive(Clone, Debug)]
+pub struct DirectClearingObjects {
+    pub pod_name: String,
+    pub pvc_name: String,
+    pub pvc: PersistentVolumeClaim,
+    pub pod: Pod,
+}
+
+/// Render the direct clearing PVC (`workspace-cw-(snap|ckpt|fork)-<id>-clear`)
+/// and Pod (`cw-(snap|ckpt|fork)-<id>-clear`).
 ///
 /// A Block restore reaches the container as a device. The container clears its
 /// files through debugfs without mounting it, and wipes every block its guest
 /// cannot read (`cw __snapshot-clear --block`), all inside the clearing VM, so
 /// the host never parses the guest's filesystem. Nothing mounts it, so the
 /// container holds no `SYS_ADMIN` (#4013).
-pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Value {
-    let name = clearing_capture_name(opts.kind, opts.snapshot_id);
+pub fn render_direct_clearing_objects(
+    namespace: &str,
+    opts: &ClearingOpts<'_>,
+) -> anyhow::Result<DirectClearingObjects> {
+    let pod_name = clearing_capture_name(opts.kind, opts.snapshot_id);
+    let pvc_name = clearing_capture_volume_name(opts.kind, opts.snapshot_id);
     let (command, storage) = match opts.volume_mode {
         VolumeMode::Filesystem => (
             json!([SUPPORT_IMAGE_CW, CLEARING_COMMAND, CLEARING_MOUNT_PATH]),
@@ -369,6 +384,12 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
         "enableServiceLinks": false,
         "securityContext": pod_security_context,
         "containers": [container],
+        "volumes": [{
+            "name": "workspace",
+            "persistentVolumeClaim": {
+                "claimName": pvc_name,
+            },
+        }],
     });
     // Kubernetes forbids raw Block `volumeDevices` when `hostUsers: false`, so
     // only Filesystem `standard` clearing Pods isolate the user namespace
@@ -395,91 +416,23 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
     if opts.volume_mode.is_raw_block() {
         claim_spec["volumeMode"] = "Block".into();
     }
-    json!({
-        "apiVersion": EXTENSIONS_API_VERSION,
-        "kind": "SandboxTemplate",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": {
-                LABEL_TYPE: CLEARING_TYPE,
-                LABEL_SNAPSHOT_ID: opts.snapshot_id,
-            },
-        },
-        "spec": {
-            "podTemplate": {
-                "metadata": {
-                    "labels": {
-                        LABEL_TYPE: CLEARING_TYPE,
-                        LABEL_SNAPSHOT_ID: opts.snapshot_id,
-                    },
-                },
-                "spec": pod_spec,
-            },
-            "volumeClaimTemplates": [{
-                "metadata": { "name": "workspace" },
-                "spec": claim_spec,
-            }],
-            // No ingress and no egress: the controller manages a policy that
-            // admits nothing either way.
-            "networkPolicy": { "ingress": [], "egress": [] },
-        },
-    })
-}
-
-/// Rendered direct clearing PVC + Pod pair (#7414) — replaces the legacy
-/// `SandboxTemplate` + shadow `SandboxWarmPool` + `SandboxClaim` clearing path
-/// with identical container spec, VM `runtimeClassName`, securityContext, and
-/// zero-egress `cw-snapshot-clearing` NetworkPolicy isolation.
-#[derive(Clone, Debug)]
-pub struct DirectClearingObjects {
-    pub pod_name: String,
-    pub pvc_name: String,
-    pub pvc: PersistentVolumeClaim,
-    pub pod: Pod,
-}
-
-/// Render the direct clearing PVC (`workspace-cw-(snap|ckpt|fork)-<id>-clear`)
-/// and Pod (`cw-(snap|ckpt|fork)-<id>-clear`) from [`render_clearing_template`].
-pub fn render_direct_clearing_objects(
-    namespace: &str,
-    opts: &ClearingOpts<'_>,
-) -> anyhow::Result<DirectClearingObjects> {
-    let pod_name = clearing_capture_name(opts.kind, opts.snapshot_id);
-    let pvc_name = clearing_capture_volume_name(opts.kind, opts.snapshot_id);
-    let template = render_clearing_template(namespace, opts);
-
-    let claim_spec = template
-        .pointer("/spec/volumeClaimTemplates/0/spec")
-        .ok_or_else(|| anyhow::anyhow!("clearing template missing volumeClaimTemplates[0].spec"))?
-        .clone();
+    let labels = json!({
+        MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+        LABEL_TYPE: CLEARING_TYPE,
+        LABEL_SNAPSHOT_ID: opts.snapshot_id,
+    });
     let pvc_json = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {
             "name": pvc_name,
             "namespace": namespace,
-            "labels": {
-                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
-                LABEL_TYPE: CLEARING_TYPE,
-                LABEL_SNAPSHOT_ID: opts.snapshot_id,
-            },
+            "labels": labels,
         },
         "spec": claim_spec,
     });
     let pvc: PersistentVolumeClaim = serde_json::from_value(pvc_json)
         .map_err(|err| anyhow::anyhow!("deserialize direct clearing PVC {pvc_name}: {err}"))?;
-
-    let mut pod_spec = template
-        .pointer("/spec/podTemplate/spec")
-        .ok_or_else(|| anyhow::anyhow!("clearing template missing podTemplate.spec"))?
-        .clone();
-    pod_spec["volumes"] = json!([{
-        "name": "workspace",
-        "persistentVolumeClaim": {
-            "claimName": pvc_name,
-        },
-    }]);
 
     let pod_json = json!({
         "apiVersion": "v1",
@@ -487,11 +440,7 @@ pub fn render_direct_clearing_objects(
         "metadata": {
             "name": pod_name,
             "namespace": namespace,
-            "labels": {
-                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
-                LABEL_TYPE: CLEARING_TYPE,
-                LABEL_SNAPSHOT_ID: opts.snapshot_id,
-            },
+            "labels": labels,
         },
         "spec": pod_spec,
     });
@@ -528,7 +477,6 @@ pub fn quantity_bytes(quantity: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::shadow_warm_pool_name;
 
     const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
@@ -544,6 +492,14 @@ mod tests {
         }
     }
 
+    fn rendered_json(opts: &ClearingOpts<'_>) -> (Value, Value) {
+        let rendered = render_direct_clearing_objects("dev-sandboxes", opts).unwrap();
+        (
+            serde_json::to_value(&rendered.pvc).unwrap(),
+            serde_json::to_value(&rendered.pod).unwrap(),
+        )
+    }
+
     #[test]
     fn names_fit_kubernetes_and_derive_only_from_the_id() {
         for name in [
@@ -551,7 +507,6 @@ mod tests {
             raw_snapshot_name(ID),
             clearing_name(ID),
             clearing_volume_name(ID),
-            shadow_warm_pool_name(&clearing_name(ID)),
         ] {
             assert!(name.len() <= 63, "{name}");
             assert!(name.contains(&ID[..8]), "{name}");
@@ -559,7 +514,6 @@ mod tests {
         assert_eq!(
             clearing_volume_name(ID),
             format!("workspace-{}", clearing_name(ID)),
-            "the controller names a claim template's PVC <template>-<sandbox>"
         );
     }
 
@@ -571,17 +525,15 @@ mod tests {
     }
 
     #[test]
-    fn the_clearing_template_restores_the_raw_snapshot_and_holds_no_authority() {
-        let template = render_clearing_template("dev-sandboxes", &opts());
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+    fn the_clearing_objects_restore_the_raw_snapshot_and_hold_no_authority() {
+        let (pvc, pod_obj) = rendered_json(&opts());
+        let claim = &pvc["spec"];
         assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
         assert_eq!(claim["dataSource"]["kind"], "VolumeSnapshot");
         assert_eq!(claim["storageClassName"], "linstor-local");
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
-        assert_eq!(template["spec"]["networkPolicy"]["ingress"], json!([]));
-        assert_eq!(template["spec"]["networkPolicy"]["egress"], json!([]));
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         assert_eq!(pod["automountServiceAccountToken"], false);
         assert_eq!(pod["runtimeClassName"], "commodity");
         assert_eq!(pod["restartPolicy"], "Never");
@@ -599,16 +551,16 @@ mod tests {
             container["securityContext"]["capabilities"]["add"],
             json!(["DAC_OVERRIDE", "FOWNER"])
         );
-        assert_eq!(pod["volumes"], Value::Null);
+        assert_eq!(
+            pod["volumes"],
+            json!([{ "name": "workspace", "persistentVolumeClaim": { "claimName": clearing_volume_name(ID) } }])
+        );
     }
 
     #[test]
     fn no_clearing_object_carries_an_environment_or_organization_label_of_the_source() {
-        let template = render_clearing_template("dev-sandboxes", &opts());
-        for object in [
-            &template["metadata"]["labels"],
-            &template["spec"]["podTemplate"]["metadata"]["labels"],
-        ] {
+        let (pvc, pod) = rendered_json(&opts());
+        for object in [&pvc["metadata"]["labels"], &pod["metadata"]["labels"]] {
             assert!(object.get(super::super::LABEL_ENV_ID).is_none());
             assert!(object.get(super::super::LABEL_ORG_ID).is_none());
             assert_eq!(object[LABEL_SNAPSHOT_ID], ID);
@@ -617,36 +569,30 @@ mod tests {
 
     #[test]
     fn a_filesystem_restore_is_mounted_by_the_node_and_gets_no_sys_admin() {
-        let template = render_clearing_template("dev-sandboxes", &opts());
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        let (pvc, pod_obj) = rendered_json(&opts());
+        let claim = &pvc["spec"];
         assert!(claim.get("volumeMode").is_none());
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         let container = &pod["containers"][0];
         assert!(container.get("volumeDevices").is_none());
         assert_eq!(
             container["volumeMounts"],
             json!([{ "name": "workspace", "mountPath": "/workspace" }])
         );
-        assert!(pod.get("volumes").is_none());
     }
 
     #[test]
     fn a_block_restore_is_a_device_the_clearing_vm_mounts_and_wipes() {
-        let template = render_clearing_template(
-            "dev-sandboxes",
-            &ClearingOpts {
-                volume_mode: VolumeMode::Block,
-                ..opts()
-            },
-        );
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        let (pvc, pod_obj) = rendered_json(&ClearingOpts {
+            volume_mode: VolumeMode::Block,
+            ..opts()
+        });
+        let claim = &pvc["spec"];
         assert_eq!(claim["volumeMode"], "Block");
         assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
-        assert_eq!(template["spec"]["networkPolicy"]["ingress"], json!([]));
-        assert_eq!(template["spec"]["networkPolicy"]["egress"], json!([]));
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         assert_eq!(pod["automountServiceAccountToken"], false);
         assert_eq!(pod["runtimeClassName"], "commodity");
         let containers = pod["containers"].as_array().unwrap();
@@ -672,7 +618,6 @@ mod tests {
         // Nothing mounts the volume, the node or the container, so the
         // container holds no SYS_ADMIN (#4013).
         assert!(container.get("volumeMounts").is_none());
-        assert!(pod.get("volumes").is_none());
         let security = &container["securityContext"];
         assert_eq!(
             security["capabilities"],
@@ -742,21 +687,18 @@ mod tests {
 
     #[test]
     fn a_standard_vm_restore_mounts_filesystem_and_runs_standard_vm_clear() {
-        let template = render_clearing_template(
-            "dev-sandboxes",
-            &ClearingOpts {
-                runtime_class: "standard",
-                volume_mode: VolumeMode::StandardVm,
-                ..opts()
-            },
-        );
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        let (pvc, pod_obj) = rendered_json(&ClearingOpts {
+            runtime_class: "standard",
+            volume_mode: VolumeMode::StandardVm,
+            ..opts()
+        });
+        let claim = &pvc["spec"];
         // A standard Sandbox volume is a Filesystem PVC holding state.raw.
         assert!(claim.get("volumeMode").is_none());
         assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         assert_eq!(pod["runtimeClassName"], "standard");
         assert_eq!(pod["hostUsers"], false);
         assert_eq!(
@@ -797,38 +739,32 @@ mod tests {
 
     #[test]
     fn a_standard_vm_live_checkpoint_restore_runs_live_checkpoint_verification() {
-        let template = render_clearing_template(
-            "dev-sandboxes",
-            &ClearingOpts {
-                kind: CaptureKind::Checkpoint,
-                runtime_class: "standard",
-                volume_mode: VolumeMode::StandardVmLiveCheckpoint,
-                ..opts()
-            },
-        );
+        let (ckpt_pvc, ckpt_pod) = rendered_json(&ClearingOpts {
+            kind: CaptureKind::Checkpoint,
+            runtime_class: "standard",
+            volume_mode: VolumeMode::StandardVmLiveCheckpoint,
+            ..opts()
+        });
         assert_eq!(
-            template["metadata"]["name"],
+            ckpt_pod["metadata"]["name"],
             clearing_capture_name(CaptureKind::Checkpoint, ID)
         );
         assert_eq!(
-            template["spec"]["volumeClaimTemplates"][0]["spec"]["dataSource"]["name"],
+            ckpt_pvc["spec"]["dataSource"]["name"],
             raw_capture_name(CaptureKind::Checkpoint, ID)
         );
 
-        let template = render_clearing_template(
-            "dev-sandboxes",
-            &ClearingOpts {
-                runtime_class: "standard",
-                volume_mode: VolumeMode::StandardVmLiveCheckpoint,
-                ..opts()
-            },
-        );
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        let (pvc, pod_obj) = rendered_json(&ClearingOpts {
+            runtime_class: "standard",
+            volume_mode: VolumeMode::StandardVmLiveCheckpoint,
+            ..opts()
+        });
+        let claim = &pvc["spec"];
         assert!(claim.get("volumeMode").is_none());
         assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         assert_eq!(pod["runtimeClassName"], "standard");
         assert_eq!(pod["hostUsers"], false);
         assert_eq!(
@@ -869,22 +805,19 @@ mod tests {
 
     #[test]
     fn a_standard_vm_block_restore_uses_non_root_block_device_and_standard_vm_block_flag() {
-        let template = render_clearing_template(
-            "dev-sandboxes",
-            &ClearingOpts {
-                runtime_class: "standard",
-                storage_class: "linstor-standard-block",
-                volume_mode: VolumeMode::StandardVmBlock,
-                ..opts()
-            },
-        );
-        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        let (pvc, pod_obj) = rendered_json(&ClearingOpts {
+            runtime_class: "standard",
+            storage_class: "linstor-standard-block",
+            volume_mode: VolumeMode::StandardVmBlock,
+            ..opts()
+        });
+        let claim = &pvc["spec"];
         assert_eq!(claim["volumeMode"], "Block");
         assert_eq!(claim["storageClassName"], "linstor-standard-block");
         assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
         assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
 
-        let pod = &template["spec"]["podTemplate"]["spec"];
+        let pod = &pod_obj["spec"];
         assert_eq!(pod["runtimeClassName"], "standard");
         assert!(pod.get("hostUsers").is_none());
         assert_eq!(

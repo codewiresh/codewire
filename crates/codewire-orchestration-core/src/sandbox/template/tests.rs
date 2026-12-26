@@ -3348,7 +3348,7 @@ mod tests {
             "gvisor template must set priorityClassName"
         );
 
-        let clearing = crate::sandbox::snapshots::render_clearing_template(
+        let clearing = crate::sandbox::snapshots::render_direct_clearing_objects(
             "dev-sandboxes",
             &crate::sandbox::snapshots::ClearingOpts {
                 kind: crate::sandbox::snapshots::CaptureKind::Snapshot,
@@ -3359,12 +3359,17 @@ mod tests {
                 restore_size: "20Gi",
                 volume_mode: crate::sandbox::snapshots::VolumeMode::Filesystem,
             },
-        );
+        )
+        .unwrap();
         assert!(
-            clearing["spec"]["podTemplate"]["spec"]
-                .get("priorityClassName")
+            clearing
+                .pod
+                .spec
+                .as_ref()
+                .unwrap()
+                .priority_class_name
                 .is_none(),
-            "snapshot-clearing template must omit priorityClassName"
+            "snapshot-clearing Pod must omit priorityClassName"
         );
     }
 
