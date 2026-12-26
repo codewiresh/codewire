@@ -611,6 +611,7 @@ pub fn run_init() -> Result<()> {
     let mut workspace = spawn_workspace_container(
         &plan,
         seed.environment_projection_sha256().is_some(),
+        allow_root,
         daemon.0.as_mut().expect("daemon start child is present"),
     )?;
     record_boot_stage("workspace-running")?;
@@ -1023,6 +1024,7 @@ fn finish_confidential_hosted_boot(
     let mut workspace = spawn_workspace_container(
         &plan,
         false,
+        allow_root,
         daemon.0.as_mut().expect("daemon start child is present"),
     )?;
     record_boot_stage("workspace-running")?;
@@ -5106,6 +5108,7 @@ impl Drop for WorkspaceStartGuard {
 fn spawn_workspace_container(
     plan: &WorkspacePlan,
     projection_required: bool,
+    allow_root: bool,
     daemon: &mut std::process::Child,
 ) -> Result<std::process::Child> {
     prepare_runc_log()?;
@@ -5119,6 +5122,13 @@ fn spawn_workspace_container(
         .context("make workspace readiness channel nonblocking")?;
     let readiness_fd = readiness_writer.as_raw_fd();
     let carried = hosted_ingress::container_fds();
+    hosted_ingress::verify_container_fd_plan(
+        carried,
+        hosted::active(),
+        allow_root,
+        hosted::confidential(),
+        hosted::broker(),
+    )?;
     let mut command = Command::new(RUNC_PATH);
     command
         .args([

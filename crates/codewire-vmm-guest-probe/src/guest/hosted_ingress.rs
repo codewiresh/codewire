@@ -292,27 +292,133 @@ pub(super) fn ssh_listener_fd() -> Option<std::os::fd::RawFd> {
     SSH_LISTENER.get().map(AsRawFd::as_raw_fd)
 }
 
-/// runc's `--preserve-fds`: the readiness channel (fd 3), and in a hosted
-/// boot the held gRPC listener (4), log pipe (5), optional root-exec token
-/// pipe (6), optional SSH Unix listener (7), and optional broker-mode
-/// platform-dial control channel (8, #8581).
+/// Internal container-init environment variable describing the dense
+/// `runc --preserve-fds` descriptor layout passed from guest PID 1.
+/// Read and removed by `claim_container_listener()` before any child starts.
+pub(super) const CONTAINER_FD_MAP_ENV: &str = "CODEWIRE_CONTAINER_FD_MAP";
+
+/// First preserved descriptor number after `WORKSPACE_READY_FD` (3).
+const FIRST_CONTAINER_FD: libc::c_int = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostedFdSlot {
+    Daemon,
+    Log,
+    RootExec,
+    Ssh,
+    PlatformDial,
+}
+
+impl HostedFdSlot {
+    const ALL: [Self; 5] = [
+        Self::Daemon,
+        Self::Log,
+        Self::RootExec,
+        Self::Ssh,
+        Self::PlatformDial,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::Log => "log",
+            Self::RootExec => "root_exec",
+            Self::Ssh => "ssh",
+            Self::PlatformDial => "platform_dial",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "daemon" => Some(Self::Daemon),
+            "log" => Some(Self::Log),
+            "root_exec" => Some(Self::RootExec),
+            "ssh" => Some(Self::Ssh),
+            "platform_dial" => Some(Self::PlatformDial),
+            _ => None,
+        }
+    }
+}
+
+/// Dense descriptor layout written into the OCI container's `process.env` so
+/// `runc --preserve-fds` never spans a closed hole that `runc`'s own internal
+/// `open()` calls would fill and leak into the container.
+pub(super) fn planned_hosted_fd_map(
+    hosted_active: bool,
+    allow_root: bool,
+    is_confidential: bool,
+    is_broker: bool,
+) -> Option<String> {
+    if !hosted_active {
+        return None;
+    }
+    let active = [
+        true,
+        true,
+        super::hosted::should_enable_root_exec_relay(allow_root, is_confidential),
+        !is_confidential,
+        is_broker,
+    ];
+    Some(format_dense_fd_map(active))
+}
+
+fn container_fd_map_for(fds: [Option<std::os::fd::RawFd>; 5]) -> Option<String> {
+    let active = fds.map(|fd| fd.is_some());
+    if !active.iter().any(|present| *present) {
+        return None;
+    }
+    Some(format_dense_fd_map(active))
+}
+
+fn format_dense_fd_map(active: [bool; 5]) -> String {
+    let mut next_fd = FIRST_CONTAINER_FD;
+    let mut parts = Vec::with_capacity(HostedFdSlot::ALL.len());
+    for (slot, present) in HostedFdSlot::ALL.into_iter().zip(active) {
+        if present {
+            parts.push(format!("{}={next_fd}", slot.as_str()));
+            next_fd += 1;
+        }
+    }
+    parts.join(",")
+}
+
+/// Ensures the descriptors actually opened before `runc run` match the dense
+/// map written into `config.json`.
+pub(super) fn verify_container_fd_plan(
+    fds: [Option<std::os::fd::RawFd>; 5],
+    hosted_active: bool,
+    allow_root: bool,
+    is_confidential: bool,
+    is_broker: bool,
+) -> Result<()> {
+    let expected = planned_hosted_fd_map(hosted_active, allow_root, is_confidential, is_broker);
+    let actual = container_fd_map_for(fds);
+    anyhow::ensure!(
+        actual == expected,
+        "hosted container fd layout mismatch: planned {expected:?}, actual {actual:?}"
+    );
+    Ok(())
+}
+
+/// runc's `--preserve-fds`: the readiness channel (fd 3), followed by every
+/// active hosted descriptor packed contiguously starting at fd 4 (zero gaps).
 pub(super) fn preserved_fds() -> &'static str {
     preserved_fds_for(container_fds())
 }
 
 fn preserved_fds_for(fds: [Option<std::os::fd::RawFd>; 5]) -> &'static str {
-    match fds.iter().rposition(Option::is_some) {
-        Some(4) => "6",
-        Some(3) => "5",
-        Some(2) => "4",
-        Some(1) => "3",
-        Some(0) => "2",
+    match fds.iter().flatten().count() {
+        5 => "6",
+        4 => "5",
+        3 => "4",
+        2 => "3",
+        1 => "2",
         _ => "1",
     }
 }
 
-/// The descriptors runc passes after the readiness channel, in order: the
-/// held gRPC listener, the log pipe's write end, the root-exec token pipe,
+/// The descriptors runc passes after the readiness channel, in canonical order:
+/// the held gRPC listener, the log pipe's write end, the root-exec token pipe,
 /// the root-only SSH Unix listener, and the broker-mode platform-dial client.
 pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 5] {
     [
@@ -324,47 +430,97 @@ pub(super) fn container_fds() -> [Option<std::os::fd::RawFd>; 5] {
     ]
 }
 
-/// Between fork and exec of runc: places `fds` as descriptors 4..=8,
-/// inherited, and closes any `None` slot so sparse `--preserve-fds` ranges
-/// never leak an unrelated guest PID 1 descriptor into the container.
-/// Relocates any source descriptor in 4..=8 first so an earlier `dup2` cannot
+/// Between fork and exec of runc: packs every `Some(fd)` in `fds` contiguously
+/// into `4 .. 4 + count` with `FD_CLOEXEC` cleared so `runc --preserve-fds`
+/// never sees a closed hole in its preserved range. Relocates any colliding
+/// source descriptor in `4 .. 4 + count` first so an earlier `dup2` cannot
 /// clobber a later source descriptor. Only async-signal-safe syscalls are
 /// used. False on failure.
-pub(super) fn place_container_fds(mut fds: [Option<std::os::fd::RawFd>; 5]) -> bool {
-    const FIRST_TARGET: libc::c_int = 4;
-    const AFTER_TARGETS: libc::c_int = FIRST_TARGET + 5;
-    for slot in &mut fds {
-        if let Some(fd) = *slot
-            && (FIRST_TARGET..AFTER_TARGETS).contains(&fd)
-        {
+pub(super) fn place_container_fds(fds: [Option<std::os::fd::RawFd>; 5]) -> bool {
+    let mut dense = [-1 as libc::c_int; 5];
+    let mut count = 0usize;
+    for fd in fds.into_iter().flatten() {
+        dense[count] = fd;
+        count += 1;
+    }
+    if count == 0 {
+        return true;
+    }
+    let after_targets = FIRST_CONTAINER_FD + count as libc::c_int;
+    for slot in &mut dense[..count] {
+        let fd = *slot;
+        if (FIRST_CONTAINER_FD..after_targets).contains(&fd) {
             // SAFETY: `fd` is an open descriptor; F_DUPFD_CLOEXEC is
             // async-signal-safe and ensures the temporary copy closes on exec.
-            let relocated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, AFTER_TARGETS) };
+            let relocated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, after_targets) };
             if relocated == -1 {
                 return false;
             }
-            *slot = Some(relocated);
+            *slot = relocated;
         }
     }
-    (FIRST_TARGET..).zip(fds).all(|(target, fd)| match fd {
-        Some(fd) => {
-            // SAFETY: dup2 and fcntl on open descriptors, async-signal-safe.
-            unsafe { libc::dup2(fd, target) != -1 && libc::fcntl(target, libc::F_SETFD, 0) != -1 }
+    for (idx, &src_fd) in dense[..count].iter().enumerate() {
+        let target = FIRST_CONTAINER_FD + idx as libc::c_int;
+        // SAFETY: dup2 and fcntl on open descriptors, async-signal-safe.
+        if unsafe {
+            libc::dup2(src_fd, target) == -1 || libc::fcntl(target, libc::F_SETFD, 0) == -1
+        } {
+            return false;
         }
-        None => {
-            // SAFETY: closing an unused target slot (ignoring EBADF) prevents
-            // a sparse `--preserve-fds` range from leaking an unrelated fd.
-            let _ = unsafe { libc::close(target) };
-            true
-        }
-    })
+    }
+    true
 }
 
-/// Inside the container: the gRPC listener runc passed as descriptor 4, the
-/// log pipe as descriptor 5, the root-exec token pipe as descriptor 6, the
-/// SSH Unix listener as descriptor 7, and the platform-dial channel as
-/// descriptor 8, each moved to a close-on-exec descriptor that no process
-/// the container init starts inherits, save the hosted workload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ParsedContainerFdMap {
+    daemon: Option<libc::c_int>,
+    log: Option<libc::c_int>,
+    root_exec: Option<libc::c_int>,
+    ssh: Option<libc::c_int>,
+    platform_dial: Option<libc::c_int>,
+}
+
+fn parse_container_fd_map(raw: &str) -> Result<ParsedContainerFdMap> {
+    let mut parsed = ParsedContainerFdMap::default();
+    let mut count = 0usize;
+    for (expected_fd, entry) in (FIRST_CONTAINER_FD..).zip(raw.split(',')) {
+        let (name, fd_str) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("malformed hosted container fd map entry {entry:?}"))?;
+        let slot = HostedFdSlot::parse(name)
+            .ok_or_else(|| anyhow::anyhow!("unknown hosted container fd slot {name:?}"))?;
+        let fd: libc::c_int = fd_str
+            .parse()
+            .with_context(|| format!("invalid hosted container fd number for {name:?}"))?;
+        anyhow::ensure!(
+            fd == expected_fd && fd < FIRST_CONTAINER_FD + 5,
+            "hosted container fd {name}={fd} is out of dense order (expected {expected_fd})"
+        );
+        count += 1;
+        let target = match slot {
+            HostedFdSlot::Daemon => &mut parsed.daemon,
+            HostedFdSlot::Log => &mut parsed.log,
+            HostedFdSlot::RootExec => &mut parsed.root_exec,
+            HostedFdSlot::Ssh => &mut parsed.ssh,
+            HostedFdSlot::PlatformDial => &mut parsed.platform_dial,
+        };
+        anyhow::ensure!(
+            target.is_none(),
+            "duplicate hosted container fd slot {name:?}"
+        );
+        *target = Some(fd);
+    }
+    anyhow::ensure!(
+        count > 0 && parsed.daemon.is_some(),
+        "hosted container fd map must name the daemon listener"
+    );
+    Ok(parsed)
+}
+
+/// Inside the container: the descriptors runc passed contiguously starting at
+/// fd 4, identified by `CODEWIRE_CONTAINER_FD_MAP` in `config.json`, each
+/// moved to a close-on-exec descriptor that no process the container init
+/// starts inherits, save the hosted workload.
 static CONTAINER_LISTENER: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_LOG: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
 static CONTAINER_ROOT_EXEC_TOKEN: std::sync::OnceLock<std::os::fd::OwnedFd> =
@@ -375,28 +531,48 @@ static CONTAINER_PLATFORM_DIAL: std::sync::OnceLock<std::os::fd::OwnedFd> =
     std::sync::OnceLock::new();
 
 pub(super) fn claim_container_listener() -> Result<bool> {
-    let Some(listener) = claim_inherited(4).context("move the hosted daemon listener")? else {
+    let Some(raw) = std::env::var_os(CONTAINER_FD_MAP_ENV) else {
         return Ok(false);
     };
+    // SAFETY: called during single-threaded container PID 1 init before
+    // spawning any threads or child processes.
+    unsafe { std::env::remove_var(CONTAINER_FD_MAP_ENV) };
+    let raw = raw
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{CONTAINER_FD_MAP_ENV} is not valid UTF-8"))?;
+    let map = parse_container_fd_map(&raw)?;
+
+    let daemon_fd = map
+        .daemon
+        .ok_or_else(|| anyhow::anyhow!("hosted container fd map missing daemon listener"))?;
+    let listener = claim_inherited(daemon_fd)
+        .context("move the hosted daemon listener")?
+        .ok_or_else(|| anyhow::anyhow!("hosted daemon listener fd {daemon_fd} is not open"))?;
     // Claimed once per container start; a second set changes nothing.
     let _ = CONTAINER_LISTENER.set(listener);
-    if let Some(log) = claim_inherited(5).context("move the hosted daemon's log pipe")? {
-        // As above.
+
+    if let Some(fd) = map.log {
+        let log = claim_inherited(fd)
+            .context("move the hosted daemon's log pipe")?
+            .ok_or_else(|| anyhow::anyhow!("hosted daemon log fd {fd} is not open"))?;
         let _ = CONTAINER_LOG.set(log);
     }
-    if let Some(token) =
-        claim_inherited(6).context("move the hosted daemon's root-exec token pipe")?
-    {
+    if let Some(fd) = map.root_exec {
+        let token = claim_inherited(fd)
+            .context("move the hosted daemon's root-exec token pipe")?
+            .ok_or_else(|| anyhow::anyhow!("hosted root-exec token fd {fd} is not open"))?;
         let _ = CONTAINER_ROOT_EXEC_TOKEN.set(token);
     }
-    if let Some(ssh_listener) =
-        claim_inherited(7).context("move the hosted daemon's SSH Unix listener")?
-    {
+    if let Some(fd) = map.ssh {
+        let ssh_listener = claim_inherited(fd)
+            .context("move the hosted daemon's SSH Unix listener")?
+            .ok_or_else(|| anyhow::anyhow!("hosted SSH listener fd {fd} is not open"))?;
         let _ = CONTAINER_SSH_LISTENER.set(ssh_listener);
     }
-    if let Some(platform_dial) =
-        claim_inherited(8).context("move the hosted daemon's platform-dial channel")?
-    {
+    if let Some(fd) = map.platform_dial {
+        let platform_dial = claim_inherited(fd)
+            .context("move the hosted daemon's platform-dial channel")?
+            .ok_or_else(|| anyhow::anyhow!("hosted platform-dial fd {fd} is not open"))?;
         let _ = CONTAINER_PLATFORM_DIAL.set(platform_dial);
     }
     Ok(true)
@@ -606,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn preserved_fds_handles_sparse_optional_descriptors() {
+    fn preserved_fds_packs_optional_descriptors_densely() {
         assert_eq!(preserved_fds_for([None, None, None, None, None]), "1");
         assert_eq!(preserved_fds_for([Some(10), None, None, None, None]), "2");
         assert_eq!(
@@ -617,21 +793,115 @@ mod tests {
             preserved_fds_for([Some(10), Some(11), Some(12), None, None]),
             "4"
         );
+        // Custom OCI image (no root_exec) without broker: daemon, log, ssh -> 4 preserved fds (3..=6).
         assert_eq!(
             preserved_fds_for([Some(10), Some(11), None, Some(13), None]),
+            "4"
+        );
+        // Custom OCI image (no root_exec) with broker: daemon, log, ssh, platform_dial -> 5 preserved fds (3..=7).
+        assert_eq!(
+            preserved_fds_for([Some(10), Some(11), None, Some(13), Some(14)]),
             "5"
         );
         assert_eq!(
             preserved_fds_for([Some(10), Some(11), Some(12), Some(13), None]),
             "5"
         );
+        // Confidential VM with broker (no root_exec, no ssh): daemon, log, platform_dial -> 4 preserved fds (3..=6).
         assert_eq!(
             preserved_fds_for([Some(10), Some(11), None, None, Some(14)]),
-            "6"
+            "4"
         );
         assert_eq!(
             preserved_fds_for([Some(10), Some(11), Some(12), Some(13), Some(14)]),
             "6"
+        );
+    }
+
+    #[test]
+    fn planned_hosted_fd_map_matches_dense_slots_for_all_modes() {
+        assert_eq!(planned_hosted_fd_map(false, false, false, false), None);
+        assert_eq!(planned_hosted_fd_map(false, true, false, true), None);
+
+        // Standard hosted workspace in broker mode (all 5 slots).
+        assert_eq!(
+            planned_hosted_fd_map(true, true, false, true).as_deref(),
+            Some("daemon=4,log=5,root_exec=6,ssh=7,platform_dial=8")
+        );
+        // Custom OCI image without docker/systemd in broker mode (no root_exec; zero gaps).
+        assert_eq!(
+            planned_hosted_fd_map(true, false, false, true).as_deref(),
+            Some("daemon=4,log=5,ssh=6,platform_dial=7")
+        );
+        // Confidential SEV-SNP VM in broker mode (no root_exec, no ssh; zero gaps).
+        assert_eq!(
+            planned_hosted_fd_map(true, true, true, true).as_deref(),
+            Some("daemon=4,log=5,platform_dial=6")
+        );
+        // Non-broker custom OCI image.
+        assert_eq!(
+            planned_hosted_fd_map(true, false, false, false).as_deref(),
+            Some("daemon=4,log=5,ssh=6")
+        );
+    }
+
+    #[test]
+    fn parse_container_fd_map_round_trips_and_rejects_sparse_or_malformed_maps() {
+        let custom_oci = parse_container_fd_map("daemon=4,log=5,ssh=6,platform_dial=7").unwrap();
+        assert_eq!(
+            custom_oci,
+            ParsedContainerFdMap {
+                daemon: Some(4),
+                log: Some(5),
+                root_exec: None,
+                ssh: Some(6),
+                platform_dial: Some(7),
+            }
+        );
+
+        let confidential = parse_container_fd_map("daemon=4,log=5,platform_dial=6").unwrap();
+        assert_eq!(
+            confidential,
+            ParsedContainerFdMap {
+                daemon: Some(4),
+                log: Some(5),
+                root_exec: None,
+                ssh: None,
+                platform_dial: Some(6),
+            }
+        );
+
+        // Sparse gap at fd 6 must be rejected.
+        assert!(parse_container_fd_map("daemon=4,log=5,ssh=7,platform_dial=8").is_err());
+        // Duplicate slot or unknown slot must be rejected.
+        assert!(parse_container_fd_map("daemon=4,daemon=5").is_err());
+        assert!(parse_container_fd_map("daemon=4,bogus=5").is_err());
+        // Missing daemon listener must be rejected.
+        assert!(parse_container_fd_map("log=4,ssh=5").is_err());
+        assert!(parse_container_fd_map("").is_err());
+    }
+
+    #[test]
+    fn verify_container_fd_plan_detects_drift() {
+        verify_container_fd_plan(
+            [Some(10), Some(11), None, Some(13), Some(14)],
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        verify_container_fd_plan([None, None, None, None, None], false, false, false, false)
+            .unwrap();
+        assert!(
+            verify_container_fd_plan(
+                [Some(10), Some(11), Some(12), Some(13), Some(14)],
+                true,
+                false,
+                false,
+                true,
+            )
+            .is_err()
         );
     }
 
@@ -655,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn place_container_fds_closes_sparse_slots_and_avoids_target_collisions() {
+    fn place_container_fds_packs_sparse_inputs_densely_and_avoids_target_collisions() {
         use std::io::Write as _;
         use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt as _;
@@ -663,62 +933,60 @@ mod tests {
         let (r0, mut w0) = UnixStream::pair().unwrap();
         let (r1, mut w1) = UnixStream::pair().unwrap();
         let (r3, mut w3) = UnixStream::pair().unwrap();
-        let (stray_r, mut stray_w) = UnixStream::pair().unwrap();
+        let (r4, mut w4) = UnixStream::pair().unwrap();
         w0.write_all(b"daemon").unwrap();
         w1.write_all(b"log").unwrap();
         w3.write_all(b"ssh").unwrap();
-        stray_w.write_all(b"leak").unwrap();
-        drop((w0, w1, w3, stray_w));
+        w4.write_all(b"dial").unwrap();
+        drop((w0, w1, w3, w4));
 
         let fd0 = r0.as_raw_fd();
         let fd1 = r1.as_raw_fd();
         let fd3 = r3.as_raw_fd();
-        let stray_fd = stray_r.as_raw_fd();
+        let fd4 = r4.as_raw_fd();
 
         let mut command = std::process::Command::new("/bin/sh");
         command.args([
             "-c",
-            concat!(
-                "v4=$(cat <&4); v5=$(cat <&5); v7=$(cat <&7); ",
-                "if [ -e /proc/self/fd/6 ]; then echo LEAK6; exit 1; fi; ",
-                "printf '%s:%s:%s' \"$v4\" \"$v5\" \"$v7\""
-            ),
+            "v4=$(cat <&4); v5=$(cat <&5); v6=$(cat <&6); v7=$(cat <&7); printf '%s:%s:%s:%s' \"$v4\" \"$v5\" \"$v6\" \"$v7\"",
         ]);
-        // SAFETY: only async-signal-safe dup2/fcntl/close calls between fork and exec.
+        // SAFETY: only async-signal-safe dup2/fcntl calls between fork and exec.
         unsafe {
             command.pre_exec(move || {
                 // Stage source descriptors directly inside the target range 4..=7
-                // in colliding order, plus an inherited stray descriptor at 6, to
-                // prove `place_container_fds` relocates collisions and closes `None`.
+                // in colliding order, with `root_exec` omitted (`None`), to prove
+                // `place_container_fds` relocates collisions and packs densely into 4..=7.
                 let s0 = libc::fcntl(fd0, libc::F_DUPFD_CLOEXEC, 16);
                 let s1 = libc::fcntl(fd1, libc::F_DUPFD_CLOEXEC, 16);
                 let s3 = libc::fcntl(fd3, libc::F_DUPFD_CLOEXEC, 16);
-                let stray = libc::fcntl(stray_fd, libc::F_DUPFD_CLOEXEC, 16);
-                if s0 == -1 || s1 == -1 || s3 == -1 || stray == -1 {
+                let s4 = libc::fcntl(fd4, libc::F_DUPFD_CLOEXEC, 16);
+                if s0 == -1 || s1 == -1 || s3 == -1 || s4 == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::dup2(s1, 4) == -1
                     || libc::dup2(s0, 5) == -1
-                    || libc::dup2(stray, 6) == -1
-                    || libc::fcntl(6, libc::F_SETFD, 0) == -1
+                    || libc::dup2(s4, 6) == -1
                     || libc::dup2(s3, 7) == -1
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if !place_container_fds([Some(5), Some(4), None, Some(7), None]) {
+                if !place_container_fds([Some(5), Some(4), None, Some(7), Some(6)]) {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
         let output = command.output().unwrap();
-        drop((r0, r1, r3, stray_r));
+        drop((r0, r1, r3, r4));
         assert!(
             output.status.success(),
             "child failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "daemon:log:ssh");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "daemon:log:ssh:dial"
+        );
     }
 }

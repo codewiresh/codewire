@@ -208,15 +208,26 @@ fn workspace_oci_config_with_options(
     } else {
         vec![CONTAINER_INIT_PATH, "workspace-init"]
     };
-    let mut env = vec![
-        "HOME=/root",
-        "USER=root",
-        "SHELL=/bin/sh",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "LANG=C.UTF-8",
+    let mut env: Vec<String> = vec![
+        "HOME=/root".to_owned(),
+        "USER=root".to_owned(),
+        "SHELL=/bin/sh".to_owned(),
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        "LANG=C.UTF-8".to_owned(),
     ];
     if systemd_workspace {
-        env.push("container=oci");
+        env.push("container=oci".to_owned());
+    }
+    if let Some(fd_map) = super::hosted_ingress::planned_hosted_fd_map(
+        hosted_active,
+        allow_root,
+        super::hosted::confidential(),
+        super::hosted::broker(),
+    ) {
+        env.push(format!(
+            "{}={fd_map}",
+            super::hosted_ingress::CONTAINER_FD_MAP_ENV
+        ));
     }
     let run_mount_size = if systemd_workspace {
         "size=64m"
@@ -899,5 +910,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hosted_oci_config_records_dense_container_fd_map_and_local_omits_it() {
+        let plan = super::super::tests::test_workspace_plan();
+        let fd_map_prefix = format!("{}=", crate::guest::hosted_ingress::CONTAINER_FD_MAP_ENV);
+
+        let local: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, false, false).unwrap(),
+        )
+        .unwrap();
+        let local_env = local["process"]["env"].as_array().unwrap();
+        assert!(
+            !local_env
+                .iter()
+                .any(|entry| entry.as_str().unwrap_or("").starts_with(&fd_map_prefix)),
+            "local VM config must not emit hosted container fd map"
+        );
+
+        let custom_oci: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, true, false).unwrap(),
+        )
+        .unwrap();
+        let custom_env = custom_oci["process"]["env"].as_array().unwrap();
+        let custom_map = custom_env
+            .iter()
+            .filter_map(|entry| entry.as_str())
+            .find_map(|entry| entry.strip_prefix(&fd_map_prefix))
+            .expect("hosted custom OCI config must include dense container fd map");
+        assert!(
+            !custom_map.contains("root_exec="),
+            "custom OCI without root must not advertise root_exec fd: {custom_map}"
+        );
+        assert!(
+            custom_map.starts_with("daemon=4,log=5,ssh=6"),
+            "custom OCI ssh fd must be packed densely at fd 6: {custom_map}"
+        );
+
+        let standard: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, true, true, true).unwrap(),
+        )
+        .unwrap();
+        let standard_env = standard["process"]["env"].as_array().unwrap();
+        let standard_map = standard_env
+            .iter()
+            .filter_map(|entry| entry.as_str())
+            .find_map(|entry| entry.strip_prefix(&fd_map_prefix))
+            .expect("hosted standard config must include dense container fd map");
+        assert!(
+            standard_map.starts_with("daemon=4,log=5,root_exec=6,ssh=7"),
+            "standard hosted config must include root_exec at fd 6 and ssh at fd 7: {standard_map}"
+        );
     }
 }

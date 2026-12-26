@@ -1100,7 +1100,7 @@ pub(super) fn active() -> bool {
     ACTIVE.get().is_some()
 }
 
-fn confidential() -> bool {
+pub(super) fn confidential() -> bool {
     CONFIDENTIAL.get().is_some()
 }
 
@@ -1120,7 +1120,7 @@ const CONTAINER_ENVIRONMENT_PATH: &str = "/run/codewire-hosted/environment.json"
 /// How long the hosted daemon may take to come up once the container runs.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn should_enable_root_exec_relay(allow_root: bool, is_confidential: bool) -> bool {
+pub(super) fn should_enable_root_exec_relay(allow_root: bool, is_confidential: bool) -> bool {
     allow_root && !is_confidential
 }
 
