@@ -1,26 +1,26 @@
 {
   "schema": "codewire.cw.nix/v1",
-  "release_tag": "v0.4.128",
+  "release_tag": "v0.4.129",
   "targets": {
     "aarch64-darwin": {
       "target": "aarch64-apple-darwin",
-      "sha256": "0e987dd8c82ad156f6f0477e38507c8a427699af1d34459e42e7362d71f6ef0b",
-      "size": 137441344
+      "sha256": "1f08e7d60bf6217fc32f05049088e2e1becd8c0b8f33c2c79b614c962486c268",
+      "size": 137311344
     },
     "aarch64-linux": {
       "target": "aarch64-unknown-linux-gnu",
-      "sha256": "1b7eb61f0a5e23aa4c35b51a609cf306b4cd404dcdff6cf18ad3758b0d294f74",
-      "size": 162274296
+      "sha256": "9c4e95260b13292f082aca21bd4d65a77e465f1b35ee1c23297a087bcd839a26",
+      "size": 161556216
     },
     "x86_64-darwin": {
       "target": "x86_64-apple-darwin",
-      "sha256": "991d5a647a775de1295c38f748cbc3fdfb43de80b4f33f27af4c75a112f9de11",
-      "size": 152452096
+      "sha256": "33cce16d199a620d7344cd2f3a668719f507a75dc9c08e3727168f438fb0c9d1",
+      "size": 152249904
     },
     "x86_64-linux": {
       "target": "x86_64-unknown-linux-musl",
-      "sha256": "b6d1ab2593e32ea61c12ea500fb1808f4e501088354ac453d1f7abcfdee6f590",
-      "size": 156933072
+      "sha256": "fcef010fdbd242d73ef1b92add575ac12f1f3dc78152df0c8cccf81fad2bbbaa",
+      "size": 157175888
     }
   }
 }
