@@ -480,7 +480,7 @@ class BuildScriptTest(unittest.TestCase):
         linux = script.split("\nlinux() {\n", 1)[1].split("\n}\n", 1)[0]
         only = linux.split('if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then\n', 1)[1].split("  elif", 1)[0]
         self.assertIn('[ "$linux_target" = true ] || die', only)
-        self.assertIn("    side_by_side x86_64-parts\n", only)
+        self.assertIn("    side_by_side x86_64-cw-runtime x86_64-guest-root\n", only)
         self.assertNotIn("aarch64", only)
 
     def test_a_noexec_output_parent_is_refused_before_anything_is_written(self):
@@ -1378,7 +1378,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
                               check=True).stdout.strip()
         return repo, bin_dir, head, events
 
-    def test_orchestrator_parallelizes_all_four_builds_and_keeps_single_target_serialized(self):
+    def test_orchestrator_parallelizes_full_and_single_target_builds(self):
         base = fx.scratch("runtime-orchestrator-serial.")
         self.addCleanup(shutil.rmtree, base)
         repo, bin_dir, head, events_path = self._make_orchestrator_harness(base)
@@ -1428,8 +1428,9 @@ class ScratchDiskBoundTest(unittest.TestCase):
         for r in cws:
             self.assertEqual(r["jobs"], "16")
 
-        # Single-target mode keeps serialized cw -> guest-root with the default
-        # 4-job budget and excludes aarch64.
+        # Single-target mode runs x86_64 cw-runtime and guest-root side by side
+        # in disjoint staging directories with the default 4-job budget and
+        # excludes aarch64.
         events_path.unlink()
         x86_only = subprocess.run(
             ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
@@ -1443,13 +1444,14 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertEqual(x86_prep[0]["jobs"], "4")
         x86_builds = [r for r in x86_records if r["kind"] in ("guest-root", "cw")]
         self.assertEqual(
-            [(r["kind"], r["target"]) for r in x86_builds],
+            sorted((r["kind"], r["target"]) for r in x86_builds),
             [("cw", "x86_64-unknown-linux-musl"), ("guest-root", "x86_64-unknown-linux-musl")],
         )
-        self.assertIsNone(x86_builds[0]["overlap_with"])
-        self.assertIsNone(x86_builds[1]["overlap_with"])
-        self.assertEqual(x86_builds[0]["jobs"], "4")
-        self.assertEqual(x86_builds[1]["cargo_build_jobs"], "4")
+        self.assertEqual(len({r["out_parent"] for r in x86_builds}), 2)
+        x86_cw = next(r for r in x86_builds if r["kind"] == "cw")
+        x86_guest = next(r for r in x86_builds if r["kind"] == "guest-root")
+        self.assertEqual(x86_cw["jobs"], "4")
+        self.assertEqual(x86_guest["cargo_build_jobs"], "4")
 
     def test_orchestrator_parallel_and_serialized_cargo_builds_fail_cleanly(self):
         # Failure in any parallel leg fails the side_by_side run cleanly without
@@ -1484,7 +1486,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
         for r in cw_builds:
             self.assertEqual(r["jobs"], "3")
 
-        # In single-target mode, failure in cw_runtime stops before guest_root runs.
+        # In single-target mode, failure in cw_runtime fails the side_by_side
+        # run cleanly without packing linux-x86_64, while honoring LOCAL_RUNTIME_JOBS.
         base2 = fx.scratch("runtime-orchestrator-failfast-cw.")
         self.addCleanup(shutil.rmtree, base2)
         repo2, bin_dir2, head2, events_path2 = self._make_orchestrator_harness(base2, fail_first_cw=True)
@@ -1503,14 +1506,12 @@ class ScratchDiskBoundTest(unittest.TestCase):
             capture_output=True, text=True, check=False, env=env2, timeout=30,
         )
         self.assertNotEqual(result2.returncode, 0)
+        self.assertFalse((out_parent2 / "out" / "linux-x86_64").exists())
         records2 = [json.loads(line) for line in events_path2.read_text().splitlines() if line.strip()]
         builds2 = [r for r in records2 if r["kind"] in ("guest-root", "cw")]
-        self.assertEqual(
-            [(r["kind"], r["target"]) for r in builds2],
-            [("cw", "x86_64-unknown-linux-musl")],
-            f"x86_64 guest-root should not run after cw_runtime fails: {builds2}",
-        )
-        self.assertEqual(builds2[0]["jobs"], "3")
+        cw_builds2 = [r for r in builds2 if r["kind"] == "cw"]
+        self.assertEqual([(r["kind"], r["target"]) for r in cw_builds2], [("cw", "x86_64-unknown-linux-musl")])
+        self.assertEqual(cw_builds2[0]["jobs"], "3")
 
     def _make_fake_initramfs_toolchain(self, base):
         bin_dir = base / "fake-bin"

@@ -1365,11 +1365,12 @@ jobs:
       # (LOCAL_RUNTIME_NO_BUILD), whose miss exits 4 and skips the image.
       # The image needs only the Linux x86_64 target, so the aarch64 parts the
       # macOS target needs are left out (LOCAL_RUNTIME_LINUX_X86_64_ONLY).
-      # Each Rust builder container gets four cores (LOCAL_RUNTIME_CPUS, docker
-      # --cpus, which build scripts and linkers cannot exceed) and four Cargo
-      # jobs to match (LOCAL_RUNTIME_JOBS for the cw runtime, CARGO_BUILD_JOBS
-      # for the guest root). The one chain's builds run one after the other, so
-      # the build takes about four cores beside the delivery's own builds.
+      # This job runs only after publish-runtime-images finishes (and one at a
+      # time via pod-runtime-build-in-flight.py) on the 59-vCPU-limit, 20 GiB
+      # trusted warm VM, so each builder container may burst up to 16 cores
+      # (LOCAL_RUNTIME_CPUS) while keeping Cargo parallelism bounded for the
+      # 20 GiB RAM ceiling (LOCAL_RUNTIME_JOBS=12 for cw, CARGO_BUILD_JOBS=4
+      # for the parallel guest root).
       - name: Build the local runtime's Linux side
         id: runtime
         if: ${{ steps.existing.outputs.state == 'absent' }}
@@ -1385,7 +1386,7 @@ jobs:
           mkdir -m 0700 "$work" "$work/tmp"
           status=0
           TMPDIR="$work/tmp" LOCAL_RUNTIME_JOB_CONTAINER="${HOSTNAME:?}" LOCAL_RUNTIME_NO_BUILD=1 \
-            LOCAL_RUNTIME_LINUX_X86_64_ONLY=1 LOCAL_RUNTIME_CPUS=4 LOCAL_RUNTIME_JOBS=4 CARGO_BUILD_JOBS=4 \
+            LOCAL_RUNTIME_LINUX_X86_64_ONLY=1 LOCAL_RUNTIME_CPUS=16 LOCAL_RUNTIME_JOBS=12 CARGO_BUILD_JOBS=4 \
             scripts/ci/release/build-local-runtime.sh linux --source-sha "$GITHUB_SHA" \
             --version "v0.0.0-main.${GITHUB_SHA:0:12}" --output "$work/linux" || status=$?
           if [ "$status" -eq 4 ]; then

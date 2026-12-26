@@ -66,7 +66,7 @@ builds, where each guest root compiles two independent reproducibility builds at
 once, or 4 for single-target builds). The linux side fetches every pinned
 download first, builds missing kernels side by side, and then builds all four
 independent guest-root and cw-runtime artifacts side by side in disjoint staging
-directories (or serialized x86_64 cw -> guest-root when
+directories (or the two x86_64 artifacts side by side when
 LOCAL_RUNTIME_LINUX_X86_64_ONLY=1).
 EOF
 }
@@ -442,8 +442,8 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
 # jobs each (build-local-vmm-initramfs.sh runs two concurrent reproducibility
 # builds per guest root, so 16+16+12+12 = 56 peak jobs, dropping to 32 once the
 # guest roots finish in ~3-5 min). Single-target runs
-# (LOCAL_RUNTIME_LINUX_X86_64_ONLY=1, e.g. deploy-dev.yaml at
-# LOCAL_RUNTIME_CPUS=4) keep serialized 4-job builds (codewire#7426).
+# (LOCAL_RUNTIME_LINUX_X86_64_ONLY=1) default to 4 jobs per build unless the
+# caller overrides LOCAL_RUNTIME_JOBS / CARGO_BUILD_JOBS (codewire#7426).
 cw_cargo_build_jobs() {
   if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     printf '%s\n' "${LOCAL_RUNTIME_JOBS:-16}"
@@ -524,16 +524,12 @@ cw_runtime() {
 
 # The four independent Rust builds (guest root and sealed cw runtime for each
 # target). Full runs execute all four side by side; single-target
-# LOCAL_RUNTIME_LINUX_X86_64_ONLY runs keep x86_64-parts serialized so
-# deploy-dev.yaml stays within its 4-core CPU budget.
+# LOCAL_RUNTIME_LINUX_X86_64_ONLY runs execute both x86_64 builds side by side
+# in disjoint staging directories so guest-root never sits behind cw-runtime.
 aarch64-guest-root() { guest_root aarch64-unknown-linux-musl "$output/initramfs.cpio"; }
 aarch64-cw-runtime() { cw_runtime aarch64-unknown-linux-musl "$output/cw-runtime-aarch64"; }
 x86_64-cw-runtime() { cw_runtime x86_64-unknown-linux-musl "$work/cw-runtime-x86_64"; }
 x86_64-guest-root() { guest_root x86_64-unknown-linux-musl "$work/initramfs-x86_64.cpio"; }
-x86_64-parts() {
-  x86_64-cw-runtime
-  x86_64-guest-root
-}
 
 linux_part_lookup() {
   local part="$1" dir="$2" recipe status=0
@@ -645,8 +641,7 @@ linux() {
   fi
   # Prepare the Cargo cache and cargo-zigbuild once first so every build reuses
   # them read-only, then run the independent guest-root and cw-runtime builds
-  # side by side in disjoint staging directories (keeping x86_64-only runs
-  # serialized for single-target CPU/disk budgets).
+  # side by side in disjoint staging directories.
   prepare_rust_cache
   if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
     cloud_hypervisor_build
@@ -658,7 +653,7 @@ linux() {
   fi
   if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
-    side_by_side x86_64-parts
+    side_by_side x86_64-cw-runtime x86_64-guest-root
   elif [ "$linux_target" = true ]; then
     side_by_side aarch64-guest-root aarch64-cw-runtime x86_64-cw-runtime x86_64-guest-root
   else
