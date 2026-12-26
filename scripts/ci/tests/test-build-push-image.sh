@@ -506,6 +506,7 @@ for name in (
     'deployments/docker/mesh.Dockerfile', 'deployments/docker/egress.Dockerfile',
     'deployments/docker/derp.Dockerfile',
     'docker-compose.yml', 'images/confidential-probe/Dockerfile',
+    'images/workspace-disk/Dockerfile',
     'scripts/ci/images/build-kind-images.sh',
     'scripts/ci/images/build-push-image.sh', 'scripts/ci/images/build-push-runtime-images.sh',
     'scripts/ci/images/image-bundle.py',
@@ -967,14 +968,18 @@ case "${1:-} ${2:-} ${3:-}" in
           shift 2
           ;;
         --output)
-          # A per-platform build pushes by digest under its repository only.
+          # A per-platform build pushes by digest under its repository only;
+          # workspace-disk pushes its source tag with zstd compression.
           if [[ "$2" == type=image,name=*,push-by-digest=true,name-canonical=true,push=true ]]; then
             by_digest="${2#type=image,name=}"
             by_digest="${by_digest%%,*}"
+          elif [[ "$2" == type=image,name=*,push=true,* ]]; then
+            output_name="${2#type=image,name=}"
+            tags+=("${output_name%%,*}")
           fi
           shift 2
           ;;
-        --build-arg|--label|-f|--file|--build-context|--no-cache-filter|--provenance|--sbom|--progress)
+        --annotation|--build-arg|--label|-f|--file|--build-context|--no-cache-filter|--provenance|--sbom|--progress)
           shift 2
           ;;
         --push|--pull|--load|--no-cache|--provenance=*|--sbom=generator=*)
@@ -1621,6 +1626,85 @@ kind_default_work="$(cat "$work/kind-default-work")"
 if grep -qF 'CODEWIRE_KIND_CW_' "$work/kind-build.out"; then
   fail 'default Kind cleanup emitted an opt-in asset locator'
 fi
+
+# Workspace-disk builds emit dm-verity metadata from record.json as both OCI
+# config labels and OCI index+manifest annotations so callers can inspect them
+# without pulling the multi-GiB disk layer.
+workspace_disk_dir="$work/workspace-disk-context"
+mkdir -p "$workspace_disk_dir"
+verity_root_hash="$(printf 'a%.0s' {1..64})"
+verity_salt="$(printf 'b%.0s' {1..32})"
+verity_data_blocks=524288
+printf '{"verity_root_hash":"%s","verity_salt":"%s","verity_data_blocks":%d}\n' \
+  "$verity_root_hash" "$verity_salt" "$verity_data_blocks" >"$workspace_disk_dir/record.json"
+: >"$FAKE_DOCKER_CALLS"
+: >"$GITHUB_OUTPUT"
+(
+  cd "$source_fixture"
+  "$BUILDER" workspace-disk images/workspace-disk/Dockerfile "$workspace_disk_dir"
+)
+grep -qxF 'family=workspace-disk' "$GITHUB_OUTPUT" ||
+  fail 'workspace-disk candidate family is absent'
+grep -qxF "candidate_ref=registry.example.invalid/codewire/workspace-disk@$digest" "$GITHUB_OUTPUT" ||
+  fail 'workspace-disk candidate digest ref is absent'
+grep -qF -- 'compression=zstd\,compression-level=1\,force-compression=true' "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build lost zstd compression output'
+grep -qF -- "--label sh.codewire.workspace-disk.verity-root-hash=$verity_root_hash" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-root-hash OCI label'
+grep -qF -- "--label sh.codewire.workspace-disk.verity-salt=$verity_salt" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-salt OCI label'
+grep -qF -- "--label sh.codewire.workspace-disk.verity-data-blocks=$verity_data_blocks" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-data-blocks OCI label'
+grep -qF -- "--annotation index\,manifest:sh.codewire.workspace-disk.verity-root-hash=$verity_root_hash" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-root-hash OCI annotation'
+grep -qF -- "--annotation index\,manifest:sh.codewire.workspace-disk.verity-salt=$verity_salt" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-salt OCI annotation'
+grep -qF -- "--annotation index\,manifest:sh.codewire.workspace-disk.verity-data-blocks=$verity_data_blocks" "$FAKE_DOCKER_CALLS" ||
+  fail 'workspace-disk build omitted verity-data-blocks OCI annotation'
+
+# Missing or malformed record.json fails closed before invoking buildx build.
+awk -F '\t' \
+  -v reference="registry.example.invalid/codewire/workspace-disk:$source_sha" \
+  '$1 != reference' "$FAKE_MANIFESTS" >"$FAKE_MANIFESTS.tmp"
+mv "$FAKE_MANIFESTS.tmp" "$FAKE_MANIFESTS"
+for bad_case in missing bad-hash bad-salt bad-blocks bool-blocks; do
+  bad_dir="$work/workspace-disk-$bad_case"
+  mkdir -p "$bad_dir"
+  case "$bad_case" in
+    missing) expected_err='missing record.json' ;;
+    bad-hash)
+      printf '{"verity_root_hash":"not-hex","verity_salt":"%s","verity_data_blocks":%d}\n' \
+        "$verity_salt" "$verity_data_blocks" >"$bad_dir/record.json"
+      expected_err='invalid verity_root_hash'
+      ;;
+    bad-salt)
+      printf '{"verity_root_hash":"%s","verity_salt":"short","verity_data_blocks":%d}\n' \
+        "$verity_root_hash" "$verity_data_blocks" >"$bad_dir/record.json"
+      expected_err='invalid verity_salt'
+      ;;
+    bad-blocks)
+      printf '{"verity_root_hash":"%s","verity_salt":"%s","verity_data_blocks":1}\n' \
+        "$verity_root_hash" "$verity_salt" >"$bad_dir/record.json"
+      expected_err='invalid verity_data_blocks'
+      ;;
+    bool-blocks)
+      printf '{"verity_root_hash":"%s","verity_salt":"%s","verity_data_blocks":true}\n' \
+        "$verity_root_hash" "$verity_salt" >"$bad_dir/record.json"
+      expected_err='invalid verity_data_blocks'
+      ;;
+  esac
+  : >"$FAKE_DOCKER_CALLS"
+  if (
+    cd "$source_fixture"
+    "$BUILDER" workspace-disk images/workspace-disk/Dockerfile "$bad_dir"
+  ) >"$work/workspace-disk-$bad_case.out" 2>&1; then
+    fail "workspace-disk build accepted $bad_case record.json"
+  fi
+  grep -qF "$expected_err" "$work/workspace-disk-$bad_case.out" ||
+    fail "workspace-disk $bad_case refusal was not attributable: $(cat "$work/workspace-disk-$bad_case.out")"
+  [[ "$(build_invocation_count)" -eq 0 ]] ||
+    fail "workspace-disk $bad_case reached docker buildx build"
+done
 
 assert_cw_contexts_for_part publish 4 4 0
 fi

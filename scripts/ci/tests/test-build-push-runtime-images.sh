@@ -57,8 +57,11 @@ if [ "${1:-} ${2:-} ${3:-}" = 'buildx imagetools inspect' ]; then
   reference="${!#}"
   if [ "${4:-}" = '--format' ] && [ "${5:-}" = '{{json .Image}}' ]; then
     revision="${FAKE_REVISION:-0123456789abcdef0123456789abcdef01234567}"
-    printf '{"config":{"Labels":{"dev.codewire.build.profile":"%s","dev.codewire.promotable":"true","org.opencontainers.image.revision":"%s"}}}\n' \
-      "${FAKE_PROFILE:-runtime}" "$revision"
+    verity_root_hash="${FAKE_VERITY_ROOT_HASH:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+    verity_salt="${FAKE_VERITY_SALT:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
+    verity_data_blocks="${FAKE_VERITY_DATA_BLOCKS:-524288}"
+    printf '{"config":{"Labels":{"dev.codewire.build.profile":"%s","dev.codewire.promotable":"true","org.opencontainers.image.revision":"%s","sh.codewire.workspace-disk.verity-root-hash":"%s","sh.codewire.workspace-disk.verity-salt":"%s","sh.codewire.workspace-disk.verity-data-blocks":"%s"}}}\n' \
+      "${FAKE_PROFILE:-runtime}" "$revision" "$verity_root_hash" "$verity_salt" "$verity_data_blocks"
     exit 0
   fi
   if [ -n "${FAKE_BASELINE_SHA:-}" ] && [[ "$reference" == *":$FAKE_BASELINE_SHA" ]]; then
@@ -661,6 +664,9 @@ grep -qx "metal-worker_built_from=$head_sha" "$metal_output" ||
 disk_output="$work/disk-output"
 disk_context_log="$work/disk-context.log"
 mkdir "$fixture/.workspace-disk-context"
+printf '{"verity_root_hash":"%s","verity_salt":"%s","verity_data_blocks":524288}\n' \
+  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" >"$fixture/.workspace-disk-context/record.json"
 run_group workspace-disk "$disk_output" "$work/disk-docker.log" "$work/disk-build.log" 56 \
   CONTEXT_LOG="$disk_context_log" \
   CODEWIRE_WORKSPACE_DISK_CONTEXT="$fixture/.workspace-disk-context" >/dev/null 2>"$work/disk.stderr" ||
@@ -679,6 +685,16 @@ if run_group workspace-disk "$work/disk-bad-label-output" "$work/disk-bad-label-
     CODEWIRE_WORKSPACE_DISK_CONTEXT="$fixture/.workspace-disk-context" >/dev/null 2>&1; then
   fail 'the workspace-disk group accepted a remote image with a non-runtime profile label'
 fi
+for bad_verity in \
+    FAKE_VERITY_ROOT_HASH=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+    FAKE_VERITY_SALT=dddddddddddddddddddddddddddddddd \
+    FAKE_VERITY_DATA_BLOCKS=999999; do
+  if run_group workspace-disk "$work/disk-bad-verity-output" "$work/disk-bad-verity-docker.log" "$work/disk-bad-verity-build.log" 59 \
+      "$bad_verity" \
+      CODEWIRE_WORKSPACE_DISK_CONTEXT="$fixture/.workspace-disk-context" >/dev/null 2>&1; then
+    fail "the workspace-disk group accepted a remote image with mismatched verity label ($bad_verity)"
+  fi
+done
 for context in '' "$outside" "$fixture/.missing-context"; do
   : >"$work/disk-refused-build.log"
   if run_group workspace-disk "$work/disk-refused-output" "$work/disk-refused-docker.log" "$work/disk-refused-build.log" 57 \

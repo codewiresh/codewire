@@ -236,9 +236,14 @@ candidate_has_release_identity() {
 
 # Prove a pushed candidate's release identity directly from its immutable OCI
 # config in Harbor without pulling its layers into local DinD (workspace-disk's
-# ~6.5 GiB /image.raw layer would otherwise fill the light runner's disk).
+# ~6.5 GiB /image.raw layer would otherwise fill the light runner's disk). When
+# given a workspace-disk context, also prove the pushed dm-verity labels match
+# record.json.
 remote_candidate_has_release_identity() {
-  local reference="$1" expected_revision="$2" config_json profile promotable revision
+  local reference="$1" expected_revision="$2" context="${3:-}"
+  local config_json profile promotable revision
+  local verity_fields expected_root_hash expected_salt expected_data_blocks
+  local actual_root_hash actual_salt actual_data_blocks
   if ! config_json="$(DOCKER_CONFIG="$docker_config" docker buildx imagetools inspect \
       --format '{{json .Image}}' "$reference")"; then
     return 1
@@ -246,7 +251,25 @@ remote_candidate_has_release_identity() {
   profile="$(jq -r '.config.Labels["dev.codewire.build.profile"] // empty' <<<"$config_json")"
   promotable="$(jq -r '.config.Labels["dev.codewire.promotable"] // empty' <<<"$config_json")"
   revision="$(jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' <<<"$config_json")"
-  [ "$profile" = runtime ] && [ "$promotable" = true ] && [ "$revision" = "$expected_revision" ]
+  [ "$profile" = runtime ] && [ "$promotable" = true ] && [ "$revision" = "$expected_revision" ] || return 1
+  if [ -n "$context" ]; then
+    [ -f "$context/record.json" ] && [ ! -L "$context/record.json" ] || return 1
+    verity_fields="$(jq -er '
+      select(
+        (.verity_root_hash | type == "string" and test("^[0-9a-f]{64}$"))
+        and (.verity_salt | type == "string" and test("^[0-9a-f]{32}$"))
+        and (.verity_data_blocks | type == "number" and . == floor and . >= 2)
+      )
+      | "\(.verity_root_hash) \(.verity_salt) \(.verity_data_blocks)"
+    ' "$context/record.json")" || return 1
+    read -r expected_root_hash expected_salt expected_data_blocks <<<"$verity_fields"
+    actual_root_hash="$(jq -r '.config.Labels["sh.codewire.workspace-disk.verity-root-hash"] // empty' <<<"$config_json")"
+    actual_salt="$(jq -r '.config.Labels["sh.codewire.workspace-disk.verity-salt"] // empty' <<<"$config_json")"
+    actual_data_blocks="$(jq -r '.config.Labels["sh.codewire.workspace-disk.verity-data-blocks"] // empty' <<<"$config_json")"
+    [ "$actual_root_hash" = "$expected_root_hash" ] \
+      && [ "$actual_salt" = "$expected_salt" ] \
+      && [ "$actual_data_blocks" = "$expected_data_blocks" ] || return 1
+  fi
 }
 
 # Resolve the previous deploy's exact candidate for one certified-unaffected
@@ -341,7 +364,7 @@ build_one() {
   # other families, pull the immutable manifest back by digest and check its
   # selected local platform image.
   if [ "$image_name" = workspace-disk ]; then
-    if ! remote_candidate_has_release_identity "$candidate_ref" "$GITHUB_SHA"; then
+    if ! remote_candidate_has_release_identity "$candidate_ref" "$GITHUB_SHA" "$context"; then
       echo "Runtime candidate $image_name did not preserve its exact release identity in Harbor" >&2
       exit 1
     fi

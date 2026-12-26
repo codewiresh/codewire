@@ -1134,6 +1134,7 @@ else
     }
   else
     output_args=(--push --tag "$source_tag")
+    annotation_args=()
     if [ -n "$image_platform" ]; then
       output_args=(--output "type=image,name=$canonical_repository,push-by-digest=true,name-canonical=true,push=true")
     elif [ "$image_name" = workspace-disk ]; then
@@ -1141,12 +1142,58 @@ else
       # gzip export on BuildKit (#7909). Level-1 zstd is parallel, smaller, and
       # natively supported by Harbor, cosign, and Talos containerd.
       output_args=(--output "type=image,name=$source_tag,push=true,compression=zstd,compression-level=1,force-compression=true")
+      # Emit dm-verity metadata in both OCI config labels and manifest/index
+      # annotations so crane config / crane manifest / imagetools inspect can
+      # read them without pulling the multi-GiB disk layer.
+      workspace_disk_record="$context/record.json"
+      [ -f "$workspace_disk_record" ] && [ ! -L "$workspace_disk_record" ] || {
+        echo "Workspace disk context is missing record.json: $workspace_disk_record" >&2
+        exit 1
+      }
+      verity_fields="$(
+        python3 -B - "$workspace_disk_record" <<'PY'
+import json, re, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        record = json.load(handle)
+except (OSError, json.JSONDecodeError) as error:
+    sys.exit(f"Unable to read workspace-disk record.json: {error}")
+
+if not isinstance(record, dict):
+    sys.exit("Workspace disk record.json must be a JSON object")
+
+root_hash = record.get("verity_root_hash")
+salt = record.get("verity_salt")
+data_blocks = record.get("verity_data_blocks")
+
+if not isinstance(root_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", root_hash):
+    sys.exit("Workspace disk record.json has invalid verity_root_hash")
+if not isinstance(salt, str) or not re.fullmatch(r"[0-9a-f]{32}", salt):
+    sys.exit("Workspace disk record.json has invalid verity_salt")
+if isinstance(data_blocks, bool) or not isinstance(data_blocks, int) or data_blocks < 2:
+    sys.exit("Workspace disk record.json has invalid verity_data_blocks")
+
+print(f"{root_hash} {salt} {data_blocks}")
+PY
+      )"
+      read -r verity_root_hash verity_salt verity_data_blocks <<<"$verity_fields"
+      label_args+=(
+        "--label" "sh.codewire.workspace-disk.verity-root-hash=$verity_root_hash"
+        "--label" "sh.codewire.workspace-disk.verity-salt=$verity_salt"
+        "--label" "sh.codewire.workspace-disk.verity-data-blocks=$verity_data_blocks"
+      )
+      annotation_args+=(
+        "--annotation" "index,manifest:sh.codewire.workspace-disk.verity-root-hash=$verity_root_hash"
+        "--annotation" "index,manifest:sh.codewire.workspace-disk.verity-salt=$verity_salt"
+        "--annotation" "index,manifest:sh.codewire.workspace-disk.verity-data-blocks=$verity_data_blocks"
+      )
     fi
     image_command=(docker buildx build --builder "$buildx_builder" --progress plain
       --provenance="$provenance" \
       --sbom="generator=$SBOM_GENERATOR_IMAGE" \
       --metadata-file "$build_metadata" "${platform_args[@]}" "${build_args[@]}" "${apt_mirror_args[@]}" \
-      -f "$dockerfile" "${output_args[@]}" "${label_args[@]}" "$context")
+      -f "$dockerfile" "${output_args[@]}" "${annotation_args[@]}" "${label_args[@]}" "$context")
     # The consumer runs the CW producer only when the build includes amd64,
     # the one platform that carries the admitted static asset.
     if [ "$image_name:$dockerfile_from_context" = workspace:images/workspace/Dockerfile ]; then
