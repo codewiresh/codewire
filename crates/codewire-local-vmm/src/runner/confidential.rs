@@ -33,11 +33,12 @@ use super::{
 };
 use crate::ch_api::ChApiClient;
 use crate::cloud_hypervisor::ConfidentialSnpVmConfig;
+use crate::host::path::{PathError, PrivateRoot};
 use crate::host::process::LiveProcess;
 use crate::hybrid_vsock::HybridVsockTarget;
 use crate::image_disk::ImageDiskAttachment;
 use crate::pod_runtime::confidential::prepare_init_data_disk;
-use crate::state::{VmLock, VmPaths, publish_seed};
+use crate::state::{VSOCK_SOCKET_NAME, VmLock, VmPaths, publish_seed};
 
 /// Parameters required to boot one confidential AMD SEV-SNP sandbox VM.
 #[derive(Clone, Debug)]
@@ -320,6 +321,10 @@ impl CloudHypervisorRunner {
 
         let paths = VmPaths::create(&self.state_root, request.vm_id)?;
         let lock = paths.lock()?;
+        // Clear any stale runtime sockets left by an earlier VMM before
+        // spawning Cloud Hypervisor so endpoint polling never binds to dead
+        // sockets from a prior run.
+        cleanup_confidential_runtime_sockets(&paths)?;
 
         let init_data_disk_path = paths.vm_dir.join("init-data.raw");
         let prepared_init_data =
@@ -387,6 +392,7 @@ impl CloudHypervisorRunner {
             Ok(process) => process,
             Err(error) => {
                 startup.terminate_unadmitted(pid).await?;
+                let _ = cleanup_confidential_runtime_sockets(&paths); // Best-effort cleanup; original launch error takes precedence.
                 tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
                 diagnostics.log_on_failure("capture-child");
                 return Err(error.into());
@@ -399,6 +405,7 @@ impl CloudHypervisorRunner {
                 Ok(pair) => pair,
                 Err(error) => {
                     startup.terminate_admitted().await?;
+                    let _ = cleanup_confidential_runtime_sockets(&paths); // Best-effort cleanup; original launch error takes precedence.
                     tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
                     diagnostics.log_on_failure("wait-endpoints");
                     return Err(error);
@@ -406,6 +413,7 @@ impl CloudHypervisorRunner {
             };
         if let Err(error) = api.ping().await {
             startup.terminate_admitted().await?;
+            let _ = cleanup_confidential_runtime_sockets(&paths); // Best-effort cleanup; original launch error takes precedence.
             tokio::time::sleep(DIAGNOSTIC_FLUSH_WAIT).await;
             diagnostics.log_on_failure("api-ping");
             return Err(error.into());
@@ -695,7 +703,8 @@ impl ConfidentialRunningVm {
     }
 
     /// Shuts down the confidential VM and exits the Cloud Hypervisor VMM
-    /// process cleanly, then stops the host network worker and egress broker.
+    /// process cleanly, then stops the host network worker and egress broker
+    /// and unlinks stale runtime sockets.
     ///
     /// Cloud Hypervisor's `PUT /vm.shutdown` stops the vCPUs while keeping the
     /// VMM process alive waiting for API calls; `PUT /vmm.shutdown` both shuts
@@ -703,13 +712,91 @@ impl ConfidentialRunningVm {
     pub async fn stop(mut self, grace: Duration) -> Result<(), RunnerError> {
         stop_confidential_vmm_process(&self.api, &self.process, &mut self.child, grace).await?;
         if let Some(mut worker) = self.network_worker.take() {
-            let _ = stop_network_worker_process(&mut worker).await;
+            let _ = stop_network_worker_process(&mut worker).await; // Best-effort teardown after VMM exit.
             if let Some(broker) = worker.broker.as_mut() {
-                let _ = stop_egress_broker_process(broker).await;
+                let _ = stop_egress_broker_process(broker).await; // Best-effort teardown after VMM exit.
             }
         }
+        cleanup_confidential_runtime_sockets(&self.paths)?;
         Ok(())
     }
+}
+
+const CONFIDENTIAL_API_SOCKET_NAME: &str = "api.sock";
+const CONFIDENTIAL_API_SOCKET_LOCK_NAME: &str = "api.sock.lock";
+const CONFIDENTIAL_SOCKET_MODES: &[u32] = &[0o600, 0o700];
+
+fn is_stale_vsock_socket_name(name: &str) -> bool {
+    if name == VSOCK_SOCKET_NAME {
+        return true;
+    }
+    if let Some(suffix) = name.strip_prefix(VSOCK_SOCKET_NAME)
+        && suffix.starts_with('_')
+        && suffix.len() > 1
+    {
+        return true;
+    }
+    matches!(name.strip_prefix("vsock_"), Some(suffix) if !suffix.is_empty())
+}
+
+fn open_optional_private_dir(path: &Path) -> Result<Option<PrivateRoot>, RunnerError> {
+    match PrivateRoot::open(path) {
+        Ok(root) => Ok(Some(root)),
+        Err(PathError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Unlinks stale `api_socket`, `vsock_socket`, and any `vsock_*` /
+/// `vsock.sock_*` listener sockets inside `paths.api_dir` and `paths.vsock_dir`.
+///
+/// Uses [`PrivateRoot`] confinement so symlinks, non-sockets, and paths outside
+/// the VM's `0700` socket directories fail closed, while missing sockets or
+/// directories (`NotFound`) are ignored.
+fn cleanup_confidential_runtime_sockets(paths: &VmPaths) -> Result<(), RunnerError> {
+    if let Some(api) = open_optional_private_dir(&paths.api_dir)? {
+        api.remove_private_socket_with_permissions(
+            Path::new(CONFIDENTIAL_API_SOCKET_NAME),
+            CONFIDENTIAL_SOCKET_MODES,
+        )?;
+        api.remove_private_regular(Path::new(CONFIDENTIAL_API_SOCKET_LOCK_NAME), 0o600)?;
+    }
+
+    if let Some(vsock) = open_optional_private_dir(&paths.vsock_dir)? {
+        vsock.remove_private_socket_with_permissions(
+            Path::new(VSOCK_SOCKET_NAME),
+            CONFIDENTIAL_SOCKET_MODES,
+        )?;
+        let entries = match std::fs::read_dir(&paths.vsock_dir) {
+            Ok(entries) => entries,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(RunnerError::Io {
+                    path: paths.vsock_dir.clone(),
+                    source,
+                });
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|source| RunnerError::Io {
+                path: paths.vsock_dir.clone(),
+                source,
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if is_stale_vsock_socket_name(name) {
+                vsock.remove_private_socket_with_permissions(
+                    Path::new(name),
+                    CONFIDENTIAL_SOCKET_MODES,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn confidential_vmm_exit_wait(grace: Duration) -> Duration {
@@ -903,6 +990,201 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "confidential stop stalled for {elapsed:?}"
+        );
+    }
+
+    fn bind_test_socket(path: &Path, mode: u32) -> std::os::unix::net::UnixListener {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        listener
+    }
+
+    fn create_test_vm_paths() -> (tempfile::TempDir, VmPaths) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root_path = temp.path().join("state");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = PrivateRoot::open(&root_path).unwrap();
+        let paths = VmPaths::create(&root, Uuid::new_v4()).unwrap();
+        (temp, paths)
+    }
+
+    #[tokio::test]
+    async fn confidential_stop_unlinks_stale_runtime_sockets_without_touching_unrelated_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::UnixListener;
+
+        let (_temp, paths) = create_test_vm_paths();
+        let lock = paths.lock().unwrap();
+
+        let api_listener = UnixListener::bind(&paths.api_socket).unwrap();
+        std::fs::set_permissions(&paths.api_socket, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let api_lock = paths.api_dir.join(CONFIDENTIAL_API_SOCKET_LOCK_NAME);
+        std::fs::write(&api_lock, b"").unwrap();
+        std::fs::set_permissions(&api_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let _vsock_listener = bind_test_socket(&paths.vsock_socket, 0o600);
+        let vsock_proxy = paths.vsock_dir.join("vsock.sock_7785");
+        let _vsock_proxy_listener = bind_test_socket(&vsock_proxy, 0o600);
+        let vsock_extra = paths.vsock_dir.join("vsock_9000");
+        let _vsock_extra_listener = bind_test_socket(&vsock_extra, 0o700);
+
+        let unrelated_api = paths.api_dir.join("unrelated.txt");
+        std::fs::write(&unrelated_api, b"keep-api").unwrap();
+        let unrelated_vsock_file = paths.vsock_dir.join("keep.txt");
+        std::fs::write(&unrelated_vsock_file, b"keep-vsock").unwrap();
+        let unrelated_vsock_sock = paths.vsock_dir.join("other.sock");
+        let _unrelated_sock_listener = bind_test_socket(&unrelated_vsock_sock, 0o600);
+
+        let sleep_bin = std::fs::canonicalize("/bin/sleep").unwrap();
+        let child = tokio::process::Command::new(&sleep_bin)
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("child pid");
+        let process = LiveProcess::capture_child(pid, &sleep_bin).unwrap();
+        let killer_process = LiveProcess::capture_child(pid, &sleep_bin).unwrap();
+        let api = ChApiClient::new(&paths.api_socket).unwrap();
+        let hybrid = HybridVsockTarget::new(paths.vsock_socket.clone(), 7_777).unwrap();
+        let mut vmm_child = VmmChild::local(child);
+        let diagnostics = ConfidentialBootDiagnostics::attach(&mut vmm_child);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = api_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = shutdown_tx.send(());
+        });
+        let killer = tokio::spawn(async move {
+            if shutdown_rx.await.is_ok() {
+                let _ = signal_or_observe_exit(&killer_process, Signal::TERM);
+            }
+        });
+
+        let running = ConfidentialRunningVm {
+            vm_id: Uuid::new_v4(),
+            generation: 1,
+            paths: paths.clone(),
+            token: Zeroizing::new("0".repeat(64)),
+            api,
+            hybrid,
+            child: vmm_child,
+            process,
+            network_policy: CompiledPolicy::locked_with_platform_peers(&[]).unwrap(),
+            udp_peers: Vec::new(),
+            network_worker: None,
+            diagnostics,
+            _lock: lock,
+        };
+
+        running.stop(Duration::from_secs(5)).await.unwrap();
+        killer.await.unwrap();
+        server.await.unwrap();
+
+        assert!(!paths.api_socket.exists(), "api.sock must be unlinked");
+        assert!(!api_lock.exists(), "api.sock.lock must be unlinked");
+        assert!(!paths.vsock_socket.exists(), "vsock.sock must be unlinked");
+        assert!(!vsock_proxy.exists(), "vsock.sock_7785 must be unlinked");
+        assert!(!vsock_extra.exists(), "vsock_9000 must be unlinked");
+
+        assert!(unrelated_api.exists(), "unrelated api file must remain");
+        assert!(
+            unrelated_vsock_file.exists(),
+            "unrelated vsock file must remain"
+        );
+        assert!(
+            unrelated_vsock_sock.exists(),
+            "unrelated socket in vsock_dir must remain"
+        );
+    }
+
+    #[test]
+    fn cleanup_confidential_runtime_sockets_clears_stale_pre_spawn_sockets_and_ignores_not_found() {
+        let (_temp, paths) = create_test_vm_paths();
+        let _api = bind_test_socket(&paths.api_socket, 0o700);
+        let _vsock = bind_test_socket(&paths.vsock_socket, 0o700);
+        let vsock_log = paths.vsock_dir.join("vsock.sock_7783");
+        let _vsock_log = bind_test_socket(&vsock_log, 0o600);
+        let vsock_custom = paths.vsock_dir.join("vsock_7785");
+        let _vsock_custom = bind_test_socket(&vsock_custom, 0o600);
+
+        let unrelated_api = paths.api_dir.join("notes.txt");
+        std::fs::write(&unrelated_api, b"keep").unwrap();
+        let unrelated_vsock = paths.vsock_dir.join("other.sock");
+        let _unrelated_vsock = bind_test_socket(&unrelated_vsock, 0o600);
+
+        cleanup_confidential_runtime_sockets(&paths).unwrap();
+
+        assert!(!paths.api_socket.exists());
+        assert!(!paths.vsock_socket.exists());
+        assert!(!vsock_log.exists());
+        assert!(!vsock_custom.exists());
+        assert!(unrelated_api.exists());
+        assert!(unrelated_vsock.exists());
+
+        // Second call with missing sockets must ignore NotFound cleanly.
+        cleanup_confidential_runtime_sockets(&paths).unwrap();
+
+        // Missing socket directories must also be ignored cleanly.
+        std::fs::remove_dir_all(&paths.api_dir).unwrap();
+        std::fs::remove_dir_all(&paths.vsock_dir).unwrap();
+        cleanup_confidential_runtime_sockets(&paths).unwrap();
+    }
+
+    #[test]
+    fn cleanup_confidential_runtime_sockets_rejects_symlinks_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, paths) = create_test_vm_paths();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_socket = outside.path().join("outside.sock");
+        let _outside_listener = bind_test_socket(&outside_socket, 0o600);
+
+        symlink(&outside_socket, &paths.api_socket).unwrap();
+        let api_err = cleanup_confidential_runtime_sockets(&paths).unwrap_err();
+        assert!(
+            matches!(api_err, RunnerError::Path(PathError::UnsafeSocket(_))),
+            "expected UnsafeSocket for api.sock symlink, got {api_err:?}"
+        );
+        assert!(
+            outside_socket.exists(),
+            "outside target must not be touched"
+        );
+        std::fs::remove_file(&paths.api_socket).unwrap();
+
+        let vsock_link = paths.vsock_dir.join("vsock.sock_7785");
+        symlink(&outside_socket, &vsock_link).unwrap();
+        let vsock_err = cleanup_confidential_runtime_sockets(&paths).unwrap_err();
+        assert!(
+            matches!(vsock_err, RunnerError::Path(PathError::UnsafeSocket(_))),
+            "expected UnsafeSocket for vsock listener symlink, got {vsock_err:?}"
+        );
+        assert!(
+            outside_socket.exists(),
+            "outside target must not be touched"
+        );
+        std::fs::remove_file(&vsock_link).unwrap();
+
+        std::fs::remove_dir_all(&paths.vsock_dir).unwrap();
+        symlink(outside.path(), &paths.vsock_dir).unwrap();
+        let dir_err = cleanup_confidential_runtime_sockets(&paths).unwrap_err();
+        assert!(
+            matches!(dir_err, RunnerError::Path(_)),
+            "expected PathError for symlinked vsock_dir, got {dir_err:?}"
+        );
+        assert!(
+            outside_socket.exists(),
+            "outside target must not be touched"
         );
     }
 }
