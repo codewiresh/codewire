@@ -1158,6 +1158,7 @@ mod tests {
         let relay = HostedRootExec {
             socket_path: sock_path,
             token: expected_token,
+            default_root: false,
         };
         assert!(!format!("{relay:?}").contains(&"a".repeat(64)));
 
@@ -1189,5 +1190,34 @@ mod tests {
         assert_eq!(out_buf, "out:hello-root");
         assert_eq!(err_buf, "err:ok");
         assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn hosted_root_exec_default_root_routing_and_internal_env_boundary() {
+        let default_root_relay = HostedRootExec {
+            socket_path: PathBuf::from("/run/codewire-hosted/root-exec/exec.sock"),
+            token: "b".repeat(64),
+            default_root: true,
+        };
+        assert!(default_root_relay.should_use_root_exec(ExecUser::Default, false));
+        assert!(default_root_relay.should_use_root_exec(ExecUser::Root, false));
+        // Projected application secrets never execute as root.
+        assert!(!default_root_relay.should_use_root_exec(ExecUser::Default, true));
+        assert!(!default_root_relay.should_use_root_exec(ExecUser::Root, true));
+
+        let opt_in_only_relay = HostedRootExec {
+            socket_path: PathBuf::from("/run/codewire-hosted/root-exec/exec.sock"),
+            token: "c".repeat(64),
+            default_root: false,
+        };
+        assert!(!opt_in_only_relay.should_use_root_exec(ExecUser::Default, false));
+        assert!(opt_in_only_relay.should_use_root_exec(ExecUser::Root, false));
+        assert!(!opt_in_only_relay.should_use_root_exec(ExecUser::Root, true));
+
+        // Internal daemon env var controlling default root mode is stripped
+        // from every child environment.
+        assert!(crate::env::is_internal_environment_name(
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV
+        ));
     }
 }

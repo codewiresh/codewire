@@ -139,18 +139,25 @@ fn entrypoint() -> anyhow::Result<()> {
             guest::run_runc_exec(&container_id, Path::new(&process_spec))
         }
         Some("workspace-init") => {
-            let systemd = match arguments.next().as_deref() {
-                None => false,
+            let mode = match arguments.next().as_deref() {
+                None => guest::WorkspaceInitMode::Image,
                 Some(arg) if arg == "--systemd" => {
                     ensure!(
                         arguments.next().is_none(),
-                        "workspace-init accepts at most --systemd"
+                        "workspace-init accepts at most one mode flag"
                     );
-                    true
+                    guest::WorkspaceInitMode::Systemd
                 }
-                Some(_) => bail!("workspace-init accepts only optional --systemd"),
+                Some(arg) if arg == "--cgroup2" => {
+                    ensure!(
+                        arguments.next().is_none(),
+                        "workspace-init accepts at most one mode flag"
+                    );
+                    guest::WorkspaceInitMode::Cgroup2
+                }
+                Some(_) => bail!("workspace-init accepts only optional --systemd or --cgroup2"),
             };
-            guest::run_workspace_init(systemd)
+            guest::run_workspace_init(mode)
         }
         Some("credential-forwarder") => {
             ensure!(

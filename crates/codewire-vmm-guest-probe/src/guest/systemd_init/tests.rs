@@ -304,3 +304,23 @@ fn hosted_auto_workspace_init_detects_systemd_workspace_or_oci_label_and_keeps_p
         HostedWorkspaceInit::Systemd
     );
 }
+
+#[test]
+fn delegated_cgroup2_enables_for_non_confidential_standard_vm_and_refuses_confidential_and_non_root()
+ {
+    // Non-confidential hosted standard VM with allow_root gets delegated
+    // writable cgroup v2 in both systemd and image modes.
+    assert!(delegated_cgroup2_active(true, false, true, true));
+    assert!(delegated_cgroup2_active(true, false, true, false));
+
+    // Confidential SEV-SNP stays unchanged: delegated cgroup v2 only when
+    // systemd itself requires it, never widened for image mode.
+    assert!(delegated_cgroup2_active(true, true, true, true));
+    assert!(!delegated_cgroup2_active(true, true, true, false));
+
+    // Non-root containers and local non-systemd VMs stay unchanged.
+    assert!(!delegated_cgroup2_active(true, false, false, false));
+    assert!(!delegated_cgroup2_active(false, false, true, false));
+    assert!(!delegated_cgroup2_active(false, false, false, false));
+    assert!(delegated_cgroup2_active(false, false, false, true));
+}

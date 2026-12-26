@@ -309,14 +309,14 @@ fn handle_connection(stream: UnixStream, expected_uid: u32, expected_token: &str
     }
 }
 
-fn write_root_process_spec(request: &RootExecRequest) -> Result<std::path::PathBuf> {
+fn build_root_process_spec(request: &RootExecRequest) -> RootRuncProcessSpec {
     let mut args = vec![CONTAINER_INIT_PATH.to_owned(), "workspace-exec".to_owned()];
     args.extend(request.command.iter().cloned());
     let caps: Vec<String> = WORKLOAD_ROOT_CAPABILITIES
         .iter()
         .map(|cap| (*cap).to_owned())
         .collect();
-    let spec = RootRuncProcessSpec {
+    RootRuncProcessSpec {
         terminal: false,
         user: RootProcessUser { uid: 0, gid: 0 },
         args,
@@ -330,7 +330,11 @@ fn write_root_process_spec(request: &RootExecRequest) -> Result<std::path::PathB
             ambient: Vec::new(),
         },
         no_new_privileges: false,
-    };
+    }
+}
+
+fn write_root_process_spec(request: &RootExecRequest) -> Result<std::path::PathBuf> {
+    let spec = build_root_process_spec(request);
     let bytes = serde_json::to_vec(&spec).context("serialize root-exec runc spec")?;
     anyhow::ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_PROCESS_SPEC_BYTES,
@@ -483,5 +487,50 @@ mod tests {
             RootExecReply::Error { message } if message.contains("invalid root-exec token")
         ));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn root_process_spec_grants_uid_zero_and_standard_os_caps_without_forbidden_caps() {
+        let req = RootExecRequest {
+            token: "a".repeat(64),
+            command: vec!["id".into()],
+            working_dir: "/workspace".into(),
+            env: vec!["HOME=/root".into(), "USER=root".into()],
+        };
+        let spec: serde_json::Value = serde_json::to_value(build_root_process_spec(&req)).unwrap();
+        assert_eq!(spec["user"]["uid"], 0);
+        assert_eq!(spec["user"]["gid"], 0);
+        assert_eq!(spec["noNewPrivileges"], false);
+        assert_eq!(spec["capabilities"]["inheritable"], serde_json::json!([]));
+        assert_eq!(spec["capabilities"]["ambient"], serde_json::json!([]));
+
+        for set in ["bounding", "effective", "permitted"] {
+            let caps = spec["capabilities"][set].as_array().unwrap();
+            for required in [
+                "CAP_SYS_ADMIN",
+                "CAP_NET_ADMIN",
+                "CAP_MKNOD",
+                "CAP_NET_BIND_SERVICE",
+            ] {
+                assert!(
+                    caps.contains(&serde_json::json!(required)),
+                    "root-exec spec must grant {required} in {set}"
+                );
+            }
+            for forbidden in [
+                "CAP_SYS_MODULE",
+                "CAP_SYS_RAWIO",
+                "CAP_SYS_BOOT",
+                "CAP_SYS_TIME",
+                "CAP_SYSLOG",
+                "CAP_PERFMON",
+                "CAP_BPF",
+            ] {
+                assert!(
+                    !caps.contains(&serde_json::json!(forbidden)),
+                    "root-exec spec must never grant {forbidden} in {set}"
+                );
+            }
+        }
     }
 }

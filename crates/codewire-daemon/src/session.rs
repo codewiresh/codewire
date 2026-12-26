@@ -90,7 +90,7 @@ async fn run_exec_session(
     };
     let command = command_or_default(start.command, &config);
     let working_dir = normalize_working_dir(&config, &start.working_dir);
-    let launch =
+    let mut launch =
         match crate::launch::prepare_for_user(&bridge, &config, user, &start.env, "", &display)
             .await
         {
@@ -102,10 +102,9 @@ async fn run_exec_session(
         };
 
     #[cfg(unix)]
-    if user == ExecUser::Root
-        && let ProcessExecution::NativeWithRootExec(relay) = &launch.config.process_execution
-    {
-        if launch.config.launch_projection.is_some() {
+    if let ProcessExecution::NativeWithRootExec(relay) = &launch.config.process_execution {
+        let has_projection = launch.config.launch_projection.is_some();
+        if user == ExecUser::Root && has_projection {
             send_exec_startup_failure(
                 &tx,
                 "root execution is not supported with projected application secrets".into(),
@@ -113,16 +112,21 @@ async fn run_exec_session(
             .await;
             return;
         }
-        run_hosted_root_exec_session(
-            relay,
-            &command,
-            &working_dir,
-            &launch.environment.entries,
-            stream,
-            tx,
-        )
-        .await;
-        return;
+        if relay.should_use_root_exec(user, has_projection) {
+            if user == ExecUser::Default {
+                crate::env::apply_root_user_env(&mut launch.environment);
+            }
+            run_hosted_root_exec_session(
+                relay,
+                &command,
+                &working_dir,
+                &launch.environment.entries,
+                stream,
+                tx,
+            )
+            .await;
+            return;
+        }
     }
 
     let mut prepared = match PreparedProcess::prepare_configured_for_user(

@@ -611,7 +611,7 @@ pub fn run_init() -> Result<()> {
     } else {
         hosted::api_relay::start_local(plan.identity.uid, plan.identity.gid)?;
     }
-    systemd_init::prepare_for_boot(hosted.is_some())?;
+    systemd_init::prepare_for_boot(hosted.is_some(), allow_root, hosted::confidential())?;
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
     let mut workspace = spawn_workspace_container(
         &plan,
@@ -1027,7 +1027,7 @@ fn finish_confidential_hosted_boot(
         None
     };
     hosted.prepare(&plan, allow_root)?;
-    systemd_init::prepare_for_boot(true)?;
+    systemd_init::prepare_for_boot(true, allow_root, true)?;
     zram::configure_default();
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
     let mut workspace = spawn_workspace_container(
@@ -1637,11 +1637,20 @@ fn validate_runc_process_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Container PID 1 initialization mode passed to `/init workspace-init`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceInitMode {
+    Image,
+    Cgroup2,
+    Systemd,
+}
+
 /// Stable trusted container PID 1 used beneath runc. It runs the generation-
 /// bound install step, starts the image process and startup script as the
 /// resolved image identity, reports readiness over its inherited private
 /// descriptor, and then remains as the durable exec/PTY namespace target.
-pub fn run_workspace_init(systemd: bool) -> Result<()> {
+pub fn run_workspace_init(mode: WorkspaceInitMode) -> Result<()> {
+    let systemd = mode == WorkspaceInitMode::Systemd;
     if unsafe { libc::getpid() } != 1 {
         return fail_workspace_init(
             "workspace-identity-failed",
@@ -1657,8 +1666,18 @@ pub fn run_workspace_init(systemd: bool) -> Result<()> {
         return fail_workspace_init("workspace-confinement-failed", error);
     }
     let deadline = Instant::now() + WORKSPACE_START_TIMEOUT;
-    if systemd && let Err(error) = systemd_init::prepare_container_for_systemd(deadline) {
-        return fail_workspace_init("workspace-confinement-failed", error);
+    match mode {
+        WorkspaceInitMode::Systemd => {
+            if let Err(error) = systemd_init::prepare_container_for_systemd(deadline) {
+                return fail_workspace_init("workspace-confinement-failed", error);
+            }
+        }
+        WorkspaceInitMode::Cgroup2 => {
+            if let Err(error) = systemd_init::prepare_container_cgroup2(deadline) {
+                return fail_workspace_init("workspace-confinement-failed", error);
+            }
+        }
+        WorkspaceInitMode::Image => {}
     }
     let (plan, mut workload) = match read_container_workspace_plan().and_then(hosted::with_workload)
     {
@@ -5040,7 +5059,12 @@ fn spawn_workspace_container(
     record_boot_stage("runc-running")?;
     drop(readiness_writer);
     let deadline = Instant::now() + WORKSPACE_START_TIMEOUT;
-    if systemd_init::active() {
+    if systemd_init::delegated_cgroup2_active(
+        hosted::active(),
+        hosted::confidential(),
+        allow_root,
+        systemd_init::active(),
+    ) {
         systemd_init::serve_cgroup2_join(
             &mut readiness,
             child.child(),

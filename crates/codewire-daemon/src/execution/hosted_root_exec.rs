@@ -23,12 +23,32 @@ pub const CONTROL_TERM: &[u8] = b"term\n";
 /// Control line requesting immediate process-group termination (`SIGKILL`).
 pub const CONTROL_KILL: &[u8] = b"kill\n";
 
-/// Configuration for routing opt-in `user="root"` commands to guest PID 1's
-/// root-exec relay.
+/// Configuration for routing `user="root"` (and, on non-confidential hosted
+/// `standard` microVMs where `default_root` is enabled, default `ExecSession`)
+/// commands to guest PID 1's root-exec relay.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HostedRootExec {
     pub socket_path: PathBuf,
     pub token: String,
+    /// When `true`, default `ExecSession` requests (`user=""`) without
+    /// projected application secrets execute through the bounded root-exec
+    /// relay (`uid=0`, `WORKLOAD_ROOT_CAPABILITIES`). Always `false` on
+    /// confidential SEV-SNP VMs and `allow_root = false` containers.
+    pub default_root: bool,
+}
+
+impl HostedRootExec {
+    /// Returns whether an `ExecSession` should route through the guest-init
+    /// root-exec relay. Explicit `user="root"` always requests the relay
+    /// (caller rejects `has_launch_projection`); default `user=""` routes to
+    /// the relay only when `default_root` is enabled and no launch projection
+    /// is active.
+    pub fn should_use_root_exec(&self, user: super::ExecUser, has_launch_projection: bool) -> bool {
+        match user {
+            super::ExecUser::Root => !has_launch_projection,
+            super::ExecUser::Default => self.default_root && !has_launch_projection,
+        }
+    }
 }
 
 impl fmt::Debug for HostedRootExec {
@@ -37,6 +57,7 @@ impl fmt::Debug for HostedRootExec {
             .debug_struct("HostedRootExec")
             .field("socket_path", &self.socket_path)
             .field("token", &"[REDACTED]")
+            .field("default_root", &self.default_root)
             .finish()
     }
 }

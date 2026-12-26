@@ -492,6 +492,13 @@ pub const HOSTED_ROOT_EXEC_SOCKET_PATH: &str = "/run/codewire-hosted/root-exec/e
 /// Environment variable naming the inherited descriptor carrying the per-boot
 /// root-exec authentication token for `cw __hosted-daemon`.
 pub const HOSTED_ROOT_EXEC_TOKEN_FD_ENV: &str = "CODEWIRE_HOSTED_ROOT_EXEC_TOKEN_FD";
+/// Environment variable set to `"1"` by guest PID 1 for `cw __hosted-daemon`
+/// on non-confidential hosted `standard` microVMs where KVM and empty-netns
+/// vsock egress form the hardware isolation boundary, enabling default root
+/// execution with bounded [`WORKLOAD_ROOT_CAPABILITIES`] via the root-exec
+/// relay. Never set on confidential SEV-SNP VMs or `allow_root = false`
+/// containers.
+pub const HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV: &str = "CODEWIRE_HOSTED_ROOT_EXEC_DEFAULT_ROOT";
 /// Inherited descriptor number carrying the per-boot root-exec token to
 /// `cw __hosted-daemon` (read and closed before runtime start).
 pub const HOSTED_ROOT_EXEC_TOKEN_FD: i32 = 10;

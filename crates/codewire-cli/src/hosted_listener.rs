@@ -21,6 +21,8 @@ use codewire_vmm_guest_probe::hosted_control::{
 static INHERITED: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
 static INHERITED_SSH: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
 static ROOT_EXEC_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+static ROOT_EXEC_DEFAULT_ROOT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Takes the inherited listeners and optional root-exec token, if the guest
 /// passed them. Call from `main` before any thread starts: it changes the
@@ -205,6 +207,7 @@ fn take_platform_dial_from_environment() -> anyhow::Result<()> {
 /// Takes the inherited listener and attaches any inherited hosted root-exec
 /// token to `config.process_execution`.
 pub fn take_and_configure(config: &mut codewire_daemon::Config) -> Option<std::net::TcpListener> {
+    let default_root = ROOT_EXEC_DEFAULT_ROOT.swap(false, std::sync::atomic::Ordering::AcqRel);
     if let Some(token) = take_root_exec_token() {
         config.process_execution = codewire_daemon::execution::ProcessExecution::NativeWithRootExec(
             Box::new(codewire_daemon::execution::HostedRootExec {
@@ -212,6 +215,7 @@ pub fn take_and_configure(config: &mut codewire_daemon::Config) -> Option<std::n
                     codewire_daemon_proto::HOSTED_ROOT_EXEC_SOCKET_PATH,
                 ),
                 token,
+                default_root,
             }),
         );
     }
@@ -225,9 +229,15 @@ pub fn take_root_exec_token() -> Option<String> {
 
 fn take_root_exec_token_from_environment() -> anyhow::Result<()> {
     use std::io::Read as _;
+    let default_root_env = codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV;
+    let requested_default_root = std::env::var_os(default_root_env).is_some_and(|v| v == "1");
+    // SAFETY: `main` calls this before starting any thread.
+    unsafe { std::env::remove_var(default_root_env) };
+
     let env_name = codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV;
     let expected_fd = codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD;
     let Some(value) = std::env::var_os(env_name) else {
+        ROOT_EXEC_DEFAULT_ROOT.store(false, std::sync::atomic::Ordering::Release);
         return Ok(());
     };
     // SAFETY: `main` calls this before starting any thread.
@@ -259,6 +269,7 @@ fn take_root_exec_token_from_environment() -> anyhow::Result<()> {
         token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "inherited root-exec token is malformed"
     );
+    ROOT_EXEC_DEFAULT_ROOT.store(requested_default_root, std::sync::atomic::Ordering::Release);
     *ROOT_EXEC_TOKEN
         .lock()
         .map_err(|_| anyhow::anyhow!("the root-exec token lock is poisoned"))? = Some(token);

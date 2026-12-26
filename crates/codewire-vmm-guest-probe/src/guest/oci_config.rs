@@ -140,12 +140,16 @@ fn apply_hosted_or_local_options(
     configuration: &mut serde_json::Value,
     hosted_active: bool,
     allow_root: bool,
+    confidential: bool,
 ) -> Result<()> {
     if hosted_active {
         configuration["mounts"]
             .as_array_mut()
             .context("workspace mounts")?
-            .extend(super::hosted::container_mounts(allow_root));
+            .extend(super::hosted::container_mounts_for(
+                allow_root,
+                confidential,
+            ));
         // Omit the BPF filter on root/systemd containers so `Seccomp: 0`
         // allows CRIU's `PTRACE_O_SUSPEND_SECCOMP` (`docs/dev/SYSTEMD-WORKSPACE.md`).
         if !allow_root {
@@ -188,6 +192,7 @@ pub(super) fn workspace_oci_config_with_cw(
         super::hosted::active(),
         super::systemd_init::active(),
         nested_kvm_active(),
+        super::hosted::confidential(),
     )
 }
 
@@ -206,9 +211,11 @@ fn workspace_oci_config_with_options(
         hosted_active,
         systemd_workspace,
         false,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_oci_config_with_all_options(
     plan: &WorkspacePlan,
     cw_asset: bool,
@@ -216,14 +223,21 @@ fn workspace_oci_config_with_all_options(
     hosted_active: bool,
     systemd_workspace: bool,
     nested_kvm: bool,
+    confidential: bool,
 ) -> Result<Vec<u8>> {
     let allow_root = workload_may_become_root || systemd_workspace;
+    let delegated_cgroup2 = super::systemd_init::delegated_cgroup2_active(
+        hosted_active,
+        confidential,
+        allow_root,
+        systemd_workspace,
+    );
     let bounding: Vec<&str> = if allow_root {
         codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES.to_vec()
     } else {
         vec!["CAP_SETGID", "CAP_SETUID"]
     };
-    let (effective, permitted): (Vec<&str>, Vec<&str>) = if systemd_workspace {
+    let (effective, permitted): (Vec<&str>, Vec<&str>) = if delegated_cgroup2 {
         (bounding.clone(), bounding.clone())
     } else {
         (
@@ -233,6 +247,8 @@ fn workspace_oci_config_with_all_options(
     };
     let args: Vec<&str> = if systemd_workspace {
         vec![CONTAINER_INIT_PATH, "workspace-init", "--systemd"]
+    } else if delegated_cgroup2 {
+        vec![CONTAINER_INIT_PATH, "workspace-init", "--cgroup2"]
     } else {
         vec![CONTAINER_INIT_PATH, "workspace-init"]
     };
@@ -249,7 +265,7 @@ fn workspace_oci_config_with_all_options(
     if let Some(fd_map) = super::hosted_ingress::planned_hosted_fd_map(
         hosted_active,
         allow_root,
-        super::hosted::confidential(),
+        confidential,
         super::hosted::broker(),
     ) {
         env.push(format!(
@@ -386,7 +402,7 @@ fn workspace_oci_config_with_all_options(
                 }),
             ]);
     }
-    apply_hosted_or_local_options(&mut configuration, hosted_active, allow_root)?;
+    apply_hosted_or_local_options(&mut configuration, hosted_active, allow_root, confidential)?;
     if systemd_workspace {
         // Pre-mount `/run/lock` as its own bounded tmpfs mountpoint for
         // systemd's API filesystem setup (`docs/dev/SYSTEMD-WORKSPACE.md`).
@@ -1015,8 +1031,10 @@ mod tests {
         let plan = super::super::tests::test_workspace_plan();
         for (hosted, systemd) in [(false, false), (true, false), (true, true)] {
             let disabled: serde_json::Value = serde_json::from_slice(
-                &workspace_oci_config_with_all_options(&plan, true, true, hosted, systemd, false)
-                    .unwrap(),
+                &workspace_oci_config_with_all_options(
+                    &plan, true, true, hosted, systemd, false, false,
+                )
+                .unwrap(),
             )
             .unwrap();
             let disabled_devices = disabled["linux"]["devices"].as_array().unwrap();
@@ -1035,8 +1053,10 @@ mod tests {
             );
 
             let enabled: serde_json::Value = serde_json::from_slice(
-                &workspace_oci_config_with_all_options(&plan, true, true, hosted, systemd, true)
-                    .unwrap(),
+                &workspace_oci_config_with_all_options(
+                    &plan, true, true, hosted, systemd, true, false,
+                )
+                .unwrap(),
             )
             .unwrap();
             let enabled_devices = enabled["linux"]["devices"].as_array().unwrap();
@@ -1087,5 +1107,157 @@ mod tests {
         assert!(!crate::hosted_control::nested_kvm_from_command_line(
             "console=ttyS0 codewire.confidential=1 codewire.nested_kvm=1"
         ));
+    }
+
+    #[test]
+    fn non_confidential_standard_vm_enables_os_caps_while_confidential_stays_restricted() {
+        let plan = super::super::tests::test_workspace_plan();
+        let fd_map_prefix = format!("{}=", crate::guest::hosted_ingress::CONTAINER_FD_MAP_ENV);
+
+        // Non-confidential standard hosted VM with allow_root=true (both
+        // systemd and non-systemd image mode): enables root-exec relay,
+        // delegated writable cgroup v2, safe mknod device rules, and
+        // CAP_SYS_ADMIN / CAP_NET_ADMIN / CAP_MKNOD / CAP_NET_BIND_SERVICE
+        // while keeping KVM/namespace/device/forbidden-cap boundaries intact.
+        for systemd in [true, false] {
+            let config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_all_options(
+                    &plan, true, true, true, systemd, false, false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(config["process"]["noNewPrivileges"], false);
+            assert!(config["linux"].get("seccomp").is_none());
+
+            let expected_args = if systemd {
+                serde_json::json!([CONTAINER_INIT_PATH, "workspace-init", "--systemd"])
+            } else {
+                serde_json::json!([CONTAINER_INIT_PATH, "workspace-init", "--cgroup2"])
+            };
+            assert_eq!(config["process"]["args"], expected_args);
+
+            for set in ["bounding", "effective", "permitted"] {
+                let caps = config["process"]["capabilities"][set].as_array().unwrap();
+                for required in [
+                    "CAP_SYS_ADMIN",
+                    "CAP_NET_ADMIN",
+                    "CAP_MKNOD",
+                    "CAP_NET_BIND_SERVICE",
+                ] {
+                    assert!(
+                        caps.contains(&serde_json::json!(required)),
+                        "non-confidential standard VM must include {required} in {set} (systemd={systemd})"
+                    );
+                }
+                for forbidden in [
+                    "CAP_SYS_MODULE",
+                    "CAP_SYS_RAWIO",
+                    "CAP_SYS_BOOT",
+                    "CAP_SYS_TIME",
+                    "CAP_SYSLOG",
+                    "CAP_PERFMON",
+                    "CAP_BPF",
+                ] {
+                    assert!(
+                        !caps.contains(&serde_json::json!(forbidden)),
+                        "forbidden {forbidden} must never appear in {set}"
+                    );
+                }
+            }
+
+            let mounts = config["mounts"].as_array().unwrap();
+            let root_exec_mount = mounts
+                .iter()
+                .find(|m| m["destination"] == codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH)
+                .expect("non-confidential standard VM must mount root-exec relay");
+            assert_eq!(
+                root_exec_mount["options"],
+                serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
+            );
+
+            let fd_map = config["process"]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .find_map(|entry| entry.strip_prefix(&fd_map_prefix))
+                .expect("hosted config must include fd map");
+            assert!(
+                fd_map.contains("root_exec=6"),
+                "non-confidential standard VM must pass root_exec token fd: {fd_map}"
+            );
+
+            // Safe mknod rules (`access: "rwm"`) exist for virtual char and loop
+            // devices while default-deny stays first.
+            let rules = config["linux"]["resources"]["devices"].as_array().unwrap();
+            assert_eq!(
+                rules[0],
+                serde_json::json!({ "allow": false, "access": "rwm" })
+            );
+            assert!(rules.contains(&serde_json::json!({
+                "allow": true, "type": "c", "major": 1, "minor": 3, "access": "rwm"
+            })));
+            assert!(rules.contains(&serde_json::json!({
+                "allow": true, "type": "c", "major": 10, "minor": 229, "access": "rwm"
+            })));
+
+            // Network namespace remains pinned to the guest's empty-netns
+            // workspace namespace (never host netns).
+            let net_ns = config["linux"]["namespaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ns| ns["type"] == "network")
+                .unwrap();
+            assert_eq!(net_ns["path"], NETWORK_NAMESPACE_PATH);
+        }
+
+        // Confidential SEV-SNP: strictly fail-closed — no root-exec relay mount,
+        // no root_exec fd, no non-systemd delegated cgroup2 elevation.
+        for systemd in [true, false] {
+            let confidential_cfg: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_all_options(
+                    &plan, true, true, true, systemd, false, true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mounts = confidential_cfg["mounts"].as_array().unwrap();
+            assert!(
+                mounts.iter().all(|m| {
+                    m["destination"] != codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+                }),
+                "confidential SEV-SNP must never mount root-exec relay (systemd={systemd})"
+            );
+            assert!(
+                mounts.iter().any(|m| {
+                    m["destination"]
+                        == codewire_daemon_proto::CONFIDENTIAL_ATTESTATION_EVIDENCE_MOUNT_PATH
+                }),
+                "confidential SEV-SNP must keep attestation evidence mount"
+            );
+            let fd_map = confidential_cfg["process"]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .find_map(|entry| entry.strip_prefix(&fd_map_prefix))
+                .expect("confidential hosted config must include fd map");
+            assert!(
+                !fd_map.contains("root_exec="),
+                "confidential SEV-SNP must never advertise root_exec fd: {fd_map}"
+            );
+            if !systemd {
+                assert_eq!(
+                    confidential_cfg["process"]["args"],
+                    serde_json::json!([CONTAINER_INIT_PATH, "workspace-init"])
+                );
+                assert_eq!(
+                    confidential_cfg["process"]["capabilities"]["effective"],
+                    serde_json::json!(["CAP_SETGID", "CAP_SETUID"])
+                );
+            }
+        }
     }
 }

@@ -217,16 +217,33 @@ fn finalize_local_setup_plan(
     Ok((mode, plan))
 }
 
-/// Guest-init side: when systemd is active for this boot, publish the private
-/// local marker (for `run_daemon`) and mount the delegated cgroup v2 subtree.
-pub(super) fn prepare_for_boot(hosted: bool) -> Result<()> {
-    if !active() {
-        return Ok(());
-    }
-    if !hosted {
+/// Whether this boot mounts a private delegated cgroup v2 subtree at
+/// `/sys/fs/cgroup` inside the workspace container: always true for systemd
+/// workspaces, and also true for non-confidential hosted `standard` microVMs
+/// with `allow_root` so workloads can manage nested cgroup v2 subtrees inside
+/// the KVM boundary. Confidential SEV-SNP and non-root containers keep their
+/// existing posture unchanged.
+pub(super) fn delegated_cgroup2_active(
+    hosted_active: bool,
+    confidential: bool,
+    allow_root: bool,
+    systemd_active: bool,
+) -> bool {
+    systemd_active || (hosted_active && !confidential && allow_root)
+}
+
+/// Guest-init side: when systemd or delegated cgroup v2 is active for this
+/// boot, publish the private local marker (for `run_daemon`) and mount the
+/// delegated cgroup v2 subtree.
+pub(super) fn prepare_for_boot(hosted: bool, allow_root: bool, confidential: bool) -> Result<()> {
+    let systemd = active();
+    if systemd && !hosted {
         write_local_marker_at(Path::new(LOCAL_SYSTEMD_MARKER_PATH))?;
     }
-    prepare_cgroup2()
+    if delegated_cgroup2_active(hosted, confidential, allow_root, systemd) {
+        prepare_cgroup2()?;
+    }
+    Ok(())
 }
 
 fn write_local_marker_at(path: &Path) -> Result<()> {
@@ -432,10 +449,9 @@ fn wait_for_container_init_pid(
 }
 
 /// Container-PID-1 side: ask guest init to move us into the delegated cgroup
-/// v2 subtree, unshare the cgroup namespace, mount `/sys/fs/cgroup`, create
-/// the daemon scope, enforce the workspace capability bounds, and mask
-/// conflicting systemd units.
-pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
+/// v2 subtree, unshare the cgroup namespace, mount `/sys/fs/cgroup`, and
+/// enforce the workspace capability bounds.
+pub(super) fn prepare_container_cgroup2(deadline: Instant) -> Result<()> {
     request_cgroup2_join(deadline)?;
     // SAFETY: `unshare(CLONE_NEWCGROUP)` requires no pointers and isolates our
     // cgroup namespace root to the delegated `workspace` subtree.
@@ -451,8 +467,15 @@ pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
     )
     .context("mount delegated cgroup v2 at /sys/fs/cgroup")?;
     verify_cgroup2_filesystem(CONTAINER_CGROUP_PATH)?;
+    enforce_workspace_capabilities()
+}
+
+/// Container-PID-1 side: set up the delegated cgroup v2 subtree, create the
+/// daemon scope, enforce workspace capability bounds, and mask conflicting
+/// systemd units.
+pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
+    prepare_container_cgroup2(deadline)?;
     create_dir(Path::new(CONTAINER_DAEMON_SCOPE_PATH), 0o755)?;
-    enforce_workspace_capabilities()?;
     prepare_runtime_directories_and_masks(
         Path::new(CONTAINER_RUN_LOCK_DIR),
         Path::new(RUNTIME_SYSTEMD_UNITS_DIR),

@@ -1153,7 +1153,15 @@ impl HostedState {
 
 /// The hosted files' mounts in the workspace container, at the paths a Kata
 /// Pod mounts them. The daemon's state directory is its only writable one.
+#[cfg(test)]
 pub(super) fn container_mounts(allow_root: bool) -> Vec<serde_json::Value> {
+    container_mounts_for(allow_root, confidential())
+}
+
+pub(super) fn container_mounts_for(
+    allow_root: bool,
+    is_confidential: bool,
+) -> Vec<serde_json::Value> {
     let token_directory = Path::new(codewire_access::CODEX_PLATFORM_TOKEN_FILE)
         .parent()
         .and_then(Path::to_str)
@@ -1210,10 +1218,10 @@ pub(super) fn container_mounts(allow_root: bool) -> Vec<serde_json::Value> {
     ]
     .into_iter()
     .filter(|(source, ..)| *source != HOSTED_EGRESS_TOKEN_PATH || broker())
-    .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || confidential())
+    .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || is_confidential)
     .filter(|(source, ..)| {
         *source != root_exec_relay::HOSTED_ROOT_EXEC_DIR
-            || should_enable_root_exec_relay(allow_root, confidential())
+            || should_enable_root_exec_relay(allow_root, is_confidential)
     })
     .map(|(source, destination, access)| {
         serde_json::json!({
@@ -1275,10 +1283,19 @@ pub(super) fn with_workload(plan: WorkspacePlan) -> Result<(WorkspacePlan, Works
             "{} is reserved for the hosted daemon's root-exec token",
             codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV,
         );
+        anyhow::ensure!(
+            !names_default_root_variable(&plan.environment),
+            "{} is reserved for the hosted daemon's root-exec mode",
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV,
+        );
         workload.environment.push(format!(
             "{}={}",
             codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV,
             codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD,
+        ));
+        workload.environment.push(format!(
+            "{}=1",
+            codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV,
         ));
     }
     if super::hosted_ingress::container_ssh_listener_fd().is_some() {
@@ -1344,6 +1361,14 @@ fn names_root_exec_token_variable(environment: &[String]) -> bool {
         entry
             .split_once('=')
             .is_some_and(|(name, _)| name == codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV)
+    })
+}
+
+fn names_default_root_variable(environment: &[String]) -> bool {
+    environment.iter().any(|entry| {
+        entry.split_once('=').is_some_and(|(name, _)| {
+            name == codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV
+        })
     })
 }
 
