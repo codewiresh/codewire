@@ -406,4 +406,57 @@ async fn confidential_rendering_fails_closed_without_config_and_matches_b2c_life
             .await
             .is_err()
     );
+
+    // Stop/start locality + fresh RVPS authorization check (#8399 Phase 3b):
+    // 1. scale_down stops the VM on the owning SEV-SNP node.
+    let claim_ref = ClaimRef {
+        placement: placement.clone(),
+        environment_id: ENV_ID.into(),
+        organization_id: ORG_ID.into(),
+        operation_generation: 1,
+        name: created.claim.name.clone(),
+        uid: created.claim.uid.clone(),
+    };
+    driver.scale_down(&claim_ref).await.expect("scale_down");
+    let suspended = driver
+        .wait_scaled_down(&claim_ref, &created.claim.name, &[], Duration::from_secs(5))
+        .await
+        .expect("wait_scaled_down");
+
+    // 2. Restarting without a freshly RVPS-authorized refresh_bootstrap fails closed
+    //    (clear any previously staged entry from publish_measured_runtime first).
+    driver
+        .prepared_confidential
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&claim_ref.name);
+    let err = driver
+        .scale_up(&claim_ref, &suspended, "support-image")
+        .await
+        .expect_err("confidential restart without fresh RVPS refresh_bootstrap must fail closed");
+    assert!(
+        err.to_string().contains("refresh_bootstrap"),
+        "unexpected error: {err}"
+    );
+
+    // 3. After refresh_bootstrap with valid RVPS digest, scale_up restarts strictly
+    //    on the owning SEV-SNP node (never creating a blank disk on the sibling node).
+    driver
+        .refresh_bootstrap(&claim_ref, &intent, &suspended, Some(&authorized))
+        .await
+        .expect("refresh_bootstrap with fresh RVPS digest");
+    driver
+        .scale_up(&claim_ref, &suspended, "support-image")
+        .await
+        .expect("scale_up on owning SEV-SNP node");
+    driver
+        .wait_ready(&placement, ENV_ID, Duration::from_secs(5))
+        .await
+        .expect("wait_ready after confidential restart");
+    assert!(
+        mgr_std.list_vms().is_empty(),
+        "sibling node must still have zero confidential VMs after stop/start"
+    );
+    assert_eq!(mgr_snp.list_vms().len(), 1);
+    assert!(mgr_snp.list_vms()[0].confidential);
 }

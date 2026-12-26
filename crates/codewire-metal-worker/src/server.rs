@@ -37,7 +37,7 @@ use crate::types::{
     CreateVmRequest, GrowDiskRequest, GrowDiskResponse, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
     HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity, ReplaceVmRequest,
     ReplaceVmResponse, ResizeVmRequest, SetDesiredSizeRequest, SetRestoreGenerationRequest,
-    SnapshotVmRequest, SnapshotVmResponse, VmRecord,
+    SnapshotVmRequest, SnapshotVmResponse, StartVmRequest, VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
@@ -416,12 +416,27 @@ async fn start_vm(
     headers: HeaderMap,
     Path(vm_id): Path<String>,
     Query(query): Query<AsyncActionQuery>,
+    body: axum::body::Bytes,
 ) -> Result<Json<VmRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    if query.async_mode {
-        Ok(Json(state.manager.start_vm_async(&vm_id)?))
+    let req: StartVmRequest = if body.is_empty() {
+        StartVmRequest::default()
     } else {
-        Ok(Json(state.manager.start_vm(&vm_id).await?))
+        serde_json::from_slice(&body)
+            .map_err(|err| WorkerError::InvalidRequest(format!("invalid start_vm JSON: {err}")))?
+    };
+    if query.async_mode {
+        Ok(Json(state.manager.start_vm_async_with_confidential(
+            &vm_id,
+            req.confidential,
+        )?))
+    } else {
+        Ok(Json(
+            state
+                .manager
+                .start_vm_with_confidential(&vm_id, req.confidential)
+                .await?,
+        ))
     }
 }
 

@@ -237,9 +237,10 @@ async fn sev_snp_node_stages_init_data_enforces_lifecycle_and_tunnel_gates() {
     let vmm = Arc::new(InProcessVmmBackend::new());
     vmm.set_sev_snp_capable(true);
 
+    let cfg = test_config(tmp.path());
     let manager = Arc::new(
         MetalVmManager::new(
-            test_config(tmp.path()),
+            cfg.clone(),
             Arc::new(InMemoryCgroupManager::default()),
             Arc::new(InMemoryNetnsManager::default()),
             vmm,
@@ -375,25 +376,40 @@ async fn sev_snp_node_stages_init_data_enforces_lifecycle_and_tunnel_gates() {
             .is_err()
     );
 
-    // Direct host SSH vsock tunnel is refused on confidential VMs.
+    // Direct host SSH vsock tunnel is refused on confidential VMs across BOTH
+    // HTTP/1.1 Upgrade (/connect/ssh) and HTTP/2 multiplexed (/tunnel/ssh),
+    // as well as any non-control tunnel target.
     let app = build_router(ServerState {
         manager: Arc::clone(&manager),
         auth_token: Arc::new("test-token".into()),
     });
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/vms/sandbox-conf-ok/connect/ssh")
-                .header(header::AUTHORIZATION, "Bearer test-token")
-                .header(header::UPGRADE, METAL_TUNNEL_PROTOCOL)
-                .body(Body::empty())
-                .expect("test fixture"),
-        )
-        .await
-        .expect("test fixture");
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for (method, uri, with_upgrade) in [
+        ("GET", "/v1/vms/sandbox-conf-ok/connect/ssh", true),
+        ("GET", "/v1/vms/sandbox-conf-ok/connect/other", true),
+        ("POST", "/v1/vms/sandbox-conf-ok/tunnel/ssh", false),
+        ("POST", "/v1/vms/sandbox-conf-ok/tunnel/other", false),
+    ] {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer test-token");
+        if with_upgrade {
+            builder = builder.header(header::UPGRADE, METAL_TUNNEL_PROTOCOL);
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).expect("test fixture"))
+            .await
+            .expect("test fixture");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} must fail closed for confidential VMs"
+        );
+    }
 
-    // stop_vm -> start_vm succeeds and preserves confidential mode.
+    // stop_vm -> POST /v1/vms/{vm_id}/start with fresh RVPS-authorized
+    // ConfidentialLaunchSpec re-stages CWINITD1 with the new host_data_hex.
     let stopped = manager
         .stop_vm("sandbox-conf-ok")
         .await
@@ -401,12 +417,66 @@ async fn sev_snp_node_stages_init_data_enforces_lifecycle_and_tunnel_gates() {
     assert_eq!(stopped.phase, VmPhase::Stopped);
     assert!(stopped.confidential);
 
-    let restarted = manager
-        .start_vm("sandbox-conf-ok")
+    let fresh_toml =
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\nboot = \"restart-2\"\n".to_string();
+    let fresh_spec = ConfidentialLaunchSpec::from_init_data(fresh_toml.clone(), None)
+        .expect("fresh confidential spec");
+    let start_req = codewire_metal_worker::types::StartVmRequest {
+        confidential: Some(fresh_spec.clone()),
+    };
+    let start_dbg = format!("{start_req:?}");
+    assert!(!start_dbg.contains("restart-2"));
+    assert!(!start_dbg.contains(&fresh_spec.host_data_hex));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/vms/sandbox-conf-ok/start")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&start_req).expect("serialize StartVmRequest"),
+                ))
+                .expect("test fixture"),
+        )
         .await
         .expect("test fixture");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let restarted: codewire_metal_worker::types::VmRecord = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read body"),
+    )
+    .expect("decode VmRecord");
     assert_eq!(restarted.phase, VmPhase::Running);
     assert!(restarted.confidential);
+
+    let restaged_bytes = std::fs::read(
+        cfg.state_root
+            .join("vms")
+            .join("sandbox-conf-ok")
+            .join(INIT_DATA_DISK_FILENAME),
+    )
+    .expect("read restaged init_data.raw");
+    let restaged_len =
+        u32::from_le_bytes(restaged_bytes[8..12].try_into().expect("u32 len")) as usize;
+    assert_eq!(
+        &restaged_bytes[12..12 + restaged_len],
+        fresh_toml.as_bytes(),
+        "POST /start with fresh ConfidentialLaunchSpec must re-stage CWINITD1"
+    );
+
+    // destroy_vm leaves zero staged init_data or confidential workspace residue on host.
+    manager
+        .destroy_vm("sandbox-conf-ok")
+        .await
+        .expect("destroy confidential VM");
+    assert!(
+        !cfg.state_root.join("vms").join("sandbox-conf-ok").exists(),
+        "destroy_vm must remove per-VM state directory and staged init_data with zero residue"
+    );
 }
 
 #[test]

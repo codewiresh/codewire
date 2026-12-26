@@ -193,6 +193,18 @@ pub struct CreateVmRequest {
     pub confidential: Option<ConfidentialLaunchSpec>,
 }
 
+/// Optional JSON request body for `POST /v1/vms/{vm_id}/start` (#8399).
+///
+/// Empty bodies remain valid for non-confidential restarts. Confidential
+/// SEV-SNP restarts supply a freshly RVPS-authorized [`ConfidentialLaunchSpec`]
+/// so the worker re-stages `CWINITD1` (`init_data.raw`) with the new
+/// `host_data_hex` before booting the guest.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StartVmRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<ConfidentialLaunchSpec>,
+}
+
 impl std::fmt::Debug for CreateVmRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateVmRequest")

@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, SocketAddrV4};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -116,25 +116,71 @@ impl MetalHostedConfidentialVm {
     }
 }
 
+/// Verifies an existing `confidential-workspace.raw` file opened with
+/// `O_NOFOLLOW` is a regular file with exact mode `0600` owned by
+/// `expected_uid`. Fails closed on symlinks, non-regular files, mode drift,
+/// or UID mismatch.
+#[cfg(unix)]
+fn verify_existing_confidential_workspace_disk(
+    disk_path: &Path,
+    expected_uid: u32,
+) -> Result<Option<PathBuf>, PodRuntimeError> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(disk_path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(PodRuntimeError::Confidential(
+                    ConfidentialRuntimeError::PolicyViolation(
+                        "confidential workspace disk path must be a regular file",
+                    ),
+                ));
+            }
+            if (meta.permissions().mode() & 0o777) != 0o600 {
+                return Err(PodRuntimeError::Confidential(
+                    ConfidentialRuntimeError::PolicyViolation(
+                        "confidential workspace disk must have mode 0600",
+                    ),
+                ));
+            }
+            if meta.uid() != expected_uid {
+                return Err(PodRuntimeError::Confidential(
+                    ConfidentialRuntimeError::PolicyViolation(
+                        "confidential workspace disk must be owned by the VM UID",
+                    ),
+                ));
+            }
+            Ok(Some(disk_path.to_path_buf()))
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(PodRuntimeError::Confidential(
+            ConfidentialRuntimeError::PolicyViolation(
+                "confidential workspace disk path must not be a symlink",
+            ),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Ensures the per-VM ciphertext-only raw workspace disk exists at
 /// `<engine_root>/state/confidential-workspace.raw` (`0600`), preserving any
 /// existing file untouched so LUKS2 + dm-integrity ciphertext survives
-/// `stop_vm -> start_vm` restarts.
+/// `stop_vm -> start_vm` restarts. Pre-existing files are verified via
+/// `O_NOFOLLOW`, regular-file, `0600` mode, and VM-UID ownership checks.
 pub fn ensure_confidential_workspace_disk(
     engine_root: &Path,
     disk_gib: u32,
 ) -> Result<PathBuf, PodRuntimeError> {
     let state_dir = ensure_private_dir(&engine_root.join("state"))?;
     let disk_path = state_dir.join(CONFIDENTIAL_WORKSPACE_DISK_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&disk_path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(PodRuntimeError::Confidential(
-                ConfidentialRuntimeError::PolicyViolation(
-                    "confidential workspace disk path must be a regular file",
-                ),
-            ));
-        }
-        return Ok(disk_path);
+    // SAFETY: `geteuid` has no preconditions and cannot fail on Unix.
+    let expected_uid = unsafe { libc::geteuid() };
+    if let Some(existing) = verify_existing_confidential_workspace_disk(&disk_path, expected_uid)? {
+        return Ok(existing);
     }
 
     let bytes = u64::from(disk_gib.max(MIN_CONFIDENTIAL_DISK_GIB)) * 1024 * 1024 * 1024;
@@ -142,6 +188,7 @@ pub fn ensure_confidential_workspace_disk(
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&disk_path)?;
     file.set_len(bytes)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -435,7 +482,6 @@ pub async fn boot_metal_hosted_confidential_vm(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::os::unix::fs::MetadataExt as _;
 
     use super::*;
 
@@ -478,12 +524,22 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
         assert_eq!(disk_again, disk);
         assert_eq!(fs::metadata(&disk_again).expect("meta again").ino(), ino);
 
-        // Symlink at the workspace disk path must fail closed.
+        // Symlink at the workspace disk path must fail closed (O_NOFOLLOW / ELOOP).
         let sym_root = ensure_private_dir(&dir.path().join("sym")).expect("sym root");
         let state_dir = ensure_private_dir(&sym_root.join("state")).expect("state dir");
         std::os::unix::fs::symlink(&disk, state_dir.join(CONFIDENTIAL_WORKSPACE_DISK_FILENAME))
             .expect("symlink");
         assert!(ensure_confidential_workspace_disk(&sym_root, 2).is_err());
+
+        // Mode drift away from 0600 must fail closed.
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        assert!(ensure_confidential_workspace_disk(&engine_root, 2).is_err());
+        fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+        assert!(ensure_confidential_workspace_disk(&engine_root, 2).is_ok());
+
+        // Mismatched VM UID ownership must fail closed.
+        let wrong_uid = meta.uid().wrapping_add(1);
+        assert!(verify_existing_confidential_workspace_disk(&disk, wrong_uid).is_err());
     }
 
     #[test]

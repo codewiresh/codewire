@@ -18,7 +18,9 @@ use time::OffsetDateTime;
 
 use crate::admission::{VmAdmissionGate, VmAdmissionPolicy, VmAdmissionRequest};
 use crate::cgroup::{CgroupHandle, CgroupManager};
-use crate::confidential::{ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources};
+use crate::confidential::{
+    ConfidentialLaunchSpec, ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources,
+};
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
 use crate::memory_budget::{
@@ -1710,7 +1712,14 @@ impl MetalVmManager {
         }
     }
 
-    fn begin_start_vm(&self, vm_id: &str) -> Result<StartVmAcquisition, WorkerError> {
+    fn begin_start_vm(
+        &self,
+        vm_id: &str,
+        confidential_override: Option<ConfidentialLaunchSpec>,
+    ) -> Result<StartVmAcquisition, WorkerError> {
+        if let Some(conf) = &confidential_override {
+            conf.validate().map_err(WorkerError::InvalidRequest)?;
+        }
         let next_incarnation_uid = uuid::Uuid::new_v4().to_string();
         let (
             record,
@@ -1750,6 +1759,37 @@ impl MetalVmManager {
                 return Err(WorkerError::InvalidStateTransition {
                     from: vm.record.phase.as_str(),
                     action: "start",
+                });
+            }
+            if let Some(conf) = confidential_override {
+                if !vm.record.confidential {
+                    return Err(WorkerError::InvalidRequest(
+                        "cannot supply confidential launch spec when starting a non-confidential VM"
+                            .into(),
+                    ));
+                }
+                let igvm_path = conf
+                    .igvm_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .or_else(|| self.igvm_path.clone())
+                    .or_else(|| vm.confidential.as_ref().map(|c| c.igvm_path.clone()))
+                    .ok_or_else(|| {
+                        WorkerError::InvalidRequest(
+                            "confidential SEV-SNP start requires an admitted IGVM firmware path"
+                                .into(),
+                        )
+                    })?;
+                let init_data_disk_path = stage_init_data_disk(
+                    &vm.vm_state_dir,
+                    &conf,
+                    vm.uid_slot.uid,
+                    vm.uid_slot.gid,
+                )?;
+                vm.confidential = Some(ConfidentialVmmSpec {
+                    igvm_path,
+                    host_data_hex: conf.host_data_hex,
+                    init_data_disk_path,
                 });
             }
             self.apply_pending_desired_resources_locked(vm)?;
@@ -1970,7 +2010,18 @@ impl MetalVmManager {
     }
 
     pub async fn start_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        match self.begin_start_vm(vm_id)? {
+        self.start_vm_with_confidential(vm_id, None).await
+    }
+
+    /// Starts a stopped VM, optionally re-staging a freshly RVPS-authorized
+    /// [`ConfidentialLaunchSpec`] (`CWINITD1` `init_data.raw` + `host_data_hex`)
+    /// for confidential SEV-SNP VMs (#8399).
+    pub async fn start_vm_with_confidential(
+        &self,
+        vm_id: &str,
+        confidential_override: Option<ConfidentialLaunchSpec>,
+    ) -> Result<VmRecord, WorkerError> {
+        match self.begin_start_vm(vm_id, confidential_override)? {
             StartVmAcquisition::AlreadyRunning(record)
             | StartVmAcquisition::AlreadyStarting(record) => Ok(record),
             StartVmAcquisition::Acquired(job) => self.finish_start_vm(*job).await,
@@ -1983,7 +2034,16 @@ impl MetalVmManager {
     /// for `BindWorkspace` + `EgressService/Admit` while orchestration waits
     /// for `scale_up` to return before writing `workspace_bindings` (#8109).
     pub fn start_vm_async(self: &Arc<Self>, vm_id: &str) -> Result<VmRecord, WorkerError> {
-        match self.begin_start_vm(vm_id)? {
+        self.start_vm_async_with_confidential(vm_id, None)
+    }
+
+    /// Asynchronous variant of [`Self::start_vm_with_confidential`] (#8399).
+    pub fn start_vm_async_with_confidential(
+        self: &Arc<Self>,
+        vm_id: &str,
+        confidential_override: Option<ConfidentialLaunchSpec>,
+    ) -> Result<VmRecord, WorkerError> {
+        match self.begin_start_vm(vm_id, confidential_override)? {
             StartVmAcquisition::AlreadyRunning(record)
             | StartVmAcquisition::AlreadyStarting(record) => Ok(record),
             StartVmAcquisition::Acquired(job) => {

@@ -56,6 +56,35 @@ pub const INIT_DATA_DISK_FILENAME: &str = "init_data.raw";
 /// hosted-guest VM's private `engine_root`.
 pub const INIT_DATA_TOML_FILENAME: &str = "init_data.toml";
 
+/// Linux sysfs module parameter indicating whether KVM AMD SEV-SNP is enabled
+/// by the host kernel and BIOS.
+pub const KVM_AMD_SEV_SNP_PARAM_PATH: &str = "/sys/module/kvm_amd/parameters/sev_snp";
+
+/// Secret markers that must never appear in host-staged confidential
+/// `init_data.toml` payloads (DEKs, private keys, host-relayed inline bindings,
+/// or credential-proxy `cwp1_` placeholders).
+const FORBIDDEN_INIT_DATA_SECRET_MARKERS: &[&str] = &[
+    "cwp1_",
+    "PRIVATE KEY-----",
+    "inline_binding",
+    "workspace_luks_dek",
+    "codewire_luks_key",
+];
+
+/// Assert that a confidential `init_data.toml` payload contains zero host-side
+/// secret material (DEKs, private keys, inline binding tokens, or `cwp1_`
+/// credential-proxy placeholders).
+pub fn assert_init_data_contains_no_host_secrets(init_data_toml: &str) -> Result<(), String> {
+    for marker in FORBIDDEN_INIT_DATA_SECRET_MARKERS {
+        if init_data_toml.contains(marker) {
+            return Err(format!(
+                "confidential init_data_toml contains forbidden secret material ({marker})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Confidential AMD SEV-SNP launch parameters carried on `CreateVmRequest`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfidentialLaunchSpec {
@@ -123,6 +152,7 @@ impl ConfidentialLaunchSpec {
         if !bool::from(expected.as_bytes().ct_eq(self.host_data_hex.as_bytes())) {
             return Err("confidential host_data_hex does not match SHA-256(init_data_toml)".into());
         }
+        assert_init_data_contains_no_host_secrets(&self.init_data_toml)?;
         if let Some(igvm) = &self.igvm_path {
             validate_normal_absolute_path_str(igvm, "igvm_path")?;
         }
@@ -335,6 +365,10 @@ pub fn stage_raw_init_data_toml(
             "confidential init_data digest does not match host_data_hex".into(),
         ));
     }
+    let raw_str = std::str::from_utf8(raw_bytes).map_err(|_| {
+        WorkerError::InvalidRequest("confidential init_data payload must be valid UTF-8".into())
+    })?;
+    assert_init_data_contains_no_host_secrets(raw_str).map_err(WorkerError::InvalidRequest)?;
     let final_path = dir.join(INIT_DATA_TOML_FILENAME);
     let tmp_path = dir.join(format!(
         ".{INIT_DATA_TOML_FILENAME}.tmp.{}",
@@ -363,16 +397,53 @@ pub fn stage_raw_init_data_toml(
     Ok(final_path)
 }
 
-/// Probe whether both `/dev/kvm` and `/dev/sev` exist as accessible character
-/// devices on this host. Fails closed to `false` on any missing device,
-/// non-character file, or permission error.
+/// Probe whether `/dev/kvm` and `/dev/sev` exist as accessible character
+/// devices on this host and, when `/sys/module/kvm_amd/parameters/sev_snp` is
+/// readable, require `Y`/`1`. Fails closed to `false` on any missing device,
+/// non-character file, permission error, or disabled KVM SNP parameter.
 pub fn probe_host_sev_snp() -> bool {
-    probe_sev_snp_devices(Path::new("/dev/kvm"), Path::new("/dev/sev"))
+    probe_sev_snp_devices_with_param(
+        Path::new("/dev/kvm"),
+        Path::new("/dev/sev"),
+        Path::new(KVM_AMD_SEV_SNP_PARAM_PATH),
+    )
 }
 
 /// Probe custom device paths for KVM + AMD SEV-SNP availability.
 pub fn probe_sev_snp_devices(kvm_path: &Path, sev_path: &Path) -> bool {
     is_rw_char_device(kvm_path) && is_rw_char_device(sev_path)
+}
+
+/// Probe custom device paths plus an optional `kvm_amd` `sev_snp` sysfs
+/// parameter file for KVM + AMD SEV-SNP availability.
+pub fn probe_sev_snp_devices_with_param(
+    kvm_path: &Path,
+    sev_path: &Path,
+    kvm_amd_sev_snp_param_path: &Path,
+) -> bool {
+    probe_sev_snp_devices(kvm_path, sev_path)
+        && is_kvm_amd_sev_snp_param_enabled(kvm_amd_sev_snp_param_path)
+}
+
+/// Check `/sys/module/kvm_amd/parameters/sev_snp` (or a custom test path).
+///
+/// Where readable, requires `Y`/`y`/`1`; any other value (`N`, `0`, empty)
+/// fails closed to `false`. When the sysfs parameter file is absent or
+/// unreadable in a confined container that mounts only `/dev/kvm` + `/dev/sev`,
+/// returns `true` so device-gated hosts remain functional.
+pub fn is_kvm_amd_sev_snp_param_enabled(param_path: &Path) -> bool {
+    match fs::read_to_string(param_path) {
+        Ok(raw) => matches!(raw.trim(), "Y" | "y" | "1"),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn is_rw_char_device(path: &Path) -> bool {
@@ -481,5 +552,62 @@ mod tests {
         fs::write(&fake_sev, b"").unwrap();
         // Regular files are not character devices, so probe must fail closed.
         assert!(!probe_sev_snp_devices(&fake_kvm, &fake_sev));
+    }
+
+    #[test]
+    fn kvm_amd_sev_snp_param_requires_y_or_1_when_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let param = dir.path().join("sev_snp");
+
+        // Missing sysfs file (e.g., confined container without /sys/module)
+        // does not falsely block char-device-verified nodes.
+        assert!(is_kvm_amd_sev_snp_param_enabled(&param));
+
+        for enabled in ["Y\n", "y", "1\n", " 1 "] {
+            fs::write(&param, enabled).unwrap();
+            assert!(
+                is_kvm_amd_sev_snp_param_enabled(&param),
+                "expected {enabled:?} to be treated as enabled"
+            );
+        }
+
+        for disabled in ["N\n", "n", "0\n", "", "yes"] {
+            fs::write(&param, disabled).unwrap();
+            assert!(
+                !is_kvm_amd_sev_snp_param_enabled(&param),
+                "expected {disabled:?} to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn init_data_rejects_host_secret_markers_and_allows_public_certs() {
+        let valid_toml = "\
+version = \"0.1.0\"
+algorithm = \"sha256\"
+[data]
+codewire_kbs_url = \"https://10.44.0.45:8080\"
+codewire_kbs_ca_pem = \"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"
+codewire_workspace_storage_key_id = \"3d6bb495-efac-419f-bf3a-91696e7c7ca4\"
+";
+        assert!(ConfidentialLaunchSpec::from_init_data(valid_toml.into(), None).is_ok());
+
+        let bad_pem = format!(
+            "version = \"0.1.0\"\n[data]\nkey = \"{}PRIVATE KEY-----\\nABC\"\n",
+            "-----BEGIN "
+        );
+        for bad in [
+            "version = \"0.1.0\"\n[data]\ntoken = \"cwp1_secret_placeholder\"\n",
+            bad_pem.as_str(),
+            "version = \"0.1.0\"\n[data]\ninline_binding = \"forbidden\"\n",
+            "version = \"0.1.0\"\n[data]\nworkspace_luks_dek = \"deadbeef\"\n",
+        ] {
+            let err = ConfidentialLaunchSpec::from_init_data(bad.into(), None)
+                .expect_err("forbidden secret marker in init_data must fail closed");
+            assert!(
+                err.contains("forbidden secret material"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

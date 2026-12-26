@@ -98,6 +98,57 @@ impl MetalDriver {
         Ok(rec)
     }
 
+    /// Restart a stopped VM strictly on the node holding its persistent
+    /// workspace volume (`CWCONFWS` for confidential VMs), failing closed if
+    /// the owning node is unavailable rather than creating a blank disk on
+    /// another node. For confidential SEV-SNP VMs, requires a freshly
+    /// RVPS-authorized [`ConfidentialLaunchSpec`] staged via
+    /// `refresh_bootstrap` and sends it in [`StartVmRequest`] (#8399).
+    pub(super) async fn post_vm_start_with_timeout(
+        &self,
+        vm_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<VmRecord> {
+        let (idx, existing) = self
+            .find_vm(vm_id)
+            .await?
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found on owning node"))?;
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/start?async=true",
+            ep.base_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(timeout)
+            .bearer_auth(&self.config.auth_token);
+        if existing.confidential {
+            let fresh_spec = self
+                .prepared_confidential
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(vm_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "confidential metal-v2 restart for {vm_id} requires fresh RVPS-authorized init_data via refresh_bootstrap"
+                    )
+                })?;
+            req = req.json(&codewire_metal_worker::types::StartVmRequest {
+                confidential: Some(fresh_spec),
+            });
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?
+            .error_for_status()
+            .with_context(|| format!("POST {url} status"))?;
+        let rec: VmRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+        self.invalidate_verified_claim(vm_id);
+        Ok(rec)
+    }
+
     pub(super) async fn set_vm_restore_generation_http(
         &self,
         vm_id: &str,

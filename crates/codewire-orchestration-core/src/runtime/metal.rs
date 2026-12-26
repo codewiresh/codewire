@@ -1317,11 +1317,7 @@ impl RuntimeLifecycle for MetalDriver {
         _support_image: &str,
     ) -> anyhow::Result<()> {
         let _ = self
-            .post_vm_action_with_timeout(
-                &claim.name,
-                "start?async=true",
-                sleep::RESTORE_START_HTTP_TIMEOUT,
-            )
+            .post_vm_start_with_timeout(&claim.name, sleep::RESTORE_START_HTTP_TIMEOUT)
             .await?;
         Ok(())
     }
@@ -1485,11 +1481,7 @@ impl RuntimeLifecycle for MetalDriver {
     ) -> anyhow::Result<()> {
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let _ = self
-            .post_vm_action_with_timeout(
-                &vm_id,
-                "start?async=true",
-                sleep::RESTORE_START_HTTP_TIMEOUT,
-            )
+            .post_vm_start_with_timeout(&vm_id, sleep::RESTORE_START_HTTP_TIMEOUT)
             .await?;
         Ok(())
     }
