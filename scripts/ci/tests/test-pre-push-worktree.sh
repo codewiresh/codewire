@@ -175,7 +175,7 @@ git -C "$repo" config user.name 'Preflight Fixture'
 git -C "$repo" config user.email preflight-fixture@codewire.invalid
 git -C "$repo" config tag.gpgSign false
 mkdir -p "$repo"/{.githooks,docs,scripts/dev,scripts/ci/select,scripts/ci/verify} \
-  "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks,crates/codewire-cli/src} "$TMP/bin"
+  "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks,crates/codewire-cli/src,crates/codewire-cli-bin/src} "$TMP/bin"
 for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh \
     scripts/dev/preflight-push.sh scripts/dev/install-hooks.sh scripts/dev/cpu-slice.sh \
     scripts/dev/preflight-lock.sh \
@@ -185,10 +185,21 @@ for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh 
 done
 install -m 755 "$ROOT/scripts/checks/repo_checks.py" "$repo/scripts/checks/repo_checks.py"
 cp -R "$ROOT/scripts/checks/repo_policy" "$repo/scripts/checks/"
-printf '.tmp/\n' > "$repo/.gitignore"
+rm -rf "$repo/scripts/checks/repo_policy/__pycache__"
+cat > "$repo/scripts/checks/repo_policy/os-splits.toml" <<'EOF'
+[groups.fixture]
+reason = "fixture test split"
+
+[files]
+
+[dependencies]
+EOF
+printf '.tmp/\n__pycache__/\n' > "$repo/.gitignore"
 printf '[workspace]\nmembers = ["crates/codewire-cli"]\n' > "$repo/Cargo.toml"
 printf '[package]\nname = "codewire-cli"\nversion = "0.0.0"\n' > "$repo/crates/codewire-cli/Cargo.toml"
 printf '// fixture crate\n' > "$repo/crates/codewire-cli/src/lib.rs"
+printf '[package]\nname = "codewire-cli-bin"\nversion = "0.0.0"\n' > "$repo/crates/codewire-cli-bin/Cargo.toml"
+printf 'fn main() {}\n' > "$repo/crates/codewire-cli-bin/src/main.rs"
 printf 'select_local_rust_cache() { return 1; }\n' > "$repo/scripts/ci/verify/local-rust-cache.sh"
 stub() { # PATH BODY: an executable that logs its name and arguments, then runs BODY
   printf '#!/usr/bin/env bash\nset -euo pipefail\nprintf "%%s %%s\\n" "%s" "$*" >> "${PREFLIGHT_TEST_TOOL_LOG:?}"\n%s\n' \
@@ -196,6 +207,7 @@ stub() { # PATH BODY: an executable that logs its name and arguments, then runs 
   chmod +x "$repo/$1"
 }
 stub scripts/dev/preflight-environment.sh ''
+stub scripts/ci/verify/check-darwin-cross.sh ''
 stub scripts/ci/verify/run-product-verification.sh \
   '[ "$1" != policy-parts ] || { printf "policy-repo\n"; exit 0; }
 [ "$1" != "${PREFLIGHT_TEST_FAIL_FAMILY:-}" ] || exit 42'
@@ -286,6 +298,29 @@ output="$(push HEAD:refs/heads/good-ip)" || fail "a documentation IP literal fai
 assert_contains good_ip_push "$output" 'public-address-literals'
 git -C "$repo" checkout -q main
 git -C "$repo" branch -q -D bad-ip
+# An unrecorded single-OS target_os split in a CLI crate fails the push check locally.
+git -C "$repo" checkout -q -b bad-os-split origin/main
+printf '#[cfg(target_os = "linux")]\npub fn only_linux() {}\n' >> "$repo/crates/codewire-cli/src/lib.rs"
+git -C "$repo" -c commit.gpgsign=false commit -qam 'feat: unrecorded os split'
+if output="$(push HEAD:refs/heads/bad-os-split)"; then
+  fail 'an unrecorded os-splits violation passed the push check'
+fi
+assert_contains bad_os_split_push "$output" 'os-splits: crates/codewire-cli/src/lib.rs has 1 Linux-or-macOS-only lines'
+assert_contains bad_os_split_push "$output" 'push check os-splits FAILED'
+cat > "$repo/scripts/checks/repo_policy/os-splits.toml" <<'EOF'
+[groups.fixture]
+reason = "fixture test split"
+
+[files]
+"crates/codewire-cli/src/lib.rs" = { group = "fixture", count = 1 }
+
+[dependencies]
+EOF
+git -C "$repo" -c commit.gpgsign=false commit -qam 'chore: record os split'
+output="$(push HEAD:refs/heads/good-os-split)" || fail "a recorded os-splits entry failed the push check: $output"
+assert_contains good_os_split_push "$output" 'os-splits'
+git -C "$repo" checkout -q main
+git -C "$repo" branch -q -D bad-os-split
 # Main takes changes only through pull requests.
 if output="$(push HEAD:refs/heads/main)"; then fail 'a direct push to main was accepted'; fi
 assert_contains main_push "$output" 'main takes changes only through pull requests'

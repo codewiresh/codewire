@@ -86,6 +86,7 @@ migrations_changed=false
 dashboard_web_changed=false
 design_js_changed=false
 fixture_sidebar_changed=false
+os_splits_changed=false
 darwin_cfg_paths=()
 
 while IFS= read -r path; do
@@ -128,6 +129,9 @@ while IFS= read -r path; do
       ;;
     packages/codewire-design/reference/fixtures/*.html | crates/codewire-dashboard-web/templates/sidebar.html | crates/codewire-dashboard-web/templates/sandbox-rail.html | scripts/checks/repo_policy/fixture_sidebar_sync.py)
       fixture_sidebar_changed=true
+      ;;
+    crates/codewire-cli/* | crates/codewire-cli-bin/* | scripts/checks/repo_policy/os-splits.toml | scripts/checks/repo_policy/os_splits.py)
+      os_splits_changed=true
       ;;
   esac
   case "$path" in
@@ -292,6 +296,9 @@ if [ "$design_js_changed" = true ]; then
 fi
 if [ "$fixture_sidebar_changed" = true ]; then
   step fixture-sidebar-sync python3 scripts/checks/repo_checks.py fixture-sidebar-sync
+fi
+if [ "$os_splits_changed" = true ]; then
+  step os-splits python3 scripts/checks/repo_checks.py os-splits
 fi
 if [ "${#existing_files[@]}" -gt 0 ]; then
   step public-address-literals python3 scripts/checks/repo_checks.py public-address-literals --files "${existing_files[@]}"
