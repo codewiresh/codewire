@@ -233,7 +233,7 @@ pub fn build_confidential_hosted_settings(
 ) -> Result<HostedSettings, PodRuntimeError> {
     let mut sanitized = cfg.clone();
     sanitized.inline_binding_pubkey = None;
-    build_hosted_settings_for_claim_uid(&sanitized, claim_uid, false)
+    build_hosted_settings_for_claim_uid(&sanitized, claim_uid, false, &[])
 }
 
 /// Extracts a literal `IPv4:port` Trustee KBS peer from parsed `init_data`, if

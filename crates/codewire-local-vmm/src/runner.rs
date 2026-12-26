@@ -230,6 +230,19 @@ pub struct RunnerConfig {
     pub artifact_lock: PathBuf,
 }
 
+/// Persistent volume disk attached to Cloud Hypervisor as an extra `virtio-blk`
+/// device (`CWVOL0..CWVOL3`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExtraVolumeDisk {
+    pub path: PathBuf,
+    pub serial: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub direct: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateVmRequest {
     pub vm_id: Uuid,
@@ -248,6 +261,9 @@ pub struct CreateVmRequest {
     /// attached directly as `CWSTATE1` with `direct=on,sparse=on` in unified
     /// single-disk layout (#8023) so guest `FITRIM` discard passes through.
     pub state_disk_block_device: Option<PathBuf>,
+    /// Optional persistent volume disks attached as extra `virtio-blk` devices
+    /// (`CWVOL0..CWVOL3`).
+    pub extra_volumes: Vec<ExtraVolumeDisk>,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub setup: Option<SetupBinding>,
@@ -612,7 +628,8 @@ impl CloudHypervisorRunner {
         let config = config
             .with_state_disk_direct(self.state_disk_direct)?
             .with_state_disk_io_uring(self.state_disk_io_uring)?
-            .with_disk_rate_limiter(self.disk_rate_limiter)?;
+            .with_disk_rate_limiter(self.disk_rate_limiter)?
+            .with_extra_volumes(request.extra_volumes.clone())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let config = if let Some(pvh_path) = self.resolve_direct_boot_pvh_kernel() {
             config.with_kernel(pvh_path)?
@@ -4983,6 +5000,7 @@ mod tests {
             root_disk_bytes: MINIMUM_ROOT_DISK_BYTES,
             unified_disk: false,
             state_disk_block_device: None,
+            extra_volumes: Vec::new(),
             vcpus,
             memory_mib,
             setup: None,

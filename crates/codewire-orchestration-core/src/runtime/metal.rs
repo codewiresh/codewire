@@ -787,6 +787,7 @@ impl RuntimeClaims for MetalDriver {
                 host_public_key_openssh: existing.host_public_key_openssh,
                 defaults_generation: existing.defaults_generation,
                 daemon_ready: existing.daemon_ready,
+                node_name: Some(existing.node_name),
             });
         }
 
@@ -824,10 +825,26 @@ impl RuntimeClaims for MetalDriver {
         if confidential_spec.is_some() && claim.nested_kvm {
             bail!("nested KVM is forbidden for confidential metal-v2 sandboxes");
         }
+        if confidential_spec.is_some() && !claim.volumes.is_empty() {
+            bail!("persistent volumes are forbidden for confidential metal-v2 sandboxes");
+        }
         if confidential_spec.is_some() && prepared_restore.is_some() {
             bail!("confidential metal-v2 sandboxes cannot restore from snapshots or checkpoints");
         }
         let mut pinned_restore_endpoint = None;
+        if let Some(required_node) = claim.required_node.as_deref() {
+            let idx = self
+                .config
+                .endpoints
+                .iter()
+                .position(|ep| ep.node_name == required_node)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "required volume home node {required_node} is not configured on MetalDriver"
+                    )
+                })?;
+            pinned_restore_endpoint = Some(idx);
+        }
         let launch_mode = if confidential_spec.is_some() {
             LaunchMode::ColdBoot
         } else if let Some(restore) = prepared_restore {
@@ -840,15 +857,20 @@ impl RuntimeClaims for MetalDriver {
                         restore.capture_name
                     )
                 })?;
+            if let Some(req_idx) = pinned_restore_endpoint
+                && req_idx != idx
+            {
+                bail!("volume home node conflicts with kept metal capture node");
+            }
             pinned_restore_endpoint = Some(idx);
             LaunchMode::CaptureRestore {
                 capture_name: restore.capture_name,
                 restore_generation: restore.restore_generation,
             }
-        } else if claim.nested_kvm {
-            // Default golden snapshots are captured without `nested=on`;
-            // opted-in nested KVM sandboxes always cold-boot so default
-            // golden snapshots are never tainted or mismatched.
+        } else if claim.nested_kvm || !claim.volumes.is_empty() {
+            // Default golden snapshots are captured without `nested=on` or
+            // extra persistent volumes; always cold-boot so default golden
+            // snapshots are never tainted or mismatched.
             LaunchMode::ColdBoot
         } else {
             match &self.config.default_golden_snapshot_id {
@@ -939,6 +961,7 @@ impl RuntimeClaims for MetalDriver {
             inline_binding,
             confidential: confidential_spec,
             nested_kvm: claim.nested_kvm,
+            volumes: claim.volumes.clone(),
         };
 
         let attempt = match pinned_restore_endpoint {
@@ -970,6 +993,7 @@ impl RuntimeClaims for MetalDriver {
                         host_public_key_openssh: existing.host_public_key_openssh,
                         defaults_generation: existing.defaults_generation,
                         daemon_ready: existing.daemon_ready,
+                        node_name: Some(existing.node_name),
                     });
                 }
                 bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
@@ -1033,6 +1057,7 @@ impl RuntimeClaims for MetalDriver {
             host_public_key_openssh: record.host_public_key_openssh,
             defaults_generation: record.defaults_generation,
             daemon_ready: record.daemon_ready,
+            node_name: Some(record.node_name),
         })
     }
 }
@@ -1056,6 +1081,71 @@ impl RuntimeLifecycle for MetalDriver {
         req: UploadSnapshotR2Params,
     ) -> anyhow::Result<UploadSnapshotR2Response> {
         self.upload_snapshot_to_r2(req).await
+    }
+
+    async fn ensure_metal_volume(
+        &self,
+        node_name: Option<&str>,
+        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        let ep = match node_name {
+            Some(target) => self
+                .config
+                .endpoints
+                .iter()
+                .find(|ep| ep.node_name == target)
+                .ok_or_else(|| anyhow!("metal worker node {target} is not configured"))?,
+            None => self
+                .config
+                .endpoints
+                .first()
+                .ok_or_else(|| anyhow!("no metal worker endpoints configured"))?,
+        };
+        let url = format!("{}/v1/volumes", ep.base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.config.auth_token)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!("POST {url} returned {status}: {body}");
+        }
+        let info: codewire_metal_worker::volumes::WorkerVolumeInfo = response
+            .json()
+            .await
+            .with_context(|| format!("decode WorkerVolumeInfo from {url}"))?;
+        Ok((ep.node_name.clone(), info))
+    }
+
+    async fn delete_metal_volume(&self, node_name: &str, volume_id: &str) -> anyhow::Result<()> {
+        let ep = self
+            .config
+            .endpoints
+            .iter()
+            .find(|ep| ep.node_name == node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name} is not configured"))?;
+        let url = format!(
+            "{}/v1/volumes/{volume_id}",
+            ep.base_url.trim_end_matches('/')
+        );
+        let response = self
+            .client
+            .delete(&url)
+            .bearer_auth(&self.config.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = response.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        bail!("DELETE {url} returned {status}: {body}");
     }
 
     async fn uffd_lazy_wake_metal_vm(

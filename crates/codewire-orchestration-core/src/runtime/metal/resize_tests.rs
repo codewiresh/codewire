@@ -89,6 +89,8 @@ fn claim_opts(env_id: &str) -> ClaimOpts {
         image_ref: None,
         claim_name_override: None,
         inline_binding: None,
+        volumes: Vec::new(),
+        required_node: None,
     }
 }
 

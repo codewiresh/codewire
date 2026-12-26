@@ -72,6 +72,7 @@ fn sample_create_req(idx: u32) -> CreateVmRequest {
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        volumes: Vec::new(),
     }
 }
 

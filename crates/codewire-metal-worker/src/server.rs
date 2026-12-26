@@ -160,6 +160,11 @@ fn build_control_plane_routes() -> Router<ServerState> {
             post(stop_capture_clearing),
         )
         .route("/v1/captures/{capture_name}/promote", post(promote_capture))
+        .route("/v1/volumes", post(ensure_volume))
+        .route(
+            "/v1/volumes/{volume_id}",
+            get(get_volume).delete(delete_volume),
+        )
         .route("/v1/attest", post(attest_vm))
 }
 
@@ -780,6 +785,36 @@ async fn remove_overlay_route(
 ) -> Result<StatusCode, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     state.manager.remove_overlay_route(req)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ensure_volume(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::volumes::EnsureVolumeRequest>,
+) -> Result<(StatusCode, Json<crate::volumes::WorkerVolumeInfo>), WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let info = state.manager.ensure_volume(&req)?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn get_volume(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(volume_id): Path<String>,
+) -> Result<Json<crate::volumes::WorkerVolumeInfo>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let info = state.manager.get_volume(&volume_id)?;
+    Ok(Json(info))
+}
+
+async fn delete_volume(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(volume_id): Path<String>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.delete_volume(&volume_id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

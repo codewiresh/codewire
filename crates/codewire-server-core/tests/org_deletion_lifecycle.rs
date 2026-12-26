@@ -2148,6 +2148,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "stripe_invoices:cascade",
             // Verified messaging phone ownership bindings go with their organization (0099, #6875).
             "verified_messaging_phones:cascade",
+            // Independent persistent volumes hold node-local storage and must be torn down
+            // explicitly during organization deletion (0170).
+            "volumes:no_action",
         ]
     );
     assert_eq!(
@@ -2239,6 +2242,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Account-suspension stop email notices go with their Sandbox (0129, #6107).
             "sandbox_suspension_notices:cascade",
             "sandbox_workspace_bindings:cascade",
+            // Volume attachment bindings go with their Sandbox row (0170).
+            "volume_attachments:cascade",
             // Deleting an environment clears its direct warm-pool slot link so
             // the reconciler's orphan sweep can tear down the leased Pod/PVC
             // without blocking organization deletion (0092, #7060).

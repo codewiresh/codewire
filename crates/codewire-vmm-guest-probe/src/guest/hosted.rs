@@ -218,6 +218,13 @@ impl HostedState {
             .settings
             .clone()
             .context("publish hosted settings before they arrived")?;
+        if !settings.volume_mounts.is_empty() {
+            ensure!(
+                self.confidential_init_data.is_none() && !confidential(),
+                "persistent volumes are not supported in confidential SEV-SNP sandboxes"
+            );
+            super::volumes::mount_hosted_volumes(&settings.volume_mounts, uid, gid)?;
+        }
         write_settings(&self.layout, &settings)?;
         if let Some(tokens) = &received.tokens {
             write_tokens(
@@ -1238,6 +1245,7 @@ pub(super) fn container_mounts_for(
         "source": format!("{}/cw", crate::cw_runtime_live::LIVE_RUNTIME_VIEW),
         "options": ["bind", "ro", "nosuid", "nodev", "exec"]
     })))
+    .chain(super::volumes::container_mounts())
     .collect()
 }
 
@@ -1951,6 +1959,7 @@ mod tests {
                 .collect(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         }
     }
 
@@ -2562,6 +2571,7 @@ mod tests {
                 binding_tls_roots: BTreeMap::new(),
                 coordinator_extra_roots: BTreeMap::new(),
                 preboot_without_tokens: false,
+                volume_mounts: Vec::new(),
             });
             state.changed.notify_all();
         }

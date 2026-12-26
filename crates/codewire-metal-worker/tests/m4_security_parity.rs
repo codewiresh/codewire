@@ -150,6 +150,7 @@ fn sample_create_request(vm_id: &str, org_id: &str, vip: Ipv4Addr) -> CreateVmRe
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        volumes: Vec::new(),
     }
 }
 
@@ -1057,6 +1058,7 @@ fn m4_uid_pool_and_ch_args_enforce_unprivileged_confined_vmm_guardrails() {
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        extra_volumes: Vec::new(),
     };
 
     for mode in [
@@ -1418,6 +1420,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        extra_volumes: Vec::new(),
     };
     let built = CloudHypervisorArgs::build_with_io_limits(
         Path::new("/usr/bin/cloud-hypervisor"),
@@ -2047,6 +2050,7 @@ async fn m4_p0_2_cloud_hypervisor_backend_fails_closed_without_valid_netns() {
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        extra_volumes: Vec::new(),
     };
     let err = backend
         .launch(&spec_missing)

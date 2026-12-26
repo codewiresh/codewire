@@ -281,6 +281,9 @@ pub struct MetalHostedStandbySpec {
     /// `false` for default warm-pool standbys and golden snapshots.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Optional persistent volume disks attached as extra `virtio-blk` devices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_volumes: Vec<crate::cloud_hypervisor::ExtraVolumeDisk>,
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
@@ -318,6 +321,9 @@ pub struct MetalHostedVmSpec {
     /// `codewire.nested_kvm=1` on the guest kernel command line).
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Optional persistent volume disks attached as extra `virtio-blk` devices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_volumes: Vec<crate::cloud_hypervisor::ExtraVolumeDisk>,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -638,6 +644,7 @@ async fn boot_standby_with_runner(
         false,
     )?;
     request.nested_kvm = spec.nested_kvm;
+    request.extra_volumes = spec.extra_volumes.clone();
 
     let t_prepare = Instant::now();
     let prepared = runner
@@ -677,7 +684,7 @@ async fn boot_standby_with_runner(
         spec.standby_claim_uid.as_deref()
     {
         let t_preboot = Instant::now();
-        let standby_settings = build_hosted_settings_for_claim_uid(cfg, standby_uid, true)?;
+        let standby_settings = build_hosted_settings_for_claim_uid(cfg, standby_uid, true, &[])?;
         match hosted::preboot_standby_guest(&mut running, standby_settings, BOOT_TIMEOUT).await {
             Ok(hosted::PrebootSettingsOutcome::Accepted) => (
                 "standby-preboot",
@@ -910,6 +917,7 @@ pub async fn boot_metal_hosted_vm_with_records(
             standby_claim_uid: None,
             workspace_block_device: spec.workspace_block_device.clone(),
             nested_kvm: spec.nested_kvm,
+            extra_volumes: spec.extra_volumes.clone(),
         },
     )
     .await?;
@@ -998,13 +1006,23 @@ fn build_hosted_settings(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
 ) -> Result<HostedSettings, PodRuntimeError> {
-    build_hosted_settings_for_claim_uid(cfg, &spec.claim_uid, false)
+    let volume_mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount> = spec
+        .extra_volumes
+        .iter()
+        .map(|vol| codewire_vmm_guest_probe::volumes::HostedVolumeMount {
+            serial: vol.serial.clone(),
+            mount_path: vol.mount_path.clone(),
+            read_only: vol.read_only,
+        })
+        .collect();
+    build_hosted_settings_for_claim_uid(cfg, &spec.claim_uid, false, &volume_mounts)
 }
 
 fn build_hosted_settings_for_claim_uid(
     cfg: &MetalHostedGuestConfig,
     claim_uid: &str,
     preboot_without_tokens: bool,
+    volume_mounts: &[codewire_vmm_guest_probe::volumes::HostedVolumeMount],
 ) -> Result<HostedSettings, PodRuntimeError> {
     let mut env_map = cfg.hosted_env.clone();
     env_map.insert(
@@ -1041,6 +1059,7 @@ fn build_hosted_settings_for_claim_uid(
         binding_tls_roots: read_optional_roots(&cfg.binding_tls_roots_dir)?,
         coordinator_extra_roots: BTreeMap::new(),
         preboot_without_tokens,
+        volume_mounts: volume_mounts.to_vec(),
     };
     hosted_settings
         .validate()
@@ -1788,6 +1807,7 @@ mod tests {
             inline_binding: None,
             workspace_block_device: None,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         }
     }
 

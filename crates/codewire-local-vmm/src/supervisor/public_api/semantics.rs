@@ -137,6 +137,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(64, "desktop_wallpaper", ZERO),
     // Opt-in shared build cache scope is hosted-only; local VMs use their user/<owner_user_id> scope (#8387).
     field(65, "cache_scope", ZERO),
+    // Attached persistent volumes are hosted-only; local VMs report none.
+    field(66, "volumes", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

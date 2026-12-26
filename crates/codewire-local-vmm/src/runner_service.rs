@@ -953,6 +953,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                 root_disk_bytes: request.root_disk_bytes,
                 unified_disk: false,
                 state_disk_block_device: None,
+                extra_volumes: Vec::new(),
                 vcpus,
                 memory_mib: request.memory_mib,
                 setup,

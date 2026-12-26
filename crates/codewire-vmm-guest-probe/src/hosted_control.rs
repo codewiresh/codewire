@@ -790,6 +790,11 @@ pub struct HostedSettings {
     /// (#8109). Forbidden in confidential SEV-SNP mode.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preboot_without_tokens: bool,
+    /// Optional persistent block volumes attached as extra `virtio-blk` disks
+    /// (`CWVOL0..CWVOL3`) and bind-mounted into the workspace container.
+    /// Forbidden in confidential SEV-SNP mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_mounts: Vec<crate::volumes::HostedVolumeMount>,
 }
 
 /// Control-plane signed inline workspace binding carried over
@@ -1186,6 +1191,9 @@ impl HostedSettings {
                 }
             }
         }
+        if crate::volumes::validate_volume_mounts(&self.volume_mounts).is_err() {
+            return Err(bad());
+        }
         Ok(())
     }
 }
@@ -1504,6 +1512,7 @@ mod tests {
             .collect(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         }
     }
 

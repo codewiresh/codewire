@@ -1277,6 +1277,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         }
     }
 

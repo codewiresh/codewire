@@ -44,6 +44,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     63: "dedicated_cpu",
     64: "desktop_wallpaper",
     65: "cache_scope",
+    66: "volumes",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -75,6 +76,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     48: "import_spec",
     49: "desktop_wallpaper",
     50: "cache_scope",
+    51: "volumes",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

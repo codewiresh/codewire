@@ -300,6 +300,18 @@ message Environment {
   // Opt-in shared build cache scope (`user`, `shared`, or `shared/<slug>`).
   // Empty means the default isolated per-sandbox scope (`sandbox/<id>`).
   string cache_scope = 65;
+  // Persistent volumes attached to this Sandbox.
+  repeated EnvironmentVolumeMount volumes = 66;
+}
+
+// Persistent volume mount specification attached to a Sandbox.
+message EnvironmentVolumeMount {
+  // Volume UUID or organization-unique volume name.
+  string volume_id = 1;
+  // Validated absolute POSIX mount path inside the Sandbox container.
+  string mount_path = 2;
+  // When true, the volume is attached and mounted read-only.
+  bool read_only = 3;
 }
 
 // The host an environment runs on, as it is now.
@@ -462,6 +474,9 @@ message CreateEnvironmentRequest {
   // (`main`, `release`), explicit `user/<other>`, and path traversal are
   // strictly refused.
   optional string cache_scope = 50;
+  // Optional persistent volumes to attach as extra virtio-blk ext4 mounts
+  // (up to 4 per Sandbox; Metal V2 standard isolation only).
+  repeated EnvironmentVolumeMount volumes = 51;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

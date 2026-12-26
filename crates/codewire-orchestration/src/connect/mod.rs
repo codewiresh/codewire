@@ -49,6 +49,7 @@ pub(crate) mod sandbox_self;
 pub mod secrets;
 pub mod snapshots;
 pub mod tailscale_connections;
+pub mod volumes;
 
 /// Shared D12 renderer for sandbox-gated RPCs. ExecService and FileService
 /// both call the same target gate, so state/access/upstream failures must keep

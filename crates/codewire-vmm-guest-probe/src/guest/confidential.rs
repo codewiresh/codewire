@@ -996,6 +996,7 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
             binding_tls_roots: roots,
             coordinator_extra_roots: extra,
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         };
         apply_measured_overrides(&mut settings, &init_data);
 

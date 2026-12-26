@@ -1093,6 +1093,7 @@ mod linux {
             root_disk_bytes: ROOT_DISK_BYTES,
             unified_disk: false,
             state_disk_block_device: None,
+            extra_volumes: Vec::new(),
             vcpus: resources.vcpus,
             memory_mib: resources.memory_mib,
             setup: None,

@@ -190,6 +190,7 @@ impl MetalVmManager {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: vm.record.nested_kvm,
+                extra_volumes: Vec::new(),
             };
             (
                 handle,

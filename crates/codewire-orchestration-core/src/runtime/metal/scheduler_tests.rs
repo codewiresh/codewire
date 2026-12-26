@@ -135,6 +135,8 @@ fn claim_opts(env_id: &str, vcpus: i64, memory_mib: i64, image_ref: Option<&str>
         image_ref: image_ref.map(str::to_owned),
         claim_name_override: None,
         inline_binding: None,
+        volumes: Vec::new(),
+        required_node: None,
     }
 }
 
@@ -164,6 +166,7 @@ async fn seed_vm_directly(manager: &MetalVmManager, vm_id: &str, vcpus: u32, mem
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("seed VM directly on worker");
@@ -562,6 +565,7 @@ fn confidential_vm_request(vm_id: &str) -> CreateVmRequest {
         inline_binding: None,
         confidential: Some(conf),
         nested_kvm: false,
+        volumes: Vec::new(),
     }
 }
 
@@ -693,6 +697,7 @@ async fn two_node_scheduler_spreads_same_org_across_hosts_even_when_peer_has_oth
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .expect("seed other-org VM on node-a");

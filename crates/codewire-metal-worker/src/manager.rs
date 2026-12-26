@@ -264,6 +264,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) tap_attached: bool,
     pub(crate) dm_thin_vm_id: Option<String>,
+    pub(crate) volumes_attached: bool,
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
@@ -282,6 +283,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             uffd_session: None,
             tap_attached: false,
             dm_thin_vm_id: None,
+            volumes_attached: false,
         }
     }
 
@@ -301,6 +303,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.uffd_session = None;
         self.tap_attached = false;
         self.dm_thin_vm_id = None;
+        self.volumes_attached = false;
     }
 }
 
@@ -312,6 +315,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         }
         if self.tap_attached {
             manager.tap_ebpf.detach_vm(&self.vm_id);
+        }
+        if self.volumes_attached {
+            manager.volumes.detach_all_for_vm(&self.vm_id);
         }
         if let Some(dm_vm_id) = self.dm_thin_vm_id.take()
             && let Some(pool) = &manager.dm_thin
@@ -433,6 +439,8 @@ pub struct MetalVmManager {
     igvm_path: Option<PathBuf>,
     /// Optional local LVM2 `dm-thin` pool for direct block-backed VM disks (#8109 Lever L2).
     pub(crate) dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
+    /// Node-local persistent volume store (XFS FICLONE raw files or dm-thin LVs).
+    pub(crate) volumes: crate::volumes::VolumeStore,
     /// Per-VM Cloud Hypervisor disk bandwidth/IOPS rate limits (default 600 MiB/s).
     pub(crate) disk_io_limits: DiskIoLimits,
     pub(crate) clearing_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -499,6 +507,7 @@ impl MetalVmManager {
                 cgroups_for_pressure.worker_memory_pressure()
             })),
         ));
+        let volumes = crate::volumes::VolumeStore::new(&config.state_root, None)?;
         Ok(Self {
             config,
             uid_pool,
@@ -541,6 +550,7 @@ impl MetalVmManager {
             sev_snp_capable,
             igvm_path: None,
             dm_thin: None,
+            volumes,
             disk_io_limits: DiskIoLimits::default(),
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
@@ -649,6 +659,11 @@ impl MetalVmManager {
     /// and admit its `/dev/<vg>` directory in [`VmAdmissionGate`] (#8109 Lever L2).
     pub fn with_dm_thin_pool(mut self, pool: Arc<crate::dm_thin::DmThinPool>) -> Self {
         let vg_dir = pool.vg_dev_dir();
+        if let Ok(store) =
+            crate::volumes::VolumeStore::new(&self.config.state_root, Some(Arc::clone(&pool)))
+        {
+            self.volumes = store;
+        }
         self.dm_thin = Some(pool);
         let policy = self
             .admission
@@ -657,6 +672,27 @@ impl MetalVmManager {
             .with_trusted_dm_thin_vg_dir(vg_dir);
         self.admission = Arc::new(self.admission.with_updated_policy(policy));
         self
+    }
+
+    /// Creates or forks a persistent volume on this worker (XFS FICLONE or dm-thin).
+    pub fn ensure_volume(
+        &self,
+        req: &crate::volumes::EnsureVolumeRequest,
+    ) -> Result<crate::volumes::WorkerVolumeInfo, WorkerError> {
+        self.volumes.ensure_volume(req)
+    }
+
+    /// Inspects a persistent volume stored on this worker.
+    pub fn get_volume(
+        &self,
+        volume_id: &str,
+    ) -> Result<crate::volumes::WorkerVolumeInfo, WorkerError> {
+        self.volumes.get_volume(volume_id)
+    }
+
+    /// Deletes an unattached persistent volume from this worker.
+    pub fn delete_volume(&self, volume_id: &str) -> Result<(), WorkerError> {
+        self.volumes.delete_volume(volume_id)
     }
 
     /// Configure the per-VM Cloud Hypervisor disk bandwidth and IOPS ceiling
@@ -1228,6 +1264,11 @@ impl MetalVmManager {
             ));
         }
         if let Some(conf) = &req.confidential {
+            if !req.volumes.is_empty() {
+                return Err(WorkerError::InvalidRequest(
+                    "persistent volumes are not supported on confidential SEV-SNP VMs".into(),
+                ));
+            }
             if !self.sev_snp_capable {
                 return Err(WorkerError::AdmissionDenied {
                     reason: "confidential_unsupported_on_node",
@@ -1584,6 +1625,50 @@ impl MetalVmManager {
             None => None,
         };
 
+        if !req.volumes.is_empty() && confidential_vmm.is_some() {
+            return Err(WorkerError::InvalidRequest(
+                "persistent volumes are forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
+        let mut extra_volumes = Vec::with_capacity(req.volumes.len());
+        if !req.volumes.is_empty() {
+            let hosted_mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount> = req
+                .volumes
+                .iter()
+                .map(|v| codewire_vmm_guest_probe::volumes::HostedVolumeMount {
+                    serial: v.serial.clone(),
+                    mount_path: v.mount_path.clone(),
+                    read_only: v.read_only,
+                })
+                .collect();
+            codewire_vmm_guest_probe::volumes::validate_volume_mounts(&hosted_mounts)
+                .map_err(|err| WorkerError::InvalidRequest(err.to_string()))?;
+            guard.volumes_attached = true;
+            for (slot_idx, vol) in req.volumes.iter().enumerate() {
+                let prepared = self.volumes.attach_for_vm(
+                    &req.vm_id,
+                    &vm_state_dir,
+                    slot_idx,
+                    &vol.volume_id,
+                    &req.organization_id,
+                    vol.size_gib,
+                    &vol.serial,
+                    &vol.mount_path,
+                    vol.read_only,
+                    uid_slot.uid,
+                    uid_slot.gid,
+                )?;
+                extra_volumes.push(crate::vmm::VmmExtraVolume {
+                    volume_id: prepared.volume_id,
+                    host_path: prepared.host_path,
+                    serial: prepared.serial,
+                    mount_path: prepared.mount_path,
+                    read_only: prepared.read_only,
+                    direct_io: prepared.direct_io,
+                });
+            }
+        }
+
         let launch_spec = VmmLaunchSpec {
             vm_id: req.vm_id.clone(),
             vm_state_dir: vm_state_dir.clone(),
@@ -1600,6 +1685,7 @@ impl MetalVmManager {
             inline_binding: verified_inline_binding,
             confidential: confidential_vmm.clone(),
             nested_kvm: req.nested_kvm,
+            extra_volumes,
         };
 
         let io_limits = self.disk_io_limits;
@@ -1784,6 +1870,7 @@ impl MetalVmManager {
             }
             return Err(err);
         }
+        self.volumes.detach_all_for_vm(vm_id);
         let mut shard = self
             .shard_for(vm_id)
             .lock()
@@ -1960,6 +2047,7 @@ impl MetalVmManager {
                     inline_binding: None,
                     confidential: vm.confidential.clone(),
                     nested_kvm: vm.record.nested_kvm,
+                    extra_volumes: Vec::new(),
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -2525,6 +2613,7 @@ impl MetalVmManager {
             // Best-effort VMM termination during destroy.
             let _ = self.vmm.destroy(vm_id, &handle).await;
         }
+        self.volumes.detach_all_for_vm(vm_id);
         // Best-effort TAP eBPF, netns, credential, and directory teardown;
         // verify cgroup teardown before releasing the per-VM UID/GID slot so a
         // surviving VMM process can never collide with a future tenant's UID.
@@ -3081,6 +3170,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -3213,6 +3303,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .expect("create sm VM");
@@ -3354,6 +3445,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         };
 
         // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
@@ -3511,6 +3603,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .expect("create_vm must succeed");
@@ -3702,6 +3795,7 @@ mod tests {
                 inline_binding: Some(valid_inline.clone()),
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -3744,6 +3838,7 @@ mod tests {
                 inline_binding: Some(bad_inline),
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -3813,6 +3908,7 @@ mod tests {
                 inline_binding: Some(wrong_tok_inline),
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -3917,6 +4013,7 @@ mod tests {
                 inline_binding: Some(inline_1),
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -3999,6 +4096,7 @@ mod tests {
                 inline_binding: Some(inline_2),
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -4170,6 +4268,7 @@ mod tests {
                     inline_binding: Some(inline),
                     confidential: None,
                     nested_kvm: false,
+                    volumes: Vec::new(),
                 })
                 .await
                 .unwrap();
@@ -4236,6 +4335,7 @@ mod tests {
                     inline_binding: None,
                     confidential: None,
                     nested_kvm: false,
+                    volumes: Vec::new(),
                 })
                 .await
                 .expect("cooldown UID past max_vms must pass admission");
@@ -4291,6 +4391,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -4386,6 +4487,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -4464,6 +4566,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -4618,6 +4721,7 @@ mod tests {
                 inline_binding: None,
                 confidential: None,
                 nested_kvm: false,
+                volumes: Vec::new(),
             })
             .await
             .unwrap();
@@ -4775,6 +4879,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         };
 
         // 1. Default off: warm credit key is present and record.nested_kvm is false.

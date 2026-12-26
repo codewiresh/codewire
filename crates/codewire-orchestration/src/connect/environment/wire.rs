@@ -111,6 +111,16 @@ pub(super) fn proto_environment(
         dedicated_cpu: environment.dedicated_cpu,
         desktop_wallpaper: environment.desktop_wallpaper.to_proto().into(),
         cache_scope: environment.cache_scope.unwrap_or_default(),
+        volumes: environment
+            .volumes
+            .into_iter()
+            .map(|mount| proto::EnvironmentVolumeMount {
+                volume_id: mount.volume_id,
+                mount_path: mount.mount_path,
+                read_only: mount.read_only,
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     })
 }
@@ -207,6 +217,7 @@ mod tests {
             dedicated_cpu: false,
             desktop_wallpaper: Default::default(),
             cache_scope: None,
+            volumes: Vec::new(),
             total_running_seconds: 0,
             created_at: codewire_orchestration_core::time_util::format_rfc3339(changed_at),
             started_at: None,

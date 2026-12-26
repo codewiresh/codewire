@@ -1742,6 +1742,7 @@ impl HostedGuestVmmBackend {
                 standby_claim_uid: Some(uuid::Uuid::new_v4().to_string()),
                 workspace_block_device: dm_thin_capture.as_ref().map(|v| v.device_path.clone()),
                 nested_kvm: false,
+                extra_volumes: Vec::new(),
             },
             output_dir: tmp_out.clone(),
             key: key.to_owned(),
@@ -2332,6 +2333,7 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -2918,6 +2920,7 @@ impl HostedGuestVmmBackend {
                 standby_claim_uid: Some(standby_claim_uid.clone()),
                 workspace_block_device: None,
                 nested_kvm: false,
+                extra_volumes: Vec::new(),
             },
         })
         .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
@@ -3067,6 +3070,7 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device: None,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -3449,6 +3453,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                 "nested KVM is forbidden for confidential SEV-SNP VMs".into(),
             ));
         }
+        if !spec.extra_volumes.is_empty() && spec.confidential.is_some() {
+            return Err(WorkerError::Vmm(
+                "persistent volumes are forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
         if spec.nested_kvm
             && !matches!(
                 spec.launch_mode,
@@ -3547,6 +3556,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
             && !spec.nested_kvm
+            && spec.extra_volumes.is_empty()
         {
             if self.dm_thin.is_none() {
                 let shape = WarmPoolShape {
@@ -3781,6 +3791,19 @@ impl VmmBackend for HostedGuestVmmBackend {
             inline_binding: None,
             workspace_block_device,
             nested_kvm: spec.nested_kvm,
+            extra_volumes: spec
+                .extra_volumes
+                .iter()
+                .map(
+                    |vol| codewire_local_vmm::cloud_hypervisor::ExtraVolumeDisk {
+                        path: vol.host_path.clone(),
+                        serial: vol.serial.clone(),
+                        mount_path: vol.mount_path.clone(),
+                        read_only: vol.read_only,
+                        direct: vol.direct_io,
+                    },
+                )
+                .collect(),
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -4933,6 +4956,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         };
         assert!(
             backend
@@ -5516,6 +5540,7 @@ mod tests {
                 init_data_disk_path: dir.path().join("init-data.bin"),
             }),
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         };
         let err = backend
             .try_restore_golden_snapshot(

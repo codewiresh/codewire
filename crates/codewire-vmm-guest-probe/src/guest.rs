@@ -93,6 +93,7 @@ mod ssh_known_hosts;
 mod systemd_init;
 pub mod trim;
 mod vm_only;
+mod volumes;
 mod vsock_isolation;
 mod workload_execution;
 mod workspace_failure;

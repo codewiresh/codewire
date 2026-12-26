@@ -373,6 +373,7 @@ async fn manager_lifecycle_attaches_detaches_tap_ebpf_and_exposes_prometheus_met
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        volumes: Vec::new(),
     };
     let record = manager.create_vm(req).await.expect("create vm");
     assert!(manager.tap_isolation().policy_for_vm("vm-tap-1").is_some());

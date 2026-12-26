@@ -392,6 +392,14 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.MeshRexService/ListMeshRexConfigs", EveryKey),
     ("/codewire.v1.MeshRexService/UpdateMeshRexConfig", Needs(P::WriteNetworkPolicies)),
 
+    // Independent persistent volumes: reads are EveryKey (org-scoped),
+    // creation/forking requires WriteEnvironments, and deletion requires
+    // DeleteEnvironments.
+    ("/codewire.v1.VolumeService/CreateVolume", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.VolumeService/GetVolume", EveryKey),
+    ("/codewire.v1.VolumeService/ListVolumes", EveryKey),
+    ("/codewire.v1.VolumeService/DeleteVolume", Needs(P::DeleteEnvironments)),
+
     ("/codewire.console.v1.AccountService/GetGitIdentity", NeverKey),
     ("/codewire.console.v1.AccountService/UpdateGitIdentity", NeverKey),
     ("/codewire.console.v1.AccountService/GetAccountDeletionPlan", NeverKey),

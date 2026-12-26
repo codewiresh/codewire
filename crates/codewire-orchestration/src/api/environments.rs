@@ -113,6 +113,8 @@ pub struct Environment {
     pub desktop_wallpaper: EnvironmentDesktopWallpaper,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<super::volumes::EnvironmentVolumeMountInput>,
     pub total_running_seconds: i32,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -372,6 +374,7 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         dedicated_cpu: row.try_get("dedicated_cpu")?,
         desktop_wallpaper,
         cache_scope: row.try_get("cache_scope")?,
+        volumes: Vec::new(),
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: format_time_opt(row.try_get("started_at")?),
@@ -921,6 +924,9 @@ pub(crate) async fn get_environment_core(
             "environment not found",
         )
     })?;
+    env.volumes = super::volumes::list_environment_volumes(&state.pool, &env.id)
+        .await
+        .unwrap_or_default();
 
     // Mirrors the get handler: ports with computed preview URLs.
     let port_rows = sqlx::query(
@@ -2216,6 +2222,7 @@ mod tests {
             dedicated_cpu: false,
             desktop_wallpaper: EnvironmentDesktopWallpaper::Anime,
             cache_scope: None,
+            volumes: Vec::new(),
             total_running_seconds: 0,
             created_at: "2026-06-12T00:00:00Z".into(),
             started_at: None,

@@ -29,6 +29,7 @@ import { PortService } from "@codewire/proto-ts/gen/codewire/v1/port_pb";
 import { PresetService } from "@codewire/proto-ts/gen/codewire/v1/preset_pb";
 import { SecretService } from "@codewire/proto-ts/gen/codewire/v1/secret_pb";
 import { SnapshotService } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
+import { VolumeService } from "@codewire/proto-ts/gen/codewire/v1/volume_pb";
 import { AccessProfileService } from "@codewire/proto-ts/gen/codewire/v1/access_profile_pb";
 import { NetworkPolicyService } from "@codewire/proto-ts/gen/codewire/v1/network_policy_pb";
 import { SandboxIdentityService } from "@codewire/proto-ts/gen/codewire/v1/sandbox_identity_pb";
@@ -51,6 +52,7 @@ export type PortClient = Client<typeof PortService>;
 export type PresetClient = Client<typeof PresetService>;
 export type SecretClient = Client<typeof SecretService>;
 export type SnapshotClient = Client<typeof SnapshotService>;
+export type VolumeClient = Client<typeof VolumeService>;
 export type AccessProfileClient = Client<typeof AccessProfileService>;
 export type NetworkPolicyClient = Client<typeof NetworkPolicyService>;
 export type SandboxIdentityClient = Client<typeof SandboxIdentityService>;
@@ -87,6 +89,7 @@ export interface CodewireClients {
   presets: PresetClient;
   secrets: SecretClient;
   snapshots: SnapshotClient;
+  volumes: VolumeClient;
   /** Close any pooled HTTP/2 sessions opened by this client set. */
   close: () => void;
 }
@@ -654,6 +657,7 @@ export function createCodewireClients(
     presets: createClient(PresetService, fetchTransport),
     secrets: createClient(SecretService, fetchTransport),
     snapshots: createClient(SnapshotService, fetchTransport),
+    volumes: createClient(VolumeService, fetchTransport),
     close: () => {
       bidiSessionManager.abort();
     },

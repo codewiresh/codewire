@@ -721,6 +721,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         dedicated_cpu: false,
         desktop_wallpaper: Default::default(),
         cache_scope: None,
+        volumes: Vec::new(),
         error_reason: None,
         error_code: None,
         stop_reason: None,

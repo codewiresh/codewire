@@ -4,8 +4,10 @@
 
 use sqlx::PgConnection;
 
-const STATEMENTS: [&str; 12] = [
+const STATEMENTS: [&str; 14] = [
     "DELETE FROM repo_configs WHERE org_id = $1",
+    "DELETE FROM volume_attachments WHERE volume_id IN (SELECT id FROM volumes WHERE org_id = $1)",
+    "DELETE FROM volumes WHERE org_id = $1",
     "DELETE FROM environments WHERE org_id = $1",
     "DELETE FROM environment_presets WHERE org_id = $1",
     "DELETE FROM api_keys WHERE org_id = $1",

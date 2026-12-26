@@ -284,6 +284,18 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.upload_metal_snapshot_to_r2(req).await
     }
 
+    async fn ensure_metal_volume(
+        &self,
+        node_name: Option<&str>,
+        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        self.metal.ensure_metal_volume(node_name, req).await
+    }
+
+    async fn delete_metal_volume(&self, node_name: &str, volume_id: &str) -> anyhow::Result<()> {
+        self.metal.delete_metal_volume(node_name, volume_id).await
+    }
+
     async fn uffd_lazy_wake_metal_vm(
         &self,
         req: super::metal::UffdLazyWakeRequest,

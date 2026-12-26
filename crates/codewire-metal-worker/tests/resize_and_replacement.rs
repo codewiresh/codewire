@@ -74,6 +74,7 @@ fn create_req(vm_id: &str, vcpus: u32, memory_mib: u32, disk_gib: u32) -> Create
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        volumes: Vec::new(),
     }
 }
 

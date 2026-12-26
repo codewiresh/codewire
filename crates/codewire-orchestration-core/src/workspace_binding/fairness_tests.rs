@@ -612,6 +612,7 @@ impl MetalFairnessHarness {
                 nested_kvm: false,
                 migration_epoch: None,
                 dedicated_cpu: false,
+                volumes: Vec::new(),
             })
             .await
             .expect("create metal vm");

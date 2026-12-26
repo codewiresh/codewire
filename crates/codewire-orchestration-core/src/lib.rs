@@ -49,5 +49,6 @@ pub(crate) mod test_database_support;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_golden;
 pub mod time_util;
+pub mod volumes;
 pub mod worker_config;
 pub mod workspace_binding;

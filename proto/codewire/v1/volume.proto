@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// VolumeService manages independent persistent block volumes that outlive
+// individual Sandboxes and attach as POSIX ext4 virtio-blk devices on Metal V2.
+service VolumeService {
+  rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
+
+  rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+}
+
+// VolumeState tracks the attachment and lifecycle state of a persistent volume.
+enum VolumeState {
+  VOLUME_STATE_UNSPECIFIED = 0;
+  VOLUME_STATE_AVAILABLE = 1;
+  VOLUME_STATE_ATTACHED = 2;
+  VOLUME_STATE_DETACHING = 3;
+  VOLUME_STATE_DELETING = 4;
+  VOLUME_STATE_ERROR = 5;
+}
+
+// Volume is one organization-scoped persistent block volume.
+message Volume {
+  string id = 1;
+  string org_id = 2;
+  string name = 3;
+  uint32 size_gib = 4;
+  int64 size_bytes = 5;
+  string region = 6;
+  // Isolation tier pinned at creation (`standard` or `confidential`).
+  string isolation_tier = 7;
+  VolumeState state = 8;
+  // Set while the volume is attached or detaching from a Sandbox.
+  optional string attached_environment_id = 9;
+  // Present when this volume was forked via O(1) CoW from another volume.
+  optional string source_volume_id = 10;
+  google.protobuf.Timestamp created_at = 11;
+  optional google.protobuf.Timestamp last_attached_at = 12;
+}
+
+message CreateVolumeRequest {
+  string org_id = 1;
+  // Unique per organization among non-deleted volumes (1..=128 ASCII chars).
+  string name = 2;
+  // Provisioned capacity in GiB (default 10; valid range 1..=500).
+  optional uint32 size_gib = 3;
+  // Execution region (for example `eu` or `us`); defaults to deployment region
+  // or inherits the source volume's region when forking.
+  optional string region = 4;
+  // Optional existing volume ID or name in the same organization to fork via
+  // O(1) copy-on-write (XFS FICLONE or dm-thin snapshot).
+  optional string source_volume_id = 5;
+}
+
+message CreateVolumeResponse {
+  Volume volume = 1;
+}
+
+message GetVolumeRequest {
+  string org_id = 1;
+  // Accepts a volume UUID or an organization-unique volume name.
+  string volume_id = 2;
+}
+
+message GetVolumeResponse {
+  Volume volume = 1;
+}
+
+message ListVolumesRequest {
+  string org_id = 1;
+  optional string region = 2;
+  optional uint32 limit = 3;
+}
+
+message ListVolumesResponse {
+  repeated Volume volumes = 1;
+}
+
+message DeleteVolumeRequest {
+  string org_id = 1;
+  // Accepts a volume UUID or an organization-unique volume name.
+  string volume_id = 2;
+}
+
+message DeleteVolumeResponse {}

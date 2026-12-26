@@ -23,6 +23,9 @@ pub enum WorkerError {
     #[error("VM {0} already exists")]
     AlreadyExists(String),
 
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("insufficient node capacity: {0}")]
     CapacityExhausted(String),
 
@@ -88,6 +91,7 @@ impl WorkerError {
             }
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::AlreadyExists(_)
+            | Self::Conflict(_)
             | Self::InvalidStateTransition { .. }
             | Self::StaleEpoch { .. }
             | Self::Migration(_) => StatusCode::CONFLICT,

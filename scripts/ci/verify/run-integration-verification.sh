@@ -1186,6 +1186,12 @@ database_lane_orchestration_workspaces() {
     cargo test --locked -p codewire-orchestration-core --lib \
       'sleep_lock::tests::database::' \
       -- --ignored --nocapture --test-threads=1
+
+  counted_suite "persistent volume CRUD, RWO locks, and quotas" persistent-volumes \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::volumes::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
 }
 
 # Split from orchestration-workspaces (codewire#5311): as one lane its 41 suites

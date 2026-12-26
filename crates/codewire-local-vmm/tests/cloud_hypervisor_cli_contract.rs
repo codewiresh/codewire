@@ -51,6 +51,7 @@ fn base_standard_config() -> CloudHypervisorConfig {
         checkpoint_dir: None,
         verbose_kernel_boot: false,
         nested_kvm: false,
+        extra_volumes: Vec::new(),
     }
 }
 

@@ -379,6 +379,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create source VM");
@@ -607,6 +608,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create source vm");
@@ -1019,6 +1021,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create source");
@@ -1405,6 +1408,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create source VM");
@@ -1562,6 +1566,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create source VM");

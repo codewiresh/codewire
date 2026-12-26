@@ -305,6 +305,7 @@ async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdow
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .unwrap();
@@ -628,6 +629,7 @@ async fn tunnel_daemon_auto_wakes_paused_vm_and_rejects_stopped_vm() {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         })
         .await
         .expect("create vm");
@@ -759,4 +761,255 @@ async fn capacity_advertises_inline_async_access_and_legacy_json_defaults_false(
         .remove("inline_async_access");
     let cap_legacy: crate::types::NodeCapacity = serde_json::from_value(legacy_json).unwrap();
     assert!(!cap_legacy.inline_async_access);
+}
+
+#[tokio::test]
+async fn volume_http_crud_fork_rwo_lock_and_confidential_rejection() {
+    use crate::confidential::ConfidentialLaunchSpec;
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources, VmVolumeAttachment};
+    use crate::volumes::{EnsureVolumeRequest, WorkerVolumeInfo};
+
+    let (state, _dir) = test_state();
+    let router = build_router(state.clone());
+
+    let create_body = serde_json::to_vec(&EnsureVolumeRequest {
+        volume_id: "vol-http-1".into(),
+        organization_id: "org-1".into(),
+        size_gib: 2,
+        source_volume_id: None,
+    })
+    .unwrap();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/volumes")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(create_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: WorkerVolumeInfo = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created.volume_id, "vol-http-1");
+    assert!(created.attached_vm_id.is_none());
+
+    // GET /v1/volumes/{id}
+    let get_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/volumes/vol-http-1")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+
+    // O(1) CoW fork via source_volume_id
+    let fork_body = serde_json::to_vec(&EnsureVolumeRequest {
+        volume_id: "vol-http-fork".into(),
+        organization_id: "org-1".into(),
+        size_gib: 2,
+        source_volume_id: Some("vol-http-1".into()),
+    })
+    .unwrap();
+    let fork_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/volumes")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(fork_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork_resp.status(), StatusCode::CREATED);
+
+    let vol_attach = VmVolumeAttachment {
+        volume_id: "vol-http-1".into(),
+        serial: "CWVOL0".into(),
+        mount_path: "/mnt/data".into(),
+        read_only: false,
+        size_gib: 2,
+    };
+
+    let mk_vm = |vm_id: &str, confidential: Option<ConfidentialLaunchSpec>| CreateVmRequest {
+        vm_id: vm_id.into(),
+        environment_id: format!("env-{vm_id}"),
+        organization_id: "org-1".into(),
+        claim_uid: format!("claim-{vm_id}"),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 10,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "tok-d".into(),
+        egress_token: "tok-e".into(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        dedicated_cpu: false,
+        inline_binding: None,
+        confidential,
+        nested_kvm: false,
+        volumes: vec![vol_attach.clone()],
+    };
+
+    // Confidential VM with persistent volume fails closed (400 Bad Request).
+    let conf_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&mk_vm(
+                        "vm-conf-vol",
+                        Some(ConfidentialLaunchSpec {
+                            host_data_hex: "0".repeat(64),
+                            init_data_toml: "version = \"0.1.0\"\n".into(),
+                            igvm_path: None,
+                        }),
+                    ))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conf_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Standard VM attaches vol-http-1.
+    let vm1_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&mk_vm("vm-vol-1", None)).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vm1_resp.status(), StatusCode::CREATED);
+
+    // Second concurrent VM attaching vol-http-1 -> 409 Conflict.
+    let vm2_conflict = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&mk_vm("vm-vol-2", None)).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vm2_conflict.status(), StatusCode::CONFLICT);
+
+    // DELETE /v1/volumes/{id} while attached -> 409 Conflict.
+    let del_conflict = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/volumes/vol-http-1")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_conflict.status(), StatusCode::CONFLICT);
+
+    // Destroy vm-vol-1 -> detaches vol-http-1, allowing vm-vol-2 to attach.
+    let destroy1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/vms/vm-vol-1")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(destroy1.status(), StatusCode::NO_CONTENT);
+
+    let vm2_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&mk_vm("vm-vol-2", None)).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vm2_ok.status(), StatusCode::CREATED);
+
+    // Destroy vm-vol-2 -> DELETE both volumes cleanly.
+    let destroy2 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/vms/vm-vol-2")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(destroy2.status(), StatusCode::NO_CONTENT);
+
+    for vol_id in ["vol-http-1", "vol-http-fork"] {
+        let del = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/volumes/{vol_id}"))
+                    .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    }
 }

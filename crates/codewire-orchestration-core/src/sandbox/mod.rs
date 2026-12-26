@@ -213,6 +213,11 @@ pub struct ClaimOpts {
     /// Optional plain non-intercepted inline workspace binding spec for
     /// `metal-v2` warm claims (#8109).
     pub inline_binding: Option<InlineBindingSpec>,
+    /// Optional persistent volumes attached to this sandbox on `metal-v2`.
+    pub volumes: Vec<codewire_metal_worker::types::VmVolumeAttachment>,
+    /// Optional hard node affinity (`home_node`) when attaching existing
+    /// node-local persistent volumes on `metal-v2`.
+    pub required_node: Option<String>,
 }
 
 /// Build `sandbox-` + environment ID, truncated to the 63-character

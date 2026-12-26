@@ -322,6 +322,7 @@ impl MetalDriver {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         };
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));

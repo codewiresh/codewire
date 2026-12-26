@@ -149,6 +149,7 @@ fn make_req(vm_id: &str, vcpus: u32, memory_mib: u32) -> CreateVmRequest {
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        volumes: Vec::new(),
     }
 }
 

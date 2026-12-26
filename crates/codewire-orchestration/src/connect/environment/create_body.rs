@@ -112,6 +112,15 @@ pub(super) fn create_body(
                 source_arch: spec.source_arch,
             }
         }),
+        volumes: request
+            .volumes
+            .into_iter()
+            .map(|mount| crate::api::volumes::EnvironmentVolumeMountInput {
+                volume_id: mount.volume_id,
+                mount_path: mount.mount_path,
+                read_only: mount.read_only,
+            })
+            .collect(),
     })
 }
 

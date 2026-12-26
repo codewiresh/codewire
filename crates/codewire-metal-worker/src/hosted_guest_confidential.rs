@@ -222,6 +222,7 @@ mod tests {
             inline_binding: None,
             confidential: Some(conf),
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         }
     }
 

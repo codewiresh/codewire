@@ -635,6 +635,8 @@ mod tests {
             image_ref: None,
             claim_name_override: claim_override.map(str::to_owned),
             inline_binding: None,
+            volumes: Vec::new(),
+            required_node: None,
         }
     }
 

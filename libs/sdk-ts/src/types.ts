@@ -97,10 +97,17 @@ export type IsolationTier = "standard" | "gvisor" | "confidential";
 
 export type EnvironmentVisibility = "private" | "organization";
 
+export interface EnvironmentVolumeMount {
+  volume_id: string;
+  mount_path: string;
+  read_only?: boolean;
+}
+
 export interface EnvironmentData {
   cpu_millicores: number;
   created_at: string;
   created_by: string;
+  volumes?: EnvironmentVolumeMount[];
   deletion_grace_until?: string | null;
   deletion_requested_at?: string | null;
   desired_state: string;
@@ -279,6 +286,8 @@ export interface CreateEnvironmentRequest {
    * or `/`, starting with a letter or digit; a value is up to 256 characters
    * with no control characters. */
   labels?: Record<string, string>;
+  /** Optional persistent volumes to attach as extra virtio-blk mounts. */
+  volumes?: EnvironmentVolumeMount[];
 }
 
 /** A change to an environment's labels, applied in one transaction: `set`

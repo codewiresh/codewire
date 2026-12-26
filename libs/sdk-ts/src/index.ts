@@ -13,6 +13,7 @@ import { Audit } from "./audit.js";
 import { Credentials } from "./credentials.js";
 import { Organizations } from "./organizations.js";
 import { Snapshots } from "./snapshots.js";
+import { Volumes } from "./volumes.js";
 import { createCodewireClients } from "./transport.js";
 import { reportOnce, resolveSettings } from "./settings.js";
 import type { ClientOptions } from "./types.js";
@@ -37,6 +38,7 @@ export class Codewire {
   readonly credentials: Credentials;
   readonly organizations: Organizations;
   readonly snapshots: Snapshots;
+  readonly volumes: Volumes;
   private readonly closeClients: () => void;
 
   /**
@@ -71,6 +73,7 @@ export class Codewire {
     this.credentials = new Credentials(clients.credentials, clients.credentialMutations, clients.githubRepositories);
     this.organizations = new Organizations(clients.organizations);
     this.snapshots = new Snapshots(clients.snapshots, orgId);
+    this.volumes = new Volumes(clients.volumes, orgId);
     this.closeClients = clients.close;
   }
 
@@ -144,6 +147,11 @@ export type {
   SandboxSnapshotState,
   SandboxSnapshotLiveCheckpoint,
   SandboxSnapshot,
+  PersistentVolumeState,
+  PersistentVolume,
+  CreateVolumeOptions,
+  ListVolumesOptions,
+  SandboxVolumeMount,
   TerminalOpenOptions,
   FileReadOptions,
   FileRemoveOptions,
@@ -154,6 +162,7 @@ export { Files } from "./files.js";
 export { Organizations } from "./organizations.js";
 export type { OrganizationSummary } from "./organizations.js";
 export { Snapshots } from "./snapshots.js";
+export { Volumes } from "./volumes.js";
 export { Artifacts } from "./artifacts.js";
 export type {
   ArtifactDownload,

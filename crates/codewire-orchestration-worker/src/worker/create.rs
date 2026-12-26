@@ -326,6 +326,49 @@ pub fn environment_claim_opts(
     }
 }
 
+/// Loads any active persistent volume attachments for `env_id` into
+/// `claim_opts`, pinning `required_node` when any attached volume already has
+/// a `home_node`.
+pub(super) async fn populate_claim_opts_volumes(
+    pool: &sqlx::PgPool,
+    env_id: &str,
+    claim_opts: &mut ClaimOpts,
+) -> anyhow::Result<()> {
+    let attached =
+        codewire_orchestration_core::volumes::load_active_volumes_for_environment(pool, env_id)
+            .await?;
+    if attached.is_empty() {
+        return Ok(());
+    }
+    let mut required_node: Option<String> = None;
+    for vol in &attached {
+        if let Some(node) = vol.home_node.as_deref() {
+            if let Some(existing) = required_node.as_deref()
+                && existing != node
+            {
+                anyhow::bail!(
+                    "attached persistent volumes live on different nodes ({existing} vs {node})"
+                );
+            }
+            required_node = Some(node.to_owned());
+        }
+    }
+    claim_opts.required_node = required_node;
+    claim_opts.volumes = attached
+        .into_iter()
+        .map(
+            |vol| codewire_orchestration_core::volumes::VmVolumeAttachment {
+                volume_id: vol.volume_id,
+                serial: vol.serial,
+                mount_path: vol.mount_path,
+                read_only: vol.read_only,
+                size_gib: u32::try_from(vol.size_gib.max(1)).unwrap_or(1),
+            },
+        )
+        .collect();
+    Ok(())
+}
+
 /// Placement namespace for an environment's runtime backend (#8109).
 ///
 /// `metal-v2` environments persist `"metal-v2"` so every subsequent probe,
@@ -1542,6 +1585,8 @@ async fn run_environment_create(
                 // Its error names the step: "template" or "shadow pool".
                 // The driver first refuses a claim whose template isn't
                 // the environment's own.
+                let mut claim_opts = claim_opts;
+                populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
                 if let Err(e) = run_template_mutation(
                     authority,
                     &intent,
@@ -1578,6 +1623,14 @@ async fn run_environment_create(
                         runtime.claim_with_details(&placement, &claim_opts),
                     )
                     .await?;
+                    if !claim_opts.volumes.is_empty()
+                        && let Some(node_name) = created.node_name.as_deref()
+                    {
+                        codewire_orchestration_core::volumes::record_attached_volumes_node(
+                            &ctx.pool, env_id, node_name,
+                        )
+                        .await?;
+                    }
                     let claim = created.claim;
                     claim_freshly_created = created.freshly_created;
                     if !created.freshly_created {

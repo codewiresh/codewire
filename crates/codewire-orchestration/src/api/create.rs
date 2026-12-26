@@ -148,6 +148,9 @@ pub struct CreateEnvironmentBody {
     /// Optional local-to-cloud VM archive import specification
     /// (`docs/journeys/local-vm-export.md`).
     pub import_spec: Option<CreateImportSpec>,
+    /// Optional persistent volumes to attach as extra `virtio-blk` ext4 mounts
+    /// (Metal V2 standard isolation only).
+    pub volumes: Vec<super::volumes::EnvironmentVolumeMountInput>,
 }
 
 /// Mirrors `api.Preset` (the slice the create flow consumes).
@@ -1264,7 +1267,7 @@ async fn insert_environment_attempt(
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile, p.isolation_tier)?;
-    let (environment, prefetch, withheld_credentials) = if plain_create {
+    let (mut environment, prefetch, withheld_credentials) = if plain_create {
         super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
             p.user,
@@ -1879,6 +1882,19 @@ async fn insert_environment_attempt(
         )
         .await?;
     }
+    if !p.body.volumes.is_empty() {
+        let attached_volumes = super::volumes::attach_volumes_in_tx(
+            &mut transaction,
+            p.org_id,
+            &environment.id,
+            &environment.region,
+            p.isolation_tier,
+            &p.runtime.profile,
+            &p.body.volumes,
+        )
+        .await?;
+        environment.volumes = attached_volumes;
+    }
     if let Some(lease) = org_mutation_lease {
         lease.mark_admitted();
     }
@@ -1978,6 +1994,7 @@ fn build_plain_inserted_environment_with_selection(
         dedicated_cpu,
         desktop_wallpaper: p.body.desktop_wallpaper,
         cache_scope: p.body.cache_scope.clone(),
+        volumes: Vec::new(),
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
         started_at: None,
@@ -2379,6 +2396,11 @@ pub(crate) async fn create_environment_with_withheld_core(
     .await?;
 
     ensure_current_platform_runtime_support(&body)?;
+    super::volumes::validate_create_environment_volumes(
+        &body.volumes,
+        isolation_tier,
+        &runtime.profile,
+    )?;
     validate_environment_repository_mounts(&body.project_spec.repositories)?;
     validate_workspace_root_repository(
         &body.project_spec.repositories,
@@ -2460,6 +2482,11 @@ pub(crate) async fn create_environment_with_withheld_core(
                         })?;
                     }
                     ensure_current_platform_runtime_support(&body)?;
+                    super::volumes::validate_create_environment_volumes(
+                        &body.volumes,
+                        isolation_tier,
+                        &runtime.profile,
+                    )?;
                     validate_environment_repository_mounts(&body.project_spec.repositories)?;
                     validate_workspace_root_repository(
                         &body.project_spec.repositories,

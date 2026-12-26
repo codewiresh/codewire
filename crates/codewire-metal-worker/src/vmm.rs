@@ -142,6 +142,20 @@ pub struct VmmLaunchSpec {
     /// on the guest kernel command line. Strictly `false` by default and
     /// forbidden when `confidential` is `Some(_)`.
     pub nested_kvm: bool,
+    /// Optional persistent volume disks attached as extra `virtio-blk` devices
+    /// (`CWVOL0..CWVOL3`). Forbidden when `confidential` is `Some(_)`.
+    pub extra_volumes: Vec<VmmExtraVolume>,
+}
+
+/// Extra persistent volume disk attached to Cloud Hypervisor (`CWVOL0..CWVOL3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmmExtraVolume {
+    pub volume_id: String,
+    pub host_path: PathBuf,
+    pub serial: String,
+    pub mount_path: String,
+    pub read_only: bool,
+    pub direct_io: bool,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -261,6 +275,11 @@ impl CloudHypervisorArgs {
 
         match (&spec.launch_mode, &spec.confidential) {
             (LaunchMode::ColdBoot, Some(conf)) => {
+                if !spec.extra_volumes.is_empty() {
+                    return Err(WorkerError::Vmm(
+                        "persistent volumes are forbidden for confidential SEV-SNP VMs".into(),
+                    ));
+                }
                 validate_sev_snp_resources(spec.resources).map_err(WorkerError::InvalidRequest)?;
                 if !is_valid_host_data_hex(&conf.host_data_hex) {
                     return Err(WorkerError::InvalidRequest(
@@ -383,6 +402,23 @@ impl CloudHypervisorArgs {
                             spec.disk_path.display(),
                             direct_opts,
                             DEFAULT_DISK_RATE_LIMITER_ARGS
+                        ),
+                    ]);
+                }
+                for vol in &spec.extra_volumes {
+                    let readonly = if vol.read_only { "on" } else { "off" };
+                    let direct = if vol.direct_io { "on" } else { "off" };
+                    let rate_arg = if vol.read_only {
+                        String::new()
+                    } else {
+                        ",bw_size=1258291200,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=10000,ops_one_time_burst=10000,ops_refill_time=1000".to_owned()
+                    };
+                    args.extend([
+                        "--disk".to_owned(),
+                        format!(
+                            "path={},readonly={readonly},direct={direct},serial={},image_type=raw,sparse=on{rate_arg}",
+                            vol.host_path.display(),
+                            vol.serial,
                         ),
                     ]);
                 }
@@ -1915,6 +1951,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         }
     }
 

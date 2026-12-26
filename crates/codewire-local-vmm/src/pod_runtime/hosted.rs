@@ -104,6 +104,7 @@ pub(super) fn read_settings(
         binding_tls_roots: read_roots(&paths.binding_tls_roots)?,
         coordinator_extra_roots: read_roots(&paths.coordinator_extra_roots)?,
         preboot_without_tokens: false,
+        volume_mounts: Vec::new(),
     };
     settings
         .validate()
@@ -1048,6 +1049,7 @@ mod tests {
             binding_tls_roots: BTreeMap::new(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         };
         let mut attempts = Vec::new();
         send_settings_with_retry(
@@ -1103,6 +1105,7 @@ mod tests {
             binding_tls_roots: BTreeMap::new(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: true,
+            volume_mounts: Vec::new(),
         };
 
         // Pre-#8441 guest rejects both pubkey and preboot_without_tokens with early eof.
@@ -1166,6 +1169,7 @@ mod tests {
             binding_tls_roots: BTreeMap::new(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         };
         settings
             .environment

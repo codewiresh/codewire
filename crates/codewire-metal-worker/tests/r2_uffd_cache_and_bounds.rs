@@ -456,6 +456,7 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         inline_binding: None,
         confidential: None,
         nested_kvm: false,
+        extra_volumes: Vec::new(),
     };
 
     let custom_limits = DiskIoLimits {

@@ -80,6 +80,7 @@ pub mod terminal;
 #[cfg(test)]
 pub(crate) mod test_state;
 pub mod trust_report;
+pub mod volumes;
 
 use std::sync::Arc;
 

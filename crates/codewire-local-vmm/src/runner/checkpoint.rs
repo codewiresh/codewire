@@ -612,6 +612,7 @@ mod tests {
             root_disk_bytes: crate::runner::MINIMUM_ROOT_DISK_BYTES,
             unified_disk: false,
             state_disk_block_device: None,
+            extra_volumes: Vec::new(),
             vcpus: 2,
             memory_mib: 512,
             setup: None,

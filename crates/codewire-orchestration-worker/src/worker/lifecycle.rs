@@ -421,6 +421,10 @@ pub async fn handle_environment_stop(
                     runtime.members(&claim.placement, env_id, &backend.pod_name),
                 )
                 .await?;
+            let _ = codewire_orchestration_core::volumes::mark_environment_volumes_detaching(
+                &ctx.pool, env_id,
+            )
+            .await;
             if let Err(e) = authority
                 .run_external_mutation(STOP_MUTATION_STATES, runtime.scale_down(claim))
                 .await
@@ -474,6 +478,15 @@ pub async fn handle_environment_stop(
         // Design §10: the Pod is observed absent, so its binding is released. A
         // later start binds the new Pod UID.
         release_workspace_binding(runtime, authority, STOP_MUTATION_STATES).await?;
+    }
+    if let Err(error) =
+        codewire_orchestration_core::volumes::release_environment_volumes(&ctx.pool, env_id).await
+    {
+        tracing::warn!(
+            environment_id = env_id,
+            %error,
+            "environment.stop: failed to release persistent volume leases"
+        );
     }
     // B2c: with the Pod gone, a stopped confidential environment authorizes
     // no guest; the next start authorizes exactly what it boots.
@@ -1371,6 +1384,9 @@ pub async fn handle_environment_destroy(
     // Every cleanup step below belongs to this attempt's runtime absence
     // proof; the marker resolves only ambiguity that settled before it began.
     let absence_proof = RuntimeAbsenceProof::begin(&ctx.pool).await?;
+    let _ =
+        codewire_orchestration_core::volumes::mark_environment_volumes_detaching(&ctx.pool, env_id)
+            .await;
 
     port_dns::delete_port_dns_records_authoritative(
         ctx,
@@ -1483,6 +1499,18 @@ pub async fn handle_environment_destroy(
     {
         record_environment_error(&svc, authority, env_id, &format!("{error:#}")).await?;
         return Err(anyhow::anyhow!("release workspace binding: {error:#}"));
+    }
+    if let Err(error) =
+        codewire_orchestration_core::volumes::release_environment_volumes(&ctx.pool, env_id).await
+    {
+        record_environment_error(
+            &svc,
+            authority,
+            env_id,
+            &format!("release persistent volumes: {error:#}"),
+        )
+        .await?;
+        return Err(anyhow::anyhow!("release persistent volumes: {error:#}"));
     }
 
     if backend

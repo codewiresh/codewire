@@ -479,6 +479,7 @@ mod tests {
             binding_tls_roots: BTreeMap::new(),
             coordinator_extra_roots: BTreeMap::new(),
             preboot_without_tokens: false,
+            volume_mounts: Vec::new(),
         }
     }
 

@@ -1025,6 +1025,7 @@ mod tests {
             visibility: crate::api::environments::EnvironmentVisibility::Private,
             desktop_wallpaper: Default::default(),
             cache_scope: None,
+            volumes: Vec::new(),
             preset_id: None,
             env_type: "sandbox".to_owned(),
             name: Some("env-abcd".to_owned()),

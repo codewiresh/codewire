@@ -555,6 +555,7 @@ pub(crate) async fn admit_fork_environment(
         prewarm_browser: false,
         runtime_profile: None,
         import_spec: None,
+        volumes: Vec::new(),
     };
     timeouts::validate(
         &synthetic_create_body,

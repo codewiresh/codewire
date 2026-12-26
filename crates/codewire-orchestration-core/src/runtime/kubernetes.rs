@@ -245,6 +245,7 @@ impl RuntimeClaims for KubernetesDriver {
             host_public_key_openssh: None,
             defaults_generation: None,
             daemon_ready: false,
+            node_name: None,
         })
     }
 }

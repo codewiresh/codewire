@@ -154,6 +154,8 @@ pub struct ClaimCreated {
     /// True when the guest daemon reported ready inline in `POST /v1/vms`
     /// (#8109).
     pub daemon_ready: bool,
+    /// Optional worker node hostname that provisioned this VM (`metal-v2`).
+    pub node_name: Option<String>,
 }
 
 /// Live address of a just-bound Pod passed from `bind_before_ready` to
@@ -337,6 +339,7 @@ pub trait RuntimeClaims: Send + Sync {
             host_public_key_openssh: None,
             defaults_generation: None,
             daemon_ready: false,
+            node_name: None,
         })
     }
 }
@@ -382,6 +385,26 @@ pub trait RuntimeLifecycle: Send + Sync {
         let _ = req;
         anyhow::bail!(
             "metal-v2 R2 snapshot upload requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Creates or O(1)-forks a persistent volume on a `metal-v2` worker node.
+    async fn ensure_metal_volume(
+        &self,
+        node_name: Option<&str>,
+        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        let _ = (node_name, req);
+        anyhow::bail!(
+            "persistent volumes require MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
+        )
+    }
+
+    /// Deletes an unattached persistent volume on a `metal-v2` worker node.
+    async fn delete_metal_volume(&self, node_name: &str, volume_id: &str) -> anyhow::Result<()> {
+        let _ = (node_name, volume_id);
+        anyhow::bail!(
+            "persistent volumes require MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
         )
     }
 

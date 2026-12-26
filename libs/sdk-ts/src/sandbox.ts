@@ -7,6 +7,7 @@ import {
   type SandboxSnapshotLiveCheckpoint,
   type SandboxSnapshotState,
 } from "./snapshots.js";
+import type { SandboxVolumeMount } from "./volumes.js";
 import { Environment } from "./environment.js";
 import { Browser } from "./browser.js";
 import { Environments } from "./environments.js";
@@ -144,6 +145,8 @@ export interface SandboxCreateOptions extends SandboxClientOptions {
   isolationTier?: IsolationTier;
   visibility?: EnvironmentVisibility;
   network?: string;
+  /** Optional persistent volumes to mount inside the Sandbox (`CWVOL0..CWVOL3`). */
+  volumes?: SandboxVolumeMount[];
   /** Wait until the Sandbox reaches `"running"` before returning. Defaults to `true`. */
   wait?: boolean;
   /** Maximum milliseconds to wait for readiness when `wait` is true. Defaults to `300_000`. */
@@ -232,6 +235,13 @@ export type {
   SandboxSnapshotLiveCheckpoint,
   SandboxSnapshotState,
 };
+export type {
+  CreateVolumeOptions,
+  ListVolumesOptions,
+  PersistentVolume,
+  PersistentVolumeState,
+  SandboxVolumeMount,
+} from "./volumes.js";
 
 /** Options for `sandbox.terminal.open`. */
 export interface TerminalOpenOptions {
@@ -1251,6 +1261,13 @@ export class Sandboxes {
     if (opts.isolationTier !== undefined) request.isolation_tier = opts.isolationTier;
     if (opts.visibility !== undefined) request.visibility = opts.visibility;
     if (opts.network !== undefined) request.network = opts.network;
+    if (opts.volumes !== undefined && opts.volumes.length > 0) {
+      request.volumes = opts.volumes.map((v) => ({
+        volume_id: v.volumeId,
+        mount_path: v.mountPath,
+        read_only: v.readOnly ?? false,
+      }));
+    }
 
     const environment = await this.environments.create(request, {
       wait: opts.wait ?? true,

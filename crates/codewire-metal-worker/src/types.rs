@@ -197,6 +197,21 @@ pub struct CreateVmRequest {
     /// forbidden when `confidential` is `Some(_)`.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Optional persistent block volumes attached to this VM (`CWVOL0..CWVOL3`).
+    /// Forbidden when `confidential` is `Some(_)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VmVolumeAttachment>,
+}
+
+/// Persistent volume mount specification passed in [`CreateVmRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmVolumeAttachment {
+    pub volume_id: String,
+    pub serial: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub read_only: bool,
+    pub size_gib: u32,
 }
 
 /// Optional JSON request body for `POST /v1/vms/{vm_id}/start` (#8399).
@@ -236,6 +251,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("inline_binding", &self.inline_binding)
             .field("confidential", &self.confidential)
             .field("nested_kvm", &self.nested_kvm)
+            .field("volumes", &self.volumes)
             .finish()
     }
 }
@@ -687,6 +703,7 @@ mod tests {
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
+            volumes: Vec::new(),
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));

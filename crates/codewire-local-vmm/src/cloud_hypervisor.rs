@@ -259,7 +259,22 @@ pub struct CloudHypervisorConfig {
     /// Intel VMX / AMD SVM nested virtualization to the guest (opt-in for
     /// local Linux VMs; default `false`).
     pub nested_kvm: bool,
+    /// Optional persistent volumes attached as extra `virtio-blk` devices
+    /// (`CWVOL0..CWVOL3`).
+    pub extra_volumes: Vec<ExtraVolumeDisk>,
 }
+
+pub use crate::runner::ExtraVolumeDisk;
+
+/// Default per-volume inline rate limiter (1200 MiB/s, 10,000 IOPS) so
+/// attached volumes sustain NVMe sequential reads without uncapped starvation.
+const DEFAULT_VOLUME_DISK_RATE_LIMITER: DiskRateLimiter = DiskRateLimiter {
+    bw_bytes_per_sec: 1_200 * 1024 * 1024,
+    bw_one_time_burst: 1_200 * 1024 * 1024,
+    ops_per_sec: 10_000,
+    ops_one_time_burst: 10_000,
+    refill_time_ms: 1_000,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtioFsConfig {
@@ -297,6 +312,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("checkpoint_dir", &self.checkpoint_dir)
             .field("verbose_kernel_boot", &self.verbose_kernel_boot)
             .field("nested_kvm", &self.nested_kvm)
+            .field("extra_volumes_count", &self.extra_volumes.len())
             .finish()
     }
 }
@@ -458,6 +474,7 @@ impl CloudHypervisorConfig {
             checkpoint_dir: None,
             verbose_kernel_boot: false,
             nested_kvm: false,
+            extra_volumes: Vec::new(),
         };
         config.validate()?;
         Ok(config)
@@ -520,6 +537,26 @@ impl CloudHypervisorConfig {
         directory: Option<PathBuf>,
     ) -> Result<Self, CloudHypervisorConfigError> {
         self.checkpoint_dir = directory;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Attach validated persistent volume block devices (`CWVOL0..CWVOL3`).
+    pub fn with_extra_volumes(
+        mut self,
+        volumes: Vec<ExtraVolumeDisk>,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        let hosted_mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount> = volumes
+            .iter()
+            .map(|v| codewire_vmm_guest_probe::volumes::HostedVolumeMount {
+                serial: v.serial.clone(),
+                mount_path: v.mount_path.clone(),
+                read_only: v.read_only,
+            })
+            .collect();
+        codewire_vmm_guest_probe::volumes::validate_volume_mounts(&hosted_mounts)
+            .map_err(|_| CloudHypervisorConfigError::InvalidFlagValue { flag: "--disk" })?;
+        self.extra_volumes = volumes;
         self.validate()?;
         Ok(self)
     }
@@ -843,6 +880,24 @@ impl CloudHypervisorConfig {
             ),
         );
         self.push_optional_read_only_disks(&mut arguments)?;
+        for (index, volume) in self.extra_volumes.iter().enumerate() {
+            let readonly = if volume.read_only { "on" } else { "off" };
+            let direct = if volume.direct { "on" } else { "off" };
+            let vol_rate_limit = if volume.read_only {
+                String::new()
+            } else {
+                format!(",{}", DEFAULT_VOLUME_DISK_RATE_LIMITER.to_ch_args())
+            };
+            push_option(
+                &mut arguments,
+                "--disk",
+                format!(
+                    "path={},readonly={readonly},direct={direct},id=cw-vol-{index},serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{vol_rate_limit}",
+                    display(&volume.path)?,
+                    volume.serial,
+                ),
+            );
+        }
         for (index, share) in self.virtiofs.iter().enumerate() {
             push_option(
                 &mut arguments,
@@ -897,7 +952,8 @@ impl CloudHypervisorConfig {
                 + usize::from(self.docker_disk.is_some())
                 + usize::from(self.setup_disk.is_some())
                 + usize::from(self.cw_runtime_disk.is_some())
-                + usize::from(self.image_disk.is_some()),
+                + usize::from(self.image_disk.is_some())
+                + self.extra_volumes.len(),
             expected_fs_count: self.virtiofs.len(),
             expected_balloon: self.uses_free_page_reporting(),
             expected_nested_kvm: self.nested_kvm,
@@ -961,6 +1017,7 @@ impl CloudHypervisorConfig {
         if let Some(image) = &self.image_disk {
             paths.push(image.as_path());
         }
+        paths.extend(self.extra_volumes.iter().map(|vol| vol.path.as_path()));
         paths.extend(self.virtiofs.iter().map(|share| share.socket.as_path()));
         if let Some(directory) = &self.checkpoint_dir {
             paths.push(directory.as_path());
@@ -2357,5 +2414,54 @@ mod tests {
             stripped.validate_allowlist(),
             Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cpus" })
         ));
+    }
+
+    #[test]
+    fn extra_volume_disks_emit_validated_virtio_blk_flags() {
+        let cfg = config()
+            .with_extra_volumes(vec![
+                ExtraVolumeDisk {
+                    path: PathBuf::from("/var/lib/cw-metal-worker/vms/sbx-1/vol-0.raw"),
+                    serial: "CWVOL0".to_owned(),
+                    mount_path: "/mnt/data".to_owned(),
+                    read_only: false,
+                    direct: true,
+                },
+                ExtraVolumeDisk {
+                    path: PathBuf::from("/var/lib/cw-metal-worker/vms/sbx-1/vol-1.raw"),
+                    serial: "CWVOL1".to_owned(),
+                    mount_path: "/mnt/shared".to_owned(),
+                    read_only: true,
+                    direct: false,
+                },
+            ])
+            .unwrap();
+        let cmd = cfg.command().unwrap();
+        let disks: Vec<&str> = cmd
+            .arguments
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--disk").then(|| pair[1].to_str()).flatten())
+            .collect();
+        assert_eq!(disks.len(), 5);
+        assert!(disks.iter().any(|d| d.contains("serial=CWVOL0")
+            && d.contains("readonly=off")
+            && d.contains("direct=on")
+            && d.contains("id=cw-vol-0")));
+        assert!(disks.iter().any(|d| d.contains("serial=CWVOL1")
+            && d.contains("readonly=on")
+            && d.contains("direct=off")
+            && d.contains("id=cw-vol-1")));
+
+        assert!(
+            config()
+                .with_extra_volumes(vec![ExtraVolumeDisk {
+                    path: PathBuf::from("/var/lib/cw-metal-worker/vms/sbx-1/vol-0.raw"),
+                    serial: "CWVOL0".to_owned(),
+                    mount_path: "/etc/passwd".to_owned(),
+                    read_only: false,
+                    direct: true,
+                }])
+                .is_err()
+        );
     }
 }

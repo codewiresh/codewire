@@ -684,6 +684,15 @@ impl DmThinPool {
         )))
     }
 
+    pub(crate) fn apply_device_ownership_for_volume(
+        &self,
+        device_path: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), WorkerError> {
+        self.apply_device_ownership(device_path, uid, gid)
+    }
+
     fn apply_device_ownership(
         &self,
         device_path: &Path,
@@ -793,6 +802,11 @@ pub fn template_lv_name(disk_gib: u32) -> Result<String, WorkerError> {
     let name = format!("cw-tpl-{disk_gib}g");
     validate_lvm_name(&name, "template logical volume")?;
     Ok(name)
+}
+
+/// Derive the deterministic LVM thin LV name for a persistent volume (`cw-vol-<id>`).
+pub fn persistent_volume_lv_name(volume_id: &str) -> Result<String, WorkerError> {
+    bounded_prefixed_lv_name("cw-vol-", volume_id)
 }
 
 /// Derive the deterministic read-only LVM thin LV name for a content-addressed

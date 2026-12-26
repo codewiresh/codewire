@@ -197,6 +197,7 @@ pub async fn try_metal_v2_inline_create(
         &row,
         authority.operation_generation(),
     );
+    super::populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
     // Build unsigned inline binding inputs so `MetalDriver` can sign a
     // `SignedInlineBinding` (bound to the per-VM `daemon_token`) and deliver
     // it over `HostedMessage::Tokens` on warm claims (#8109).
@@ -325,6 +326,12 @@ pub async fn try_metal_v2_inline_create(
             if let Some(handle) = ca_prewarm {
                 handle.abort();
             }
+            if !claim_opts.volumes.is_empty() {
+                let _ = codewire_orchestration_core::volumes::release_environment_volumes(
+                    &ctx.pool, env_id,
+                )
+                .await;
+            }
             if let Some((_, pre_claim_uid)) = precommitted_credentialed_binding.as_ref()
                 && let Err(cleanup_err) =
                     release_precommitted_credentialed_inline_tx1(&ctx.pool, env_id, pre_claim_uid)
@@ -350,6 +357,14 @@ pub async fn try_metal_v2_inline_create(
         )
     {
         handle.abort();
+    }
+    if !claim_opts.volumes.is_empty()
+        && let Some(node_name) = created.node_name.as_deref()
+    {
+        codewire_orchestration_core::volumes::record_attached_volumes_node(
+            &ctx.pool, env_id, node_name,
+        )
+        .await?;
     }
     let claim_elapsed = claim_started.elapsed();
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
@@ -1435,6 +1450,7 @@ mod tests {
             host_public_key_openssh: None,
             defaults_generation: Some(2),
             daemon_ready: true,
+            node_name: None,
         };
 
         // Matching inline_bound + daemon_ready + defaults_generation folds readiness.

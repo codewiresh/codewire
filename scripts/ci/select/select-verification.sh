@@ -2202,6 +2202,8 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration-core/src/egress/front_door_hosts.rs|\
       crates/codewire-orchestration/src/api/presets.rs|\
       crates/codewire-orchestration/src/api/snapshots.rs|\
+      crates/codewire-orchestration/src/api/volumes.rs|\
+      crates/codewire-orchestration-core/src/volumes.rs|\
       crates/codewire-orchestration-core/src/confidential_storage.rs|\
       crates/codewire-orchestration-core/src/ram_blob/*|\
       crates/codewire-orchestration-core/src/sandbox/direct_pool/blank_pvc_store.rs|\
