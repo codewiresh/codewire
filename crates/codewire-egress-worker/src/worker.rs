@@ -627,12 +627,27 @@ impl EgressBroker for IpcEgressBroker {
         Ok(Box::pin(stream))
     }
 
+    fn supports_outbound_udp(&self) -> bool {
+        true
+    }
+
     async fn authorize_udp(&self, flow: UdpFlow) -> io::Result<()> {
         let destination = crate::session::udp_runtime::admit_guest_udp_flow(self.addresses, flow)?;
         self.client
             .authorize_udp(destination)
             .await
             .map_err(ipc_broker_error)
+    }
+
+    async fn connect_udp(&self, flow: UdpFlow) -> io::Result<BoxedUdpFlow> {
+        let destination = crate::session::udp_runtime::admit_guest_udp_flow(self.addresses, flow)?;
+        let descriptor = self
+            .client
+            .connect_udp(destination)
+            .await
+            .map_err(ipc_broker_error)?;
+        let flow = transferred_udp_flow(descriptor)?;
+        Ok(Arc::new(flow))
     }
 
     async fn refuse_udp(&self, destination: SocketAddr) -> io::Result<()> {
@@ -978,6 +993,103 @@ impl AsyncWrite for TransferredStream {
             Poll::Ready(Err(io::Error::last_os_error()))
         } else {
             Poll::Ready(Ok(()))
+        }
+    }
+}
+
+/// Connected outbound UDP socket received from the egress broker over
+/// `SCM_RIGHTS`. Uses `read(2)` / `write(2)` so the confined worker's seccomp
+/// filter does not need `sendto` or `recvfrom`.
+pub struct TransferredUdpFlow {
+    /// Present until drop, which shuts the socket down and hands the
+    /// descriptor away to be closed.
+    descriptor: Option<AsyncFd<OwnedFd>>,
+}
+
+impl TransferredUdpFlow {
+    fn descriptor(&self) -> &AsyncFd<OwnedFd> {
+        self.descriptor
+            .as_ref()
+            .expect("a transferred UDP flow holds its descriptor until drop")
+    }
+}
+
+impl Drop for TransferredUdpFlow {
+    fn drop(&mut self) {
+        let Some(descriptor) = self.descriptor.take() else {
+            return;
+        };
+        let descriptor = descriptor.into_inner();
+        // SAFETY: shutdown(2) on a descriptor this flow owns; a failure, as
+        // for one that is already shut down, leaves nothing to undo.
+        unsafe {
+            libc::shutdown(descriptor.as_raw_fd(), libc::SHUT_RDWR);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(move || drop(descriptor)));
+            return;
+        }
+        drop(descriptor);
+    }
+}
+
+pub fn transferred_udp_flow(descriptor: OwnedFd) -> io::Result<TransferredUdpFlow> {
+    // SAFETY: F_GETFL and F_SETFL take integer arguments and no pointer, on a
+    // descriptor `descriptor` owns for the whole call.
+    let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1
+        // SAFETY: F_SETFL takes integer arguments and no pointer, on a descriptor
+        // `descriptor` owns for the whole call.
+        || unsafe {
+            libc::fcntl(
+                descriptor.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // RUSTSEC-2026-0386: an owned `OwnedFd` is outside `AsyncFd::new`'s unsound case; `register` migration is #3249.
+    #[allow(deprecated)]
+    let descriptor = AsyncFd::new(descriptor)?;
+    Ok(TransferredUdpFlow {
+        descriptor: Some(descriptor),
+    })
+}
+
+#[async_trait]
+impl UdpDatagramFlow for TransferredUdpFlow {
+    async fn send(&self, payload: &[u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.descriptor().writable().await?;
+            let write_closed = ready.ready().is_write_closed();
+            match ready
+                .try_io(|descriptor| send_worker_bytes(descriptor.get_ref().as_raw_fd(), payload))
+            {
+                Ok(result) => return result,
+                Err(_) if write_closed => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.descriptor().readable().await?;
+            // On Linux, `shutdown(SHUT_RDWR)` on a non-blocking `SOCK_DGRAM`
+            // raises `EPOLLHUP` while `read(2)` still returns `EAGAIN` when
+            // the receive queue is empty; treat `WouldBlock` with `read_closed`
+            // as immediate EOF so revoked flows tear down without spinning.
+            let read_closed = ready.ready().is_read_closed();
+            match ready
+                .try_io(|descriptor| read_worker_bytes(descriptor.get_ref().as_raw_fd(), buf))
+            {
+                Ok(result) => return result,
+                Err(_) if read_closed => return Ok(0),
+                Err(_) => continue,
+            }
         }
     }
 }
@@ -2508,6 +2620,78 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confined_transferred_udp_flow_uses_only_read_write_authority() {
+        const CHILD_MARKER: &str = "CODEWIRE_TEST_TRANSFERRED_UDP_SECCOMP";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            client.connect(peer.local_addr().unwrap()).unwrap();
+            peer.connect(client.local_addr().unwrap()).unwrap();
+            client.set_nonblocking(true).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            assert_eq!(
+                // SAFETY: the call takes integer arguments and no pointer, so it cannot touch this
+                // process's memory.
+                unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+                0
+            );
+            install_network_worker_seccomp().unwrap();
+            let descriptor = OwnedFd::from(client);
+            let transferred = {
+                let _runtime_context = runtime.enter();
+                transferred_udp_flow(descriptor).unwrap()
+            };
+            runtime.block_on(async {
+                let sent = transferred.send(b"worker-udp-out").await.unwrap();
+                assert_eq!(sent, b"worker-udp-out".len());
+                let mut received = [0_u8; 32];
+                let n =
+                    // SAFETY: the buffer is live, mutably borrowed and passed with its exact
+                    // length, so read writes at most that many bytes into it.
+                    unsafe { libc::read(peer.as_raw_fd(), received.as_mut_ptr().cast(), received.len()) };
+                assert_eq!(n, b"worker-udp-out".len() as isize);
+                assert_eq!(&received[..n as usize], b"worker-udp-out");
+
+                assert_eq!(
+                    // SAFETY: the buffer is a live slice passed with its exact length; write only
+                    // reads it.
+                    unsafe {
+                        libc::write(
+                            peer.as_raw_fd(),
+                            b"broker-udp-in".as_ptr().cast(),
+                            b"broker-udp-in".len(),
+                        )
+                    },
+                    b"broker-udp-in".len() as isize
+                );
+                let mut returned = [0_u8; 32];
+                let n = transferred.recv(&mut returned).await.unwrap();
+                assert_eq!(&returned[..n], b"broker-udp-in");
+            });
+            assert_eq!(
+                // SAFETY: the call takes integer arguments and no pointer, so it cannot touch this
+                // process's memory.
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) },
+                -1
+            );
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("worker::tests::confined_transferred_udp_flow_uses_only_read_write_authority")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     async fn authenticate_guest_endpoint(
         stream: &mut DuplexStream,
         key: &NetworkKey,
@@ -2930,5 +3114,226 @@ mod tests {
 
         drop(ipc_broker);
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn ipc_egress_broker_connect_udp_round_trips_and_tears_down_on_revocation() {
+        use codewire_egress_broker::adapters::SystemUdpConnector;
+        use codewire_egress_broker::ipc::{BROKER_IPC_SESSIONS, serve_broker_ipc};
+        use codewire_egress_broker::{
+            BrokerAdapterFailure, DnsResolver, DnsResolverOutcome, DnsResolverRequest,
+            PolicyEgressBroker, SystemBrokerClock, TcpConnector,
+        };
+        use codewire_egress_policy::intercept::{InterceptBinding, InterceptSet};
+        use codewire_egress_policy::lease::{DnsAddress, DnsResolution};
+        use codewire_egress_policy::{
+            CompiledPolicy, EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction, PolicyDocument,
+            PolicyRule, RouteClass,
+        };
+        use tokio::net::UnixStream;
+
+        const PUBLIC_V4: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+        const HOST: &str = "ipc-udp-connect.example.com";
+
+        struct StaticResolver;
+
+        #[async_trait]
+        impl DnsResolver for StaticResolver {
+            async fn resolve(
+                &self,
+                request: DnsResolverRequest,
+            ) -> Result<DnsResolverOutcome, BrokerAdapterFailure> {
+                if request.name() == HOST && request.family() == DnsRecordFamily::Ipv4 {
+                    Ok(DnsResolverOutcome::Positive(
+                        DnsResolution::new(
+                            vec![],
+                            vec![DnsAddress::new(IpAddr::V4(PUBLIC_V4), 60).unwrap()],
+                        )
+                        .unwrap(),
+                    ))
+                } else {
+                    Ok(DnsResolverOutcome::NameError)
+                }
+            }
+        }
+
+        struct NoopTcpConnector;
+
+        #[async_trait]
+        impl TcpConnector for NoopTcpConnector {
+            type Stream = UnixStream;
+
+            async fn connect(
+                &self,
+                _destination: SocketAddr,
+            ) -> Result<Self::Stream, BrokerAdapterFailure> {
+                Err(BrokerAdapterFailure::Unavailable)
+            }
+        }
+
+        let policy = CompiledPolicy::compile(PolicyDocument {
+            version: POLICY_SCHEMA_VERSION,
+            default: PolicyAction::Deny,
+            platform_peers: Vec::new(),
+            rules: vec![
+                PolicyRule {
+                    id: "allow-dns".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Dns],
+                    destinations: vec![HOST.to_owned()],
+                    cidrs: Vec::new(),
+                    ports: Vec::new(),
+                    route_classes: vec![RouteClass::General],
+                },
+                PolicyRule {
+                    id: "allow-udp".to_owned(),
+                    action: PolicyAction::Allow,
+                    protocols: vec![EgressProtocol::Udp],
+                    destinations: vec![HOST.to_owned()],
+                    cidrs: Vec::new(),
+                    ports: vec![3478, 443],
+                    route_classes: vec![RouteClass::General],
+                },
+            ],
+        })
+        .unwrap();
+        let intercepts =
+            InterceptSet::new(vec![InterceptBinding::new(HOST, 443).unwrap()]).unwrap();
+        let digest = policy.digest();
+        let policy_broker = Arc::new(
+            PolicyEgressBroker::new(
+                policy,
+                RouteClass::General,
+                Arc::new(StaticResolver),
+                Arc::new(NoopTcpConnector),
+                Arc::new(SystemBrokerClock::new()),
+            )
+            .with_udp_connector(Arc::new(SystemUdpConnector::new())),
+        );
+        let _ = policy_broker.replace_intercepts(intercepts).await;
+
+        let mut client_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        let mut server_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        for _ in 0..BROKER_IPC_SESSIONS {
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            client_streams.push(client_stream);
+            server_streams.push(server_stream);
+        }
+
+        let (vm_id, generation) = identity();
+        let binding = BrokerIpcBinding::new(vm_id, generation, digest).unwrap();
+        let raw_key = [0x6b_u8; codewire_egress_broker::ipc::BROKER_IPC_KEY_LEN];
+        let server_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+        let client_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+
+        let server = tokio::spawn(serve_broker_ipc(
+            server_streams,
+            binding,
+            server_key,
+            Arc::clone(&policy_broker),
+        ));
+        let ipc_broker = IpcEgressBroker::new(
+            client_streams,
+            binding,
+            client_key,
+            SessionAddresses::STANDARD,
+        )
+        .unwrap();
+        assert!(ipc_broker.supports_outbound_udp());
+
+        // Populate DNS lease for HOST -> PUBLIC_V4.
+        let query_pkt = dns_query_packet(WORKER_IP, 53, HOST);
+        let question =
+            codewire_netstack::parse_ipv4_dns_question(&query_pkt, WORKER_IP, 1_232).unwrap();
+        let dns = ipc_broker.resolve_dns(&question).await.unwrap();
+        assert_eq!(dns.answer, DnsAnswer::Ipv4(PUBLIC_V4));
+
+        // Opted-in UDP 3478 connects over OP_CONNECT_UDP and returns a live TransferredUdpFlow.
+        let flow = tokio::time::timeout(
+            Duration::from_secs(2),
+            ipc_broker.connect_udp(UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 41_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            }),
+        )
+        .await
+        .expect("connect_udp must not hang")
+        .expect("opted-in UDP 3478 must connect over IPC");
+        assert_eq!(policy_broker.passed_flows().await, 1);
+
+        // Intercepted UDP 443 and protected loopback are refused without passing a socket.
+        for refused in [
+            SocketAddr::new(IpAddr::V4(PUBLIC_V4), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478),
+        ] {
+            let err = match ipc_broker
+                .connect_udp(UdpFlow {
+                    source: SocketAddr::new(IpAddr::V4(GUEST_IP), 41_001),
+                    destination: refused,
+                })
+                .await
+            {
+                Ok(_) => panic!("refused UDP destination {refused} must fail closed"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(policy_broker.passed_flows().await, 1);
+
+        // Spoofed guest source IP and zero ports are rejected locally before IPC.
+        for bad in [
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), 41_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            },
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 0),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 3478),
+            },
+            UdpFlow {
+                source: SocketAddr::new(IpAddr::V4(GUEST_IP), 41_000),
+                destination: SocketAddr::new(IpAddr::V4(PUBLIC_V4), 0),
+            },
+        ] {
+            let err = match ipc_broker.connect_udp(bad).await {
+                Ok(_) => panic!("invalid guest tuple {bad:?} must fail closed"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Tightening policy to `locked` revokes the passed UDP socket immediately:
+        // recv wakes with EOF/error and send fails closed.
+        let recv_flow = Arc::clone(&flow);
+        let recv_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            recv_flow.recv(&mut buf).await
+        });
+        tokio::task::yield_now().await;
+        let replacement = policy_broker.replace_policy(CompiledPolicy::locked()).await;
+        assert_eq!(replacement.refused_flows().len(), 1);
+        assert_eq!(policy_broker.passed_flows().await, 0);
+
+        let recv_result = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("revoked UDP flow recv must wake immediately")
+            .unwrap();
+        assert!(
+            matches!(recv_result, Ok(0) | Err(_)),
+            "revoked UDP flow recv must end with EOF or error, got {recv_result:?}"
+        );
+        let send_result = tokio::time::timeout(Duration::from_secs(2), flow.send(b"after-revoke"))
+            .await
+            .expect("revoked UDP flow send must not hang");
+        assert!(
+            send_result.is_err(),
+            "revoked UDP flow send must fail closed, got {send_result:?}"
+        );
+
+        drop(flow);
+        drop(ipc_broker);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("broker IPC server must exit after client drop");
     }
 }

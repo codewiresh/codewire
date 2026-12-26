@@ -97,8 +97,9 @@ mod tests {
             let dns = std::net::UdpSocket::bind(("0.0.0.0", 0)).unwrap();
             announce_udp_port(&dns);
             dns.send_to(b"query", "127.0.0.1:53").unwrap();
-            let refused = dns.send_to(b"query", "127.0.0.1:9").unwrap_err();
-            assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+            // Opt-in outbound UDP is enforced by the broker's policy rather
+            // than Seatbelt, so non-53 UDP datagrams are permitted here.
+            dns.send_to(b"opt-in-udp", "127.0.0.1:9").unwrap();
             dns.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
             let mut reply = [0_u8; 5];

@@ -5,16 +5,16 @@ use std::ffi::CStr;
 use std::io;
 
 /// The general egress broker's profile: everything is denied except dialing
-/// TCP to any address and the broker's own DNS. Hickory binds its own UDP
-/// port, sends each query to port 53 and receives the reply unconnected, so
-/// it needs a UDP bind and inbound UDP; Seatbelt matches inbound datagrams
-/// only by their local address. TCP to port 53 (the truncation fallback) is
-/// ordinary outbound TCP. Files, processes, signals, Mach services, Unix
-/// sockets, TCP listeners and UDP to any other port are refused. The egress
-/// policy, not this profile, decides which destinations the broker dials.
+/// TCP, opt-in outbound UDP, and the broker's own DNS. Hickory binds its own
+/// UDP port, sends each query to port 53 and receives the reply unconnected,
+/// and opt-in workload UDP binds and connects per-flow sockets; Seatbelt
+/// matches inbound datagrams only by their local address. Files, processes,
+/// signals, Mach services, Unix sockets and TCP listeners are refused. The
+/// egress policy, not this profile, decides which TCP and UDP destinations
+/// the broker dials (#6844).
 const EGRESS_BROKER_PROFILE: &CStr = c"(version 1)(deny default)\
 (allow network-outbound (remote tcp \"*:*\"))\
-(allow network-outbound (remote udp \"*:53\"))\
+(allow network-outbound (remote udp \"*:*\"))\
 (allow network-bind (local udp \"*:*\"))\
 (allow network-inbound (local udp \"*:*\"))";
 

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::broker_control::ControlFrame;
-use codewire_egress_broker::adapters::{SystemDnsResolver, SystemTcpConnector};
+use codewire_egress_broker::adapters::{SystemDnsResolver, SystemTcpConnector, SystemUdpConnector};
 use codewire_egress_broker::ipc::{
     BROKER_IPC_KEY_LEN, BROKER_IPC_SESSIONS, BrokerIpcBinding, BrokerIpcKey, serve_broker_ipc,
 };
@@ -516,7 +516,8 @@ async fn run_broker(
         Arc::new(resolver),
         Arc::new(SystemTcpConnector::new()),
         Arc::new(SystemBrokerClock::new()),
-    );
+    )
+    .with_udp_connector(Arc::new(SystemUdpConnector::new()));
     if let Some(fold) = &refusals {
         broker = broker.with_refusal_fold(Arc::clone(fold));
     }
