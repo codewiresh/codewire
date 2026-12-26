@@ -82,6 +82,7 @@ python_files=()
 existing_files=()
 proto_changed=false
 dashboard_changed=false
+sdk_ts_changed=false
 migrations_changed=false
 dashboard_web_changed=false
 design_js_changed=false
@@ -117,6 +118,9 @@ while IFS= read -r path; do
   case "$path" in
     proto/*) proto_changed=true ;;
     apps/dashboard/* | packages/*) dashboard_changed=true ;;
+  esac
+  case "$path" in
+    libs/sdk-ts/* | packages/codewire-proto-ts/*) sdk_ts_changed=true ;;
   esac
   case "$path" in
     crates/codewire-server-core/migrations/* | crates/codewire-server-core/src/migrate.rs | crates/codewire-server-core/tests/org_deletion_lifecycle.rs)
@@ -281,6 +285,28 @@ dashboard_typecheck() {
 }
 if [ "$dashboard_changed" = true ]; then
   step dashboard-typecheck dashboard_typecheck
+fi
+
+sdk_ts_tests() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo 'push-check: sdk-ts-tests requires node (>=22) on PATH' >&2
+    return 1
+  fi
+  (
+    cd libs/sdk-ts
+    if [ ! -d node_modules/typescript ] || [ ! -f node_modules/.package-lock.json ] \
+      || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+      if ! command -v npm >/dev/null 2>&1; then
+        echo 'push-check: sdk-ts-tests requires npm on PATH to install libs/sdk-ts/node_modules' >&2
+        return 1
+      fi
+      npm ci --silent --install-links --ignore-scripts
+    fi
+    node scripts/run-tests.mjs
+  )
+}
+if [ "$proto_changed" = true ] || [ "$sdk_ts_changed" = true ]; then
+  step sdk-ts-tests sdk_ts_tests
 fi
 
 # Fast (<2s) deterministic static guards (#6990): catch migration checksum/FK,
