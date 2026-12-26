@@ -1153,21 +1153,15 @@ impl HostedGuestVmmBackend {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        let total_vcpus = std::env::var("CW_METAL_TOTAL_VCPUS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(256);
+        if cpu_burst_max_vcpus > 0 {
+            tracing::warn!(
+                configured_cpu_burst_max_vcpus = cpu_burst_max_vcpus,
+                "CW_METAL_CPU_BURST_MAX_VCPUS is ignored for warm-pool and golden-snapshot shapes; enforcing exact requested vCPUs"
+            );
+        }
         let warm_pool = match std::env::var(CW_METAL_WARM_POOL_SHAPES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => {
-                let mut targets = parse_warm_pool_shapes(raw.trim())?;
-                for target in &mut targets {
-                    target.shape.vcpus = crate::manager::MetalVmManager::effective_burst_vcpus(
-                        target.shape.vcpus,
-                        false,
-                        cpu_burst_max_vcpus,
-                        total_vcpus,
-                    );
-                }
+                let targets = parse_warm_pool_shapes(raw.trim())?;
                 if targets.is_empty() {
                     None
                 } else {

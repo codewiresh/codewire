@@ -286,7 +286,7 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
     // (8c/8192MiB/20GiB) currently mid-boot (8320 MiB) = 11776 MiB warm_pool.
     vmm.set_scheduler_hints(
         vec![WarmPoolSlotHint {
-            vcpus: 8,
+            vcpus: 1,
             memory_mib: 1_024,
             disk_gib: 20,
             image_ref: None,
@@ -295,7 +295,7 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
         Vec::new(),
     );
     vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
-        vcpus: 8,
+        vcpus: 4,
         memory_mib: 8_192,
         disk_gib: 20,
         image_ref: None,
@@ -333,9 +333,9 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // Matching 4c/8G VM (burst-normalized to 8c/8192MiB/20GiB) waits for the
-    // in-flight refill to promote into `ready`, claims its warm credit, and
-    // succeeds with 201 Created without exceeding the 16 GiB cgroup ceiling.
+    // Matching 4c/8G VM waits for the in-flight 4c/8G refill to promote into
+    // `ready`, claims its warm credit, and succeeds with 201 Created without
+    // exceeding the 16 GiB cgroup ceiling.
     let vmm_bg = Arc::clone(&vmm);
     let refill_task = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -354,7 +354,7 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
     let vmm = Arc::new(InProcessVmmBackend::new());
     vmm.set_scheduler_hints(
         vec![WarmPoolSlotHint {
-            vcpus: 8,
+            vcpus: 1,
             memory_mib: 1_024,
             disk_gib: 20,
             image_ref: None,
@@ -363,7 +363,7 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
         Vec::new(),
     );
     vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
-        vcpus: 8,
+        vcpus: 4,
         memory_mib: 8_192,
         disk_gib: 20,
         image_ref: None,

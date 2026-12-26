@@ -551,6 +551,12 @@ async fn async_main() -> anyhow::Result<()> {
     let cpu_burst_max_vcpus: u32 = env_or(None, "CW_METAL_CPU_BURST_MAX_VCPUS", 0, |s| {
         s.parse().map_err(Into::into)
     })?;
+    if cpu_burst_max_vcpus > 0 {
+        tracing::warn!(
+            configured_cpu_burst_max_vcpus = cpu_burst_max_vcpus,
+            "CW_METAL_CPU_BURST_MAX_VCPUS is ignored; enforcing exact requested vCPU shapes"
+        );
+    }
     let dm_thin_pool = codewire_metal_worker::dm_thin::DmThinPool::from_env()
         .context("configure dm-thin block storage pool")?
         .map(Arc::new);

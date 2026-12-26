@@ -793,30 +793,23 @@ impl MetalVmManager {
         self
     }
 
-    /// Configure the maximum bounded burst vCPU ceiling granted to
-    /// non-dedicated VMs (`0` disables bursting and pins VMs 1:1).
-    pub fn with_cpu_burst_max_vcpus(mut self, max_vcpus: u32) -> Self {
-        self.cpu_burst_max_vcpus = max_vcpus.min(256);
+    /// Retained for builder compatibility. CPU burst overcommit is disabled so
+    /// every Metal V2 VM strictly enforces its requested vCPU shape (`sm`/`md`/`lg`/`xl`).
+    pub fn with_cpu_burst_max_vcpus(mut self, _max_vcpus: u32) -> Self {
+        self.cpu_burst_max_vcpus = 0;
         self
     }
 
-    /// Resolve the bounded vCPU count for a VM's cgroup `cpu.max` and guest
-    /// topology: dedicated-CPU VMs stay strictly 1:1, while burstable VMs may
-    /// burst up to `min(cpu_burst_max_vcpus, total_vcpus, 256)` with CFS
-    /// `cpu.weight` proportional to their billed `requested_vcpus`.
+    /// Resolve the vCPU count for a VM's cgroup `cpu.max` and guest topology.
+    /// Always enforces exact 1:1 requested vCPUs so smaller shapes (`sm`/`md`/`lg`)
+    /// never expose unthrottled extra vCPUs inside the guest.
     pub fn effective_burst_vcpus(
         requested_vcpus: u32,
-        dedicated_cpu: bool,
-        cpu_burst_max_vcpus: u32,
-        total_vcpus: u32,
+        _dedicated_cpu: bool,
+        _cpu_burst_max_vcpus: u32,
+        _total_vcpus: u32,
     ) -> u32 {
-        if dedicated_cpu || cpu_burst_max_vcpus <= requested_vcpus {
-            return requested_vcpus;
-        }
-        cpu_burst_max_vcpus
-            .min(total_vcpus)
-            .min(256)
-            .max(requested_vcpus)
+        requested_vcpus
     }
 
     /// Configure the bearer token presented when fetching snapshot manifests
@@ -3016,22 +3009,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cpu_burst_grants_bounded_headroom_only_for_non_dedicated_vms() {
-        assert_eq!(MetalVmManager::effective_burst_vcpus(1, false, 0, 128), 1);
-        assert_eq!(MetalVmManager::effective_burst_vcpus(1, false, 8, 128), 8);
-        assert_eq!(MetalVmManager::effective_burst_vcpus(1, true, 8, 128), 1);
-        assert_eq!(MetalVmManager::effective_burst_vcpus(4, false, 8, 6), 6);
-        assert_eq!(MetalVmManager::effective_burst_vcpus(12, false, 8, 128), 12);
-        assert_eq!(
-            MetalVmManager::effective_burst_vcpus(1, false, 512, 512),
-            256
-        );
+    async fn cpu_shape_enforces_exact_requested_vcpus_even_when_burst_configured() {
+        for requested in [1, 2, 4, 8, 12] {
+            assert_eq!(
+                MetalVmManager::effective_burst_vcpus(requested, false, 0, 128),
+                requested
+            );
+            assert_eq!(
+                MetalVmManager::effective_burst_vcpus(requested, false, 8, 128),
+                requested
+            );
+            assert_eq!(
+                MetalVmManager::effective_burst_vcpus(requested, false, 16, 128),
+                requested
+            );
+            assert_eq!(
+                MetalVmManager::effective_burst_vcpus(requested, true, 16, 128),
+                requested
+            );
+        }
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let vmm = Arc::new(crate::vmm::InProcessVmmBackend::default());
         let manager = MetalVmManager::new(
             WorkerConfig {
-                node_name: "metal-burst-test".into(),
+                node_name: "metal-cpu-shape-test".into(),
                 state_root: tmp.path().join("state"),
                 kernel_path: tmp.path().join("vmlinux"),
                 snapshot_root: tmp.path().join("snapshots"),
@@ -3047,12 +3049,12 @@ mod tests {
         .expect("manager")
         .with_cpu_burst_max_vcpus(8);
 
-        let burstable = manager
+        let vm = manager
             .create_vm(CreateVmRequest {
-                vm_id: "sandbox-burst-1".into(),
-                environment_id: "env-burst-1".into(),
+                vm_id: "sandbox-sm-1".into(),
+                environment_id: "env-sm-1".into(),
                 organization_id: "org-1".into(),
-                claim_uid: "claim-burst-1".into(),
+                claim_uid: "claim-sm-1".into(),
                 operation_generation: 1,
                 resources: VmResources {
                     vcpus: 1,
@@ -3060,8 +3062,8 @@ mod tests {
                     disk_gib: 20,
                 },
                 launch_mode: LaunchMode::ColdBoot,
-                daemon_token: "daemon-tok-burst-1".into(),
-                egress_token: "egress-tok-burst-1".into(),
+                daemon_token: "daemon-tok-sm-1".into(),
+                egress_token: "egress-tok-sm-1".into(),
                 sandbox_api_token: None,
                 image_digest: None,
                 image_ref: None,
@@ -3073,47 +3075,15 @@ mod tests {
                 confidential: None,
             })
             .await
-            .expect("create burstable VM");
-        assert_eq!(burstable.resources.vcpus, 1);
-        assert_eq!(burstable.burst_vcpus, Some(8));
+            .expect("create sm VM");
+        assert_eq!(vm.resources.vcpus, 1);
+        assert_eq!(vm.burst_vcpus, None);
         assert_eq!(manager.capacity().used_vcpus, 1);
 
-        // stop_vm -> start_vm must preserve burst_vcpus and pass admission.
-        manager.stop_vm("sandbox-burst-1").await.expect("stop");
-        let resumed = manager.start_vm("sandbox-burst-1").await.expect("start");
-        assert_eq!(resumed.burst_vcpus, Some(8));
+        manager.stop_vm("sandbox-sm-1").await.expect("stop");
+        let resumed = manager.start_vm("sandbox-sm-1").await.expect("start");
+        assert_eq!(resumed.burst_vcpus, None);
         assert_eq!(resumed.resources.vcpus, 1);
-
-        // dedicated_cpu = true must stay strictly pinned 1:1.
-        let dedicated = manager
-            .create_vm(CreateVmRequest {
-                vm_id: "sandbox-dedicated-1".into(),
-                environment_id: "env-dedicated-1".into(),
-                organization_id: "org-1".into(),
-                claim_uid: "claim-dedicated-1".into(),
-                operation_generation: 1,
-                resources: VmResources {
-                    vcpus: 1,
-                    memory_mib: 1024,
-                    disk_gib: 20,
-                },
-                launch_mode: LaunchMode::ColdBoot,
-                daemon_token: "daemon-tok-ded-1".into(),
-                egress_token: "egress-tok-ded-1".into(),
-                sandbox_api_token: None,
-                image_digest: None,
-                image_ref: None,
-                virtual_ip: None,
-                tenant_vni: None,
-                migration_epoch: None,
-                dedicated_cpu: true,
-                inline_binding: None,
-                confidential: None,
-            })
-            .await
-            .expect("create dedicated VM");
-        assert_eq!(dedicated.resources.vcpus, 1);
-        assert_eq!(dedicated.burst_vcpus, None);
     }
 
     #[tokio::test]
