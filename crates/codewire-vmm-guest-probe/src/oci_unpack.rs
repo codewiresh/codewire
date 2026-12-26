@@ -22,7 +22,7 @@ use thiserror::Error;
 use crate::guest::hosted_oci::DiskOciMeta;
 use crate::image_disk::{BuildId, IMAGE_CONFIG_FILE, IMAGE_META_FILE, image_disk_id};
 use crate::setup_apply::{ConfinedLowerWriter, SetupApplyError};
-use crate::setup_archive::{ArchiveError, TarImageBudget, scan_tar};
+use crate::setup_archive::{ArchiveError, StreamError, TarImageBudget};
 use crate::zstd_stream::MultiZstdDecoder;
 use crate::{LayerEncoding, MAX_SETUP_CONFIG_BYTES, SetupArchitecture, Sha256Value};
 
@@ -143,32 +143,49 @@ impl StreamingImageDiskUnpacker {
             return Err(OciUnpackError::ImageExpansionLimit);
         }
 
-        // Hash the exact compressed byte stream inline while scanning the
-        // decompressed tar archive, eliminating a redundant full-layer disk
-        // read pass while preserving identical compressed-SHA-256 and diff-ID
-        // verification.
+        // Hash the exact compressed byte stream, decompress, semantically
+        // admit, and unpack into `<image_dir>/lower` in a single streaming
+        // pass, eliminating the duplicate gzip/zstd decode while preserving
+        // compressed-SHA-256, diff-ID, tar safety, whiteout, and budget checks.
+        // Completion (`rootfs.complete`) is only published by `finish()` after
+        // every layer passes all verifications.
         compressed.seek(SeekFrom::Start(0))?;
         let buffered =
             BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, io::Read::by_ref(compressed));
         let mut range = CompressedHashingReader::new(buffered.take(expected_compressed_size));
-        let scanned = match encoding {
-            LayerEncoding::Tar => scan_tar(&mut range, output_limit, &mut self.tar_budget),
+        let streamed = match encoding {
+            LayerEncoding::Tar => self.writer.apply_layer_streaming(
+                &mut range,
+                output_limit,
+                self.limits.max_image_entries,
+                &mut self.tar_budget,
+            ),
             LayerEncoding::Gzip => {
                 let mut decoder = MultiGzDecoder::new(range);
-                let outcome = scan_tar(&mut decoder, output_limit, &mut self.tar_budget);
+                let outcome = self.writer.apply_layer_streaming(
+                    &mut decoder,
+                    output_limit,
+                    self.limits.max_image_entries,
+                    &mut self.tar_budget,
+                );
                 range = decoder.into_inner();
                 outcome
             }
             LayerEncoding::Zstd => {
                 let mut decoder = MultiZstdDecoder::new(range);
-                let outcome = scan_tar(&mut decoder, output_limit, &mut self.tar_budget);
+                let outcome = self.writer.apply_layer_streaming(
+                    &mut decoder,
+                    output_limit,
+                    self.limits.max_image_entries,
+                    &mut self.tar_budget,
+                );
                 range = decoder.into_inner();
                 outcome
             }
         };
         // Check compressed SHA-256 before surfacing tar/decode errors so a
         // corrupted compressed blob is always reported as
-        // `CompressedDigestMismatch` (matching the prior two-pass order).
+        // `CompressedDigestMismatch`.
         let (actual_compressed_sha, remaining_limit) = range.drain_and_finalize()?;
         if remaining_limit != 0 {
             return Err(OciUnpackError::TruncatedLayer);
@@ -176,15 +193,24 @@ impl StreamingImageDiskUnpacker {
         if actual_compressed_sha != expected_compressed_sha256 {
             return Err(OciUnpackError::CompressedDigestMismatch);
         }
-        let scanned = match scanned {
-            Ok(scanned) => scanned,
-            Err(ArchiveError::ExpansionLimit) if image_is_tighter => {
+        let streamed = match streamed {
+            Ok(streamed) => streamed,
+            Err(StreamError::Archive(ArchiveError::ExpansionLimit)) if image_is_tighter => {
                 return Err(OciUnpackError::ImageExpansionLimit);
             }
-            Err(ArchiveError::ExpansionLimit) => return Err(OciUnpackError::LayerExpansionLimit),
-            Err(error) => return Err(OciUnpackError::from(error)),
+            Err(StreamError::Archive(ArchiveError::ExpansionLimit)) => {
+                return Err(OciUnpackError::LayerExpansionLimit);
+            }
+            Err(StreamError::ImageEntryCap) => return Err(OciUnpackError::ImageEntryLimit),
+            Err(StreamError::Archive(error)) => return Err(OciUnpackError::from(error)),
+            Err(StreamError::Consumer(error)) => return Err(OciUnpackError::from(error)),
+            Err(StreamError::EntryDataNotConsumed) => {
+                return Err(OciUnpackError::Apply(
+                    SetupApplyError::EntryDataNotConsumed.to_string(),
+                ));
+            }
         };
-        if scanned.digest != expected_diff_id {
+        if streamed.digest != expected_diff_id {
             return Err(OciUnpackError::LayerDiffIdMismatch);
         }
         if self.tar_budget.entries() > self.limits.max_image_entries {
@@ -192,23 +218,13 @@ impl StreamingImageDiskUnpacker {
         }
         let new_total = self
             .total_uncompressed_bytes
-            .checked_add(scanned.bytes)
+            .checked_add(streamed.bytes)
             .filter(|total| *total <= self.limits.max_image_uncompressed_bytes)
             .ok_or(OciUnpackError::ImageExpansionLimit)?;
 
-        compressed.seek(SeekFrom::Start(0))?;
-        let mut replay_reader =
-            BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, io::Read::by_ref(compressed));
-        self.writer.apply_layer_reader(
-            &mut replay_reader,
-            expected_compressed_size,
-            encoding,
-            expected_diff_id,
-            scanned.bytes,
-            &scanned.plan,
-        )?;
+        self.writer.finish_layer()?;
         self.total_uncompressed_bytes = new_total;
-        Ok(scanned.bytes)
+        Ok(streamed.bytes)
     }
 
     /// Write `config.json` and `meta.json`, sync the filesystem, and publish
@@ -512,5 +528,157 @@ mod tests {
             ),
             Err(OciUnpackError::CompressedDigestMismatch)
         ));
+    }
+
+    #[test]
+    fn single_pass_preserves_same_layer_entries_before_whiteout_and_opaque_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let mut scratch = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(scratch_dir.path().join("layer.scratch"))
+            .unwrap();
+
+        let layer1_tar = tar_entries(&[
+            ("etc/old.txt", b"lower-old"),
+            ("etc/replaced.txt", b"lower-replaced"),
+            ("etc/sub/stale.txt", b"lower-sub-stale"),
+            ("var/drop.txt", b"lower-drop"),
+            ("var/keep.txt", b"lower-keep"),
+            ("opt/dir/stale.txt", b"lower-opt-stale"),
+            ("opt/dir/nested/old.txt", b"lower-opt-nested"),
+        ]);
+        let layer1_gz = gzip(&layer1_tar);
+
+        // Emit same-layer replacements BEFORE `.wh..wh..opq`, `.wh.<file>`,
+        // and `.wh.<dir>` (directory whiteout after same-layer descendants).
+        let layer2_tar = tar_entries(&[
+            ("etc/replaced.txt", b"upper-replaced"),
+            ("etc/sub/fresh.txt", b"upper-sub-fresh"),
+            ("etc/.wh..wh..opq", b""),
+            ("var/keep.txt", b"upper-keep"),
+            ("var/.wh.keep.txt", b""),
+            ("var/.wh.drop.txt", b""),
+            ("opt/dir/fresh.txt", b"upper-opt-fresh"),
+            ("opt/.wh.dir", b""),
+        ]);
+        let layer2_gz = gzip(&layer2_tar);
+
+        let mut unpacker =
+            StreamingImageDiskUnpacker::begin(dir.path(), OciUnpackLimits::HOSTED_DEFAULT).unwrap();
+
+        write_scratch(&mut scratch, &layer1_gz);
+        unpacker
+            .apply_verified_layer(
+                &mut scratch,
+                layer1_gz.len() as u64,
+                Sha256Value::calculate(&layer1_gz),
+                Sha256Value::calculate(&layer1_tar),
+                LayerEncoding::Gzip,
+            )
+            .unwrap();
+
+        write_scratch(&mut scratch, &layer2_gz);
+        unpacker
+            .apply_verified_layer(
+                &mut scratch,
+                layer2_gz.len() as u64,
+                Sha256Value::calculate(&layer2_gz),
+                Sha256Value::calculate(&layer2_tar),
+                LayerEncoding::Gzip,
+            )
+            .unwrap();
+
+        assert!(!dir.path().join("lower/etc/old.txt").exists());
+        assert!(!dir.path().join("lower/etc/sub/stale.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lower/etc/replaced.txt")).unwrap(),
+            "upper-replaced"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lower/etc/sub/fresh.txt")).unwrap(),
+            "upper-sub-fresh"
+        );
+        assert!(!dir.path().join("lower/var/drop.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lower/var/keep.txt")).unwrap(),
+            "upper-keep"
+        );
+        assert!(!dir.path().join("lower/opt/dir/stale.txt").exists());
+        assert!(!dir.path().join("lower/opt/dir/nested/old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lower/opt/dir/fresh.txt")).unwrap(),
+            "upper-opt-fresh"
+        );
+    }
+
+    #[test]
+    fn single_pass_rejects_diff_id_mismatch_and_parent_traversal_without_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let mut scratch = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(scratch_dir.path().join("layer.scratch"))
+            .unwrap();
+
+        let valid_tar = tar_entries(&[("etc/hello.txt", b"hello")]);
+        let valid_gz = gzip(&valid_tar);
+        write_scratch(&mut scratch, &valid_gz);
+
+        let mut unpacker =
+            StreamingImageDiskUnpacker::begin(dir.path(), OciUnpackLimits::HOSTED_DEFAULT).unwrap();
+        assert!(matches!(
+            unpacker.apply_verified_layer(
+                &mut scratch,
+                valid_gz.len() as u64,
+                Sha256Value::calculate(&valid_gz),
+                Sha256Value::calculate(b"wrong-diff-id"),
+                LayerEncoding::Gzip,
+            ),
+            Err(OciUnpackError::LayerDiffIdMismatch)
+        ));
+        assert!(!dir.path().join(COMPLETION_FILE).exists());
+
+        // Construct a raw tar header with a `..` traversal path.
+        let mut raw_header = [0_u8; 512];
+        let bad_name = b"etc/../escape.txt";
+        raw_header[..bad_name.len()].copy_from_slice(bad_name);
+        raw_header[100..108].copy_from_slice(b"0000644\0");
+        raw_header[108..116].copy_from_slice(b"0000000\0");
+        raw_header[116..124].copy_from_slice(b"0000000\0");
+        raw_header[124..136].copy_from_slice(b"00000000000\0");
+        raw_header[136..148].copy_from_slice(b"00000000001\0");
+        raw_header[148..156].copy_from_slice(b"        ");
+        raw_header[156] = b'0';
+        raw_header[257..263].copy_from_slice(b"ustar\0");
+        raw_header[263..265].copy_from_slice(b"00");
+        let cksum: u32 = raw_header.iter().map(|b| u32::from(*b)).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        raw_header[148..156].copy_from_slice(cksum_str.as_bytes());
+        let mut traversal_tar = Vec::with_capacity(1536);
+        traversal_tar.extend_from_slice(&raw_header);
+        traversal_tar.extend_from_slice(&[0_u8; 1024]);
+        let traversal_gz = gzip(&traversal_tar);
+        write_scratch(&mut scratch, &traversal_gz);
+
+        let mut unpacker2 =
+            StreamingImageDiskUnpacker::begin(dir.path(), OciUnpackLimits::HOSTED_DEFAULT).unwrap();
+        assert!(matches!(
+            unpacker2.apply_verified_layer(
+                &mut scratch,
+                traversal_gz.len() as u64,
+                Sha256Value::calculate(&traversal_gz),
+                Sha256Value::calculate(&traversal_tar),
+                LayerEncoding::Gzip,
+            ),
+            Err(OciUnpackError::Archive(_))
+        ));
+        assert!(!dir.path().join(COMPLETION_FILE).exists());
     }
 }

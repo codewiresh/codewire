@@ -4,6 +4,7 @@
 //! relative to an already-open generation directory and every directory walk
 //! rejects symlinks, magic links, mount crossings, and escapes with `openat2`.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
@@ -19,8 +20,9 @@ use thiserror::Error;
 
 use crate::image_disk::BuildId;
 use crate::setup_archive::{
-    AdmittedEntry, AdmittedKind, ArchiveError, EntryConsumer, ReplayError, VerifiedLayerPlan,
-    Whiteout, replay_tar,
+    AdmittedEntry, AdmittedKind, ArchiveError, EntryConsumer, ReplayError, StreamError,
+    StreamedTar, StreamingEntryConsumer, TarImageBudget, VerifiedLayerPlan, Whiteout, replay_tar,
+    stream_tar,
 };
 use crate::setup_verify::VerifiedSetupContents;
 use crate::zstd_stream::MultiZstdDecoder;
@@ -170,54 +172,23 @@ impl ConfinedLowerWriter {
         })
     }
 
-    pub(crate) fn apply_layer_reader(
+    pub(crate) fn apply_layer_streaming(
         &mut self,
-        input: &mut impl Read,
-        compressed_size: u64,
-        encoding: LayerEncoding,
-        diff_id: Sha256Value,
-        uncompressed_bytes: u64,
-        plan: &VerifiedLayerPlan,
-    ) -> Result<(), SetupApplyError> {
-        self.writer.apply_whiteouts(plan)?;
-        let mut range = input.take(compressed_size);
-        let outcome = match encoding {
-            LayerEncoding::Tar => replay_tar(
-                &mut range,
-                diff_id,
-                uncompressed_bytes,
-                plan,
-                &mut self.writer,
-            ),
-            LayerEncoding::Gzip => {
-                let mut decoder = MultiGzDecoder::new(range);
-                let outcome = replay_tar(
-                    &mut decoder,
-                    diff_id,
-                    uncompressed_bytes,
-                    plan,
-                    &mut self.writer,
-                );
-                range = decoder.into_inner();
-                outcome
-            }
-            LayerEncoding::Zstd => {
-                let mut decoder = MultiZstdDecoder::new(range);
-                let outcome = replay_tar(
-                    &mut decoder,
-                    diff_id,
-                    uncompressed_bytes,
-                    plan,
-                    &mut self.writer,
-                );
-                range = decoder.into_inner();
-                outcome
-            }
-        };
-        outcome.map_err(map_replay_error)?;
-        if range.limit() != 0 {
-            return Err(SetupApplyError::TruncatedLayerObject);
-        }
+        decompressed: &mut impl Read,
+        output_limit: u64,
+        max_image_entries: u64,
+        tar_budget: &mut TarImageBudget,
+    ) -> Result<StreamedTar, StreamError<SetupApplyError>> {
+        stream_tar(
+            decompressed,
+            output_limit,
+            max_image_entries,
+            tar_budget,
+            &mut self.writer,
+        )
+    }
+
+    pub(crate) fn finish_layer(&mut self) -> Result<(), SetupApplyError> {
         self.writer.finish_layer()
     }
 
@@ -542,6 +513,76 @@ where
     }
 }
 
+impl<W> StreamingEntryConsumer for LayerWriter<W>
+where
+    W: FnMut(&mut File, &mut dyn Read, u64) -> io::Result<u64>,
+{
+    type Error = SetupApplyError;
+
+    fn consume_entry(
+        &mut self,
+        entry: &AdmittedEntry,
+        data: &mut dyn Read,
+    ) -> Result<(), Self::Error> {
+        self.consume(entry, data)
+    }
+
+    fn consume_whiteout(
+        &mut self,
+        whiteout: &Whiteout,
+        written_paths: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), Self::Error> {
+        match whiteout {
+            Whiteout::Remove(path) => {
+                let (parent_path, name) = parent_and_name(path)?;
+                let parent = self.ensure_directory_path(parent_path)?;
+                // OCI whiteouts only delete lower-layer entries; if this layer
+                // already wrote `path` (or a descendant), preserve same-layer
+                // entries while still clearing any lower-layer children inside
+                // a whited-out directory.
+                if path_or_descendant_written(written_paths, path) {
+                    let stat = match rfs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => stat,
+                        Err(Errno::NOENT) => return Ok(()),
+                        Err(source) => {
+                            return Err(SetupApplyError::Fs {
+                                action: "inspect confined OCI whiteout target",
+                                source,
+                            });
+                        }
+                    };
+                    if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                        let subdir = open_directory_at(&parent, name)?;
+                        return clear_directory_preserving(
+                            &subdir,
+                            path,
+                            written_paths,
+                            &mut self.removal,
+                            0,
+                        );
+                    }
+                    return Ok(());
+                }
+                remove_at(&parent, name, &mut self.removal, 0)
+            }
+            Whiteout::Opaque(path) => {
+                let directory = self.ensure_directory_path(path)?;
+                if !has_descendant_written(written_paths, path) {
+                    clear_directory(&directory, &mut self.removal, 0)
+                } else {
+                    clear_directory_preserving(
+                        &directory,
+                        path,
+                        written_paths,
+                        &mut self.removal,
+                        0,
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DirectoryMetadata {
     path: Vec<u8>,
@@ -677,6 +718,79 @@ fn clear_directory(
     drop(stream);
     for name in names {
         remove_at(directory, &name, budget, depth)?;
+    }
+    Ok(())
+}
+
+fn has_descendant_written(written_paths: &BTreeSet<Vec<u8>>, dir: &[u8]) -> bool {
+    if dir.is_empty() {
+        return !written_paths.is_empty();
+    }
+    let mut prefix = Vec::with_capacity(dir.len() + 1);
+    prefix.extend_from_slice(dir);
+    prefix.push(b'/');
+    written_paths
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|existing| existing.starts_with(&prefix))
+}
+
+fn path_or_descendant_written(written_paths: &BTreeSet<Vec<u8>>, path: &[u8]) -> bool {
+    written_paths.contains(path) || has_descendant_written(written_paths, path)
+}
+
+fn clear_directory_preserving(
+    directory: &OwnedFd,
+    dir_path: &[u8],
+    written_paths: &BTreeSet<Vec<u8>>,
+    budget: &mut RemovalBudget,
+    depth: usize,
+) -> Result<(), SetupApplyError> {
+    if depth > MAX_REMOVAL_DEPTH {
+        return Err(SetupApplyError::RemovalLimit);
+    }
+    let mut stream = fs_result(
+        "read confined OCI directory",
+        rfs::Dir::read_from(directory),
+    )?;
+    let mut names = Vec::new();
+    for entry in &mut stream {
+        let entry = fs_result("read confined OCI directory entry", entry)?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    drop(stream);
+
+    for name in names {
+        let mut child_path = Vec::with_capacity(dir_path.len() + 1 + name.len());
+        if !dir_path.is_empty() {
+            child_path.extend_from_slice(dir_path);
+            child_path.push(b'/');
+        }
+        child_path.extend_from_slice(&name);
+
+        let is_written = written_paths.contains(&child_path);
+        let has_written_children = has_descendant_written(written_paths, &child_path);
+        if !is_written && !has_written_children {
+            remove_at(directory, &name, budget, depth)?;
+            continue;
+        }
+        let stat = match rfs::statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(source) => {
+                return Err(SetupApplyError::Fs {
+                    action: "inspect confined OCI preserved directory entry",
+                    source,
+                });
+            }
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let subdir = open_directory_at(directory, &name)?;
+            clear_directory_preserving(&subdir, &child_path, written_paths, budget, depth + 1)?;
+        }
     }
     Ok(())
 }

@@ -248,6 +248,175 @@ pub(crate) trait EntryConsumer {
     fn consume(&mut self, entry: &AdmittedEntry, data: &mut dyn Read) -> Result<(), Self::Error>;
 }
 
+pub(crate) trait StreamingEntryConsumer {
+    type Error;
+
+    fn consume_entry(
+        &mut self,
+        entry: &AdmittedEntry,
+        data: &mut dyn Read,
+    ) -> Result<(), Self::Error>;
+
+    fn consume_whiteout(
+        &mut self,
+        whiteout: &Whiteout,
+        written_paths: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), Self::Error>;
+}
+
+pub(crate) struct StreamedTar {
+    pub digest: Sha256Value,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum StreamError<E> {
+    #[error(transparent)]
+    Archive(ArchiveError),
+    #[error("apply admitted setup entry")]
+    Consumer(E),
+    #[error("setup entry consumer did not consume its exact admitted payload")]
+    EntryDataNotConsumed,
+    #[error("OCI image exceeds the configured maximum entry count")]
+    ImageEntryCap,
+}
+
+/// Single-pass semantic admission and confined streaming consumption of an
+/// untrusted OCI layer tar stream. Enforces the exact same path, entry,
+/// whiteout, expansion, and trailing-data invariants as [`scan_tar`] +
+/// [`replay_tar`] without decompressing the layer twice.
+pub(crate) fn stream_tar<C: StreamingEntryConsumer>(
+    input: &mut impl Read,
+    maximum_bytes: u64,
+    max_image_entries: u64,
+    image_budget: &mut TarImageBudget,
+    consumer: &mut C,
+) -> Result<StreamedTar, StreamError<C::Error>> {
+    if maximum_bytes == 0 {
+        return Err(StreamError::Archive(ArchiveError::ExpansionLimit));
+    }
+
+    let state = Rc::new(ReadState::default());
+    let digest_reader = BoundedDigestReader::new(input, maximum_bytes, Rc::clone(&state));
+    let budget_reader = MetadataBudgetReader::new(digest_reader, Rc::clone(&state));
+    let control = budget_reader.control();
+    let mut archive = tar::Archive::new(budget_reader);
+    let mut layer_paths = BTreeSet::new();
+    let mut non_directory_paths = HashSet::new();
+    let mut written_paths = BTreeSet::new();
+    let mut layer_entries = 0_u64;
+    let mut layer_path_bytes = 0_u64;
+    let mut layer_whiteouts = 0_u64;
+    let mut layer_whiteout_path_bytes = 0_u64;
+
+    {
+        control.begin();
+        let entries = archive.entries();
+        control.end();
+        let mut entries =
+            entries.map_err(|error| StreamError::Archive(classify_read_error(error, &state)))?;
+        loop {
+            control.begin();
+            let next = entries.next();
+            control.end();
+            let Some(entry) = next else { break };
+            let mut entry =
+                entry.map_err(|error| StreamError::Archive(classify_read_error(error, &state)))?;
+            let admitted = admit_entry(&mut entry).map_err(StreamError::Archive)?;
+
+            layer_entries = layer_entries
+                .checked_add(1)
+                .filter(|count| *count <= MAX_LAYER_ENTRIES)
+                .ok_or(StreamError::Archive(ArchiveError::LayerEntryLimit))?;
+            image_budget.entries = image_budget
+                .entries
+                .checked_add(1)
+                .filter(|count| *count <= MAX_IMAGE_ENTRIES)
+                .ok_or(StreamError::Archive(ArchiveError::ImageEntryLimit))?;
+            if image_budget.entries > max_image_entries {
+                return Err(StreamError::ImageEntryCap);
+            }
+            let admitted_path_bytes = admitted
+                .path()
+                .len()
+                .checked_add(admitted.link_path_bytes())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or(StreamError::Archive(ArchiveError::PathBudgetLimit))?;
+            layer_path_bytes = layer_path_bytes
+                .checked_add(admitted_path_bytes)
+                .filter(|bytes| *bytes <= MAX_LAYER_PATH_BYTES)
+                .ok_or(StreamError::Archive(ArchiveError::PathBudgetLimit))?;
+            image_budget.path_bytes = image_budget
+                .path_bytes
+                .checked_add(admitted_path_bytes)
+                .filter(|bytes| *bytes <= MAX_IMAGE_PATH_BYTES)
+                .ok_or(StreamError::Archive(ArchiveError::PathBudgetLimit))?;
+            admit_layer_path(&mut layer_paths, &mut non_directory_paths, &admitted)
+                .map_err(StreamError::Archive)?;
+            if let Some(whiteout) = admitted.whiteout() {
+                layer_whiteouts = layer_whiteouts
+                    .checked_add(1)
+                    .filter(|count| *count <= MAX_LAYER_WHITEOUTS)
+                    .ok_or(StreamError::Archive(ArchiveError::WhiteoutBudgetLimit))?;
+                image_budget.whiteouts = image_budget
+                    .whiteouts
+                    .checked_add(1)
+                    .filter(|count| *count <= MAX_IMAGE_WHITEOUTS)
+                    .ok_or(StreamError::Archive(ArchiveError::WhiteoutBudgetLimit))?;
+                let stored_path_bytes = whiteout.path().len() as u64;
+                layer_whiteout_path_bytes = layer_whiteout_path_bytes
+                    .checked_add(stored_path_bytes)
+                    .filter(|bytes| *bytes <= MAX_LAYER_WHITEOUT_PATH_BYTES)
+                    .ok_or(StreamError::Archive(ArchiveError::WhiteoutBudgetLimit))?;
+                image_budget.whiteout_path_bytes = image_budget
+                    .whiteout_path_bytes
+                    .checked_add(stored_path_bytes)
+                    .filter(|bytes| *bytes <= MAX_IMAGE_WHITEOUT_PATH_BYTES)
+                    .ok_or(StreamError::Archive(ArchiveError::WhiteoutBudgetLimit))?;
+                consumer
+                    .consume_whiteout(whiteout, &written_paths)
+                    .map_err(StreamError::Consumer)?;
+            } else {
+                if let Err(error) = consumer.consume_entry(&admitted, &mut entry) {
+                    if state.expansion_exceeded.get() {
+                        return Err(StreamError::Archive(ArchiveError::ExpansionLimit));
+                    }
+                    if state.metadata_exceeded.get() {
+                        return Err(StreamError::Archive(ArchiveError::MetadataReadLimit));
+                    }
+                    return Err(StreamError::Consumer(error));
+                }
+                written_paths.insert(admitted.path().to_vec());
+            }
+
+            let remaining = io::copy(&mut entry, &mut io::sink())
+                .map_err(|error| StreamError::Archive(classify_read_error(error, &state)))?;
+            if remaining != 0 {
+                return Err(StreamError::EntryDataNotConsumed);
+            }
+        }
+    }
+
+    control.end();
+    let budget_reader = archive.into_inner();
+    let mut digest_reader = budget_reader.into_inner();
+    let mut trailing = [0_u8; 8192];
+    loop {
+        let read = digest_reader
+            .read(&mut trailing)
+            .map_err(|error| StreamError::Archive(classify_read_error(error, &state)))?;
+        if read == 0 {
+            break;
+        }
+        if trailing[..read].iter().any(|byte| *byte != 0) {
+            return Err(StreamError::Archive(ArchiveError::TrailingData));
+        }
+    }
+    let (digest, bytes) = digest_reader.finish();
+
+    Ok(StreamedTar { digest, bytes })
+}
+
 pub(crate) fn replay_tar<C: EntryConsumer>(
     input: &mut impl Read,
     expected_digest: Sha256Value,
