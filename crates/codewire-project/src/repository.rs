@@ -205,6 +205,46 @@ pub fn canonical_repository_known_hosts(
     Ok(normalized)
 }
 
+/// Returns whether `line` is a single canonical OpenSSH `known_hosts` entry as
+/// produced by [`canonical_repository_known_hosts`].
+pub fn is_canonical_known_host_line(line: &str) -> bool {
+    if line.is_empty()
+        || line.len() > MAX_REPOSITORY_KNOWN_HOST_LINE_BYTES
+        || !line.is_ascii()
+        || line.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return false;
+    }
+    let fields: Vec<_> = line.split(' ').collect();
+    let [host, algorithm, key, rest @ ..] = fields.as_slice() else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains([',', '*', '?', '!', '|'])
+        && !host.starts_with('@')
+        && valid_known_hosts_name(host)
+        && valid_ssh_algorithm(algorithm)
+        && valid_base64(key)
+        && rest.iter().all(|field| !field.is_empty())
+}
+
+fn valid_known_hosts_name(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some((host, port)) = rest.split_once("]:") else {
+            return false;
+        };
+        let Ok(parsed_host) = parse_host(host) else {
+            return false;
+        };
+        let Ok(parsed_port) = parse_port(port) else {
+            return false;
+        };
+        parsed_host == host && parsed_port != DEFAULT_SSH_PORT
+    } else {
+        parse_host(value).is_ok_and(|parsed| parsed == value)
+    }
+}
+
 fn normalize_known_host_line(line: &str, expected_host: &str) -> Result<String, ProjectError> {
     if line.is_empty()
         || line.len() > MAX_REPOSITORY_KNOWN_HOST_LINE_BYTES
@@ -720,6 +760,49 @@ mod tests {
             assert!(
                 parse_repository_ssh_host(source).is_err(),
                 "accepted {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_known_host_line_accepts_exact_pins_and_rejects_malformed() {
+        const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIDAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAx";
+        for line in GITHUB_SSH_KNOWN_HOSTS {
+            assert!(is_canonical_known_host_line(line), "rejected {line:?}");
+        }
+        for valid in [
+            format!("git.example.test ssh-ed25519 {KEY}"),
+            format!("[git.example.test]:2222 ssh-ed25519 {KEY}"),
+            format!("git.example.test ssh-ed25519 {KEY} owner comment"),
+            format!("192.0.2.10 ssh-ed25519 {KEY}"),
+            format!("[192.0.2.10]:2222 ssh-ed25519 {KEY}"),
+            format!("2001:db8::1 ssh-ed25519 {KEY}"),
+            format!("[2001:db8::1]:2222 ssh-ed25519 {KEY}"),
+        ] {
+            assert!(is_canonical_known_host_line(&valid), "rejected {valid:?}");
+        }
+        for invalid in [
+            String::new(),
+            format!("git.example.test ssh-ed25519 {KEY}\nother.test ssh-ed25519 {KEY}"),
+            format!("git.example.test ssh-ed25519 {KEY}\r"),
+            format!("git.example.test ssh-ed25519 {KEY}\0"),
+            format!("git.example.test\tssh-ed25519 {KEY}"),
+            format!(" git.example.test ssh-ed25519 {KEY}"),
+            format!("git.example.test  ssh-ed25519 {KEY}"),
+            format!("git.example.test ssh-ed25519 {KEY} "),
+            format!("GIT.EXAMPLE.TEST ssh-ed25519 {KEY}"),
+            format!("[git.example.test]:22 ssh-ed25519 {KEY}"),
+            format!("[git.example.test]:0 ssh-ed25519 {KEY}"),
+            format!("*.example.test ssh-ed25519 {KEY}"),
+            format!("git.example.test,alias.test ssh-ed25519 {KEY}"),
+            format!("@cert-authority git.example.test ssh-ed25519 {KEY}"),
+            format!("git.example.test ssh-ed25519-cert-v01@openssh.com {KEY}"),
+            "git.example.test ssh-ed25519 A".to_owned(),
+            "git.example.test ssh-ed25519".to_owned(),
+        ] {
+            assert!(
+                !is_canonical_known_host_line(&invalid),
+                "accepted {invalid:?}"
             );
         }
     }

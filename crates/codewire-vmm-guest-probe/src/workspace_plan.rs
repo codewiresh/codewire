@@ -81,6 +81,11 @@ pub(crate) struct WorkspacePlan {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub startup_script: String,
     pub skills_selected: bool,
+    /// Canonical `repositories[].known_hosts` pins from `codewire.yaml`,
+    /// sorted and deduplicated. Empty is omitted so earlier plans keep exact
+    /// canonical bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_known_hosts: Vec<String>,
 }
 
 impl fmt::Debug for WorkspacePlan {
@@ -101,6 +106,7 @@ impl fmt::Debug for WorkspacePlan {
             .field("install_present", &!self.install_command.is_empty())
             .field("startup_present", &!self.startup_script.is_empty())
             .field("skills_selected", &self.skills_selected)
+            .field("ssh_known_host_count", &self.ssh_known_hosts.len())
             .finish_non_exhaustive()
     }
 }
@@ -285,6 +291,14 @@ impl WorkspacePlan {
         validate_value(&project.install_command)?;
         validate_value(&project.startup_script)?;
 
+        let ssh_known_hosts = project
+            .repositories
+            .iter()
+            .flat_map(|repository| repository.known_hosts.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+
         let plan = Self {
             schema_version: PLAN_SCHEMA_VERSION,
             root_generation: header.root_generation.to_string(),
@@ -302,6 +316,7 @@ impl WorkspacePlan {
             install_command: project.install_command,
             startup_script: project.startup_script,
             skills_selected: !project.skills.is_empty(),
+            ssh_known_hosts,
         };
         plan.validate()?;
         Ok(plan)
@@ -563,8 +578,29 @@ impl WorkspacePlan {
                 return Err(WorkspacePlanError::Plan);
             }
         }
+        validate_ssh_known_hosts(&self.ssh_known_hosts)?;
         Ok(())
     }
+}
+
+fn validate_ssh_known_hosts(lines: &[String]) -> Result<(), WorkspacePlanError> {
+    let max_entries = codewire_project::MAX_REPOSITORIES
+        .saturating_mul(codewire_project::MAX_REPOSITORY_KNOWN_HOSTS);
+    if lines.len() > max_entries || lines.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(WorkspacePlanError::Plan);
+    }
+    let mut aggregate = 0_usize;
+    for line in lines {
+        if !codewire_project::is_canonical_known_host_line(line) {
+            return Err(WorkspacePlanError::Plan);
+        }
+        aggregate = aggregate
+            .checked_add(line.len())
+            .and_then(|size| size.checked_add(1))
+            .filter(|size| *size <= codewire_project::MAX_PROJECT_DOCUMENT_BYTES)
+            .ok_or(WorkspacePlanError::Plan)?;
+    }
+    Ok(())
 }
 
 /// A combined root's pack carries the layers, so each diff id must name its
@@ -1870,5 +1906,96 @@ mod tests {
         assert_eq!(www_plan.identity.username, "user");
         assert_eq!(www_plan.identity.home, "/home/user");
         assert_eq!(www_plan.identity.shell, "/bin/bash");
+    }
+
+    #[test]
+    fn setup_plan_propagates_deduplicated_repository_known_hosts_and_rejects_malformed() {
+        const KEY_A: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIDAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAx";
+        const KEY_B: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIEAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAx";
+
+        let root = root();
+        let cfg = config(json!({ "config": { "User": "1000:1000" } }));
+        let header = setup(&cfg);
+
+        let mut spec = ProjectSpec {
+            repositories: vec![
+                codewire_project::RepositorySpec {
+                    source: "ssh://git@git.example.test/org/one.git".to_owned(),
+                    branch: String::new(),
+                    revision: String::new(),
+                    destination: "/workspace/one".to_owned(),
+                    known_hosts: vec![format!("git.example.test ssh-ed25519 {KEY_A}")],
+                },
+                codewire_project::RepositorySpec {
+                    source: "ssh://git@git.example.test/org/two.git".to_owned(),
+                    branch: String::new(),
+                    revision: String::new(),
+                    destination: "/workspace/two".to_owned(),
+                    known_hosts: vec![
+                        format!("git.example.test ssh-ed25519 {KEY_A}"),
+                        format!("git.example.test ssh-ed25519 {KEY_B}"),
+                    ],
+                },
+                codewire_project::RepositorySpec {
+                    source: "ssh://git@git.example.test:2222/org/three.git".to_owned(),
+                    branch: String::new(),
+                    revision: String::new(),
+                    destination: "/workspace/three".to_owned(),
+                    known_hosts: vec![format!("[git.example.test]:2222 ssh-ed25519 {KEY_A}")],
+                },
+            ],
+            ..ProjectSpec::default()
+        };
+        let project_bytes = spec.canonical_json().unwrap();
+
+        let plan =
+            WorkspacePlan::from_verified_setup(&project_bytes, &cfg, &header, root.path()).unwrap();
+        assert_eq!(
+            plan.ssh_known_hosts,
+            vec![
+                format!("[git.example.test]:2222 ssh-ed25519 {KEY_A}"),
+                format!("git.example.test ssh-ed25519 {KEY_A}"),
+                format!("git.example.test ssh-ed25519 {KEY_B}"),
+            ]
+        );
+        let encoded = plan.encode().unwrap();
+        assert_eq!(WorkspacePlan::decode(&encoded).unwrap(), plan);
+        assert!(
+            !format!("{plan:?}").contains("git.example.test")
+                && !format!("{plan:?}").contains(KEY_A)
+        );
+
+        // Empty known_hosts is omitted so legacy persisted plans keep exact bytes.
+        spec.repositories.clear();
+        let empty_project = spec.canonical_json().unwrap();
+        let empty_plan =
+            WorkspacePlan::from_verified_setup(&empty_project, &cfg, &header, root.path()).unwrap();
+        assert!(empty_plan.ssh_known_hosts.is_empty());
+        assert!(
+            !String::from_utf8(empty_plan.encode().unwrap())
+                .unwrap()
+                .contains("ssh_known_hosts")
+        );
+
+        // Unsorted, duplicate, or malformed ssh_known_hosts entries fail validation.
+        let mut unsorted = plan.clone();
+        unsorted.ssh_known_hosts.reverse();
+        assert!(matches!(unsorted.encode(), Err(WorkspacePlanError::Plan)));
+
+        let mut duplicate = plan.clone();
+        duplicate
+            .ssh_known_hosts
+            .push(duplicate.ssh_known_hosts[2].clone());
+        assert!(matches!(duplicate.encode(), Err(WorkspacePlanError::Plan)));
+
+        for bad in [
+            format!("git.example.test ssh-ed25519 {KEY_A}\nevil.test ssh-ed25519 {KEY_A}"),
+            format!("*.example.test ssh-ed25519 {KEY_A}"),
+            "not-a-valid-line".to_owned(),
+        ] {
+            let mut malformed = plan.clone();
+            malformed.ssh_known_hosts = vec![bad];
+            assert!(matches!(malformed.encode(), Err(WorkspacePlanError::Plan)));
+        }
     }
 }

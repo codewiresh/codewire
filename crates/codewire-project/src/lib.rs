@@ -63,7 +63,7 @@ pub use platform_projection::{
 pub use repository::{
     GITHUB_SSH_KNOWN_HOSTS, GitHubSourceForm, GitHubSshSource, RepositorySshHost,
     canonical_repository_known_hosts, github_known_hosts_additions, github_repository_path,
-    github_ssh_source, parse_repository_ssh_host,
+    github_ssh_source, is_canonical_known_host_line, parse_repository_ssh_host,
 };
 pub use selection::{ProjectSecretSelector, StoragePlacement, StorageReference};
 pub use tailscale::{

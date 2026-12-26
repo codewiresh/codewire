@@ -2351,6 +2351,7 @@ mod tests {
             install_command: String::new(),
             startup_script: String::new(),
             skills_selected: false,
+            ssh_known_hosts: Vec::new(),
         };
         let host_env = BTreeMap::from([(
             "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
@@ -2418,6 +2419,7 @@ mod tests {
             install_command: String::new(),
             startup_script: String::new(),
             skills_selected: false,
+            ssh_known_hosts: Vec::new(),
         };
 
         let env_values = |workload: &WorkspacePlan, key: &str| -> Vec<String> {

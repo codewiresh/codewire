@@ -126,6 +126,7 @@ mod tests {
             install_command: String::new(),
             startup_script: String::new(),
             skills_selected: false,
+            ssh_known_hosts: Vec::new(),
         }
     }
 
