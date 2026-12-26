@@ -35,6 +35,15 @@ render_case() {
   local admin_enabled="$6"
   local admin_email="$7"
   local agent_sandbox="${8:-false}"
+  local kek_mode="${9:-local-keyring}"
+  local local_keyring_enabled="true"
+  local aws_kms_enabled="false"
+  local kms_key_arn=""
+  if [ "$kek_mode" = "aws-kms" ]; then
+    local_keyring_enabled="false"
+    aws_kms_enabled="true"
+    kms_key_arn="arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012"
+  fi
   local derp_host=""
   local stun_host=""
   local derp_tls=""
@@ -61,7 +70,9 @@ render_case() {
     "__IMAGE_TAG__=v0.4.0-test" \
     "__STATELESS_REPLICAS__=${replicas}" \
     "__DIRECT_ACCESS_ENABLED__=${direct_access}" \
-    "__LOCAL_KEYRING_ENABLED__=true" \
+    "__LOCAL_KEYRING_ENABLED__=${local_keyring_enabled}" \
+    "__AWS_KMS_ENABLED__=${aws_kms_enabled}" \
+    "__KMS_KEY_ARN__=${kms_key_arn}" \
     "__AGENT_SANDBOX_ENABLED__=${agent_sandbox}" \
     "__TEMPORAL_IN_CLUSTER__=${temporal_in_cluster}" \
     "__DATABASE_INIT_ENABLED__=true" \
@@ -81,14 +92,16 @@ PY
 
   helm template codewire deployments/helm/codewire --namespace codewire -f "$values_file" >"$out_file"
 
-  python3 - "$out_file" "$direct_access" "$temporal_in_cluster" "$admin_enabled" "$temporal_host" <<'PY'
+  python3 - "$out_file" "$direct_access" "$temporal_in_cluster" "$admin_enabled" "$temporal_host" "$kek_mode" "$kms_key_arn" <<'PY'
 import sys, yaml
-path, direct, temporal, admin, expected_temporal = (
+path, direct, temporal, admin, expected_temporal, kek_mode, expected_kms_arn = (
     sys.argv[1],
     sys.argv[2] == "true",
     sys.argv[3] == "true",
     sys.argv[4] == "true",
     sys.argv[5],
+    sys.argv[6],
+    sys.argv[7],
 )
 docs = [d for d in yaml.safe_load_all(open(path, encoding="utf-8")) if d]
 kn = {(d["kind"], d["metadata"]["name"]) for d in docs}
@@ -113,7 +126,14 @@ env_list = orch["spec"]["template"]["spec"]["containers"][0]["env"]
 env_names = [e["name"] for e in env_list]
 assert len(env_names) == len(set(env_names)), f"duplicate env names in orchestration: {env_names}"
 env = {e["name"]: e.get("value") for e in env_list}
-assert env.get("CODEWIRE_SECRET_KEK_PROVIDER") == "local-keyring", "local-keyring env missing"
+if kek_mode == "aws-kms":
+    assert env.get("CODEWIRE_SECRET_KEK_PROVIDER") == "aws-kms", "aws-kms provider env missing"
+    assert env.get("CODEWIRE_AWS_KMS_KEY_ARN") == expected_kms_arn, "aws-kms key ARN env missing"
+    assert "CODEWIRE_SECRET_KEK_DIR" not in env, "local-keyring dir must not be set under aws-kms"
+    vol_names = {v["name"] for v in orch["spec"]["template"]["spec"].get("volumes", [])}
+    assert "tenant-keks" not in vol_names, "tenant-keks volume must not be mounted under aws-kms"
+else:
+    assert env.get("CODEWIRE_SECRET_KEK_PROVIDER") == "local-keyring", "local-keyring env missing"
 assert env.get("TEMPORAL_HOST_PORT") == expected_temporal, f"orchestration TEMPORAL_HOST_PORT mismatch: {env.get('TEMPORAL_HOST_PORT')} != {expected_temporal}"
 
 cfg = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("codewire-config-"))
@@ -152,5 +172,58 @@ render_case "kvm-default" "1" "false" "true" "temporal-frontend.codewire.svc.clu
 render_case "ha" "2" "false" "true" "temporal-frontend.codewire.svc.cluster.local:7233" "false" "" "true"
 render_case "direct-access" "2" "true" "true" "temporal-frontend.codewire.svc.cluster.local:7233" "false" "" "true"
 render_case "external-temporal" "1" "false" "false" "example.tmprl.cloud:7233" "false" "" "false"
+render_case "aws-kms" "1" "false" "true" "temporal-frontend.codewire.svc.cluster.local:7233" "true" "admin@example.test" "true" "aws-kms"
+
+echo "==> Helm aws-kms credential-service and fail-closed validation"
+AWS_KMS_ARN="arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012"
+helm template codewire deployments/helm/codewire --namespace codewire \
+  -f "${WORK_DIR}/values-aws-kms.yaml" \
+  --set credentialService.enabled=true \
+  >"${WORK_DIR}/render-cred-aws-kms.yaml"
+python3 - "${WORK_DIR}/render-cred-aws-kms.yaml" "$AWS_KMS_ARN" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d]
+cred = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "codewire-credential-service")
+env_list = cred["spec"]["template"]["spec"]["containers"][0]["env"]
+env_names = [e["name"] for e in env_list]
+assert len(env_names) == len(set(env_names)), f"duplicate env names in credential-service: {env_names}"
+env = {e["name"]: e.get("value") for e in env_list}
+assert env.get("CODEWIRE_SECRET_KEK_PROVIDER") == "aws-kms", "credential-service aws-kms provider missing"
+assert env.get("CODEWIRE_AWS_KMS_KEY_ARN") == sys.argv[2], "credential-service aws-kms key ARN missing"
+for name in env_names:
+    assert not name.startswith(("CREDENTIAL_BAO_", "CREDENTIAL_APPLICATION_BAO_", "OPENBAO_")), (
+        f"OpenBao env {name} must not be emitted when credentialService.awsKms.enabled=true"
+    )
+PY
+echo "  [OK] credential-service aws-kms render"
+
+if helm template codewire deployments/helm/codewire --namespace codewire \
+  --set publicOrigin=https://codewire.example.test \
+  --set orchestration.awsKms.enabled=true \
+  --set orchestration.awsKms.keyArn="" >/dev/null 2>&1; then
+  echo "error: orchestration.awsKms.enabled=true with empty keyArn must fail closed" >&2
+  exit 1
+fi
+echo "  [OK] fail-closed: orchestration.awsKms missing keyArn"
+
+if helm template codewire deployments/helm/codewire --namespace codewire \
+  --set publicOrigin=https://codewire.example.test \
+  --set credentialService.enabled=true \
+  --set credentialService.awsKms.enabled=true \
+  --set credentialService.awsKms.keyArn="" >/dev/null 2>&1; then
+  echo "error: credentialService.awsKms.enabled=true with empty keyArn must fail closed" >&2
+  exit 1
+fi
+echo "  [OK] fail-closed: credentialService.awsKms missing keyArn"
+
+if helm template codewire deployments/helm/codewire --namespace codewire \
+  --set publicOrigin=https://codewire.example.test \
+  --set orchestration.localKeyring.enabled=true \
+  --set orchestration.awsKms.enabled=true \
+  --set orchestration.awsKms.keyArn="$AWS_KMS_ARN" >/dev/null 2>&1; then
+  echo "error: enabling both localKeyring and awsKms on orchestration must fail closed" >&2
+  exit 1
+fi
+echo "  [OK] fail-closed: orchestration localKeyring + awsKms mutual exclusion"
 
 echo "test-deploy-aws-eks: OK"

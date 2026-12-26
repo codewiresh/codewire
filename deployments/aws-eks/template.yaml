@@ -198,8 +198,9 @@ Parameters:
     Default: SecretsManagerLocalKeyring
     AllowedValues: [SecretsManagerLocalKeyring, AwsKms, ExternalOpenBao]
     Description: >-
-      Tenant-secret KEK mode. Phase 1 uses SecretsManagerLocalKeyring (KMS-backed
-      Secrets Manager synced via ESO). AwsKms is reserved for Phase 2.
+      Tenant-secret KEK mode. SecretsManagerLocalKeyring uses KMS-backed
+      Secrets Manager synced via ESO; AwsKms uses native AWS KMS DEK wrapping
+      via least-privilege EKS Pod Identity for orchestration and credential-service.
 
   TemporalMode:
     Type: String
@@ -234,6 +235,7 @@ Conditions:
     - !Equals [!Ref KvmInstanceType, c8i.metal-24xl]
     - !Equals [!Ref KvmInstanceType, m8i.metal-24xl]
   EnableSecretsManagerKeks: !Equals [!Ref SecretKekMode, SecretsManagerLocalKeyring]
+  EnableAwsKmsKek: !Equals [!Ref SecretKekMode, AwsKms]
   EnableDeletionProtection: !Equals [!Ref DeletionProtection, 'true']
 
 Resources:
@@ -1216,6 +1218,80 @@ Resources:
       ServiceAccount: aws-load-balancer-controller
       RoleArn: !GetAtt AwsLbControllerRole.Arn
 
+  OrchestrationKmsRole:
+    Type: AWS::IAM::Role
+    Condition: EnableAwsKmsKek
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: OrchestrationKmsScoped
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                  - kms:ReEncryptFrom
+                  - kms:ReEncryptTo
+                  - kms:DescribeKey
+                Resource: !GetAtt CodewireKmsKey.Arn
+
+  OrchestrationKmsPodIdentityAssociation:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: EnableAwsKmsKek
+    DependsOn: EksAddonPodIdentityAgent
+    Properties:
+      ClusterName: !Ref EksCluster
+      Namespace: codewire
+      ServiceAccount: codewire-orchestration
+      RoleArn: !GetAtt OrchestrationKmsRole.Arn
+
+  CredentialServiceKmsRole:
+    Type: AWS::IAM::Role
+    Condition: EnableAwsKmsKek
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: CredentialServiceKmsScoped
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                  - kms:ReEncryptFrom
+                  - kms:ReEncryptTo
+                  - kms:DescribeKey
+                Resource: !GetAtt CodewireKmsKey.Arn
+
+  CredentialServiceKmsPodIdentityAssociation:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: EnableAwsKmsKek
+    DependsOn: EksAddonPodIdentityAgent
+    Properties:
+      ClusterName: !Ref EksCluster
+      Namespace: codewire
+      ServiceAccount: codewire-credential-service
+      RoleArn: !GetAtt CredentialServiceKmsRole.Arn
+
   # ---------------------------------------------------------------------------
   # Non-secret SSM Metadata Document for install.sh / GitOps Consumers
   # ---------------------------------------------------------------------------
@@ -1269,6 +1345,16 @@ Outputs:
   KmsKeyArn:
     Description: Dedicated AWS KMS CMK ARN encrypting EKS, RDS, EBS, and Secrets Manager.
     Value: !GetAtt CodewireKmsKey.Arn
+
+  OrchestrationKmsRoleArn:
+    Condition: EnableAwsKmsKek
+    Description: Least-privilege EKS Pod Identity IAM role ARN for orchestration AWS KMS KEK access.
+    Value: !GetAtt OrchestrationKmsRole.Arn
+
+  CredentialServiceKmsRoleArn:
+    Condition: EnableAwsKmsKek
+    Description: Least-privilege EKS Pod Identity IAM role ARN for credential-service AWS KMS KEK access.
+    Value: !GetAtt CredentialServiceKmsRole.Arn
 
   SecretsPrefix:
     Description: Secrets Manager prefix holding stack-generated credentials and KEKs.

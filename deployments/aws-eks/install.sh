@@ -141,6 +141,12 @@ fi
 LOCAL_KEYRING_ENABLED="false"
 [ "$SECRET_KEK_MODE" = "SecretsManagerLocalKeyring" ] && LOCAL_KEYRING_ENABLED="true"
 
+AWS_KMS_ENABLED="false"
+if [ "$SECRET_KEK_MODE" = "AwsKms" ]; then
+  [ -n "$KMS_KEY_ARN" ] || { echo "error: kmsKeyArn metadata is required when SecretKekMode=AwsKms" >&2; exit 1; }
+  AWS_KMS_ENABLED="true"
+fi
+
 AGENT_SANDBOX_ENABLED="false"
 [ "$SANDBOX_COMPUTE_MODE" = "EksKvmStandard" ] && AGENT_SANDBOX_ENABLED="true"
 
@@ -182,6 +188,8 @@ python3 - "$VALUES_TMPL" "$RENDERED_VALUES" \
   "__STATELESS_REPLICAS__=${STATELESS_REPLICAS}" \
   "__DIRECT_ACCESS_ENABLED__=${ENABLE_DIRECT_ACCESS}" \
   "__LOCAL_KEYRING_ENABLED__=${LOCAL_KEYRING_ENABLED}" \
+  "__AWS_KMS_ENABLED__=${AWS_KMS_ENABLED}" \
+  "__KMS_KEY_ARN__=${KMS_KEY_ARN}" \
   "__AGENT_SANDBOX_ENABLED__=${AGENT_SANDBOX_ENABLED}" \
   "__TEMPORAL_IN_CLUSTER__=${TEMPORAL_IN_CLUSTER}" \
   "__DATABASE_INIT_ENABLED__=${DATABASE_INIT_ENABLED}" \

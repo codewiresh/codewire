@@ -68,6 +68,9 @@ spec:
           {{- $svc = merge (dict "env" $env) (omit . "env") }}
           {{- end }}
           {{- $extraEnv := list }}
+          {{- if and .localKeyring.enabled .awsKms.enabled }}
+          {{- fail "orchestration.localKeyring.enabled and orchestration.awsKms.enabled are mutually exclusive" }}
+          {{- end }}
           {{- if .localKeyring.enabled }}
           {{- $kekMount := required "orchestration.localKeyring.mountPath is required when orchestration.localKeyring.enabled is true" .localKeyring.mountPath }}
           {{- $kekActiveId := required "orchestration.localKeyring.activeKeyId is required when orchestration.localKeyring.enabled is true" .localKeyring.activeKeyId }}
@@ -76,6 +79,15 @@ spec:
                 (dict "name" "CODEWIRE_SECRET_KEK_DIR" "value" $kekMount)
                 (dict "name" "CODEWIRE_SECRET_KEK_ACTIVE_ID" "value" $kekActiveId)
           }}
+          {{- else if .awsKms.enabled }}
+          {{- $kmsKeyArn := required "orchestration.awsKms.keyArn is required when orchestration.awsKms.enabled is true" .awsKms.keyArn }}
+          {{- $extraEnv = list
+                (dict "name" "CODEWIRE_SECRET_KEK_PROVIDER" "value" "aws-kms")
+                (dict "name" "CODEWIRE_AWS_KMS_KEY_ARN" "value" $kmsKeyArn)
+          }}
+          {{- if .awsKms.endpoint }}
+          {{- $extraEnv = append $extraEnv (dict "name" "CODEWIRE_AWS_KMS_ENDPOINT" "value" .awsKms.endpoint) }}
+          {{- end }}
           {{- end }}
           {{- include "codewire.serviceContainer" (dict "root" $ "service" $svc "extraEnv" $extraEnv) | nindent 10 }}
           ports:

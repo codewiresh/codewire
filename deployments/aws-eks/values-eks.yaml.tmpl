@@ -118,12 +118,18 @@ orchestration:
     secretName: codewire-tenant-keks
     mountPath: /var/run/secrets/codewire/tenant-keks
     activeKeyId: v1
+  awsKms:
+    enabled: __AWS_KMS_ENABLED__
+    keyArn: "__KMS_KEY_ARN__"
   temporalHostPort: "__TEMPORAL_HOST_PORT__"
 
-# Phase 1 keeps credential-service off unless ExternalOpenBao is configured;
-# Phase 2 enables credential-service natively with SecretKekMode=AwsKms.
+# credential-service stays off unless dedicated credential DB/broker CA inputs
+# are provisioned; when enabled under SecretKekMode=AwsKms it uses the stack CMK.
 credentialService:
   enabled: false
+  awsKms:
+    enabled: __AWS_KMS_ENABLED__
+    keyArn: "__KMS_KEY_ARN__"
 
 coordinator:
   enabled: __DIRECT_ACCESS_ENABLED__

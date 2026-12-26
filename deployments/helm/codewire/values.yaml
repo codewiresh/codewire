@@ -397,6 +397,13 @@ credentialService:
   # Kind only, until #5169: its own pull secrets, where Kind's differ from
   # imagePullSecrets'. Null uses those.
   imagePullSecrets: null
+  # AWS KMS KEK authority for self-hosted EKS deployments (#6706). Off by
+  # default (hosted clusters use OpenBao Transit via
+  # codewire-credential-service-config).
+  awsKms:
+    enabled: false
+    keyArn: ""
+    endpoint: ""
 
 # Orchestration: the API, the Temporal worker and the Sandbox reconcilers.
 orchestration:
@@ -621,6 +628,12 @@ orchestration:
     secretName: codewire-tenant-keks
     mountPath: /var/run/secrets/codewire/tenant-keks
     activeKeyId: v1
+  # AWS KMS tenant-secret KEK authority (#6706). Off by default (hosted
+  # clusters use OpenBao Transit). Mutually exclusive with localKeyring.
+  awsKms:
+    enabled: false
+    keyArn: ""
+    endpoint: ""
   # Optional override for orchestration's TEMPORAL_HOST_PORT env entry when
   # running in-cluster or external Temporal (#6706). Empty keeps orchestration.env.
   temporalHostPort: ""

@@ -9,7 +9,9 @@ use codewire_credential_broker::GitHubAppAuthorizationConfig;
 use codewire_credential_broker::platform::keepalive::{
     OAuthKeepAliveConfig, OAuthKeepAliveConfigError,
 };
-use codewire_protected_store::secret_envelope::OpenBaoTransitConfig;
+use codewire_protected_store::secret_envelope::{
+    AWS_KMS_ENDPOINT_ENV, AWS_KMS_KEY_ARN_ENV, AwsKmsConfig, OpenBaoTransitConfig,
+};
 use codewire_tls::ServerTlsFiles;
 use url::Url;
 use zeroize::Zeroizing;
@@ -91,13 +93,15 @@ pub struct CredentialServiceConfig {
 
 /// Where the credential-service's key-encryption keys come from.
 pub(super) enum KekAuthorityConfig {
-    /// OpenBao Transit: the only authority in promotable builds.
+    /// OpenBao Transit: the default authority in hosted deployments.
     OpenBao {
         credential: Box<OpenBaoTransitConfig>,
         application: Box<OpenBaoTransitConfig>,
         /// The local-boot seal key (#4003), on `credential`'s login.
         local_boot_seal: Option<LocalBootSealConfig>,
     },
+    /// AWS KMS CMK authority for self-hosted EKS deployments (#6706).
+    AwsKms(Box<AwsKmsConfig>),
     /// The in-memory test provider, compiled only into the non-promotable Kind
     /// image (as orchestration's tenant-secret test provider is). It does not
     /// really encrypt; it lets the production service run in a local cluster
@@ -158,12 +162,101 @@ fn required_env(
         .ok_or(RuntimeError::Configuration(name))
 }
 
+const SECRET_KEK_PROVIDER_ENV: &str = "CODEWIRE_SECRET_KEK_PROVIDER";
+const OPENBAO_KEK_ENV_VARS: &[&str] = &[
+    "CREDENTIAL_BAO_ADDR",
+    "CREDENTIAL_BAO_AUTH_MOUNT",
+    "CREDENTIAL_BAO_ROLE",
+    "CREDENTIAL_BAO_TRANSIT_MOUNT",
+    "CREDENTIAL_APPLICATION_BAO_ROLE",
+    "CREDENTIAL_APPLICATION_BAO_TRANSIT_MOUNT",
+    "CREDENTIAL_BAO_EXPECTED_CLUSTER_ID",
+    "CREDENTIAL_BAO_AUDIENCE",
+];
+
+fn optional_non_empty_env(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    name: &'static str,
+) -> Result<Option<String>, RuntimeError> {
+    match lookup(name) {
+        None => Ok(None),
+        Some(raw) => {
+            let value = raw
+                .into_string()
+                .map_err(|_| RuntimeError::Configuration(name))?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.len() <= 16 * 1024 {
+                Ok(Some(trimmed.to_owned()))
+            } else {
+                Err(RuntimeError::Configuration(name))
+            }
+        }
+    }
+}
+
+fn aws_kms_authority_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    include_local_boot_seal: bool,
+) -> Result<KekAuthorityConfig, RuntimeError> {
+    if OPENBAO_KEK_ENV_VARS
+        .iter()
+        .any(|name| lookup(name).is_some())
+    {
+        return Err(RuntimeError::Configuration(
+            "OpenBao settings cannot be combined with aws-kms",
+        ));
+    }
+    if include_local_boot_seal && local_boot_seal_config(lookup)?.is_some() {
+        return Err(RuntimeError::Configuration(LOCAL_BOOT_SEAL_KEY));
+    }
+    let key_arn = required_env(lookup, AWS_KMS_KEY_ARN_ENV)?;
+    let config =
+        AwsKmsConfig::new(key_arn).map_err(|_| RuntimeError::Configuration(AWS_KMS_KEY_ARN_ENV))?;
+    for region_env in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Some(env_region) = optional_non_empty_env(lookup, region_env)?
+            && env_region != config.region()
+        {
+            return Err(RuntimeError::Configuration(region_env));
+        }
+    }
+    if let Some(raw_endpoint) = optional_non_empty_env(lookup, AWS_KMS_ENDPOINT_ENV)? {
+        let endpoint: Url = raw_endpoint
+            .parse()
+            .map_err(|_| RuntimeError::Configuration(AWS_KMS_ENDPOINT_ENV))?;
+        if endpoint.scheme() != "https" {
+            return Err(RuntimeError::Configuration(AWS_KMS_ENDPOINT_ENV));
+        }
+        let with_ep = AwsKmsConfig::with_endpoint(config.key_arn(), endpoint)
+            .map_err(|_| RuntimeError::Configuration(AWS_KMS_ENDPOINT_ENV))?;
+        return Ok(KekAuthorityConfig::AwsKms(Box::new(with_ep)));
+    }
+    Ok(KekAuthorityConfig::AwsKms(Box::new(config)))
+}
+
 fn kek_authority_config(
     lookup: &impl Fn(&str) -> Option<OsString>,
     include_local_boot_seal: bool,
 ) -> Result<KekAuthorityConfig, RuntimeError> {
     match lookup("CODEWIRE_KIND_CREDENTIAL_TEST_KEK") {
         None => {
+            let provider = optional_non_empty_env(lookup, SECRET_KEK_PROVIDER_ENV)?;
+            match provider.as_deref() {
+                None | Some("openbao-transit") => {
+                    if optional_non_empty_env(lookup, AWS_KMS_KEY_ARN_ENV)?.is_some()
+                        || optional_non_empty_env(lookup, AWS_KMS_ENDPOINT_ENV)?.is_some()
+                    {
+                        return Err(RuntimeError::Configuration(SECRET_KEK_PROVIDER_ENV));
+                    }
+                }
+                Some("aws-kms") => {
+                    return aws_kms_authority_config(lookup, include_local_boot_seal);
+                }
+                Some(_) => {
+                    return Err(RuntimeError::Configuration(SECRET_KEK_PROVIDER_ENV));
+                }
+            }
             let openbao_address: Url = required_env(lookup, "CREDENTIAL_BAO_ADDR")?
                 .parse()
                 .map_err(|_| RuntimeError::Configuration("CREDENTIAL_BAO_ADDR"))?;
@@ -1268,6 +1361,116 @@ mod tests {
                 .err()
                 .unwrap(),
             RuntimeError::Configuration("CODEWIRE_BOUND_HOST_RESERVED_NAMES")
+        );
+    }
+
+    #[test]
+    fn aws_kms_kek_authority_is_explicit_and_fails_closed() {
+        let key_arn = "arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012";
+        let mut aws_inputs = inputs();
+        for bao_key in OPENBAO_KEK_ENV_VARS {
+            aws_inputs.remove(bao_key);
+        }
+        aws_inputs.insert(SECRET_KEK_PROVIDER_ENV, "aws-kms".into());
+        aws_inputs.insert(AWS_KMS_KEY_ARN_ENV, key_arn.into());
+        aws_inputs.insert("AWS_REGION", "us-east-1".into());
+
+        let config =
+            CredentialServiceConfig::from_lookup(|name| aws_inputs.get(name).cloned()).unwrap();
+        match config.keks {
+            KekAuthorityConfig::AwsKms(kms) => {
+                assert_eq!(kms.key_arn(), key_arn);
+                assert_eq!(kms.region(), "us-east-1");
+            }
+            _ => panic!("expected AwsKms authority"),
+        }
+
+        // RewrapConfig also accepts aws-kms without OpenBao variables.
+        let mut rewrap_inputs: BTreeMap<&'static str, OsString> = [
+            (
+                "CREDENTIAL_DATABASE_URL",
+                "postgres://rewrap:synthetic-password@postgres.test:5432/codewire?sslmode=require",
+            ),
+            (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+            (AWS_KMS_KEY_ARN_ENV, key_arn),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect();
+        assert!(RewrapConfig::from_lookup(|name| rewrap_inputs.get(name).cloned()).is_ok());
+
+        // Missing or invalid key ARN fails closed.
+        rewrap_inputs.remove(AWS_KMS_KEY_ARN_ENV);
+        assert_eq!(
+            RewrapConfig::from_lookup(|name| rewrap_inputs.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration(AWS_KMS_KEY_ARN_ENV)
+        );
+
+        let mut bad_arn = aws_inputs.clone();
+        bad_arn.insert(AWS_KMS_KEY_ARN_ENV, "alias/not-a-key-arn".into());
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| bad_arn.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration(AWS_KMS_KEY_ARN_ENV)
+        );
+
+        // Region mismatch fails closed.
+        let mut bad_region = aws_inputs.clone();
+        bad_region.insert("AWS_REGION", "eu-west-1".into());
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| bad_region.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration("AWS_REGION")
+        );
+
+        // Non-HTTPS KMS endpoint fails closed.
+        let mut bad_endpoint = aws_inputs.clone();
+        bad_endpoint.insert(
+            AWS_KMS_ENDPOINT_ENV,
+            "http://kms.us-east-1.amazonaws.com".into(),
+        );
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| bad_endpoint.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration(AWS_KMS_ENDPOINT_ENV)
+        );
+
+        // Mixing OpenBao settings with aws-kms fails closed.
+        let mut mixed = aws_inputs.clone();
+        mixed.insert(
+            "CREDENTIAL_BAO_ADDR",
+            "http://bao.openbao.svc.cluster.local".into(),
+        );
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| mixed.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration("OpenBao settings cannot be combined with aws-kms")
+        );
+
+        // Setting AWS KMS key ARN without explicit provider never falls back.
+        let mut implicit = inputs();
+        implicit.insert(AWS_KMS_KEY_ARN_ENV, key_arn.into());
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| implicit.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration(SECRET_KEK_PROVIDER_ENV)
+        );
+
+        // Unsupported provider (such as local-keyring) fails closed.
+        let mut unsupported = aws_inputs;
+        unsupported.insert(SECRET_KEK_PROVIDER_ENV, "local-keyring".into());
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| unsupported.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration(SECRET_KEK_PROVIDER_ENV)
         );
     }
 }

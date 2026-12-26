@@ -39,7 +39,8 @@ use codewire_protected_store::openbao_workload_identity::{
     KubernetesOpenBaoWorkloadIdentity, OpenBaoWorkloadIdentity,
 };
 use codewire_protected_store::secret_envelope::{
-    KekProvider, OpenBaoTransitHmac, OpenBaoTransitProvider, TransitHmac,
+    AwsKmsProvider, DefaultAwsCredentialsProvider, KekProvider, OpenBaoTransitHmac,
+    OpenBaoTransitProvider, TransitHmac,
 };
 use codewire_server_core::auth::AuthState;
 use codewire_server_core::connect::ConnectAuthLayer;
@@ -79,6 +80,8 @@ pub enum RuntimeError {
     Kubernetes,
     #[error("isolated credential OpenBao authority unavailable")]
     OpenBao,
+    #[error("isolated credential AWS KMS authority unavailable")]
+    AwsKms,
     #[error("credential provider transport unavailable")]
     Provider,
     #[error("credential broker TLS identity unavailable")]
@@ -106,6 +109,8 @@ pub enum RewrapCommandError {
     Kubernetes,
     #[error("credential-kek-rewrap failure_class=openbao-unavailable")]
     OpenBao,
+    #[error("credential-kek-rewrap failure_class=aws-kms-unavailable")]
+    AwsKms,
     #[error("credential-kek-rewrap failure_class=database-unavailable")]
     Database,
     #[error("{0}")]
@@ -142,6 +147,7 @@ pub async fn run_rewrap(
                 .await
                 .map_err(|error| match error {
                     RuntimeError::Kubernetes => RewrapCommandError::Kubernetes,
+                    RuntimeError::AwsKms => RewrapCommandError::AwsKms,
                     _ => RewrapCommandError::OpenBao,
                 })?;
         let credential = authorities.credential_provider();
@@ -380,6 +386,23 @@ async fn kek_authorities(
                     application_openbao,
                 ),
                 crate::delegation::BootSeal::new(seal),
+            )
+        }
+        config::KekAuthorityConfig::AwsKms(kms_config) => {
+            let credentials = Arc::new(
+                DefaultAwsCredentialsProvider::from_env(&kms_config)
+                    .map_err(|_| RuntimeError::AwsKms)?,
+            );
+            let provider = Arc::new(
+                AwsKmsProvider::new(*kms_config, credentials).map_err(|_| RuntimeError::AwsKms)?,
+            );
+            provider
+                .authority_id()
+                .await
+                .map_err(|_| RuntimeError::AwsKms)?;
+            (
+                crate::authority::RuntimeKekAuthorities::new(provider.clone(), provider),
+                crate::delegation::BootSeal::default(),
             )
         }
         #[cfg(feature = "kind-e2e")]

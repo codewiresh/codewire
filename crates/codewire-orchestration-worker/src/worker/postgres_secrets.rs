@@ -20,10 +20,10 @@ mod binding;
 pub use binding::{BindingWrite, BoundSecretRename, SecretWriteError};
 use codewire_protected_store::openbao_workload_identity::KubernetesOpenBaoWorkloadIdentity;
 use codewire_protected_store::secret_envelope::{
-    DEK_BYTES, DekContext, EncryptedTenantSecret, GeneratedDek, KekProvider, KekProviderKind,
-    LocalKeyringProvider, OpenBaoTransitConfig, OpenBaoTransitProvider, SecretCoordinates,
-    SecretEnvelopeError, WrappedDek, decrypt_secret, dek_fingerprint, encrypt_secret,
-    verify_dek_fingerprint,
+    AwsKmsConfig, AwsKmsProvider, DEK_BYTES, DefaultAwsCredentialsProvider, DekContext,
+    EncryptedTenantSecret, GeneratedDek, KekProvider, KekProviderKind, LocalKeyringProvider,
+    OpenBaoTransitConfig, OpenBaoTransitProvider, SecretCoordinates, SecretEnvelopeError,
+    WrappedDek, decrypt_secret, dek_fingerprint, encrypt_secret, verify_dek_fingerprint,
 };
 
 const MAX_CACHED_DEKS: usize = 4096;
@@ -197,6 +197,14 @@ impl PostgresSecretStore {
         }
         let provider: Arc<dyn KekProvider> =
             Arc::new(LocalKeyringProvider::new(active_version, keys).map_err(envelope_error)?);
+        Ok(Self::new(pool, provider))
+    }
+
+    pub fn from_aws_kms(pool: PgPool, config: AwsKmsConfig) -> anyhow::Result<Self> {
+        let credentials =
+            Arc::new(DefaultAwsCredentialsProvider::from_env(&config).map_err(envelope_error)?);
+        let provider: Arc<dyn KekProvider> =
+            Arc::new(AwsKmsProvider::new(config, credentials).map_err(envelope_error)?);
         Ok(Self::new(pool, provider))
     }
 

@@ -17,12 +17,17 @@ use sqlx::PgPool;
 use codewire_access::{ReservedHosts, SecretSlot};
 #[cfg(any(test, feature = "test-support", feature = "kind-e2e"))]
 use codewire_protected_store::secret_envelope::KekProvider;
+use codewire_protected_store::secret_envelope::{
+    AWS_KMS_ENDPOINT_ENV, AWS_KMS_KEY_ARN_ENV, AwsKmsConfig,
+};
 use codewire_workload_secrets::validate_workload_secret_key;
 
 pub const SECRET_KEK_PROVIDER_ENV: &str = "CODEWIRE_SECRET_KEK_PROVIDER";
 pub const SECRET_KEK_DIR_ENV: &str = "CODEWIRE_SECRET_KEK_DIR";
 pub const SECRET_KEK_ACTIVE_ID_ENV: &str = "CODEWIRE_SECRET_KEK_ACTIVE_ID";
 const DEFAULT_LOCAL_KEK_ACTIVE_ID: &str = "v1";
+const AWS_REGION_ENV: &str = "AWS_REGION";
+const AWS_DEFAULT_REGION_ENV: &str = "AWS_DEFAULT_REGION";
 
 pub use super::postgres_secrets::{BindingWrite, BoundSecretRename, SecretWriteError};
 
@@ -213,6 +218,13 @@ impl SecretStore {
                 super::postgres_secrets::PostgresSecretStore::from_local_keyring(
                     pool, &dir, &active_id,
                 )?
+            }
+            SecretKekProviderMode::AwsKms(config) => {
+                tracing::info!(
+                    region = %config.region(),
+                    "using AWS KMS-wrapped encrypted PostgreSQL tenant-secret store"
+                );
+                super::postgres_secrets::PostgresSecretStore::from_aws_kms(pool, config)?
             }
         };
         Ok(Self {
@@ -455,6 +467,40 @@ fn deployment_reserved_hosts(
 enum SecretKekProviderMode {
     OpenBaoTransit,
     LocalKeyring { dir: PathBuf, active_id: String },
+    AwsKms(AwsKmsConfig),
+}
+
+fn non_empty_lookup(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    lookup(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn aws_kms_config_from_lookup(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<AwsKmsConfig> {
+    let key_arn = non_empty_lookup(lookup, AWS_KMS_KEY_ARN_ENV).ok_or_else(|| {
+        anyhow::anyhow!("{AWS_KMS_KEY_ARN_ENV} is required when {SECRET_KEK_PROVIDER_ENV}=aws-kms")
+    })?;
+    let config = AwsKmsConfig::new(key_arn).map_err(|err| anyhow::anyhow!(err))?;
+    for env_name in [AWS_REGION_ENV, AWS_DEFAULT_REGION_ENV] {
+        if let Some(env_region) = non_empty_lookup(lookup, env_name)
+            && env_region != config.region()
+        {
+            anyhow::bail!("{env_name} must match the region encoded in {AWS_KMS_KEY_ARN_ENV}");
+        }
+    }
+    if let Some(raw_endpoint) = non_empty_lookup(lookup, AWS_KMS_ENDPOINT_ENV) {
+        let endpoint: url::Url = raw_endpoint.parse().map_err(|_| {
+            anyhow::anyhow!("{AWS_KMS_ENDPOINT_ENV} must be a valid https:// origin")
+        })?;
+        if endpoint.scheme() != "https" {
+            anyhow::bail!("{AWS_KMS_ENDPOINT_ENV} must use https://");
+        }
+        return AwsKmsConfig::with_endpoint(config.key_arn(), endpoint)
+            .map_err(|err| anyhow::anyhow!(err));
+    }
+    Ok(config)
 }
 
 impl SecretKekProviderMode {
@@ -462,54 +508,76 @@ impl SecretKekProviderMode {
         let provider = lookup(SECRET_KEK_PROVIDER_ENV);
         let dir = lookup(SECRET_KEK_DIR_ENV);
         let active_id = lookup(SECRET_KEK_ACTIVE_ID_ENV);
+        let kms_key_arn = non_empty_lookup(&lookup, AWS_KMS_KEY_ARN_ENV);
+        let kms_endpoint = non_empty_lookup(&lookup, AWS_KMS_ENDPOINT_ENV);
+        let has_local_keyring_env = dir.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || active_id.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let has_aws_kms_env = kms_key_arn.is_some() || kms_endpoint.is_some();
 
-        let selected = match provider.as_deref().map(str::trim) {
-            None | Some("") | Some("openbao-transit") => None,
-            Some("local-keyring") => Some("local-keyring"),
+        match provider.as_deref().map(str::trim) {
+            None | Some("") | Some("openbao-transit") => {
+                if has_local_keyring_env {
+                    anyhow::bail!(
+                        "{SECRET_KEK_DIR_ENV} and {SECRET_KEK_ACTIVE_ID_ENV} require \
+                         {SECRET_KEK_PROVIDER_ENV}=local-keyring; local-keyring is never a fallback"
+                    );
+                }
+                if has_aws_kms_env {
+                    anyhow::bail!(
+                        "{AWS_KMS_KEY_ARN_ENV} and {AWS_KMS_ENDPOINT_ENV} require \
+                         {SECRET_KEK_PROVIDER_ENV}=aws-kms; aws-kms is never a fallback"
+                    );
+                }
+                Ok(Self::OpenBaoTransit)
+            }
+            Some("local-keyring") => {
+                if has_aws_kms_env {
+                    anyhow::bail!(
+                        "{AWS_KMS_KEY_ARN_ENV} and {AWS_KMS_ENDPOINT_ENV} cannot be combined \
+                         with {SECRET_KEK_PROVIDER_ENV}=local-keyring"
+                    );
+                }
+                let dir = dir
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{SECRET_KEK_DIR_ENV} is required when {SECRET_KEK_PROVIDER_ENV}=local-keyring"
+                        )
+                    })?;
+                let active_id = match active_id {
+                    None => DEFAULT_LOCAL_KEK_ACTIVE_ID.to_owned(),
+                    Some(value) => {
+                        let trimmed = value.trim();
+                        if trimmed.is_empty() {
+                            anyhow::bail!(
+                                "{SECRET_KEK_ACTIVE_ID_ENV} must be a canonical vN identifier (such as v1) when set"
+                            );
+                        }
+                        trimmed.to_owned()
+                    }
+                };
+                Ok(Self::LocalKeyring {
+                    dir: PathBuf::from(dir),
+                    active_id,
+                })
+            }
+            Some("aws-kms") => {
+                if has_local_keyring_env {
+                    anyhow::bail!(
+                        "{SECRET_KEK_DIR_ENV} and {SECRET_KEK_ACTIVE_ID_ENV} cannot be combined \
+                         with {SECRET_KEK_PROVIDER_ENV}=aws-kms"
+                    );
+                }
+                Ok(Self::AwsKms(aws_kms_config_from_lookup(&lookup)?))
+            }
             Some(other) => {
                 anyhow::bail!(
                     "{SECRET_KEK_PROVIDER_ENV}={other:?} is not supported; \
-                     use `openbao-transit` or `local-keyring` (see docs/CONFIGURATION.md)"
+                     use `openbao-transit`, `local-keyring`, or `aws-kms` (see docs/CONFIGURATION.md)"
                 );
             }
-        };
-
-        if selected.is_none() {
-            if dir.as_deref().is_some_and(|v| !v.trim().is_empty())
-                || active_id.as_deref().is_some_and(|v| !v.trim().is_empty())
-            {
-                anyhow::bail!(
-                    "{SECRET_KEK_DIR_ENV} and {SECRET_KEK_ACTIVE_ID_ENV} require \
-                     {SECRET_KEK_PROVIDER_ENV}=local-keyring; local-keyring is never a fallback"
-                );
-            }
-            return Ok(Self::OpenBaoTransit);
         }
-
-        let dir = dir
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{SECRET_KEK_DIR_ENV} is required when {SECRET_KEK_PROVIDER_ENV}=local-keyring"
-                )
-            })?;
-        let active_id = match active_id {
-            None => DEFAULT_LOCAL_KEK_ACTIVE_ID.to_owned(),
-            Some(value) => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    anyhow::bail!(
-                        "{SECRET_KEK_ACTIVE_ID_ENV} must be a canonical vN identifier (such as v1) when set"
-                    );
-                }
-                trimmed.to_owned()
-            }
-        };
-        Ok(Self::LocalKeyring {
-            dir: PathBuf::from(dir),
-            active_id,
-        })
     }
 }
 
@@ -719,6 +787,98 @@ mod tests {
                 dir: PathBuf::from("/run/secrets/kek"),
                 active_id: "v2".into(),
             }
+        );
+
+        const KEY_ARN: &str =
+            "arn:aws:kms:us-east-1:123456789012:key/12345678-1234-1234-1234-123456789012";
+        // AWS KMS key ARN without explicit provider must never fall back.
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[(AWS_KMS_KEY_ARN_ENV, KEY_ARN)]))
+                .is_err()
+        );
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "openbao-transit"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+            ]))
+            .is_err()
+        );
+        // Mixing aws-kms and local-keyring inputs fails closed.
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+                (SECRET_KEK_DIR_ENV, "/run/secrets/kek"),
+            ]))
+            .is_err()
+        );
+        // Explicit aws-kms requires a valid key ARN and matching region/https endpoint.
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[(
+                SECRET_KEK_PROVIDER_ENV,
+                "aws-kms"
+            )]))
+            .is_err()
+        );
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, "   "),
+            ]))
+            .is_err()
+        );
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, "alias/not-a-key-arn"),
+            ]))
+            .is_err()
+        );
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+                (AWS_REGION_ENV, "us-west-2"),
+            ]))
+            .is_err()
+        );
+        assert!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+                (AWS_KMS_ENDPOINT_ENV, "http://kms.us-east-1.amazonaws.com"),
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+                (AWS_REGION_ENV, "us-east-1"),
+            ]))
+            .unwrap(),
+            SecretKekProviderMode::AwsKms(AwsKmsConfig::new(KEY_ARN).unwrap())
+        );
+        assert_eq!(
+            SecretKekProviderMode::from_lookup(lookup_from(&[
+                (SECRET_KEK_PROVIDER_ENV, "aws-kms"),
+                (AWS_KMS_KEY_ARN_ENV, KEY_ARN),
+                (
+                    AWS_KMS_ENDPOINT_ENV,
+                    "https://vpce-0123456789abcdef0.kms.us-east-1.vpce.amazonaws.com/"
+                ),
+            ]))
+            .unwrap(),
+            SecretKekProviderMode::AwsKms(
+                AwsKmsConfig::with_endpoint(
+                    KEY_ARN,
+                    url::Url::parse(
+                        "https://vpce-0123456789abcdef0.kms.us-east-1.vpce.amazonaws.com/"
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+            )
         );
     }
 }

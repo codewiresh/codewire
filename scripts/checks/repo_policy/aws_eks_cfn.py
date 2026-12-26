@@ -296,6 +296,63 @@ def validate_template(doc: dict[str, Any], raw_bytes: int, raw_text: str = "") -
     if not nested_virt_lt:
         failures.append("KVM LaunchTemplate must enable CpuOptions.NestedVirtualization for non-.metal instances")
 
+    conditions = doc.get("Conditions") or {}
+    if "EnableAwsKmsKek" not in conditions:
+        failures.append("template must define Condition EnableAwsKmsKek for SecretKekMode=AwsKms")
+
+    allowed_kek_kms_actions = {
+        "kms:generatedatakey",
+        "kms:decrypt",
+        "kms:reencryptfrom",
+        "kms:reencryptto",
+        "kms:describekey",
+    }
+    for role_id, assoc_id, expected_sa in (
+        ("OrchestrationKmsRole", "OrchestrationKmsPodIdentityAssociation", "codewire-orchestration"),
+        (
+            "CredentialServiceKmsRole",
+            "CredentialServiceKmsPodIdentityAssociation",
+            "codewire-credential-service",
+        ),
+    ):
+        role = resources.get(role_id)
+        if not isinstance(role, dict) or role.get("Type") != "AWS::IAM::Role":
+            failures.append(f"template must define AWS::IAM::Role {role_id} for SecretKekMode=AwsKms")
+        else:
+            if role.get("Condition") != "EnableAwsKmsKek":
+                failures.append(f"{role_id}: must be gated by Condition EnableAwsKmsKek")
+            role_props = role.get("Properties") or {}
+            if role_props.get("ManagedPolicyArns"):
+                failures.append(f"{role_id}: must not attach ManagedPolicyArns")
+            stmts = _iter_iam_statements(role_props)
+            if not stmts:
+                failures.append(f"{role_id}: must declare least-privilege inline KMS policy")
+            for pname, stmt in stmts:
+                actions = {str(a).lower() for a in _as_list(stmt.get("Action"))}
+                extra = sorted(actions - allowed_kek_kms_actions)
+                if extra or not actions:
+                    failures.append(
+                        f"{role_id}/{pname}: disallowed KMS actions {extra}; "
+                        f"only {sorted(allowed_kek_kms_actions)} permitted"
+                    )
+                res_list = _as_list(stmt.get("Resource"))
+                if res_list != [{"Fn::GetAtt": "CodewireKmsKey.Arn"}]:
+                    failures.append(
+                        f"{role_id}/{pname}: Resource must be scoped strictly to !GetAtt CodewireKmsKey.Arn"
+                    )
+
+        assoc = resources.get(assoc_id)
+        if not isinstance(assoc, dict) or assoc.get("Type") != "AWS::EKS::PodIdentityAssociation":
+            failures.append(
+                f"template must define AWS::EKS::PodIdentityAssociation {assoc_id} for {expected_sa}"
+            )
+        else:
+            if assoc.get("Condition") != "EnableAwsKmsKek":
+                failures.append(f"{assoc_id}: must be gated by Condition EnableAwsKmsKek")
+            aprops = assoc.get("Properties") or {}
+            if aprops.get("ServiceAccount") != expected_sa:
+                failures.append(f"{assoc_id}: ServiceAccount must be {expected_sa}")
+
     return failures
 
 
@@ -380,6 +437,28 @@ def self_test() -> list[str]:
     )
     if not validate_install_script(bad_install):
         failures.append("self-test: unscoped ClusterSecretStore in install.sh was not rejected")
+
+    # 10. Wildcard KMS resource on OrchestrationKmsRole must fail.
+    broken_kms_res = copy.deepcopy(baseline)
+    broken_kms_res["Resources"]["OrchestrationKmsRole"]["Properties"]["Policies"][0]["PolicyDocument"][
+        "Statement"
+    ][0]["Resource"] = "*"
+    if not validate_template(broken_kms_res, 1000):
+        failures.append("self-test: wildcard KMS Resource on OrchestrationKmsRole was not rejected")
+
+    # 11. Broad KMS action on CredentialServiceKmsRole must fail.
+    broken_kms_act = copy.deepcopy(baseline)
+    broken_kms_act["Resources"]["CredentialServiceKmsRole"]["Properties"]["Policies"][0]["PolicyDocument"][
+        "Statement"
+    ][0]["Action"].append("kms:ScheduleKeyDeletion")
+    if not validate_template(broken_kms_act, 1000):
+        failures.append("self-test: kms:ScheduleKeyDeletion on CredentialServiceKmsRole was not rejected")
+
+    # 12. Missing PodIdentityAssociation for orchestration KMS must fail.
+    broken_kms_assoc = copy.deepcopy(baseline)
+    broken_kms_assoc["Resources"].pop("OrchestrationKmsPodIdentityAssociation", None)
+    if not validate_template(broken_kms_assoc, 1000):
+        failures.append("self-test: missing OrchestrationKmsPodIdentityAssociation was not rejected")
 
     return failures
 
