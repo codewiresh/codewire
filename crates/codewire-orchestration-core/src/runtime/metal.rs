@@ -797,13 +797,16 @@ impl RuntimeClaims for MetalDriver {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let vcpus = u32::try_from((claim.cpu_millicores.max(1_000) + 999) / 1_000).unwrap_or(1);
         let memory_mib = u32::try_from(claim.memory_mib.max(512)).unwrap_or(512);
-        let disk_gib = u32::try_from(claim.disk_gib.max(10)).unwrap_or(10);
         let confidential_spec = self
             .prepared_confidential
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&vm_id)
             .cloned();
+        let disk_gib = confidential::resolve_metal_create_disk_gib(
+            claim.disk_gib,
+            confidential_spec.is_some(),
+        )?;
         if confidential_spec.is_some()
             && claim
                 .image_ref

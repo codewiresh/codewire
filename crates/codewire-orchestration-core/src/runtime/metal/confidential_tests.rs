@@ -460,3 +460,149 @@ async fn confidential_rendering_fails_closed_without_config_and_matches_b2c_life
     assert_eq!(mgr_snp.list_vms().len(), 1);
     assert!(mgr_snp.list_vms()[0].confidential);
 }
+
+#[tokio::test]
+async fn confidential_create_preserves_exact_disk_gib_below_10_and_uses_extended_http_timeout() {
+    use super::confidential::{
+        CONFIDENTIAL_CREATE_HTTP_TIMEOUT, create_vm_http_timeout, resolve_metal_create_disk_gib,
+    };
+
+    // Unit checks on disk_gib resolution and HTTP timeout selection.
+    assert_eq!(resolve_metal_create_disk_gib(8, true).unwrap(), 8);
+    assert!(resolve_metal_create_disk_gib(0, true).is_err());
+    assert!(resolve_metal_create_disk_gib(-5, true).is_err());
+    assert_eq!(resolve_metal_create_disk_gib(8, false).unwrap(), 10);
+    assert_eq!(resolve_metal_create_disk_gib(20, false).unwrap(), 20);
+
+    assert_eq!(
+        create_vm_http_timeout(Duration::from_secs(30), true),
+        CONFIDENTIAL_CREATE_HTTP_TIMEOUT
+    );
+    assert_eq!(
+        create_vm_http_timeout(Duration::from_secs(600), true),
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        create_vm_http_timeout(Duration::from_secs(30), false),
+        Duration::from_secs(30)
+    );
+
+    // End-to-end: --disk 8GB confidential create sends exact disk_gib=8 to worker.
+    let (_d_snp, url_snp, mgr_snp) = spawn_worker("metal-snp-8g", true).await;
+    let driver = build_driver(
+        vec![MetalWorkerEndpoint {
+            node_name: "metal-snp-8g".into(),
+            base_url: url_snp,
+        }],
+        Some(confidential_render_config()),
+        None,
+    );
+    let intent = confidential_intent(Isolation::Confidential, 8);
+    let init_data = driver
+        .measured_init_data(&intent)
+        .expect("render init_data")
+        .expect("measured init_data");
+    let authorized: [u8; 32] = Sha256::digest(init_data.as_bytes()).into();
+    let placement = sample_placement();
+    let mut claim = sample_claim();
+    claim.disk_gib = 8;
+    driver
+        .prepare_cold_claim(&placement, &intent, &claim, Some(&authorized))
+        .await
+        .expect("prepare_cold_claim 8 GiB");
+
+    driver
+        .claim_with_details(&placement, &claim)
+        .await
+        .expect("confidential 8 GiB claim_with_details");
+    let vms = mgr_snp.list_vms();
+    assert_eq!(vms.len(), 1);
+    assert!(vms[0].confidential);
+    assert_eq!(
+        vms[0].resources.disk_gib, 8,
+        "confidential VM must preserve exact requested disk_gib=8 to match Trustee manifest deviceSizeBytes"
+    );
+
+    // End-to-end: a slow confidential POST /v1/vms exceeding a short default
+    // request_timeout still succeeds because confidential creates use
+    // CONFIDENTIAL_CREATE_HTTP_TIMEOUT instead of the 30s default.
+    let slow_dir = tempfile::tempdir().expect("tempdir");
+    let slow_kernel = slow_dir.path().join("vmlinux");
+    let slow_igvm = slow_dir.path().join("stage0.igvm");
+    std::fs::write(&slow_kernel, b"fake-kernel").expect("kernel");
+    std::fs::write(&slow_igvm, b"fake-igvm").expect("igvm");
+    let slow_vmm = Arc::new(InProcessVmmBackend::new());
+    slow_vmm.set_sev_snp_capable(true);
+    let slow_mgr = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-snp-slow".into(),
+                state_root: slow_dir.path().join("state"),
+                snapshot_root: slow_dir.path().join("snapshots"),
+                kernel_path: slow_kernel,
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 32,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            slow_vmm,
+        )
+        .expect("manager")
+        .with_sev_snp_capable(true)
+        .expect("sev_snp flag")
+        .with_igvm_path(slow_igvm),
+    );
+    let slow_router = build_router(ServerState {
+        manager: Arc::clone(&slow_mgr),
+        auth_token: Arc::new(AUTH_TOKEN.to_owned()),
+    })
+    .layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            if req.method() == axum::http::Method::POST {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            next.run(req).await
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow worker");
+    let slow_addr = listener.local_addr().expect("slow addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, slow_router).await;
+    });
+
+    let slow_driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-snp-slow".into(),
+            base_url: format!("http://{slow_addr}"),
+        }],
+        auth_token: AUTH_TOKEN.into(),
+        org_gate: MetalV2OrgGate::parse(ORG_ID).expect("org gate"),
+        request_timeout: Duration::from_millis(100),
+        default_golden_snapshot_id: None,
+        tls: None,
+        r2_gateway_url: None,
+        epoch_authority: None,
+        confidential_render: Some(confidential_render_config()),
+        default_igvm_path: None,
+    })
+    .expect("construct slow MetalDriver");
+    let intent_20g = confidential_intent(Isolation::Confidential, 20);
+    let init_data_20g = slow_driver
+        .measured_init_data(&intent_20g)
+        .expect("render init_data 20g")
+        .expect("measured init_data 20g");
+    let authorized_20g: [u8; 32] = Sha256::digest(init_data_20g.as_bytes()).into();
+    let claim_20g = sample_claim();
+    slow_driver
+        .prepare_cold_claim(&placement, &intent_20g, &claim_20g, Some(&authorized_20g))
+        .await
+        .expect("prepare_cold_claim 20g");
+    slow_driver
+        .claim_with_details(&placement, &claim_20g)
+        .await
+        .expect("slow confidential POST /v1/vms must not trip short default request_timeout");
+}

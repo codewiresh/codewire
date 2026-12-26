@@ -261,9 +261,14 @@ impl MetalDriver {
             (std::borrow::Cow::Borrowed(req), false)
         };
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
+        let create_timeout = super::confidential::create_vm_http_timeout(
+            self.config.request_timeout,
+            req.confidential.is_some(),
+        );
         let resp = match self
             .client
             .post(&url)
+            .timeout(create_timeout)
             .bearer_auth(&self.config.auth_token)
             .json(effective_req.as_ref())
             .send()

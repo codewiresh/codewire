@@ -40,9 +40,6 @@ use crate::runner::{ConfidentialRunningVm, ConfidentialSnpLaunchRequest};
 /// `<engine_root>/state/`.
 pub const CONFIDENTIAL_WORKSPACE_DISK_FILENAME: &str = "confidential-workspace.raw";
 
-/// Minimum confidential workspace disk size in GiB.
-const MIN_CONFIDENTIAL_DISK_GIB: u32 = 2;
-
 /// Maximum SEV-SNP vCPU count accepted by Cloud Hypervisor and RVPS.
 const MAX_SEV_SNP_VCPUS: u32 = 128;
 
@@ -183,7 +180,12 @@ pub fn ensure_confidential_workspace_disk(
         return Ok(existing);
     }
 
-    let bytes = u64::from(disk_gib.max(MIN_CONFIDENTIAL_DISK_GIB)) * 1024 * 1024 * 1024;
+    if disk_gib == 0 {
+        return Err(PodRuntimeError::Confidential(
+            ConfidentialRuntimeError::InvalidSetting("disk_gib"),
+        ));
+    }
+    let bytes = u64::from(disk_gib) * 1024 * 1024 * 1024;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -357,10 +359,7 @@ pub async fn boot_metal_hosted_confidential_vm(
         let pod_settings = PodSettings {
             vcpus: vcpus_u8,
             memory_mib: spec.memory_mib,
-            state_disk_bytes: u64::from(spec.disk_gib.max(MIN_CONFIDENTIAL_DISK_GIB))
-                * 1024
-                * 1024
-                * 1024,
+            state_disk_bytes: u64::from(spec.disk_gib) * 1024 * 1024 * 1024,
             root_disk_bytes: super::super::settings::DEFAULT_ROOT_DISK_BYTES,
             docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
             workspace_image: cfg.workspace_image.clone(),
@@ -540,6 +539,18 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
         // Mismatched VM UID ownership must fail closed.
         let wrong_uid = meta.uid().wrapping_add(1);
         assert!(verify_existing_confidential_workspace_disk(&disk, wrong_uid).is_err());
+
+        // Exact requested disk_gib (e.g. 8 GiB) is preserved without clamping,
+        // and disk_gib == 0 fails closed.
+        let eight_gib_root = ensure_private_dir(&dir.path().join("vm-8g")).expect("8g root");
+        let eight_gib_disk =
+            ensure_confidential_workspace_disk(&eight_gib_root, 8).expect("create 8g disk");
+        assert_eq!(
+            fs::metadata(&eight_gib_disk).expect("8g meta").len(),
+            8 * 1024 * 1024 * 1024
+        );
+        let zero_root = ensure_private_dir(&dir.path().join("vm-0g")).expect("0g root");
+        assert!(ensure_confidential_workspace_disk(&zero_root, 0).is_err());
     }
 
     #[test]

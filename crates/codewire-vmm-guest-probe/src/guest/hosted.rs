@@ -672,6 +672,27 @@ static MODE: std::sync::OnceLock<HostedEgressMode> = std::sync::OnceLock::new();
 /// This boot's workspace container init mode, from the kernel command line.
 static WORKSPACE_INIT: std::sync::OnceLock<HostedWorkspaceInit> = std::sync::OnceLock::new();
 
+/// Initializes this boot's hosted egress mode from the kernel command line
+/// before `hosted::start_confidential` runs, so early-boot `spawn_boot_network`
+/// and confidential KBS attestation observe the same broker isolation mode as
+/// `HostedState::prepare`.
+pub(super) fn init_mode_from_command_line(command_line: &str) -> Result<Option<HostedEgressMode>> {
+    init_mode_into(&MODE, command_line)
+}
+
+fn init_mode_into(
+    slot: &std::sync::OnceLock<HostedEgressMode>,
+    command_line: &str,
+) -> Result<Option<HostedEgressMode>> {
+    let mode = HostedEgressMode::from_command_line(command_line).map_err(|_| {
+        anyhow::anyhow!("conflicting hosted egress mode parameters on kernel command line")
+    })?;
+    if let Some(mode) = mode {
+        let _ = slot.set(mode); // Set once per boot.
+    }
+    Ok(mode)
+}
+
 /// Whether this boot runs hosted broker mode inside the VM.
 pub(super) fn broker() -> bool {
     MODE.get() == Some(&HostedEgressMode::Broker)
@@ -2648,5 +2669,36 @@ mod tests {
             "cold-boot publish must not write an unacknowledged inline-binding.json"
         );
         assert!(layout.binding_token_dir.join(TOKEN_NAME).is_file());
+    }
+
+    #[test]
+    fn init_mode_into_initializes_broker_before_early_boot_network_and_rejects_conflicts() {
+        let broker_slot = std::sync::OnceLock::new();
+        let mode = init_mode_into(
+            &broker_slot,
+            "console=ttyS0 rdinit=/init codewire.confidential=1 codewire.hosted_broker=1",
+        )
+        .unwrap();
+        assert_eq!(mode, Some(HostedEgressMode::Broker));
+        assert_eq!(broker_slot.get(), Some(&HostedEgressMode::Broker));
+
+        let probe_slot = std::sync::OnceLock::new();
+        let probe_mode = init_mode_into(
+            &probe_slot,
+            "console=ttyS0 rdinit=/init codewire.confidential=1",
+        )
+        .unwrap();
+        assert_eq!(probe_mode, None);
+        assert_eq!(probe_slot.get(), None);
+
+        let conflict_slot = std::sync::OnceLock::new();
+        assert!(
+            init_mode_into(
+                &conflict_slot,
+                "console=ttyS0 codewire.guest_carried=1 codewire.hosted_broker=1",
+            )
+            .is_err()
+        );
+        assert_eq!(conflict_slot.get(), None);
     }
 }

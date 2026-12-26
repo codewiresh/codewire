@@ -282,7 +282,7 @@ pub struct UnlockedConfidentialStorage {
 }
 
 /// Runs the confidential AMD SEV-SNP early-boot sequence from PID 1.
-pub(super) fn run(_cmdline: &str) -> Result<()> {
+pub(super) fn run(cmdline: &str) -> Result<()> {
     let init_data_device = wait_for_disk_by_serial(
         Path::new(SYS_BLOCK_PATH),
         Path::new(DEV_PATH),
@@ -364,6 +364,12 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
 
     create_dir(Path::new("/run/codewire"), 0o700)?;
     start_boot_progress(&seed, GuestBootStage::ConfidentialInitVerified)?;
+    // Initialize hosted egress mode from the measured kernel command line
+    // before spawning the boot network so broker-mode confidential guests
+    // isolate `eth0` in `/run/codewire/netns/platform`, enable child-netns
+    // vsock isolation, and leave `/run/codewire/netns/workspace` free of
+    // `eth0` for `configure_isolated_workspace()`.
+    hosted::init_mode_from_command_line(cmdline)?;
     let mut network_agent = spawn_boot_network()?;
     network_agent
         .wait_for_host()
@@ -378,11 +384,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     .context("publish confidential guest resolver configuration")?;
 
     record_boot_stage("confidential-kbs-attesting")?;
-    let kbs_netns = if hosted::broker() {
-        PLATFORM_NETWORK_NAMESPACE_PATH
-    } else {
-        NETWORK_NAMESPACE_PATH
-    };
+    let kbs_netns = select_kbs_netns(hosted::broker());
     let transport = CliKbsTransport::new_in_netns(
         cw_binary,
         init_data.kbs_ca_pem.clone(),
@@ -907,6 +909,14 @@ fn derive_ext4_uuid(luks_uuid: &str) -> [u8; 16] {
     out
 }
 
+fn select_kbs_netns(broker: bool) -> &'static str {
+    if broker {
+        PLATFORM_NETWORK_NAMESPACE_PATH
+    } else {
+        NETWORK_NAMESPACE_PATH
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1120,5 +1130,11 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
         std::os::unix::fs::symlink(lower.join("etc/passwd"), dir.path().join("config.json"))
             .unwrap();
         assert!(read_or_default_confidential_oci_config(dir.path(), &lower, verity_sha).is_err());
+    }
+
+    #[test]
+    fn select_kbs_netns_keeps_eth0_and_kbs_in_platform_netns_for_broker_mode() {
+        assert_eq!(select_kbs_netns(true), PLATFORM_NETWORK_NAMESPACE_PATH);
+        assert_eq!(select_kbs_netns(false), NETWORK_NAMESPACE_PATH);
     }
 }

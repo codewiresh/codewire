@@ -2926,6 +2926,43 @@ async fn stop_supervisor_child(child: SupervisorChild) {
     stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
 }
 
+/// Removes a freshly created `<state_root>/r/<slot>` directory when a
+/// first-boot launch fails or its future is cancelled (e.g. client HTTP
+/// timeout) before the VM is registered in `engine_roots` / `VmStore`.
+/// Never armed when resuming a stopped VM that already owns its `engine_root`.
+struct FreshEngineRootGuard {
+    path: Option<PathBuf>,
+}
+
+impl FreshEngineRootGuard {
+    fn armed(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarmed() -> Self {
+        Self { path: None }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for FreshEngineRootGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Err(err) = fs::remove_dir_all(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                engine_root = %path.display(),
+                error = %err,
+                "failed to remove orphaned fresh engine_root after aborted launch"
+            );
+        }
+    }
+}
+
 impl HostedGuestVmmBackend {
     /// Return the node's admitted IGVM firmware artifact (`stage0.igvm` path
     /// and lockfile SHA-256 digest) from `<runtime_root>/artifacts.lock`, or
@@ -2957,8 +2994,28 @@ impl HostedGuestVmmBackend {
         daemon_token: &str,
         egress_token: &str,
     ) -> Result<crate::vmm::VmmLaunchOutcome, WorkerError> {
+        let had_tracked_engine_root = self
+            .engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&spec.vm_id);
         let (engine_root, cold_boot_uid, cold_boot_gid, _) =
             self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
+        let has_existing_confidential_disk = engine_root
+            .join("state")
+            .join(
+                codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME,
+            )
+            .exists();
+        // Arm cleanup before creating/populating `<state_root>/r/<slot>` and
+        // before spawning the supervisor child so reverse drop order kills the
+        // child first and then removes the fresh slot directory on any error or
+        // future cancellation (e.g. HTTP client timeout).
+        let mut engine_root_guard = if had_tracked_engine_root || has_existing_confidential_disk {
+            FreshEngineRootGuard::disarmed()
+        } else {
+            FreshEngineRootGuard::armed(engine_root.clone())
+        };
         fs::create_dir_all(&engine_root).map_err(WorkerError::Io)?;
         ensure_engine_root_dir_permissions(&engine_root, cold_boot_uid, cold_boot_gid)?;
 
@@ -3084,6 +3141,7 @@ impl HostedGuestVmmBackend {
                     live,
                 },
             );
+        engine_root_guard.defuse();
         Ok(crate::vmm::VmmLaunchOutcome {
             handle,
             claim_uid_override: None,
@@ -4931,6 +4989,56 @@ mod tests {
         fs::set_permissions(&capable_bin, fs::Permissions::from_mode(0o755)).unwrap();
         let capable_caps = probe_hosted_guest_capabilities(&capable_bin).await;
         assert!(capable_caps.inline_bind_async_access);
+    }
+
+    #[test]
+    fn fresh_engine_root_guard_removes_orphaned_slot_on_drop_and_preserves_defused_or_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Armed guard dropped on launch error or HTTP-timeout future cancellation
+        //    removes the freshly created `<state_root>/r/0` directory completely.
+        let orphan_slot = dir.path().join("r/0");
+        fs::create_dir_all(orphan_slot.join("state")).unwrap();
+        fs::write(orphan_slot.join("init_data.toml"), b"init-data").unwrap();
+        fs::write(
+            orphan_slot.join("state/confidential-workspace.raw"),
+            b"ciphertext",
+        )
+        .unwrap();
+        {
+            let _guard = FreshEngineRootGuard::armed(orphan_slot.clone());
+        }
+        assert!(
+            !orphan_slot.exists(),
+            "dropping armed FreshEngineRootGuard must remove orphaned r/0"
+        );
+
+        // 2. Defused guard (successful registration in engine_roots/VmStore) preserves r/1.
+        let registered_slot = dir.path().join("r/1");
+        fs::create_dir_all(&registered_slot).unwrap();
+        {
+            let mut guard = FreshEngineRootGuard::armed(registered_slot.clone());
+            guard.defuse();
+        }
+        assert!(registered_slot.is_dir());
+
+        // 3. Disarmed guard (stop_vm -> start_vm resume of existing confidential VM)
+        //    never removes the persisted encrypted workspace directory.
+        let resumed_slot = dir.path().join("r/2");
+        fs::create_dir_all(resumed_slot.join("state")).unwrap();
+        fs::write(
+            resumed_slot.join("state/confidential-workspace.raw"),
+            b"persisted-ciphertext",
+        )
+        .unwrap();
+        {
+            let _guard = FreshEngineRootGuard::disarmed();
+        }
+        assert!(
+            resumed_slot
+                .join("state/confidential-workspace.raw")
+                .is_file()
+        );
     }
 }
 
