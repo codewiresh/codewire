@@ -274,6 +274,13 @@ where
     }
 }
 
+/// Per-direction copy buffer for hosted vsock ingress relays. Matches Cloud
+/// Hypervisor's 128 KiB vsock credit-update threshold to cut syscalls and
+/// activity-lock churn by 8x while staying bounded at 16 MiB worst-case across
+/// `HOSTED_INGRESS_MAX_JOINS` (64).
+#[cfg(target_os = "linux")]
+const JOIN_COPY_BUFFER_BYTES: usize = 128 * 1024;
+
 #[cfg(target_os = "linux")]
 async fn copy_noting_activity<R, W, F, Fut>(
     from: &mut R,
@@ -288,7 +295,7 @@ where
     Fut: std::future::Future<Output = std::io::Result<()>>,
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut buffer = vec![0_u8; JOIN_COPY_BUFFER_BYTES];
     loop {
         let read = from.read(&mut buffer).await?;
         if read == 0 {

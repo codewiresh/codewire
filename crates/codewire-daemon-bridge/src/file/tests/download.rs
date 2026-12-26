@@ -62,6 +62,38 @@ async fn download_streams_the_whole_file_uncompressed() {
     assert_eq!(chunks, payload.len().div_ceil(DOWNLOAD_CHUNK_BYTES));
     assert_eq!(received, payload);
 
+    // Small file (<= DOWNLOAD_CHUNK_BYTES) takes the single-chunk zero-copy path.
+    let small_payload = vec![0x5a_u8; 4096];
+    let small_source = harness.workspace_root().join("small-download.bin");
+    std::fs::write(&small_source, &small_payload).expect("write small download source");
+    let small_msg = proto::DownloadFileRequest {
+        org_id: "local".into(),
+        environment_id: "environment".into(),
+        path: small_source.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let small_body = bytes::Bytes::from(small_msg.encode_to_vec());
+    let small_view =
+        proto::DownloadFileRequest::decode_view(&small_body).expect("decode small download view");
+    let mut small_frames = proto::FileService::download_file(
+        &bridge,
+        RequestContext::default(),
+        ServiceRequest::from_parts(&small_view, &small_body),
+    )
+    .await
+    .expect("download small workspace file")
+    .body;
+    let _ = small_frames.next().await.expect("small info").expect("ok");
+    let small_chunk = match small_frames.next().await {
+        Some(Ok(proto::DownloadFileResponse {
+            payload: Some(proto::download_file_response::Payload::Chunk(chunk)),
+            ..
+        })) => chunk,
+        _ => panic!("expected single chunk for small file"),
+    };
+    assert_eq!(small_chunk, small_payload);
+    assert!(small_frames.next().await.is_none());
+
     harness.shutdown().await;
 }
 

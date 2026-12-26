@@ -158,6 +158,7 @@ impl DaemonClient {
             .tcp_nodelay(true)
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(32 * 1024 * 1024))
+            .max_frame_size(Some(256 * 1024))
             .connect()
             .await
             .map_err(|_| DaemonClientError::Connect)?;

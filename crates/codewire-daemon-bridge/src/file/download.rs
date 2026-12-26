@@ -199,12 +199,10 @@ pub(super) async fn relay_download<B: FileBackend>(
         // overlaps with streaming this buffer to the public HTTP client.
         spawn_reads(&mut queue, &mut next_offset);
 
-        for chunk in data.chunks(DOWNLOAD_CHUNK_BYTES) {
+        if data.len() <= DOWNLOAD_CHUNK_BYTES {
             if tx
                 .send(Ok(proto::DownloadFileResponse {
-                    payload: Some(proto::download_file_response::Payload::Chunk(
-                        chunk.to_vec(),
-                    )),
+                    payload: Some(proto::download_file_response::Payload::Chunk(data)),
                     ..Default::default()
                 }))
                 .await
@@ -212,6 +210,22 @@ pub(super) async fn relay_download<B: FileBackend>(
             {
                 queue.abort_all();
                 return;
+            }
+        } else {
+            for chunk in data.chunks(DOWNLOAD_CHUNK_BYTES) {
+                if tx
+                    .send(Ok(proto::DownloadFileResponse {
+                        payload: Some(proto::download_file_response::Payload::Chunk(
+                            chunk.to_vec(),
+                        )),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err()
+                {
+                    queue.abort_all();
+                    return;
+                }
             }
         }
     }

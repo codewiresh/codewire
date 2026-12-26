@@ -9,8 +9,10 @@ import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
 import { OrganizationService } from "@codewire/proto-ts/gen/codewire/v1/organization_pb";
 import { SnapshotService, SnapshotState } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { Codewire } from "./index.js";
+import { Files } from "./files.js";
 import {
   SHARED_H2_CONNECTION_WINDOW_BYTES,
+  SHARED_H2_MAX_FRAME_SIZE_BYTES,
   SHARED_H2_STREAM_WINDOW_BYTES,
   SharedHttp2Pool,
   WindowedHttp2SessionManager,
@@ -930,11 +932,12 @@ export async function runTransportTests(): Promise<void> {
     await new Promise<void>((resolve) => snapServer.close(() => resolve()));
   }
 
-  // 9. WindowedHttp2SessionManager configures 16 MiB per-stream and 32 MiB
-  //    connection-level HTTP/2 receive windows so server-streaming downloads
-  //    are not throttled by Node's 64 KiB defaults.
+  // 9. WindowedHttp2SessionManager configures 16 MiB per-stream, 32 MiB
+  //    connection-level HTTP/2 receive windows, and 256 KiB max frame size so
+  //    server-streaming downloads are not throttled by Node's defaults.
   let observedStreamWindow = 0;
   let observedConnectionWindow = 0;
+  let observedMaxFrameSize = 0;
   const h2Server = http2.createServer();
   h2Server.on("stream", (stream: http2.ServerHttp2Stream) => {
     const sess = stream.session;
@@ -943,6 +946,7 @@ export async function runTransportTests(): Promise<void> {
     setTimeout(() => {
       observedStreamWindow = sess?.remoteSettings.initialWindowSize ?? 0;
       observedConnectionWindow = sess?.state.remoteWindowSize ?? 0;
+      observedMaxFrameSize = sess?.remoteSettings.maxFrameSize ?? 0;
       stream.respond({ ":status": 200 });
       stream.end("ok");
     }, 25);
@@ -966,6 +970,11 @@ export async function runTransportTests(): Promise<void> {
       SHARED_H2_STREAM_WINDOW_BYTES,
       "stream initialWindowSize should be 16 MiB",
     );
+    assert.equal(
+      observedMaxFrameSize,
+      SHARED_H2_MAX_FRAME_SIZE_BYTES,
+      "maxFrameSize should be 256 KiB",
+    );
     assert.ok(
       observedConnectionWindow >= SHARED_H2_CONNECTION_WINDOW_BYTES - 1024,
       `connection remoteWindowSize (${observedConnectionWindow}) should be ~32 MiB, not 64 KiB`,
@@ -973,6 +982,57 @@ export async function runTransportTests(): Promise<void> {
   } finally {
     h2Manager.abort();
     await new Promise<void>((resolve) => h2Server.close(() => resolve()));
+  }
+
+  // 10. Files.download pre-allocates from advertised info.size and handles
+  //     exact-size, truncated, oversized, and info-less streams without losing bytes.
+  {
+    const mkFiles = (frames: Array<{ payload: { case: "info"; value: { size: bigint } } | { case: "chunk"; value: Uint8Array } }>) => {
+      const fakeClient = {
+        async *downloadFile() {
+          for (const frame of frames) {
+            yield frame;
+          }
+        },
+      } as never;
+      return new Files(fakeClient, fakeClient, "org_1", "env_1");
+    };
+    const a = new Uint8Array([1, 2, 3, 4]);
+    const b = new Uint8Array([5, 6, 7]);
+
+    const exact = new Uint8Array(
+      await mkFiles([
+        { payload: { case: "info", value: { size: 7n } } },
+        { payload: { case: "chunk", value: a } },
+        { payload: { case: "chunk", value: b } },
+      ]).download("/exact"),
+    );
+    assert.deepEqual(exact, new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
+
+    const truncated = new Uint8Array(
+      await mkFiles([
+        { payload: { case: "info", value: { size: 100n } } },
+        { payload: { case: "chunk", value: a } },
+      ]).download("/truncated"),
+    );
+    assert.deepEqual(truncated, a);
+
+    const oversized = new Uint8Array(
+      await mkFiles([
+        { payload: { case: "info", value: { size: 3n } } },
+        { payload: { case: "chunk", value: a } },
+        { payload: { case: "chunk", value: b } },
+      ]).download("/oversized"),
+    );
+    assert.deepEqual(oversized, new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
+
+    const noInfo = new Uint8Array(
+      await mkFiles([
+        { payload: { case: "chunk", value: a } },
+        { payload: { case: "chunk", value: b } },
+      ]).download("/no-info"),
+    );
+    assert.deepEqual(noInfo, new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
   }
 
   console.log("transport tests passed");

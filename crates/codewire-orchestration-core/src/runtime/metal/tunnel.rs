@@ -20,10 +20,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::MetalDriver;
 use crate::runtime::RuntimeStream;
 
-// Bounded 4 MiB upload queue (16 * 256 KiB) + 1 MiB duplex pipe so 2 MiB+
-// file transfers stream cleanly without 64 KiB pipe stalls or 16 KiB frame churn.
+// Bounded 4 MiB upload queue (16 * 256 KiB) + 4 MiB duplex pipe so 16 MiB
+// pipelined file downloads and uploads stream without pipe stalls or 16 KiB frame churn.
 const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 16;
-const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
+const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const H2_TUNNEL_CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum time `open_vm_tunnel` waits for an in-flight live-migration cutover
 /// (~50–150 ms pause) to commit on the target worker (#8109 M2 Option 1).

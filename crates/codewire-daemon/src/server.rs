@@ -797,6 +797,7 @@ where
         .tcp_nodelay(true)
         .initial_stream_window_size(Some(16 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(256 * 1024))
         .add_service(configure_grpc_service(implementation));
     #[cfg(target_os = "linux")]
     let router = router.add_optional_service(host_control.map(|service|

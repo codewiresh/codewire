@@ -140,16 +140,19 @@ const SHARED_H2_PING_INTERVAL_MS = 30_000;
 const HTTP2_RST_REFUSED_STREAM = 7;
 
 // Match the server and CLI HTTP/2 receive windows (16 MiB per stream, 32 MiB
-// connection). Node.js http2 defaults both to 64 KiB, which caps
-// FileService.DownloadFile at ~5.5 MB/s over ~11 ms RTTs.
+// connection) and 256 KiB max frame size. Node.js http2 defaults stream and
+// connection windows to 64 KiB (capping FileService.DownloadFile at ~5.5 MB/s
+// over ~11 ms RTTs) and maxSessionMemory to 10 MiB (below the 16/32 MiB windows).
 export const SHARED_H2_STREAM_WINDOW_BYTES = 16 * 1024 * 1024;
 export const SHARED_H2_CONNECTION_WINDOW_BYTES = 32 * 1024 * 1024;
+export const SHARED_H2_MAX_FRAME_SIZE_BYTES = 256 * 1024;
+export const SHARED_H2_MAX_SESSION_MEMORY_MB = 64;
 
 /**
  * `Http2SessionManager` configured with 16 MiB per-stream and 32 MiB
- * connection-level receive windows so server-streaming RPCs such as
- * `FileService.DownloadFile` are not throttled by Node's 64 KiB HTTP/2
- * defaults.
+ * connection-level receive windows, 256 KiB max frame size, and a bounded
+ * 64 MiB session memory ceiling so server-streaming RPCs such as
+ * `FileService.DownloadFile` are not throttled by Node's 64 KiB / 10 MiB defaults.
  */
 export class WindowedHttp2SessionManager extends Http2SessionManager {
   private readonly sizedSessions = new WeakSet<http2.Http2Session>();
@@ -163,10 +166,14 @@ export class WindowedHttp2SessionManager extends Http2SessionManager {
   ) {
     super(url, pingOptions, {
       ...http2SessionOptions,
+      maxSessionMemory:
+        http2SessionOptions?.maxSessionMemory ?? SHARED_H2_MAX_SESSION_MEMORY_MB,
       settings: {
         ...http2SessionOptions?.settings,
         initialWindowSize:
           http2SessionOptions?.settings?.initialWindowSize ?? SHARED_H2_STREAM_WINDOW_BYTES,
+        maxFrameSize:
+          http2SessionOptions?.settings?.maxFrameSize ?? SHARED_H2_MAX_FRAME_SIZE_BYTES,
       },
     });
     this.connectionWindowBytes = connectionWindowBytes;

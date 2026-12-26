@@ -1219,6 +1219,7 @@ async fn connect_daemon_endpoint_with_timeout(
         .keep_alive_while_idle(true)
         .initial_stream_window_size(Some(16 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(256 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),
@@ -1287,6 +1288,7 @@ pub async fn connect_metal_daemon_channel(
         .keep_alive_while_idle(true)
         .initial_stream_window_size(Some(16 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(256 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

@@ -106,6 +106,11 @@ pub const DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 /// connection without connection-level flow-control stalls (#8068, #8109).
 pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 
+/// Default HTTP/2 maximum frame size (256 KiB), matching `cw-metal-worker`,
+/// `codewire-daemon`, and `@codewire/sdk` to avoid 16 KiB frame churn on
+/// bulk `FileService` transfers.
+pub const DEFAULT_HTTP2_MAX_FRAME_SIZE: u32 = 256 * 1024;
+
 fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>
 {
     let mut builder =
@@ -113,7 +118,8 @@ fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util:
     builder
         .http2()
         .initial_stream_window_size(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE)
-        .initial_connection_window_size(DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE);
+        .initial_connection_window_size(DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .max_frame_size(DEFAULT_HTTP2_MAX_FRAME_SIZE);
     builder
 }
 
@@ -307,9 +313,11 @@ mod keepalive_tests {
             .unwrap();
 
         let mut initial_stream_window: Option<u32> = None;
+        let mut max_frame_size: Option<u32> = None;
         let mut conn_window: u32 = 65_535;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while initial_stream_window.is_none()
+            || max_frame_size.is_none()
             || conn_window < DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE
         {
             let mut hdr = [0u8; 9];
@@ -336,6 +344,9 @@ mod keepalive_tests {
                     if id == 0x04 {
                         // SETTINGS_INITIAL_WINDOW_SIZE
                         initial_stream_window = Some(val);
+                    } else if id == 0x05 {
+                        // SETTINGS_MAX_FRAME_SIZE
+                        max_frame_size = Some(val);
                     }
                 }
             }
@@ -351,6 +362,11 @@ mod keepalive_tests {
             initial_stream_window,
             Some(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE),
             "server must advertise 16 MiB SETTINGS_INITIAL_WINDOW_SIZE"
+        );
+        assert_eq!(
+            max_frame_size,
+            Some(DEFAULT_HTTP2_MAX_FRAME_SIZE),
+            "server must advertise 256 KiB SETTINGS_MAX_FRAME_SIZE"
         );
         assert_eq!(
             conn_window, DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE,

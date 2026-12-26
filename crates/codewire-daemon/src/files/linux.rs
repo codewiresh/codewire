@@ -961,6 +961,10 @@ pub fn open_file(
     Ok(())
 }
 
+/// Upper bound on pre-allocation in [`read`] so an unbounded (`length == 0`)
+/// read of a very large file cannot over-reserve memory upfront.
+const READ_PREALLOC_CAP_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec<u8>> {
     if offset < 0 {
         return Err(FileError::InvalidOffset);
@@ -971,12 +975,22 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
     let (_target, mut file) =
         open_confined_target(config, path, OFlags::RDONLY, Mode::empty(), true, false)?;
     let size = file.metadata()?.len();
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut data = Vec::new();
+    let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
+    file.seek(SeekFrom::Start(offset_u64))?;
+    let available = size.saturating_sub(offset_u64);
+    let to_read = if length > 0 {
+        let len_u64 = u64::try_from(length).map_err(|_| FileError::InvalidLength)?;
+        len_u64.min(available)
+    } else {
+        available
+    };
+    let mut data = Vec::with_capacity(
+        usize::try_from(to_read)
+            .unwrap_or(usize::MAX)
+            .min(READ_PREALLOC_CAP_BYTES),
+    );
     if length > 0 {
-        let available = size.saturating_sub(offset as u64);
-        file.take((length as u64).min(available))
-            .read_to_end(&mut data)?;
+        file.take(to_read).read_to_end(&mut data)?;
     } else {
         file.read_to_end(&mut data)?;
     }

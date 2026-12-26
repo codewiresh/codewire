@@ -35,6 +35,7 @@ pub(super) async fn host_daemon_channel(
         .connect_timeout(Duration::from_secs(TUNNEL_OPEN_SECS + 1))
         .initial_stream_window_size(Some(16 * 1024 * 1024))
         .initial_connection_window_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(256 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

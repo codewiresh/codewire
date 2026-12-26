@@ -7,6 +7,9 @@ import type { FileEntry, MkdirOptions, RemoveOptions, WrittenFile } from "./type
 const uploadChunkSize = 512 * 1024;
 /** Maximum bytes sent per `UploadFile` or `UploadFilePart` request (64 MiB), well under the 100 MiB edge body cap. */
 export const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
+// Cap upfront pre-allocation from the server's advertised FileEntry.size so a
+// bogus or corrupted header cannot trigger an unbounded allocation.
+const DOWNLOAD_PREALLOC_MAX_BYTES = 256 * 1024 * 1024;
 // The ErrorInfo reason the platform gives a missing file, as distinct from a
 // missing organization or environment.
 const fileNotFoundReason = "FILE_NOT_FOUND";
@@ -181,6 +184,8 @@ export class Files {
   /** Download a file through FileService's typed server stream. */
   async download(remotePath: string): Promise<ArrayBuffer> {
     try {
+      let prealloc: Uint8Array | undefined;
+      let offset = 0;
       const chunks: Uint8Array[] = [];
       let length = 0;
       for await (const response of this.client.downloadFile({
@@ -188,16 +193,45 @@ export class Files {
         environmentId: this.environmentId,
         path: remotePath,
       })) {
-        if (response.payload.case === "chunk") {
-          chunks.push(response.payload.value);
-          length += response.payload.value.byteLength;
+        if (response.payload.case === "info" && prealloc === undefined && chunks.length === 0) {
+          const advertised = Number(response.payload.value.size);
+          if (
+            Number.isSafeInteger(advertised) &&
+            advertised > 0 &&
+            advertised <= DOWNLOAD_PREALLOC_MAX_BYTES
+          ) {
+            prealloc = new Uint8Array(advertised);
+          }
+        } else if (response.payload.case === "chunk") {
+          const chunk = response.payload.value;
+          if (prealloc !== undefined) {
+            if (offset + chunk.byteLength <= prealloc.byteLength) {
+              prealloc.set(chunk, offset);
+              offset += chunk.byteLength;
+              continue;
+            }
+            // Stream exceeded advertised size: spill written prefix into chunks.
+            if (offset > 0) {
+              chunks.push(prealloc.subarray(0, offset));
+              length = offset;
+            }
+            prealloc = undefined;
+          }
+          chunks.push(chunk);
+          length += chunk.byteLength;
         }
       }
+      if (prealloc !== undefined) {
+        if (offset === prealloc.byteLength) {
+          return prealloc.buffer as ArrayBuffer;
+        }
+        return prealloc.slice(0, offset).buffer;
+      }
       const data = new Uint8Array(length);
-      let offset = 0;
+      let cursor = 0;
       for (const chunk of chunks) {
-        data.set(chunk, offset);
-        offset += chunk.byteLength;
+        data.set(chunk, cursor);
+        cursor += chunk.byteLength;
       }
       return data.buffer;
     } catch (error) {
