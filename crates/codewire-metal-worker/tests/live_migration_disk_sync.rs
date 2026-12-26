@@ -66,6 +66,13 @@ impl VmmBackend for StreamSpeakingMockVmm {
     }
 
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+        if matches!(spec.launch_mode, LaunchMode::ReceiveMigration) {
+            assert!(
+                spec.disk_path.exists(),
+                "ReceiveMigration must pre-create writable disk {} before VMM launch so Landlock O_PATH succeeds",
+                spec.disk_path.display()
+            );
+        }
         fs::create_dir_all(&spec.vm_state_dir).map_err(WorkerError::Io)?;
         Ok(VmmHandle {
             pid: std::process::id(),

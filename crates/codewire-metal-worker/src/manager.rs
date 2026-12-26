@@ -1363,8 +1363,10 @@ impl MetalVmManager {
             }
         };
 
-        if matches!(req.launch_mode, LaunchMode::ColdBoot)
-            && guard.dm_thin_vm_id.is_none()
+        if matches!(
+            req.launch_mode,
+            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration
+        ) && guard.dm_thin_vm_id.is_none()
             && !disk_path.exists()
         {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
