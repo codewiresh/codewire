@@ -16,6 +16,11 @@ use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus
 
 const AUTHORITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const EXTERNAL_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Matches `MetalDriver`'s `CONFIDENTIAL_CREATE_HTTP_TIMEOUT` (300s) so
+/// confidential AMD SEV-SNP `POST /v1/vms` (in-guest KBS attestation plus
+/// LUKS2 + dm-integrity + ext4 formatting) and start/resume calls do not
+/// abort at the 30s non-confidential cap.
+pub(crate) const CONFIDENTIAL_METAL_EXTERNAL_MUTATION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Claim-row prefix while an inline warm create owns a generation.
 pub(crate) const INLINE_CREATE_ACTIVE_PREFIX: &str = "inline-create-active:";
 /// Claim-row prefix once an inline warm create has finished and handed off
@@ -980,7 +985,7 @@ where
     await_external_mutation_with_timeout(EXTERNAL_MUTATION_TIMEOUT, future).await
 }
 
-async fn await_external_mutation_with_timeout<F, T>(
+pub(crate) async fn await_external_mutation_with_timeout<F, T>(
     timeout: Duration,
     future: F,
 ) -> anyhow::Result<T>

@@ -7,7 +7,10 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 
-use super::activity_authority::{ActivityAuthority, AuthorityLost, await_external_mutation};
+use super::activity_authority::{
+    ActivityAuthority, AuthorityLost, CONFIDENTIAL_METAL_EXTERNAL_MUTATION_TIMEOUT,
+    EXTERNAL_MUTATION_TIMEOUT, await_external_mutation, await_external_mutation_with_timeout,
+};
 use super::env_data::{
     BackendRow, EnvironmentRow, load_backend_row, load_environment, load_environment_in,
 };
@@ -434,6 +437,21 @@ pub(super) fn ready_timeout_for_environment(
     ready_timeout_for_isolation(&env.isolation_tier)
 }
 
+/// External-mutation timeout for one environment lifecycle step:
+/// confidential `metal-v2` gets 300s to cover synchronous SEV-SNP boot,
+/// Trustee KBS attestation, and initial LUKS2/dm-integrity formatting
+/// inside `POST /v1/vms` (matching `MetalDriver`'s confidential HTTP
+/// timeout); all other profiles keep the 30s fast-fail cap.
+pub(super) fn external_mutation_timeout_for_intent(intent: &RenderingIntent) -> Duration {
+    if intent.isolation == Isolation::Confidential
+        && intent.runtime_profile.trim() == RUNTIME_PROFILE_METAL_V2
+    {
+        CONFIDENTIAL_METAL_EXTERNAL_MUTATION_TIMEOUT
+    } else {
+        EXTERNAL_MUTATION_TIMEOUT
+    }
+}
+
 fn validate_template_metadata(
     env: &EnvironmentRow,
     intent: &RenderingIntent,
@@ -484,11 +502,12 @@ where
         return Err(AuthorityLost.into());
     }
     let (guard, current) = authority.begin_external_mutation_with_env(states).await?;
-    let result = await_external_mutation(async {
-        validate_template_metadata(&current, intent)?;
-        mutation.await
-    })
-    .await?;
+    let result =
+        await_external_mutation_with_timeout(external_mutation_timeout_for_intent(intent), async {
+            validate_template_metadata(&current, intent)?;
+            mutation.await
+        })
+        .await?;
     guard.commit().await?;
     Ok(result)
 }
@@ -1550,7 +1569,8 @@ async fn run_environment_create(
                         .begin_external_mutation_with_env(CREATE_MUTATION_STATES)
                         .await?;
                     validate_template_metadata(&current, &intent)?;
-                    let created = await_external_mutation(
+                    let created = await_external_mutation_with_timeout(
+                        external_mutation_timeout_for_intent(&intent),
                         runtime.claim_with_details(&placement, &claim_opts),
                     )
                     .await?;
@@ -4701,5 +4721,112 @@ mod tests {
 
         let plain = anyhow::anyhow!("buffer's worker closed unexpectedly");
         assert!(!is_kube_buffer_closed_error(&plain));
+    }
+
+    fn intent_for_timeout_test(isolation: Isolation, runtime_profile: &str) -> RenderingIntent {
+        RenderingIntent {
+            image: "registry.example/workspace:latest".into(),
+            template_base: "workspace".into(),
+            isolation,
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: runtime_profile.into(),
+            standard_storage_layout: Default::default(),
+            systemd_opted_in: false,
+            prewarm_browser: false,
+            shape: WorkspaceShape {
+                cpu_millicores: 2_000,
+                memory_mib: 4_096,
+                disk_gib: 20,
+            },
+            identity: RenderingIdentity {
+                environment_id: "env_timeout_test".into(),
+                organization_id: "org_timeout_test".into(),
+                operation_generation: 1,
+                source_snapshot_id: None,
+                source_capture_kind: None,
+                vm_restore_generation: None,
+                confidential_storage_manifest_uri: String::new(),
+                projection_selection_sha256: None,
+                earlier_projection_selection_sha256: Vec::new(),
+                managed_credential_clients: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn external_mutation_timeout_uses_300s_only_for_confidential_metal_v2() {
+        let confidential_metal =
+            intent_for_timeout_test(Isolation::Confidential, RUNTIME_PROFILE_METAL_V2);
+        assert_eq!(
+            external_mutation_timeout_for_intent(&confidential_metal),
+            CONFIDENTIAL_METAL_EXTERNAL_MUTATION_TIMEOUT
+        );
+        assert_eq!(
+            external_mutation_timeout_for_intent(&confidential_metal),
+            Duration::from_secs(300)
+        );
+
+        let confidential_metal_padded =
+            intent_for_timeout_test(Isolation::Confidential, " metal-v2 ");
+        assert_eq!(
+            external_mutation_timeout_for_intent(&confidential_metal_padded),
+            CONFIDENTIAL_METAL_EXTERNAL_MUTATION_TIMEOUT
+        );
+
+        let standard_metal = intent_for_timeout_test(Isolation::Standard, RUNTIME_PROFILE_METAL_V2);
+        assert_eq!(
+            external_mutation_timeout_for_intent(&standard_metal),
+            EXTERNAL_MUTATION_TIMEOUT
+        );
+        assert_eq!(
+            external_mutation_timeout_for_intent(&standard_metal),
+            Duration::from_secs(30)
+        );
+
+        let standard_default =
+            intent_for_timeout_test(Isolation::Standard, RUNTIME_PROFILE_STANDARD);
+        assert_eq!(
+            external_mutation_timeout_for_intent(&standard_default),
+            EXTERNAL_MUTATION_TIMEOUT
+        );
+
+        let confidential_kata =
+            intent_for_timeout_test(Isolation::Confidential, RUNTIME_PROFILE_CONFIDENTIAL);
+        assert_eq!(
+            external_mutation_timeout_for_intent(&confidential_kata),
+            EXTERNAL_MUTATION_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confidential_metal_v2_mutation_survives_past_30s_while_standard_aborts() {
+        let confidential_metal =
+            intent_for_timeout_test(Isolation::Confidential, RUNTIME_PROFILE_METAL_V2);
+        let slow_confidential = await_external_mutation_with_timeout(
+            external_mutation_timeout_for_intent(&confidential_metal),
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok::<_, anyhow::Error>("booted")
+            },
+        )
+        .await;
+        assert_eq!(slow_confidential.unwrap(), "booted");
+
+        let standard_metal = intent_for_timeout_test(Isolation::Standard, RUNTIME_PROFILE_METAL_V2);
+        let slow_standard = await_external_mutation_with_timeout(
+            external_mutation_timeout_for_intent(&standard_metal),
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok::<_, anyhow::Error>("too-late")
+            },
+        )
+        .await;
+        assert!(
+            slow_standard
+                .unwrap_err()
+                .to_string()
+                .contains("external mutation exceeded 30s")
+        );
     }
 }

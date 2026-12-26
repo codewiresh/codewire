@@ -30,7 +30,9 @@ use sqlx::{FromRow, PgPool};
 use tracing::Instrument as _;
 
 use super::WorkerContext;
-use super::activity_authority::{ActivityAuthority, await_external_mutation};
+use super::activity_authority::{
+    ActivityAuthority, await_external_mutation, await_external_mutation_with_timeout,
+};
 use super::create::{
     environment_claim_opts, environment_rendering_intent,
     load_environment_template_config_for_runtime, ready_timeout_for_environment,
@@ -452,8 +454,11 @@ async fn stage_and_wait_restored_claim(
     )
     .await?;
 
-    let created =
-        await_external_mutation(runtime.claim_with_details(placement, &claim_opts)).await?;
+    let created = await_external_mutation_with_timeout(
+        super::create::external_mutation_timeout_for_intent(&intent),
+        runtime.claim_with_details(placement, &claim_opts),
+    )
+    .await?;
     let staged_claim = created.claim;
     if !created.freshly_created {
         await_external_mutation(runtime.reconcile_identity(&staged_claim)).await?;
