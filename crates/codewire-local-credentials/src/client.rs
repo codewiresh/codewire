@@ -42,7 +42,7 @@ use crate::repository::{MAX_GIT_BUNDLE_BYTES, valid_git_selector};
 use crate::service::{REPOSITORY_PREPARATION_TIMEOUT, auth_kind_to_proto};
 use crate::transport::{
     AUTHORITY_PROTOCOL_VERSION, AuthorityRuntimeConfig, AuthorityRuntimeError,
-    connect_owner_only_with_timeout,
+    INFO_REQUEST_TIMEOUT, SHUTDOWN_REQUEST_TIMEOUT, connect_owner_only_with_timeout,
 };
 use crate::{
     AccessProfileRecord, AccessProfileRevisionRecord, AuthorityProtectedStore,
@@ -217,9 +217,15 @@ impl LocalCredentialClient {
     }
 
     pub async fn shutdown(mut self) -> Result<(), Status> {
-        self.inner
-            .shutdown_authority(v1::ShutdownAuthorityRequest {})
-            .await?;
+        tokio::time::timeout(
+            SHUTDOWN_REQUEST_TIMEOUT,
+            self.inner
+                .shutdown_authority(v1::ShutdownAuthorityRequest {}),
+        )
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded("local credential authority shutdown timed out")
+        })??;
         Ok(())
     }
 
@@ -741,11 +747,16 @@ impl LocalCredentialControlClient {
         let mut repositories = LocalCredentialAuthorityServiceClient::new(channel)
             .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_RPC_MESSAGE_BYTES);
-        let protocol_version = repositories
-            .get_authority_info(v1::GetAuthorityInfoRequest {})
-            .await?
-            .into_inner()
-            .protocol_version;
+        let protocol_version = tokio::time::timeout(
+            INFO_REQUEST_TIMEOUT,
+            repositories.get_authority_info(v1::GetAuthorityInfoRequest {}),
+        )
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded("local credential authority did not respond in time")
+        })??
+        .into_inner()
+        .protocol_version;
         if protocol_version != self.info.protocol_version {
             return Err(Status::failed_precondition(
                 "local credential authority changed during repository preparation",

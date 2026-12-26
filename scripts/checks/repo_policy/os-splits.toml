@@ -124,6 +124,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/build_record.rs" = { group = "executable", count = 1 }
 "crates/codewire-cli/src/commands/checkpoint.rs" = { group = "filevault", count = 2 }
 "crates/codewire-cli/src/commands/credential_authority.rs" = { group = "credentials", count = 41 }
+"crates/codewire-cli/src/commands/credential_authority/recovery.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/credential_authority/ssh.rs" = { group = "credentials", count = 17 }
 "crates/codewire-cli/src/commands/credential_broker.rs" = { group = "credentials", count = 14 }
 "crates/codewire-cli/src/commands/credential_child_store.rs" = { group = "credentials", count = 17 }

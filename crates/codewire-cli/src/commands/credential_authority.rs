@@ -25,10 +25,11 @@ use codewire_local_credentials::{
 };
 use codewire_local_credentials::{
     AuthorityFeature, AuthorityProtectedStore, AuthorityRuntimeConfig, AuthorityRuntimeError,
-    LocalBrokerSpawnError, LocalCredentialClient, LocalCredentialError,
+    LocalBrokerSpawnError, LocalCredentialClient, ProbeTimeouts,
+    authority_peer_has_deleted_executable,
     serve_os_local_credential_authority_with_process_spawners,
 };
-use codewire_protected_store::{ProtectedStoreBackend, ProtectedStoreError};
+use codewire_protected_store::ProtectedStoreBackend;
 
 #[cfg(target_os = "linux")]
 use super::credential_child_store::child_store_arguments;
@@ -39,6 +40,7 @@ use super::{
 #[cfg(target_os = "macos")]
 mod darwin;
 mod platform;
+mod recovery;
 mod ssh;
 
 /// Test and synthetic-acceptance hook: keep Keychain items in this explicit
@@ -191,22 +193,52 @@ pub(crate) async fn admit_existing_local_credential_authority() -> anyhow::Resul
 
 /// Reuse or start the authority for `store`. An authority still running on
 /// another backend was started under an earlier `local_credential_store`;
-/// it is stopped so the next start moves the stored values.
+/// it is stopped so the next start moves the stored values. A verified
+/// authority whose on-disk executable has been deleted (for example, a stale
+/// build binary after an upgrade or removed worktree) is also restarted when
+/// no local VM is running.
 pub(crate) async fn connect_configured_authority(
     config: &AuthorityRuntimeConfig,
     store: &AuthorityProtectedStore,
 ) -> anyhow::Result<LocalCredentialClient> {
     let client = start_authority(config, store).await?;
-    if running_store(&client).as_ref() == Some(store) {
+    if running_store(&client).as_ref() != Some(store) {
+        eprintln!("Restarting the local credential authority to switch its store to {store}.");
+        let client = restart_authority(client, config, store).await?;
+        anyhow::ensure!(
+            running_store(&client).as_ref() == Some(store),
+            "local credential authority did not switch its store to {store}"
+        );
         return Ok(client);
     }
-    eprintln!("Restarting the local credential authority to switch its store to {store}.");
-    let client = restart_authority(client, config, store).await?;
-    anyhow::ensure!(
-        running_store(&client).as_ref() == Some(store),
-        "local credential authority did not switch its store to {store}"
-    );
+    if authority_peer_has_deleted_executable(config).await
+        && recovery::no_local_vm_may_run().await.unwrap_or(false)
+    {
+        eprintln!("Restarting stale local credential authority whose binary was removed.");
+        return restart_authority(client, config, store).await;
+    }
     Ok(client)
+}
+
+/// Reuse or start an authority compatible with this `cw`'s `cw proxy` virtual
+/// runner. Replaces an older `cw`'s authority once no local VM is running, or
+/// fails with an actionable message if running local VMs keep it pinned.
+pub(crate) async fn connect_local_credential_authority_for_proxy(
+    config: &AuthorityRuntimeConfig,
+    store: &AuthorityProtectedStore,
+) -> anyhow::Result<LocalCredentialClient> {
+    let client = connect_configured_authority(config, store).await?;
+    if !client.is_another_cws(codewire_local_vmm::runner_service::NATIVE_RUNNER_PROTOCOL_VERSION) {
+        return Ok(client);
+    }
+    if recovery::no_local_vm_may_run().await? {
+        eprintln!("Restarting older local credential authority for this cw release.");
+        return restart_authority(client, config, store).await;
+    }
+    anyhow::bail!(
+        "your local credentials are still kept by the cw you updated from, which can't serve \
+         `cw proxy` from this cw; stop running local VMs (`cw --local stop NAME`), then run this again"
+    )
 }
 
 /// The local credential authority, one that serves `feature`; `needed_for`
@@ -347,17 +379,24 @@ pub(crate) async fn replace_older_local_credential_authority(
 }
 
 /// Stop `client`'s authority and start this cw's for `store`; a changed
-/// store moves the stored values on that start.
+/// store moves the stored values on that start. If the retiring authority
+/// stalls during shutdown, fall back to verified peer termination.
 async fn restart_authority(
     client: LocalCredentialClient,
     config: &AuthorityRuntimeConfig,
     store: &AuthorityProtectedStore,
 ) -> anyhow::Result<LocalCredentialClient> {
-    client
-        .shutdown()
-        .await
-        .context("stop local credential authority")?;
-    wait_for_authority_stop(config, AUTHORITY_STOP_TIMEOUT).await?;
+    let graceful = match client.shutdown().await {
+        Ok(()) => wait_for_authority_stop(config, AUTHORITY_STOP_TIMEOUT).await,
+        Err(error) => Err(error).context("stop local credential authority"),
+    };
+    if graceful.is_err() {
+        recovery::recover_unusable_authority(
+            config,
+            recovery::UnusableAuthorityReason::ShutdownStalled,
+        )
+        .await?;
+    }
     start_authority(config, store).await
 }
 
@@ -389,30 +428,14 @@ async fn start_authority(
     config: &AuthorityRuntimeConfig,
     store: &AuthorityProtectedStore,
 ) -> anyhow::Result<LocalCredentialClient> {
-    match LocalCredentialClient::connect_or_start_with(config, |config| {
-        spawn_authority(config, store)
-    })
+    recovery::start_authority_with_recovery(
+        config,
+        store,
+        ProbeTimeouts::DEFAULT,
+        recovery::AUTHORITY_START_TIMEOUT,
+        |config| spawn_authority(config, store),
+    )
     .await
-    {
-        Ok(client) => Ok(client),
-        Err(AuthorityRuntimeError::Credential(LocalCredentialError::ProtectedStoreSwitch(
-            error,
-        ))) => anyhow::bail!(
-            "local credentials could not move to the configured store ({store}): {error}. Stored \
-             values were left unchanged where they were; fix the cause and retry, or set \
-             local_credential_store back in {}",
-            local_config_path_hint()
-        ),
-        Err(AuthorityRuntimeError::Credential(LocalCredentialError::ProtectedStore(
-            ProtectedStoreError::AccessDenied,
-        ))) => anyhow::bail!(
-            "local protected storage ({store}) is locked or inaccessible; unlock it and retry"
-        ),
-        Err(AuthorityRuntimeError::Credential(LocalCredentialError::ProtectedStore(error))) => {
-            anyhow::bail!("local credential authority could not open its store ({store}): {error}")
-        }
-        Err(error) => Err(error).context("connect to local credential authority"),
-    }
 }
 
 fn running_store(client: &LocalCredentialClient) -> Option<AuthorityProtectedStore> {

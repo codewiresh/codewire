@@ -3180,3 +3180,4 @@ mod abandoned_ssh_enrollment;
 mod bound_credentials;
 mod handover;
 mod live_profile_edit;
+mod stale_authority;

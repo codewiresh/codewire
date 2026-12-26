@@ -32,6 +32,11 @@ mod error;
 mod material;
 mod name_index;
 pub use name_index::{IndexedCredential, LocalCredentialNameIndex, read_name_index};
+mod peer;
+pub use peer::{
+    AuthorityPeerInspection, VerifiedAuthorityPeer, authority_peer_has_deleted_executable,
+    inspect_authority_socket_peer,
+};
 #[cfg(test)]
 mod test_store;
 use material::MaterialStore;
@@ -136,7 +141,7 @@ pub use store_refusal::{
 };
 pub use transport::{
     AuthorityFeature, AuthorityRuntimeConfig, AuthorityRuntimeError, MAXIMUM_SOCKET_PATH_BYTES,
-    authority_exit_code, check_socket_path,
+    ProbeTimeouts, authority_exit_code, check_socket_path,
 };
 pub use workload_secret::{
     BindingWrite, LocalLaunchSecretSelection, LocalSecretProject, LocalSecretProjectEnvironment,

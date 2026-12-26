@@ -292,15 +292,40 @@ impl AuthorityFeature {
     }
 }
 const AUTHORITY_SOCKET_FILE: &str = "authority.sock";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A call that may reach the protected store waits past the store's own
 /// bound (120 s for Secret Service, twice for a timed-out write and its
 /// rollback), so the authority's definite answer always arrives first
 /// (#5271).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(255);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(255);
 /// The authority's info, which every client asks for first, so a hung
 /// authority is caught at once rather than after a store bound.
-pub(crate) const INFO_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const INFO_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound for `ShutdownAuthority` so a wedged authority never stalls a restart
+/// for the full store request timeout.
+pub(crate) const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Handshake and initial `GetAuthorityInfo` bounds used when probing an
+/// authority endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeTimeouts {
+    pub connect: Duration,
+    pub info: Duration,
+}
+
+impl ProbeTimeouts {
+    pub const DEFAULT: Self = Self {
+        connect: CONNECT_TIMEOUT,
+        info: INFO_REQUEST_TIMEOUT,
+    };
+
+    pub(crate) fn clamp(self, max: Duration) -> Self {
+        Self {
+            connect: self.connect.min(max),
+            info: self.info.min(max),
+        }
+    }
+}
 
 /// The longest Unix socket path the kernel accepts, excluding the NUL.
 #[cfg(target_os = "macos")]
@@ -601,14 +626,17 @@ pub(crate) async fn connect_owner_only(
     connect_owner_only_with_timeout(config, REQUEST_TIMEOUT).await
 }
 
-pub(crate) async fn connect_owner_only_for_identity(
+pub(crate) async fn connect_owner_only_for_identity_with_timeouts(
     config: &AuthorityRuntimeConfig,
     identity: SocketIdentity,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 ) -> Result<Channel, AuthorityRuntimeError> {
     config.validate()?;
     connect_with_connector(
-        connector_for_identity(config.socket(), identity),
-        REQUEST_TIMEOUT,
+        connector_for_identity(config.socket(), identity, connect_timeout),
+        connect_timeout,
+        request_timeout,
     )
     .await
 }
@@ -621,12 +649,13 @@ pub(crate) async fn connect_owner_only_with_timeout(
     timeout: Duration,
 ) -> Result<Channel, AuthorityRuntimeError> {
     let connector = owner_only_connector(config)?;
-    connect_with_connector(connector, timeout).await
+    connect_with_connector(connector, CONNECT_TIMEOUT, timeout).await
 }
 
 async fn connect_with_connector<C>(
     connector: C,
-    timeout: Duration,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 ) -> Result<Channel, AuthorityRuntimeError>
 where
     C: tower::Service<
@@ -638,12 +667,16 @@ where
         + Send
         + 'static,
 {
-    Endpoint::from_static("http://codewire-local-credential-authority")
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .connect_with_connector(connector)
-        .await
-        .map_err(|_| AuthorityRuntimeError::Connect)
+    tokio::time::timeout(
+        connect_timeout,
+        Endpoint::from_static("http://codewire-local-credential-authority")
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .connect_with_connector(connector),
+    )
+    .await
+    .map_err(|_| AuthorityRuntimeError::TimedOut)?
+    .map_err(|_| AuthorityRuntimeError::Connect)
 }
 
 pub(crate) fn owner_only_connector(
@@ -662,12 +695,13 @@ pub(crate) fn owner_only_connector(
     config.validate()?;
     let socket = config.socket();
     let identity = SocketIdentity::capture(&socket)?;
-    Ok(connector_for_identity(socket, identity))
+    Ok(connector_for_identity(socket, identity, CONNECT_TIMEOUT))
 }
 
 fn connector_for_identity(
     socket: PathBuf,
     identity: SocketIdentity,
+    connect_timeout: Duration,
 ) -> impl tower::Service<
     http::Uri,
     Response = TokioIo<UnixStream>,
@@ -680,7 +714,7 @@ fn connector_for_identity(
         let socket = socket.clone();
         let identity = identity.clone();
         async move {
-            let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&socket))
+            let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(&socket))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Unix connect timeout"))??;
             identity
@@ -802,6 +836,8 @@ pub enum AuthorityRuntimeError {
     UnsupportedPlatform,
     #[error("connect to local credential authority failed")]
     Connect,
+    #[error("local credential authority did not respond in time")]
+    TimedOut,
     #[error("spawn local credential authority failed")]
     Spawn,
     #[error("local credential authority did not become ready")]

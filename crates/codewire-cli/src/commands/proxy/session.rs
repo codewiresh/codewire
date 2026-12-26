@@ -52,6 +52,7 @@ use super::{ProxyBindMode, ProxySelectionArgs};
 use crate::build_record::cli_version;
 use crate::commands::credential_authority::{
     authority_config, configured_authority_store, connect_configured_authority,
+    connect_local_credential_authority_for_proxy,
 };
 use crate::commands::native::sources::{
     ResolvedSources, SourceChanges, resolve_requested_sources, select_local_default_profile,
@@ -516,9 +517,10 @@ pub(super) async fn start_proxy_session(
     let store = configured_authority_store(&env_os)?;
     let authority_cfg = authority_config(local_root)?;
 
-    // Ensure the local credential authority is running (needed for both local
-    // and cloud-delegated brokers).
-    let mut user_client = connect_configured_authority(&authority_cfg, &store).await?;
+    // Ensure a compatible local credential authority is running (needed for
+    // both local and cloud-delegated brokers).
+    let mut user_client =
+        connect_local_credential_authority_for_proxy(&authority_cfg, &store).await?;
     let mut control = LocalCredentialControlClient::connect(&authority_cfg)
         .await
         .context("connect to local credential authority control channel")?;

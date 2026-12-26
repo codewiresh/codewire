@@ -8,8 +8,9 @@ use crate::control::v1::local_credential_authority_service_client::LocalCredenti
 use crate::transport::connect_owner_only_with_timeout;
 use crate::transport::{
     AUTHORITY_PROTOCOL_VERSION, AuthorityRuntimeConfig, AuthorityRuntimeError,
-    INFO_REQUEST_TIMEOUT, MINIMUM_AUTHORITY_PROTOCOL_VERSION, SocketIdentity, connect_owner_only,
-    connect_owner_only_for_identity, store_error_from_exit_status,
+    INFO_REQUEST_TIMEOUT, MINIMUM_AUTHORITY_PROTOCOL_VERSION, ProbeTimeouts, SocketIdentity,
+    connect_owner_only, connect_owner_only_for_identity_with_timeouts,
+    store_error_from_exit_status,
 };
 use crate::{AuthorityProtectedStore, ensure_private_root};
 
@@ -54,9 +55,9 @@ impl LocalCredentialClient {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(AuthorityRuntimeError::InvalidPrivatePath),
         }
-        match Self::probe_endpoint(config).await? {
+        match Self::probe_endpoint(config, ProbeTimeouts::DEFAULT).await? {
             EndpointProbe::Connected(client) => Ok(Some(*client)),
-            EndpointProbe::Absent => Self::connect_legacy(config).await,
+            EndpointProbe::Absent => Self::connect_legacy(config, ProbeTimeouts::DEFAULT).await,
             EndpointProbe::StaleSocket => Ok(None),
         }
     }
@@ -66,6 +67,7 @@ impl LocalCredentialClient {
     /// starts only once it is gone, and removes its endpoint.
     async fn connect_legacy(
         config: &AuthorityRuntimeConfig,
+        timeouts: ProbeTimeouts,
     ) -> Result<Option<Self>, AuthorityRuntimeError> {
         let legacy = AuthorityRuntimeConfig {
             socket_dir: config.root.clone(),
@@ -78,7 +80,7 @@ impl LocalCredentialClient {
         if crate::transport::check_socket_path(&legacy.socket()).is_err() {
             return Ok(None);
         }
-        match Self::probe_endpoint(&legacy).await? {
+        match Self::probe_endpoint(&legacy, timeouts).await? {
             EndpointProbe::Connected(client) => Ok(Some(*client)),
             EndpointProbe::Absent | EndpointProbe::StaleSocket => Ok(None),
         }
@@ -99,11 +101,32 @@ impl LocalCredentialClient {
         F: FnOnce(&AuthorityRuntimeConfig) -> Result<C, AuthorityRuntimeError>,
         C: SpawnedAuthority,
     {
+        Self::connect_or_start_with_timeouts(
+            config,
+            ProbeTimeouts::DEFAULT,
+            AUTHORITY_START_TIMEOUT,
+            spawn,
+        )
+        .await
+    }
+
+    /// Like [`Self::connect_or_start_with`], with explicit handshake/probe and
+    /// startup bounds.
+    pub async fn connect_or_start_with_timeouts<F, C>(
+        config: &AuthorityRuntimeConfig,
+        timeouts: ProbeTimeouts,
+        start_timeout: Duration,
+        spawn: F,
+    ) -> Result<Self, AuthorityRuntimeError>
+    where
+        F: FnOnce(&AuthorityRuntimeConfig) -> Result<C, AuthorityRuntimeError>,
+        C: SpawnedAuthority,
+    {
         config.prepare_root()?;
-        match Self::probe_endpoint(config).await? {
+        match Self::probe_endpoint(config, timeouts).await? {
             EndpointProbe::Connected(client) => return Ok(*client),
             EndpointProbe::Absent => {
-                if let Some(client) = Self::connect_legacy(config).await? {
+                if let Some(client) = Self::connect_legacy(config, timeouts).await? {
                     return Ok(client);
                 }
             }
@@ -112,14 +135,18 @@ impl LocalCredentialClient {
 
         let mut child = spawn(config)?;
         let mut child_exited = false;
-        let deadline = tokio::time::Instant::now() + AUTHORITY_START_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + start_timeout;
         loop {
-            match Self::connect_if_present(config).await {
-                Ok(Some(client)) => return Ok(client),
-                Ok(None) | Err(AuthorityRuntimeError::Connect) => {}
-                Err(error) => {
-                    terminate_unadmitted_child(&mut child);
-                    return Err(error);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                match Self::connect_if_present(config, timeouts.clamp(remaining)).await {
+                    Ok(Some(client)) => return Ok(client),
+                    Ok(None)
+                    | Err(AuthorityRuntimeError::Connect | AuthorityRuntimeError::TimedOut) => {}
+                    Err(error) => {
+                        terminate_unadmitted_child(&mut child);
+                        return Err(error);
+                    }
                 }
             }
             if !child_exited
@@ -144,25 +171,35 @@ impl LocalCredentialClient {
     }
 
     pub async fn connect(config: &AuthorityRuntimeConfig) -> Result<Self, AuthorityRuntimeError> {
-        Self::over(connect_owner_only(config).await?).await
+        Self::over(connect_owner_only(config).await?, INFO_REQUEST_TIMEOUT).await
     }
 
     async fn connect_if_present(
         config: &AuthorityRuntimeConfig,
+        timeouts: ProbeTimeouts,
     ) -> Result<Option<Self>, AuthorityRuntimeError> {
         config.validate()?;
         let Some(identity) = SocketIdentity::capture_if_present(&config.socket())? else {
             return Ok(None);
         };
-        Self::connect_for_identity(config, identity).await.map(Some)
+        Self::connect_for_identity(config, identity, timeouts)
+            .await
+            .map(Some)
     }
 
     async fn connect_for_identity(
         config: &AuthorityRuntimeConfig,
         identity: SocketIdentity,
+        timeouts: ProbeTimeouts,
     ) -> Result<Self, AuthorityRuntimeError> {
-        let channel = connect_owner_only_for_identity(config, identity).await?;
-        Self::over(channel).await
+        let channel = connect_owner_only_for_identity_with_timeouts(
+            config,
+            identity,
+            timeouts.connect,
+            crate::transport::REQUEST_TIMEOUT,
+        )
+        .await?;
+        Self::over(channel, timeouts.info).await
     }
 
     /// Probe an authority endpoint without ever replaying `GetAuthorityInfo` to
@@ -171,36 +208,39 @@ impl LocalCredentialClient {
     /// retiring socket, try the new socket identity once.
     async fn probe_endpoint(
         config: &AuthorityRuntimeConfig,
+        timeouts: ProbeTimeouts,
     ) -> Result<EndpointProbe, AuthorityRuntimeError> {
         config.validate()?;
         let Some(first_identity) = SocketIdentity::capture_if_present(&config.socket())? else {
             return Ok(EndpointProbe::Absent);
         };
-        match Self::connect_for_identity(config, first_identity.clone()).await {
+        match Self::connect_for_identity(config, first_identity.clone(), timeouts).await {
             Ok(client) => Ok(EndpointProbe::Connected(Box::new(client))),
-            Err(AuthorityRuntimeError::Connect) => {
-                match classify_unconnectable(config, &first_identity)? {
-                    UnconnectableState::Absent => Ok(EndpointProbe::Absent),
-                    UnconnectableState::Refused => Ok(EndpointProbe::StaleSocket),
-                    UnconnectableState::AmbiguousLive => Err(AuthorityRuntimeError::Connect),
-                    UnconnectableState::Replaced(second_identity) => {
-                        match Self::connect_for_identity(config, second_identity.clone()).await {
-                            Ok(client) => Ok(EndpointProbe::Connected(Box::new(client))),
-                            Err(AuthorityRuntimeError::Connect) => {
-                                match classify_unconnectable(config, &second_identity)? {
-                                    UnconnectableState::Absent => Ok(EndpointProbe::Absent),
-                                    UnconnectableState::Refused => Ok(EndpointProbe::StaleSocket),
-                                    UnconnectableState::Replaced(_)
-                                    | UnconnectableState::AmbiguousLive => {
-                                        Err(AuthorityRuntimeError::Connect)
-                                    }
-                                }
+            Err(
+                first_error @ (AuthorityRuntimeError::Connect | AuthorityRuntimeError::TimedOut),
+            ) => match classify_unconnectable(config, &first_identity)? {
+                UnconnectableState::Absent => Ok(EndpointProbe::Absent),
+                UnconnectableState::Refused => Ok(EndpointProbe::StaleSocket),
+                UnconnectableState::AmbiguousLive => Err(first_error),
+                UnconnectableState::Replaced(second_identity) => {
+                    match Self::connect_for_identity(config, second_identity.clone(), timeouts)
+                        .await
+                    {
+                        Ok(client) => Ok(EndpointProbe::Connected(Box::new(client))),
+                        Err(
+                            second_error @ (AuthorityRuntimeError::Connect
+                            | AuthorityRuntimeError::TimedOut),
+                        ) => match classify_unconnectable(config, &second_identity)? {
+                            UnconnectableState::Absent => Ok(EndpointProbe::Absent),
+                            UnconnectableState::Refused => Ok(EndpointProbe::StaleSocket),
+                            UnconnectableState::Replaced(_) | UnconnectableState::AmbiguousLive => {
+                                Err(second_error)
                             }
-                            Err(error) => Err(error),
-                        }
+                        },
+                        Err(error) => Err(error),
                     }
                 }
-            }
+            },
             Err(error) => Err(error),
         }
     }
@@ -212,21 +252,33 @@ impl LocalCredentialClient {
         config: &AuthorityRuntimeConfig,
         deadline: std::time::Duration,
     ) -> Result<Self, AuthorityRuntimeError> {
-        Self::over(connect_owner_only_with_timeout(config, deadline).await?).await
+        Self::over(
+            connect_owner_only_with_timeout(config, deadline).await?,
+            INFO_REQUEST_TIMEOUT,
+        )
+        .await
     }
 
-    async fn over(channel: tonic::transport::Channel) -> Result<Self, AuthorityRuntimeError> {
+    async fn over(
+        channel: tonic::transport::Channel,
+        info_timeout: Duration,
+    ) -> Result<Self, AuthorityRuntimeError> {
         let mut inner = LocalCredentialAuthorityServiceClient::new(channel)
             .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_RPC_MESSAGE_BYTES);
-        let response = tokio::time::timeout(
-            INFO_REQUEST_TIMEOUT,
+        let response = match tokio::time::timeout(
+            info_timeout,
             inner.get_authority_info(v1::GetAuthorityInfoRequest {}),
         )
         .await
-        .map_err(|_| AuthorityRuntimeError::Connect)?
-        .map_err(|_| AuthorityRuntimeError::Connect)?
-        .into_inner();
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                return Err(AuthorityRuntimeError::TimedOut);
+            }
+            Ok(Err(_)) => return Err(AuthorityRuntimeError::Connect),
+            Err(_) => return Err(AuthorityRuntimeError::TimedOut),
+        };
         // An authority in the supported range keeps serving after an update.
         if !(MINIMUM_AUTHORITY_PROTOCOL_VERSION..=AUTHORITY_PROTOCOL_VERSION)
             .contains(&response.protocol_version)
