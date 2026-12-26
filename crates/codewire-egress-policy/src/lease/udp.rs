@@ -11,6 +11,8 @@ use super::{
     RefusalReason, lease_allowed,
 };
 
+const DNS_PORT: u16 = 53;
+
 /// One admitted outbound workload UDP destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UdpAdmission {
@@ -116,6 +118,15 @@ impl EgressLeaseTable {
                 self.refuse(RefusalReason::ProtectedAddress, direct_decision),
             ));
         }
+        // Raw workload UDP to external port 53 is always refused so guests
+        // cannot bypass the broker's DNS resolver, DNS leases, or interception
+        // bindings.
+        if port == DNS_PORT {
+            let decision = self.policy.deny(DecisionReason::DefaultDeny, None);
+            return Ok(UdpVerdict::Refused(
+                self.refuse(RefusalReason::UdpNotCarried, decision),
+            ));
+        }
         // Refuse UDP on any port bound for TLS front-door interception (e.g.
         // UDP 443 / QUIC) before checking allow rules, so a broad UDP CIDR
         // rule cannot bypass credential interception.
@@ -130,7 +141,15 @@ impl EgressLeaseTable {
                 self.refuse(RefusalReason::UdpNotCarried, direct_decision),
             ));
         }
-        if direct_decision.is_allowed() {
+        // On any port present in InterceptSet, broad CIDR rules (0.0.0.0/0,
+        // ::/0, allow-public-udp) never authorize unleased direct-IP UDP:
+        // either an explicit narrow CIDR rule or a non-intercepted DNS lease
+        // is required.
+        let unleased_intercepted_port = self.intercepts.intercepts_port(port)
+            && !self
+                .policy
+                .has_explicit_narrow_udp_cidr_allow(address, port, route_class);
+        if direct_decision.is_allowed() && !unleased_intercepted_port {
             return Ok(UdpVerdict::Allowed(UdpAdmission {
                 address,
                 port,
@@ -173,6 +192,12 @@ impl EgressLeaseTable {
                 route_class,
                 decision: direct_decision,
             }));
+        }
+        if unleased_intercepted_port {
+            let decision = self.policy.deny(DecisionReason::InterceptBinding, None);
+            return Ok(UdpVerdict::Refused(
+                self.refuse(RefusalReason::UdpNotCarried, decision),
+            ));
         }
         let reason = self.udp_refusal_reason(&direct_request);
         Ok(UdpVerdict::Refused(self.refuse(reason, direct_decision)))
@@ -223,7 +248,8 @@ impl EgressLeaseTable {
             route_class,
             ..
         } = *admission;
-        if self.host_addresses.classify(address).is_some()
+        if port == DNS_PORT
+            || self.host_addresses.classify(address).is_some()
             || !self.policy.allows_any_udp()
             || self.udp_hits_intercepted_host(address, port, route_class)
             || admission
@@ -233,6 +259,10 @@ impl EgressLeaseTable {
         {
             return false;
         }
+        let unleased_intercepted_port = self.intercepts.intercepts_port(port)
+            && !self
+                .policy
+                .has_explicit_narrow_udp_cidr_allow(address, port, route_class);
         let allowed = |hostname: Option<&str>| {
             EgressRequest::udp(address, port, hostname, route_class)
                 .is_ok_and(|request| self.policy.evaluate(&request).is_allowed())
@@ -249,7 +279,7 @@ impl EgressLeaseTable {
                 },
             )
         });
-        allowed(None)
+        (!unleased_intercepted_port && allowed(None))
             || own_name
                 .into_iter()
                 .chain(

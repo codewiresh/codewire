@@ -276,6 +276,9 @@ impl AllowRule {
         if ports.contains(&0) {
             return Err(invalid("port zero is invalid"));
         }
+        if protocol == RuleProtocol::Udp && ports.contains(&DNS_PORT) {
+            return Err(invalid("UDP port 53 is reserved for DNS"));
+        }
         let unique: BTreeSet<u16> = ports.iter().copied().collect();
         if unique.len() != ports.len() {
             return Err(invalid("a port is listed more than once"));
@@ -1261,5 +1264,23 @@ mod tests {
                 .iter()
                 .any(|r| r.target().to_string() == "stun.example.org")
         );
+    }
+
+    #[test]
+    fn udp_allow_rules_reject_port_53() {
+        for raw_target in ["example.com", "*.example.org", "8.0.0.0/8"] {
+            let error = AllowRule::new_udp(target(raw_target), [53]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("allow rule {raw_target} is invalid: UDP port 53 is reserved for DNS")
+            );
+            let mixed = AllowRule::new_udp(target(raw_target), [3478, 53]).unwrap_err();
+            assert_eq!(
+                mixed.to_string(),
+                format!("allow rule {raw_target} is invalid: UDP port 53 is reserved for DNS")
+            );
+        }
+        // TCP port 53 remains allowed (DNS over TCP).
+        assert!(AllowRule::new(target("example.com"), [53]).is_ok());
     }
 }

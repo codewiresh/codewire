@@ -68,6 +68,40 @@ const POLICY_DIGEST_END: usize = EGRESS_BROKER_POLICY_DIGEST_OFFSET + POLICY_DIG
 const KEY_OFFSET: usize = POLICY_DIGEST_END;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const EGRESS_BROKER_CONFINEMENT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum soft `RLIMIT_NOFILE` required for the broker to comfortably hold
+/// bounded outbound UDP sockets (up to 256) alongside TCP, DNS, and IPC FDs.
+pub const MIN_BROKER_NOFILE_LIMIT: u64 = 1_024;
+const TARGET_BROKER_NOFILE_LIMIT: u64 = 4_096;
+
+/// Ensure the broker's soft `RLIMIT_NOFILE` covers at least
+/// [`MIN_BROKER_NOFILE_LIMIT`] before confinement, raising soft toward
+/// `min(hard, TARGET_BROKER_NOFILE_LIMIT)` when the process inherited a lower
+/// soft limit (for example macOS's 256-FD default).
+fn ensure_broker_nofile_limit() -> io::Result<u64> {
+    let mut limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let current = limit.current.unwrap_or(u64::MAX);
+    if current >= MIN_BROKER_NOFILE_LIMIT {
+        return Ok(current);
+    }
+    let desired = match limit.maximum {
+        Some(hard) => hard.min(TARGET_BROKER_NOFILE_LIMIT),
+        None => TARGET_BROKER_NOFILE_LIMIT,
+    };
+    if desired > current {
+        limit.current = Some(desired);
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit)
+            .map_err(io::Error::from)?;
+    }
+    let updated = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .unwrap_or(u64::MAX);
+    if updated < MIN_BROKER_NOFILE_LIMIT {
+        return Err(io::Error::other(format!(
+            "broker RLIMIT_NOFILE {updated} is below minimum {MIN_BROKER_NOFILE_LIMIT}"
+        )));
+    }
+    Ok(updated)
+}
 
 #[cfg(target_os = "linux")]
 const BROKER_DENIED_SYSCALLS: &[libc::c_long] = &[
@@ -513,6 +547,8 @@ async fn run_broker(
     bootstrap
         .set_nonblocking(true)
         .map_err(|_| EgressBrokerProcessError::BootstrapIo)?;
+
+    let _ = ensure_broker_nofile_limit();
 
     let confinement = lock_process_privileges()
         .map_err(|_| EgressBrokerProcessError::PrivilegeConfinement)
@@ -1068,6 +1104,12 @@ mod tests {
         assert!(require_single_threaded_process().is_err());
         release_sender.send(()).unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn broker_nofile_limit_covers_bounded_udp_and_ipc_fds() {
+        let limit = ensure_broker_nofile_limit().expect("RLIMIT_NOFILE must meet minimum");
+        assert!(limit >= MIN_BROKER_NOFILE_LIMIT);
     }
 
     #[cfg(target_os = "linux")]

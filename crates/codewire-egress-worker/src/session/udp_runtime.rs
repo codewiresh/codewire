@@ -25,7 +25,7 @@ use crate::broker_control::RefusalTransport;
 
 use super::drops::WorkerDropTotals;
 use super::udp_bridge::{IPV4_UDP_HEADER_LEN, build_ipv4_udp_packet};
-use super::udp_flow::{UdpFlowKey, UdpFlowLimits, UdpFlowTable, UdpOutboundDecision};
+use super::udp_flow::{TokenBucket, UdpFlowKey, UdpFlowLimits, UdpFlowTable, UdpOutboundDecision};
 use super::{
     BoxedUdpFlow, EgressBroker, NetworkSessionError, SessionAddresses, UdpFlow,
     worker_forbids_destination,
@@ -36,6 +36,16 @@ use super::{
 pub const MAX_UDP_OPENS_IN_FLIGHT: usize = 32;
 /// Bounded per-flow outbound datagram queue; full queues drop immediately.
 pub const UDP_SESSION_OUTBOUND_QUEUE: usize = 64;
+/// Strict host-wire UDP payload cap (1500 B Ethernet MTU - 28 B IPv4/UDP
+/// header) so hosted's 65,000-byte TUN MTU never emits fragmented Internet UDP.
+pub const MAX_UDP_WORKLOAD_PAYLOAD: usize = 1_472;
+/// Sustained synthetic ICMP refusal replies per second per Sandbox.
+pub const DEFAULT_UDP_ICMP_REFUSALS_PER_SEC: u64 = 20;
+/// Burst capacity for synthetic ICMP refusal replies per Sandbox.
+pub const DEFAULT_UDP_ICMP_REFUSAL_BURST: u64 = 20;
+/// Periodic re-admission interval for long-lived UDP flows so trickle traffic
+/// cannot keep a named-rule flow open past DNS lease expiry or IP reassignment.
+pub const DEFAULT_UDP_FLOW_READMIT_INTERVAL: Duration = Duration::from_secs(60);
 
 const MIN_REAP_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REAP_INTERVAL: Duration = Duration::from_secs(5);
@@ -66,6 +76,7 @@ pub(super) struct UdpOpenOutcome {
 struct ActiveUdpSession {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     tasks: [JoinHandle<()>; 2],
+    last_authorized: Duration,
 }
 
 impl Drop for ActiveUdpSession {
@@ -81,10 +92,14 @@ pub(super) struct UdpSessionRuntime {
     addresses: SessionAddresses,
     max_payload: usize,
     started_at: Instant,
+    readmit_interval: Duration,
+    icmp_limiter: TokenBucket,
     table: Arc<Mutex<UdpFlowTable>>,
     sessions: HashMap<UdpFlowKey, ActiveUdpSession>,
     opening: HashSet<UdpFlowKey>,
     opens: JoinSet<UdpOpenOutcome>,
+    reauthorizing: HashSet<UdpFlowKey>,
+    reauthorizations: JoinSet<(UdpFlowKey, bool)>,
     closed_tx: mpsc::Sender<UdpFlowKey>,
     closed_rx: mpsc::Receiver<UdpFlowKey>,
     reap_interval: Interval,
@@ -92,7 +107,9 @@ pub(super) struct UdpSessionRuntime {
 
 impl UdpSessionRuntime {
     pub(super) fn new(addresses: SessionAddresses, mtu: usize, limits: UdpFlowLimits) -> Self {
-        let max_payload = mtu.saturating_sub(IPV4_UDP_HEADER_LEN);
+        let max_payload = mtu
+            .saturating_sub(IPV4_UDP_HEADER_LEN)
+            .min(MAX_UDP_WORKLOAD_PAYLOAD);
         let started_at = Instant::now();
         let closed_capacity = limits.max_flows.saturating_mul(2).max(16);
         let (closed_tx, closed_rx) = mpsc::channel(closed_capacity);
@@ -103,10 +120,18 @@ impl UdpSessionRuntime {
             addresses,
             max_payload,
             started_at,
+            readmit_interval: DEFAULT_UDP_FLOW_READMIT_INTERVAL,
+            icmp_limiter: TokenBucket::new(
+                DEFAULT_UDP_ICMP_REFUSALS_PER_SEC,
+                DEFAULT_UDP_ICMP_REFUSAL_BURST,
+                Duration::ZERO,
+            ),
             table: Arc::new(Mutex::new(UdpFlowTable::new(limits, Duration::ZERO))),
             sessions: HashMap::new(),
             opening: HashSet::new(),
             opens: JoinSet::new(),
+            reauthorizing: HashSet::new(),
+            reauthorizations: JoinSet::new(),
             closed_tx,
             closed_rx,
             reap_interval,
@@ -114,22 +139,46 @@ impl UdpSessionRuntime {
     }
 
     pub(super) fn has_pending_opens(&self) -> bool {
-        !self.opens.is_empty()
+        !self.opens.is_empty() || !self.reauthorizations.is_empty()
     }
 
-    /// Drives one background UDP runtime event (an open completion, a revoked
-    /// or closed session notification, or an idle-expiry sweep).
-    pub(super) async fn drive(
+    #[cfg(test)]
+    pub(super) fn max_payload(&self) -> usize {
+        self.max_payload
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_readmit_interval(mut self, interval: Duration) -> Self {
+        self.readmit_interval = interval;
+        self
+    }
+
+    /// Drives one background UDP runtime event (an open completion, a periodic
+    /// re-admission completion, a revoked or closed session notification, or
+    /// an idle-expiry / re-admission sweep).
+    pub(super) async fn drive<B: EgressBroker>(
         &mut self,
         outbound_to_guest: &mpsc::Sender<Vec<u8>>,
+        broker: &Arc<B>,
     ) -> Result<(), NetworkSessionError> {
         let has_opens = !self.opens.is_empty();
+        let has_reauths = !self.reauthorizations.is_empty();
         let has_sessions = !self.sessions.is_empty();
         tokio::select! {
             biased;
             outcome = self.opens.join_next(), if has_opens => {
                 if let Some(Ok(outcome)) = outcome {
                     self.finish_open(outcome, outbound_to_guest).await?;
+                }
+            }
+            reauth = self.reauthorizations.join_next(), if has_reauths => {
+                if let Some(Ok((key, allowed))) = reauth {
+                    self.finish_reauthorization(key, allowed);
                 }
             }
             closed = self.closed_rx.recv() => {
@@ -139,9 +188,56 @@ impl UdpSessionRuntime {
             }
             _ = self.reap_interval.tick(), if has_sessions => {
                 self.reap_idle();
+                self.spawn_due_reauthorizations(broker);
             }
         }
         Ok(())
+    }
+
+    fn finish_reauthorization(&mut self, key: UdpFlowKey, allowed: bool) {
+        self.reauthorizing.remove(&key);
+        if !allowed {
+            self.handle_closed(key);
+            return;
+        }
+        let now = self.elapsed();
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.last_authorized = now;
+        }
+    }
+
+    /// Re-checks broker authorization for long-lived active UDP flows whose
+    /// `last_authorized` timestamp has aged past `readmit_interval`, so
+    /// trickle keepalives cannot hold a named-rule flow open indefinitely
+    /// after DNS lease expiry or IP reassignment.
+    pub(super) fn spawn_due_reauthorizations<B: EgressBroker>(&mut self, broker: &Arc<B>) {
+        let now = self.elapsed();
+        let guest_ip = self.addresses.guest;
+        let due: Vec<UdpFlowKey> = self
+            .sessions
+            .iter()
+            .filter(|(key, session)| {
+                !self.reauthorizing.contains(*key)
+                    && now.saturating_sub(session.last_authorized) >= self.readmit_interval
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            if self.reauthorizations.len() >= MAX_UDP_OPENS_IN_FLIGHT {
+                break;
+            }
+            self.reauthorizing.insert(key);
+            let broker = Arc::clone(broker);
+            let flow = UdpFlow {
+                source: SocketAddr::V4(SocketAddrV4::new(guest_ip, key.guest_port)),
+                destination: SocketAddr::V4(key.remote),
+            };
+            self.reauthorizations.spawn(async move {
+                let allowed = !worker_forbids_destination(flow.destination.ip())
+                    && broker.authorize_udp(flow).await.is_ok();
+                (key, allowed)
+            });
+        }
     }
 
     fn elapsed(&self) -> Duration {
@@ -282,6 +378,7 @@ impl UdpSessionRuntime {
         self.opening.remove(&outcome.key);
         let Some(flow) = outcome.result else {
             if self.addresses == SessionAddresses::HOSTED_BROKER
+                && self.icmp_limiter.try_consume(1, self.elapsed())
                 && let Some(refusal) =
                     build_ipv4_udp_icmp_admin_prohibited(&outcome.raw_packet, self.addresses.worker)
             {
@@ -307,7 +404,7 @@ impl UdpSessionRuntime {
             return Ok(());
         }
 
-        let session = self.spawn_session(outcome.key, flow, outbound_to_guest.clone());
+        let session = self.spawn_session(outcome.key, flow, outbound_to_guest.clone(), now);
         // Drop-on-full: newly created queue has capacity 64, so the initial
         // datagram always fits unless the writer already exited.
         let _ = session.outbound_tx.try_send(outcome.first_payload);
@@ -320,6 +417,7 @@ impl UdpSessionRuntime {
         key: UdpFlowKey,
         flow: BoxedUdpFlow,
         outbound_to_guest: mpsc::Sender<Vec<u8>>,
+        authorized_at: Duration,
     ) -> ActiveUdpSession {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(UDP_SESSION_OUTBOUND_QUEUE);
         let write_flow = Arc::clone(&flow);
@@ -387,6 +485,7 @@ impl UdpSessionRuntime {
         ActiveUdpSession {
             outbound_tx,
             tasks: [write_task, read_task],
+            last_authorized: authorized_at,
         }
     }
 }

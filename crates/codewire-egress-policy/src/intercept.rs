@@ -162,6 +162,12 @@ impl InterceptSet {
             .is_some_and(|binding| binding.hostname == hostname)
             || self.suffixes.iter().any(|suffix| suffix.covers(hostname))
     }
+
+    /// Whether any binding or suffix in this set intercepts `port`.
+    pub fn intercepts_port(&self, port: u16) -> bool {
+        self.bindings.iter().any(|binding| binding.port == port)
+            || self.suffixes.iter().any(|suffix| suffix.port == port)
+    }
 }
 
 /// `items` sorted and without duplicates, refused as soon as more than

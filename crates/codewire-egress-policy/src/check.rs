@@ -113,7 +113,8 @@ impl CompiledPolicy {
                 if classify_address(*address).is_some() {
                     return Ok(PolicyCheck::refused(RefusalReason::ProtectedAddress));
                 }
-                if egress_protocol == EgressProtocol::Udp && !self.allows_any_udp() {
+                if egress_protocol == EgressProtocol::Udp && (port == 53 || !self.allows_any_udp())
+                {
                     return Ok(PolicyCheck::refused(RefusalReason::UdpNotCarried));
                 }
                 let request = match protocol {
@@ -142,7 +143,8 @@ impl CompiledPolicy {
                 if protected_name(name).is_some() {
                     return Ok(PolicyCheck::refused(RefusalReason::ProtectedAnswersOnly));
                 }
-                if egress_protocol == EgressProtocol::Udp && !self.allows_any_udp() {
+                if egress_protocol == EgressProtocol::Udp && (port == 53 || !self.allows_any_udp())
+                {
                     return Ok(PolicyCheck::refused(RefusalReason::UdpNotCarried));
                 }
                 let lookup = self.evaluate(&EgressRequest::dns_query(name, route_class)?);
@@ -643,6 +645,29 @@ mod tests {
                 .unwrap()
                 .refusal,
             Some(RefusalReason::ProtectedAddress)
+        );
+        // External UDP port 53 is always refused even when UDP is opted in.
+        assert_eq!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("8.8.8.8").unwrap(),
+                    RuleProtocol::Udp,
+                    53,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::UdpNotCarried)
+        );
+        assert_eq!(
+            udp_policy
+                .check_protocol(
+                    &CheckDestination::parse("stun.example.org").unwrap(),
+                    RuleProtocol::Udp,
+                    53,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::UdpNotCarried)
         );
     }
 }

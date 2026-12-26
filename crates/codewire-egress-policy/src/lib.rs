@@ -682,6 +682,51 @@ impl CompiledPolicy {
         })
     }
 
+    /// Whether an explicit, non-broad UDP CIDR allow rule matches `(address,
+    /// port, route_class)` without any matching deny rule.
+    ///
+    /// Broad CIDR rules (`0.0.0.0/0`, `::/0`, and the canonical
+    /// `allow-public-udp` rule) never qualify, so unleased direct-IP UDP on
+    /// any port present in `InterceptSet` cannot bypass front-door
+    /// interception via a wildcard CIDR rule.
+    pub(crate) fn has_explicit_narrow_udp_cidr_allow(
+        &self,
+        address: IpAddr,
+        port: u16,
+        route_class: RouteClass,
+    ) -> bool {
+        const ALLOW_PUBLIC_UDP_RULE_ID: &str = "allow-public-udp";
+        let Ok(request) = EgressRequest::udp(address, port, None, route_class) else {
+            return false;
+        };
+        if classify_address(address).is_some() {
+            return false;
+        }
+        let mut explicit_allow = false;
+        for rule in &self.rules {
+            if !rule.matches(&request) {
+                continue;
+            }
+            match rule.action {
+                PolicyAction::Deny => return false,
+                PolicyAction::Allow => {
+                    let is_narrow_cidr = !rule.networks.is_empty()
+                        && rule.id != ALLOW_PUBLIC_UDP_RULE_ID
+                        && rule.networks.iter().all(|network| {
+                            !matches!(
+                                network,
+                                IpNetwork::V4 { prefix: 0, .. } | IpNetwork::V6 { prefix: 0, .. }
+                            )
+                        });
+                    if is_narrow_cidr {
+                        explicit_allow = true;
+                    }
+                }
+            }
+        }
+        explicit_allow
+    }
+
     pub fn evaluate(&self, request: &EgressRequest) -> PolicyDecision {
         if let Some(hostname) = request.hostname.as_deref()
             && let Some(class) = protected_name(hostname)

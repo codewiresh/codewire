@@ -187,11 +187,14 @@ fn intercepted_host_udp_443_is_refused_even_under_broad_udp_allow() {
         DecisionReason::InterceptBinding
     );
 
-    // Non-intercepted port on a non-intercepted host is still allowed.
+    // A leased non-intercepted host on port 443 is still allowed under broad
+    // UDP policy, while unleased direct-IP UDP 443 is refused while port 443
+    // is in InterceptSet.
+    resolve_single(&mut table, "example.com", PUBLIC_IP, 120, now);
     let allowed = table
         .admit_udp(PUBLIC_IP, 443, RouteClass::General, now)
         .unwrap()
-        .expect("UDP 443 to non-intercepted host should be allowed under broad UDP policy");
+        .expect("UDP 443 to leased non-intercepted host should be allowed under broad UDP policy");
     assert_eq!(allowed.address(), PUBLIC_IP);
     assert_eq!(allowed.port(), 443);
 }
@@ -336,4 +339,153 @@ fn platform_peers_never_admit_udp() {
         .unwrap()
         .expect_err("platform peers are TCP-only and must refuse UDP");
     assert_eq!(refusal.reason, RefusalReason::ProtectedAddress);
+}
+
+#[test]
+fn unleased_udp_on_any_intercepted_port_is_refused_under_broad_cidrs() {
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let now = LeaseInstant::from_millis(1_000);
+    // Intercept both standard 443 and a non-443 host-bound secret port (8443),
+    // plus a suffix-bound port (9443).
+    table.replace_intercepts(
+        InterceptSet::with_suffixes(
+            [
+                InterceptBinding::new("api.anthropic.com", 443).unwrap(),
+                InterceptBinding::new("secret.example.com", 8443).unwrap(),
+            ],
+            [InterceptSuffix::new("chatgpt.com", 9443).unwrap()],
+        )
+        .unwrap(),
+        std::iter::empty::<((), crate::lease::EstablishedFlow<'_>)>(),
+        now,
+    );
+
+    // Unleased direct-IP UDP on any intercepted port (443, 8443, 9443) is
+    // refused under 0.0.0.0/0, while a non-intercepted port (3478) is allowed.
+    for port in [443, 8443, 9443] {
+        let refusal = table
+            .admit_udp(PUBLIC_IP, port, RouteClass::General, now)
+            .unwrap()
+            .expect_err("unleased direct-IP UDP on intercepted port must be refused");
+        assert_eq!(refusal.reason, RefusalReason::UdpNotCarried, "port {port}");
+        assert_eq!(refusal.decision.reason, DecisionReason::InterceptBinding);
+    }
+    assert!(
+        table
+            .admit_udp(PUBLIC_IP, 3478, RouteClass::General, now)
+            .unwrap()
+            .is_ok()
+    );
+
+    // A non-intercepted host with an active DNS lease on that port IS allowed.
+    resolve_single(&mut table, "cloudflare.com", SECOND_PUBLIC_IP, 120, now);
+    let admitted = table
+        .admit_udp(SECOND_PUBLIC_IP, 443, RouteClass::General, now)
+        .unwrap()
+        .expect("leased non-intercepted host on port 443 should be allowed");
+    assert_eq!(admitted.hostname(), Some("cloudflare.com"));
+
+    // The canonical allow-public-udp rule also never bypasses the unleased guard.
+    let canonical_public_udp = parse_policy(
+        r#"
+version: 1
+default: deny
+rules:
+  - id: allow-public-udp
+    action: allow
+    protocols: [udp]
+    cidrs: [0.0.0.0/0, "::/0"]
+    route_classes: [general]
+"#,
+    );
+    let mut public_table = EgressLeaseTable::new(canonical_public_udp);
+    public_table.replace_intercepts(
+        InterceptSet::new([InterceptBinding::new("secret.example.com", 8443).unwrap()]).unwrap(),
+        std::iter::empty::<((), crate::lease::EstablishedFlow<'_>)>(),
+        now,
+    );
+    let refusal = public_table
+        .admit_udp(PUBLIC_IP, 8443, RouteClass::General, now)
+        .unwrap()
+        .expect_err("allow-public-udp must not bypass unleased intercepted-port guard");
+    assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
+    assert_eq!(refusal.decision.reason, DecisionReason::InterceptBinding);
+}
+
+#[test]
+fn explicit_narrow_cidr_allows_unleased_non_intercepted_ip_but_never_intercepted_lease() {
+    let narrow_policy = parse_policy(&format!(
+        r#"
+version: 1
+default: deny
+rules:
+  - id: allow-dns
+    action: allow
+    protocols: [dns]
+    ports: [53]
+    destinations: ["*"]
+    route_classes: [general]
+  - id: allow-narrow-udp
+    action: allow
+    protocols: [udp]
+    ports: [8443]
+    cidrs: ["{PUBLIC_IP}/32", "{INTERCEPTED_IP}/32"]
+    route_classes: [general]
+"#
+    ));
+    let mut table = EgressLeaseTable::new(narrow_policy);
+    let now = LeaseInstant::from_millis(1_000);
+    table.replace_intercepts(
+        InterceptSet::new([InterceptBinding::new("secret.example.com", 8443).unwrap()]).unwrap(),
+        std::iter::empty::<((), crate::lease::EstablishedFlow<'_>)>(),
+        now,
+    );
+
+    // Unleased IP covered by an explicit narrow CIDR rule is allowed.
+    let admitted = table
+        .admit_udp(PUBLIC_IP, 8443, RouteClass::General, now)
+        .unwrap()
+        .expect("explicit narrow CIDR should allow unleased non-intercepted IP");
+    assert_eq!(admitted.hostname(), None);
+
+    // An IP holding an intercepted lease is ALWAYS refused even with a narrow /32 CIDR.
+    resolve_single(&mut table, "secret.example.com", INTERCEPTED_IP, 120, now);
+    let refusal = table
+        .admit_udp(INTERCEPTED_IP, 8443, RouteClass::General, now)
+        .unwrap()
+        .expect_err("intercepted lease must beat even an explicit narrow CIDR");
+    assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
+    assert_eq!(refusal.decision.reason, DecisionReason::InterceptBinding);
+}
+
+#[test]
+fn replace_intercepts_revokes_unleased_broad_cidr_udp_flow_on_newly_intercepted_port() {
+    use crate::lease::EstablishedFlow;
+
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let now = LeaseInstant::from_millis(1_000);
+    let unleased = table
+        .admit_udp(PUBLIC_IP, 8443, RouteClass::General, now)
+        .unwrap()
+        .expect("allowed before port 8443 is intercepted");
+    assert_eq!(unleased.hostname(), None);
+
+    let replacement = table.replace_intercepts(
+        InterceptSet::new([InterceptBinding::new("secret.example.com", 8443).unwrap()]).unwrap(),
+        [("unleased", EstablishedFlow::from(&unleased))],
+        now,
+    );
+    assert_eq!(replacement.reset_flows(), ["unleased"]);
+    assert!(!table.still_admits_udp(&unleased));
+}
+
+#[test]
+fn external_udp_port_53_is_always_refused_even_under_broad_udp_policy() {
+    let mut table = EgressLeaseTable::new(broad_udp_policy());
+    let now = LeaseInstant::from_millis(1_000);
+    let refusal = table
+        .admit_udp(PUBLIC_IP, 53, RouteClass::General, now)
+        .unwrap()
+        .expect_err("raw workload UDP port 53 must always be refused");
+    assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
 }

@@ -792,7 +792,7 @@ async fn dispatch_packets<B: EgressBroker>(
                 continue;
             }
             _ = recheck.tick(), if draining => continue,
-            result = drive_udp_runtime(&mut udp_runtime, &outbound), if udp_runtime.is_some() => {
+            result = drive_udp_runtime(&mut udp_runtime, &outbound, &broker), if udp_runtime.is_some() => {
                 result?;
                 continue;
             }
@@ -1064,12 +1064,13 @@ async fn next_inbound_guest_stream(
     }
 }
 
-async fn drive_udp_runtime(
+async fn drive_udp_runtime<B: EgressBroker>(
     runtime: &mut Option<udp_runtime::UdpSessionRuntime>,
     outbound: &mpsc::Sender<Vec<u8>>,
+    broker: &Arc<B>,
 ) -> Result<(), NetworkSessionError> {
     match runtime {
-        Some(runtime) => runtime.drive(outbound).await,
+        Some(runtime) => runtime.drive(outbound, broker).await,
         None => std::future::pending().await,
     }
 }

@@ -797,3 +797,98 @@ async fn hosted_broker_sends_icmp_admin_prohibited_when_authorize_udp_denies() {
     assert_eq!(icmp_reply[21], 13, "expected ICMP Admin Prohibited");
     assert_eq!(&icmp_reply[28..56], &denied_pkt[..28]);
 }
+
+#[tokio::test]
+async fn hosted_mtu_udp_runtime_caps_payload_to_1472() {
+    let runtime = super::super::udp_runtime::UdpSessionRuntime::new(
+        SessionAddresses::STANDARD,
+        SessionLimits::HOSTED.mtu(),
+        UdpFlowLimits::default(),
+    );
+    assert_eq!(
+        runtime.max_payload(),
+        super::super::udp_runtime::MAX_UDP_WORKLOAD_PAYLOAD
+    );
+    assert_eq!(runtime.max_payload(), 1_472);
+}
+
+#[tokio::test]
+async fn hosted_broker_rate_limits_synthetic_icmp_refusals() {
+    let broker_addrs = SessionAddresses::HOSTED_BROKER;
+    let (policy_broker, _refusals) =
+        build_policy_broker(udp_policy(vec![]), InterceptSet::default()).await;
+    let broker = PolicyBackedUdpBroker::new(policy_broker, UdpFlowLimits::default(), true);
+    let mut runtime = super::super::udp_runtime::UdpSessionRuntime::new(
+        broker_addrs,
+        SessionLimits::LOCAL.mtu(),
+        UdpFlowLimits::default(),
+    );
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(128);
+    let drops = WorkerDropTotals::default();
+
+    // Trigger more refused opens than DEFAULT_UDP_ICMP_REFUSAL_BURST (20).
+    let attempts =
+        usize::try_from(super::super::udp_runtime::DEFAULT_UDP_ICMP_REFUSAL_BURST).unwrap() + 10;
+    for i in 0..attempts {
+        let pkt = udp_packet(
+            broker_addrs.guest,
+            PUBLIC_V4,
+            48_000 + u16::try_from(i).unwrap(),
+            STUN_PORT,
+            b"flood",
+        );
+        runtime.handle_guest_packet(&pkt, &broker, &drops);
+        while runtime.has_pending_opens() {
+            runtime.drive(&outbound_tx, &broker).await.unwrap();
+        }
+    }
+
+    let mut icmp_count = 0usize;
+    while outbound_rx.try_recv().is_ok() {
+        icmp_count += 1;
+    }
+    assert_eq!(
+        icmp_count,
+        usize::try_from(super::super::udp_runtime::DEFAULT_UDP_ICMP_REFUSAL_BURST).unwrap(),
+        "synthetic ICMP refusal replies must be bounded by the per-Sandbox token bucket"
+    );
+}
+
+#[tokio::test]
+async fn long_lived_udp_flow_is_torn_down_when_periodic_readmission_refuses() {
+    let (policy_broker, _refusals) =
+        build_policy_broker(udp_policy(vec![STUN_PORT]), InterceptSet::default()).await;
+    policy_broker
+        .resolve_dns(UDP_TEST_HOST, codewire_egress_broker::DnsRecordFamily::Ipv4)
+        .await
+        .expect("resolve UDP_TEST_HOST");
+    let broker = PolicyBackedUdpBroker::new(policy_broker.clone(), UdpFlowLimits::default(), true);
+    let mut runtime = super::super::udp_runtime::UdpSessionRuntime::new(
+        SessionAddresses::STANDARD,
+        SessionLimits::LOCAL.mtu(),
+        UdpFlowLimits::default(),
+    )
+    .with_readmit_interval(Duration::from_millis(10));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(32);
+    let drops = WorkerDropTotals::default();
+
+    let pkt = udp_packet(GUEST_IP, PUBLIC_V4, 49_001, STUN_PORT, b"hello");
+    runtime.handle_guest_packet(&pkt, &broker, &drops);
+    while runtime.has_pending_opens() {
+        runtime.drive(&outbound_tx, &broker).await.unwrap();
+    }
+    assert_eq!(runtime.active_session_count(), 1);
+
+    // Replace policy with open (TCP+DNS only) so periodic re-admission denies.
+    policy_broker.replace_policy(CompiledPolicy::open()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    runtime.spawn_due_reauthorizations(&broker);
+    while runtime.has_pending_opens() {
+        runtime.drive(&outbound_tx, &broker).await.unwrap();
+    }
+    assert_eq!(
+        runtime.active_session_count(),
+        0,
+        "long-lived UDP flow must be torn down when periodic authorize_udp refuses"
+    );
+}

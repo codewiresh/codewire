@@ -131,7 +131,7 @@ impl UdpFlowEntry {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TokenBucket {
+pub(super) struct TokenBucket {
     rate_per_sec: u64,
     capacity: u64,
     tokens: u64,
@@ -140,7 +140,7 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn new(rate_per_sec: u64, capacity: u64, now: Duration) -> Self {
+    pub(super) fn new(rate_per_sec: u64, capacity: u64, now: Duration) -> Self {
         Self {
             rate_per_sec,
             capacity,
@@ -150,7 +150,7 @@ impl TokenBucket {
         }
     }
 
-    fn refill(&mut self, now: Duration) {
+    pub(super) fn refill(&mut self, now: Duration) {
         let elapsed_ms = now.saturating_sub(self.last_refill).as_millis();
         if elapsed_ms == 0 {
             return;
@@ -171,12 +171,21 @@ impl TokenBucket {
         }
     }
 
-    fn has_at_least(&self, cost: u64) -> bool {
+    pub(super) fn has_at_least(&self, cost: u64) -> bool {
         self.tokens >= cost
     }
 
-    fn consume(&mut self, cost: u64) {
+    pub(super) fn consume(&mut self, cost: u64) {
         self.tokens = self.tokens.saturating_sub(cost);
+    }
+
+    pub(super) fn try_consume(&mut self, cost: u64, now: Duration) -> bool {
+        self.refill(now);
+        if !self.has_at_least(cost) {
+            return false;
+        }
+        self.consume(cost);
+        true
     }
 }
 
