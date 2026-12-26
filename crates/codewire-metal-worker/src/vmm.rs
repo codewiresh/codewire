@@ -1019,12 +1019,12 @@ impl VmmBackend for CloudHypervisorBackend {
                 pid,
                 api_socket: cmd_spec.api_socket,
             };
-            if matches!(spec.launch_mode, LaunchMode::UffdLazyWake { .. })
-                && let Err(err) = ch_api::wait_for_api_socket(
-                    &handle.api_socket,
-                    std::time::Duration::from_secs(5),
-                )
-                .await
+            if matches!(
+                spec.launch_mode,
+                LaunchMode::UffdLazyWake { .. } | LaunchMode::ReceiveMigration
+            ) && let Err(err) =
+                ch_api::wait_for_api_socket(&handle.api_socket, std::time::Duration::from_secs(5))
+                    .await
             {
                 let _ = self.destroy(&spec.vm_id, &handle).await;
                 return Err(err);

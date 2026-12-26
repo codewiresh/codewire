@@ -1309,23 +1309,39 @@ fn open_target_disk(path: &Path, owner_uid: u32, owner_gid: u32) -> Result<File,
                 .create(true)
                 .read(true)
                 .write(true)
+                .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(path)
                 .map_err(WorkerError::Io)?
         }
         #[cfg(not(target_os = "linux"))]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
             OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
+                .mode(0o600)
                 .open(path)
                 .map_err(WorkerError::Io)?
         }
     };
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(WorkerError::Io)?;
-    chown_if_root(path, owner_uid, owner_gid)?;
+    let meta = file.metadata().map_err(WorkerError::Io)?;
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(WorkerError::Io)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != owner_uid || meta.gid() != owner_gid {
+            chown_if_root(path, owner_uid, owner_gid)?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        chown_if_root(path, owner_uid, owner_gid)?;
+    }
     Ok(file)
 }
 
