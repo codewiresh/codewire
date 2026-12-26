@@ -3,10 +3,11 @@
 #   1. --no-profile create + immediate cw exec
 #   2. suspend -> resume -> immediate cw exec
 #   3. --profile create + immediate cw exec
+#   4. golden-restore concurrent burst (--no-profile) + immediate cw exec
 #
-# Closes the smoke gap where ExecService/Exec succeeded while inline_bound
-# dropped tailnet WorkspaceAccess or cw exec timed out, and verifies both
-# profile-bound and suspend/resume lifecycles.
+# Closes the smoke gaps where ExecService/Exec succeeded while inline_bound
+# dropped tailnet WorkspaceAccess, cw exec timed out, or warm-pool-only creates
+# missed phase=golden-restore TrustChanged/daemon_ready/Exec regressions.
 #
 # Safety invariants:
 #   - Refuses shell tracing (set -x).
@@ -23,6 +24,11 @@ EXPECTED_CODEWIRE_SMOKE_USER_EMAIL="${EXPECTED_CODEWIRE_SMOKE_USER_EMAIL:-}"
 CW_BIN="${CW_BIN:-cw}"
 SMOKE_PROFILE="${SMOKE_PROFILE:-}"
 SMOKE_SKIP_PROFILE="${SMOKE_SKIP_PROFILE:-0}"
+SMOKE_SKIP_GOLDEN_RESTORE="${SMOKE_SKIP_GOLDEN_RESTORE:-0}"
+SMOKE_GOLDEN_RESTORE_BURST="${SMOKE_GOLDEN_RESTORE_BURST:-2}"
+SMOKE_GOLDEN_RESTORE_CPU="${SMOKE_GOLDEN_RESTORE_CPU:-2}"
+SMOKE_GOLDEN_RESTORE_MEMORY="${SMOKE_GOLDEN_RESTORE_MEMORY:-8192}"
+SMOKE_GOLDEN_RESTORE_DISK="${SMOKE_GOLDEN_RESTORE_DISK:-120}"
 SMOKE_REGION="${SMOKE_REGION:-}"
 SMOKE_TTL="${SMOKE_TTL:-30m}"
 SMOKE_CREATE_TIMEOUT_SECONDS="${SMOKE_CREATE_TIMEOUT_SECONDS:-180}"
@@ -39,10 +45,12 @@ usage() {
 Usage:
   scripts/runtime/dev/smoke-metal-v2-release.sh [options]
 
-Runs the three Metal V2 release smoke checks with strict exact-name cleanup:
+Runs the four Metal V2 release smoke checks with strict exact-name cleanup:
   1. --no-profile create + cw exec (attempt 1, no retries)
   2. suspend -> resume -> cw exec (attempt 1, no retries)
   3. --profile create + cw exec (attempt 1, no retries)
+  4. golden-restore concurrent burst (--no-profile, default 2x 2c/8192Mi/120Gi)
+     + cw exec on every VM (attempt 1, no retries)
 
 Options:
   --server URL                    Platform URL (default: https://codewire-dev.sh)
@@ -55,6 +63,11 @@ Options:
   --skip-profile                  Skip check 3 (--profile create + cw exec),
                                   for API-key-only identities that cannot bind
                                   personal credential profiles.
+  --skip-golden-restore           Skip check 4 (golden-restore concurrent burst)
+  --golden-restore-burst N        Concurrent VMs in check 4 (default: 2, max: 8)
+  --golden-restore-cpu CPU        CPU for check 4 VMs (default: 2)
+  --golden-restore-memory MEM     Memory in MiB or units for check 4 VMs (default: 8192)
+  --golden-restore-disk DISK      Disk in GiB or units for check 4 VMs (default: 120)
   --region REGION                 Optional execution region (e.g. eu, us)
   --ttl TTL                       Sandbox TTL backstop (default: 30m)
   --create-timeout-seconds N      Timeout for cw create (default: 180)
@@ -120,6 +133,30 @@ while [[ "$#" -gt 0 ]]; do
     --skip-profile)
       SMOKE_SKIP_PROFILE=1
       shift
+      ;;
+    --skip-golden-restore)
+      SMOKE_SKIP_GOLDEN_RESTORE=1
+      shift
+      ;;
+    --golden-restore-burst)
+      [[ "$#" -ge 2 ]] || die "--golden-restore-burst requires a value"
+      SMOKE_GOLDEN_RESTORE_BURST="$2"
+      shift 2
+      ;;
+    --golden-restore-cpu)
+      [[ "$#" -ge 2 ]] || die "--golden-restore-cpu requires a value"
+      SMOKE_GOLDEN_RESTORE_CPU="$2"
+      shift 2
+      ;;
+    --golden-restore-memory)
+      [[ "$#" -ge 2 ]] || die "--golden-restore-memory requires a value"
+      SMOKE_GOLDEN_RESTORE_MEMORY="$2"
+      shift 2
+      ;;
+    --golden-restore-disk)
+      [[ "$#" -ge 2 ]] || die "--golden-restore-disk requires a value"
+      SMOKE_GOLDEN_RESTORE_DISK="$2"
+      shift 2
       ;;
     --region)
       [[ "$#" -ge 2 ]] || die "--region requires a value"
@@ -187,6 +224,17 @@ require_pos_int SMOKE_CLEANUP_TIMEOUT_SECONDS "$SMOKE_CLEANUP_TIMEOUT_SECONDS"
 require_pos_int SMOKE_POLL_SECONDS "$SMOKE_POLL_SECONDS"
 [[ "$SMOKE_SKIP_PROFILE" == "0" || "$SMOKE_SKIP_PROFILE" == "1" ]] ||
   die "SMOKE_SKIP_PROFILE must be 0 or 1"
+[[ "$SMOKE_SKIP_GOLDEN_RESTORE" == "0" || "$SMOKE_SKIP_GOLDEN_RESTORE" == "1" ]] ||
+  die "SMOKE_SKIP_GOLDEN_RESTORE must be 0 or 1"
+require_pos_int SMOKE_GOLDEN_RESTORE_BURST "$SMOKE_GOLDEN_RESTORE_BURST"
+((SMOKE_GOLDEN_RESTORE_BURST <= 8)) ||
+  die "SMOKE_GOLDEN_RESTORE_BURST must be <= 8, got '$SMOKE_GOLDEN_RESTORE_BURST'"
+[[ "$SMOKE_GOLDEN_RESTORE_CPU" =~ ^[0-9]+([.][0-9]+)?m?$ ]] ||
+  die "invalid --golden-restore-cpu '$SMOKE_GOLDEN_RESTORE_CPU'"
+[[ "$SMOKE_GOLDEN_RESTORE_MEMORY" =~ ^[1-9][0-9]*([MmGg][Ii]?[Bb]?)?$ ]] ||
+  die "invalid --golden-restore-memory '$SMOKE_GOLDEN_RESTORE_MEMORY'"
+[[ "$SMOKE_GOLDEN_RESTORE_DISK" =~ ^[1-9][0-9]*([Gg][Ii]?[Bb]?)?$ ]] ||
+  die "invalid --golden-restore-disk '$SMOKE_GOLDEN_RESTORE_DISK'"
 
 if [[ "$ALLOW_NON_DEV" != "1" && "$CODEWIRE_SERVER_URL" != "https://codewire-dev.sh" ]]; then
   die "refusing non-dev server '$CODEWIRE_SERVER_URL' without --allow-non-dev"
@@ -207,6 +255,7 @@ elif [[ -n "${CODEWIRE_API_KEY:-}" && "$ALLOW_GENERIC_CODEWIRE_API_KEY_FOR_SMOKE
 fi
 
 require_cmd jq
+require_cmd mktemp
 require_cmd timeout
 require_cmd od
 require_cmd sed
@@ -262,6 +311,12 @@ PROFILE_ATTEMPTED=0
 OWNED_PROFILE_ATTEMPTED=0
 OWNED_CRED_ATTEMPTED=0
 
+declare -a GOLDEN_RESTORE_NAMES=()
+declare -a GOLDEN_RESTORE_IDS=()
+declare -a GOLDEN_RESTORE_ATTEMPTED=()
+declare -a GOLDEN_RESTORE_PIDS=()
+BURST_WORK_DIR=""
+
 CLEANUP_FAILED=0
 
 NO_PROFILE_CREATE_MS=0
@@ -271,6 +326,8 @@ RESUME_MS=0
 RESUME_EXEC_MS=0
 PROFILE_CREATE_MS=0
 PROFILE_EXEC_MS=0
+GOLDEN_RESTORE_CREATE_MS=0
+GOLDEN_RESTORE_EXEC_MS=0
 
 resolve_env_id_by_exact_name() {
   local exact_name="$1"
@@ -380,8 +437,22 @@ cleanup_owned_profile_and_cred() {
 
 cleanup() {
   local exit_rc=$?
+  local pid i
   trap '' INT TERM HUP
+  for pid in ${GOLDEN_RESTORE_PIDS[@]+"${GOLDEN_RESTORE_PIDS[@]}"}; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in ${GOLDEN_RESTORE_PIDS[@]+"${GOLDEN_RESTORE_PIDS[@]}"}; do
+    wait "$pid" 2>/dev/null || true
+  done
+  GOLDEN_RESTORE_PIDS=()
   if [[ "$SMOKE_KEEP_ENV" != "1" ]]; then
+    for ((i = 0; i < ${#GOLDEN_RESTORE_NAMES[@]}; i++)); do
+      cleanup_env "golden-restore-$((i + 1))" \
+        "${GOLDEN_RESTORE_NAMES[$i]}" \
+        "${GOLDEN_RESTORE_IDS[$i]:-}" \
+        "${GOLDEN_RESTORE_ATTEMPTED[$i]:-0}" || true
+    done
     cleanup_env "profile" "$PROFILE_NAME" "$PROFILE_ID" "$PROFILE_ATTEMPTED" || true
     cleanup_env "no-profile" "$NO_PROFILE_NAME" "$NO_PROFILE_ID" "$NO_PROFILE_ATTEMPTED" || true
     cleanup_owned_profile_and_cred || true
@@ -391,7 +462,10 @@ cleanup() {
       log "cleanup status=INCOMPLETE"
     fi
   else
-    log "keeping created resources (--keep-env): no_profile=$NO_PROFILE_ID profile=$PROFILE_ID"
+    log "keeping created resources (--keep-env): no_profile=$NO_PROFILE_ID profile=$PROFILE_ID golden_restore=${GOLDEN_RESTORE_IDS[*]:-}"
+  fi
+  if [[ -n "$BURST_WORK_DIR" && -d "$BURST_WORK_DIR" ]]; then
+    rm -rf "$BURST_WORK_DIR" || true
   fi
   if [[ "$exit_rc" == "0" && "$CLEANUP_FAILED" != "0" ]]; then
     printf '[metal-v2-smoke] FAIL check=cleanup class=cleanup_failed\n' >&2
@@ -608,8 +682,97 @@ else
   run_exec_check "profile_exec" "$PROFILE_ID" "$PROFILE_MARKER" PROFILE_EXEC_MS
 fi
 
+# 4. golden-restore concurrent burst (--no-profile) + immediate cw exec
+# Dev pre-captures golden snapshots for its warm-pool shapes and keeps 1
+# standby for 2c/8192Mi/120Gi, so a concurrent burst of 2 VMs overflows the
+# single standby and deterministically exercises phase=golden-restore.
+if [[ "$SMOKE_SKIP_GOLDEN_RESTORE" == "1" ]]; then
+  log "skipped check=golden_restore_exec reason=skip_golden_restore"
+else
+  BURST_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/metal-v2-smoke-burst.XXXXXX")"
+  log "check 4: creating $SMOKE_GOLDEN_RESTORE_BURST concurrent golden-restore sandboxes (cpu=$SMOKE_GOLDEN_RESTORE_CPU memory=$SMOKE_GOLDEN_RESTORE_MEMORY disk=$SMOKE_GOLDEN_RESTORE_DISK)"
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    GOLDEN_RESTORE_NAMES[i]="${SMOKE_NAME_PREFIX}-gr$((i + 1))-${RUN_ID}"
+    GOLDEN_RESTORE_IDS[i]=""
+    GOLDEN_RESTORE_ATTEMPTED[i]=1
+  done
+
+  t0="$(now_ms)"
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    (
+      cw_timed "$SMOKE_CREATE_TIMEOUT_SECONDS" --cloud create \
+        --name "${GOLDEN_RESTORE_NAMES[$i]}" \
+        --no-file \
+        --no-profile \
+        --cpu "$SMOKE_GOLDEN_RESTORE_CPU" \
+        --memory "$SMOKE_GOLDEN_RESTORE_MEMORY" \
+        --disk "$SMOKE_GOLDEN_RESTORE_DISK" \
+        ${region_args[@]+"${region_args[@]}"} \
+        --ttl "$SMOKE_TTL" \
+        --yes \
+        --output json >"$BURST_WORK_DIR/create-$i.out" 2>&1
+    ) &
+    GOLDEN_RESTORE_PIDS[i]="$!"
+  done
+
+  declare -a burst_create_rcs=()
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    rc=0
+    wait "${GOLDEN_RESTORE_PIDS[$i]}" || rc=$?
+    burst_create_rcs[i]="$rc"
+  done
+  GOLDEN_RESTORE_PIDS=()
+  GOLDEN_RESTORE_CREATE_MS=$(( $(now_ms) - t0 ))
+
+  # Extract every created ID before failing so cleanup removes them directly.
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    if [[ "${burst_create_rcs[$i]}" == "0" ]]; then
+      GOLDEN_RESTORE_IDS[i]="$(json_body <"$BURST_WORK_DIR/create-$i.out" | extract_env_id 2>/dev/null || true)"
+    fi
+  done
+
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    if [[ "${burst_create_rcs[$i]}" != "0" ]]; then
+      fail_check "golden_restore_create" "create_failed" \
+        "golden-restore burst[$((i + 1))/$SMOKE_GOLDEN_RESTORE_BURST] cw create failed (${GOLDEN_RESTORE_NAMES[$i]}): $(sanitize_line "$(cat "$BURST_WORK_DIR/create-$i.out" 2>/dev/null || true)")"
+    fi
+    if [[ -z "${GOLDEN_RESTORE_IDS[$i]}" ]]; then
+      fail_check "golden_restore_create" "create_failed" \
+        "golden-restore burst[$((i + 1))/$SMOKE_GOLDEN_RESTORE_BURST] cw create output missing environment id (${GOLDEN_RESTORE_NAMES[$i]})"
+    fi
+  done
+  log "ok check=golden_restore_create duration_ms=$GOLDEN_RESTORE_CREATE_MS"
+
+  GOLDEN_RESTORE_EXEC_MS=0
+  for ((i = 0; i < SMOKE_GOLDEN_RESTORE_BURST; i++)); do
+    gr_env_id="${GOLDEN_RESTORE_IDS[$i]}"
+    gr_marker="metal-v2-gr$((i + 1))-${RUN_ID}"
+    gr_start_ms="$(now_ms)"
+    gr_exec_rc=0
+    gr_exec_out="$(cw_timed "$SMOKE_EXEC_TIMEOUT_SECONDS" --cloud exec --in "$gr_env_id" -- \
+      sh -eu -c "printf '%s\n' '$gr_marker'" 2>&1)" || gr_exec_rc=$?
+    gr_elapsed_ms=$(( $(now_ms) - gr_start_ms ))
+    GOLDEN_RESTORE_EXEC_MS=$((GOLDEN_RESTORE_EXEC_MS + gr_elapsed_ms))
+    if [[ "$gr_exec_rc" != "0" ]]; then
+      gr_failure_class="$(classify_exec_failure "$gr_exec_rc" "$gr_exec_out")"
+      if [[ "$gr_failure_class" == "timeout" ]]; then
+        fail_check "golden_restore_exec" "timeout" \
+          "golden_restore_exec[$((i + 1))/$SMOKE_GOLDEN_RESTORE_BURST]: cw exec timed out after ${SMOKE_EXEC_TIMEOUT_SECONDS}s on $gr_env_id (possible golden-restore TrustChanged/daemon_ready or inline_bound tailnet stall): $(sanitize_line "$gr_exec_out")"
+      fi
+      fail_check "golden_restore_exec" "$gr_failure_class" \
+        "golden_restore_exec[$((i + 1))/$SMOKE_GOLDEN_RESTORE_BURST]: cw exec failed (rc=$gr_exec_rc, elapsed=${gr_elapsed_ms}ms) on $gr_env_id: $(sanitize_line "$gr_exec_out")"
+    fi
+    if [[ "$gr_exec_out" != *"$gr_marker"* ]]; then
+      fail_check "golden_restore_exec" "exec_failed" \
+        "golden_restore_exec[$((i + 1))/$SMOKE_GOLDEN_RESTORE_BURST]: cw exec output mismatch on $gr_env_id (expected marker $gr_marker, got: $(sanitize_line "$gr_exec_out"))"
+    fi
+  done
+  log "ok check=golden_restore_exec duration_ms=$GOLDEN_RESTORE_EXEC_MS"
+fi
+
 if [[ -n "$SMOKE_SUMMARY_JSON" ]]; then
   mkdir -p "$(dirname "$SMOKE_SUMMARY_JSON")"
+  gr_ids_json="$(printf '%s\n' ${GOLDEN_RESTORE_IDS[@]+"${GOLDEN_RESTORE_IDS[@]}"} | jq -R 'select(length > 0)' | jq -s '.')"
   jq -n \
     --arg run_id "$RUN_ID" \
     --arg server "$CODEWIRE_SERVER_URL" \
@@ -617,6 +780,12 @@ if [[ -n "$SMOKE_SUMMARY_JSON" ]]; then
     --arg no_profile_id "$NO_PROFILE_ID" \
     --arg profile_id "$PROFILE_ID" \
     --argjson profile_skipped "$([[ "$SMOKE_SKIP_PROFILE" == "1" ]] && echo true || echo false)" \
+    --argjson golden_restore_skipped "$([[ "$SMOKE_SKIP_GOLDEN_RESTORE" == "1" ]] && echo true || echo false)" \
+    --argjson golden_restore_burst "$SMOKE_GOLDEN_RESTORE_BURST" \
+    --arg golden_restore_cpu "$SMOKE_GOLDEN_RESTORE_CPU" \
+    --arg golden_restore_memory "$SMOKE_GOLDEN_RESTORE_MEMORY" \
+    --arg golden_restore_disk "$SMOKE_GOLDEN_RESTORE_DISK" \
+    --argjson golden_restore_ids "$gr_ids_json" \
     --argjson no_profile_create_ms "$NO_PROFILE_CREATE_MS" \
     --argjson no_profile_exec_ms "$NO_PROFILE_EXEC_MS" \
     --argjson suspend_ms "$SUSPEND_MS" \
@@ -624,6 +793,8 @@ if [[ -n "$SMOKE_SUMMARY_JSON" ]]; then
     --argjson resume_exec_ms "$RESUME_EXEC_MS" \
     --argjson profile_create_ms "$PROFILE_CREATE_MS" \
     --argjson profile_exec_ms "$PROFILE_EXEC_MS" \
+    --argjson golden_restore_create_ms "$GOLDEN_RESTORE_CREATE_MS" \
+    --argjson golden_restore_exec_ms "$GOLDEN_RESTORE_EXEC_MS" \
     '{
       suite: "metal-v2-release-smoke",
       ok: true,
@@ -646,6 +817,16 @@ if [[ -n "$SMOKE_SUMMARY_JSON" ]]; then
         environment_id: $profile_id,
         create_ms: $profile_create_ms,
         exec_ms: $profile_exec_ms
+      } end),
+      golden_restore: (if $golden_restore_skipped then {skipped: true} else {
+        skipped: false,
+        burst: $golden_restore_burst,
+        cpu: $golden_restore_cpu,
+        memory: $golden_restore_memory,
+        disk: $golden_restore_disk,
+        environment_ids: $golden_restore_ids,
+        create_ms: $golden_restore_create_ms,
+        exec_ms: $golden_restore_exec_ms
       } end)
     }' >"$SMOKE_SUMMARY_JSON"
 fi

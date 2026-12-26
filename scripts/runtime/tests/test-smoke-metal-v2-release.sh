@@ -47,14 +47,22 @@ case "$cmd" in
         *) i=$((i+1)) ;;
       esac
     done
+    while ! mkdir "$STATE_DIR/.create.lock" 2>/dev/null; do
+      sleep 0.01
+    done
     n=1
     [[ -f "$STATE_DIR/env_seq" ]] && n=$(( $(cat "$STATE_DIR/env_seq") + 1 ))
     printf '%s\n' "$n" >"$STATE_DIR/env_seq"
     env_id="env-$n"
     printf '%s\t%s\t%s\t%s\n' "$env_id" "$name" "$no_profile" "$profile" >>"$STATE_DIR/envs.tsv"
     printf 'running\n' >"$STATE_DIR/state.$env_id"
+    rmdir "$STATE_DIR/.create.lock"
     if [[ "$no_profile" == "0" && "${FAKE_FAIL_PROFILE_CREATE_AFTER_RECORD:-0}" == "1" ]]; then
       printf 'simulated mid-flight profile create failure\n' >&2
+      exit 1
+    fi
+    if [[ "$name" == *"-gr2-"* && "${FAKE_FAIL_GR2_CREATE_AFTER_RECORD:-0}" == "1" ]]; then
+      printf 'simulated mid-flight golden-restore burst create failure\n' >&2
       exit 1
     fi
     printf '{"id":"%s","name":"%s","state":"running"}\n' "$env_id" "$name"
@@ -94,6 +102,10 @@ case "$cmd" in
     fi
     if [[ "${FAKE_EXEC_TAILNET_DROP_ON_CALL:-0}" == "$call_n" ]]; then
       printf 'ERROR: reach the environment over its tailnet: WorkspaceAccess host key missing\n' >&2
+      exit 1
+    fi
+    if [[ "${FAKE_EXEC_503_ON_CALL:-0}" == "$call_n" ]]; then
+      printf 'ERROR: ExecService/Exec failed: status 503 Service Unavailable\n' >&2
       exit 1
     fi
     # Execute the payload sh command safely to return exact marker.
@@ -198,7 +210,7 @@ FAKE_BIN="$TMPDIR_TEST/bin"
 mkdir -p "$FAKE_BIN"
 make_fake_cw "$FAKE_BIN"
 
-# Test 1: Happy path runs all 3 checks (no-profile, suspend/resume, disposable profile) and cleans up exact IDs.
+# Test 1: Happy path runs all 4 checks (no-profile, suspend/resume, disposable profile, golden-restore burst) and cleans up exact IDs.
 T1="$TMPDIR_TEST/t1"
 mkdir -p "$T1"
 SUMMARY="$T1/summary.json"
@@ -211,15 +223,20 @@ FAKE_CW_STATE_DIR="$T1" \
 grep -q 'ok check=no_profile_exec' "$T1/out" || fail "t1 missing no_profile_exec"
 grep -q 'ok check=suspend_resume_exec' "$T1/out" || fail "t1 missing suspend_resume_exec"
 grep -q 'ok check=profile_exec' "$T1/out" || fail "t1 missing profile_exec"
+grep -q 'ok check=golden_restore_create' "$T1/out" || fail "t1 missing golden_restore_create"
+grep -q 'ok check=golden_restore_exec' "$T1/out" || fail "t1 missing golden_restore_exec"
 grep -q 'cleanup status=deleted' "$T1/out" || fail "t1 missing cleanup status=deleted"
 grep -q 'PASS run=' "$T1/out" || fail "t1 missing PASS"
+grep -q -- '--cpu 2 --memory 8192 --disk 120' "$T1/calls.log" || fail "t1 missing golden-restore shape flags"
 grep -qx 'env-1' "$T1/deleted_envs.log" || fail "t1 did not delete env-1"
 grep -qx 'env-2' "$T1/deleted_envs.log" || fail "t1 did not delete env-2"
+grep -qx 'env-3' "$T1/deleted_envs.log" || fail "t1 did not delete env-3"
+grep -qx 'env-4' "$T1/deleted_envs.log" || fail "t1 did not delete env-4"
 ! grep -qx 'env-unrelated' "$T1/deleted_envs.log" || fail "t1 deleted unrelated sandbox"
 grep -qx 'prof-1' "$T1/deleted_profs.log" || fail "t1 did not delete disposable profile"
 grep -qx 'cred-1' "$T1/deleted_creds.log" || fail "t1 did not delete disposable cred"
-jq -e '.ok == true and .profile.skipped == false' "$SUMMARY" >/dev/null || fail "t1 invalid summary json"
-pass "happy path executes all 3 checks and cleans up exact resources"
+jq -e '.ok == true and .profile.skipped == false and .golden_restore.skipped == false and .golden_restore.burst == 2 and (.golden_restore.environment_ids | length == 2)' "$SUMMARY" >/dev/null || fail "t1 invalid summary json"
+pass "happy path executes all 4 checks and cleans up exact resources"
 
 # Test 2: cw exec timeout fails fast with clear inline_bound/timeout diagnostics and cleans up exact sandbox.
 T2="$TMPDIR_TEST/t2"
@@ -295,3 +312,54 @@ if "$SCRIPT" --server https://codewire.sh --cw-bin "$FAKE_BIN/cw" >/dev/null 2>&
   fail "t7 accepted non-dev server without --allow-non-dev"
 fi
 pass "safety guards refuse set -x and non-dev server without opt-in"
+
+# Test 8: golden-restore 503 ExecService/Exec failure fails fast and cleans up all burst sandboxes.
+T8="$TMPDIR_TEST/t8"
+mkdir -p "$T8"
+if FAKE_CW_STATE_DIR="$T8" FAKE_EXEC_503_ON_CALL=4 \
+    CODEWIRE_DEV_SMOKE_API_KEY="cw_$(printf '1%.0s' {1..64})" \
+    "$SCRIPT" --skip-profile --cw-bin "$FAKE_BIN/cw" --poll-seconds 1 >"$T8/out" 2>&1; then
+  fail "t8 should have failed on golden-restore 503 exec"
+fi
+grep -q 'FAIL check=golden_restore_exec class=exec_failed' "$T8/out" ||
+  fail "t8 missing golden_restore_exec failure: $(cat "$T8/out")"
+grep -q '503 Service Unavailable' "$T8/out" || fail "t8 missing 503 diagnostic detail"
+grep -qx 'env-1' "$T8/deleted_envs.log" || fail "t8 did not clean up env-1"
+grep -qx 'env-2' "$T8/deleted_envs.log" || fail "t8 did not clean up burst env-2"
+grep -qx 'env-3' "$T8/deleted_envs.log" || fail "t8 did not clean up burst env-3"
+! grep -qx 'env-unrelated' "$T8/deleted_envs.log" || fail "t8 deleted unrelated sandbox"
+pass "golden-restore 503 exec failure fails fast and cleans up all burst sandboxes"
+
+# Test 9: mid-flight golden-restore burst create failure resolves and cleans up all burst sandboxes by exact name.
+T9="$TMPDIR_TEST/t9"
+mkdir -p "$T9"
+if FAKE_CW_STATE_DIR="$T9" FAKE_FAIL_GR2_CREATE_AFTER_RECORD=1 \
+    CODEWIRE_DEV_SMOKE_API_KEY="cw_$(printf '2%.0s' {1..64})" \
+    "$SCRIPT" --skip-profile --cw-bin "$FAKE_BIN/cw" --poll-seconds 1 >"$T9/out" 2>&1; then
+  fail "t9 should have failed on mid-flight gr2 create"
+fi
+grep -q 'FAIL check=golden_restore_create class=create_failed' "$T9/out" ||
+  fail "t9 missing golden_restore_create failure: $(cat "$T9/out")"
+grep -qx 'env-1' "$T9/deleted_envs.log" || fail "t9 did not clean up env-1"
+grep -qx 'env-2' "$T9/deleted_envs.log" || fail "t9 did not clean up burst env-2"
+grep -qx 'env-3' "$T9/deleted_envs.log" || fail "t9 did not resolve and clean up burst env-3 by exact name"
+! grep -qx 'env-unrelated' "$T9/deleted_envs.log" || fail "t9 deleted unrelated sandbox"
+pass "mid-flight golden-restore burst create failure cleans up all burst sandboxes by exact name"
+
+# Test 10: --skip-golden-restore skips check 4 and invalid burst bounds are refused.
+T10="$TMPDIR_TEST/t10"
+mkdir -p "$T10"
+SUMMARY10="$T10/summary.json"
+FAKE_CW_STATE_DIR="$T10" \
+  CODEWIRE_DEV_SMOKE_API_KEY="cw_$(printf '3%.0s' {1..64})" \
+  "$SCRIPT" --skip-profile --skip-golden-restore --cw-bin "$FAKE_BIN/cw" --poll-seconds 1 --summary-json "$SUMMARY10" >"$T10/out" 2>&1 ||
+  fail "t10 skip-golden-restore failed: $(cat "$T10/out")"
+grep -q 'skipped check=golden_restore_exec reason=skip_golden_restore' "$T10/out" || fail "t10 missing skip line"
+jq -e '.ok == true and .golden_restore.skipped == true' "$SUMMARY10" >/dev/null || fail "t10 invalid summary json"
+if "$SCRIPT" --golden-restore-burst 9 --cw-bin "$FAKE_BIN/cw" >/dev/null 2>&1; then
+  fail "t10 accepted burst > 8"
+fi
+if "$SCRIPT" --golden-restore-burst 0 --cw-bin "$FAKE_BIN/cw" >/dev/null 2>&1; then
+  fail "t10 accepted burst == 0"
+fi
+pass "--skip-golden-restore and burst bounds behave as expected"
