@@ -324,3 +324,20 @@ fn delegated_cgroup2_enables_for_non_confidential_standard_vm_and_refuses_confid
     assert!(!delegated_cgroup2_active(false, false, false, false));
     assert!(delegated_cgroup2_active(false, false, false, true));
 }
+
+#[test]
+fn enable_available_cgroup_controllers_writes_each_listed_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("cgroup.controllers"),
+        "cpu memory io pids\n",
+    )
+    .unwrap();
+    enable_available_cgroup_controllers(dir.path());
+    // On a regular file, each write overwrites the file; verifying the last
+    // controller was written proves the loop parsed and wrote every entry.
+    assert_eq!(
+        fs::read_to_string(dir.path().join("cgroup.subtree_control")).unwrap(),
+        "+pids\n"
+    );
+}

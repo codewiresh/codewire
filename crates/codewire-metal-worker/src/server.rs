@@ -989,8 +989,13 @@ async fn connect_vm_tunnel(
         match on_upgrade.await {
             Ok(upgraded) => {
                 let mut client = TokioIo::new(upgraded);
-                if let Err(err) =
-                    tokio::io::copy_bidirectional(&mut client, &mut vsock_stream).await
+                if let Err(err) = tokio::io::copy_bidirectional_with_sizes(
+                    &mut client,
+                    &mut vsock_stream,
+                    256 * 1024,
+                    256 * 1024,
+                )
+                .await
                 {
                     tracing::debug!(
                         vm_id = %vm_id,
@@ -1068,19 +1073,36 @@ async fn tunnel_vm_h2(
         let _ = vsock_write.shutdown().await;
     });
 
-    let download_stream = futures::stream::unfold(
-        (vsock_read, vec![0_u8; 256 * 1024]),
-        |(mut reader, mut buf)| async move {
+    // Pump guest -> orchestration reads concurrently into a bounded 4 MiB
+    // (16 * 256 KiB) read-ahead channel so vsock reads overlap with hyper
+    // flushing HTTP/2 DATA frames rather than stalling between polls.
+    const H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY: usize = 16;
+    const H2_TUNNEL_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+    let (download_tx, download_rx) = tokio::sync::mpsc::channel::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >(H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        let mut reader = vsock_read;
+        let mut buf = vec![0_u8; H2_TUNNEL_DOWNLOAD_CHUNK_BYTES];
+        loop {
             match reader.read(&mut buf).await {
-                Ok(0) => None,
+                Ok(0) => break,
                 Ok(n) => {
                     let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
-                    Some((Ok::<_, std::io::Error>(chunk), (reader, buf)))
+                    if download_tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
                 }
-                Err(err) => Some((Err(err), (reader, buf))),
+                Err(err) => {
+                    let _ = download_tx.send(Err(err)).await;
+                    break;
+                }
             }
-        },
-    );
+        }
+    });
+    let download_stream = futures::stream::unfold(download_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(

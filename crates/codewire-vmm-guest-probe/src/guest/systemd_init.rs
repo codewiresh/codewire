@@ -366,8 +366,27 @@ pub(super) const fn capability_mask_words(mask: u64) -> [u32; 2] {
     [low, high]
 }
 
+/// Best-effort enable every controller listed in `cgroup.controllers` on
+/// `cgroup_dir/cgroup.subtree_control`. Each controller is enabled individually
+/// so an unsupported or unthreaded controller never blocks the rest.
+pub(super) fn enable_available_cgroup_controllers(cgroup_dir: &Path) {
+    let Ok(controllers) = fs::read_to_string(cgroup_dir.join("cgroup.controllers")) else {
+        return;
+    };
+    let subtree_control = cgroup_dir.join("cgroup.subtree_control");
+    for controller in controllers.split_whitespace() {
+        if controller.is_empty() {
+            continue;
+        }
+        // Best-effort: kernels differ on which controllers can be delegated at
+        // a given hierarchy level; ignore individual EBUSY/EINVAL/ENOENT.
+        let _ = fs::write(&subtree_control, format!("+{controller}\n"));
+    }
+}
+
 /// Guest-init side: mount a private `cgroup2` hierarchy outside `runc`'s v1
-/// mount and create the delegated `workspace` subtree.
+/// mount, enable available controllers on its root `cgroup.subtree_control`,
+/// and create the delegated `workspace` subtree.
 pub(super) fn prepare_cgroup2() -> Result<()> {
     create_dir(Path::new(CGROUP2_MOUNT_PATH), 0o755)?;
     mount_fs(
@@ -379,6 +398,7 @@ pub(super) fn prepare_cgroup2() -> Result<()> {
     )
     .context("mount private cgroup v2 hierarchy")?;
     verify_cgroup2_filesystem(CGROUP2_MOUNT_PATH)?;
+    enable_available_cgroup_controllers(Path::new(CGROUP2_MOUNT_PATH));
     create_dir(Path::new(CGROUP2_WORKSPACE_PATH), 0o755)?;
     Ok(())
 }
@@ -449,7 +469,9 @@ fn wait_for_container_init_pid(
 }
 
 /// Container-PID-1 side: ask guest init to move us into the delegated cgroup
-/// v2 subtree, unshare the cgroup namespace, mount `/sys/fs/cgroup`, and
+/// v2 subtree, unshare the cgroup namespace, mount `/sys/fs/cgroup`, move PID 1
+/// into `init.scope` so the container root cgroup stays free of internal
+/// processes, enable available controllers in `cgroup.subtree_control`, and
 /// enforce the workspace capability bounds.
 pub(super) fn prepare_container_cgroup2(deadline: Instant) -> Result<()> {
     request_cgroup2_join(deadline)?;
@@ -467,6 +489,10 @@ pub(super) fn prepare_container_cgroup2(deadline: Instant) -> Result<()> {
     )
     .context("mount delegated cgroup v2 at /sys/fs/cgroup")?;
     verify_cgroup2_filesystem(CONTAINER_CGROUP_PATH)?;
+    create_dir(Path::new(CONTAINER_DAEMON_SCOPE_PATH), 0o755)?;
+    fs::write(CONTAINER_DAEMON_SCOPE_PROCS_PATH, b"1\n")
+        .context("move container PID 1 into init.scope")?;
+    enable_available_cgroup_controllers(Path::new(CONTAINER_CGROUP_PATH));
     enforce_workspace_capabilities()
 }
 
@@ -475,7 +501,6 @@ pub(super) fn prepare_container_cgroup2(deadline: Instant) -> Result<()> {
 /// systemd units.
 pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
     prepare_container_cgroup2(deadline)?;
-    create_dir(Path::new(CONTAINER_DAEMON_SCOPE_PATH), 0o755)?;
     prepare_runtime_directories_and_masks(
         Path::new(CONTAINER_RUN_LOCK_DIR),
         Path::new(RUNTIME_SYSTEMD_UNITS_DIR),

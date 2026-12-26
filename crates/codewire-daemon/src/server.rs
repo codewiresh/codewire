@@ -372,6 +372,55 @@ where
 /// The hosted workspace daemon: [`serve_grpc_with_incoming`] plus, on a hosted
 /// bridge, the tasks that keep the agents' own logins: Codex's ChatGPT login
 /// in `codex_home` while Codex is selected ([`crate::codex_home::login`]), and
+/// Clears ambient and inheritable capabilities on hosted daemon startup so any
+/// single-capability grant (such as `CAP_DAC_OVERRIDE` for `FileService` on
+/// default-root standard VMs) stays strictly confined to `cw-daemon` and is
+/// never inherited by child processes it spawns.
+#[cfg(target_os = "linux")]
+fn confine_hosted_daemon_capabilities() {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    // SAFETY: `PR_CAP_AMBIENT_CLEAR_ALL` takes zeroes and only drops privileges.
+    let _ = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `header` and `data` match the Linux v3 `capget`/`capset` ABI layout.
+    if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } == 0
+        && (data[0].inheritable != 0 || data[1].inheritable != 0)
+    {
+        data[0].inheritable = 0;
+        data[1].inheritable = 0;
+        let _ = unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) };
+    }
+}
+
 /// Claude Code's claude.ai login in the home's `~/.claude` while the Anthropic
 /// client is selected in its sign-in form ([`crate::claude_home::login`]). The
 /// caller listens first and prepares both homes before that.
@@ -388,6 +437,7 @@ where
     IE: Into<Box<dyn Error + Send + Sync>>,
     F: Future<Output = ()> + Send + 'static,
 {
+    confine_hosted_daemon_capabilities();
     let logins = HostedLogins::from_env(codex_home)?;
     serve(
         config,
@@ -429,6 +479,7 @@ where
     IE: Into<Box<dyn Error + Send + Sync>>,
     F: Future<Output = ()> + Send + 'static,
 {
+    confine_hosted_daemon_capabilities();
     let logins = HostedLogins::from_env(codex_home)?;
     serve(
         config,

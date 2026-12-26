@@ -1711,7 +1711,10 @@ pub fn run_workspace_init(mode: WorkspaceInitMode) -> Result<()> {
         Err(error) => return fail_workspace_init("workspace-confinement-failed", error),
     };
     ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED)?;
-    let daemon_scope = if systemd {
+    let daemon_scope = if matches!(
+        mode,
+        WorkspaceInitMode::Systemd | WorkspaceInitMode::Cgroup2
+    ) {
         match systemd_init::open_daemon_scope_procs() {
             Ok(file) => Some(file),
             Err(error) => return fail_workspace_init("workspace-confinement-failed", error),
@@ -2396,6 +2399,10 @@ fn spawn_workspace_process(
             {
                 return Err(io::Error::last_os_error());
             }
+            let keep_dac_override = root_exec_token.is_some();
+            if keep_dac_override && libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::setgroups(additional_gids.len(), additional_gids.as_ptr()) == -1
                 || libc::setgid(gid as libc::gid_t) == -1
                 || libc::setuid(uid as libc::uid_t) == -1
@@ -2410,7 +2417,17 @@ fn spawn_workspace_process(
             // No-new-privileges is the container's (oci_config.rs): set for
             // a VM without Docker and inherited here, off with Docker on so
             // that `sudo` works in an install or startup command (#5464).
-            clear_process_capabilities()?;
+            // For the hosted daemon on non-confidential `standard` VMs where
+            // default `ExecSession` runs as root (`root_exec_token.is_some()`),
+            // retain only `CAP_DAC_OVERRIDE` across `execve` so `FileService`
+            // can read/write inside root-owned workspace directories created by
+            // `ExecSession`; the daemon clears ambient/inheritable caps on
+            // startup so child processes never inherit it.
+            if keep_dac_override {
+                retain_dac_override_for_hosted_daemon()?;
+            } else {
+                clear_process_capabilities()?;
+            }
             Ok(())
         });
     }
@@ -2598,6 +2615,54 @@ fn refusal_bytes(refusal: codewire_access::Refusal) -> Vec<u8> {
         body.len()
     ));
     head.into_bytes()
+}
+
+const CAP_DAC_OVERRIDE_BIT: libc::c_ulong = 1;
+const CAP_DAC_OVERRIDE_MASK: u32 = 1 << 1;
+
+fn hosted_daemon_dac_override_cap_data() -> [LinuxCapabilityData; 2] {
+    [
+        LinuxCapabilityData {
+            effective: CAP_DAC_OVERRIDE_MASK,
+            permitted: CAP_DAC_OVERRIDE_MASK,
+            inheritable: CAP_DAC_OVERRIDE_MASK,
+        },
+        LinuxCapabilityData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ]
+}
+
+fn retain_dac_override_for_hosted_daemon() -> io::Result<()> {
+    let mut header = LinuxCapabilityHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = hosted_daemon_dac_override_cap_data();
+    // SAFETY: `header` and `data` match the Linux v3 `capset` ABI layout.
+    if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `PR_CAP_AMBIENT_RAISE` takes the capability index as arg3.
+    if unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE,
+            CAP_DAC_OVERRIDE_BIT,
+            0,
+            0,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `PR_SET_KEEPCAPS` takes 0 or 1 as arg2.
+    if unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn clear_process_capabilities() -> io::Result<()> {

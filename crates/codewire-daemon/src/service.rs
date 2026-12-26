@@ -1054,10 +1054,25 @@ impl DaemonService for DaemonServiceImpl {
         self.require_guest()?;
         self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
-        let data = files::as_workload_user(&self.config, || {
-            files::read(&self.config, &request.path, request.offset, request.length)
-        })
-        .map_err(status_from_file_error)?;
+        // Offload bulk reads (unbounded or >= 64 KiB) to the blocking pool so
+        // concurrent 1 MiB download read-aheads never starve the Tokio I/O
+        // threads flushing tonic/h2 DATA frames over vsock.
+        let data = if request.length == 0 || request.length >= 64 * 1024 {
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                files::as_workload_user(&config, || {
+                    files::read(&config, &request.path, request.offset, request.length)
+                })
+            })
+            .await
+            .map_err(|error| Status::internal(format!("file read task failed: {error}")))?
+            .map_err(status_from_file_error)?
+        } else {
+            files::as_workload_user(&self.config, || {
+                files::read(&self.config, &request.path, request.offset, request.length)
+            })
+            .map_err(status_from_file_error)?
+        };
         Ok(Response::new(v1::ReadResponse { data }))
     }
 

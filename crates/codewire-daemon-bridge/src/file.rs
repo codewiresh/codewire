@@ -47,7 +47,9 @@ pub use write_many::{
     WRITE_FILES_QUEUE_TIMEOUT, WRITE_FILES_WORKER_TIMEOUT, written_files_message,
 };
 
-const STREAM_BUFFER: usize = 16;
+// 64 * 256 KiB = 16 MiB, matching `DOWNLOAD_READ_AHEAD * DOWNLOAD_READ_BYTES`
+// so `relay_download` never stalls refilling read-ahead while HTTP/2 drains.
+const STREAM_BUFFER: usize = 64;
 const DOWNLOAD_RESTARTED: &str =
     "Codewire restarted the server sending this file before it finished; download it again";
 #[cfg(test)]

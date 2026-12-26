@@ -1082,46 +1082,90 @@ async fn insert_environment_with_inline_row(
         crate::quota::OrgLockMode::Share
     };
 
-    let (environment, prefetch, withheld_credentials) = match Box::pin(insert_environment_attempt(
-        pool,
-        &p,
-        &project_spec,
-        p.quota,
-        initial_lock_mode,
-        direct_warm,
-        metal_v2,
-        org_mutation_lease,
-    ))
-    .await?
-    {
-        InsertEnvironmentAttempt::Inserted {
-            environment,
-            prefetch,
-            withheld_credentials,
-        } => (*environment, prefetch, withheld_credentials),
-        InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-            let fresh_quota = admission_quota(pool, p.org_id).await?;
-            match Box::pin(insert_environment_attempt(
-                pool,
-                &p,
-                &project_spec,
-                fresh_quota,
-                crate::quota::OrgLockMode::Update,
-                direct_warm,
-                metal_v2,
-                org_mutation_lease,
-            ))
-            .await?
-            {
-                InsertEnvironmentAttempt::Inserted {
-                    environment,
-                    prefetch,
-                    withheld_credentials,
-                } => (*environment, prefetch, withheld_credentials),
-                InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-                    unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
+    let volume_refs: Vec<&str> = p
+        .body
+        .volumes
+        .iter()
+        .map(|mount| mount.volume_id.as_str())
+        .collect();
+    let volume_settle_deadline = if volume_refs.is_empty() {
+        None
+    } else {
+        let deadline = tokio::time::Instant::now() + super::volumes::VOLUME_DETACH_SETTLE_TIMEOUT;
+        super::volumes::wait_for_volumes_detach_settle(
+            pool,
+            p.org_id,
+            &volume_refs,
+            super::volumes::VOLUME_DETACH_SETTLE_TIMEOUT,
+        )
+        .await?;
+        Some(deadline)
+    };
+
+    let (environment, prefetch, withheld_credentials) = loop {
+        let attempt = match Box::pin(insert_environment_attempt(
+            pool,
+            &p,
+            &project_spec,
+            p.quota,
+            initial_lock_mode,
+            direct_warm,
+            metal_v2,
+            org_mutation_lease,
+        ))
+        .await
+        {
+            Ok(InsertEnvironmentAttempt::Inserted {
+                environment,
+                prefetch,
+                withheld_credentials,
+            }) => Ok((*environment, prefetch, withheld_credentials)),
+            Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock) => {
+                let fresh_quota = admission_quota(pool, p.org_id).await?;
+                match Box::pin(insert_environment_attempt(
+                    pool,
+                    &p,
+                    &project_spec,
+                    fresh_quota,
+                    crate::quota::OrgLockMode::Update,
+                    direct_warm,
+                    metal_v2,
+                    org_mutation_lease,
+                ))
+                .await
+                {
+                    Ok(InsertEnvironmentAttempt::Inserted {
+                        environment,
+                        prefetch,
+                        withheld_credentials,
+                    }) => Ok((*environment, prefetch, withheld_credentials)),
+                    Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock) => {
+                        unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
+                    }
+                    Err(err) => Err(err),
                 }
             }
+            Err(err) => Err(err),
+        };
+        match attempt {
+            Ok(inserted) => break inserted,
+            Err(err)
+                if super::volumes::is_volume_detaching_error(&err)
+                    && let Some(deadline) = volume_settle_deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                super::volumes::wait_for_volumes_detach_settle(
+                    pool,
+                    p.org_id,
+                    &volume_refs,
+                    remaining,
+                )
+                .await?;
+            }
+            Err(err) => return Err(err),
         }
     };
     if let Some(snapshot_id) = p.body.source_snapshot_id.as_deref() {

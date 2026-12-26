@@ -2,6 +2,7 @@
 //! single-writer (`RWO`) environment attachment locking.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use codewire_orchestration_core::volumes::{
@@ -516,6 +517,118 @@ async fn list_volumes_in_db(
     Ok(rows)
 }
 
+/// Bounded server-side settle budget when a caller attaches or deletes a
+/// volume whose previous environment is mid-teardown (`detaching` or
+/// `destroying`/`stopping`), so sequential remounts after `DeleteEnvironment`
+/// succeed cleanly without surfacing a transient `volume_detaching` conflict.
+pub(crate) const VOLUME_DETACH_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+const VOLUME_DETACH_POLL_INITIAL: Duration = Duration::from_millis(50);
+const VOLUME_DETACH_POLL_MAX: Duration = Duration::from_millis(250);
+
+/// Returns `true` when `err` is the transient `volume_detaching` conflict.
+pub(crate) fn is_volume_detaching_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Coded {
+            code: "volume_detaching",
+            ..
+        } | AppError::CodedWithMetadata {
+            code: "volume_detaching",
+            ..
+        }
+    )
+}
+
+fn attachment_is_transient_teardown(attachment_state: &str, env_state: &str) -> bool {
+    attachment_state == "detaching"
+        || matches!(
+            env_state,
+            "destroying" | "stopping" | "destroyed" | "stopped"
+        )
+}
+
+/// Waits up to `timeout` for any requested volumes currently mid-detach (or
+/// still attached to a `destroying`/`stopping` environment whose async teardown
+/// has not yet released the lease) to settle before entering the atomic attach
+/// or delete transaction.
+///
+/// Returns immediately if any volume is attached to a live environment so
+/// concurrent-mount conflicts still fail fast without waiting.
+pub(crate) async fn wait_for_volumes_detach_settle(
+    pool: &PgPool,
+    org_id: &str,
+    volume_refs: &[&str],
+    timeout: Duration,
+) -> AppResult<()> {
+    if volume_refs.is_empty() || timeout.is_zero() {
+        return Ok(());
+    }
+
+    let mut canonical_ids = Vec::with_capacity(volume_refs.len());
+    let mut seen = BTreeSet::new();
+    for raw in volume_refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved: Option<String> = sqlx::query_scalar(
+            r#"SELECT id
+               FROM volumes
+               WHERE org_id = $1
+                 AND deleted_at IS NULL
+                 AND (id = $2 OR name = $2)
+               LIMIT 1"#,
+        )
+        .bind(org_id)
+        .bind(trimmed)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = resolved
+            && seen.insert(id.clone())
+        {
+            canonical_ids.push(id);
+        }
+    }
+    if canonical_ids.is_empty() {
+        return Ok(());
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll = VOLUME_DETACH_POLL_INITIAL;
+
+    loop {
+        let active: Vec<(String, String)> = sqlx::query_as(
+            r#"SELECT va.state, COALESCE(e.state, '')
+               FROM volume_attachments va
+               LEFT JOIN environments e ON e.id = va.environment_id
+               WHERE va.volume_id = ANY($1)
+                 AND va.state IN ('attaching', 'attached', 'detaching')"#,
+        )
+        .bind(&canonical_ids)
+        .fetch_all(pool)
+        .await?;
+
+        if active.is_empty() {
+            return Ok(());
+        }
+        // Fail fast when any requested volume is held by a live environment.
+        if active
+            .iter()
+            .any(|(att_state, env_state)| !attachment_is_transient_teardown(att_state, env_state))
+        {
+            return Ok(());
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(poll.min(remaining)).await;
+        poll = (poll * 2).min(VOLUME_DETACH_POLL_MAX);
+    }
+}
+
 pub(crate) async fn delete_volume_core(
     state: &ApiState,
     user: &AuthUser,
@@ -523,8 +636,34 @@ pub(crate) async fn delete_volume_core(
     volume_id_or_name: &str,
 ) -> AppResult<()> {
     require_org_member(&state.pool, user, org_id).await?;
-    let (volume_id, home_node) =
-        delete_volume_in_db(&state.pool, org_id, volume_id_or_name).await?;
+    let settle_deadline = tokio::time::Instant::now() + VOLUME_DETACH_SETTLE_TIMEOUT;
+    wait_for_volumes_detach_settle(
+        &state.pool,
+        org_id,
+        &[volume_id_or_name],
+        VOLUME_DETACH_SETTLE_TIMEOUT,
+    )
+    .await?;
+    let (volume_id, home_node) = loop {
+        match delete_volume_in_db(&state.pool, org_id, volume_id_or_name).await {
+            Ok(deleted) => break deleted,
+            Err(err) if is_volume_detaching_error(&err) => {
+                let remaining =
+                    settle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                wait_for_volumes_detach_settle(
+                    &state.pool,
+                    org_id,
+                    &[volume_id_or_name],
+                    remaining,
+                )
+                .await?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     if let Some(node_name) = home_node
         && let Some(runtime) = state.runtime.as_deref()
@@ -1296,5 +1435,27 @@ mod database_tests {
         }
         .await;
         db.finish(result).await
+    }
+
+    #[test]
+    fn transient_teardown_classifier_waits_for_detaching_and_fails_fast_for_running() {
+        assert!(attachment_is_transient_teardown("detaching", "running"));
+        assert!(attachment_is_transient_teardown("detaching", "destroying"));
+        assert!(attachment_is_transient_teardown("attached", "destroying"));
+        assert!(attachment_is_transient_teardown("attached", "stopping"));
+        assert!(attachment_is_transient_teardown("attaching", "destroying"));
+        assert!(!attachment_is_transient_teardown("attached", "running"));
+        assert!(!attachment_is_transient_teardown("attaching", "creating"));
+        assert!(!attachment_is_transient_teardown("attached", "starting"));
+        assert!(is_volume_detaching_error(&coded(
+            StatusCode::CONFLICT,
+            "volume_detaching",
+            "detaching",
+        )));
+        assert!(!is_volume_detaching_error(&coded(
+            StatusCode::CONFLICT,
+            "volume_already_attached",
+            "attached",
+        )));
     }
 }
