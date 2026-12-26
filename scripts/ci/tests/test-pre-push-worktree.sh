@@ -175,7 +175,7 @@ git -C "$repo" config user.name 'Preflight Fixture'
 git -C "$repo" config user.email preflight-fixture@codewire.invalid
 git -C "$repo" config tag.gpgSign false
 mkdir -p "$repo"/{.githooks,docs,scripts/dev,scripts/ci/select,scripts/ci/verify} \
-  "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks,crates/codewire-cli/src,crates/codewire-cli-bin/src} "$TMP/bin"
+  "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks/contracts,crates/codewire-cli/src,crates/codewire-cli-bin/src,crates/codewire-oidc/src,crates/codewire-orchestration-worker/src} "$TMP/bin"
 for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh \
     scripts/dev/preflight-push.sh scripts/dev/install-hooks.sh scripts/dev/cpu-slice.sh \
     scripts/dev/preflight-lock.sh \
@@ -194,12 +194,42 @@ reason = "fixture test split"
 
 [dependencies]
 EOF
+cat > "$repo/scripts/checks/contracts/permanent-raw-surface-policy.json" <<'EOF'
+{
+  "$comment": "fixture permanent raw surface policy",
+  "schema_version": 1,
+  "allowed_raw_routes": [
+    "/.well-known/openid-configuration",
+    "/healthz",
+    "/readyz"
+  ],
+  "required_server_fragments": {
+    "crates/codewire-orchestration-worker/src/lib.rs": [
+      "// fixture worker"
+    ]
+  },
+  "oidc_config_route_count": 1,
+  "client_raw_v1_suffixes": [
+    "/terminal"
+  ]
+}
+EOF
+# The fixture omits crates/codewire-mesh and proto/, so permanent-raw-surface
+# skips only the nested mesh freeze check while exercising the real raw-route scanner.
+printf '\ndef check_mesh_surface_freeze(args):\n    return 0\n' >> "$repo/scripts/checks/repo_policy/mesh.py"
 printf '.tmp/\n__pycache__/\n' > "$repo/.gitignore"
-printf '[workspace]\nmembers = ["crates/codewire-cli"]\n' > "$repo/Cargo.toml"
+printf '[workspace]\nmembers = ["crates/codewire-cli", "crates/codewire-orchestration-worker"]\n' > "$repo/Cargo.toml"
 printf '[package]\nname = "codewire-cli"\nversion = "0.0.0"\n' > "$repo/crates/codewire-cli/Cargo.toml"
 printf '// fixture crate\n' > "$repo/crates/codewire-cli/src/lib.rs"
 printf '[package]\nname = "codewire-cli-bin"\nversion = "0.0.0"\n' > "$repo/crates/codewire-cli-bin/Cargo.toml"
 printf 'fn main() {}\n' > "$repo/crates/codewire-cli-bin/src/main.rs"
+printf 'impl Default for EndpointPaths { fn default() -> Self { Self { a: "/.well-known/openid-configuration" } } }\n' \
+  > "$repo/crates/codewire-oidc/src/discovery.rs"
+printf 'pub fn mount(path: &str) { Router::new().route(path, get(h)); }\n' \
+  > "$repo/crates/codewire-oidc/src/transport.rs"
+printf '[package]\nname = "codewire-orchestration-worker"\nversion = "0.0.0"\n' \
+  > "$repo/crates/codewire-orchestration-worker/Cargo.toml"
+printf '// fixture worker\n' > "$repo/crates/codewire-orchestration-worker/src/lib.rs"
 printf 'select_local_rust_cache() { return 1; }\n' > "$repo/scripts/ci/verify/local-rust-cache.sh"
 stub() { # PATH BODY: an executable that logs its name and arguments, then runs BODY
   printf '#!/usr/bin/env bash\nset -euo pipefail\nprintf "%%s %%s\\n" "%s" "$*" >> "${PREFLIGHT_TEST_TOOL_LOG:?}"\n%s\n' \
@@ -321,6 +351,23 @@ output="$(push HEAD:refs/heads/good-os-split)" || fail "a recorded os-splits ent
 assert_contains good_os_split_push "$output" 'os-splits'
 git -C "$repo" checkout -q main
 git -C "$repo" branch -q -D bad-os-split
+# An unapproved raw .route(...) in a control-plane service crate fails the push check locally.
+git -C "$repo" checkout -q -b bad-raw-route origin/main
+printf 'pub fn mock() { Router::new().route("/api/v1/mock-unapproved", get(handler)); }\n' \
+  >> "$repo/crates/codewire-orchestration-worker/src/lib.rs"
+git -C "$repo" -c commit.gpgsign=false commit -qam 'feat: unapproved raw route'
+if output="$(push HEAD:refs/heads/bad-raw-route)"; then
+  fail 'an unapproved permanent-raw-surface route passed the push check'
+fi
+assert_contains bad_raw_route_push "$output" 'permanent raw surface: unapproved raw routes: ["/api/v1/mock-unapproved"]'
+assert_contains bad_raw_route_push "$output" 'push check permanent-raw-surface FAILED'
+printf '// fixture worker\n#[cfg(test)]\nmod tests { fn mock() { Router::new().route("/api/v1/mock-unapproved", get(handler)); } }\n' \
+  > "$repo/crates/codewire-orchestration-worker/src/lib.rs"
+git -C "$repo" -c commit.gpgsign=false commit -qam 'test: gate mock route under cfg(test)'
+output="$(push HEAD:refs/heads/good-raw-route)" || fail "a cfg(test) mock route failed the push check: $output"
+assert_contains good_raw_route_push "$output" 'permanent-raw-surface'
+git -C "$repo" checkout -q main
+git -C "$repo" branch -q -D bad-raw-route
 # Main takes changes only through pull requests.
 if output="$(push HEAD:refs/heads/main)"; then fail 'a direct push to main was accepted'; fi
 assert_contains main_push "$output" 'main takes changes only through pull requests'

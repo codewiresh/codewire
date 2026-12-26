@@ -87,6 +87,7 @@ dashboard_web_changed=false
 design_js_changed=false
 fixture_sidebar_changed=false
 os_splits_changed=false
+permanent_raw_surface_changed=false
 darwin_cfg_paths=()
 
 while IFS= read -r path; do
@@ -132,6 +133,9 @@ while IFS= read -r path; do
       ;;
     crates/codewire-cli/* | crates/codewire-cli-bin/* | scripts/checks/repo_policy/os-splits.toml | scripts/checks/repo_policy/os_splits.py)
       os_splits_changed=true
+      ;;
+    crates/codewire-orchestration/src/*.rs | crates/codewire-orchestration-core/src/*.rs | crates/codewire-orchestration-worker/src/*.rs | crates/codewire-billing/src/*.rs | crates/codewire-idp/src/*.rs | crates/codewire-coordinator/src/*.rs | crates/codewire-oidc/src/*.rs | crates/codewire-mesh/src/*.rs | scripts/checks/contracts/permanent-raw-surface-policy.json | scripts/checks/contracts/mesh-final-surface-policy.json | scripts/checks/repo_policy/permanent_raw.py | scripts/checks/repo_policy/mesh.py)
+      permanent_raw_surface_changed=true
       ;;
   esac
   case "$path" in
@@ -299,6 +303,9 @@ if [ "$fixture_sidebar_changed" = true ]; then
 fi
 if [ "$os_splits_changed" = true ]; then
   step os-splits python3 scripts/checks/repo_checks.py os-splits
+fi
+if [ "$permanent_raw_surface_changed" = true ]; then
+  step permanent-raw-surface python3 scripts/checks/repo_checks.py permanent-raw-surface
 fi
 if [ "${#existing_files[@]}" -gt 0 ]; then
   step public-address-literals python3 scripts/checks/repo_checks.py public-address-literals --files "${existing_files[@]}"
