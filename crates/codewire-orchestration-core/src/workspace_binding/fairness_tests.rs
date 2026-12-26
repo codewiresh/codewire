@@ -789,3 +789,129 @@ async fn metal_v2_unauthenticated_and_forged_token_floods_are_rate_limited() {
         "forged cwmv2 flood past failure burst must not spend attestation calls"
     );
 }
+
+/// High-churn stale/destroyed Metal V2 VM denials from a shared
+/// `cw-metal-worker` Pod IP must not lock out healthy or newly created VMs
+/// into `ResourceExhausted` (429), while a single destroyed VM spamming
+/// retries and stolen-token replays from another IP remain strictly limited.
+#[tokio::test]
+async fn metal_v2_stale_vm_churn_never_locks_out_shared_worker_ip() {
+    let harness = MetalFairnessHarness::start(64).await;
+    let worker_peer = IpAddr::V4(METAL_WORKER_IP);
+
+    // Spawn and bind 20 VMs on the shared worker IP.
+    let mut vms = Vec::new();
+    for idx in 0..20u8 {
+        let vm = harness.spawn_vm(idx).await;
+        let resp = harness
+            .state
+            .bind(&vm.2, Some(worker_peer), 0, None)
+            .await
+            .expect("initial bind succeeds");
+        assert_eq!(resp.pod_uid, vm.1);
+        vms.push(vm);
+    }
+
+    // Destroy 15 of those VMs and simulate teardown retries (15+ auth failures,
+    // well above the 5-token unauthenticated failure burst).
+    for (vm_id, _pod_uid, headers) in &vms[..15] {
+        harness
+            .manager
+            .destroy_vm(vm_id)
+            .await
+            .expect("destroy metal vm");
+        assert_eq!(
+            harness
+                .state
+                .bind(headers, Some(worker_peer), 0, None)
+                .await,
+            Err(BindError::Unauthenticated)
+        );
+    }
+
+    // Also simulate 10 VMs destroyed mid-boot before their first bind.
+    for idx in 0..10usize {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Bearer cwmv2.daemon.midboot-destroyed-{idx}.secret000000000000000000000000"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            harness
+                .state
+                .bind(&headers, Some(worker_peer), 0, None)
+                .await,
+            Err(BindError::Unauthenticated)
+        );
+    }
+
+    // Remaining healthy VMs AND newly created VMs on the exact same worker IP
+    // still bind cleanly with zero 429s.
+    for (_vm_id, pod_uid, headers) in &vms[15..] {
+        let resp = harness
+            .state
+            .bind(headers, Some(worker_peer), 0, None)
+            .await
+            .expect("healthy sibling VM must not hit 429 after stale churn");
+        assert_eq!(resp.pod_uid, *pod_uid);
+    }
+    for idx in 20..30u8 {
+        let (_vm_id, pod_uid, headers) = harness.spawn_vm(idx).await;
+        let resp = harness
+            .state
+            .bind(&headers, Some(worker_peer), 0, None)
+            .await
+            .expect("newly created VM must not hit 429 after stale churn");
+        assert_eq!(resp.pod_uid, pod_uid);
+    }
+
+    // A single destroyed VM spamming retries past its 5-token identity burst
+    // is still rate-limited with ResourceExhausted at zero extra attest cost.
+    let spam_headers = &vms[0].2;
+    // vm 0 already spent 1 initial bind + 1 destroyed retry = 2; 3 more hits 5.
+    for _ in 0..3 {
+        assert_eq!(
+            harness
+                .state
+                .bind(spam_headers, Some(worker_peer), 0, None)
+                .await,
+            Err(BindError::Unauthenticated)
+        );
+    }
+    let attests_before = harness.attests.load(Ordering::SeqCst);
+    assert_eq!(
+        harness
+            .state
+            .bind(spam_headers, Some(worker_peer), 0, None)
+            .await,
+        Err(BindError::ResourceExhausted)
+    );
+    assert_eq!(
+        harness.attests.load(Ordering::SeqCst),
+        attests_before,
+        "throttled destroyed VM must be rejected before worker attestation"
+    );
+
+    // Replaying a previously-verified token from a different IP still hits the
+    // strict 5-attempt unauthenticated peer failure limit.
+    let stolen_headers = &vms[15].2;
+    for _ in 0..5 {
+        assert_eq!(
+            harness
+                .state
+                .bind(stolen_headers, Some(METAL_ATTACKER_IP), 0, None)
+                .await,
+            Err(BindError::PermissionDenied)
+        );
+    }
+    assert_eq!(
+        harness
+            .state
+            .bind(stolen_headers, Some(METAL_ATTACKER_IP), 0, None)
+            .await,
+        Err(BindError::ResourceExhausted)
+    );
+}

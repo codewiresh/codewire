@@ -456,13 +456,14 @@ impl WorkspaceBindingState {
                         )
                     })
                     .flatten()
+                    .map(|vm_id| (token, vm_id))
             });
-            if let Some(vm_id) = metal_vm_id {
+            if let Some((token, vm_id)) = metal_vm_id {
                 // Multiple `metal-v2` VMs on one `cw-metal-worker` node share the
                 // worker Pod IP. Gate forged-token floods on the peer's failure
                 // bucket, reject already-throttled VMs before attestation, and cap
                 // total worker-node burst before spending an attestation slot.
-                if !self.limits.metal_auth_failures_allow(peer)
+                if !self.limits.metal_auth_failures_allow(peer, token)
                     || !self.limits.identity_would_allow(vm_id)
                     || !self.limits.allow_metal_peer(peer)
                 {
@@ -517,7 +518,7 @@ impl WorkspaceBindingState {
                             BindError::Unauthenticated | BindError::PermissionDenied
                         )
                     {
-                        self.limits.record_metal_auth_failure(peer);
+                        self.limits.record_metal_auth_failure(peer, &raw_token);
                     }
                     return Err(error);
                 }
@@ -526,23 +527,22 @@ impl WorkspaceBindingState {
                 && identity.purpose() != PodIdentityPurpose::SandboxApiProxy
             {
                 if is_metal_request {
-                    self.limits.record_metal_auth_failure(peer);
+                    self.limits.record_metal_auth_failure(peer, &raw_token);
                 }
                 return Err(BindError::PermissionDenied);
             }
             (identity, false)
         };
 
-        // §4.3: the sandbox namespace only, per-VM fairness for shared-IP
-        // `metal-v2` workers, and one request in flight per reviewed Pod.
+        // §4.3: the sandbox namespace only, and one request in flight per
+        // reviewed Pod. Per-VM fairness (`allow_identity`) is charged only
+        // after `attest_checked` verifies `peer_is_pod`, so a stolen token
+        // replayed from another IP cannot starve the legitimate VM's bucket.
         if let Err(error) = self.in_sandbox_namespace(&identity) {
             if is_metal_request {
-                self.limits.record_metal_auth_failure(peer);
+                self.limits.record_metal_auth_failure(peer, &raw_token);
             }
             return Err(error);
-        }
-        if is_metal_request && !self.limits.allow_identity(identity.pod_name()) {
-            return Err(BindError::ResourceExhausted);
         }
         let slot = if take_pod_slot {
             Some(
@@ -558,10 +558,22 @@ impl WorkspaceBindingState {
             .attest_checked(identity, peer, slot, live, attested_confidential)
             .await
         {
-            Ok(caller) => Ok(caller),
+            Ok(caller) => {
+                if is_metal_request {
+                    if !self.limits.allow_identity(caller.identity.pod_name()) {
+                        return Err(BindError::ResourceExhausted);
+                    }
+                    self.limits.record_verified_metal_identity(
+                        peer,
+                        caller.identity.pod_name(),
+                        &raw_token,
+                    );
+                }
+                Ok(caller)
+            }
             Err(error) => {
                 if is_metal_request && error == BindError::PermissionDenied {
-                    self.limits.record_metal_auth_failure(peer);
+                    self.limits.record_metal_auth_failure(peer, &raw_token);
                 }
                 Err(error)
             }

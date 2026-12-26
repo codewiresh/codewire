@@ -21,14 +21,25 @@ impl EgressServiceState {
             .pre_admit_allow(peer, guest_token, std::time::Instant::now())
     }
 
-    fn allow_authenticated_start(&self, node: &str, pod_uid: &str, guest_token: &str) -> bool {
+    fn allow_authenticated_start(
+        &self,
+        node: &str,
+        peer: IpAddr,
+        pod_uid: &str,
+        guest_token: &str,
+    ) -> bool {
         let limit = starts_per_window_from_env();
         self.starts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(node.to_owned())
             .or_insert_with(|| AdmissionLimiter::with_limit(limit))
-            .allow_authenticated(pod_uid.to_owned(), guest_token, std::time::Instant::now())
+            .allow_authenticated(
+                peer,
+                pod_uid.to_owned(),
+                guest_token,
+                std::time::Instant::now(),
+            )
     }
 
     fn record_unauthenticated_start_failure(&self, node: &str, peer: IpAddr, guest_token: &str) {
@@ -76,7 +87,7 @@ impl EgressServiceState {
             uid: identity.pod_uid().to_owned(),
         };
         tracing::Span::current().record("pod_uid", guest.uid.as_str());
-        if !self.allow_authenticated_start(node, &guest.uid, guest_token) {
+        if !self.allow_authenticated_start(node, peer, &guest.uid, guest_token) {
             tracing::info!(pod_uid = %guest.uid, %peer, %node, "egress stream starts limited");
             return Err(ConnectError::resource_exhausted(
                 "egress stream starts are limited; retry shortly",

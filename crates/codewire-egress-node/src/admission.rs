@@ -301,7 +301,7 @@ async fn admit_with_limit<A: Admits>(
     if !limiter
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .allow_authenticated(pod_uid, &hello.token, std::time::Instant::now())
+        .allow_authenticated(peer.ip(), pod_uid, &hello.token, std::time::Instant::now())
     {
         tracing::Span::current().record("outcome", "rate_limited");
         tracing::info!(%peer, %pod_uid, "a guest stream was refused by the start limit");
