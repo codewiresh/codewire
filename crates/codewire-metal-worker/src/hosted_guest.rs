@@ -29,10 +29,10 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     MetalRecordSink, PreAdmittedMetalRuntime, activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_vm_with_records, capture_metal_hosted_golden_snapshot,
-    compute_golden_snapshot_key_for_image, metal_hosted_state_disk_exists,
-    pre_admit_metal_hosted_runtime_with_pvh_cache, prune_stale_golden_snapshots,
-    pull_metal_oci_image, seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
-    stage_golden_snapshot_into_engine_root,
+    compute_golden_snapshot_key_for_image, compute_golden_snapshot_key_for_image_with_nested_kvm,
+    metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
+    prune_stale_golden_snapshots, pull_metal_oci_image, seed_empty_state_disk_from_template,
+    stage_custom_oci_image_disk, stage_golden_snapshot_into_engine_root,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -516,6 +516,9 @@ struct WarmPoolKey {
     /// `None` for the default workspace image; `Some(build_id)` for a sealed
     /// cached custom OCI image.
     oci_build_id: Option<String>,
+    /// `true` when booted with `nested=on` and `codewire.nested_kvm=1`.
+    /// Kept strictly disjoint from `nested_kvm = false` standbys.
+    nested_kvm: bool,
 }
 
 impl WarmPoolKey {
@@ -523,13 +526,24 @@ impl WarmPoolKey {
         Self {
             shape,
             oci_build_id: None,
+            nested_kvm: false,
         }
     }
 
+    #[cfg(test)]
     fn oci(shape: WarmPoolShape, build_id: impl Into<String>) -> Self {
         Self {
             shape,
             oci_build_id: Some(build_id.into()),
+            nested_kvm: false,
+        }
+    }
+
+    fn for_launch(shape: WarmPoolShape, oci_build_id: Option<String>, nested_kvm: bool) -> Self {
+        Self {
+            shape,
+            oci_build_id,
+            nested_kvm,
         }
     }
 }
@@ -537,8 +551,25 @@ impl WarmPoolKey {
 #[derive(Debug, Clone)]
 struct OciWarmTarget {
     shape: WarmPoolShape,
-    image: CachedOciImage,
+    image: Option<CachedOciImage>,
+    nested_kvm: bool,
     last_used: Instant,
+}
+
+impl OciWarmTarget {
+    fn key(&self) -> WarmPoolKey {
+        WarmPoolKey::for_launch(
+            self.shape,
+            self.image.as_ref().map(|img| img.build_id.clone()),
+            self.nested_kvm,
+        )
+    }
+
+    fn matches(&self, shape: WarmPoolShape, build_id: Option<&str>, nested_kvm: bool) -> bool {
+        self.shape == shape
+            && self.image.as_ref().map(|img| img.build_id.as_str()) == build_id
+            && self.nested_kvm == nested_kvm
+    }
 }
 
 struct StandbySupervisor {
@@ -555,6 +586,7 @@ struct StandbySupervisor {
 struct InFlightWarmStandby {
     shape: WarmPoolShape,
     image_ref: Option<String>,
+    nested_kvm: bool,
 }
 
 struct WarmPoolState {
@@ -592,6 +624,7 @@ impl WarmPoolState {
         memory_mib: u32,
         disk_gib: u32,
         image_ref: Option<&str>,
+        nested_kvm: bool,
         timeout: Duration,
     ) -> bool {
         let notified = self.in_flight_done.notified();
@@ -603,6 +636,7 @@ impl WarmPoolState {
                 key.shape.vcpus == vcpus
                     && key.shape.memory_mib == memory_mib
                     && key.shape.disk_gib == disk_gib
+                    && key.nested_kvm == nested_kvm
                     && queue.front().is_some_and(|standby| {
                         standby
                             .custom_image
@@ -623,6 +657,7 @@ impl WarmPoolState {
                     && slot.shape.memory_mib == memory_mib
                     && slot.shape.disk_gib == disk_gib
                     && slot.image_ref.as_deref() == image_ref
+                    && slot.nested_kvm == nested_kvm
             });
             if !matches_in_flight {
                 return false;
@@ -644,14 +679,18 @@ impl<'a> InFlightStandbyMemGuard<'a> {
         footprint_mib: u32,
         shape: WarmPoolShape,
         image_ref: Option<String>,
+        nested_kvm: bool,
     ) -> Self {
         pool.in_flight_memory_mib
             .fetch_add(footprint_mib, Ordering::AcqRel);
         *pool
             .in_flight_standby
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Some(InFlightWarmStandby { shape, image_ref });
+            .unwrap_or_else(PoisonError::into_inner) = Some(InFlightWarmStandby {
+            shape,
+            image_ref,
+            nested_kvm,
+        });
         Self {
             pool,
             footprint_mib,
@@ -917,7 +956,7 @@ fn stage_cached_oci_image_into_engine_root(
     Ok(custom_dir)
 }
 
-type GoldenCaptureJob = (WarmPoolShape, String, Option<CachedOciImage>);
+type GoldenCaptureJob = (WarmPoolShape, String, Option<CachedOciImage>, bool);
 
 struct GoldenSnapshotState {
     golden_root: PathBuf,
@@ -983,8 +1022,9 @@ impl GoldenSnapshotState {
         shape: WarmPoolShape,
         key: String,
         custom: Option<CachedOciImage>,
+        nested_kvm: bool,
     ) -> bool {
-        self.enqueue_capture_with_pin(shape, key, custom, false)
+        self.enqueue_capture_with_pin(shape, key, custom, nested_kvm, false)
     }
 
     fn enqueue_capture_with_pin(
@@ -992,6 +1032,7 @@ impl GoldenSnapshotState {
         shape: WarmPoolShape,
         key: String,
         custom: Option<CachedOciImage>,
+        nested_kvm: bool,
         pinned: bool,
     ) -> bool {
         {
@@ -1016,7 +1057,7 @@ impl GoldenSnapshotState {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back((shape, key, custom));
+            .push_back((shape, key, custom, nested_kvm));
         self.capture_notify.notify_one();
         true
     }
@@ -1491,7 +1532,7 @@ impl HostedGuestVmmBackend {
                         target.shape.disk_gib,
                         None,
                     ) {
-                        golden.enqueue_capture_with_pin(target.shape, key, None, true);
+                        golden.enqueue_capture_with_pin(target.shape, key, None, false, true);
                     }
                 }
             }
@@ -1571,13 +1612,13 @@ impl HostedGuestVmmBackend {
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop_front()
             };
-            let Some((shape, key, custom)) = next else {
+            let Some((shape, key, custom, nested_kvm)) = next else {
                 golden.capture_notify.notified().await;
                 continue;
             };
             if !golden.has_ready(&key) {
                 match self
-                    .capture_golden_snapshot(shape, &key, custom.as_ref())
+                    .capture_golden_snapshot(shape, &key, custom.as_ref(), nested_kvm)
                     .await
                 {
                     Ok(()) => {
@@ -1631,6 +1672,7 @@ impl HostedGuestVmmBackend {
         shape: WarmPoolShape,
         key: &str,
         custom: Option<&CachedOciImage>,
+        nested_kvm: bool,
     ) -> Result<(), WorkerError> {
         let golden = self
             .golden_snapshots
@@ -1741,7 +1783,7 @@ impl HostedGuestVmmBackend {
                 custom_image,
                 standby_claim_uid: Some(uuid::Uuid::new_v4().to_string()),
                 workspace_block_device: dm_thin_capture.as_ref().map(|v| v.device_path.clone()),
-                nested_kvm: false,
+                nested_kvm,
                 extra_volumes: Vec::new(),
             },
             output_dir: tmp_out.clone(),
@@ -2192,12 +2234,13 @@ impl HostedGuestVmmBackend {
             memory_mib: spec.resources.memory_mib,
             disk_gib: spec.resources.disk_gib,
         };
-        let key = match compute_golden_snapshot_key_for_image(
+        let key = match compute_golden_snapshot_key_for_image_with_nested_kvm(
             &self.config,
             shape.vcpus,
             shape.memory_mib,
             shape.disk_gib,
             custom.map(|c| (c.image_ref.as_str(), c.build_id.as_str())),
+            spec.nested_kvm,
         ) {
             Ok(key) => key,
             Err(err) => {
@@ -2206,7 +2249,7 @@ impl HostedGuestVmmBackend {
             }
         };
         if !golden.has_ready(&key) {
-            golden.enqueue_capture(shape, key, custom.cloned());
+            golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
             return None;
         }
         golden.touch(&key);
@@ -2228,7 +2271,7 @@ impl HostedGuestVmmBackend {
             if !pool.golden_volume_exists(&key).unwrap_or(false) {
                 let _ = fs::set_permissions(&golden_dir, fs::Permissions::from_mode(0o700));
                 let _ = fs::remove_dir_all(&golden_dir);
-                golden.enqueue_capture(shape, key, custom.cloned());
+                golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
                 return None;
             }
         }
@@ -2332,7 +2375,7 @@ impl HostedGuestVmmBackend {
             restore_generation: None,
             inline_binding,
             workspace_block_device,
-            nested_kvm: false,
+            nested_kvm: spec.nested_kvm,
             extra_volumes: Vec::new(),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
@@ -2510,7 +2553,12 @@ impl HostedGuestVmmBackend {
         }))
     }
 
-    fn record_oci_warm_target(&self, shape: WarmPoolShape, image: &CachedOciImage) {
+    fn record_dynamic_warm_target(
+        &self,
+        shape: WarmPoolShape,
+        image: Option<&CachedOciImage>,
+        nested_kvm: bool,
+    ) {
         let Some(pool) = &self.warm_pool else {
             return;
         };
@@ -2523,8 +2571,14 @@ impl HostedGuestVmmBackend {
                 .oci_targets
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let evicted_keys =
-                upsert_oci_warm_target(&mut targets, shape, image.clone(), now, pool.oci_lru_max);
+            let evicted_keys = upsert_oci_warm_target(
+                &mut targets,
+                shape,
+                image.cloned(),
+                nested_kvm,
+                now,
+                pool.oci_lru_max,
+            );
             let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
             let mut to_stop = Vec::new();
             for key in evicted_keys {
@@ -2669,7 +2723,7 @@ impl HostedGuestVmmBackend {
                     },
                 )
             };
-            let Some((shape, custom)) = needed else {
+            let Some((shape, custom, nested_kvm)) = needed else {
                 if had_unadmittable_deficit {
                     tracing::warn!(
                         "deferring warm-pool standby refill: no deficit shape fits within node memory cap/headroom"
@@ -2703,13 +2757,15 @@ impl HostedGuestVmmBackend {
                 }
                 continue;
             };
-            let key = match &custom {
-                Some(img) => WarmPoolKey::oci(shape, &img.build_id),
-                None => WarmPoolKey::default_image(shape),
-            };
+            let key = WarmPoolKey::for_launch(
+                shape,
+                custom.as_ref().map(|img| img.build_id.clone()),
+                nested_kvm,
+            );
             if !self.can_admit_standby(shape.memory_mib) {
                 tracing::warn!(
                     ?shape,
+                    nested_kvm,
                     oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
                     "deferring warm-pool standby refill: insufficient memory headroom"
                 );
@@ -2728,18 +2784,23 @@ impl HostedGuestVmmBackend {
                 standby_footprint,
                 shape,
                 custom.as_ref().map(|c| c.image_ref.clone()),
+                nested_kvm,
             );
-            match self.spawn_standby_supervisor(shape, custom.as_ref()).await {
+            match self
+                .spawn_standby_supervisor(shape, custom.as_ref(), nested_kvm)
+                .await
+            {
                 Ok(standby) => {
                     self.record_warm_pool_boot_outcome(true);
-                    let keep = match &custom {
-                        Some(img) => pool
-                            .oci_targets
+                    let keep = if custom.is_some() || nested_kvm {
+                        let build_id = custom.as_ref().map(|img| img.build_id.as_str());
+                        pool.oci_targets
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .iter()
-                            .any(|t| t.shape == shape && t.image.build_id == img.build_id),
-                        None => true,
+                            .any(|t| t.matches(shape, build_id, nested_kvm))
+                    } else {
+                        true
                     };
                     if keep {
                         let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2867,6 +2928,7 @@ impl HostedGuestVmmBackend {
         &self,
         shape: WarmPoolShape,
         custom: Option<&CachedOciImage>,
+        nested_kvm: bool,
     ) -> Result<StandbySupervisor, WorkerError> {
         let pool = self
             .warm_pool
@@ -2919,7 +2981,7 @@ impl HostedGuestVmmBackend {
                 custom_image: custom_image.clone(),
                 standby_claim_uid: Some(standby_claim_uid.clone()),
                 workspace_block_device: None,
-                nested_kvm: false,
+                nested_kvm,
                 extra_volumes: Vec::new(),
             },
         })
@@ -3545,17 +3607,19 @@ impl VmmBackend for HostedGuestVmmBackend {
             (None, None)
         };
 
-        // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
-        // ColdBoot creates with no existing engine_root / state.raw and when
-        // nested KVM is disabled (default standbys and golden snapshots are
-        // never booted with `nested=on`). Warm-pool standbys require file-backed
-        // storage (`self.dm_thin.is_none()`), while content-addressed golden
-        // snapshots work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1)
-        // thin snapshot LV clone) nodes.
+        // Fast paths (warm-pool standby & golden snapshot) apply to fresh
+        // ColdBoot creates with no existing engine_root / state.raw and no
+        // extra persistent volumes. Both warm-pool standbys and automatic
+        // content-addressed golden snapshots are keyed separately by
+        // `spec.nested_kvm` so `nested=on` and `nested=off` VMs never share
+        // state, while confidential SEV-SNP VMs already returned above.
+        // Warm-pool standbys require file-backed storage
+        // (`self.dm_thin.is_none()`), while content-addressed golden snapshots
+        // work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1) thin
+        // snapshot LV clone) nodes.
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
-            && !spec.nested_kvm
             && spec.extra_volumes.is_empty()
         {
             if self.dm_thin.is_none() {
@@ -3564,13 +3628,14 @@ impl VmmBackend for HostedGuestVmmBackend {
                     memory_mib: spec.resources.memory_mib,
                     disk_gib: spec.resources.disk_gib,
                 };
-                let warm_key = match cached_oci.as_ref() {
-                    Some(oci) => {
-                        self.record_oci_warm_target(shape, oci);
-                        WarmPoolKey::oci(shape, &oci.build_id)
-                    }
-                    None => WarmPoolKey::default_image(shape),
-                };
+                if cached_oci.is_some() || spec.nested_kvm {
+                    self.record_dynamic_warm_target(shape, cached_oci.as_ref(), spec.nested_kvm);
+                }
+                let warm_key = WarmPoolKey::for_launch(
+                    shape,
+                    cached_oci.as_ref().map(|oci| oci.build_id.clone()),
+                    spec.nested_kvm,
+                );
                 if let Some(standby) = self.take_warm_standby(&warm_key) {
                     let prebooted_claim_uid = standby.claim_uid.clone();
                     let activate_claim_uid = select_standby_activate_claim_uid(
@@ -4234,11 +4299,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for target in targets.iter() {
-                cached_images.insert(target.image.image_ref.clone());
-                oci_ref_by_build.insert(
-                    target.image.build_id.clone(),
-                    target.image.image_ref.clone(),
-                );
+                if let Some(image) = &target.image {
+                    cached_images.insert(image.image_ref.clone());
+                    oci_ref_by_build.insert(image.build_id.clone(), image.image_ref.clone());
+                }
             }
         }
         let mut warm_pool = Vec::new();
@@ -4262,6 +4326,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                     memory_mib: key.shape.memory_mib,
                     disk_gib: key.shape.disk_gib,
                     image_ref,
+                    nested_kvm: key.nested_kvm,
                     ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
                 });
             }
@@ -4310,7 +4375,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .unwrap_or_else(PoisonError::into_inner);
             let oci_ref_by_build: HashMap<&str, &str> = oci_targets
                 .iter()
-                .map(|t| (t.image.build_id.as_str(), t.image.image_ref.as_str()))
+                .filter_map(|t| {
+                    t.image
+                        .as_ref()
+                        .map(|img| (img.build_id.as_str(), img.image_ref.as_str()))
+                })
                 .collect();
             let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
             let candidates: Vec<
@@ -4335,6 +4404,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         disk_gib: key.shape.disk_gib,
                         is_custom_oci: key.oci_build_id.is_some(),
                         image_ref,
+                        nested_kvm: key.nested_kvm,
                         ready_count: q.len(),
                     }
                 })
@@ -4393,12 +4463,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         memory_mib: u32,
         disk_gib: u32,
         image_ref: Option<&str>,
+        nested_kvm: bool,
         timeout: Duration,
     ) -> bool {
         let Some(pool) = self.warm_pool.as_ref() else {
             return false;
         };
-        pool.wait_for_in_flight_standby(vcpus, memory_mib, disk_gib, image_ref, timeout)
+        pool.wait_for_in_flight_standby(vcpus, memory_mib, disk_gib, image_ref, nested_kvm, timeout)
             .await
     }
 }
@@ -4500,28 +4571,31 @@ fn rechown_engine_root_tree(engine_root: &Path, uid: u32, gid: u32) -> Result<()
 fn upsert_oci_warm_target(
     targets: &mut VecDeque<OciWarmTarget>,
     shape: WarmPoolShape,
-    image: CachedOciImage,
+    image: Option<CachedOciImage>,
+    nested_kvm: bool,
     now: Instant,
     max: usize,
 ) -> Vec<WarmPoolKey> {
     if max == 0 {
         return Vec::new();
     }
+    let build_id = image.as_ref().map(|img| img.build_id.as_str());
     if let Some(pos) = targets
         .iter()
-        .position(|t| t.shape == shape && t.image.build_id == image.build_id)
+        .position(|t| t.matches(shape, build_id, nested_kvm))
     {
         targets.remove(pos);
     }
     targets.push_back(OciWarmTarget {
         shape,
         image,
+        nested_kvm,
         last_used: now,
     });
     let mut evicted = Vec::new();
     while targets.len() > max {
         if let Some(old) = targets.pop_front() {
-            evicted.push(WarmPoolKey::oci(old.shape, old.image.build_id));
+            evicted.push(old.key());
         }
     }
     evicted
@@ -4535,7 +4609,7 @@ fn drain_expired_oci_warm_targets(
     let mut expired = Vec::new();
     targets.retain(|t| {
         if now.saturating_duration_since(t.last_used) >= ttl {
-            expired.push(WarmPoolKey::oci(t.shape, t.image.build_id.clone()));
+            expired.push(t.key());
             false
         } else {
             true
@@ -4559,7 +4633,7 @@ fn select_next_warm_pool_refill<F>(
     oci_lru_max: usize,
     ready_counts: &HashMap<WarmPoolKey, usize>,
     mut can_admit: F,
-) -> (Option<(WarmPoolShape, Option<CachedOciImage>)>, bool)
+) -> (Option<(WarmPoolShape, Option<CachedOciImage>, bool)>, bool)
 where
     F: FnMut(u32) -> bool,
 {
@@ -4593,11 +4667,11 @@ where
         }
     }
     if let Some((_, _, shape)) = best {
-        return (Some((shape, None)), had_unadmittable_deficit);
+        return (Some((shape, None, false)), had_unadmittable_deficit);
     }
     if oci_lru_max > 0 {
         for target in oci_targets.iter().rev() {
-            let key = WarmPoolKey::oci(target.shape, &target.image.build_id);
+            let key = target.key();
             let current = ready_counts.get(&key).copied().unwrap_or(0);
             if current >= 1 {
                 continue;
@@ -4607,7 +4681,7 @@ where
                 continue;
             }
             return (
-                Some((target.shape, Some(target.image.clone()))),
+                Some((target.shape, target.image.clone(), target.nested_kvm)),
                 had_unadmittable_deficit,
             );
         }
@@ -4730,7 +4804,7 @@ mod tests {
                 select_next_warm_pool_refill(&targets, &oci_targets, 0, &ready, |mem| {
                     budget.can_admit_warm_standby(mem, warm_mib, cap)
                 });
-            let (shape, _) = next.expect("shape should fit under 40 GiB cap");
+            let (shape, _, _) = next.expect("shape should fit under 40 GiB cap");
             *ready.entry(WarmPoolKey::default_image(shape)).or_insert(0) += 1;
             picked.push(shape);
         }
@@ -4771,7 +4845,7 @@ mod tests {
             had_unfit,
             "8c/16G should be skipped as unclaimable on a 12 GiB node"
         );
-        assert_eq!(first.map(|(s, _)| s), Some(s4));
+        assert_eq!(first.map(|(s, _, _)| s), Some(s4));
         tight_ready.insert(WarmPoolKey::default_image(s4), 1);
 
         let used_after_s4 = tight_budget.idle_standby_footprint_mib(s4.memory_mib);
@@ -4779,7 +4853,7 @@ mod tests {
             select_next_warm_pool_refill(&tight_targets, &oci_targets, 0, &tight_ready, |mem| {
                 tight_budget.can_admit_warm_standby(mem, used_after_s4, tight_cap)
             });
-        assert_eq!(second.map(|(s, _)| s), Some(s1));
+        assert_eq!(second.map(|(s, _, _)| s), Some(s1));
     }
 
     #[test]
@@ -4797,15 +4871,15 @@ mod tests {
             disk_gib: 120,
         };
         let key = "a".repeat(64);
-        assert!(state.enqueue_capture(shape, key.clone(), None));
-        assert!(!state.enqueue_capture(shape, key.clone(), None));
+        assert!(state.enqueue_capture(shape, key.clone(), None, false));
+        assert!(!state.enqueue_capture(shape, key.clone(), None, false));
 
         let ready_key = "b".repeat(64);
         let ready_dir = state.snapshot_dir(&ready_key);
         fs::create_dir_all(&ready_dir).unwrap();
         fs::write(ready_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
         assert!(state.has_ready(&ready_key));
-        assert!(!state.enqueue_capture(shape, ready_key, None));
+        assert!(!state.enqueue_capture(shape, ready_key, None, false));
     }
 
     #[tokio::test]
@@ -5268,27 +5342,32 @@ mod tests {
         let mut targets = VecDeque::new();
         let t0 = Instant::now();
 
-        assert!(upsert_oci_warm_target(&mut targets, shape, img("ubuntu"), t0, 1).is_empty());
+        assert!(
+            upsert_oci_warm_target(&mut targets, shape, Some(img("ubuntu")), false, t0, 1)
+                .is_empty()
+        );
         assert_eq!(targets.len(), 1);
 
         // Inserting a second image with max=1 evicts the first.
         let evicted = upsert_oci_warm_target(
             &mut targets,
             shape,
-            img("alpine"),
+            Some(img("alpine")),
+            false,
             t0 + Duration::from_secs(5),
             1,
         );
         assert_eq!(evicted, vec![WarmPoolKey::oci(shape, "ubuntu")]);
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].image.build_id, "alpine");
+        assert_eq!(targets[0].image.as_ref().unwrap().build_id, "alpine");
 
         // Re-touching the same image refreshes last_used with zero eviction.
         assert!(
             upsert_oci_warm_target(
                 &mut targets,
                 shape,
-                img("alpine"),
+                Some(img("alpine")),
+                false,
                 t0 + Duration::from_secs(10),
                 1
             )
@@ -5312,6 +5391,19 @@ mod tests {
         );
         assert_eq!(expired, vec![WarmPoolKey::oci(shape, "alpine")]);
         assert!(targets.is_empty());
+
+        // nested_kvm = true default-image targets are tracked and refilled under
+        // a strictly disjoint key from nested_kvm = false default-image targets.
+        assert!(upsert_oci_warm_target(&mut targets, shape, None, true, t0, 2).is_empty());
+        let mut ready: HashMap<WarmPoolKey, usize> = HashMap::new();
+        ready.insert(WarmPoolKey::default_image(shape), 1);
+        let static_targets = vec![WarmPoolTarget { count: 1, shape }];
+        let (next, _) =
+            select_next_warm_pool_refill(&static_targets, &targets, 2, &ready, |_| true);
+        let (picked_shape, picked_oci, picked_nested) = next.expect("nested_kvm target selected");
+        assert_eq!(picked_shape, shape);
+        assert!(picked_oci.is_none());
+        assert!(picked_nested);
     }
 
     #[tokio::test]
@@ -5340,17 +5432,22 @@ mod tests {
         // Nothing in flight -> immediate false.
         assert!(
             !pool
-                .wait_for_in_flight_standby(8, 8_192, 120, None, Duration::from_millis(200))
+                .wait_for_in_flight_standby(8, 8_192, 120, None, false, Duration::from_millis(200))
                 .await
         );
 
-        let guard = InFlightStandbyMemGuard::acquire(&pool, 8_320, shape, None);
+        let guard = InFlightStandbyMemGuard::acquire(&pool, 8_320, shape, None, false);
         assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 8_320);
 
-        // Non-matching shape returns false immediately without waiting.
+        // Non-matching shape or mismatched nested_kvm returns false immediately.
         assert!(
             !pool
-                .wait_for_in_flight_standby(8, 16_384, 120, None, Duration::from_secs(5))
+                .wait_for_in_flight_standby(8, 16_384, 120, None, false, Duration::from_secs(5))
+                .await
+        );
+        assert!(
+            !pool
+                .wait_for_in_flight_standby(8, 8_192, 120, None, true, Duration::from_secs(5))
                 .await
         );
 
@@ -5358,7 +5455,7 @@ mod tests {
         let pool_waiter = Arc::clone(&pool);
         let waiter = tokio::spawn(async move {
             pool_waiter
-                .wait_for_in_flight_standby(8, 8_192, 120, None, Duration::from_secs(5))
+                .wait_for_in_flight_standby(8, 8_192, 120, None, false, Duration::from_secs(5))
                 .await
         });
         tokio::time::sleep(Duration::from_millis(30)).await;

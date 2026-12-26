@@ -1257,13 +1257,31 @@ pub fn compute_golden_snapshot_key(
 
 /// Content-addressed golden snapshot key for either the baked default `systemd`
 /// workspace image (`custom = None`) or a sealed custom OCI image
-/// (`custom = Some((normalized_image_ref, build_id))`).
+/// (`custom = Some((normalized_image_ref, build_id))`), with `nested_kvm = false`.
 pub fn compute_golden_snapshot_key_for_image(
     cfg: &MetalHostedGuestConfig,
     vcpus: u32,
     memory_mib: u32,
     disk_gib: u32,
     custom: Option<(&str, &str)>,
+) -> Result<String, PodRuntimeError> {
+    compute_golden_snapshot_key_for_image_with_nested_kvm(
+        cfg, vcpus, memory_mib, disk_gib, custom, false,
+    )
+}
+
+/// Content-addressed golden snapshot key for either the baked default `systemd`
+/// workspace image (`custom = None`) or a sealed custom OCI image
+/// (`custom = Some((normalized_image_ref, build_id))`), keyed separately when
+/// `nested_kvm` is enabled so `nested=on` and `nested=off` golden snapshots
+/// never cross-contaminate.
+pub fn compute_golden_snapshot_key_for_image_with_nested_kvm(
+    cfg: &MetalHostedGuestConfig,
+    vcpus: u32,
+    memory_mib: u32,
+    disk_gib: u32,
+    custom: Option<(&str, &str)>,
+    nested_kvm: bool,
 ) -> Result<String, PodRuntimeError> {
     let artifacts_lock = fs::read(cfg.runtime_root.join("artifacts.lock"))?;
     let cw_runtime_lock = fs::read(cfg.runtime_root.join("cw-runtime.lock.json"))?;
@@ -1298,6 +1316,9 @@ pub fn compute_golden_snapshot_key_for_image(
         },
     );
     feed_hash_field(&mut hasher, b"broker");
+    if nested_kvm {
+        feed_hash_field(&mut hasher, b"nested-kvm");
+    }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -1540,7 +1561,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         )),
         None => None,
     };
-    let expected_key = compute_golden_snapshot_key_for_image(
+    let expected_key = compute_golden_snapshot_key_for_image_with_nested_kvm(
         cfg,
         spec.vcpus,
         spec.memory_mib,
@@ -1548,6 +1569,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         admitted_custom
             .as_ref()
             .map(|(image_ref, disk)| (*image_ref, disk.record.build_id.as_str())),
+        spec.nested_kvm,
     )?;
     if manifest.key != expected_key {
         return Err(PodRuntimeError::Setting(
@@ -1918,6 +1940,19 @@ mod tests {
         assert_ne!(k1, compute_golden_snapshot_key(&cfg, 2, 1024, 120).unwrap());
         assert_ne!(k1, compute_golden_snapshot_key(&cfg, 1, 2048, 120).unwrap());
         assert_ne!(k1, compute_golden_snapshot_key(&cfg, 1, 1024, 60).unwrap());
+
+        // nested_kvm = false matches the default key; nested_kvm = true produces
+        // a strictly disjoint key so nested=on and nested=off snapshots never mix.
+        assert_eq!(
+            k1,
+            compute_golden_snapshot_key_for_image_with_nested_kvm(&cfg, 1, 1024, 120, None, false)
+                .unwrap()
+        );
+        let k_nested =
+            compute_golden_snapshot_key_for_image_with_nested_kvm(&cfg, 1, 1024, 120, None, true)
+                .unwrap();
+        assert_ne!(k1, k_nested);
+        assert_eq!(k_nested.len(), 64);
 
         // Changing image disk build or ref changes the key.
         let mut cfg_build = cfg.clone();

@@ -97,6 +97,7 @@ impl MetalScheduler {
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
+        nested_kvm: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<usize> {
@@ -114,6 +115,7 @@ impl MetalScheduler {
             org_id,
             resources,
             image_ref,
+            nested_kvm,
             require_sev_snp,
             tie_break_cursor,
         );
@@ -123,6 +125,7 @@ impl MetalScheduler {
                 org_id,
                 resources,
                 image_ref,
+                nested_kvm,
                 require_sev_snp,
                 tie_break_cursor,
             );
@@ -256,6 +259,7 @@ impl MetalScheduler {
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
+        nested_kvm: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<usize> {
@@ -296,7 +300,7 @@ impl MetalScheduler {
             let warm_tier = if require_sev_snp {
                 WarmAffinityTier::Cold
             } else {
-                warm_affinity_tier(cap, resources, image_ref)
+                warm_affinity_tier(cap, resources, image_ref, nested_kvm)
             };
             // CoW-aware workers advertise `warm_pool_memory_mib`: all idle
             // warm-pool standbys are evictable on demand so active VMs may
@@ -360,6 +364,7 @@ impl MetalScheduler {
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
+        nested_kvm: bool,
     ) -> ReservationReceipt {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved_memory_mib =
@@ -379,7 +384,7 @@ impl MetalScheduler {
                     .warm_pool
                     .iter_mut()
                     .enumerate()
-                    .find(|(_, h)| warm_slot_matches(h, resources, image_ref))
+                    .find(|(_, h)| warm_slot_matches(h, resources, image_ref, nested_kvm))
             {
                 hint.ready_count = hint.ready_count.saturating_sub(1);
                 warm_slot_idx = Some(pos);
@@ -472,11 +477,12 @@ fn warm_affinity_tier(
     cap: &NodeCapacity,
     resources: VmResources,
     image_ref: Option<&str>,
+    nested_kvm: bool,
 ) -> WarmAffinityTier {
     if cap
         .warm_pool
         .iter()
-        .any(|slot| warm_slot_matches(slot, resources, image_ref))
+        .any(|slot| warm_slot_matches(slot, resources, image_ref, nested_kvm))
     {
         return WarmAffinityTier::WarmStandby;
     }
@@ -495,11 +501,13 @@ fn warm_slot_matches(
     slot: &codewire_metal_worker::types::WarmPoolSlotHint,
     resources: VmResources,
     image_ref: Option<&str>,
+    nested_kvm: bool,
 ) -> bool {
     if slot.ready_count == 0
         || slot.vcpus != resources.vcpus
         || slot.memory_mib != resources.memory_mib
         || slot.disk_gib != resources.disk_gib
+        || slot.nested_kvm != nested_kvm
     {
         return false;
     }
@@ -557,6 +565,7 @@ impl MetalDriver {
                 &req.organization_id,
                 req.resources,
                 req.image_ref.as_deref(),
+                req.nested_kvm,
                 require_sev_snp,
                 cursor,
             )
@@ -578,6 +587,7 @@ impl MetalDriver {
                 &req.organization_id,
                 req.resources,
                 req.image_ref.as_deref(),
+                req.nested_kvm,
             );
             // Record the target worker before awaiting `POST /v1/vms` so guest
             // daemon `BindWorkspace` and `EgressService::Admit` attestation

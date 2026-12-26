@@ -368,7 +368,8 @@ fn default_migration_epoch() -> u64 {
     INITIAL_MIGRATION_EPOCH
 }
 
-/// Ready pre-booted warm-pool standby count for a single `(shape, image_ref)` key.
+/// Ready pre-booted warm-pool standby count for a single
+/// `(shape, image_ref, nested_kvm)` key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarmPoolSlotHint {
     pub vcpus: u32,
@@ -378,6 +379,11 @@ pub struct WarmPoolSlotHint {
     /// custom OCI image reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    /// `true` when this warm standby was booted with nested KVM enabled
+    /// (`nested=on`, `codewire.nested_kvm=1`). Kept strictly disjoint from
+    /// default (`nested_kvm: false`) standbys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_kvm: bool,
     pub ready_count: u32,
 }
 

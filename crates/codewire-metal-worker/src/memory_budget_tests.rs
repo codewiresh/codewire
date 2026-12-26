@@ -78,6 +78,7 @@ fn warm_pool_hints_sum_uses_cow_working_set_plus_vmm_overhead() {
             memory_mib: 1024,
             disk_gib: 20,
             image_ref: None,
+            nested_kvm: false,
             ready_count: 8,
         },
         WarmPoolSlotHint {
@@ -85,6 +86,7 @@ fn warm_pool_hints_sum_uses_cow_working_set_plus_vmm_overhead() {
             memory_mib: 16_384,
             disk_gib: 120,
             image_ref: Some("ubuntu:24.04".into()),
+            nested_kvm: false,
             ready_count: 1,
         },
     ];

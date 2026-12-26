@@ -240,6 +240,7 @@ impl MetalDriver {
             &req.organization_id,
             req.resources,
             req.image_ref.as_deref(),
+            req.nested_kvm,
         );
         self.record_vm_endpoint(&req.vm_id, idx);
         let (effective_req, inline_binding_skipped_for_capability) = if req.inline_binding.is_some()

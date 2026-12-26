@@ -115,6 +115,7 @@ async fn cow_warm_pool_accounts_idle_working_set_evicts_idle_first_and_never_ove
             memory_mib: 1_024,
             disk_gib: 120,
             image_ref: None,
+            nested_kvm: false,
             ready_count: 8,
         }],
         Vec::new(),
@@ -261,6 +262,7 @@ async fn large_shape_warm_standby_reserves_100pct_active_ram_on_claim_and_evicts
                 memory_mib: 16_384,
                 disk_gib: 20,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 1,
             },
             WarmPoolSlotHint {
@@ -268,6 +270,7 @@ async fn large_shape_warm_standby_reserves_100pct_active_ram_on_claim_and_evicts
                 memory_mib: 1_024,
                 disk_gib: 20,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 2,
             },
         ],
@@ -311,6 +314,7 @@ async fn large_shape_warm_standby_reserves_100pct_active_ram_on_claim_and_evicts
             memory_mib: 1_024,
             disk_gib: 20,
             image_ref: None,
+            nested_kvm: false,
             ready_count: 2,
         }],
         Vec::new(),
@@ -335,6 +339,7 @@ async fn real_cgroup_rss_guardrail_fails_closed_even_when_nominal_accounting_has
             memory_mib: 1_024,
             disk_gib: 20,
             image_ref: None,
+            nested_kvm: false,
             ready_count: 2,
         }],
         Vec::new(),
@@ -433,6 +438,7 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
         memory_mib: 8_192,
         disk_gib: 20,
         image_ref: None,
+        nested_kvm: false,
         ready_count: 1,
     });
 
@@ -493,6 +499,7 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
         memory_mib: 8_192,
         disk_gib: 20,
         image_ref: None,
+        nested_kvm: false,
         ready_count: 1,
     });
 

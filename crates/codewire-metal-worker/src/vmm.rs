@@ -696,6 +696,7 @@ pub struct WarmStandbyEvictionPreserve {
     pub memory_mib: u32,
     pub disk_gib: u32,
     pub image_ref: Option<String>,
+    pub nested_kvm: bool,
 }
 
 /// Summary of idle warm-pool standbys evicted to reclaim host memory.
@@ -991,6 +992,7 @@ pub trait VmmBackend: Send + Sync {
         _memory_mib: u32,
         _disk_gib: u32,
         _image_ref: Option<&str>,
+        _nested_kvm: bool,
         _timeout: std::time::Duration,
     ) -> bool {
         false
@@ -1467,6 +1469,7 @@ impl InProcessVmmBackend {
                     && h.memory_mib == slot.memory_mib
                     && h.disk_gib == slot.disk_gib
                     && h.image_ref == slot.image_ref
+                    && h.nested_kvm == slot.nested_kvm
             }) {
                 existing.ready_count = existing.ready_count.saturating_add(slot.ready_count.max(1));
             } else {
@@ -1792,6 +1795,7 @@ impl VmmBackend for InProcessVmmBackend {
                     && h.memory_mib == p.memory_mib
                     && h.disk_gib == p.disk_gib
                     && h.image_ref == p.image_ref
+                    && h.nested_kvm == p.nested_kvm
             });
             (
                 is_preserved,
@@ -1810,6 +1814,7 @@ impl VmmBackend for InProcessVmmBackend {
                     && h.memory_mib == p.memory_mib
                     && h.disk_gib == p.disk_gib
                     && h.image_ref == p.image_ref
+                    && h.nested_kvm == p.nested_kvm
             });
             let evictable = if is_preserved {
                 h.ready_count.saturating_sub(1)
@@ -1854,6 +1859,7 @@ impl VmmBackend for InProcessVmmBackend {
         memory_mib: u32,
         disk_gib: u32,
         image_ref: Option<&str>,
+        nested_kvm: bool,
         timeout: std::time::Duration,
     ) -> bool {
         let notified = self.in_flight_warm_done.notified();
@@ -1870,6 +1876,7 @@ impl VmmBackend for InProcessVmmBackend {
                     && slot.memory_mib == memory_mib
                     && slot.disk_gib == disk_gib
                     && slot.image_ref.as_deref() == image_ref
+                    && slot.nested_kvm == nested_kvm
             });
             if already_ready {
                 return true;
@@ -1883,6 +1890,7 @@ impl VmmBackend for InProcessVmmBackend {
                     && slot.memory_mib == memory_mib
                     && slot.disk_gib == disk_gib
                     && slot.image_ref.as_deref() == image_ref
+                    && slot.nested_kvm == nested_kvm
             });
             if !matches_in_flight {
                 return false;

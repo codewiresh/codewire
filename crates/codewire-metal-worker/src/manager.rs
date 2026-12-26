@@ -241,6 +241,7 @@ pub(crate) struct WarmStandbyCreditKey {
     memory_mib: u32,
     disk_gib: u32,
     image_ref: Option<String>,
+    nested_kvm: bool,
 }
 
 /// RAII rollback guard for `MetalVmManager::create_vm` / `provision_vm`.
@@ -955,6 +956,7 @@ impl MetalVmManager {
                     && h.memory_mib == key.memory_mib
                     && h.disk_gib == key.disk_gib
                     && h.image_ref == key.image_ref
+                    && h.nested_kvm == key.nested_kvm
             })
             .map(|h| h.ready_count)
             .fold(0_u32, u32::saturating_add);
@@ -1118,28 +1120,26 @@ impl MetalVmManager {
     }
 
     fn warm_credit_key_for(&self, req: &CreateVmRequest) -> Option<WarmStandbyCreditKey> {
-        (matches!(req.launch_mode, LaunchMode::ColdBoot)
-            && req.confidential.is_none()
-            && !req.nested_kvm)
-            .then(|| {
-                let effective_vcpus = Self::effective_burst_vcpus(
-                    req.resources.vcpus,
-                    req.dedicated_cpu,
-                    self.cpu_burst_max_vcpus,
-                    self.config.total_vcpus,
-                );
-                WarmStandbyCreditKey {
-                    vcpus: effective_vcpus,
-                    memory_mib: req.resources.memory_mib,
-                    disk_gib: req.resources.disk_gib,
-                    image_ref: req
-                        .image_ref
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                }
-            })
+        (matches!(req.launch_mode, LaunchMode::ColdBoot) && req.confidential.is_none()).then(|| {
+            let effective_vcpus = Self::effective_burst_vcpus(
+                req.resources.vcpus,
+                req.dedicated_cpu,
+                self.cpu_burst_max_vcpus,
+                self.config.total_vcpus,
+            );
+            WarmStandbyCreditKey {
+                vcpus: effective_vcpus,
+                memory_mib: req.resources.memory_mib,
+                disk_gib: req.resources.disk_gib,
+                image_ref: req
+                    .image_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                nested_kvm: req.nested_kvm,
+            }
+        })
     }
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
@@ -1189,6 +1189,7 @@ impl MetalVmManager {
                                 memory_mib: k.memory_mib,
                                 disk_gib: k.disk_gib,
                                 image_ref: k.image_ref.clone(),
+                                nested_kvm: k.nested_kvm,
                             });
                     let eviction = self
                         .vmm
@@ -1224,6 +1225,7 @@ impl MetalVmManager {
                             key.memory_mib,
                             key.disk_gib,
                             key.image_ref.as_deref(),
+                            key.nested_kvm,
                             std::time::Duration::from_secs(10),
                         )
                         .await
@@ -4882,17 +4884,21 @@ mod tests {
             volumes: Vec::new(),
         };
 
-        // 1. Default off: warm credit key is present and record.nested_kvm is false.
+        // 1. Default off: warm credit key has nested_kvm = false and record.nested_kvm is false.
         let default_req = base_req("vm-nested-default");
-        assert!(mgr.warm_credit_key_for(&default_req).is_some());
+        let default_credit_key = mgr.warm_credit_key_for(&default_req).unwrap();
+        assert!(!default_credit_key.nested_kvm);
         let default_rec = mgr.create_vm(default_req).await.unwrap();
         assert!(!default_rec.nested_kvm);
 
-        // 2. Opted-in nested KVM: warm credit key is None (never claims default standby),
-        //    record.nested_kvm is true, and persists across stop_vm -> start_vm.
+        // 2. Opted-in nested KVM: warm credit key is keyed separately with
+        //    nested_kvm = true (never matching default standbys), record.nested_kvm
+        //    is true, and persists across stop_vm -> start_vm.
         let mut nested_req = base_req("vm-nested-opt-in");
         nested_req.nested_kvm = true;
-        assert!(mgr.warm_credit_key_for(&nested_req).is_none());
+        let nested_credit_key = mgr.warm_credit_key_for(&nested_req).unwrap();
+        assert!(nested_credit_key.nested_kvm);
+        assert_ne!(nested_credit_key, default_credit_key);
         let nested_rec = mgr.create_vm(nested_req).await.unwrap();
         assert!(nested_rec.nested_kvm);
         mgr.stop_vm("vm-nested-opt-in").await.unwrap();

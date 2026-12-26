@@ -16,6 +16,7 @@ pub(crate) struct WarmQueueEvictionCandidate<K> {
     pub disk_gib: u32,
     pub is_custom_oci: bool,
     pub image_ref: Option<String>,
+    pub nested_kvm: bool,
     pub ready_count: usize,
 }
 
@@ -25,6 +26,7 @@ impl<K> WarmQueueEvictionCandidate<K> {
             && self.memory_mib == preserve.memory_mib
             && self.disk_gib == preserve.disk_gib
             && self.image_ref == preserve.image_ref
+            && self.nested_kvm == preserve.nested_kvm
     }
 }
 
@@ -107,6 +109,7 @@ mod tests {
                 disk_gib: 120,
                 is_custom_oci: false,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 2,
             },
             WarmQueueEvictionCandidate {
@@ -116,6 +119,7 @@ mod tests {
                 disk_gib: 120,
                 is_custom_oci: false,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 2,
             },
             WarmQueueEvictionCandidate {
@@ -125,6 +129,7 @@ mod tests {
                 disk_gib: 120,
                 is_custom_oci: true,
                 image_ref: Some("ubuntu:24.04".into()),
+                nested_kvm: false,
                 ready_count: 1,
             },
         ];
@@ -133,6 +138,7 @@ mod tests {
             memory_mib: 16_384,
             disk_gib: 120,
             image_ref: None,
+            nested_kvm: false,
         };
 
         // Request 800 MiB -> needs 4 slots (4 * 224 = 896 MiB):
@@ -160,6 +166,7 @@ mod tests {
                 disk_gib: 120,
                 is_custom_oci: false,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 1,
             },
             WarmQueueEvictionCandidate {
@@ -169,6 +176,7 @@ mod tests {
                 disk_gib: 120,
                 is_custom_oci: false,
                 image_ref: None,
+                nested_kvm: false,
                 ready_count: 1,
             },
         ];
