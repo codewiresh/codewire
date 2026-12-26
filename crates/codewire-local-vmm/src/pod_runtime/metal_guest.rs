@@ -763,7 +763,6 @@ pub async fn activate_metal_hosted_standby_with_records(
     record_sink: MetalRecordSink,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
     let t_activate = Instant::now();
-    let hosted_settings = build_hosted_settings(cfg, spec)?;
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
@@ -800,7 +799,11 @@ pub async fn activate_metal_hosted_standby_with_records(
             }
         }
     } else {
-        match hosted::hand_over_with_ack(&running, hosted_settings, tokens.clone()).await {
+        let res = match build_hosted_settings(cfg, spec) {
+            Ok(settings) => hosted::hand_over_with_ack(&running, settings, tokens.clone()).await,
+            Err(error) => Err(error),
+        };
+        match res {
             Ok(ack) => ack,
             Err(error) => {
                 log_forwarder.abort();
@@ -1109,7 +1112,7 @@ pub fn seed_empty_state_disk_from_template(
     ensure_private_dir(&vm_dir)?;
     ensure_private_dir(&disks_dir)?;
     let source = File::open(&template_path)?;
-    let (_target, mode) = crate::fs_clone::clone_or_copy(&source, &dst, |_| Ok(()))?;
+    let (_target, mode) = crate::fs_clone::clone_or_copy_unsynced(&source, &dst, |_| Ok(()))?;
     Ok(Some((dst, mode.as_str())))
 }
 
@@ -1387,7 +1390,8 @@ pub fn stage_custom_oci_image_disk(
             continue;
         }
         let src = File::open(&src_path)?;
-        let (_target, _mode) = crate::fs_clone::clone_or_copy(&src, &dst_path, |_| Ok(()))?;
+        let (_target, _mode) =
+            crate::fs_clone::clone_or_copy_unsynced(&src, &dst_path, |_| Ok(()))?;
         fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
         created_paths.push(dst_path);
     }
@@ -1453,7 +1457,7 @@ pub fn stage_golden_snapshot_into_engine_root(
         let state_dst = disks_dir.join("state.raw");
         let state_src = File::open(golden_dir.join("disks").join("state.raw"))?;
         let (_target, _state_mode) =
-            crate::fs_clone::clone_or_copy(&state_src, &state_dst, |_| Ok(()))?;
+            crate::fs_clone::clone_or_copy_unsynced(&state_src, &state_dst, |_| Ok(()))?;
         fs::set_permissions(&state_dst, fs::Permissions::from_mode(0o600))?;
         created.push(state_dst);
 
@@ -1462,7 +1466,7 @@ pub fn stage_golden_snapshot_into_engine_root(
             let docker_dst = disks_dir.join("docker.raw");
             let docker_src = File::open(&docker_src_path)?;
             let (_target, _docker_mode) =
-                crate::fs_clone::clone_or_copy(&docker_src, &docker_dst, |_| Ok(()))?;
+                crate::fs_clone::clone_or_copy_unsynced(&docker_src, &docker_dst, |_| Ok(()))?;
             fs::set_permissions(&docker_dst, fs::Permissions::from_mode(0o600))?;
             created.push(docker_dst);
         }
@@ -1474,7 +1478,8 @@ pub fn stage_golden_snapshot_into_engine_root(
         let dst_path = checkpoint_in_dir.join(name);
         if name == "memory-ranges" {
             let src = File::open(&src_path)?;
-            let (_target, mode) = crate::fs_clone::clone_or_copy(&src, &dst_path, |_| Ok(()))?;
+            let (_target, mode) =
+                crate::fs_clone::clone_or_copy_unsynced(&src, &dst_path, |_| Ok(()))?;
             mem_mode = mode.as_str();
         } else {
             fs::copy(&src_path, &dst_path)?;
@@ -1535,7 +1540,9 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             "golden snapshot storage backend (dm-thin vs file) does not match restore spec",
         ));
     }
-    let _ = build_hosted_settings(cfg, spec)?;
+    if manifest.prebooted_claim_uid.is_none() {
+        let _ = build_hosted_settings(cfg, spec)?;
+    }
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
@@ -1650,15 +1657,18 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         .await?;
     let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
-    let t_restore = Instant::now();
-    let mut running = match runner.start(prepared).await {
-        Ok(running) => running,
+    let (running, restore_elapsed, network_worker_elapsed) = match runner
+        .start_with_overlapped_network_worker(prepared, &cfg.cw_binary, BOOT_TIMEOUT)
+        .await
+    {
+        Ok(res) => res,
         Err(error) => {
             log_forwarder.abort();
             return Err(error.into());
         }
     };
-    let restore_ms = t_restore.elapsed().as_millis();
+    let restore_ms = restore_elapsed.as_millis();
+    let network_worker_ms = network_worker_elapsed.as_millis();
     let (admit_ms, vmm_ms, resume_ms, thaw_ms) = running
         .restore_report()
         .map(|report| {
@@ -1670,17 +1680,6 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             )
         })
         .unwrap_or((0, 0, 0, 0));
-
-    let t_net = Instant::now();
-    if let Err(error) = running
-        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
-        .await
-    {
-        log_forwarder.abort();
-        let _ = running.stop().await;
-        return Err(error.into());
-    }
-    let network_worker_ms = t_net.elapsed().as_millis();
 
     let vm = activate_metal_hosted_standby_with_records(
         MetalHostedStandbyVm {

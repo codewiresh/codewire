@@ -302,6 +302,29 @@ impl PrivateRoot {
         bytes: &[u8],
         final_permissions: u32,
     ) -> Result<(), PathError> {
+        self.atomic_replace_with_sync(relative, bytes, final_permissions, true)
+    }
+
+    /// Atomically replace `relative` with `bytes` and `final_permissions`
+    /// without `fsync`ing the file or parent directory. Used for one-boot
+    /// ephemeral inputs (such as the VM boot seed) that are unlinked after boot
+    /// and never recovered across a host crash.
+    pub fn atomic_replace_ephemeral(
+        &self,
+        relative: &Path,
+        bytes: &[u8],
+        final_permissions: u32,
+    ) -> Result<(), PathError> {
+        self.atomic_replace_with_sync(relative, bytes, final_permissions, false)
+    }
+
+    fn atomic_replace_with_sync(
+        &self,
+        relative: &Path,
+        bytes: &[u8],
+        final_permissions: u32,
+        sync: bool,
+    ) -> Result<(), PathError> {
         validate_single_component(relative)?;
         let file_name = relative
             .to_str()
@@ -332,20 +355,18 @@ impl PrivateRoot {
                 path: self.path.join(&temporary),
                 source,
             })?;
-            file.sync_all().map_err(|source| PathError::Io {
-                path: self.path.join(&temporary),
-                source,
-            })?;
             fchmod(file, Mode::from_raw_mode(final_permissions)).map_err(|source| {
                 PathError::Openat2 {
                     path: temporary.clone(),
                     source,
                 }
             })?;
-            file.sync_all().map_err(|source| PathError::Io {
-                path: self.path.join(&temporary),
-                source,
-            })?;
+            if sync {
+                file.sync_all().map_err(|source| PathError::Io {
+                    path: self.path.join(&temporary),
+                    source,
+                })?;
+            }
             renameat(
                 self.directory.as_fd(),
                 &temporary,
@@ -356,10 +377,12 @@ impl PrivateRoot {
                 path: relative.to_owned(),
                 source,
             })?;
-            self.directory.sync_all().map_err(|source| PathError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            if sync {
+                self.directory.sync_all().map_err(|source| PathError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            }
             Ok::<_, PathError>(())
         })();
         if operation.is_err() {
@@ -1283,5 +1306,45 @@ mod tests {
             false,
             Some(0o400)
         ));
+    }
+
+    #[test]
+    fn atomic_replace_ephemeral_replaces_with_final_mode_and_refuses_symlink_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = PrivateRoot::open(dir.path()).unwrap();
+
+        root.atomic_replace_ephemeral(Path::new("seed.bin"), b"first-seed", 0o400)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("seed.bin")).unwrap(),
+            b"first-seed"
+        );
+        let mode = std::fs::metadata(dir.path().join("seed.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o400);
+
+        root.atomic_replace_ephemeral(Path::new("seed.bin"), b"second-seed", 0o400)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("seed.bin")).unwrap(),
+            b"second-seed"
+        );
+
+        let decoy = dir.path().join("decoy");
+        std::fs::write(&decoy, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&decoy, dir.path().join(".seed.bin.tmp")).unwrap();
+        assert!(
+            root.atomic_replace_ephemeral(Path::new("seed.bin"), b"evil", 0o400)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::read(dir.path().join("seed.bin")).unwrap(),
+            b"second-seed"
+        );
     }
 }

@@ -227,10 +227,6 @@ impl VmPaths {
                 path: self.diagnostics_dir.join(name),
                 source,
             })?;
-            opened.file().sync_all().map_err(|source| StateError::Io {
-                path: self.diagnostics_dir.join(name),
-                source,
-            })?;
         }
         Ok(())
     }
@@ -597,7 +593,7 @@ pub fn publish_seed(path: &Path, seed: &[u8]) -> Result<(), StateError> {
         .map(Path::new)
         .ok_or_else(|| StateError::InvalidStateDisk(path.to_owned()))?;
     PrivateRoot::open(parent)?
-        .atomic_replace(file_name, seed, 0o400)
+        .atomic_replace_ephemeral(file_name, seed, 0o400)
         .map_err(StateError::from)
 }
 

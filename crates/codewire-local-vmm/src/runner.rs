@@ -165,7 +165,7 @@ mod worker_descriptors;
 mod worker_frames;
 #[cfg(target_os = "linux")]
 use cw_runtime_disk::validate_live_cw_runtime_disk;
-use network_worker_spawn::spawn_network_worker_process;
+use network_worker_spawn::{NetworkStackBootSpec, spawn_network_stack_processes};
 mod progress;
 mod readiness_failure;
 pub(crate) use readiness_failure::guest_readiness_failure;
@@ -1781,64 +1781,15 @@ impl RunningVm {
                     == Some(codewire_vmm_guest_probe::hosted_control::HostedEgressMode::Broker),
             };
             match spawn_network_stack_processes(&launch, key, mode).await {
-                Ok(mut worker) => {
-                    if mode == NetworkWorkerMode::Product {
-                        let listeners = std::mem::take(&mut self.host_port_listeners);
-                        let mesh_ports = self
-                            .request
-                            .mesh
-                            .as_ref()
-                            .map(|attachment| attachment.guest_ports.as_slice());
-                        let forwarder = HostPortForwarder::new(
-                            self.hybrid.clone(),
-                            self.token.clone(),
-                            self.wake_hook.clone(),
-                        );
-                        if let Err(error) = start_ingress_forwarder(
-                            &self.process,
-                            &mut worker,
-                            forwarder,
-                            listeners,
-                            mesh_ports,
-                            self.request.vm_id,
-                            self.request.generation,
-                        ) {
-                            let _ = stop_network_worker_process(&mut worker).await;
-                            if let Some(broker) = worker.broker.as_mut() {
-                                let _ = stop_egress_broker_process(broker).await;
-                            }
-                            return Err(error);
-                        }
-                        if launch.mesh.is_some() {
-                            let Some(publisher) = worker.mesh_ingress_publisher.clone() else {
-                                let _ = stop_network_worker_process(&mut worker).await;
-                                if let Some(broker) = worker.broker.as_mut() {
-                                    let _ = stop_egress_broker_process(broker).await;
-                                }
-                                return Err(RunnerError::MeshTransportBootstrap);
-                            };
-                            match spawn_mesh_stack_processes(&launch, publisher).await {
-                                Ok(mesh) => worker.mesh_transport = Some(mesh),
-                                Err(error) => {
-                                    let _ = stop_network_worker_process(&mut worker).await;
-                                    if let Some(broker) = worker.broker.as_mut() {
-                                        let _ = stop_egress_broker_process(broker).await;
-                                    }
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        if let Err(error) = self.pair_front_door(&mut worker) {
-                            let _ = stop_network_worker_process(&mut worker).await;
-                            if let Some(broker) = worker.broker.as_mut() {
-                                let _ = stop_egress_broker_process(broker).await;
-                            }
-                            return Err(error);
-                        }
-                    } else if !self.host_port_listeners.is_empty() {
-                        return Err(RunnerError::InvalidNetworkWorker);
-                    }
-                    self.network_worker = Some(worker);
+                Ok(worker) => {
+                    self.finish_attached_network_worker(
+                        worker,
+                        executable,
+                        deadline,
+                        mesh_credential_roots,
+                        mode,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 Err(RunnerError::NetworkWorkerStartup(
@@ -2169,15 +2120,6 @@ enum NetworkWorkerMode {
     InjectedVerification,
 }
 
-enum WorkerBrokerAttachment {
-    Product {
-        /// The worker's end of every broker IPC session, in session order.
-        endpoints: Vec<StdUnixStream>,
-        key: Zeroizing<[u8; BROKER_IPC_KEY_LEN]>,
-    },
-    InjectedVerification,
-}
-
 struct EgressBrokerProcess {
     child: tokio::process::Child,
     process: LiveProcess,
@@ -2206,7 +2148,6 @@ impl Drop for HostAddressTask {
 struct EgressBrokerLaunch {
     process: EgressBrokerProcess,
     endpoints: Vec<StdUnixStream>,
-    key: Zeroizing<[u8; BROKER_IPC_KEY_LEN]>,
 }
 
 struct MeshTransportProcess {
@@ -3299,50 +3240,15 @@ async fn reap_failed_mesh_process_startup(
     Ok(())
 }
 
-async fn spawn_network_stack_processes(
-    context: &NetworkStackLaunch<'_>,
-    network_key: NetworkKey,
-    mode: NetworkWorkerMode,
-) -> Result<NetworkWorkerProcess, RunnerError> {
-    let launch = match mode {
-        NetworkWorkerMode::Product => Some(spawn_egress_broker_process(context).await?),
-        NetworkWorkerMode::InjectedVerification => None,
-    };
-    let (attachment, mut broker) = match launch {
-        Some(EgressBrokerLaunch {
-            process,
-            endpoints,
-            key,
-        }) => (
-            WorkerBrokerAttachment::Product { endpoints, key },
-            Some(process),
-        ),
-        None => (WorkerBrokerAttachment::InjectedVerification, None),
-    };
-    let worker = spawn_network_worker_process(context, network_key, attachment).await;
-    match worker {
-        Ok(mut worker) => {
-            worker.broker = broker;
-            Ok(worker)
-        }
-        Err(error) => {
-            if let Some(broker) = broker.as_mut() {
-                stop_egress_broker_process(broker).await?;
-            }
-            Err(error)
-        }
-    }
-}
-
-async fn spawn_egress_broker_process(
-    context: &NetworkStackLaunch<'_>,
+async fn spawn_egress_broker_process_with_key(
+    context: &NetworkStackBootSpec<'_>,
+    key: Zeroizing<[u8; BROKER_IPC_KEY_LEN]>,
 ) -> Result<EgressBrokerLaunch, RunnerError> {
     PrivateRoot::open(context.working_directory)?;
     let egress_spawn::InheritedPair {
         parent: mut bootstrap,
         inherited: inherited_bootstrap,
     } = egress_spawn::inherited_pair()?;
-    let key = fresh_egress_broker_key();
     let bytes =
         encode_egress_broker_bootstrap(context.vm_id, context.generation, &key, context.policy)
             .map_err(|_| RunnerError::EgressBrokerBootstrap)?;
@@ -3526,11 +3432,7 @@ async fn spawn_egress_broker_process(
     let mut process = startup.disarm();
     process.serve_control(monitor, host_addresses, control);
     process.front_door_handoff = front_door_handoff;
-    Ok(EgressBrokerLaunch {
-        process,
-        endpoints,
-        key,
-    })
+    Ok(EgressBrokerLaunch { process, endpoints })
 }
 
 async fn transfer_worker_descriptor(

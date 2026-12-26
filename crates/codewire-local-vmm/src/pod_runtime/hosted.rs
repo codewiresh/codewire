@@ -362,7 +362,7 @@ async fn try_send_preboot_settings(
 async fn send_settings_with_retry<F, Fut>(
     mut settings: HostedSettings,
     timeout: Duration,
-    retry_delay: Duration,
+    max_retry_delay: Duration,
     mut send: F,
 ) -> Result<(), PodRuntimeError>
 where
@@ -370,13 +370,17 @@ where
     Fut: std::future::Future<Output = Result<(), crate::runner::HostedSendError>>,
 {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut retry_delay = Duration::from_millis(2).min(max_retry_delay);
     loop {
         match send(HostedMessage::Settings(settings.clone())).await {
             Ok(()) => return Ok(()),
-            Err(crate::runner::HostedSendError::Connect(_))
-                if tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(retry_delay).await;
+            Err(error @ crate::runner::HostedSendError::Connect(_)) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(error.into());
+                }
+                tokio::time::sleep(retry_delay.min(deadline - now)).await;
+                retry_delay = (retry_delay * 2).min(max_retry_delay);
             }
             Err(ref error)
                 if error.is_settings_rejected()
@@ -1152,6 +1156,50 @@ mod tests {
                 Ok(crate::runner::ExitClass::StillRunning)
             })
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_settings_with_retry_uses_fast_initial_backoff_before_cap() {
+        let mut settings = HostedSettings {
+            environment: BTreeMap::new(),
+            binding_tls_roots: BTreeMap::new(),
+            coordinator_extra_roots: BTreeMap::new(),
+            preboot_without_tokens: false,
+        };
+        settings
+            .environment
+            .insert("CODEWIRE_POD_UID".to_owned(), "pod-1".to_owned());
+
+        let mut attempts = 0usize;
+        let started = std::time::Instant::now();
+        send_settings_with_retry(
+            settings,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            |_message| {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt < 4 {
+                        Err(crate::runner::HostedSendError::Connect(
+                            crate::hybrid_vsock::HybridVsockError::InvalidAcknowledgement,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("succeeds on fourth attempt");
+        let elapsed = started.elapsed();
+        assert_eq!(attempts, 4);
+        // 3 retries with 2ms -> 4ms -> 8ms backoff (~14ms total), well under
+        // 3 * 50ms = 150ms fixed retry delay.
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "expected fast initial backoff (<100ms), got {elapsed:?}"
         );
     }
 }

@@ -398,6 +398,15 @@ impl PrivateRoot {
         })
     }
 
+    pub fn atomic_replace_ephemeral(
+        &self,
+        relative: &Path,
+        bytes: &[u8],
+        final_permissions: u32,
+    ) -> Result<(), PathError> {
+        self.atomic_replace(relative, bytes, final_permissions)
+    }
+
     fn cleanup_temporary(
         &self,
         relative: &Path,

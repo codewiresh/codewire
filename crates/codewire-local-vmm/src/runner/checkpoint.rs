@@ -904,7 +904,6 @@ impl CloudHypervisorRunner {
             placeholder
                 .file()
                 .set_len(bytes)
-                .and_then(|()| placeholder.file().sync_all())
                 .and_then(|()| {
                     placeholder
                         .file()
@@ -926,7 +925,6 @@ impl CloudHypervisorRunner {
         written
             .file()
             .write_all_at(&admitted.config_json, 0)
-            .and_then(|()| written.file().sync_all())
             .and_then(|()| {
                 written
                     .file()

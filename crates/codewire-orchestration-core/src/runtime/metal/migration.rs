@@ -532,31 +532,41 @@ impl MetalDriver {
             owner_node_ip,
             geneve_port,
         };
-        let mut synced = 0usize;
-        for ep in &self.config.endpoints {
+        let futures = self.config.endpoints.iter().map(|ep| {
             let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
             let is_required = required_target_node.is_none_or(|target| ep.node_name == target);
-            let res: anyhow::Result<OverlayRouteEntry> = async {
-                self.client
-                    .post(&url)
-                    .bearer_auth(&self.config.auth_token)
-                    .json(&req)
-                    .send()
-                    .await
-                    .with_context(|| format!("POST {url}"))?
-                    .error_for_status()
-                    .with_context(|| format!("POST {url} status"))?
-                    .json()
-                    .await
-                    .with_context(|| format!("decode {url}"))
+            let node_name = ep.node_name.clone();
+            let client = self.client.clone();
+            let auth_token = self.config.auth_token.clone();
+            let req = req.clone();
+            async move {
+                let res: anyhow::Result<OverlayRouteEntry> = async {
+                    client
+                        .post(&url)
+                        .bearer_auth(&auth_token)
+                        .json(&req)
+                        .send()
+                        .await
+                        .with_context(|| format!("POST {url}"))?
+                        .error_for_status()
+                        .with_context(|| format!("POST {url} status"))?
+                        .json()
+                        .await
+                        .with_context(|| format!("decode {url}"))
+                }
+                .await;
+                (node_name, is_required, res)
             }
-            .await;
+        });
+        let results = futures_util::future::join_all(futures).await;
+        let mut synced = 0usize;
+        for (node_name, is_required, res) in results {
             match res {
                 Ok(_) => synced = synced.saturating_add(1),
                 Err(err) if is_required => return Err(err),
                 Err(err) => {
                     tracing::warn!(
-                        node = %ep.node_name,
+                        node = %node_name,
                         vm_id = %cert.vm_id,
                         epoch = cert.epoch,
                         error = %err,
@@ -572,20 +582,25 @@ impl MetalDriver {
         let req = RemoveOverlayRouteRequest {
             certificate: cert.clone(),
         };
-        for ep in &self.config.endpoints {
+        let futures = self.config.endpoints.iter().map(|ep| {
             let url = format!(
                 "{}/v1/overlay/routes/remove",
                 ep.base_url.trim_end_matches('/')
             );
-            // Best-effort worker overlay route removal during VM teardown.
-            let _ = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.config.auth_token)
-                .json(&req)
-                .send()
-                .await;
-        }
+            let client = self.client.clone();
+            let auth_token = self.config.auth_token.clone();
+            let req = req.clone();
+            async move {
+                // Best-effort worker overlay route removal during VM teardown.
+                let _ = client
+                    .post(&url)
+                    .bearer_auth(&auth_token)
+                    .json(&req)
+                    .send()
+                    .await;
+            }
+        });
+        futures_util::future::join_all(futures).await;
     }
 
     async fn commit_target_worker(

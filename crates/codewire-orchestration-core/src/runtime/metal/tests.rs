@@ -2149,3 +2149,119 @@ async fn nested_kvm_claim_forces_cold_boot_past_golden_snapshot_and_sets_flag_on
     let rec_on = mgr.get_vm(&created_on.claim.name).expect("vm record on");
     assert!(rec_on.nested_kvm);
 }
+
+#[tokio::test]
+async fn sync_overlay_route_to_workers_fans_out_concurrently() {
+    use axum::{Json, Router};
+    use codewire_metal_worker::migration::SyncOverlayRouteRequest;
+    use codewire_metal_worker::overlay::OverlayRouteEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let delay = Duration::from_millis(90);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut endpoints = Vec::new();
+    for i in 0..3 {
+        let hits = Arc::clone(&hits);
+        let app = Router::new().fallback(move |Json(req): Json<SyncOverlayRouteRequest>| {
+            let hits = Arc::clone(&hits);
+            async move {
+                tokio::time::sleep(delay).await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                Json(OverlayRouteEntry {
+                    vm_id: req.certificate.vm_id,
+                    organization_id: req.certificate.organization_id,
+                    tenant_vni: req.certificate.tenant_vni,
+                    virtual_ip: req.certificate.virtual_ip,
+                    active_epoch: req.certificate.epoch,
+                    owner_node: req.certificate.owner_node,
+                    owner_node_ip: req.owner_node_ip,
+                    geneve_port: req.geneve_port,
+                    flags: 0,
+                    updated_at: time::OffsetDateTime::now_utc(),
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        endpoints.push(MetalWorkerEndpoint {
+            node_name: format!("metal-fanout-{i}"),
+            base_url,
+        });
+    }
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints,
+        auth_token: "test-fanout-token".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-fanout").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct MetalDriver");
+
+    let record = codewire_metal_worker::types::VmRecord {
+        vm_id: "vm-fanout-1".into(),
+        environment_id: "env-fanout-1".into(),
+        organization_id: "org-fanout".into(),
+        claim_uid: "claim-fanout-1".into(),
+        incarnation_uid: None,
+        operation_generation: 1,
+        node_name: "metal-fanout-0".into(),
+        phase: codewire_metal_worker::types::VmPhase::Running,
+        resources: codewire_metal_worker::types::VmResources {
+            vcpus: 2,
+            memory_mib: 1024,
+            disk_gib: 10,
+        },
+        burst_vcpus: None,
+        uid: 10000,
+        gid: 10000,
+        cgroup_path: "/sys/fs/cgroup/vm-fanout-1".into(),
+        netns_name: "cw-vm-fanout-1".into(),
+        guest_ip: "100.64.1.2".into(),
+        virtual_ip: std::net::Ipv4Addr::new(100, 64, 1, 2),
+        worker_ip: Some(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+        tenant_vni: derive_tenant_vni("org-fanout"),
+        migration_epoch: 1,
+        daemon_addr: "100.64.1.2:7777".into(),
+        ssh_addr: "100.64.1.2:2222".into(),
+        shared_memory_disabled: true,
+        pagemap_verified: true,
+        image_digest: None,
+        image_ref: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        stopped_at: None,
+        inline_bound: false,
+        inline_interception: None,
+        host_public_key_openssh: None,
+        defaults_generation: None,
+        daemon_ready: false,
+        restore_generation: None,
+        confidential: false,
+        nested_kvm: false,
+        desired_resources: None,
+    };
+
+    let started = std::time::Instant::now();
+    driver
+        .register_initial_overlay_route(&record, 0)
+        .await
+        .expect("register initial overlay route");
+    let elapsed = started.elapsed();
+
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    // 3 peers x 90ms serial would be >=270ms; concurrent fan-out completes near 90ms.
+    assert!(
+        elapsed < Duration::from_millis(220),
+        "expected concurrent overlay route fan-out (<220ms), got {elapsed:?}"
+    );
+}

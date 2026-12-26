@@ -66,18 +66,29 @@ pub(crate) fn clone_or_copy(
     destination: &Path,
     reserve: impl FnOnce(u64) -> io::Result<()>,
 ) -> io::Result<(File, CloneMode)> {
-    let (target, mode) = match clone_new(source, destination) {
-        Ok(target) => (target, CloneMode::Reflink),
+    let (target, mode) = clone_or_copy_unsynced(source, destination, reserve)?;
+    target.sync_all()?;
+    Ok((target, mode))
+}
+
+/// Like [`clone_or_copy`], but skips `sync_all()` on `destination`. Used when
+/// staging ephemeral per-VM CoW clones from an immutable, already-synced golden
+/// snapshot or template where crash recovery discards the unfinished VM tree.
+pub(crate) fn clone_or_copy_unsynced(
+    source: &File,
+    destination: &Path,
+    reserve: impl FnOnce(u64) -> io::Result<()>,
+) -> io::Result<(File, CloneMode)> {
+    match clone_new(source, destination) {
+        Ok(target) => Ok((target, CloneMode::Reflink)),
         Err(error) if reflink_unsupported(&error) => {
             reserve(allocated_bytes(source)?)?;
             let target = create_new(destination)?;
             sparse_copy(source, &target)?;
-            (target, CloneMode::Copy)
+            Ok((target, CloneMode::Copy))
         }
-        Err(error) => return Err(error),
-    };
-    target.sync_all()?;
-    Ok((target, mode))
+        Err(error) => Err(error),
+    }
 }
 
 /// Create `destination` (0600) as a clone of `source`: it shares every block

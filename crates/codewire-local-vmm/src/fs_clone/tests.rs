@@ -278,3 +278,23 @@ fn an_existing_destination_is_refused_and_kept() {
     let error = clone_new(&source, &directory.path().join("destination")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
 }
+
+#[test]
+fn clone_or_copy_unsynced_preserves_contents_mode_and_refuses_existing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = sparse_source(&directory.path().join("source"));
+    let destination = directory.path().join("destination");
+    let (copied, _mode) = clone_or_copy_unsynced(&source, &destination, |_| Ok(())).unwrap();
+    assert_eq!(contents(&copied), contents(&source));
+    let mode = std::fs::metadata(&destination)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let err = clone_or_copy_unsynced(&source, &destination, |_| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+}
