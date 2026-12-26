@@ -23,6 +23,7 @@ mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/verify" "$repo/scripts/checks" "$
   "$repo/crates/codewire-desktop/src" "$repo/docs" "$work/bin"
 install -m 755 "$ROOT/scripts/dev/preflight-push.sh" "$repo/scripts/dev/preflight-push.sh"
 printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/repo_checks.py"
+printf 'import sys; sys.exit(0)\n' >"$repo/scripts/ci/verify/database-test-coverage.py"
 # preflight-push.sh sources the workstation lock (#4215); the fixture's lock is
 # its own, never the workstation's.
 install -m 644 "$ROOT/scripts/dev/preflight-lock.sh" "$repo/scripts/dev/preflight-lock.sh"

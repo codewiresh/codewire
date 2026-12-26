@@ -184,6 +184,7 @@ for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh 
   install -m 755 "$ROOT/$path" "$repo/$path"
 done
 install -m 755 "$ROOT/scripts/checks/repo_checks.py" "$repo/scripts/checks/repo_checks.py"
+printf 'import sys; sys.exit(0)\n' >"$repo/scripts/ci/verify/database-test-coverage.py"
 cp -R "$ROOT/scripts/checks/repo_policy" "$repo/scripts/checks/"
 rm -rf "$repo/scripts/checks/repo_policy/__pycache__"
 cat > "$repo/scripts/checks/repo_policy/os-splits.toml" <<'EOF'
