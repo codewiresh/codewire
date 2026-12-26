@@ -340,4 +340,128 @@ grep -qx '::error::Policy drift not checked: base is stranded-leases-4518. After
 select_on $'evil\n::warning::x' && fail 'a base with a newline was checked'
 grep -q '^::error::Policy drift not checked: base is another branch\.' "$work/out" || fail 'an unprintable base was echoed'
 
-printf '[test-policy-drift] builder, verdicts, token, clone and base contracts passed\n'
+# --- merge-onto evaluation: unrelated PR on pre-pin base passes once main is synced ---
+mkdir -p "$work/merge-deploy/scripts"
+cat >"$work/merge-deploy/scripts/render.py" <<'PY'
+import os, subprocess, sys
+assert sys.argv[2:] == ["--source-directory", sys.argv[3], "--deploy-directory", sys.argv[5]]
+source = sys.argv[3]
+status = subprocess.run(
+    ["git", "-C", source, "status", "--porcelain=v1", "--untracked-files=all"],
+    check=True, capture_output=True, text=True,
+).stdout
+assert status == "", f"expected clean checkout, got: {status!r}"
+pin = subprocess.run(
+    ["git", "-C", source, "show", "HEAD:deployments/k8s/orchestration/pod-runtime-image.digest"],
+    check=True, capture_output=True, text=True,
+).stdout.strip()
+expected = os.environ["EXPECTED_POD_RUNTIME_PIN"]
+if sys.argv[1] == "check-source-policy":
+    if pin != expected:
+        print(f"render error: pod-runtime pin {pin} != {expected}", file=sys.stderr)
+        sys.exit(1)
+    print("hosted policy passed for every environment at hosted commit " + "a" * 40)
+elif sys.argv[1] == "check-source-placeholders":
+    print("Dev effective workloads hold no source placeholder at hosted commit " + "a" * 40)
+else:
+    sys.exit(f"unexpected render.py command {sys.argv[1]}")
+PY
+
+old_pin="sha256:$(printf '0%.0s' {1..64})"
+new_pin="sha256:$(printf '1%.0s' {1..64})"
+bad_pin="sha256:$(printf '2%.0s' {1..64})"
+mkdir -p "$work/merge-repo"
+git -C "$work/merge-repo" init --quiet -b main
+git -C "$work/merge-repo" config user.name test
+git -C "$work/merge-repo" config user.email test@invalid
+mkdir -p "$work/merge-repo/deployments/k8s/orchestration" \
+  "$work/merge-repo/crates/codewire-orchestration/tests/fixtures"
+cp -R "$GOLDENS" "$work/merge-repo/crates/codewire-orchestration/tests/fixtures/sandbox"
+printf '%s\n' "$old_pin" >"$work/merge-repo/deployments/k8s/orchestration/pod-runtime-image.digest"
+printf 'base\n' >"$work/merge-repo/unrelated.txt"
+git -C "$work/merge-repo" add -A
+git -C "$work/merge-repo" commit --quiet -m 'base with old pin'
+base_pre_pin="$(git -C "$work/merge-repo" rev-parse HEAD)"
+
+# main advances with the synced pod-runtime pin (recorded as refs/remotes/origin/main).
+printf '%s\n' "$new_pin" >"$work/merge-repo/deployments/k8s/orchestration/pod-runtime-image.digest"
+git -C "$work/merge-repo" add deployments/k8s/orchestration/pod-runtime-image.digest
+git -C "$work/merge-repo" commit --quiet -m 'sync pod-runtime pin on main'
+synced_main="$(git -C "$work/merge-repo" rev-parse HEAD)"
+git -C "$work/merge-repo" update-ref refs/remotes/origin/main "$synced_main"
+
+# Unrelated PR based on pre-pin base_pre_pin does not touch pod-runtime-image.digest.
+git -C "$work/merge-repo" checkout --quiet -b pr-unrelated "$base_pre_pin"
+printf 'unrelated change\n' >"$work/merge-repo/unrelated.txt"
+git -C "$work/merge-repo" add unrelated.txt
+git -C "$work/merge-repo" commit --quiet -m 'unrelated PR change'
+pr_head="$(git -C "$work/merge-repo" rev-parse HEAD)"
+
+# Without --merge-onto, checking the stale PR head alone fails against the new deploy pin.
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 &&
+  fail 'stale PR head unexpectedly passed without --merge-onto'
+grep -q "pod-runtime pin $old_pin != $new_pin" "$work/out" ||
+  fail 'stale PR failure did not report the mismatched pin'
+
+# With --merge-onto refs/remotes/origin/main, the merged tree has main's synced pin and passes.
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" --merge-onto refs/remotes/origin/main \
+  "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 ||
+  { cat "$work/out" >&2; fail 'unrelated PR on pre-pin base failed after main synced'; }
+grep -q 'evaluating candidate .* merged onto refs/remotes/origin/main' "$work/out" ||
+  fail 'merge-onto evaluation line missing'
+grep -q 'passed: deploy guards and all 2 clusters admit this tree' "$work/out" ||
+  fail 'merge-onto pass line missing'
+[[ "$(git -C "$work/merge-repo" rev-parse HEAD)" == "$pr_head" ]] ||
+  fail 'merge-onto mutated SOURCE HEAD'
+[[ "$(git -C "$work/merge-repo" worktree list --porcelain | grep -c '^worktree ')" -eq 1 ]] ||
+  fail 'merge-onto left a temporary worktree behind'
+
+# A PR that actually modifies pod-runtime-image.digest to a drifted value still fails closed.
+git -C "$work/merge-repo" checkout --quiet -b pr-drift "$synced_main"
+printf '%s\n' "$bad_pin" >"$work/merge-repo/deployments/k8s/orchestration/pod-runtime-image.digest"
+git -C "$work/merge-repo" add deployments/k8s/orchestration/pod-runtime-image.digest
+git -C "$work/merge-repo" commit --quiet -m 'introduce pin drift'
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" --merge-onto refs/remotes/origin/main \
+  "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 &&
+  fail 'PR that introduced pin drift passed under --merge-onto'
+grep -q "pod-runtime pin $bad_pin != $new_pin" "$work/out" ||
+  fail 'drifted PR refusal did not report the drifted pin'
+
+# A PR that conflicts with origin/main on pod-runtime-image.digest fails closed.
+git -C "$work/merge-repo" checkout --quiet -b pr-conflict "$base_pre_pin"
+printf '%s\n' "$bad_pin" >"$work/merge-repo/deployments/k8s/orchestration/pod-runtime-image.digest"
+git -C "$work/merge-repo" add deployments/k8s/orchestration/pod-runtime-image.digest
+git -C "$work/merge-repo" commit --quiet -m 'conflicting pin edit'
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" --merge-onto refs/remotes/origin/main \
+  "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 &&
+  fail 'conflicting PR passed under --merge-onto'
+grep -q 'does not merge cleanly onto refs/remotes/origin/main' "$work/out" ||
+  fail 'conflicting PR did not report clean-merge failure'
+
+# A missing merge target ref fails closed instead of falling back to unmerged HEAD.
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" --merge-onto refs/remotes/origin/missing \
+  "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 &&
+  fail 'missing --merge-onto ref passed'
+grep -q 'merge target refs/remotes/origin/missing is not in SOURCE checkout' "$work/out" ||
+  fail 'missing --merge-onto ref not named'
+
+# A PR that replaces the sandbox goldens directory with a symlink still fails closed under --merge-onto.
+git -C "$work/merge-repo" checkout --quiet -b pr-symlink "$synced_main"
+git -C "$work/merge-repo" rm --quiet -r crates/codewire-orchestration/tests/fixtures/sandbox
+mkdir -p "$work/merge-repo/crates/codewire-orchestration/tests/fixtures"
+ln -s "$GOLDENS" "$work/merge-repo/crates/codewire-orchestration/tests/fixtures/sandbox"
+git -C "$work/merge-repo" add crates/codewire-orchestration/tests/fixtures/sandbox
+git -C "$work/merge-repo" commit --quiet -m 'symlink sandbox goldens'
+EXPECTED_POD_RUNTIME_PIN="$new_pin" CODEWIRE_IMAGE_REGISTRY="$REGISTRY" \
+  "$CHECK" --merge-onto refs/remotes/origin/main \
+  "$work/merge-repo" "$work/merge-deploy" "$work/infra" "$work/kyverno" >"$work/out" 2>&1 &&
+  fail 'symlinked sandbox goldens passed under --merge-onto'
+grep -q 'not a directory of the tree under test' "$work/out" ||
+  fail 'symlinked sandbox goldens not named under --merge-onto'
+
+printf '[test-policy-drift] builder, verdicts, token, clone, base and merge-onto contracts passed\n'

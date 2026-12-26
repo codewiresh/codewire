@@ -20,7 +20,7 @@
 # repository's main, and KYVERNO the pinned CLI. CODEWIRE_IMAGE_REGISTRY is the
 # hosted image registry a real render names.
 #
-# Usage: check-policy-drift.sh SOURCE DEPLOY INFRA KYVERNO
+# Usage: check-policy-drift.sh [--merge-onto REF] SOURCE DEPLOY INFRA KYVERNO
 set -euo pipefail
 
 fail() {
@@ -28,28 +28,79 @@ fail() {
   exit 1
 }
 
+merge_onto=''
+if [[ "${1:-}" == '--merge-onto' ]]; then
+  [[ $# -eq 6 ]] || {
+    printf 'usage: check-policy-drift.sh [--merge-onto REF] SOURCE DEPLOY INFRA KYVERNO\n' >&2
+    exit 2
+  }
+  merge_onto="$2"
+  shift 2
+fi
 [[ $# -eq 4 ]] || {
-  printf 'usage: check-policy-drift.sh SOURCE DEPLOY INFRA KYVERNO\n' >&2
+  printf 'usage: check-policy-drift.sh [--merge-onto REF] SOURCE DEPLOY INFRA KYVERNO\n' >&2
   exit 2
 }
+readonly merge_onto
 readonly source_tree="$1" deploy="$2" infra="$3" kyverno="$4"
 readonly registry="${CODEWIRE_IMAGE_REGISTRY:-}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly here
-readonly goldens="$source_tree/crates/codewire-orchestration/tests/fixtures/sandbox"
 
+if [[ -n "$merge_onto" && ! "$merge_onto" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+  fail "invalid --merge-onto ref: $merge_onto"
+fi
 [[ -d "$source_tree/.git" || -f "$source_tree/.git" ]] || fail 'SOURCE must be a git checkout'
 [[ -f "$deploy/scripts/render.py" ]] || fail 'DEPLOY must be a codewire/deploy checkout'
 [[ -x "$kyverno" ]] || fail 'KYVERNO must be the pinned kyverno CLI'
 [[ -n "$registry" ]] || fail 'CODEWIRE_IMAGE_REGISTRY is not set'
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/check-policy-drift.XXXXXX")"
+merged_worktree=''
+cleanup() {
+  if [[ -n "$merged_worktree" ]]; then
+    git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$source_tree" \
+      worktree remove --force "$merged_worktree" >/dev/null 2>&1 || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+eval_tree="$source_tree"
+if [[ -n "$merge_onto" ]]; then
+  head_commit="$(git -c core.hooksPath=/dev/null -C "$source_tree" rev-parse --verify 'HEAD^{commit}')" ||
+    fail 'SOURCE HEAD is not a commit'
+  base_commit="$(git -c core.hooksPath=/dev/null -C "$source_tree" rev-parse --verify "${merge_onto}^{commit}")" ||
+    fail "merge target $merge_onto is not in SOURCE checkout"
+  if ! merge_out="$(git -c core.hooksPath=/dev/null -C "$source_tree" merge-tree --write-tree "$base_commit" "$head_commit")"; then
+    fail "candidate ${head_commit:0:12} does not merge cleanly onto $merge_onto (${base_commit:0:12}); merge main into this branch and push"
+  fi
+  merged_tree_id="$(head -n 1 <<<"$merge_out")"
+  [[ "$merged_tree_id" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected merge-tree output: $merged_tree_id"
+  merged_commit="$(
+    GIT_AUTHOR_NAME='policy-drift' \
+    GIT_AUTHOR_EMAIL='policy-drift@invalid' \
+    GIT_COMMITTER_NAME='policy-drift' \
+    GIT_COMMITTER_EMAIL='policy-drift@invalid' \
+    git -c core.hooksPath=/dev/null -C "$source_tree" commit-tree "$merged_tree_id" \
+      -p "$base_commit" -p "$head_commit" -m 'policy-drift merge evaluation'
+  )"
+  merged_worktree="$work/merged"
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$source_tree" \
+    worktree add --quiet --detach "$merged_worktree" "$merged_commit" ||
+    fail 'cannot materialize merged candidate tree'
+  eval_tree="$merged_worktree"
+  printf '[check-policy-drift] evaluating candidate %s merged onto %s (%s) -> tree %s\n' \
+    "${head_commit:0:12}" "$merge_onto" "${base_commit:0:12}" "${merged_tree_id:0:12}"
+fi
+readonly eval_tree
+readonly goldens="$eval_tree/crates/codewire-orchestration/tests/fixtures/sandbox"
+
 # The goldens are read from a pull request's tree: their directory must be
 # that exact path in it, not a link to somewhere else on the runner. The
 # builder opens each golden without following links.
-[[ "$(realpath -e "$goldens")" == "$(realpath -e "$source_tree")/crates/codewire-orchestration/tests/fixtures/sandbox" ]] ||
+[[ "$(realpath -e "$goldens")" == "$(realpath -e "$eval_tree")/crates/codewire-orchestration/tests/fixtures/sandbox" ]] ||
   fail 'the sandbox goldens directory is not a directory of the tree under test'
-
-work="$(mktemp -d "${TMPDIR:-/tmp}/check-policy-drift.XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
 
 # The Pods land in dev-sandboxes, which both clusters label as a shared
 # sandbox namespace; that label is what selects the policy's rules.
@@ -68,14 +119,14 @@ failed=0
 
 printf '[check-policy-drift] deploy hosted guards (codewire/deploy main)\n'
 if ! python3 -I -B "$deploy/scripts/render.py" check-source-policy \
-  --source-directory "$source_tree" --deploy-directory "$deploy"; then
+  --source-directory "$eval_tree" --deploy-directory "$deploy"; then
   printf '[check-policy-drift] REFUSED by codewire/deploy scripts/hosted_policy: land the deploy pull request that admits this change first, then rerun.\n' >&2
   failed=1
 fi
 
 printf '[check-policy-drift] Dev promotion placeholder check (codewire/deploy main)\n'
 if ! python3 -I -B "$deploy/scripts/render.py" check-source-placeholders \
-  --source-directory "$source_tree" --deploy-directory "$deploy"; then
+  --source-directory "$eval_tree" --deploy-directory "$deploy"; then
   printf '[check-policy-drift] REFUSED by codewire/deploy scripts/render.py: Dev'"'"'s next promotion would refuse this tree. Land the deploy pull request that admits the value first, or keep the value inside the rule deploy allows, then rerun.\n' >&2
   failed=1
 fi

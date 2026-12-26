@@ -426,6 +426,8 @@ def policy_drift_errors(workflow):
         with_ = checkouts.get(ref) or {}
         if with_.get("path") != path or with_.get("persist-credentials") is not False:
             errors.append(f"{POLICY_DRIFT} checks out {ref} at {with_.get('path')!r}, not apart at {path!r}")
+        if path == "candidate" and with_.get("fetch-depth") != 0:
+            errors.append(f"{POLICY_DRIFT} checks out candidate with fetch-depth {with_.get('fetch-depth')!r}, not 0")
     # The integration refuses a token from any base but main, so a stacked pull
     # request fails before anything is selected, naming its base (#4686).
     selection = next((str(step.get("run", "")) for step in steps if step.get("id") == "selection"), "")
@@ -446,6 +448,8 @@ def policy_drift_errors(workflow):
             errors.append(f"{POLICY_DRIFT} does not stop at its first failed command")
         if re.search(r"\|\|\s*(true|:)\s*$", run, re.M):
             errors.append(f"{POLICY_DRIFT} ignores a failed command")
+        if "--merge-onto refs/remotes/origin/main" not in run:
+            errors.append(f"{POLICY_DRIFT} does not evaluate candidate merged onto refs/remotes/origin/main")
     for step in steps:
         run = str(step.get("run", ""))
         # The pull request's tree is data: it appears only as the checker's
@@ -842,6 +846,11 @@ WORKFLOW_MUTATIONS = {
     "the drift check ignores a Kyverno hash mismatch": ("policy-drift.yml", lambda t: t.replace(
         "            sha256sum --check --strict --quiet -\n",
         "            sha256sum --check --strict --quiet - || true\n", 1)),
+    "the drift check drops merge-onto evaluation": ("policy-drift.yml", lambda t: t.replace(
+        "            --merge-onto refs/remotes/origin/main \\\n", "", 1)),
+    "the drift check shallow-clones candidate": ("policy-drift.yml", lambda t: t.replace(
+        "          path: candidate\n          fetch-depth: 0\n",
+        "          path: candidate\n          fetch-depth: 1\n", 1)),
     "Dev selection holds OIDC on the untrusted runner": ("deploy-dev.yaml", lambda t: in_job(
         t, "deploy-selection", f"runs-on: {runners.TRUSTED_LIGHT}", f"runs-on: {runners.UNTRUSTED_LIGHT}")),
     "cancel-closed-pr-ci shares CI's workflow name": (CANCEL_CLOSED_PR, lambda t: t.replace(

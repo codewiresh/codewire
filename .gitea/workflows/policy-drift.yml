@@ -73,7 +73,7 @@ jobs:
         with:
           ref: ${{ steps.selection.outputs.head_sha }}
           path: candidate
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
           submodules: false
           lfs: false
@@ -102,4 +102,5 @@ jobs:
           unset ACTIONS_ID_TOKEN_REQUEST_TOKEN
           "$base/scripts/ci/verify/clone-policy-drift-sources.sh" "$work/token" "$work/sources"
           "$base/scripts/ci/verify/check-policy-drift.sh" \
+            --merge-onto refs/remotes/origin/main \
             "$PWD/candidate" "$work/sources/deploy" "$work/sources/infra" "$kyverno"
