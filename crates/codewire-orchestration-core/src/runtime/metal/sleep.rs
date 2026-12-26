@@ -683,6 +683,7 @@ mod tests {
             created_at: time::OffsetDateTime::now_utc(),
             stopped_at: None,
             inline_bound: false,
+            inline_interception: None,
             host_public_key_openssh: None,
             defaults_generation: None,
             daemon_ready: false,

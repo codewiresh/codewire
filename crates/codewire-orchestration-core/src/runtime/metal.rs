@@ -600,7 +600,14 @@ impl MetalDriver {
             "restoreGeneration": rec.restore_generation,
             "confidential": rec.confidential,
         });
-        if let (Some(interception), Some(obj)) = (inline_interception, spec_json.as_object_mut()) {
+        let effective_inline_interception = inline_interception.or_else(|| {
+            rec.inline_bound
+                .then_some(rec.inline_interception)
+                .flatten()
+        });
+        if let (Some(interception), Some(obj)) =
+            (effective_inline_interception, spec_json.as_object_mut())
+        {
             obj.insert(
                 "inlineInterception".to_owned(),
                 serde_json::Value::Bool(interception),

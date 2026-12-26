@@ -394,3 +394,66 @@ async fn record_verified_claim_refuses_mismatched_claim_uid_and_non_running_phas
 
     handle.abort();
 }
+
+#[test]
+fn live_vm_record_propagates_inline_interception_to_member_facts_across_replicas() {
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let mut rec = codewire_metal_worker::types::VmRecord {
+        vm_id: "sandbox-golden-inline".to_owned(),
+        environment_id: "env-golden".to_owned(),
+        organization_id: "org-golden".to_owned(),
+        claim_uid: "11111111-2222-4333-8444-555555555555".to_owned(),
+        incarnation_uid: None,
+        operation_generation: 1,
+        node_name: "metal-node-1".to_owned(),
+        phase: VmPhase::Running,
+        resources: codewire_metal_worker::types::VmResources {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+        },
+        burst_vcpus: None,
+        uid: 10001,
+        gid: 10001,
+        cgroup_path: "/sys/fs/cgroup/codewire-vm".to_owned(),
+        netns_name: "cw-netns-1".to_owned(),
+        guest_ip: "10.200.0.2".to_owned(),
+        virtual_ip: std::net::Ipv4Addr::new(10, 200, 0, 2),
+        worker_ip: None,
+        tenant_vni: 100,
+        migration_epoch: 1,
+        daemon_addr: "10.200.0.2:7777".to_owned(),
+        ssh_addr: "10.200.0.2:2222".to_owned(),
+        shared_memory_disabled: true,
+        pagemap_verified: true,
+        image_digest: None,
+        image_ref: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        stopped_at: None,
+        inline_bound: true,
+        inline_interception: Some(false),
+        host_public_key_openssh: None,
+        defaults_generation: Some(1),
+        daemon_ready: true,
+        restore_generation: None,
+        confidential: false,
+        desired_resources: None,
+    };
+
+    // Another orchestration replica reading live `GET /v1/vms/{vm_id}` (no
+    // local `record_verified_claim` cache entry) must see `inlineInterception = false`
+    // so `EgressService::Admit` skips CA minting and does not trigger `TrustChanged`.
+    let facts = MetalDriver::record_to_member_facts_with_inline(&placement, &rec, None);
+    assert!(
+        crate::egress::admission::is_inline_non_intercepting(Some(&facts)),
+        "inline_bound=true + inline_interception=Some(false) must mark MemberFacts non-intercepting"
+    );
+
+    // Fail-closed: if `inline_bound` is false, any `inline_interception` value is ignored.
+    rec.inline_bound = false;
+    let non_inline_facts = MetalDriver::record_to_member_facts_with_inline(&placement, &rec, None);
+    assert!(
+        !crate::egress::admission::is_inline_non_intercepting(Some(&non_inline_facts)),
+        "inline_bound=false must fail closed and ignore inline_interception"
+    );
+}

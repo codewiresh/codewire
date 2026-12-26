@@ -1344,7 +1344,10 @@ async fn run_hosted_daemon() -> anyhow::Result<()> {
         .try_init();
     match codewire_daemon::HostedDaemonMode::from_env()? {
         codewire_daemon::HostedDaemonMode::EnvironmentToken(config) => {
-            serve_hosted_daemon(*config, false, false, None, None, None, None, None, None).await
+            serve_hosted_daemon(
+                *config, false, false, None, None, None, None, None, None, None,
+            )
+            .await
         }
         codewire_daemon::HostedDaemonMode::Binding(config) => run_bound_hosted_daemon(config).await,
     }
@@ -1373,6 +1376,7 @@ async fn serve_hosted_daemon(
     defaults: Option<HostedDefaultsOutcome>,
     platform: Option<codewire_daemon::platform_refusal::PlatformRefusal>,
     prewarmed_browser: Option<codewire_daemon::PrewarmedBrowser>,
+    on_listening: Option<Box<dyn FnOnce() + Send>>,
 ) -> anyhow::Result<()> {
     config
         .prepare_native_launch_directory()
@@ -1434,6 +1438,9 @@ async fn serve_hosted_daemon(
         .local_addr()
         .context("read hosted daemon listener address")?;
     tracing::info!(daemon_listen_addr = %local_addr, bound, "hosted environment daemon listening");
+    if let Some(on_listening) = on_listening {
+        on_listening();
+    }
     // An environment-token Pod also writes the marker once it listens, so one
     // readiness probe shape serves both modes. It is advisory there.
     #[cfg(unix)]

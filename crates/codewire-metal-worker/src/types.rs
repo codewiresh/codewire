@@ -297,6 +297,12 @@ pub struct VmRecord {
     /// (#8109).
     #[serde(default)]
     pub inline_bound: bool,
+    /// Interception decision from the worker-verified control-plane
+    /// `SignedInlineBinding` when `inline_bound == true` (#8109). Carried on
+    /// `VmRecord` so any orchestration replica handling `EgressService::Admit`
+    /// before TX3 commits sees the exact non-intercepting inline decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_interception: Option<bool>,
     /// Guest daemon's Ed25519 SSH host public key returned in `TokensAck`
     /// during inline vsock workspace binding (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]

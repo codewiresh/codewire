@@ -920,6 +920,7 @@ async fn spawn_inline_cap_mock_worker(
                         created_at: time::OffsetDateTime::UNIX_EPOCH,
                         stopped_at: None,
                         inline_bound: had_inline,
+                        inline_interception: None,
                         host_public_key_openssh: None,
                         defaults_generation: None,
                         daemon_ready: had_inline,

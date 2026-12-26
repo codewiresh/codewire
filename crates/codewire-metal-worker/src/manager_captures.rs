@@ -834,6 +834,10 @@ impl MetalVmManager {
             let _ = fs::write(vm_state_dir.join("claim.uid"), record.claim_uid.as_bytes());
         }
         record.inline_bound = tokens_ack.inline_bound;
+        record.inline_interception = tokens_ack
+            .inline_bound
+            .then(|| launch_spec.inline_binding.as_ref().map(|b| b.interception))
+            .flatten();
         record.host_public_key_openssh = tokens_ack.host_public_key_openssh;
         if tokens_ack.inline_bound {
             record.defaults_generation = tokens_ack.defaults_generation;

@@ -135,7 +135,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
     #[cfg(target_os = "linux")]
     let (egress_activation_tx, egress_activation_rx) =
-        tokio::sync::watch::channel(None::<hosted_egress::InlineEgressActivation>);
+        tokio::sync::watch::channel(hosted_egress::EgressActivation::Pending);
     #[cfg(target_os = "linux")]
     let egress_self_check_passed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Start the egress check / stream alongside workspace binding so the 2 s
@@ -202,22 +202,29 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         false,
     );
     #[cfg(target_os = "linux")]
-    let (inline_result, check) = bind_with_check_and_pause(
-        || {
-            hosted_binding::bind_until_accepted_with_inline(
-                &client,
-                &config,
-                inline_binding_pubkey.as_deref(),
-                preboot_standby,
-                || prepare_bind_host_key(&paths, &client),
-            )
-        },
-        check,
-        WARM_IDLE_PAUSE_GRACE,
-        WARM_RESUME_BIND_GRACE,
-        pause_unbound,
-    )
-    .await?;
+    let (inline_result, check) = {
+        let fallback_tx = egress_activation_tx.clone();
+        bind_with_check_and_pause(
+            || {
+                let fallback_tx = fallback_tx.clone();
+                hosted_binding::bind_until_accepted_with_inline(
+                    &client,
+                    &config,
+                    inline_binding_pubkey.as_deref(),
+                    preboot_standby,
+                    || prepare_bind_host_key(&paths, &client),
+                    move || {
+                        let _ = fallback_tx.send(hosted_egress::EgressActivation::Fallback);
+                    },
+                )
+            },
+            check,
+            WARM_IDLE_PAUSE_GRACE,
+            WARM_RESUME_BIND_GRACE,
+            pause_unbound,
+        )
+        .await?
+    };
     #[cfg(not(target_os = "linux"))]
     let (bound, check, inline_bound) = {
         let (bound, check) = bind_with_check_and_pause(
@@ -251,10 +258,14 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     let (recorded_host_key, inline_ack_host_key) = if inline_bound {
         let adopted_key = adopt_inline_bind_host_key(&paths, &bound, bind_host_key);
         if let Ok(pod_uid_uuid) = uuid::Uuid::parse_str(config.pod_uid()) {
-            let _ = egress_activation_tx.send(Some(hosted_egress::InlineEgressActivation {
-                pod_uid: pod_uid_uuid,
-                skip_handshake_gate: !bound.binding.interception(),
-            }));
+            let _ = egress_activation_tx.send(hosted_egress::EgressActivation::Inline(
+                hosted_egress::InlineEgressActivation {
+                    pod_uid: pod_uid_uuid,
+                    skip_handshake_gate: !bound.binding.interception(),
+                },
+            ));
+        } else {
+            let _ = egress_activation_tx.send(hosted_egress::EgressActivation::Fallback);
         }
         // On pre-booted standbys, guest PID 1 returns `host_public_key_openssh`
         // in `TokensAck` so orchestration records it in TX1; on cold/golden
@@ -266,6 +277,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         };
         (recorded, adopted_key)
     } else {
+        let _ = egress_activation_tx.send(hosted_egress::EgressActivation::Fallback);
         (keep_bind_host_key(&paths, &bound, bind_host_key), None)
     };
     if config.measured().is_some() {
@@ -288,6 +300,8 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     // comes after this write. No defaults, as from an older server, reports
     // nothing, and setup writes them itself.
     let defaults = apply_defaults(&daemon_config, &bound).await;
+    #[allow(unused_mut)]
+    let mut pending_inline_ack: Option<Box<dyn FnOnce() + Send>> = None;
     #[cfg(target_os = "linux")]
     if inline_bound {
         let self_check_ok = egress_self_check_passed.load(std::sync::atomic::Ordering::Acquire);
@@ -296,18 +310,40 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             .and_then(codewire_daemon::workspace_defaults::DefaultsOutcome::healthy_generation);
         // Intercepted sandboxes must never claim daemon readiness in TokensAck
         // before `check.finish()` receives and installs the per-Pod interception
-        // CA from `cw-egress` (`EgressService::Admit`).
+        // CA from `cw-egress` (`EgressService::Admit`). Non-intercepted
+        // sandboxes defer writing `daemon_ready = true` until `check.finish()`,
+        // trust installation, and TCP listener bind have actually succeeded.
         let daemon_ready = self_check_ok && !bound.binding.interception();
-        write_inline_bind_ack(
-            &paths,
-            &bound.binding.environment_id().to_string(),
-            &pod_uid,
-            bound.binding.operation_generation(),
-            inline_ack_host_key.as_deref(),
-            self_check_ok,
-            defaults_generation,
-            daemon_ready,
-        );
+        if daemon_ready {
+            let ack_paths = paths.clone();
+            let ack_env_id = bound.binding.environment_id().to_string();
+            let ack_pod_uid = pod_uid.clone();
+            let ack_generation = bound.binding.operation_generation();
+            let ack_host_key = inline_ack_host_key.clone();
+            pending_inline_ack = Some(Box::new(move || {
+                write_inline_bind_ack(
+                    &ack_paths,
+                    &ack_env_id,
+                    &ack_pod_uid,
+                    ack_generation,
+                    ack_host_key.as_deref(),
+                    self_check_ok,
+                    defaults_generation,
+                    true,
+                );
+            }));
+        } else {
+            write_inline_bind_ack(
+                &paths,
+                &bound.binding.environment_id().to_string(),
+                &pod_uid,
+                bound.binding.operation_generation(),
+                inline_ack_host_key.as_deref(),
+                self_check_ok,
+                defaults_generation,
+                false,
+            );
+        }
     }
     // Nothing serves until the egress self-check has passed (cw-security,
     // #4000, #5602): `serve_after` never creates or polls the serving future
@@ -346,6 +382,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             #[cfg(target_os = "linux")]
             recorded_host_key,
             inline_bound,
+            pending_inline_ack,
             paths,
             bound,
             daemon_config,
@@ -813,6 +850,9 @@ struct BoundServe {
     /// Whether this daemon bound via a signed inline vsock binding rather than
     /// `BindWorkspace` RPC.
     inline_bound: bool,
+    /// Deferred `inline-bind-ack.json` writer (`daemon_ready = true`), invoked
+    /// only once `serve_hosted_daemon` has bound its TCP listener.
+    pending_inline_ack: Option<Box<dyn FnOnce() + Send>>,
     paths: codewire_daemon::hosted_state::HostedStatePaths,
     bound: hosted_binding::BoundWorkspace,
     daemon_config: codewire_daemon::Config,
@@ -851,6 +891,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         recorded_host_key,
         inline_bound,
+        pending_inline_ack,
         paths,
         bound,
         daemon_config,
@@ -1042,6 +1083,7 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
         #[cfg(not(target_os = "linux"))]
         None,
         prewarmed_browser,
+        pending_inline_ack,
     )
     .await
 }

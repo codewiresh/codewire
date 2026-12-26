@@ -1644,6 +1644,7 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
                 capture_client_for_cb.set_bind_host_key(key.public_key_line());
                 Some(key)
             },
+            || {},
         ),
     )
     .await;
@@ -1683,12 +1684,19 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
         let client_for_cb = Arc::clone(&client);
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            bind_until_accepted_with_inline(&client, &cfg, Some(&pubkey_hex), true, move || {
-                calls_ref.fetch_add(1, Ordering::SeqCst);
-                let key = PendingHostKey::generate();
-                client_for_cb.set_bind_host_key(key.public_key_line());
-                Some(key)
-            }),
+            bind_until_accepted_with_inline(
+                &client,
+                &cfg,
+                Some(&pubkey_hex),
+                true,
+                move || {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    let key = PendingHostKey::generate();
+                    client_for_cb.set_bind_host_key(key.public_key_line());
+                    Some(key)
+                },
+                || {},
+            ),
         )
         .await
         .expect("restored tenant should bind inline once tokens arrive");

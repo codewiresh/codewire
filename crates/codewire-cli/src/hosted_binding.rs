@@ -1162,6 +1162,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
     allow_pod_uid_adoption: bool,
     mut prepare_host_key: impl FnMut()
         -> Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    mut on_inline_fallback: impl FnMut(),
 ) -> InlineBindResult {
     let timing = client.timing;
     let mut backoff = timing.initial_backoff;
@@ -1204,8 +1205,10 @@ pub(crate) async fn bind_until_accepted_with_inline(
                     };
                 }
                 Ok(None) => {
-                    // No inline binding file present; proceed with standard RPC.
+                    // No inline binding file present; release the preboot
+                    // egress task before dialing BindWorkspace RPC.
                     inline_checked_failed = true;
+                    on_inline_fallback();
                 }
                 Err(reason) => {
                     tracing::warn!(
@@ -1213,6 +1216,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
                         "inline workspace binding verification failed; falling back to BindWorkspace RPC"
                     );
                     inline_checked_failed = true;
+                    on_inline_fallback();
                 }
             }
         }

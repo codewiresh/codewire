@@ -195,10 +195,14 @@ impl MetalDriver {
     }
 
     fn update_verified_claim_from_live(&self, record: &VmRecord) -> Option<bool> {
+        let record_inline = record
+            .inline_bound
+            .then_some(record.inline_interception)
+            .flatten();
         self.verified_claims
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(record.clone(), None, Instant::now())
+            .insert(record.clone(), record_inline, Instant::now())
     }
 
     fn lookup_verified_claim(&self, vm_id: &str) -> Option<(VmRecord, Option<bool>)> {

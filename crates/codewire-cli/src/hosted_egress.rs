@@ -430,6 +430,20 @@ impl EgressHandle {
     }
 }
 
+/// Signal sent by `hosted_daemon` / `hosted_binding` to a pre-booted warm
+/// standby's egress task once the binding path is decided (#8109).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EgressActivation {
+    /// Waiting for `hosted_binding` to decide between inline vsock binding and
+    /// standard `BindWorkspace` RPC fallback.
+    Pending,
+    /// Verified signed inline binding succeeded with the adopted Pod UID.
+    Inline(InlineEgressActivation),
+    /// No valid inline binding was applied; proceed with `BindWorkspace`
+    /// fallback using the standby Pod UID so `Admit` runs concurrently.
+    Fallback,
+}
+
 /// Signal sent by `hosted_daemon` to a pre-booted warm standby's egress task
 /// when a verified signed inline workspace binding arrives on claim (#8109).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +457,27 @@ pub(crate) struct InlineEgressActivation {
     pub skip_handshake_gate: bool,
 }
 
+/// Waits until `hosted_binding` / `hosted_daemon` resolves the activation mode
+/// (`Inline` or `Fallback`), or the sender is dropped. Never races a fixed
+/// wall-clock timeout against post-restore keygen / inline verification I/O.
+async fn wait_for_egress_activation(
+    activation_rx: &mut tokio::sync::watch::Receiver<EgressActivation>,
+) -> Option<InlineEgressActivation> {
+    loop {
+        match *activation_rx.borrow() {
+            EgressActivation::Pending => {}
+            EgressActivation::Inline(act) => return Some(act),
+            EgressActivation::Fallback => return None,
+        }
+        if activation_rx.changed().await.is_err() {
+            return match *activation_rx.borrow() {
+                EgressActivation::Inline(act) => Some(act),
+                EgressActivation::Pending | EgressActivation::Fallback => None,
+            };
+        }
+    }
+}
+
 /// Attach the TUN, start the egress loop, and return once the first
 /// self-check has passed, with that session's egress trust and a handle to
 /// restart the loop after a hibernate restore (#4001, #6647).
@@ -451,7 +486,7 @@ pub(crate) async fn start(
     settings: EgressSettings,
     refusal: codewire_daemon::platform_refusal::PlatformRefusal,
 ) -> anyhow::Result<(EgressTrust, EgressHandle)> {
-    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (_tx, rx) = tokio::sync::watch::channel(EgressActivation::Pending);
     let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     start_with_inline_activation(settings, refusal, false, rx, passed).await
 }
@@ -470,7 +505,7 @@ pub(crate) async fn start_with_inline_activation(
     settings: EgressSettings,
     refusal: codewire_daemon::platform_refusal::PlatformRefusal,
     preboot_standby: bool,
-    mut activation_rx: tokio::sync::watch::Receiver<Option<InlineEgressActivation>>,
+    mut activation_rx: tokio::sync::watch::Receiver<EgressActivation>,
     self_check_passed: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<(EgressTrust, EgressHandle)> {
     let tun = codewire_vmm_guest_probe::tun::open(HOSTED_TUN_NAME)
@@ -522,32 +557,10 @@ pub(crate) async fn start_with_inline_activation(
             }
         }
 
-        // Wait for either an inline-binding activation signal or the projected
-        // egress token file to appear.
-        let activation = loop {
-            if let Some(act) = *activation_rx.borrow() {
-                break Some(act);
-            }
-            if tokio::fs::try_exists(token_path).await.ok() != Some(false) {
-                // Token appeared: give hosted_daemon a brief chance to deliver
-                // InlineEgressActivation if it bound inline, otherwise proceed
-                // with fallback.
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(5),
-                    activation_rx.wait_for(Option::is_some),
-                )
-                .await;
-                break *activation_rx.borrow();
-            }
-            tokio::select! {
-                changed = activation_rx.changed() => {
-                    if changed.is_err() {
-                        break None;
-                    }
-                }
-                _ = tokio::time::sleep(PREBOOT_EGRESS_TOKEN_POLL) => {}
-            }
-        };
+        // Wait until `hosted_binding` / `hosted_daemon` resolves whether this
+        // claim bound inline (carrying the adopted tenant Pod UID) or fell back
+        // to `BindWorkspace` RPC.
+        let activation = wait_for_egress_activation(&mut activation_rx).await;
 
         let effective_pod_uid = activation
             .map(|act| act.pod_uid)
@@ -1287,5 +1300,36 @@ mod tests {
             "expected prompt wakeup on token publish, elapsed={:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_egress_activation_waits_past_golden_restore_delay_for_inline_pod_uid() {
+        // Simulates a golden-snapshot restore where post-restore keygen + inline
+        // verification takes longer than the former 5ms timeout: egress must
+        // receive the adopted tenant Pod UID instead of falling back to the
+        // stale standby Pod UID.
+        let (tx, mut rx) = tokio::sync::watch::channel(EgressActivation::Pending);
+        let adopted_uid = Uuid::new_v4();
+        let expected = InlineEgressActivation {
+            pod_uid: adopted_uid,
+            skip_handshake_gate: true,
+        };
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx.send(EgressActivation::Inline(expected));
+        });
+        let resolved = wait_for_egress_activation(&mut rx).await;
+        sender.await.expect("sender task");
+        assert_eq!(resolved, Some(expected));
+
+        // Explicit Fallback releases egress immediately with None.
+        let (fb_tx, mut fb_rx) = tokio::sync::watch::channel(EgressActivation::Pending);
+        let _ = fb_tx.send(EgressActivation::Fallback);
+        assert_eq!(wait_for_egress_activation(&mut fb_rx).await, None);
+
+        // Dropped sender returns None instead of hanging.
+        let (drop_tx, mut drop_rx) = tokio::sync::watch::channel(EgressActivation::Pending);
+        drop(drop_tx);
+        assert_eq!(wait_for_egress_activation(&mut drop_rx).await, None);
     }
 }

@@ -1548,6 +1548,7 @@ impl MetalVmManager {
             created_at: OffsetDateTime::now_utc(),
             stopped_at: None,
             inline_bound: false,
+            inline_interception: None,
             host_public_key_openssh: None,
             defaults_generation: None,
             daemon_ready: false,
@@ -3592,6 +3593,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.inline_bound);
+        assert_eq!(rec.inline_interception, Some(valid_inline.interception));
         assert_eq!(
             rec.host_public_key_openssh.as_deref(),
             Some(host_key.as_str())
@@ -3632,6 +3634,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!rec_fallback.inline_bound);
+        assert_eq!(rec_fallback.inline_interception, None);
         assert!(rec_fallback.host_public_key_openssh.is_none());
         assert_eq!(rec_fallback.defaults_generation, None);
         assert!(!rec_fallback.daemon_ready);
