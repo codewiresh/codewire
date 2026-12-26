@@ -216,6 +216,9 @@ struct Recorded {
     pinned: Arc<Mutex<Vec<Option<std::net::SocketAddr>>>>,
     /// The credential every lease names, when a test changes it.
     credential: Arc<Mutex<Option<&'static str>>>,
+    /// Latched when `wait_for_active_operations` drains the epoch, modeling
+    /// `PlatformBrokerLeaseProvider`'s `ssh.drain()` cancellation (#8777).
+    drained: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One planned lease.
@@ -283,6 +286,7 @@ impl Recorded {
                 claude_login_environment: self.claude_login_environment,
                 login_leases: Arc::clone(&self.login_leases),
                 credential: Arc::clone(&self.credential),
+                drained: Arc::clone(&self.drained),
             },
             Upstream {
                 outbound: Arc::clone(&self.outbound),
@@ -311,6 +315,10 @@ impl Recorded {
     fn outbound(&self) -> Vec<Outbound> {
         self.outbound.lock().unwrap().clone()
     }
+
+    fn drained(&self) -> bool {
+        self.drained.load(Ordering::Acquire)
+    }
 }
 
 struct Authority {
@@ -326,6 +334,7 @@ struct Authority {
     claude_login_environment: Option<Uuid>,
     login_leases: Arc<AtomicUsize>,
     credential: Arc<Mutex<Option<&'static str>>>,
+    drained: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -512,7 +521,23 @@ impl BrokerLeaseProvider for Authority {
         panic!("non-refreshing identity attempted refresh")
     }
 
+    async fn ssh_operation(
+        &self,
+        _request: v1::CredentialSshRequest,
+        _cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<v1::credential_ssh_response::Result, BrokerLeaseError> {
+        if self.drained.load(Ordering::Acquire) {
+            return Err(BrokerLeaseError::Unavailable);
+        }
+        Ok(v1::credential_ssh_response::Result::Identity(
+            v1::CredentialSshIdentity {
+                public_key_blob: b"ssh-ed25519-test".to_vec(),
+            },
+        ))
+    }
+
     async fn wait_for_active_operations(&self) -> Result<(), BrokerRefreshError> {
+        self.drained.store(true, Ordering::Release);
         Ok(())
     }
 }

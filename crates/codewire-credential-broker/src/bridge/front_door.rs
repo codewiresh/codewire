@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use super::{
     AdmittedCredentialBridge, BrokerBridgeError, BrokerRequestExecutor,
-    CredentialBridgeResponseSink, CredentialBridgeTransport, run_managed_bridge,
+    CredentialBridgeResponseSink, CredentialBridgeTransport, run_admitted_bridge,
+    run_managed_bridge,
 };
 use crate::runtime::FrontDoorSession;
 use crate::{
@@ -179,7 +180,7 @@ where
     let broker = Arc::new(broker);
     let ended = CancellationToken::new();
     let loopback = async {
-        let result = run_managed_bridge(Arc::clone(&broker), loopback.bridge, None).await;
+        let result = run_admitted_bridge(Arc::clone(&broker), loopback.bridge, None).await;
         ended.cancel();
         result
     };
@@ -196,12 +197,13 @@ where
                 break;
             };
             let stop = ended.child_token();
-            let result = run_admitted_front_door_bridge(
-                Arc::clone(&broker),
-                session.stoppable(stop.clone()),
-                idle,
-            )
-            .await;
+            // Do not drain the shared epoch when an individual joined
+            // front-door session ends (e.g. on its idle timeout): draining
+            // closes oauth_refresh_operations and cancels the shared SSH epoch
+            // handle while loopback is still serving (#8777).
+            let executor = Arc::new(FrontDoorExecutor::new(Arc::clone(&broker)));
+            let result =
+                run_admitted_bridge(executor, session.stoppable(stop.clone()).bridge, idle).await;
             // A runner reports every end as an error; only an end the
             // loopback session did not cause is worth a line.
             if let Err(error) = result
@@ -214,6 +216,10 @@ where
         joins.close();
     };
     let (result, ()) = tokio::join!(loopback, front_doors);
+    broker
+        .wait_for_active_operations()
+        .await
+        .map_err(|_| BrokerBridgeError::Unavailable)?;
     result
 }
 

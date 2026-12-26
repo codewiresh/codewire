@@ -15,8 +15,8 @@ struct Joined {
     environment_id: Uuid,
     joins: mpsc::Sender<AdmittedCredentialBridge<FrontDoorTransport>>,
     runner: tokio::task::JoinHandle<Result<(), BrokerBridgeError>>,
-    _loopback_input: mpsc::Sender<v1::CredentialBridgeGuestMessage>,
-    _loopback_output: mpsc::Receiver<Payload>,
+    loopback_input: mpsc::Sender<v1::CredentialBridgeGuestMessage>,
+    loopback_output: mpsc::Receiver<Payload>,
 }
 
 impl Joined {
@@ -34,8 +34,8 @@ impl Joined {
             environment_id,
             joins,
             runner,
-            _loopback_input: loopback_input,
-            _loopback_output: loopback_output,
+            loopback_input,
+            loopback_output,
         }
     }
 
@@ -226,5 +226,87 @@ async fn a_request_refused_on_loopback_is_refused_alike_on_a_front_door() {
     assert!(
         recorded.outbound().is_empty(),
         "nothing reached the provider"
+    );
+}
+
+fn ssh_identities_request() -> v1::CredentialSshRequest {
+    let deadline_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 25_000;
+    v1::CredentialSshRequest {
+        request_id: Uuid::new_v4().to_string(),
+        deadline_unix_ms,
+        operation: Some(v1::credential_ssh_request::Operation::Identities(
+            v1::CredentialSshIdentitiesRequest {},
+        )),
+    }
+}
+
+async fn loopback_ssh_identities(joined: &mut Joined) -> v1::credential_ssh_response::Result {
+    let request = ssh_identities_request();
+    let request_id = request.request_id.clone();
+    joined
+        .loopback_input
+        .send(v1::CredentialBridgeGuestMessage {
+            payload: Some(v1::credential_bridge_guest_message::Payload::Ssh(request)),
+        })
+        .await
+        .unwrap();
+    loop {
+        if let Payload::Ssh(response) = joined.loopback_output.recv().await.unwrap() {
+            assert_eq!(response.request_id, request_id);
+            return response.result.expect("SSH response result");
+        }
+    }
+}
+
+/// A joined front-door session ending (e.g. after its idle bound) must not
+/// drain the shared epoch's operations or cancel its SSH handle while the
+/// loopback session is still alive (#8777). The epoch drains once loopback
+/// ends.
+#[tokio::test(start_paused = true)]
+async fn an_idle_joined_front_door_does_not_drain_loopback_ssh_operations() {
+    let recorded = recorded();
+    let mut joined = Joined::start(&recorded).await;
+    let (guest, task) = joined.join().await;
+    assert_eq!(served(&guest).await, StatusCode::OK);
+    assert!(
+        matches!(
+            loopback_ssh_identities(&mut joined).await,
+            v1::credential_ssh_response::Result::Identity(_)
+        ),
+        "SSH identities succeed before the joined front door idles out"
+    );
+
+    tokio::time::sleep(IDLE + Duration::from_secs(2)).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("idle front door ended")
+            .unwrap(),
+        Ok(())
+    );
+    assert!(!joined.runner.is_finished(), "loopback keeps serving");
+    assert!(
+        !recorded.drained(),
+        "an idle joined front door must not drain the shared epoch"
+    );
+    assert!(
+        matches!(
+            loopback_ssh_identities(&mut joined).await,
+            v1::credential_ssh_response::Result::Identity(_)
+        ),
+        "SSH identities still succeed on loopback after the joined front door idles out"
+    );
+
+    drop(joined.loopback_input);
+    let _ = tokio::time::timeout(Duration::from_secs(5), joined.runner)
+        .await
+        .expect("loopback runner ended after loopback closed");
+    assert!(
+        recorded.drained(),
+        "ending loopback still drains the shared epoch"
     );
 }
