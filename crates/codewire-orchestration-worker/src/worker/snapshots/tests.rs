@@ -4265,6 +4265,8 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
         pool: &PgPool,
         env_id: &str,
         interception: Option<bool>,
+        managed_credential_clients: &str,
+        projection_selection_sha256: Option<&str>,
         bound_secrets: serde_json::Value,
     ) {
         let pod_uid = uuid::Uuid::new_v4().to_string();
@@ -4274,15 +4276,17 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
         sqlx::query(
             "INSERT INTO sandbox_workspace_bindings
                (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
-                workspace_pvc_uid, operation_generation, managed_credential_clients,
-                credential_scope, interception, bound_secrets)
-             VALUES ($1, $2, 'metal-v2', 'pod-live', $3, $4, $5, 1, '', 'pod', $6, $7)",
+                workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                managed_credential_clients, credential_scope, interception, bound_secrets)
+             VALUES ($1, $2, 'metal-v2', 'pod-live', $3, $4, $5, 1, $6, $7, 'pod', $8, $9)",
         )
         .bind(&pod_uid)
         .bind(env_id)
         .bind(&claim_uid)
         .bind(&sandbox_uid)
         .bind(&pvc_uid)
+        .bind(projection_selection_sha256)
+        .bind(managed_credential_clients)
         .bind(interception)
         .bind(bound_secrets)
         .execute(pool)
@@ -4301,14 +4305,41 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
     }
 
     let pool = connect_test_db().await;
+    let empty_clients = codewire_access::ManagedCredentialClients::default().encode();
+    assert_eq!(empty_clients, "v1:none");
 
-    // 1. Plain metal-v2 sandbox with interception=false and explicit bound_secrets='[]'
-    //    (zero credentials/secrets) IS eligible for live memory+disk checkpoint capture.
+    // 1. Plain metal-v2 sandbox with interception=false, canonical `v1:none`
+    //    managed_credential_clients (exact Dev production encoding from
+    //    `pod_scope_capture` / `metal_inline`), and explicit bound_secrets='[]'
+    //    IS eligible for live memory+disk checkpoint capture.
+    let plain_metal_v1_none =
+        seed_source(&pool, "running", "started", "standard", "metal-v2", None).await;
+    attach_binding_with_secrets(
+        &pool,
+        &plain_metal_v1_none.env_id,
+        Some(false),
+        &empty_clients,
+        None,
+        serde_json::json!([]),
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        source_live_interception(&mut tx, &plain_metal_v1_none.env_id)
+            .await
+            .unwrap(),
+        "plain metal-v2 sandbox with canonical v1:none managed_credential_clients must be eligible for live checkpoint"
+    );
+    tx.rollback().await.unwrap();
+
+    // 1b. Legacy empty-string managed_credential_clients remains eligible too.
     let plain_metal = seed_source(&pool, "running", "started", "standard", "metal-v2", None).await;
     attach_binding_with_secrets(
         &pool,
         &plain_metal.env_id,
         Some(false),
+        "",
+        None,
         serde_json::json!([]),
     )
     .await;
@@ -4317,7 +4348,7 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
         source_live_interception(&mut tx, &plain_metal.env_id)
             .await
             .unwrap(),
-        "plain metal-v2 sandbox with zero credentials/secrets must be eligible for live checkpoint"
+        "plain metal-v2 sandbox with empty managed_credential_clients must be eligible for live checkpoint"
     );
     tx.rollback().await.unwrap();
 
@@ -4327,6 +4358,8 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
         &pool,
         &secret_metal.env_id,
         Some(false),
+        &empty_clients,
+        None,
         serde_json::json!(["secret-1"]),
     )
     .await;
@@ -4339,9 +4372,81 @@ async fn db_metal_v2_plain_sandbox_eligible_for_live_checkpoint_and_fails_closed
     );
     tx.rollback().await.unwrap();
 
-    // 3. Non-intercepted K8s `standard` sandbox still fails closed even with empty secrets.
+    // 2b. Non-intercepted metal-v2 sandbox with any managed credential client
+    //     or projection digest MUST fail closed.
+    let dummy_sha = "a".repeat(64);
+    for (label, clients, proj) in [
+        ("managed_client", "v1:anthropic", None),
+        (
+            "intercepted_client_pair",
+            "v1:none;intercepted=v1:anthropic",
+            None,
+        ),
+        (
+            "projection_digest",
+            empty_clients.as_str(),
+            Some(dummy_sha.as_str()),
+        ),
+    ] {
+        let env = seed_source(&pool, "running", "started", "standard", "metal-v2", None).await;
+        attach_binding_with_secrets(
+            &pool,
+            &env.env_id,
+            Some(false),
+            clients,
+            proj,
+            serde_json::json!([]),
+        )
+        .await;
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            !source_live_interception(&mut tx, &env.env_id)
+                .await
+                .unwrap(),
+            "non-intercepted metal-v2 sandbox with {label} must fail closed"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // 2c. Confidential metal-v2 sandbox MUST fail closed even with v1:none and empty secrets.
+    let conf_metal = seed_source(
+        &pool,
+        "running",
+        "started",
+        "confidential",
+        "metal-v2",
+        None,
+    )
+    .await;
+    attach_binding_with_secrets(
+        &pool,
+        &conf_metal.env_id,
+        Some(false),
+        &empty_clients,
+        None,
+        serde_json::json!([]),
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        !source_live_interception(&mut tx, &conf_metal.env_id)
+            .await
+            .unwrap(),
+        "confidential metal-v2 sandbox must fail closed"
+    );
+    tx.rollback().await.unwrap();
+
+    // 3. Non-intercepted K8s `standard` sandbox still fails closed even with v1:none and empty secrets.
     let k8s_std = seed_source(&pool, "running", "started", "standard", "standard", None).await;
-    attach_binding_with_secrets(&pool, &k8s_std.env_id, Some(false), serde_json::json!([])).await;
+    attach_binding_with_secrets(
+        &pool,
+        &k8s_std.env_id,
+        Some(false),
+        &empty_clients,
+        None,
+        serde_json::json!([]),
+    )
+    .await;
     let mut tx = pool.begin().await.unwrap();
     assert!(
         !source_live_interception(&mut tx, &k8s_std.env_id)

@@ -200,24 +200,28 @@ async fn lock_capturing_for_update(
 /// checkpoint without leaking unintercepted credentials (#4002):
 /// - `interception = true` on any runtime (credentials stay behind the TLS
 ///   front door), or
-/// - a plain `metal-v2` sandbox with `interception = false`, no credential
-///   projection, no managed credential clients, `bound_secrets = []`, and no
-///   access bindings (zero credentials or secrets ever entered the guest).
+/// - a plain non-confidential `metal-v2` sandbox with `interception = false`,
+///   no credential projection, no managed credential clients (`""` or canonical
+///   `ManagedCredentialClients::default().encode()` = `"v1:none"`),
+///   `bound_secrets = []`, and no access bindings (zero credentials or secrets
+///   ever entered the guest).
 ///
-/// Fails closed (`false`) if unbound, released, undecided, or carrying any
-/// non-intercepted credential or secret material.
+/// Fails closed (`false`) if unbound, released, undecided, confidential, or
+/// carrying any non-intercepted credential or secret material.
 pub(super) async fn source_live_interception(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     environment_id: &str,
 ) -> anyhow::Result<bool> {
+    let empty_clients = codewire_access::ManagedCredentialClients::default().encode();
     let eligible: Option<bool> = sqlx::query_scalar(
         "SELECT (
                     w.interception IS TRUE
                     OR (
                         e.runtime_profile = 'metal-v2'
+                        AND e.isolation_tier = 'standard'
                         AND w.interception IS FALSE
                         AND w.projection_selection_sha256 IS NULL
-                        AND COALESCE(btrim(w.managed_credential_clients), '') = ''
+                        AND COALESCE(btrim(w.managed_credential_clients), '') IN ('', $2)
                         AND w.bound_secrets = '[]'::jsonb
                         AND NOT EXISTS (
                             SELECT 1
@@ -237,6 +241,7 @@ pub(super) async fn source_live_interception(
             AND b.bound_at IS NOT NULL",
     )
     .bind(environment_id)
+    .bind(empty_clients)
     .fetch_optional(&mut **tx)
     .await?;
     Ok(eligible.unwrap_or(false))
