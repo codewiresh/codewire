@@ -176,8 +176,14 @@ async fn events(db: &TestDatabase) -> Result<i64> {
     )
 }
 
+/// Fixed hour-aligned UTC timestamp (2026-06-15T12:00:00Z) so tests never
+/// cross a live wall-clock hour boundary when folding per hour.
+fn fixed_hour_anchor() -> OffsetDateTime {
+    codewire_orchestration_core::time_util::from_unix_timestamp_parts(1_781_524_800, 0).unwrap()
+}
+
 fn reported(credential: &str, provider: &str, host: &str, count: u64) -> ReportedUse {
-    let now = time::OffsetDateTime::now_utc();
+    let now = fixed_hour_anchor();
     let ms =
         u64::try_from(codewire_orchestration_core::time_util::unix_timestamp_millis(now)).unwrap();
     let wire = CredentialUse {
@@ -494,7 +500,7 @@ database_case!(
     db,
     {
         let (env_id, admin_id, member_id, key_id) = seed_coordinator_access_env(db).await?;
-        let t0 = time::OffsetDateTime::now_utc();
+        let t0 = fixed_hour_anchor();
         let term_key = Uuid::new_v4().to_string();
         let ssh_key = Uuid::new_v4().to_string();
         let api_session_key = Uuid::new_v4().to_string();
@@ -587,7 +593,7 @@ database_case!(
     db,
     {
         let (env_id, _, member_id, _) = seed_coordinator_access_env(db).await?;
-        let t0 = time::OffsetDateTime::now_utc();
+        let t0 = fixed_hour_anchor();
         for offset in 0..3 {
             let exec = ReportedAccessOpened {
                 environment_id: env_id.clone(),
@@ -623,7 +629,7 @@ database_case!(
             .bind(&foreign_user)
             .execute(&db.pool)
             .await?;
-        let now = time::OffsetDateTime::now_utc();
+        let now = fixed_hour_anchor();
         let cases = [
             // Unknown environment
             ReportedAccessOpened {
