@@ -71,6 +71,13 @@ impl OciPullVmConfig {
         }
     }
 
+    /// Override the boot kernel path (for example, to boot a pre-extracted
+    /// uncompressed x86_64 PVH `vmlinux` instead of decompressing `bzImage`).
+    pub fn with_kernel(mut self, kernel: PathBuf) -> Self {
+        self.kernel = kernel;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), CloudHypervisorConfigError> {
         if self.vsock_cid < 3 || self.vsock_cid == u32::MAX {
             return Err(CloudHypervisorConfigError::InvalidVsockCid);
@@ -274,5 +281,15 @@ mod tests {
             aliased.command(),
             Err(CloudHypervisorConfigError::AliasedDiskPaths)
         ));
+    }
+
+    #[test]
+    fn oci_pull_vm_with_kernel_overrides_kernel_path() {
+        let pvh = PathBuf::from("/var/lib/cw-metal-worker/pvh-kernel/vmlinux");
+        let command = config().with_kernel(pvh.clone()).command().unwrap();
+        assert_eq!(
+            values(command.arguments(), "--kernel"),
+            vec![pvh.to_str().unwrap()]
+        );
     }
 }

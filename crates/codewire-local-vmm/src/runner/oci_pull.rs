@@ -14,11 +14,12 @@
 //! `image.raw` to `0400`, write host-owned `record.json`, and atomically
 //! promote the custom image disk directory.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use codewire_egress_policy::CompiledPolicy;
@@ -58,11 +59,19 @@ const OCI_PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60 + 45);
 const CONTROL_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Clean VMM exit window after `RootLayersReady`.
 const EXIT_AFTER_READY_TIMEOUT: Duration = Duration::from_secs(20);
-const RETRY_DELAY: Duration = Duration::from_millis(50);
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_millis(50);
 const PULL_DAEMON_PORT: u32 = 7_777;
 const WORK_PARENT: &str = "oci-pulls";
+const PULL_TEMPLATE_PARENT: &str = "oci-pull-templates";
 const RECORD_NAME: &str = "record.json";
 const DISK_NAME: &str = "image.raw";
+
+static PULL_TEMPLATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn next_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_RETRY_DELAY)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OciPullError {
@@ -173,8 +182,19 @@ impl CloudHypervisorRunner {
             .ok_or(RunnerError::InvalidNetworkWorker)?;
         let work = PullWorkDir::create(&self.state_root, pull_vm_id)?;
 
-        prepare_sparse_ext4(&work.image_disk, CUSTOM_IMAGE_DISK_BYTES, "CWIMAGE")?;
-        prepare_sparse_ext4(&work.scratch_disk, SCRATCH_DISK_BYTES, "CWSCRATCH")?;
+        let template_dir = self.state_root.path().join(PULL_TEMPLATE_PARENT);
+        seed_or_format_sparse_ext4(
+            &template_dir,
+            &work.image_disk,
+            CUSTOM_IMAGE_DISK_BYTES,
+            "CWIMAGE",
+        )?;
+        seed_or_format_sparse_ext4(
+            &template_dir,
+            &work.scratch_disk,
+            SCRATCH_DISK_BYTES,
+            "CWSCRATCH",
+        )?;
 
         let catalog_sha = codewire_vmm_guest_probe::Sha256Value::parse_hex(&cw_runtime.generation)
             .map_err(|_| RunnerError::InvalidNetworkWorker)?;
@@ -189,7 +209,7 @@ impl CloudHypervisorRunner {
 
         let vcpus = request.vcpus.clamp(1, 4);
         let memory_mib = request.memory_mib.clamp(512, 2_048);
-        let command = OciPullVmConfig::new(
+        let mut pull_config = OciPullVmConfig::new(
             &self.artifacts,
             work.seed.clone(),
             cw_runtime.path.clone(),
@@ -200,8 +220,12 @@ impl CloudHypervisorRunner {
             pull_cid(pull_vm_id),
             vcpus,
             memory_mib,
-        )
-        .command()?;
+        );
+        #[cfg(target_arch = "x86_64")]
+        if let Some(pvh_kernel) = self.resolve_direct_boot_pvh_kernel() {
+            pull_config = pull_config.with_kernel(pvh_kernel);
+        }
+        let command = pull_config.command()?;
         let mut child = spawn_cloud_hypervisor(
             &command,
             &work.path,
@@ -259,6 +283,7 @@ async fn run_pull_session(
     tokio::pin!(stop);
     let deadline = tokio::time::Instant::now() + OCI_PULL_TIMEOUT;
 
+    let mut vsock_delay = INITIAL_RETRY_DELAY;
     while !work.vsock_socket.exists() {
         if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
             return Err(OciPullError::Incomplete);
@@ -268,8 +293,9 @@ async fn run_pull_session(
         }
         tokio::select! {
             () = &mut stop => return Err(OciPullError::Cancelled),
-            () = tokio::time::sleep(RETRY_DELAY) => {}
+            () = tokio::time::sleep(vsock_delay) => {}
         }
+        vsock_delay = next_retry_delay(vsock_delay);
     }
     set_socket_private(&work.vsock_socket)?;
 
@@ -337,6 +363,7 @@ async fn run_pull_session(
 
     let progress_hybrid =
         HybridVsockTarget::new(work.vsock_socket.clone(), GUEST_PROGRESS_VSOCK_PORT)?;
+    let mut progress_delay = INITIAL_RETRY_DELAY;
     loop {
         let attempt = tokio::select! {
             () = &mut stop => return Err(OciPullError::Cancelled),
@@ -363,8 +390,9 @@ async fn run_pull_session(
                 }
                 tokio::select! {
                     () = &mut stop => return Err(OciPullError::Cancelled),
-                    () = tokio::time::sleep(RETRY_DELAY) => {}
+                    () = tokio::time::sleep(progress_delay) => {}
                 }
+                progress_delay = next_retry_delay(progress_delay);
             }
         }
     }
@@ -385,6 +413,7 @@ async fn deliver_oci_pull_message(
     stop: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> Result<(), OciPullError> {
     let deadline = tokio::time::Instant::now() + CONTROL_HANDOVER_TIMEOUT;
+    let mut delay = INITIAL_RETRY_DELAY;
     loop {
         let send = send_hosted_to(vsock_socket, auth_token, pull_vm_id, 1, message);
         let result = tokio::select! {
@@ -401,12 +430,64 @@ async fn deliver_oci_pull_message(
                 }
                 tokio::select! {
                     () = stop.as_mut() => return Err(OciPullError::Cancelled),
-                    () = tokio::time::sleep(RETRY_DELAY) => {}
+                    () = tokio::time::sleep(delay) => {}
                 }
+                delay = next_retry_delay(delay);
             }
             Err(error) => return Err(OciPullError::HostedSend(error)),
         }
     }
+}
+
+/// Clone a pre-formatted sparse ext4 template for `label` and `bytes` (O(1)
+/// `FICLONE` reflink on XFS/btrfs or sparse copy on ext4) to avoid running
+/// `mkfs.ext4` twice on every cold OCI pull. Falls back cleanly to direct
+/// formatting if template creation fails.
+fn seed_or_format_sparse_ext4(
+    template_dir: &Path,
+    dst: &Path,
+    bytes: u64,
+    label: &str,
+) -> Result<(), OciPullError> {
+    if let Ok(template_path) = ensure_pull_ext4_template(template_dir, bytes, label)
+        && let Ok(source) = File::open(&template_path)
+        && crate::fs_clone::clone_or_copy(&source, dst, |_| Ok(())).is_ok()
+    {
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+        return Ok(());
+    }
+    let _ = fs::remove_file(dst);
+    prepare_sparse_ext4(dst, bytes, label)
+}
+
+fn ensure_pull_ext4_template(
+    template_dir: &Path,
+    bytes: u64,
+    label: &str,
+) -> Result<PathBuf, OciPullError> {
+    let _guard = PULL_TEMPLATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::create_dir_all(template_dir)?;
+    fs::set_permissions(template_dir, fs::Permissions::from_mode(0o700))?;
+    let template_path = template_dir.join(format!("{label}-{bytes}.raw"));
+    if let Ok(meta) = fs::symlink_metadata(&template_path)
+        && meta.file_type().is_file()
+        && meta.len() == bytes
+    {
+        return Ok(template_path);
+    }
+    let tmp = template_dir.join(format!(".tmp-{label}-{bytes}-{}", Uuid::new_v4()));
+    if let Err(err) = prepare_sparse_ext4(&tmp, bytes, label) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400))?;
+    if let Err(err) = fs::rename(&tmp, &template_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(template_path)
 }
 
 fn prepare_sparse_ext4(path: &Path, bytes: u64, label: &str) -> Result<(), OciPullError> {

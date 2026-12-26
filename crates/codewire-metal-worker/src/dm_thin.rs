@@ -526,6 +526,96 @@ impl DmThinPool {
         })
     }
 
+    /// Provision an ephemeral writable thin LV for capturing a zero-tenant
+    /// golden snapshot (cloning from `cw-tpl-<disk_gib>g` if available).
+    pub fn ensure_golden_capture_volume(
+        &self,
+        seq: u64,
+        disk_gib: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<DmThinVolume, WorkerError> {
+        validate_thin_lv_size_gib(disk_gib)?;
+        let lv_name = golden_capture_lv_name(seq)?;
+        let _ = self.remove_lv(&lv_name);
+        let tpl_lv = template_lv_name(disk_gib)?;
+        let cloned_from_template = if self.lv_exists(&tpl_lv)? {
+            self.clone_thin_snapshot(&tpl_lv, &lv_name, false)?;
+            true
+        } else {
+            self.create_thin_lv(&lv_name, disk_gib)?;
+            false
+        };
+        let device_path = self.lv_device_path(&lv_name)?;
+        if let Err(err) = self.apply_device_ownership(&device_path, uid, gid) {
+            let _ = self.remove_lv(&lv_name);
+            return Err(err);
+        }
+        Ok(DmThinVolume {
+            lv_name,
+            device_path,
+            size_gib: disk_gib,
+            cloned_from_template,
+            reused_existing: false,
+        })
+    }
+
+    /// Promote a captured golden LV to a read-only content-addressed thin
+    /// snapshot (`cw-gld-<key16>`) and remove the temporary capture LV.
+    pub fn publish_golden_volume(
+        &self,
+        capture_lv: &str,
+        key: &str,
+    ) -> Result<PathBuf, WorkerError> {
+        let golden_lv = golden_lv_name(key)?;
+        let device_path = if self.lv_exists(&golden_lv)? {
+            self.lv_device_path(&golden_lv)?
+        } else {
+            self.clone_thin_snapshot(capture_lv, &golden_lv, true)?
+        };
+        let _ = self.remove_lv(capture_lv);
+        Ok(device_path)
+    }
+
+    /// Whether the read-only golden thin LV for `key` exists.
+    pub fn golden_volume_exists(&self, key: &str) -> Result<bool, WorkerError> {
+        let golden_lv = golden_lv_name(key)?;
+        self.lv_exists(&golden_lv)
+    }
+
+    /// Provision a new VM's writable block volume as an O(1) CoW thin clone of
+    /// the read-only golden snapshot LV for `key`.
+    pub fn clone_from_golden_volume(
+        &self,
+        key: &str,
+        target_vm_id: &str,
+        disk_gib: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<DmThinVolume, WorkerError> {
+        validate_thin_lv_size_gib(disk_gib)?;
+        let golden_lv = golden_lv_name(key)?;
+        let target_lv = vm_lv_name(target_vm_id)?;
+        let device_path = self.clone_thin_snapshot(&golden_lv, &target_lv, false)?;
+        if let Err(err) = self.apply_device_ownership(&device_path, uid, gid) {
+            let _ = self.remove_lv(&target_lv);
+            return Err(err);
+        }
+        Ok(DmThinVolume {
+            lv_name: target_lv,
+            device_path,
+            size_gib: disk_gib,
+            cloned_from_template: true,
+            reused_existing: false,
+        })
+    }
+
+    /// Remove a golden snapshot's read-only thin LV (idempotent if absent).
+    pub fn remove_golden_volume(&self, key: &str) -> Result<(), WorkerError> {
+        let golden_lv = golden_lv_name(key)?;
+        self.remove_lv(&golden_lv)
+    }
+
     /// Grow a VM's thin logical volume to `new_gib` GiB (strictly grow-only).
     pub fn resize_vm_volume(
         &self,
@@ -702,6 +792,28 @@ pub fn template_lv_name(disk_gib: u32) -> Result<String, WorkerError> {
     validate_thin_lv_size_gib(disk_gib)?;
     let name = format!("cw-tpl-{disk_gib}g");
     validate_lvm_name(&name, "template logical volume")?;
+    Ok(name)
+}
+
+/// Derive the deterministic read-only LVM thin LV name for a content-addressed
+/// golden snapshot key (64-hex SHA-256). Uses a 24-hex-char prefix (96 bits).
+pub fn golden_lv_name(key: &str) -> Result<String, WorkerError> {
+    if key.len() < 24 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WorkerError::InvalidRequest(format!(
+            "invalid golden snapshot key {key:?}: expected >=24 hex characters"
+        )));
+    }
+    let prefix = key[..24].to_ascii_lowercase();
+    let name = format!("cw-gld-{prefix}");
+    validate_lvm_name(&name, "golden logical volume")?;
+    Ok(name)
+}
+
+/// Derive the temporary writable LVM thin LV name for an in-flight golden
+/// snapshot capture sequence number.
+pub fn golden_capture_lv_name(seq: u64) -> Result<String, WorkerError> {
+    let name = format!("cw-gldcap-{seq}");
+    validate_lvm_name(&name, "golden capture logical volume")?;
     Ok(name)
 }
 

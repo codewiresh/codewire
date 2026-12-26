@@ -42,6 +42,12 @@ use tokio::sync::Notify;
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
+use crate::hosted_guest_golden::{
+    BoundedLruKeys, CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV,
+    CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV, DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+    DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+    MAX_OCI_IMAGE_CACHE_MAX_ENTRIES, parse_auto_golden_snapshot_enabled, parse_bounded_cache_max,
+};
 use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
     spawn_unprivileged_supervisor as spawn_supervisor_pair, stop_supervisor_child_with_timeout,
@@ -731,16 +737,18 @@ struct OciImageCacheState {
     staging_root: PathBuf,
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    lru: Mutex<BoundedLruKeys>,
     next_seq: AtomicU64,
 }
 
 impl OciImageCacheState {
-    fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32) -> Self {
+    fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32, max_entries: usize) -> Self {
         Self {
             cache_root,
             staging_root,
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
+            lru: Mutex::new(BoundedLruKeys::new(max_entries)),
             next_seq: AtomicU64::new(0),
         }
     }
@@ -773,11 +781,36 @@ impl OciImageCacheState {
         if parsed_rec != parsed_req {
             return None;
         }
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .touch(key);
         Some(CachedOciImage {
             cache_dir: dir,
             image_ref: record.image_reference,
             build_id: record.build_id,
         })
+    }
+
+    fn record_and_evict(&self, key: &str) -> Vec<String> {
+        let protected: HashSet<String> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let evicted = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.touch(key);
+            lru.evict_excess(&protected)
+        };
+        for evicted_key in &evicted {
+            let dir = self.dir_for_key(evicted_key);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        evicted
     }
 }
 
@@ -893,12 +926,17 @@ struct GoldenSnapshotState {
     next_seq: AtomicU64,
     queue: Mutex<VecDeque<GoldenCaptureJob>>,
     in_flight: Mutex<HashSet<String>>,
-    active_keys: Mutex<BTreeSet<String>>,
+    lru: Mutex<BoundedLruKeys>,
     capture_notify: Notify,
 }
 
 impl GoldenSnapshotState {
-    fn new(golden_root: PathBuf, staging_root: PathBuf, uid_base: u32) -> Self {
+    fn new(
+        golden_root: PathBuf,
+        staging_root: PathBuf,
+        uid_base: u32,
+        max_dynamic_entries: usize,
+    ) -> Self {
         Self {
             golden_root,
             staging_root,
@@ -906,7 +944,7 @@ impl GoldenSnapshotState {
             next_seq: AtomicU64::new(0),
             queue: Mutex::new(VecDeque::new()),
             in_flight: Mutex::new(HashSet::new()),
-            active_keys: Mutex::new(BTreeSet::new()),
+            lru: Mutex::new(BoundedLruKeys::new(max_dynamic_entries)),
             capture_notify: Notify::new(),
         }
     }
@@ -919,6 +957,25 @@ impl GoldenSnapshotState {
         self.snapshot_dir(key).join(GOLDEN_MANIFEST_FILE).is_file()
     }
 
+    fn touch(&self, key: &str) {
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .touch(key);
+    }
+
+    fn evict_and_keep_set(&self) -> (Vec<String>, BTreeSet<String>) {
+        // Lock ordering invariant: `in_flight` before `lru`.
+        let in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = lru.evict_excess(&in_flight);
+        let keep = lru.keep_set(&in_flight);
+        (evicted, keep)
+    }
+
     /// Enqueue a background golden capture for `(shape, key)` if not already
     /// cached on disk or in flight. Returns `true` if newly enqueued.
     fn enqueue_capture(
@@ -927,10 +984,24 @@ impl GoldenSnapshotState {
         key: String,
         custom: Option<CachedOciImage>,
     ) -> bool {
-        self.active_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone());
+        self.enqueue_capture_with_pin(shape, key, custom, false)
+    }
+
+    fn enqueue_capture_with_pin(
+        &self,
+        shape: WarmPoolShape,
+        key: String,
+        custom: Option<CachedOciImage>,
+        pinned: bool,
+    ) -> bool {
+        {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            if pinned {
+                lru.pin(key.clone());
+            } else {
+                lru.touch(&key);
+            }
+        }
         if self.has_ready(&key) {
             return false;
         }
@@ -1239,20 +1310,38 @@ impl HostedGuestVmmBackend {
             }
             _ => None,
         };
-        let golden_snapshots = std::env::var(CW_METAL_AUTO_GOLDEN_SNAPSHOT_ENV)
-            .ok()
-            .is_some_and(|raw| parse_bool_flag(&raw))
-            .then(|| {
-                GoldenSnapshotState::new(
-                    state_root.join("golden"),
-                    state_root.join("golden-staging"),
-                    base_uid.saturating_add(GOLDEN_UID_OFFSET),
-                )
-            });
+        let golden_max_entries = parse_bounded_cache_max(
+            std::env::var(CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV)
+                .ok()
+                .as_deref(),
+            DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+            MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+        );
+        let golden_snapshots = parse_auto_golden_snapshot_enabled(
+            std::env::var(CW_METAL_AUTO_GOLDEN_SNAPSHOT_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .then(|| {
+            GoldenSnapshotState::new(
+                state_root.join("golden"),
+                state_root.join("golden-staging"),
+                base_uid.saturating_add(GOLDEN_UID_OFFSET),
+                golden_max_entries,
+            )
+        });
+        let oci_cache_max_entries = parse_bounded_cache_max(
+            std::env::var(CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV)
+                .ok()
+                .as_deref(),
+            DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
+            MAX_OCI_IMAGE_CACHE_MAX_ENTRIES,
+        );
         let oci_image_cache = OciImageCacheState::new(
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),
             base_uid.saturating_add(OCI_PULL_UID_OFFSET),
+            oci_cache_max_entries,
         );
         Ok(Some(Self {
             state_root,
@@ -1402,7 +1491,7 @@ impl HostedGuestVmmBackend {
                         target.shape.disk_gib,
                         None,
                     ) {
-                        golden.enqueue_capture(target.shape, key, None);
+                        golden.enqueue_capture_with_pin(target.shape, key, None, true);
                     }
                 }
             }
@@ -1492,11 +1581,18 @@ impl HostedGuestVmmBackend {
                     .await
                 {
                     Ok(()) => {
-                        let keep = golden
-                            .active_keys
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone();
+                        let (evicted, keep) = golden.evict_and_keep_set();
+                        if let Some(pool) = &self.dm_thin {
+                            for evicted_key in &evicted {
+                                if let Err(err) = pool.remove_golden_volume(evicted_key) {
+                                    tracing::warn!(
+                                        key = %&evicted_key[..12.min(evicted_key.len())],
+                                        error = %err,
+                                        "remove evicted golden dm-thin LV failed"
+                                    );
+                                }
+                            }
+                        }
                         match prune_stale_golden_snapshots(&golden.golden_root, &keep) {
                             Ok(pruned) if pruned > 0 => {
                                 tracing::info!(pruned, "pruned stale golden snapshot entries");
@@ -1508,6 +1604,11 @@ impl HostedGuestVmmBackend {
                         }
                     }
                     Err(err) => {
+                        golden
+                            .lru
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&key);
                         tracing::warn!(
                             error = %err,
                             ?shape,
@@ -1573,15 +1674,33 @@ impl HostedGuestVmmBackend {
         )?;
 
         let engine_root = self.state_root.join("r").join(format!("g{seq}"));
-        self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
+        let dm_thin_capture = if let Some(pool) = &self.dm_thin {
+            self.prepare_engine_root_dir(&engine_root, uid, gid)?;
+            let unified_disk_gib = crate::dm_thin::unified_vm_disk_gib(shape.disk_gib);
+            let vol = pool.ensure_golden_capture_volume(seq, unified_disk_gib, uid, gid)?;
+            Some(vol)
+        } else {
+            self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
+            None
+        };
+        let capture_lv_name = dm_thin_capture.as_ref().map(|v| v.lv_name.clone());
         let custom_image = match custom {
             Some(cached) => {
-                let staged_dir = stage_cached_oci_image_into_engine_root(
+                let staged_dir = match stage_cached_oci_image_into_engine_root(
                     &cached.cache_dir,
                     &engine_root,
                     uid,
                     gid,
-                )?;
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                            let _ = pool.remove_lv(lv);
+                        }
+                        let _ = fs::remove_dir_all(&engine_root);
+                        return Err(err);
+                    }
+                };
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
@@ -1621,7 +1740,7 @@ impl HostedGuestVmmBackend {
                 disk_gib: shape.disk_gib,
                 custom_image,
                 standby_claim_uid: Some(uuid::Uuid::new_v4().to_string()),
-                workspace_block_device: None,
+                workspace_block_device: dm_thin_capture.as_ref().map(|v| v.device_path.clone()),
                 nested_kvm: false,
             },
             output_dir: tmp_out.clone(),
@@ -1633,6 +1752,9 @@ impl HostedGuestVmmBackend {
         let mut child = match self.spawn_unprivileged_supervisor(uid, gid, None) {
             Ok(child) => child,
             Err(err) => {
+                if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                    let _ = pool.remove_lv(lv);
+                }
                 let _ = fs::remove_dir_all(&engine_root);
                 let _ = fs::remove_dir_all(&tmp_out);
                 return Err(err);
@@ -1718,6 +1840,17 @@ impl HostedGuestVmmBackend {
         match reply {
             HostedSupervisorReply::Captured { key: captured_key } if captured_key == key => {
                 if let Err(err) = seal_golden_snapshot_dir_for_publish(&tmp_out, Some((0, 0))) {
+                    if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                        let _ = pool.remove_lv(lv);
+                    }
+                    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
+                    let _ = fs::remove_dir_all(&tmp_out);
+                    return Err(err);
+                }
+                if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name)
+                    && let Err(err) = pool.publish_golden_volume(lv, key)
+                {
+                    let _ = pool.remove_lv(lv);
                     let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
                     let _ = fs::remove_dir_all(&tmp_out);
                     return Err(err);
@@ -1739,17 +1872,24 @@ impl HostedGuestVmmBackend {
                 tracing::info!(
                     ?shape,
                     key = %&key[..12.min(key.len())],
+                    dm_thin = self.dm_thin.is_some(),
                     "captured content-addressed pre-handover golden snapshot (0 idle RAM)"
                 );
                 Ok(())
             }
             HostedSupervisorReply::Error { message } => {
+                if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                    let _ = pool.remove_lv(lv);
+                }
                 let _ = fs::remove_dir_all(&tmp_out);
                 Err(WorkerError::Vmm(format!(
                     "capture golden snapshot: {message}"
                 )))
             }
             _ => {
+                if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                    let _ = pool.remove_lv(lv);
+                }
                 let _ = fs::remove_dir_all(&tmp_out);
                 Err(WorkerError::Vmm(
                     "unexpected reply from capture_golden supervisor".into(),
@@ -2012,6 +2152,7 @@ impl HostedGuestVmmBackend {
                     key = %&key[..12.min(key.len())],
                     "cached sealed root-owned custom OCI image disk on metal node"
                 );
+                let _ = self.oci_image_cache.record_and_evict(key);
                 Ok(CachedOciImage {
                     cache_dir: final_dir,
                     image_ref: sealed_record.image_reference,
@@ -2039,6 +2180,11 @@ impl HostedGuestVmmBackend {
         custom: Option<&CachedOciImage>,
         on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
     ) -> Option<Result<crate::vmm::VmmLaunchOutcome, WorkerError>> {
+        if spec.confidential.is_some() {
+            return Some(Err(WorkerError::Vmm(
+                "confidential SEV-SNP VMs must never restore from golden snapshots".into(),
+            )));
+        }
         let golden = self.golden_snapshots.as_ref()?;
         let shape = WarmPoolShape {
             vcpus: spec.resources.vcpus,
@@ -2062,12 +2208,28 @@ impl HostedGuestVmmBackend {
             golden.enqueue_capture(shape, key, custom.cloned());
             return None;
         }
+        golden.touch(&key);
 
         let golden_dir = golden.snapshot_dir(&key);
         let engine_root = self.engine_root_for_slot(spec.uid_slot.slot_index);
         if metal_hosted_state_disk_exists(&engine_root) {
             // Never overwrite or delete a stopped VM's persistent state disk.
             return None;
+        }
+        if let Some(pool) = &self.dm_thin {
+            if crate::dm_thin::vm_lv_name(&spec.vm_id)
+                .and_then(|lv| pool.lv_exists(&lv))
+                .unwrap_or(false)
+            {
+                // Never overwrite an existing per-VM dm-thin LV on resume.
+                return None;
+            }
+            if !pool.golden_volume_exists(&key).unwrap_or(false) {
+                let _ = fs::set_permissions(&golden_dir, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_dir_all(&golden_dir);
+                golden.enqueue_capture(shape, key, custom.cloned());
+                return None;
+            }
         }
         if let Err(err) =
             self.prepare_engine_root_dir(&engine_root, spec.uid_slot.uid, spec.uid_slot.gid)
@@ -2117,7 +2279,37 @@ impl HostedGuestVmmBackend {
                 ))));
             }
         }
+        let workspace_block_device = if let Some(pool) = &self.dm_thin {
+            if !manifest.dm_thin_backed {
+                let _ = fs::remove_dir_all(&engine_root);
+                return None;
+            }
+            let unified_disk_gib = crate::dm_thin::unified_vm_disk_gib(spec.resources.disk_gib);
+            match pool.clone_from_golden_volume(
+                &key,
+                &spec.vm_id,
+                unified_disk_gib,
+                spec.uid_slot.uid,
+                spec.uid_slot.gid,
+            ) {
+                Ok(vol) => Some(vol.device_path),
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&engine_root);
+                    return Some(Err(err));
+                }
+            }
+        } else if manifest.dm_thin_backed {
+            let _ = fs::remove_dir_all(&engine_root);
+            return None;
+        } else {
+            None
+        };
         let stage_ms = t_stage.elapsed().as_millis();
+        let cleanup_dm_thin_on_err = |pool: &Option<Arc<crate::dm_thin::DmThinPool>>| {
+            if let Some(pool) = pool {
+                let _ = pool.remove_vm_volume(&spec.vm_id);
+            }
+        };
 
         let prebooted_claim_uid = manifest.prebooted_claim_uid.clone();
         let activate_claim_uid = select_standby_activate_claim_uid(
@@ -2138,7 +2330,7 @@ impl HostedGuestVmmBackend {
             custom_image,
             restore_generation: None,
             inline_binding,
-            workspace_block_device: None,
+            workspace_block_device,
             nested_kvm: false,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
@@ -2148,6 +2340,7 @@ impl HostedGuestVmmBackend {
         }) {
             Ok(line) => line,
             Err(err) => {
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
                     "encode restore_golden request: {err}"
@@ -2163,17 +2356,20 @@ impl HostedGuestVmmBackend {
         ) {
             Ok(child) => child,
             Err(err) => {
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(err));
             }
         };
         let Some(mut stdin) = child.stdin.take() else {
             stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
             let _ = fs::remove_dir_all(&engine_root);
             return Some(Err(WorkerError::Vmm("restore_golden stdin missing".into())));
         };
         if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
             stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
             let _ = fs::remove_dir_all(&engine_root);
             return Some(Err(WorkerError::Vmm(format!(
                 "write restore_golden stdin: {err}"
@@ -2181,6 +2377,7 @@ impl HostedGuestVmmBackend {
         }
         if let Err(err) = stdin.flush().await {
             stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
             let _ = fs::remove_dir_all(&engine_root);
             return Some(Err(WorkerError::Vmm(format!(
                 "flush restore_golden stdin: {err}"
@@ -2189,6 +2386,7 @@ impl HostedGuestVmmBackend {
 
         let Some(stdout) = child.stdout.take() else {
             stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
             let _ = fs::remove_dir_all(&engine_root);
             return Some(Err(WorkerError::Vmm(
                 "restore_golden stdout missing".into(),
@@ -2204,6 +2402,7 @@ impl HostedGuestVmmBackend {
         {
             Ok(None) => {
                 let status = child.wait().await.ok();
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
                     "restore_golden supervisor for {} exited before ready (status: {status:?})",
@@ -2213,6 +2412,7 @@ impl HostedGuestVmmBackend {
             Ok(Some(reply)) => reply,
             Err(err) => {
                 stop_supervisor_child(child).await;
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(err));
             }
@@ -2227,6 +2427,7 @@ impl HostedGuestVmmBackend {
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
                     "restore golden snapshot for {}: {message}",
@@ -2235,6 +2436,7 @@ impl HostedGuestVmmBackend {
             }
             _ => {
                 stop_supervisor_child(child).await;
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
                     "unexpected reply restoring golden snapshot for {}",
@@ -2253,6 +2455,7 @@ impl HostedGuestVmmBackend {
             Ok(paths) => paths,
             Err(err) => {
                 stop_supervisor_child(child).await;
+                cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(err));
             }
@@ -2973,13 +3176,6 @@ impl HostedGuestVmmBackend {
     }
 }
 
-fn parse_bool_flag(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes"
-    )
-}
-
 fn required_env(key: &str) -> anyhow::Result<String> {
     std::env::var(key)
         .ok()
@@ -3341,129 +3537,133 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
 
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
-        // ColdBoot creates with no existing engine_root / state.raw, when nested
-        // KVM is disabled (default standbys and golden snapshots are never
-        // booted with `nested=on`), and when file-backed storage is active
-        // (dm-thin LVs boot directly on raw block devices with `direct=on,sparse=on`).
+        // ColdBoot creates with no existing engine_root / state.raw and when
+        // nested KVM is disabled (default standbys and golden snapshots are
+        // never booted with `nested=on`). Warm-pool standbys require file-backed
+        // storage (`self.dm_thin.is_none()`), while content-addressed golden
+        // snapshots work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1)
+        // thin snapshot LV clone) nodes.
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
             && !spec.nested_kvm
-            && self.dm_thin.is_none()
         {
-            let shape = WarmPoolShape {
-                vcpus: spec.resources.vcpus,
-                memory_mib: spec.resources.memory_mib,
-                disk_gib: spec.resources.disk_gib,
-            };
-            let warm_key = match cached_oci.as_ref() {
-                Some(oci) => {
-                    self.record_oci_warm_target(shape, oci);
-                    WarmPoolKey::oci(shape, &oci.build_id)
-                }
-                None => WarmPoolKey::default_image(shape),
-            };
-            if let Some(standby) = self.take_warm_standby(&warm_key) {
-                let prebooted_claim_uid = standby.claim_uid.clone();
-                let activate_claim_uid = select_standby_activate_claim_uid(
-                    prebooted_claim_uid.as_deref(),
-                    claim_uid.as_str(),
-                    effective_inline_binding.is_some(),
-                    on_claim_uid_selected.as_ref(),
-                );
-                match self
-                    .activate_standby(
-                        standby,
-                        spec,
-                        activate_claim_uid,
-                        &daemon_token,
-                        &egress_token,
-                        effective_inline_binding.clone(),
-                    )
-                    .await
-                {
-                    Ok((
-                        child,
-                        stdin,
-                        stdout,
-                        engine_root,
-                        owner_uid,
-                        pid,
-                        api_socket,
-                        vsock_socket,
-                        tokens_ack,
-                    )) => {
-                        let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
-                            &engine_root,
-                            owner_uid,
-                            pid,
-                            &api_socket,
-                            &vsock_socket,
-                        ) {
-                            Ok(paths) => paths,
-                            Err(err) => {
-                                if let Some(cb) = &on_claim_uid_selected {
-                                    cb(&claim_uid);
-                                }
-                                stop_supervisor_child(child).await;
-                                let _ = fs::remove_dir_all(&engine_root);
-                                return Err(err);
-                            }
-                        };
-                        let live = SupervisorLiveBridge::spawn(
-                            spec.vm_id.clone(),
+            if self.dm_thin.is_none() {
+                let shape = WarmPoolShape {
+                    vcpus: spec.resources.vcpus,
+                    memory_mib: spec.resources.memory_mib,
+                    disk_gib: spec.resources.disk_gib,
+                };
+                let warm_key = match cached_oci.as_ref() {
+                    Some(oci) => {
+                        self.record_oci_warm_target(shape, oci);
+                        WarmPoolKey::oci(shape, &oci.build_id)
+                    }
+                    None => WarmPoolKey::default_image(shape),
+                };
+                if let Some(standby) = self.take_warm_standby(&warm_key) {
+                    let prebooted_claim_uid = standby.claim_uid.clone();
+                    let activate_claim_uid = select_standby_activate_claim_uid(
+                        prebooted_claim_uid.as_deref(),
+                        claim_uid.as_str(),
+                        effective_inline_binding.is_some(),
+                        on_claim_uid_selected.as_ref(),
+                    );
+                    match self
+                        .activate_standby(
+                            standby,
+                            spec,
+                            activate_claim_uid,
+                            &daemon_token,
+                            &egress_token,
+                            effective_inline_binding.clone(),
+                        )
+                        .await
+                    {
+                        Ok((
+                            child,
                             stdin,
                             stdout,
-                            Arc::clone(&self.runtime_logs),
-                        );
-                        let claim_uid_override = finalize_standby_claim_uid_override(
-                            prebooted_claim_uid,
-                            tokens_ack.inline_bound,
-                            on_claim_uid_selected.as_ref(),
-                        );
-                        let effective_claim_uid =
-                            claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
-                        let handle = VmmHandle { pid, api_socket };
-                        self.engine_roots
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(spec.vm_id.clone(), (engine_root, owner_uid));
-                        self.vms
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(
-                                spec.vm_id.clone(),
-                                ActiveHostedVm {
-                                    child,
-                                    vsock_root,
-                                    vsock_socket,
-                                    owner_uid,
-                                    live,
-                                },
-                            );
-                        tracing::info!(
-                            vm_id = %spec.vm_id,
-                            claim_uid = %effective_claim_uid,
-                            inline_bound = tokens_ack.inline_bound,
-                            ?shape,
-                            "claimed pre-booted warm-pool standby VM"
-                        );
-                        return Ok(crate::vmm::VmmLaunchOutcome {
-                            handle,
-                            claim_uid_override,
+                            engine_root,
+                            owner_uid,
+                            pid,
+                            api_socket,
+                            vsock_socket,
                             tokens_ack,
-                            inline_binding_fallback: capability_fallback,
-                        });
-                    }
-                    Err(err) => {
-                        if let Some(cb) = &on_claim_uid_selected {
-                            cb(&claim_uid);
+                        )) => {
+                            let (api_socket, vsock_socket, vsock_root) =
+                                match validate_supervisor_ready(
+                                    &engine_root,
+                                    owner_uid,
+                                    pid,
+                                    &api_socket,
+                                    &vsock_socket,
+                                ) {
+                                    Ok(paths) => paths,
+                                    Err(err) => {
+                                        if let Some(cb) = &on_claim_uid_selected {
+                                            cb(&claim_uid);
+                                        }
+                                        stop_supervisor_child(child).await;
+                                        let _ = fs::remove_dir_all(&engine_root);
+                                        return Err(err);
+                                    }
+                                };
+                            let live = SupervisorLiveBridge::spawn(
+                                spec.vm_id.clone(),
+                                stdin,
+                                stdout,
+                                Arc::clone(&self.runtime_logs),
+                            );
+                            let claim_uid_override = finalize_standby_claim_uid_override(
+                                prebooted_claim_uid,
+                                tokens_ack.inline_bound,
+                                on_claim_uid_selected.as_ref(),
+                            );
+                            let effective_claim_uid =
+                                claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
+                            let handle = VmmHandle { pid, api_socket };
+                            self.engine_roots
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(spec.vm_id.clone(), (engine_root, owner_uid));
+                            self.vms
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(
+                                    spec.vm_id.clone(),
+                                    ActiveHostedVm {
+                                        child,
+                                        vsock_root,
+                                        vsock_socket,
+                                        owner_uid,
+                                        live,
+                                    },
+                                );
+                            tracing::info!(
+                                vm_id = %spec.vm_id,
+                                claim_uid = %effective_claim_uid,
+                                inline_bound = tokens_ack.inline_bound,
+                                ?shape,
+                                "claimed pre-booted warm-pool standby VM"
+                            );
+                            return Ok(crate::vmm::VmmLaunchOutcome {
+                                handle,
+                                claim_uid_override,
+                                tokens_ack,
+                                inline_binding_fallback: capability_fallback,
+                            });
                         }
-                        tracing::warn!(
-                            vm_id = %spec.vm_id,
-                            error = %err,
-                            "warm-pool standby activation failed; falling back to golden/cold boot"
-                        );
+                        Err(err) => {
+                            if let Some(cb) = &on_claim_uid_selected {
+                                cb(&claim_uid);
+                            }
+                            tracing::warn!(
+                                vm_id = %spec.vm_id,
+                                error = %err,
+                                "warm-pool standby activation failed; falling back to golden/cold boot"
+                            );
+                        }
                     }
                 }
             }
@@ -4560,22 +4760,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_bool_flag_accepts_truthy_and_rejects_falsy() {
-        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
-            assert!(parse_bool_flag(truthy), "{truthy:?} should be true");
-        }
-        for falsy in ["", "0", "false", "no", "maybe"] {
-            assert!(!parse_bool_flag(falsy), "{falsy:?} should be false");
-        }
-    }
-
-    #[test]
     fn golden_snapshot_state_deduplicates_in_flight_and_skips_ready() {
         let dir = tempfile::tempdir().unwrap();
         let state = GoldenSnapshotState::new(
             dir.path().join("golden"),
             dir.path().join("golden-staging"),
             220_000,
+            DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
         );
         let shape = WarmPoolShape {
             vcpus: 1,
@@ -4656,12 +4847,14 @@ mod tests {
                 state_root.join("golden"),
                 state_root.join("golden-staging"),
                 220_000,
+                DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
             )),
             dm_thin: None,
             oci_image_cache: OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
                 230_000,
+                DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
             ),
         };
 
@@ -5240,6 +5433,131 @@ mod tests {
                 .join("state/confidential-workspace.raw")
                 .is_file()
         );
+    }
+
+    #[tokio::test]
+    async fn try_restore_golden_snapshot_fails_closed_for_confidential_sev_snp() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let runtime_root = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_root).unwrap();
+        fs::write(runtime_root.join("artifacts.lock"), b"kernel=aaa\n").unwrap();
+        fs::write(
+            runtime_root.join("cw-runtime.lock.json"),
+            b"{\"gen\":\"1\"}",
+        )
+        .unwrap();
+
+        let config = MetalHostedGuestConfig {
+            runtime_root,
+            cw_binary: PathBuf::from("/opt/codewire/runtime/cw"),
+            image_disk_dir: PathBuf::from("/image"),
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            image_disk_id: "img-test".to_owned(),
+            image_disk_build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            platform_peers: vec![],
+            binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
+            hosted_env: BTreeMap::new(),
+            pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
+            disk_rate_limiter: None,
+        };
+        let backend = HostedGuestVmmBackend {
+            state_root: state_root.clone(),
+            config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            vms: Mutex::new(HashMapEntry::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
+            engine_roots: Mutex::new(HashMap::new()),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
+            warm_pool: None,
+            warm_pool_metrics: Mutex::new(None),
+            memory_budget: Mutex::new(None),
+            golden_snapshots: Some(GoldenSnapshotState::new(
+                state_root.join("golden"),
+                state_root.join("golden-staging"),
+                220_000,
+                DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+            )),
+            dm_thin: None,
+            oci_image_cache: OciImageCacheState::new(
+                state_root.join("oci-images"),
+                state_root.join("oci-images-staging"),
+                230_000,
+                DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
+            ),
+        };
+        let conf_spec = VmmLaunchSpec {
+            vm_id: "sbx-conf-1".to_owned(),
+            vm_state_dir: dir.path().join("vms/sbx-conf-1"),
+            uid_slot: crate::uid_pool::UidSlot {
+                slot_index: 0,
+                uid: 200_000,
+                gid: 200_000,
+            },
+            resources: crate::types::VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            kernel_path: PathBuf::from("/vmlinux"),
+            disk_path: PathBuf::from("/disk.raw"),
+            snapshot_dir: None,
+            netns_path: None,
+            cgroup_path: None,
+            image_ref: Some("docker.io/library/ubuntu:24.04".to_owned()),
+            restore_generation: None,
+            inline_binding: None,
+            confidential: Some(crate::confidential::ConfidentialVmmSpec {
+                igvm_path: PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm"),
+                host_data_hex: "a".repeat(64),
+                init_data_disk_path: dir.path().join("init-data.bin"),
+            }),
+            nested_kvm: false,
+        };
+        let err = backend
+            .try_restore_golden_snapshot(
+                &conf_spec,
+                "11111111-2222-3333-4444-555555555555",
+                "daemon-tok",
+                "egress-tok",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("confidential SEV-SNP must return explicit refusal")
+            .expect_err("confidential SEV-SNP must fail closed");
+        assert!(
+            err.to_string().contains("confidential SEV-SNP"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn oci_image_cache_evicts_lru_directories_when_exceeding_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = OciImageCacheState::new(
+            dir.path().join("oci-images"),
+            dir.path().join("oci-images-staging"),
+            230_000,
+            2,
+        );
+        for key in ["key-1", "key-2", "key-3"] {
+            let entry_dir = cache.dir_for_key(key);
+            fs::create_dir_all(&entry_dir).unwrap();
+            fs::write(entry_dir.join("image.raw"), b"img").unwrap();
+        }
+        assert!(cache.record_and_evict("key-1").is_empty());
+        assert!(cache.record_and_evict("key-2").is_empty());
+        let evicted = cache.record_and_evict("key-3");
+        assert_eq!(evicted, vec!["key-1".to_owned()]);
+        assert!(!cache.dir_for_key("key-1").exists());
+        assert!(cache.dir_for_key("key-2").exists());
+        assert!(cache.dir_for_key("key-3").exists());
     }
 }
 

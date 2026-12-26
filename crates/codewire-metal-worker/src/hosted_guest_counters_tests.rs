@@ -47,6 +47,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),
             230_000,
+            crate::hosted_guest_golden::DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
         ),
     }
 }

@@ -1148,6 +1148,12 @@ pub struct GoldenSnapshotManifest {
     /// standby claim UID (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prebooted_claim_uid: Option<String>,
+    /// When `true`, the workspace disk state is stored as a read-only `dm-thin`
+    /// logical volume (`cw-gld-<key16>`) rather than `disks/state.raw` inside
+    /// the golden directory, and restore must supply an O(1) cloned
+    /// `workspace_block_device`.
+    #[serde(default)]
+    pub dm_thin_backed: bool,
 }
 
 impl GoldenSnapshotManifest {
@@ -1178,6 +1184,7 @@ impl GoldenSnapshotManifest {
             daemon_vsock_port: restore.daemon_vsock_port,
             image_disk: restore.image_disk.clone(),
             prebooted_claim_uid,
+            dm_thin_backed: spec.workspace_block_device.is_some(),
         }
     }
 
@@ -1310,10 +1317,12 @@ pub async fn capture_metal_hosted_golden_snapshot(
         let dst = out_vmm.join(name);
         move_or_clone_file(&src, &dst, 0o400)?;
     }
-    move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
-    let src_docker_disk = vm_dir.join("disks").join("docker.raw");
-    if src_docker_disk.exists() {
-        move_or_clone_file(&src_docker_disk, &out_disks.join("docker.raw"), 0o400)?;
+    if spec.workspace_block_device.is_none() {
+        move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
+        let src_docker_disk = vm_dir.join("disks").join("docker.raw");
+        if src_docker_disk.exists() {
+            move_or_clone_file(&src_docker_disk, &out_disks.join("docker.raw"), 0o400)?;
+        }
     }
 
     let workspace_image = spec
@@ -1440,21 +1449,23 @@ pub fn stage_golden_snapshot_into_engine_root(
         checkpoint_in_dir.clone(),
     ];
 
-    let state_dst = disks_dir.join("state.raw");
-    let state_src = File::open(golden_dir.join("disks").join("state.raw"))?;
-    let (_target, _state_mode) =
-        crate::fs_clone::clone_or_copy(&state_src, &state_dst, |_| Ok(()))?;
-    fs::set_permissions(&state_dst, fs::Permissions::from_mode(0o600))?;
-    created.push(state_dst);
+    if !manifest.dm_thin_backed {
+        let state_dst = disks_dir.join("state.raw");
+        let state_src = File::open(golden_dir.join("disks").join("state.raw"))?;
+        let (_target, _state_mode) =
+            crate::fs_clone::clone_or_copy(&state_src, &state_dst, |_| Ok(()))?;
+        fs::set_permissions(&state_dst, fs::Permissions::from_mode(0o600))?;
+        created.push(state_dst);
 
-    let docker_src_path = golden_dir.join("disks").join("docker.raw");
-    if docker_src_path.exists() {
-        let docker_dst = disks_dir.join("docker.raw");
-        let docker_src = File::open(&docker_src_path)?;
-        let (_target, _docker_mode) =
-            crate::fs_clone::clone_or_copy(&docker_src, &docker_dst, |_| Ok(()))?;
-        fs::set_permissions(&docker_dst, fs::Permissions::from_mode(0o600))?;
-        created.push(docker_dst);
+        let docker_src_path = golden_dir.join("disks").join("docker.raw");
+        if docker_src_path.exists() {
+            let docker_dst = disks_dir.join("docker.raw");
+            let docker_src = File::open(&docker_src_path)?;
+            let (_target, _docker_mode) =
+                crate::fs_clone::clone_or_copy(&docker_src, &docker_dst, |_| Ok(()))?;
+            fs::set_permissions(&docker_dst, fs::Permissions::from_mode(0o600))?;
+            created.push(docker_dst);
+        }
     }
 
     let mut mem_mode = "copy";
@@ -1519,6 +1530,11 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             "golden snapshot key does not match current runtime/image/shape",
         ));
     }
+    if manifest.dm_thin_backed != spec.workspace_block_device.is_some() {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot storage backend (dm-thin vs file) does not match restore spec",
+        ));
+    }
     let _ = build_hosted_settings(cfg, spec)?;
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
@@ -1554,8 +1570,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         .join(POD_VM_ID.to_string())
         .join("disks")
         .join("state.raw");
-    let use_direct_io =
-        crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let use_direct_io = spec.workspace_block_device.is_some()
+        || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
     let runner = runner
         .with_state_disk_direct(use_direct_io)
         .with_state_disk_io_uring(use_direct_io)
@@ -1597,7 +1613,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         restore_generation: None,
         runtime_image_digest: None,
         oci_pull_only: false,
-        workspace_block_device: None,
+        workspace_block_device: spec.workspace_block_device.clone(),
         migration_generation: None,
         migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
         migration_peer_cert_sha256: None,
@@ -1955,6 +1971,7 @@ mod tests {
                 build_id: "2".repeat(32),
             }),
             prebooted_claim_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            dm_thin_backed: false,
         };
         fs::write(
             active_dir.join(GOLDEN_MANIFEST_FILE),
@@ -2024,6 +2041,7 @@ mod tests {
             daemon_vsock_port: 7777,
             image_disk: None,
             prebooted_claim_uid: None,
+            dm_thin_backed: false,
         };
         fs::write(
             golden_dir.join(GOLDEN_MANIFEST_FILE),
@@ -2053,5 +2071,59 @@ mod tests {
                 .contains("refusing to overwrite existing VM state.raw")
         );
         assert_eq!(fs::read(&state_path).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn stage_dm_thin_backed_golden_snapshot_stages_vmm_without_state_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let golden_dir = dir.path().join("golden/dmthin");
+        fs::create_dir_all(golden_dir.join("vmm")).unwrap();
+        fs::create_dir_all(golden_dir.join("disks")).unwrap();
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: "a".repeat(64),
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+            workspace_image: "docker.io/library/ubuntu:24.04".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: POD_VM_ID,
+            source_generation: 1,
+            config_sha256: "c".repeat(64),
+            state_sha256: "d".repeat(64),
+            memory_bytes: 4096,
+            setup_disk_bytes: None,
+            vmm_sha256: "e".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: Some("f".repeat(64)),
+            daemon_vsock_port: 7777,
+            image_disk: None,
+            prebooted_claim_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            dm_thin_backed: true,
+        };
+        fs::write(
+            golden_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(golden_dir.join("vmm/config.json"), b"{}").unwrap();
+        fs::write(golden_dir.join("vmm/state.json"), b"{}").unwrap();
+        fs::write(golden_dir.join("vmm/memory-ranges"), vec![0x5a_u8; 4096]).unwrap();
+
+        let engine_root = dir.path().join("engine");
+        fs::create_dir_all(&engine_root).unwrap();
+        let (staged, _mode, _created) =
+            stage_golden_snapshot_into_engine_root(&golden_dir, &engine_root).unwrap();
+        assert!(staged.dm_thin_backed);
+        assert!(!metal_hosted_state_disk_exists(&engine_root));
+        assert!(
+            engine_root
+                .join("vms")
+                .join(POD_VM_ID.to_string())
+                .join("checkpoints")
+                .join(CHECKPOINT_IN)
+                .join("memory-ranges")
+                .is_file()
+        );
     }
 }

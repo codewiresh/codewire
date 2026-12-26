@@ -613,3 +613,51 @@ async fn manager_provisions_and_cleans_up_dm_thin_lv_with_fallback_when_unconfig
         .expect("create file-backed fallback VM");
     assert_eq!(exec.calls().len(), calls_before);
 }
+
+#[test]
+fn dm_thin_golden_volume_lifecycle_captures_publishes_clones_and_evicts() {
+    assert!(golden_lv_name("short").is_err());
+    assert!(golden_lv_name(&"z".repeat(64)).is_err());
+    let digest = format!("{}{}", "ab".repeat(12), "0".repeat(40));
+    let expected_golden_lv = golden_lv_name(&digest).unwrap();
+    assert_eq!(expected_golden_lv, format!("cw-gld-{}", "ab".repeat(12)));
+
+    let cfg = DmThinConfig::parse_pool_spec("cw-vg/thinpool").unwrap();
+    let exec = Arc::new(MockLvmExecutor::default());
+    let pool = DmThinPool::with_executor(cfg, exec.clone()).without_host_device_permissions();
+
+    // 1. Capture temporary golden LV.
+    let cap = pool
+        .ensure_golden_capture_volume(7, 36, 220_007, 220_007)
+        .unwrap();
+    assert_eq!(cap.lv_name, "cw-gldcap-7");
+    assert!(exec.has_lv("cw-gldcap-7"));
+
+    // 2. Publish read-only golden LV and clean up temporary capture LV.
+    let published = pool.publish_golden_volume(&cap.lv_name, &digest).unwrap();
+    assert_eq!(
+        published,
+        PathBuf::from(format!("/dev/cw-vg/{expected_golden_lv}"))
+    );
+    assert!(pool.golden_volume_exists(&digest).unwrap());
+    assert!(!exec.has_lv("cw-gldcap-7"));
+    let publish_call = exec
+        .calls()
+        .into_iter()
+        .find(|(bin, args)| *bin == LvmBinary::LvCreate && args.contains(&expected_golden_lv))
+        .expect("publish lvcreate call");
+    assert!(publish_call.1.contains(&"--permission".to_owned()));
+    assert!(publish_call.1.contains(&"r".to_owned()));
+
+    // 3. O(1) CoW clone into a fresh VM LV.
+    let vm_vol = pool
+        .clone_from_golden_volume(&digest, "sbx-oci-fast", 36, 200_001, 200_001)
+        .unwrap();
+    assert_eq!(vm_vol.lv_name, "cw-vm-sbx-oci-fast");
+    assert!(vm_vol.cloned_from_template);
+    assert!(exec.has_lv("cw-vm-sbx-oci-fast"));
+
+    // 4. Evict golden LV cleanly.
+    pool.remove_golden_volume(&digest).unwrap();
+    assert!(!pool.golden_volume_exists(&digest).unwrap());
+}

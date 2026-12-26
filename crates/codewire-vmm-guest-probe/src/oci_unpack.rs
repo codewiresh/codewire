@@ -10,7 +10,7 @@
 //! peak scratch overhead is one layer rather than two full copies of the image.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -26,7 +26,7 @@ use crate::setup_archive::{ArchiveError, TarImageBudget, scan_tar};
 use crate::zstd_stream::MultiZstdDecoder;
 use crate::{LayerEncoding, MAX_SETUP_CONFIG_BYTES, SetupArchitecture, Sha256Value};
 
-const HASH_BUFFER_BYTES: usize = 64 * 1024;
+const UNPACK_READ_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Default hosted arbitrary-OCI unpacked rootfs cap (20 GiB, sparse on thin-LVM).
 pub const HOSTED_MAX_UNPACKED_IMAGE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -128,10 +128,6 @@ impl StreamingImageDiskUnpacker {
         if actual_len != expected_compressed_size {
             return Err(OciUnpackError::TruncatedLayer);
         }
-        compressed.seek(SeekFrom::Start(0))?;
-        if hash_exact(compressed, expected_compressed_size)? != expected_compressed_sha256 {
-            return Err(OciUnpackError::CompressedDigestMismatch);
-        }
 
         let remaining_image = self
             .limits
@@ -147,8 +143,14 @@ impl StreamingImageDiskUnpacker {
             return Err(OciUnpackError::ImageExpansionLimit);
         }
 
+        // Hash the exact compressed byte stream inline while scanning the
+        // decompressed tar archive, eliminating a redundant full-layer disk
+        // read pass while preserving identical compressed-SHA-256 and diff-ID
+        // verification.
         compressed.seek(SeekFrom::Start(0))?;
-        let mut range = io::Read::by_ref(compressed).take(expected_compressed_size);
+        let buffered =
+            BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, io::Read::by_ref(compressed));
+        let mut range = CompressedHashingReader::new(buffered.take(expected_compressed_size));
         let scanned = match encoding {
             LayerEncoding::Tar => scan_tar(&mut range, output_limit, &mut self.tar_budget),
             LayerEncoding::Gzip => {
@@ -164,6 +166,16 @@ impl StreamingImageDiskUnpacker {
                 outcome
             }
         };
+        // Check compressed SHA-256 before surfacing tar/decode errors so a
+        // corrupted compressed blob is always reported as
+        // `CompressedDigestMismatch` (matching the prior two-pass order).
+        let (actual_compressed_sha, remaining_limit) = range.drain_and_finalize()?;
+        if remaining_limit != 0 {
+            return Err(OciUnpackError::TruncatedLayer);
+        }
+        if actual_compressed_sha != expected_compressed_sha256 {
+            return Err(OciUnpackError::CompressedDigestMismatch);
+        }
         let scanned = match scanned {
             Ok(scanned) => scanned,
             Err(ArchiveError::ExpansionLimit) if image_is_tighter => {
@@ -172,9 +184,6 @@ impl StreamingImageDiskUnpacker {
             Err(ArchiveError::ExpansionLimit) => return Err(OciUnpackError::LayerExpansionLimit),
             Err(error) => return Err(OciUnpackError::from(error)),
         };
-        if range.limit() != 0 {
-            return Err(OciUnpackError::TruncatedLayer);
-        }
         if scanned.digest != expected_diff_id {
             return Err(OciUnpackError::LayerDiffIdMismatch);
         }
@@ -188,8 +197,10 @@ impl StreamingImageDiskUnpacker {
             .ok_or(OciUnpackError::ImageExpansionLimit)?;
 
         compressed.seek(SeekFrom::Start(0))?;
+        let mut replay_reader =
+            BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, io::Read::by_ref(compressed));
         self.writer.apply_layer_reader(
-            compressed,
+            &mut replay_reader,
             expected_compressed_size,
             encoding,
             expected_diff_id,
@@ -226,21 +237,48 @@ impl StreamingImageDiskUnpacker {
     }
 }
 
-fn hash_exact(input: &mut File, bytes: u64) -> Result<Sha256Value, OciUnpackError> {
-    let mut remaining = bytes;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; HASH_BUFFER_BYTES];
-    while remaining > 0 {
-        let count = usize::try_from(remaining.min(buffer.len() as u64))
-            .expect("bounded hash read always fits usize");
-        let read = input.read(&mut buffer[..count])?;
-        if read == 0 {
-            return Err(OciUnpackError::TruncatedLayer);
+struct CompressedHashingReader<R> {
+    inner: io::Take<R>,
+    digest: Sha256,
+}
+
+impl<R: io::Read> CompressedHashingReader<R> {
+    fn new(inner: io::Take<R>) -> Self {
+        Self {
+            inner,
+            digest: Sha256::new(),
         }
-        digest.update(&buffer[..read]);
-        remaining -= read as u64;
     }
-    Ok(Sha256Value::from_bytes(digest.finalize().into()))
+
+    /// Drain any remaining bytes up to `Take::limit()` (e.g. if `scan_tar`
+    /// stopped early on an error or trailing bytes) and return the compressed
+    /// SHA-256 along with any unconsumed limit (non-zero if the underlying
+    /// file hit EOF early).
+    fn drain_and_finalize(mut self) -> io::Result<(Sha256Value, u64)> {
+        let mut buf = [0_u8; 64 * 1024];
+        while self.inner.limit() > 0 {
+            let read = self.inner.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            self.digest.update(&buf[..read]);
+        }
+        let remaining = self.inner.limit();
+        Ok((
+            Sha256Value::from_bytes(self.digest.finalize().into()),
+            remaining,
+        ))
+    }
+}
+
+impl<R: io::Read> io::Read for CompressedHashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.digest.update(&buf[..read]);
+        }
+        Ok(read)
+    }
 }
 
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -441,5 +479,38 @@ mod tests {
             Err(OciUnpackError::ImageEntryLimit)
         ));
         assert!(!dir.path().join(COMPLETION_FILE).exists());
+    }
+
+    #[test]
+    fn inline_compressed_hash_reports_digest_mismatch_even_on_corrupt_gzip() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let mut scratch = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(scratch_dir.path().join("corrupt.scratch"))
+            .unwrap();
+
+        let valid_tar = tar_entries(&[("etc/ok.txt", b"hello")]);
+        let valid_gz = gzip(&valid_tar);
+        let mut corrupt_gz = valid_gz.clone();
+        corrupt_gz[0] ^= 0xff;
+        corrupt_gz[1] ^= 0xff;
+        write_scratch(&mut scratch, &corrupt_gz);
+
+        let mut unpacker =
+            StreamingImageDiskUnpacker::begin(dir.path(), OciUnpackLimits::HOSTED_DEFAULT).unwrap();
+        assert!(matches!(
+            unpacker.apply_verified_layer(
+                &mut scratch,
+                valid_gz.len() as u64,
+                Sha256Value::calculate(&valid_gz),
+                Sha256Value::calculate(&valid_tar),
+                LayerEncoding::Gzip,
+            ),
+            Err(OciUnpackError::CompressedDigestMismatch)
+        ));
     }
 }

@@ -111,20 +111,36 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
             .context("the staging image disk path is not UTF-8")?,
         IMAGE_DISK_MOUNT,
         "ext4",
-        libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME,
         "errors=remount-ro",
     )
     .context("mount the staging image disk")?;
-    mount_fs(
-        scratch_device
-            .to_str()
-            .context("the scratch disk path is not UTF-8")?,
+    let scratch_path = scratch_device
+        .to_str()
+        .context("the scratch disk path is not UTF-8")?;
+    let scratch_flags =
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOATIME | libc::MS_NODIRATIME;
+    // The scratch disk is transient and deleted by the host immediately after
+    // VM exit, so skipping journal barriers avoids pointless flushes during
+    // layer downloads. Fall back to default ext4 options if rejected.
+    if mount_fs(
+        scratch_path,
         OCI_PULL_SCRATCH_MOUNT,
         "ext4",
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "errors=remount-ro",
+        scratch_flags,
+        "data=writeback,barrier=0,commit=600,errors=remount-ro",
     )
-    .context("mount the OCI pull scratch disk")?;
+    .is_err()
+    {
+        mount_fs(
+            scratch_path,
+            OCI_PULL_SCRATCH_MOUNT,
+            "ext4",
+            scratch_flags,
+            "errors=remount-ro",
+        )
+        .context("mount the OCI pull scratch disk")?;
+    }
     let cw_catalog = mount_cw_runtime_catalog(&cw_device, catalog_sha, true)?;
     let active_cw = cw_catalog.active().map_err(anyhow::Error::msg)?;
     let cw_binary = Path::new(CW_RUNTIME_SOURCE)
@@ -165,7 +181,10 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         Path::new(IMAGE_DISK_MOUNT).join(COMPLETION_FILE).is_file(),
         "OCI pull helper exited 0 without publishing the image disk completion marker"
     );
-    rustix::fs::sync();
+    // `StreamingImageDiskUnpacker::finish` already ran `syncfs` on
+    // `IMAGE_DISK_MOUNT` and fsynced `config.json`, `meta.json`, and
+    // `rootfs.complete`; avoid a global `sync()` that would flush the
+    // disposable scratch disk right before the host deletes it.
     record_boot_stage("root-layers-ready")?;
     image_build::wait_until_ready_served();
     power_off()
