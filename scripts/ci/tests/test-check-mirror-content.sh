@@ -328,6 +328,85 @@ git -C "$repo" commit -q -m 'tree fixture clean'
 run_gate CI=true -- --tree >"$work/out" 2>&1 || { cat "$work/out" >&2; fail 'the tree scan refused a placeholder'; }
 reset_to_base
 
+# The text scan (--text - / --text-file FILE) validates raw PR titles and
+# bodies against the same tracked and private patterns before PR creation.
+printf 'feat: add preflight check\n\nClean body with %s/src/codewire.\n' "$(home_of home user)" >"$work/clean-pr.txt"
+run_check --text - <"$work/clean-pr.txt" >"$work/out" 2>&1 ||
+  { cat "$work/out" >&2; fail '--text - refused clean PR text'; }
+grep -Fq 'text is clean' "$work/out" || fail '--text - did not report clean text'
+run_check --text-file "$work/clean-pr.txt" >"$work/out" 2>&1 ||
+  { cat "$work/out" >&2; fail '--text-file refused clean PR text'; }
+run_check --text "$work/clean-pr.txt" >"$work/out" 2>&1 ||
+  { cat "$work/out" >&2; fail '--text FILE refused clean PR text'; }
+
+# Private patterns are caught in stdin and file input, naming only the pattern
+# number and line number, never the matched text or pattern.
+printf 'feat: fix runner\n\nSaw failure on build-box-7.\n' >"$work/private-pr.txt"
+if run_check --text - <"$work/private-pr.txt" >"$work/out" 2>&1; then
+  fail '--text - accepted a private name'
+fi
+grep -Fq 'private pattern 3 found in text at line(s): 3 ' "$work/out" ||
+  fail "--text - refusal did not name private pattern 3 and line 3: $(cat "$work/out")"
+grep -Fq 'text carries content that must not reach main or the public mirror' "$work/out" ||
+  fail '--text - refusal did not explain the failure'
+if grep -Fq 'build-box' "$work/out"; then fail '--text - printed the matched text'; fi
+if grep -Fq 'example-private' "$work/out"; then fail '--text - printed a private pattern'; fi
+if run_check --text-file "$work/private-pr.txt" >"$work/out" 2>&1; then
+  fail '--text-file accepted a private name'
+fi
+grep -Fq 'private pattern 3 found in text at line(s): 3 ' "$work/out" ||
+  fail '--text-file refusal did not name private pattern 3 and line 3'
+
+# Tracked generic patterns (Reviewed-on URL, home directory) are caught too.
+printf '%s: https://example.invalid/pulls/9\nsee %s\n' "$trailer" "$leak" >"$work/tracked-pr.txt"
+if run_check --text-file "$work/tracked-pr.txt" >"$work/out" 2>&1; then
+  fail '--text-file accepted tracked forbidden patterns'
+fi
+grep -Fq 'pattern 1 found in text at line(s): 1 ' "$work/out" ||
+  fail '--text-file refusal did not name pattern 1 and line 1'
+grep -Fq 'pattern 3 found in text at line(s): 2 ' "$work/out" ||
+  fail '--text-file refusal did not name pattern 3 and line 2'
+if grep -Fq alice "$work/out"; then fail '--text-file printed the home directory'; fi
+
+# Text mode fails closed without private patterns in CI and locally unless
+# MIRROR_CONTENT_LOCAL_TEST=1 is set outside CI.
+if run_gate CI=true MIRROR_CONTENT_LOCAL_TEST=1 -- --text - <"$work/clean-pr.txt" >"$work/out" 2>&1; then
+  fail '--text - accepted empty private patterns in CI'
+fi
+grep -Fq 'MIRROR_PRIVATE_CONTENT_PATTERNS is empty' "$work/out" ||
+  fail '--text - empty private patterns refusal in CI is not attributable'
+if run_gate -- --text - <"$work/clean-pr.txt" >"$work/out" 2>&1; then
+  fail '--text - accepted empty private patterns locally without local test flag'
+fi
+run_gate MIRROR_CONTENT_LOCAL_TEST=1 -- --text - <"$work/clean-pr.txt" >/dev/null 2>&1 ||
+  fail '--text - refused clean text in local test mode'
+if run_gate MIRROR_CONTENT_LOCAL_TEST=1 -- --text-file "$work/tracked-pr.txt" >"$work/out" 2>&1; then
+  fail '--text-file accepted tracked forbidden text in local test mode'
+fi
+
+# Text mode refuses symlinks, missing files, and conflicting or extra arguments.
+ln -s "$work/clean-pr.txt" "$work/link-pr.txt"
+if run_check --text-file "$work/link-pr.txt" >"$work/out" 2>&1; then
+  fail '--text-file accepted a symlink'
+fi
+grep -Fq 'the text input is not a regular file' "$work/out" ||
+  fail '--text-file symlink refusal is not attributable'
+if run_check --text-file "$work/missing-pr.txt" >"$work/out" 2>&1; then
+  fail '--text-file accepted a missing file'
+fi
+if run_check --text - extra-arg <"$work/clean-pr.txt" >/dev/null 2>&1; then
+  fail '--text - accepted extra positional arguments'
+fi
+if run_check --pull-request --text - <"$work/clean-pr.txt" >/dev/null 2>&1; then
+  fail 'conflicting --pull-request and --text modes were accepted'
+fi
+
+# Text mode works outside a git repository using its sibling pattern file.
+(cd "$work" && env -u CI -u GITHUB_ACTIONS -u MIRROR_CONTENT_LOCAL_TEST \
+  "MIRROR_PRIVATE_CONTENT_PATTERNS=$private_patterns" \
+  "$repo/scripts/ci/release/check-mirror-content.sh" --text - <"$work/clean-pr.txt" >/dev/null) ||
+  fail '--text - failed outside a git repository'
+
 # The protected-base source-approval workflow runs the scan on every pull
 # request, from its own copy of the script and patterns.
 readonly APPROVAL="$ROOT/.gitea/workflows/source-approval.yml"

@@ -5,6 +5,8 @@
 #        check-mirror-content.sh --pull-request [--patterns FILE] [--no-gitleaks]
 #                                [--message-file FILE] BASE HEAD
 #        check-mirror-content.sh --tree [--patterns FILE] [HEAD]
+#        check-mirror-content.sh --text FILE|- [--patterns FILE]
+#        check-mirror-content.sh --text-file FILE [--patterns FILE]
 #
 # REMOTE_HEAD is the commit the mirror's main points at. Everything after it up
 # to HEAD (default: HEAD) is scanned: gitleaks over the range with the
@@ -30,12 +32,16 @@
 # the text. The shared policy core runs it with the tracked patterns, so a
 # committed home directory or similar fails before any push.
 #
+# --text and --text-file scan raw text (stdin when FILE is "-", or a regular
+# file) against the tracked and private patterns without needing a commit range,
+# so pull request titles and bodies can be pre-validated before creation.
+#
 # A pattern line may be followed by an "except: REGEX" line. Matches of the
 # exception are blanked from the text before the pattern is tested, so a rule
 # keeps its reviewed allow-list beside it.
 #
-# Without private patterns the range scans fail closed. Only a local test run
-# outside CI may scan with the tracked patterns alone, by setting
+# Without private patterns the range and text scans fail closed. Only a local
+# test run outside CI may scan with the tracked patterns alone, by setting
 # MIRROR_CONTENT_LOCAL_TEST=1; CI refuses that flag. The tree scan uses the
 # private patterns only when they are set.
 set -euo pipefail
@@ -45,15 +51,20 @@ fail() {
   exit 1
 }
 usage() {
-  printf 'usage: check-mirror-content.sh [--pull-request|--tree] [--patterns FILE] [--no-gitleaks] [--message-file FILE] BASE [HEAD]\n' >&2
+  printf 'usage: check-mirror-content.sh [--pull-request|--tree|--text FILE|-|--text-file FILE] [--patterns FILE] [--no-gitleaks] [--message-file FILE] [BASE [HEAD]]\n' >&2
   exit 2
 }
 
-mode=mirror patterns='' gitleaks=1 message_file=''
+mode='' patterns='' gitleaks=1 message_file='' text_file=''
+set_mode() {
+  [[ -z "$mode" ]] || usage
+  mode="$1"
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --pull-request) mode=pull-request ;;
-    --tree) mode=tree ;;
+    --pull-request) set_mode pull-request ;;
+    --tree) set_mode tree ;;
+    --text|--text-file) [[ $# -ge 2 ]] || usage; set_mode text; text_file="$2"; shift ;;
     --patterns) [[ $# -ge 2 ]] || usage; patterns="$2"; shift ;;
     --no-gitleaks) gitleaks=0 ;;
     --message-file) [[ $# -ge 2 ]] || usage; message_file="$2"; shift ;;
@@ -63,17 +74,27 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+[[ -n "$mode" ]] || mode=mirror
 case "$mode" in
   mirror) [[ $# -ge 1 && $# -le 2 ]] || usage ;;
   pull-request) [[ $# -eq 2 ]] || usage ;;
   tree) [[ $# -le 1 ]] || usage ;;
+  text) [[ $# -eq 0 ]] || usage ;;
 esac
 [[ -z "$message_file" || "$mode" == pull-request ]] || usage
+[[ -z "$text_file" || "$mode" == text ]] || usage
 
-root="$(git rev-parse --show-toplevel)"
-readonly root mode gitleaks message_file
-[[ -n "$patterns" ]] || patterns="$root/scripts/ci/release/public-content-patterns.txt"
-readonly patterns
+root=''
+if [[ "$mode" == text ]]; then
+  if [[ -z "$patterns" ]]; then
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    patterns="$script_dir/public-content-patterns.txt"
+  fi
+else
+  root="$(git rev-parse --show-toplevel)"
+  [[ -n "$patterns" ]] || patterns="$root/scripts/ci/release/public-content-patterns.txt"
+fi
+readonly root mode gitleaks message_file text_file patterns
 [[ -f "$patterns" && ! -L "$patterns" ]] || fail 'the public-content pattern file is missing'
 
 # Keep only pattern lines: blank lines and comments carry no pattern, and a
@@ -168,6 +189,20 @@ scan_tree() {
   fi
 }
 
+# scan_text LABEL PATTERN EXCEPT: report the line numbers in the text input
+# that match, at most twenty, never the matched text or the pattern.
+scan_text() {
+  local label="$1" lines
+  lines="$(PATTERN="$2" EXCEPT="$3" awk "$MATCH"' { if (hit($0)) print FNR }' \
+    "$text_input" 2>/dev/null | head -n 20 | tr '\n' ' ')"
+  if [[ -n "$lines" ]]; then
+    printf '[check-mirror-content] %s found in text at line(s): %s\n' "$label" "$lines" >&2
+    status=1
+  fi
+}
+
+text_input=''
+tmp_text=''
 case "$mode" in
   mirror)
     readonly base="$1" head="${2:-HEAD}"
@@ -200,8 +235,19 @@ case "$mode" in
     [[ "$head" == HEAD || -z "$(git -C "$root" status --porcelain --untracked-files=no)" ]] ||
       fail 'a tree scan of another commit needs a clean checkout'
     ;;
+  text)
+    if [[ "$text_file" == - ]]; then
+      tmp_text="$(mktemp)"
+      trap 'rm -f -- "$tmp_text"' EXIT
+      cat >"$tmp_text"
+      text_input="$tmp_text"
+    else
+      [[ -f "$text_file" && ! -L "$text_file" ]] || fail 'the text input is not a regular file'
+      text_input="$text_file"
+    fi
+    ;;
 esac
-readonly range="${range:-}"
+readonly range="${range:-}" text_input
 
 if [[ "$mode" == mirror && -z "$(git -C "$root" rev-list -n 1 "$range")" ]]; then
   printf '[check-mirror-content] no new commits to mirror\n'
@@ -209,7 +255,11 @@ if [[ "$mode" == mirror && -z "$(git -C "$root" rev-list -n 1 "$range")" ]]; the
 fi
 
 scan() {
-  if [[ "$mode" == tree ]]; then scan_tree "$@"; else scan_range "$@"; fi
+  case "$mode" in
+    tree) scan_tree "$@" ;;
+    text) scan_text "$@" ;;
+    *) scan_range "$@" ;;
+  esac
 }
 for index in "${!tracked_patterns[@]}"; do
   valid "pattern $((index + 1))" "${tracked_patterns[index]}" "${tracked_excepts[index]}"
@@ -223,6 +273,11 @@ done
 if [[ "$mode" == tree ]]; then
   [[ "$status" -eq 0 ]] || fail 'committed text carries what the public-content patterns refuse'
   printf '[check-mirror-content] tracked text at %s is clean\n' "$head"
+  exit 0
+fi
+if [[ "$mode" == text ]]; then
+  [[ "$status" -eq 0 ]] || fail 'text carries content that must not reach main or the public mirror'
+  printf '[check-mirror-content] text is clean\n'
   exit 0
 fi
 
