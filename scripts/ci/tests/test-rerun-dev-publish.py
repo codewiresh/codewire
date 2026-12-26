@@ -390,6 +390,48 @@ class MetalWorkerTriggerTests(unittest.TestCase):
         self.assertIn("already signed", log)
 
 
+POD_RUNTIME_JOB = 607
+
+
+def pod_runtime_jobs(state: str | None) -> list[dict]:
+    jobs = dev_jobs("success")
+    if state is not None:
+        jobs.append({"id": POD_RUNTIME_JOB, "run_id": DEV_RUN, "attempt": 1,
+                     "name": "Sign the pod-runtime image", "status": state})
+    return jobs
+
+
+def pod_runtime_forgejo(states, *, sign_log: str = WAITED_LOG, reruns=None) -> fx.FakeForgejo:
+    api = forgejo(states, reruns=None)
+    api.logs[POD_RUNTIME_JOB] = sign_log
+    api.reruns[POD_RUNTIME_JOB] = reruns or [204]
+    return api
+
+
+class PodRuntimeTriggerTests(unittest.TestCase):
+    def trigger(self, api: fx.FakeForgejo, own_run: int = CI_RUN, wait: float = 60):
+        clock = Clock()
+        lines: list[str] = []
+        status = publish.pod_runtime_trigger(
+            api, SHA, TREE, own_run, wait_seconds=wait, poll_seconds=10,
+            sleep=clock.sleep, clock=clock, log=lines.append,
+        )
+        return status, "\n".join(lines), clock
+
+    def test_reruns_pod_runtime_sign_job_that_finished_before_verdict(self) -> None:
+        api = pod_runtime_forgejo(pod_runtime_jobs("success"))
+        status, log, _ = self.trigger(api)
+        self.assertEqual((status, api.posts), (0, [f"/actions/jobs/{POD_RUNTIME_JOB}/rerun"]))
+        self.assertIn(f"reran Deploy Dev run {DEV_RUN}'s pod-runtime sign job {POD_RUNTIME_JOB}", log)
+
+    def test_skips_pod_runtime_sign_job_already_signed(self) -> None:
+        line = "Verified and signed the exact pod-runtime image in Harbor, verified by ci.yaml run 41"
+        api = pod_runtime_forgejo(pod_runtime_jobs("success"), sign_log=fx.log_lines(line))
+        status, log, _ = self.trigger(api)
+        self.assertEqual((status, api.posts), (0, []))
+        self.assertIn("already signed", log)
+
+
 class CiWorkflowTests(unittest.TestCase):
     """Only CI's final job, on a push to main after a green verdict, reruns."""
 
@@ -472,7 +514,8 @@ class ContractTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".gitea/workflows/deploy-dev.yaml").read_text())
         names = {job["name"] for job in workflow["jobs"].values()}
         for name in (publish.SELECTION_JOB, *publish.BUILD_JOBS, publish.PUBLISH_JOB,
-                     publish.EGRESS_SIGN_JOB, publish.METAL_WORKER_SIGN_JOB):
+                     publish.EGRESS_SIGN_JOB, publish.METAL_WORKER_SIGN_JOB,
+                     publish.POD_RUNTIME_SIGN_JOB):
             self.assertIn(name, names)
         publish_job = next(job for job in workflow["jobs"].values() if job["name"] == publish.PUBLISH_JOB)
         self.assertEqual(

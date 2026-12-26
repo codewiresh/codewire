@@ -704,9 +704,11 @@ tag_line="$(grep -n 'egress-image-tag.sh tag' <<<"$egress_sign_job" | cut -d: -f
 [[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the cw-egress sign job does not check the source tag, then sign, then tag, in that order'
-# The standard pod-runtime image (#5602) is built and signed the same way, and
-# also never delivered: its build waits for the publish job, takes the kernels
-# only from the parts cache, and nothing on the delivery path waits for it.
+# The standard pod-runtime image (#5602) is built and signed on the run that
+# holds the delivery turn, and never delivered: because it consumes nothing
+# from publish-runtime-images, its build starts right after dev-delivery-turn
+# in parallel with the delivery image builds, takes the kernels only from the
+# parts cache, and nothing on the delivery path waits for it.
 [[ -n "$pod_build_job" && -n "$pod_sign_job" ]] || fail 'the pod-runtime build or sign job is missing'
 # A protected build refuses any untracked file in its source tree, so the
 # image's context is assembled under the ignored .local-runtime/.
@@ -715,10 +717,13 @@ grep -qF -- '--output "$GITHUB_WORKSPACE/.local-runtime/pod-runtime-context"' <<
   fail 'the pod-runtime context is not assembled under the ignored .local-runtime/'
 git -C "$ROOT" check-ignore -q .local-runtime/pod-runtime-context/Dockerfile ||
   fail 'the pod-runtime context path is not ignored, so a protected build would refuse it'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$pod_build_job" ||
-  fail 'the pod-runtime build does not wait for the delivery turn and the publish job'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$pod_build_job" ||
+  fail 'the pod-runtime build does not start right after deploy-selection and dev-delivery-turn'
+if grep -E '^    needs:.*publish-runtime-images' <<<"$pod_build_job"; then
+  fail 'the pod-runtime build must not serialize behind publish-runtime-images'
+fi
 grep -Fq '    if: ${{ always() && ' <<<"$pod_build_job" ||
-  fail 'the pod-runtime build does not run once publish has finished or been skipped'
+  fail 'the pod-runtime build does not guard its start condition with always()'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$pod_build_job" ||
   fail 'the pod-runtime build runs on a commit that does not hold the delivery turn'
 grep -Fq 'LOCAL_RUNTIME_LINUX_X86_64_ONLY=1 LOCAL_RUNTIME_CPUS=16 LOCAL_RUNTIME_JOBS=12 CARGO_BUILD_JOBS=4' <<<"$pod_build_job" ||

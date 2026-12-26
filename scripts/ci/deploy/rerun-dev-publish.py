@@ -60,6 +60,8 @@ EGRESS_SIGN_JOB = "Sign the cw-egress image"
 EGRESS_SIGNED = ("Verified and signed the exact cw-egress image", "cw-egress image already signed")
 METAL_WORKER_SIGN_JOB = "Sign the metal-worker image"
 METAL_WORKER_SIGNED = ("Verified and signed the exact metal-worker image", "metal-worker image already signed")
+POD_RUNTIME_SIGN_JOB = "Sign the pod-runtime image"
+POD_RUNTIME_SIGNED = ("Verified and signed the exact pod-runtime image", "pod-runtime image already signed")
 # dispatch-deploy-dev.sh prints this once promote-dev accepted the commit.
 DELIVERED = "[dispatch-deploy-dev] accepted canonical source {sha} as deploy run"
 DEFAULT_WAIT_SECONDS = 600
@@ -312,6 +314,26 @@ def metal_worker_trigger(
     )
 
 
+def pod_runtime_trigger(
+    api,
+    sha: str,
+    tree: str,
+    own_run_id: int,
+    *,
+    wait_seconds: float = DEFAULT_WAIT_SECONDS,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    log: Callable[[str], None] = print,
+) -> int:
+    """0 when nothing is owed or the pod-runtime sign job was started; 1 on a missed trigger."""
+    return single_sign_trigger(
+        api, sha, tree, own_run_id,
+        job_name=POD_RUNTIME_SIGN_JOB, label="pod-runtime", signed_markers=POD_RUNTIME_SIGNED,
+        wait_seconds=wait_seconds, poll_seconds=poll_seconds, sleep=sleep, clock=clock, log=log,
+    )
+
+
 def seconds(environ: dict[str, str], key: str, default: int) -> int:
     value = environ.get(key, "")
     if not value:
@@ -351,7 +373,8 @@ def main() -> int:
     delivered = trigger(api, sha, tree, int(run_id), **bounds)
     signed = egress_trigger(api, sha, tree, int(run_id), **bounds)
     metal_signed = metal_worker_trigger(api, sha, tree, int(run_id), **bounds)
-    return max(delivered, signed, metal_signed)
+    pod_runtime_signed = pod_runtime_trigger(api, sha, tree, int(run_id), **bounds)
+    return max(delivered, signed, metal_signed, pod_runtime_signed)
 
 
 if __name__ == "__main__":

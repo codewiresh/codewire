@@ -1303,12 +1303,12 @@ jobs:
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
   # deployments/k8s/orchestration/pod-runtime-image.digest decides what a
-  # deployment runs. It builds only on the run that holds the delivery turn,
-  # once its publish job has finished or been skipped, so a deferred or
-  # replaced commit never builds and nothing on the delivery path needs it.
-  # Its local runtime takes the kernels from the release parts cache and
-  # never builds one: a cache miss skips the image for this commit, and the
-  # pin stays where it was.
+  # deployment runs. It builds only on the run that holds the delivery turn, so
+  # a deferred or replaced commit never builds and nothing on the delivery path
+  # needs it. It consumes nothing from publish-runtime-images, so it starts in
+  # parallel right after dev-delivery-turn. Its local runtime takes the kernels
+  # from the release parts cache and never builds one: a cache miss skips the
+  # image for this commit, and the pin stays where it was.
   build-pod-runtime-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the pod-runtime image
@@ -1318,7 +1318,7 @@ jobs:
     # releases with the kernels cached and four cw build jobs; at two jobs a
     # build it is estimated at 40 to 60, and the image adds a few minutes.
     timeout-minutes: 90
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    needs: [deploy-selection, dev-delivery-turn]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.pod_runtime_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.pod-runtime_candidate_ref }}
@@ -1365,12 +1365,13 @@ jobs:
       # (LOCAL_RUNTIME_NO_BUILD), whose miss exits 4 and skips the image.
       # The image needs only the Linux x86_64 target, so the aarch64 parts the
       # macOS target needs are left out (LOCAL_RUNTIME_LINUX_X86_64_ONLY).
-      # This job runs only after publish-runtime-images finishes (and one at a
-      # time via pod-runtime-build-in-flight.py) on the 59-vCPU-limit, 20 GiB
-      # trusted warm VM, so each builder container may burst up to 16 cores
-      # (LOCAL_RUNTIME_CPUS) while keeping Cargo parallelism bounded for the
-      # 20 GiB RAM ceiling (LOCAL_RUNTIME_JOBS=12 for cw, CARGO_BUILD_JOBS=4
-      # for the parallel guest root).
+      # This job runs in parallel with the delivery image builds (which offload
+      # compilation to remote BuildKit and leave the trusted warm VM mostly
+      # idle) and one at a time via pod-runtime-build-in-flight.py on the
+      # 59-vCPU-limit, 20 GiB trusted warm VM, so each builder container may
+      # burst up to 16 cores (LOCAL_RUNTIME_CPUS) while keeping Cargo
+      # parallelism bounded for the 20 GiB RAM ceiling (LOCAL_RUNTIME_JOBS=12
+      # for cw, CARGO_BUILD_JOBS=4 for the parallel guest root).
       - name: Build the local runtime's Linux side
         id: runtime
         if: ${{ steps.existing.outputs.state == 'absent' }}
