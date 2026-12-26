@@ -2301,6 +2301,20 @@ mod tests {
             Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cmdline" })
         ));
 
+        // Dropping `codewire.nested_kvm=1` from a nested cmdline must also fail allowlist validation.
+        let mut stripped_cmdline = nested_cmd.clone();
+        let cmdline_idx = stripped_cmdline
+            .arguments
+            .iter()
+            .position(|arg| arg == "--cmdline")
+            .unwrap()
+            + 1;
+        stripped_cmdline.arguments[cmdline_idx] = OsString::from(standard_cmdline);
+        assert!(matches!(
+            stripped_cmdline.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cmdline" })
+        ));
+
         let nested_hotplug = standard
             .with_live_resize_headroom(Some(16), Some(2048))
             .unwrap()

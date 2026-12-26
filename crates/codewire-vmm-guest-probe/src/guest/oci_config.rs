@@ -1067,16 +1067,25 @@ mod tests {
 
         // Kernel command-line parser fails closed by default and refuses confidential SEV-SNP.
         assert!(!crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 rdinit=/init panic=-1 psi=1 quiet"
+        ));
+        assert!(!crate::hosted_control::nested_kvm_from_command_line(
             "console=ttyS0 codewire.hosted_broker=1"
         ));
         assert!(!crate::hosted_control::nested_kvm_from_command_line(
             "console=ttyS0 codewire.nested_kvm=10 xcodewire.nested_kvm=1"
         ));
         assert!(crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 rdinit=/init panic=-1 psi=1 quiet codewire.nested_kvm=1"
+        ));
+        assert!(crate::hosted_control::nested_kvm_from_command_line(
             "console=ttyS0 codewire.hosted_broker=1 codewire.nested_kvm=1"
         ));
         assert!(!crate::hosted_control::nested_kvm_from_command_line(
             "console=ttyS0 codewire.hosted_broker=1 codewire.confidential=1 codewire.nested_kvm=1"
+        ));
+        assert!(!crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 codewire.confidential=1 codewire.nested_kvm=1"
         ));
     }
 }
