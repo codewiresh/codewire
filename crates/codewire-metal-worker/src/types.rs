@@ -393,6 +393,16 @@ pub struct NodeCapacity {
     /// Ready pre-booted warm-pool standby counts on this node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warm_pool: Vec<WarmPoolSlotHint>,
+    /// CoW-accounted idle warm-pool memory footprint (MiB, including per-VM VMM
+    /// overhead) already included in `used_memory_mib`. `Some(_)` signals a
+    /// CoW-aware worker that evicts idle warm standbys before rejecting active
+    /// VMs; `None` signals a legacy worker charging 100% nominal RAM per slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_pool_memory_mib: Option<u32>,
+    /// Per-slot CoW idle memory footprint (MiB, including per-VM overhead)
+    /// accounted for each ready warm-pool standby on this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_pool_slot_memory_mib: Option<u32>,
     /// OCI image references currently cached locally on this node for warm
     /// standby or fast restore affinity.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -8,7 +8,8 @@ use axum::http::{Request, StatusCode};
 use codewire_metal_worker::cgroup::InMemoryCgroupManager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::memory_budget::{
-    DEFAULT_WORKER_MEMORY_HEADROOM_MIB, PER_VM_MEMORY_OVERHEAD_MIB,
+    DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB, DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+    PER_VM_MEMORY_OVERHEAD_MIB, WorkerMemoryPressure, idle_warm_slot_footprint_mib,
 };
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::server::{ServerState, build_router};
@@ -102,14 +103,15 @@ async fn delete_vm(app: &axum::Router, vm_id: &str) -> StatusCode {
 }
 
 #[tokio::test]
-async fn warm_pool_and_cgroup_cap_reject_12gib_vm_with_503_instead_of_overcommit() {
+async fn cow_warm_pool_accounts_idle_working_set_evicts_idle_first_and_never_overcommits_active() {
     let dir = tempfile::tempdir().unwrap();
     let vmm = Arc::new(InProcessVmmBackend::new());
-    // 8 resident warm-pool VMs of 1 GiB each (mirrors Dev cgroup OOM incident).
+    // 8 idle 1 GiB warm standbys: CoW footprint = 8 * (96 + 128) = 1,792 MiB
+    // instead of 9,216 MiB nominal.
     vmm.set_scheduler_hints(
         vec![WarmPoolSlotHint {
             vcpus: 1,
-            memory_mib: 1024,
+            memory_mib: 1_024,
             disk_gib: 120,
             image_ref: None,
             ready_count: 8,
@@ -117,8 +119,7 @@ async fn warm_pool_and_cgroup_cap_reject_12gib_vm_with_503_instead_of_overcommit
         Vec::new(),
     );
 
-    // Worker config advertises 256 GiB host RAM, while the enclosing Pod
-    // cgroup v2 `memory.max` is capped at 16 GiB (16,384 MiB).
+    // Worker config advertises 256 GiB host RAM while Pod cgroup caps at 16 GiB.
     let manager = Arc::new(
         MetalVmManager::new(
             WorkerConfig {
@@ -133,7 +134,7 @@ async fn warm_pool_and_cgroup_cap_reject_12gib_vm_with_503_instead_of_overcommit
             },
             Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384)),
             Arc::new(InMemoryNetnsManager::default()),
-            vmm,
+            vmm.clone(),
         )
         .unwrap(),
     );
@@ -142,43 +143,68 @@ async fn warm_pool_and_cgroup_cap_reject_12gib_vm_with_503_instead_of_overcommit
         auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
-    let expected_warm_and_base =
-        DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 8 * (1024 + PER_VM_MEMORY_OVERHEAD_MIB);
+    let slot_cow_mib = idle_warm_slot_footprint_mib(
+        1_024,
+        PER_VM_MEMORY_OVERHEAD_MIB,
+        DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+    );
+    let expected_warm_mib = 8 * slot_cow_mib;
+    let expected_warm_and_base = DEFAULT_WORKER_MEMORY_HEADROOM_MIB + expected_warm_mib;
     let cap = get_capacity(&app).await;
     assert_eq!(
         cap.total_memory_mib, 16_384,
         "/v1/capacity must clamp total_memory_mib to the Pod cgroup limit"
     );
+    assert_eq!(cap.warm_pool_memory_mib, Some(expected_warm_mib));
+    assert_eq!(cap.warm_pool_slot_memory_mib, Some(slot_cow_mib));
     assert_eq!(
         cap.used_memory_mib, expected_warm_and_base,
-        "/v1/capacity must reserve worker base headroom plus warm-pool VMs and per-VM overhead"
+        "/v1/capacity must reserve worker headroom plus CoW idle warm-pool working set"
     );
 
-    // 12 GiB guest VM would overcommit the 16 GiB Pod cgroup -> must reject with 503.
-    let status_12g = post_create_vm(&app, &make_create_req("sandbox-12g", 4, 12_288)).await;
-    assert_eq!(status_12g, StatusCode::SERVICE_UNAVAILABLE);
-
-    // 4 GiB guest VM fits within the remaining 6,656 MiB headroom -> 201 Created.
-    let status_4g_a = post_create_vm(&app, &make_create_req("sandbox-4g-a", 2, 4_096)).await;
-    assert_eq!(status_4g_a, StatusCode::CREATED);
-
-    let cap_after_a = get_capacity(&app).await;
+    // 12 GiB active VM (12,416 MiB nominal) fits cleanly alongside the 8 CoW
+    // idle slots (512 + 1,792 + 12,416 = 14,720 <= 16,384) with zero eviction.
     assert_eq!(
-        cap_after_a.used_memory_mib,
-        expected_warm_and_base + 4_096 + PER_VM_MEMORY_OVERHEAD_MIB
+        post_create_vm(&app, &make_create_req("sandbox-12g", 4, 12_288)).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(vmm.evicted_warm_standby_count(), 0);
+    let cap_after_12g = get_capacity(&app).await;
+    assert_eq!(
+        cap_after_12g.used_memory_mib,
+        expected_warm_and_base + 12_288 + PER_VM_MEMORY_OVERHEAD_MIB
     );
 
-    // Second 4 GiB guest VM exceeds remaining headroom -> 503 Service Unavailable.
-    let status_4g_b = post_create_vm(&app, &make_create_req("sandbox-4g-b", 2, 4_096)).await;
-    assert_eq!(status_4g_b, StatusCode::SERVICE_UNAVAILABLE);
-
-    // Destroying the first 4 GiB VM releases its guest + overhead reservation cleanly.
+    // A 3 GiB active VM (3,200 MiB) needs 15,616 MiB total active, which fits
+    // within 15,872 MiB allocatable ONLY after evicting idle warm standbys!
     assert_eq!(
-        delete_vm(&app, "sandbox-4g-a").await,
+        post_create_vm(&app, &make_create_req("sandbox-3g-evict", 2, 3_072)).await,
+        StatusCode::CREATED
+    );
+    assert!(
+        vmm.evicted_warm_standby_count() >= 7,
+        "must evict enough idle warm slots to keep active + idle + headroom <= 16384 MiB"
+    );
+
+    // A further 1 GiB VM (1,152 MiB) would exceed 100% nominal active ceiling
+    // (12,416 + 3,200 + 1,152 = 16,768 > 15,872) -> must fail closed with 503.
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-1g-over", 1, 1_024)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Destroying both active VMs releases 100% of their nominal reservations.
+    assert_eq!(delete_vm(&app, "sandbox-12g").await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        delete_vm(&app, "sandbox-3g-evict").await,
         StatusCode::NO_CONTENT
     );
     let cap_after_delete = get_capacity(&app).await;
-    assert_eq!(cap_after_delete.used_memory_mib, expected_warm_and_base);
+    let remaining_warm = cap_after_delete.warm_pool_memory_mib.unwrap_or(0);
+    assert_eq!(
+        cap_after_delete.used_memory_mib,
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB + remaining_warm
+    );
 }
 
 #[tokio::test]
@@ -221,18 +247,29 @@ async fn worker_base_and_vmm_overhead_prevent_full_cgroup_packing_even_without_w
 }
 
 #[tokio::test]
-async fn large_shape_warm_standby_is_admitted_without_double_counting_memory() {
+async fn large_shape_warm_standby_reserves_100pct_active_ram_on_claim_and_evicts_non_matching_first()
+ {
     let dir = tempfile::tempdir().unwrap();
     let vmm = Arc::new(InProcessVmmBackend::new());
-    // 32 GiB node with 1 ready 8c/16G warm standby (16,512 MiB) already resident.
+    // 32 GiB node with 1 ready 8c/16G warm standby + 2 idle 1c/1G standbys.
+    // Total CoW idle footprint = 3 * 224 = 672 MiB.
     vmm.set_scheduler_hints(
-        vec![WarmPoolSlotHint {
-            vcpus: 8,
-            memory_mib: 16_384,
-            disk_gib: 20,
-            image_ref: None,
-            ready_count: 1,
-        }],
+        vec![
+            WarmPoolSlotHint {
+                vcpus: 8,
+                memory_mib: 16_384,
+                disk_gib: 20,
+                image_ref: None,
+                ready_count: 1,
+            },
+            WarmPoolSlotHint {
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 20,
+                image_ref: None,
+                ready_count: 2,
+            },
+        ],
         Vec::new(),
     );
 
@@ -259,19 +296,27 @@ async fn large_shape_warm_standby_is_admitted_without_double_counting_memory() {
         auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
-    // Claiming the ready 8c/16G warm standby transfers its already-accounted
-    // 16,512 MiB from warm_pool to active instead of double-counting (which
-    // would exceed 32,768 - 512 = 32,256 MiB and falsely return 503).
+    // Claiming the ready 8c/16G warm standby credits only its 224 MiB idle CoW
+    // slot while strictly reserving 100% of its 16,512 MiB active footprint.
     assert_eq!(
         post_create_vm(&app, &make_create_req("sandbox-8c-16g-warm", 8, 16_384)).await,
         StatusCode::CREATED
     );
 
-    // Clear the warm standby hint to reflect the standby having been popped.
-    vmm.set_scheduler_hints(Vec::new(), Vec::new());
+    // Pop the claimed 8c/16G slot while leaving the 2 idle 1c/1G slots resident.
+    vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 2,
+        }],
+        Vec::new(),
+    );
 
-    // A second 8c/16G cold boot exceeds 32,256 MiB (16,512 + 16,512 = 33,024)
-    // and must still fail closed with 503.
+    // A second 8c/16G VM exceeds 32,256 MiB allocatable (16,512 + 16,512 = 33,024)
+    // and must fail closed with 503 even after evicting the 2 idle 1c/1G slots.
     assert_eq!(
         post_create_vm(&app, &make_create_req("sandbox-8c-16g-second", 8, 16_384)).await,
         StatusCode::SERVICE_UNAVAILABLE
@@ -279,30 +324,80 @@ async fn large_shape_warm_standby_is_admitted_without_double_counting_memory() {
 }
 
 #[tokio::test]
-async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503() {
+async fn real_cgroup_rss_guardrail_fails_closed_even_when_nominal_accounting_has_headroom() {
     let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384));
     let vmm = Arc::new(InProcessVmmBackend::new());
-    // Mirror Dev 16 GiB worker during the 2c/8G -> 4c/8G refill window (#8109):
-    // 3x 1 GiB standbys ready (3 * 1152 = 3456 MiB) + 1x 8 GiB burst standby
-    // (8c/8192MiB/20GiB) currently mid-boot (8320 MiB) = 11776 MiB warm_pool.
     vmm.set_scheduler_hints(
         vec![WarmPoolSlotHint {
             vcpus: 1,
             memory_mib: 1_024,
             disk_gib: 20,
             image_ref: None,
-            ready_count: 3,
+            ready_count: 2,
         }],
         Vec::new(),
     );
-    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
-        vcpus: 4,
-        memory_mib: 8_192,
-        disk_gib: 20,
-        image_ref: None,
-        ready_count: 1,
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-rss-guardrail".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap(),
+    );
+    let app = build_router(ServerState {
+        manager,
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
+    // Simulate kernel cgroup real RSS already within 512 MiB headroom of the
+    // 16 GiB ceiling (15,900 + 512 > 16,384) while active nominal = 0.
+    // Admission evicts idle warm standbys first, then STILL fails closed with
+    // 503 because real RSS remained above the safety ceiling.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(15_900),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-rss-blocked", 1, 1_024)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        vmm.evicted_warm_standby_count() > 0,
+        "real RSS breach must evict idle warm standbys before failing closed"
+    );
+
+    // Once real cgroup RSS drops back below ceiling - headroom, admission succeeds.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(8_192),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-rss-ok", 1, 1_024)).await,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    // Fill a 16 GiB node tightly with active VMs + 1 in-flight matching 4c/8G
+    // warm standby (224 MiB CoW) so the remaining headroom (8,192 MiB) is
+    // 128 MiB short of 8,320 MiB until the in-flight standby promotes and
+    // supplies its 224 MiB CoW warm credit.
     let manager = Arc::new(
         MetalVmManager::new(
             WorkerConfig {
@@ -319,24 +414,36 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
             Arc::new(InMemoryNetnsManager::default()),
             vmm.clone(),
         )
-        .unwrap()
-        .with_cpu_burst_max_vcpus(8),
+        .unwrap(),
     );
     let app = build_router(ServerState {
         manager,
         auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
-    // Non-matching 12 GiB VM must fail closed immediately with 503 (never wait
-    // on an unrelated 8 GiB refill).
+    // Active VM consumes 7,424 + 128 = 7,552 MiB, leaving 15,872 - 7,552 = 8,320 MiB.
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_424)).await,
+        StatusCode::CREATED
+    );
+    // In-flight 4c/8G standby reserves 224 MiB CoW -> available drops to 8,096 MiB < 8,320 MiB.
+    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 20,
+        image_ref: None,
+        ready_count: 1,
+    });
+
+    // Non-matching 12 GiB VM fails closed immediately with 503.
     assert_eq!(
         post_create_vm(&app, &make_create_req("sandbox-12g-mismatch", 4, 12_288)).await,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // Matching 4c/8G VM waits for the in-flight 4c/8G refill to promote into
-    // `ready`, claims its warm credit, and succeeds with 201 Created without
-    // exceeding the 16 GiB cgroup ceiling.
+    // Matching 4c/8G VM waits for the in-flight 4c/8G refill to promote,
+    // claims its 224 MiB CoW credit, and reserves 100% of its 8,320 MiB nominal
+    // footprint (7,552 + 8,320 = 15,872 <= 15,872 MiB).
     let vmm_bg = Arc::clone(&vmm);
     let refill_task = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -353,24 +460,6 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
 async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot() {
     let dir = tempfile::tempdir().unwrap();
     let vmm = Arc::new(InProcessVmmBackend::new());
-    vmm.set_scheduler_hints(
-        vec![WarmPoolSlotHint {
-            vcpus: 1,
-            memory_mib: 1_024,
-            disk_gib: 20,
-            image_ref: None,
-            ready_count: 3,
-        }],
-        Vec::new(),
-    );
-    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
-        vcpus: 4,
-        memory_mib: 8_192,
-        disk_gib: 20,
-        image_ref: None,
-        ready_count: 1,
-    });
-
     let manager = Arc::new(
         MetalVmManager::new(
             WorkerConfig {
@@ -387,17 +476,27 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
             Arc::new(InMemoryNetnsManager::default()),
             vmm.clone(),
         )
-        .unwrap()
-        .with_cpu_burst_max_vcpus(8),
+        .unwrap(),
     );
     let app = build_router(ServerState {
         manager,
         auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
-    // When the in-flight 8 GiB refill fails, its 8320 MiB reservation drops to
-    // 0 and the woken 4c/8G create succeeds as a cold boot (3456 + 8320 + 512
-    // = 12288 <= 16384 MiB).
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_424)).await,
+        StatusCode::CREATED
+    );
+    vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 20,
+        image_ref: None,
+        ready_count: 1,
+    });
+
+    // When the in-flight 4c/8G refill fails, its 224 MiB CoW reservation drops
+    // to 0 and the woken 4c/8G create succeeds as a cold boot (7,552 + 8,320 = 15,872).
     let vmm_bg = Arc::clone(&vmm);
     let refill_task = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

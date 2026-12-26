@@ -99,8 +99,9 @@ pub const CW_METAL_OCI_WARM_STANDBY_MAX_ENV: &str = "CW_METAL_OCI_WARM_STANDBY_M
 /// torn down back to 0 RAM (default `300`, max `3600`).
 pub const CW_METAL_OCI_WARM_STANDBY_TTL_SECS_ENV: &str = "CW_METAL_OCI_WARM_STANDBY_TTL_SECS";
 
-/// Maximum total standby VMs allowed per worker node.
-const MAX_WARM_POOL_TOTAL: usize = 16;
+/// Maximum total standby VMs allowed per worker node (bounded further by
+/// `WarmPoolMemoryCap`, `WorkerMemoryBudget`, and live RSS/PSI guardrails).
+const MAX_WARM_POOL_TOTAL: usize = 64;
 const DEFAULT_OCI_WARM_STANDBY_MAX: usize = 1;
 const MAX_OCI_WARM_STANDBY_MAX: usize = 4;
 const DEFAULT_OCI_WARM_STANDBY_TTL_SECS: u64 = 300;
@@ -553,6 +554,7 @@ struct InFlightWarmStandby {
 struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
     memory_cap: crate::memory_budget::WarmPoolMemoryCap,
+    cow_working_set_mib: u32,
     /// Lock ordering invariant: whenever both `oci_targets` and `ready` are
     /// acquired together, ALWAYS lock `oci_targets` before `ready`.
     ready: Mutex<HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>>,
@@ -1191,6 +1193,23 @@ impl HostedGuestVmmBackend {
                         max_memory_mib,
                         max_memory_percent,
                     };
+                    let cow_working_set_mib = match std::env::var(
+                        crate::memory_budget::CW_METAL_WARM_POOL_IDLE_COW_MIB_ENV,
+                    ) {
+                        Ok(raw) => {
+                            crate::memory_budget::parse_warm_standby_cow_working_set_mib(&raw)
+                                .map_err(|msg| {
+                                    anyhow!(
+                                        "{}: {msg}",
+                                        crate::memory_budget::CW_METAL_WARM_POOL_IDLE_COW_MIB_ENV
+                                    )
+                                })?
+                                .unwrap_or(
+                                    crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+                                )
+                        }
+                        Err(_) => crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+                    };
                     let oci_lru_max = std::env::var(CW_METAL_OCI_WARM_STANDBY_MAX_ENV)
                         .ok()
                         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1204,6 +1223,7 @@ impl HostedGuestVmmBackend {
                     Some(WarmPoolState {
                         targets,
                         memory_cap,
+                        cow_working_set_mib,
                         ready: Mutex::new(HashMap::new()),
                         in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
                         in_flight_standby: Mutex::new(None),
@@ -1303,6 +1323,17 @@ impl HostedGuestVmmBackend {
                 .map(|q| u64::try_from(q.len()).unwrap_or(u64::MAX))
                 .fold(0_u64, u64::saturating_add);
             metrics.set_standby_ready(total_ready);
+            let cow_mib = self.warm_pool_cow_working_set_mib();
+            let ready_mib = ready.iter().fold(0_u64, |acc, (key, queue)| {
+                let per_vm = u64::from(crate::memory_budget::idle_warm_slot_footprint_mib(
+                    key.shape.memory_mib,
+                    crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+                    cow_mib,
+                ));
+                let count = u64::try_from(queue.len()).unwrap_or(u64::MAX);
+                acc.saturating_add(count.saturating_mul(per_vm))
+            });
+            metrics.set_warm_pool_memory_mib(ready_mib);
         }
     }
 
@@ -2355,6 +2386,43 @@ impl HostedGuestVmmBackend {
         };
         loop {
             self.reap_expired_oci_warm_targets().await;
+            let pressure_action = {
+                let budget = self
+                    .memory_budget
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                budget.map(|b| b.evaluate_warm_pool_pressure(b.memory_pressure()))
+            };
+            if pressure_action == Some(crate::memory_budget::WarmPoolPressureAction::EvictIdle) {
+                let outcome = self
+                    .evict_idle_warm_standbys(
+                        1,
+                        None,
+                        crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+                    )
+                    .await;
+                if outcome.evicted_count > 0 {
+                    tracing::warn!(
+                        evicted = outcome.evicted_count,
+                        reclaimed_mib = outcome.reclaimed_mib,
+                        "proactively evicted idle warm-pool standby under host memory pressure"
+                    );
+                }
+                let _ =
+                    tokio::time::timeout(WARM_POOL_RETRY_BACKOFF, pool.refill_notify.notified())
+                        .await;
+                continue;
+            }
+            if pressure_action == Some(crate::memory_budget::WarmPoolPressureAction::PauseRefill) {
+                tracing::warn!(
+                    "pausing warm-pool standby refill: host cgroup RSS/PSI guardrail active"
+                );
+                let _ =
+                    tokio::time::timeout(WARM_POOL_RETRY_BACKOFF, pool.refill_notify.notified())
+                        .await;
+                continue;
+            }
             let (needed, had_unadmittable_deficit) = {
                 // Lock ordering invariant: acquire `oci_targets` before `ready`
                 // (matching `record_oci_warm_target` and
@@ -2374,9 +2442,10 @@ impl HostedGuestVmmBackend {
                 let warm_mib = budget.as_ref().map_or(0, |b| {
                     let ready_mib = guard.iter().fold(0_u32, |acc, (key, queue)| {
                         let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
-                        let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                        let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
                             key.shape.memory_mib,
                             b.per_vm_overhead_mib(),
+                            pool.cow_working_set_mib,
                         );
                         acc.saturating_add(count.saturating_mul(per_vm))
                     });
@@ -2444,9 +2513,10 @@ impl HostedGuestVmmBackend {
                         .await;
                 continue;
             }
-            let standby_footprint = crate::memory_budget::vm_memory_footprint_mib(
+            let standby_footprint = crate::memory_budget::idle_warm_slot_footprint_mib(
                 shape.memory_mib,
                 crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+                pool.cow_working_set_mib,
             );
             let in_flight_guard = InFlightStandbyMemGuard::acquire(
                 pool,
@@ -3976,21 +4046,116 @@ impl VmmBackend for HostedGuestVmmBackend {
         (warm_pool, cached_images.into_iter().collect())
     }
 
+    fn warm_pool_cow_working_set_mib(&self) -> u32 {
+        self.warm_pool.as_ref().map_or(
+            crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            |pool| pool.cow_working_set_mib,
+        )
+    }
+
     fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
         let Some(pool) = self.warm_pool.as_ref() else {
             return 0;
         };
         let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
         let ready_mib = ready.iter().fold(0_u32, |acc, (key, queue)| {
-            let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+            let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
                 key.shape.memory_mib,
                 per_vm_overhead_mib,
+                pool.cow_working_set_mib,
             );
             let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
             acc.saturating_add(count.saturating_mul(per_vm))
         });
         let in_flight_mib = pool.in_flight_memory_mib.load(Ordering::Acquire);
         ready_mib.saturating_add(in_flight_mib)
+    }
+
+    async fn evict_idle_warm_standbys(
+        &self,
+        target_reclaim_mib: u32,
+        preserve: Option<&crate::vmm::WarmStandbyEvictionPreserve>,
+        per_vm_overhead_mib: u32,
+    ) -> crate::vmm::WarmStandbyEvictionOutcome {
+        let Some(pool) = self.warm_pool.as_ref() else {
+            return crate::vmm::WarmStandbyEvictionOutcome::default();
+        };
+        let (victims, reclaimed_mib) = {
+            let oci_targets = pool
+                .oci_targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let oci_ref_by_build: HashMap<&str, &str> = oci_targets
+                .iter()
+                .map(|t| (t.image.build_id.as_str(), t.image.image_ref.as_str()))
+                .collect();
+            let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let candidates: Vec<
+                crate::hosted_guest_warm_pool::WarmQueueEvictionCandidate<WarmPoolKey>,
+            > = ready
+                .iter()
+                .filter(|(_, q)| !q.is_empty())
+                .map(|(key, q)| {
+                    let image_ref = key.oci_build_id.as_ref().and_then(|build_id| {
+                        q.front()
+                            .and_then(|s| s.custom_image.as_ref().map(|c| c.image_ref.clone()))
+                            .or_else(|| {
+                                oci_ref_by_build
+                                    .get(build_id.as_str())
+                                    .map(|s| (*s).to_owned())
+                            })
+                    });
+                    crate::hosted_guest_warm_pool::WarmQueueEvictionCandidate {
+                        key: key.clone(),
+                        vcpus: key.shape.vcpus,
+                        memory_mib: key.shape.memory_mib,
+                        disk_gib: key.shape.disk_gib,
+                        is_custom_oci: key.oci_build_id.is_some(),
+                        image_ref,
+                        ready_count: q.len(),
+                    }
+                })
+                .collect();
+            let picks = crate::hosted_guest_warm_pool::select_idle_eviction_keys(
+                &candidates,
+                target_reclaim_mib,
+                preserve,
+                per_vm_overhead_mib,
+                pool.cow_working_set_mib,
+            );
+            let mut popped = Vec::with_capacity(picks.len());
+            let mut reclaimed = 0_u32;
+            for (key, slot_mib) in picks {
+                if let Some(standby) = ready.get_mut(&key).and_then(VecDeque::pop_front) {
+                    popped.push(standby);
+                    reclaimed = reclaimed.saturating_add(slot_mib);
+                }
+            }
+            if !popped.is_empty() {
+                self.sync_warm_pool_ready_gauge(&ready);
+            }
+            (popped, reclaimed)
+        };
+        let evicted_count = u32::try_from(victims.len()).unwrap_or(u32::MAX);
+        for standby in victims {
+            stop_supervisor_child(standby.child).await;
+            let _ = fs::remove_dir_all(&standby.engine_root);
+        }
+        if evicted_count > 0 {
+            if let Some(metrics) = self
+                .warm_pool_metrics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+            {
+                metrics.record_evictions(u64::from(evicted_count));
+            }
+            pool.refill_notify.notify_one();
+        }
+        crate::vmm::WarmStandbyEvictionOutcome {
+            evicted_count,
+            reclaimed_mib,
+        }
     }
 
     fn notify_capacity_available(&self) {
@@ -4262,7 +4427,7 @@ mod tests {
         assert!(parse_warm_pool_shapes("1:0:1024:120").is_err());
         assert!(parse_warm_pool_shapes("1:65:1024:120").is_err());
         assert!(parse_warm_pool_shapes("1:1:256:120").is_err());
-        assert!(parse_warm_pool_shapes("17:1:1024:120").is_err());
+        assert!(parse_warm_pool_shapes("65:1:1024:120").is_err());
         assert!(parse_warm_pool_shapes("bad-format").is_err());
         // Duplicate shapes must be rejected fail-closed.
         assert!(parse_warm_pool_shapes("1:4:8192:120,2:4:8192:120").is_err());
@@ -4335,10 +4500,7 @@ mod tests {
         let mut picked = Vec::new();
         for _ in 0..4 {
             let warm_mib = ready.iter().fold(0_u32, |acc, (k, &c)| {
-                let per_vm = crate::memory_budget::vm_memory_footprint_mib(
-                    k.shape.memory_mib,
-                    crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
-                );
+                let per_vm = budget.idle_standby_footprint_mib(k.shape.memory_mib);
                 acc.saturating_add((c as u32).saturating_mul(per_vm))
             });
             let (next, _) =
@@ -4351,8 +4513,14 @@ mod tests {
         }
         assert_eq!(picked, vec![s1, s2, s4, s8]);
 
-        // Under a tight 12 GiB cap (cannot fit 8c/16G = 16,512 MiB), 8c/16G is
-        // skipped without head-of-line blocking 4c/8G or 1c/1G.
+        // On a 12 GiB node (cannot claim 8c/16G = 16,512 MiB nominal), 8c/16G
+        // is skipped without head-of-line blocking 4c/8G or 1c/1G.
+        let tight_budget = crate::memory_budget::WorkerMemoryBudget::new(
+            12_288,
+            crate::memory_budget::DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+            crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        );
         let tight_cap = crate::memory_budget::WarmPoolMemoryCap {
             max_memory_mib: Some(12_288),
             max_memory_percent: None,
@@ -4374,22 +4542,19 @@ mod tests {
         ];
         let (first, had_unfit) =
             select_next_warm_pool_refill(&tight_targets, &oci_targets, 0, &tight_ready, |mem| {
-                budget.can_admit_warm_standby(mem, 0, tight_cap)
+                tight_budget.can_admit_warm_standby(mem, 0, tight_cap)
             });
         assert!(
             had_unfit,
-            "8c/16G should be skipped as unfit under 12 GiB cap"
+            "8c/16G should be skipped as unclaimable on a 12 GiB node"
         );
         assert_eq!(first.map(|(s, _)| s), Some(s4));
         tight_ready.insert(WarmPoolKey::default_image(s4), 1);
 
-        let used_after_s4 = crate::memory_budget::vm_memory_footprint_mib(
-            s4.memory_mib,
-            crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
-        );
+        let used_after_s4 = tight_budget.idle_standby_footprint_mib(s4.memory_mib);
         let (second, _) =
             select_next_warm_pool_refill(&tight_targets, &oci_targets, 0, &tight_ready, |mem| {
-                budget.can_admit_warm_standby(mem, used_after_s4, tight_cap)
+                tight_budget.can_admit_warm_standby(mem, used_after_s4, tight_cap)
             });
         assert_eq!(second.map(|(s, _)| s), Some(s1));
     }
@@ -4942,6 +5107,7 @@ mod tests {
         let pool = Arc::new(WarmPoolState {
             targets: vec![WarmPoolTarget { count: 1, shape }],
             memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
             in_flight_standby: Mutex::new(None),

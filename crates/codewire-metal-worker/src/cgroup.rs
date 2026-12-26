@@ -378,6 +378,11 @@ pub trait CgroupManager: Send + Sync {
     fn memory_limit_mib(&self) -> Option<u32> {
         None
     }
+    /// Live kernel cgroup v2 memory usage (`memory.current`) and memory PSI
+    /// (`memory.pressure`) for the enclosing worker cgroup.
+    fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
+        crate::memory_budget::WorkerMemoryPressure::default()
+    }
 }
 
 /// Real Linux cgroup v2 filesystem manager (`<root>/vm-<vm_id>`).
@@ -595,6 +600,31 @@ impl CgroupManager for LinuxCgroupV2Manager {
             crate::memory_budget::read_cgroup_dir_memory_limit_mib(Path::new("/sys/fs/cgroup"))
         })
     }
+
+    fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
+        let mut candidates = Vec::with_capacity(3);
+        if let Ok(effective_root) = self.resolve_and_prepare_root() {
+            candidates.push(effective_root);
+        }
+        candidates.push(self.root.clone());
+        candidates.push(PathBuf::from("/sys/fs/cgroup"));
+
+        let mut pressure = crate::memory_budget::WorkerMemoryPressure::default();
+        for dir in candidates {
+            let sample = crate::memory_budget::read_cgroup_dir_memory_pressure(&dir);
+            if pressure.memory_current_mib.is_none() {
+                pressure.memory_current_mib = sample.memory_current_mib;
+            }
+            if pressure.memory_psi_some_avg10_bps.is_none() {
+                pressure.memory_psi_some_avg10_bps = sample.memory_psi_some_avg10_bps;
+            }
+            if pressure.memory_current_mib.is_some() && pressure.memory_psi_some_avg10_bps.is_some()
+            {
+                break;
+            }
+        }
+        pressure
+    }
 }
 
 fn mount_cgroup2(target: &Path) -> Result<(), WorkerError> {
@@ -802,6 +832,7 @@ pub struct InMemoryCgroupManager {
     synthetic_stats: Mutex<HashMap<PathBuf, CgroupVmStats>>,
     attached_pids: Mutex<HashMap<PathBuf, Vec<u32>>>,
     memory_limit_mib: Option<u32>,
+    worker_memory_pressure: Mutex<crate::memory_budget::WorkerMemoryPressure>,
 }
 
 impl InMemoryCgroupManager {
@@ -813,7 +844,19 @@ impl InMemoryCgroupManager {
             synthetic_stats: Mutex::new(HashMap::new()),
             attached_pids: Mutex::new(HashMap::new()),
             memory_limit_mib: Some(limit_mib),
+            worker_memory_pressure: Mutex::new(
+                crate::memory_budget::WorkerMemoryPressure::default(),
+            ),
         }
+    }
+
+    /// Inject synthetic enclosing worker cgroup memory usage and PSI pressure
+    /// for fail-closed OOM guardrail tests.
+    pub fn set_worker_memory_pressure(&self, pressure: crate::memory_budget::WorkerMemoryPressure) {
+        *self
+            .worker_memory_pressure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pressure;
     }
 
     pub fn active_count(&self) -> usize {
@@ -957,6 +1000,13 @@ impl CgroupManager for InMemoryCgroupManager {
 
     fn memory_limit_mib(&self) -> Option<u32> {
         self.memory_limit_mib
+    }
+
+    fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
+        *self
+            .worker_memory_pressure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

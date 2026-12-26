@@ -20,6 +20,8 @@ pub const WARM_POOL_BOOT_SUCCESSES_METRIC: &str = "metal_worker_warm_pool_boot_s
 pub const WARM_POOL_BOOT_FAILURES_METRIC: &str = "metal_worker_warm_pool_boot_failures_total";
 pub const WARM_POOL_CONSECUTIVE_BOOT_FAILURES_METRIC: &str =
     "metal_worker_warm_pool_consecutive_boot_failures";
+pub const WARM_POOL_MEMORY_MIB_METRIC: &str = "metal_worker_warm_pool_memory_mib";
+pub const WARM_POOL_EVICTIONS_TOTAL_METRIC: &str = "metal_worker_warm_pool_evictions_total";
 
 /// Number of consecutive warm-pool standby boot failures after initial startup
 /// that flips `/v1/readyz` to `503 Service Unavailable` even while earlier
@@ -57,11 +59,15 @@ pub struct WarmPoolMetrics {
     boot_successes_counter: IntCounter,
     boot_failures_counter: IntCounter,
     consecutive_boot_failures_gauge: IntGauge,
+    warm_pool_memory_mib_gauge: IntGauge,
+    evictions_counter: IntCounter,
     target_total: AtomicU64,
     standby_ready: AtomicU64,
     boot_successes_total: AtomicU64,
     boot_failures_total: AtomicU64,
     consecutive_boot_failures: AtomicU64,
+    warm_pool_memory_mib: AtomicU64,
+    evictions_total: AtomicU64,
 }
 
 impl WarmPoolMetrics {
@@ -93,6 +99,16 @@ impl WarmPoolMetrics {
             "Consecutive warm-pool standby VM boot failures since the last successful boot",
         ))
         .map_err(|err| WorkerError::Vmm(format!("register warm-pool metric: {err}")))?;
+        let warm_pool_memory_mib_gauge = IntGauge::with_opts(Opts::new(
+            WARM_POOL_MEMORY_MIB_METRIC,
+            "Current CoW-accounted host memory footprint (MiB) of idle warm-pool standbys",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register warm-pool metric: {err}")))?;
+        let evictions_counter = IntCounter::with_opts(Opts::new(
+            WARM_POOL_EVICTIONS_TOTAL_METRIC,
+            "Total idle warm-pool standbys evicted to preserve active-VM headroom or relieve memory pressure",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register warm-pool metric: {err}")))?;
 
         for collector in [
             Box::new(target_total_gauge.clone()) as Box<dyn prometheus::core::Collector>,
@@ -100,6 +116,8 @@ impl WarmPoolMetrics {
             Box::new(boot_successes_counter.clone()),
             Box::new(boot_failures_counter.clone()),
             Box::new(consecutive_boot_failures_gauge.clone()),
+            Box::new(warm_pool_memory_mib_gauge.clone()),
+            Box::new(evictions_counter.clone()),
         ] {
             registry
                 .register(collector)
@@ -113,11 +131,15 @@ impl WarmPoolMetrics {
             boot_successes_counter,
             boot_failures_counter,
             consecutive_boot_failures_gauge,
+            warm_pool_memory_mib_gauge,
+            evictions_counter,
             target_total: AtomicU64::new(0),
             standby_ready: AtomicU64::new(0),
             boot_successes_total: AtomicU64::new(0),
             boot_failures_total: AtomicU64::new(0),
             consecutive_boot_failures: AtomicU64::new(0),
+            warm_pool_memory_mib: AtomicU64::new(0),
+            evictions_total: AtomicU64::new(0),
         })
     }
 
@@ -129,6 +151,23 @@ impl WarmPoolMetrics {
     pub fn set_standby_ready(&self, count: u64) {
         self.standby_ready.store(count, Ordering::Release);
         self.standby_ready_gauge.set(saturating_i64(count));
+    }
+
+    pub fn set_warm_pool_memory_mib(&self, mib: u64) {
+        self.warm_pool_memory_mib.store(mib, Ordering::Release);
+        self.warm_pool_memory_mib_gauge.set(saturating_i64(mib));
+    }
+
+    pub fn record_evictions(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.evictions_total.fetch_add(count, Ordering::AcqRel);
+        self.evictions_counter.inc_by(count);
+    }
+
+    pub fn evictions_total(&self) -> u64 {
+        self.evictions_total.load(Ordering::Acquire)
     }
 
     pub fn record_boot_success(&self) {
@@ -311,6 +350,8 @@ mod tests {
         metrics.set_target_total(8);
         metrics.record_boot_success();
         metrics.set_standby_ready(3);
+        metrics.set_warm_pool_memory_mib(672);
+        metrics.record_evictions(2);
 
         let text = metrics.render_prometheus().unwrap();
         assert!(text.contains("metal_worker_warm_pool_target_total 8"));
@@ -318,5 +359,8 @@ mod tests {
         assert!(text.contains("metal_worker_warm_pool_boot_successes_total 1"));
         assert!(text.contains("metal_worker_warm_pool_boot_failures_total 0"));
         assert!(text.contains("metal_worker_warm_pool_consecutive_boot_failures 0"));
+        assert!(text.contains("metal_worker_warm_pool_memory_mib 672"));
+        assert!(text.contains("metal_worker_warm_pool_evictions_total 2"));
+        assert_eq!(metrics.evictions_total(), 2);
     }
 }

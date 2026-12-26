@@ -652,6 +652,23 @@ pub enum DiskResizeOutcome {
     RequiresRestart,
 }
 
+/// Shape + image key to preserve (at least 1 ready slot) when evicting idle
+/// warm-pool standbys to reclaim headroom for an incoming VM creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmStandbyEvictionPreserve {
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub image_ref: Option<String>,
+}
+
+/// Summary of idle warm-pool standbys evicted to reclaim host memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmStandbyEvictionOutcome {
+    pub evicted_count: u32,
+    pub reclaimed_mib: u32,
+}
+
 #[async_trait]
 pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
@@ -889,11 +906,39 @@ pub trait VmmBackend: Send + Sync {
     fn cached_inline_async_access(&self) -> bool {
         false
     }
-    /// Total host memory (in MiB, including per-VM VMM overhead) currently
-    /// reserved by resident or booting warm-pool standby VMs.
+    /// Assumed per-slot CoW guest working set (MiB) for idle warm-pool standbys.
+    fn warm_pool_cow_working_set_mib(&self) -> u32 {
+        crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB
+    }
+    /// CoW-aware idle memory footprint (MiB, including per-VM VMM overhead)
+    /// accounted for one unclaimed warm-pool standby of `guest_memory_mib`.
+    fn warm_pool_slot_memory_mib(&self, guest_memory_mib: u32, per_vm_overhead_mib: u32) -> u32 {
+        crate::memory_budget::idle_warm_slot_footprint_mib(
+            guest_memory_mib,
+            per_vm_overhead_mib,
+            self.warm_pool_cow_working_set_mib(),
+        )
+    }
+    /// Total CoW-aware host memory (in MiB, including per-VM VMM overhead)
+    /// currently accounted for resident or booting warm-pool standby VMs.
     fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
         let (hints, _) = self.scheduler_hints();
-        crate::memory_budget::warm_pool_hints_memory_mib(&hints, per_vm_overhead_mib)
+        crate::memory_budget::warm_pool_hints_cow_memory_mib(
+            &hints,
+            per_vm_overhead_mib,
+            self.warm_pool_cow_working_set_mib(),
+        )
+    }
+    /// Synchronously evict idle warm-pool standbys (non-matching shapes first,
+    /// preserving at least 1 slot matching `preserve` if set) until at least
+    /// `target_reclaim_mib` is reclaimed or no evictable idle slots remain.
+    async fn evict_idle_warm_standbys(
+        &self,
+        _target_reclaim_mib: u32,
+        _preserve: Option<&WarmStandbyEvictionPreserve>,
+        _per_vm_overhead_mib: u32,
+    ) -> WarmStandbyEvictionOutcome {
+        WarmStandbyEvictionOutcome::default()
     }
     /// Notify the backend that active VM capacity was released so any
     /// budget-deferred warm-pool refill can resume.
@@ -1247,6 +1292,7 @@ pub struct InProcessVmmBackend {
     warm_pool_hints: Mutex<Vec<WarmPoolSlotHint>>,
     in_flight_warm_standby: Mutex<Option<WarmPoolSlotHint>>,
     in_flight_warm_done: tokio::sync::Notify,
+    evicted_warm_standby_count: AtomicU32,
     cached_oci_images: Mutex<Vec<String>>,
     synthetic_counters: Mutex<HashMap<String, ch_api::VmCounters>>,
     confinement_override: Mutex<Option<crate::admission::VmmConfinementPosture>>,
@@ -1267,6 +1313,7 @@ impl InProcessVmmBackend {
             warm_pool_hints: Mutex::new(Vec::new()),
             in_flight_warm_standby: Mutex::new(None),
             in_flight_warm_done: tokio::sync::Notify::new(),
+            evicted_warm_standby_count: AtomicU32::new(0),
             cached_oci_images: Mutex::new(Vec::new()),
             synthetic_counters: Mutex::new(HashMap::new()),
             confinement_override: Mutex::new(None),
@@ -1395,6 +1442,11 @@ impl InProcessVmmBackend {
         }
         drop(hints);
         self.in_flight_warm_done.notify_waiters();
+    }
+
+    /// Return total synthetic warm-pool standbys evicted so far in tests.
+    pub fn evicted_warm_standby_count(&self) -> u32 {
+        self.evicted_warm_standby_count.load(Ordering::Acquire)
     }
 
     /// Inject a synthetic `vm.send-migration` failure to verify pre-cutover
@@ -1654,25 +1706,110 @@ impl VmmBackend for InProcessVmmBackend {
     }
 
     fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+        let cow_mib = self.warm_pool_cow_working_set_mib();
         let hints = self
             .warm_pool_hints
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let ready_mib =
-            crate::memory_budget::warm_pool_hints_memory_mib(&hints, per_vm_overhead_mib);
+        let ready_mib = crate::memory_budget::warm_pool_hints_cow_memory_mib(
+            &hints,
+            per_vm_overhead_mib,
+            cow_mib,
+        );
         let in_flight_mib = self
             .in_flight_warm_standby
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or(0, |slot| {
-                let per_vm = crate::memory_budget::vm_memory_footprint_mib(
+                let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
                     slot.memory_mib,
                     per_vm_overhead_mib,
+                    cow_mib,
                 );
                 slot.ready_count.max(1).saturating_mul(per_vm)
             });
         ready_mib.saturating_add(in_flight_mib)
+    }
+
+    async fn evict_idle_warm_standbys(
+        &self,
+        target_reclaim_mib: u32,
+        preserve: Option<&WarmStandbyEvictionPreserve>,
+        per_vm_overhead_mib: u32,
+    ) -> WarmStandbyEvictionOutcome {
+        if target_reclaim_mib == 0 {
+            return WarmStandbyEvictionOutcome::default();
+        }
+        let cow_mib = self.warm_pool_cow_working_set_mib();
+        let mut hints = self
+            .warm_pool_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut order: Vec<usize> = (0..hints.len())
+            .filter(|&idx| hints[idx].ready_count > 0)
+            .collect();
+        order.sort_by_key(|&idx| {
+            let h = &hints[idx];
+            let is_preserved = preserve.is_some_and(|p| {
+                h.vcpus == p.vcpus
+                    && h.memory_mib == p.memory_mib
+                    && h.disk_gib == p.disk_gib
+                    && h.image_ref == p.image_ref
+            });
+            (
+                is_preserved,
+                h.image_ref.is_none(),
+                std::cmp::Reverse(h.memory_mib),
+                std::cmp::Reverse(h.vcpus),
+            )
+        });
+
+        let mut evicted_count = 0_u32;
+        let mut reclaimed_mib = 0_u32;
+        for idx in order {
+            let h = &mut hints[idx];
+            let is_preserved = preserve.is_some_and(|p| {
+                h.vcpus == p.vcpus
+                    && h.memory_mib == p.memory_mib
+                    && h.disk_gib == p.disk_gib
+                    && h.image_ref == p.image_ref
+            });
+            let evictable = if is_preserved {
+                h.ready_count.saturating_sub(1)
+            } else {
+                h.ready_count
+            };
+            if evictable == 0 {
+                continue;
+            }
+            let slot_mib = crate::memory_budget::idle_warm_slot_footprint_mib(
+                h.memory_mib,
+                per_vm_overhead_mib,
+                cow_mib,
+            );
+            for _ in 0..evictable {
+                h.ready_count = h.ready_count.saturating_sub(1);
+                evicted_count = evicted_count.saturating_add(1);
+                reclaimed_mib = reclaimed_mib.saturating_add(slot_mib);
+                if reclaimed_mib >= target_reclaim_mib {
+                    break;
+                }
+            }
+            if reclaimed_mib >= target_reclaim_mib {
+                break;
+            }
+        }
+        hints.retain(|h| h.ready_count > 0);
+        drop(hints);
+        if evicted_count > 0 {
+            self.evicted_warm_standby_count
+                .fetch_add(evicted_count, Ordering::AcqRel);
+        }
+        WarmStandbyEvictionOutcome {
+            evicted_count,
+            reclaimed_mib,
+        }
     }
 
     async fn wait_for_in_flight_warm_standby(

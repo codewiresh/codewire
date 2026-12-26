@@ -298,13 +298,19 @@ impl MetalScheduler {
             } else {
                 warm_affinity_tier(cap, resources, image_ref)
             };
-            // A ready matching warm standby's memory is already accounted inside
-            // `cap.used_memory_mib`; claiming it transfers that standby from
-            // warm_pool to active with 0 net additional RAM (#8109 L10).
-            let effective_free_memory_mib = if warm_tier == WarmAffinityTier::WarmStandby {
-                free_memory_mib.saturating_add(required_memory_mib)
-            } else {
-                free_memory_mib
+            // CoW-aware workers advertise `warm_pool_memory_mib`: all idle
+            // warm-pool standbys are evictable on demand so active VMs may
+            // claim up to `free_memory_mib + warm_pool_memory_mib` (still
+            // strictly reserving 100% of `required_memory_mib` on the node).
+            // Legacy workers omit `warm_pool_memory_mib` and pre-reserve 100%
+            // nominal RAM per warm standby, so a matching warm claim needs 0
+            // net extra RAM there.
+            let effective_free_memory_mib = match cap.warm_pool_memory_mib {
+                Some(warm_pool_mib) => free_memory_mib.saturating_add(warm_pool_mib),
+                None if warm_tier == WarmAffinityTier::WarmStandby => {
+                    free_memory_mib.saturating_add(required_memory_mib)
+                }
+                None => free_memory_mib,
             };
 
             if free_vcpus < resources.vcpus
@@ -377,10 +383,18 @@ impl MetalScheduler {
             {
                 hint.ready_count = hint.ready_count.saturating_sub(1);
                 warm_slot_idx = Some(pos);
-                // Claiming a ready warm standby reuses its already-accounted
-                // memory inside `cap.used_memory_mib`, so do not double-charge
-                // `slot.reserved_memory_mib` within the capacity cache TTL.
-                charged_memory_mib = 0;
+                // CoW-aware workers account each idle standby only for its
+                // `warm_pool_slot_memory_mib` working set inside
+                // `cap.used_memory_mib`; promoting it to an active VM charges
+                // the remaining nominal delta (`required - slot_idle`). Legacy
+                // workers omit `warm_pool_slot_memory_mib` and already include
+                // 100% nominal RAM in `cap.used_memory_mib`.
+                charged_memory_mib = match cap.warm_pool_slot_memory_mib {
+                    Some(slot_mib) => {
+                        reserved_memory_mib.saturating_sub(slot_mib.min(reserved_memory_mib))
+                    }
+                    None => 0,
+                };
             }
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(charged_memory_mib);
         }

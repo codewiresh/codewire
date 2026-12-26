@@ -836,6 +836,50 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
     assert_eq!(probe_4c.node_name, "metal-node-b");
 }
 
+#[tokio::test]
+async fn cow_scheduler_avoids_overpacking_warm_node_whose_active_ram_cannot_absorb_full_claim() {
+    let token = "sched-cow-burst-token";
+    // Both nodes have 32 GiB RAM. node-a holds 2 ready 8c/16G CoW warm standbys
+    // (only 2 * 224 = 448 MiB idle RAM) plus 1 active 20 GiB VM (20,608 MiB),
+    // leaving 11,648 MiB < 16,512 MiB needed to promote an 8c/16G VM to active.
+    // node-b is empty and can absorb the full 16 GiB active reservation.
+    let node_a = spawn_configurable_worker("metal-cow-a", token, 32, 32_768, 32).await;
+    let node_b = spawn_configurable_worker("metal-cow-b", token, 32, 32_768, 32).await;
+
+    seed_vm_directly(&node_a.manager, "active-20g-a", 4, 20_480).await;
+    node_a.vmm.set_scheduler_hints(
+        vec![WarmPoolSlotHint {
+            vcpus: 8,
+            memory_mib: 16_384,
+            disk_gib: 20,
+            image_ref: None,
+            ready_count: 2,
+        }],
+        Vec::new(),
+    );
+
+    let driver = build_two_node_driver(
+        token,
+        &node_a.node_name,
+        node_a.base_url.clone(),
+        &node_b.node_name,
+        node_b.base_url.clone(),
+    );
+    let placement = Placement::new("metal-v2");
+
+    // Must route directly to node-b because node-a cannot reserve 100% nominal
+    // 16,512 MiB on top of its 20,608 MiB active VM.
+    driver
+        .claim_with_details(&placement, &claim_opts("env-cow-16g-1", 8, 16_384, None))
+        .await
+        .expect("claim 8c/16G on node-b");
+    let probe = driver
+        .probe(&placement, "env-cow-16g-1")
+        .await
+        .expect("probe 16g");
+    assert_eq!(probe.node_name, "metal-cow-b");
+}
+
 fn sample_inline_binding_spec(env_id: &str) -> crate::sandbox::InlineBindingSpec {
     crate::sandbox::InlineBindingSpec {
         pod_uid: format!("uid-{env_id}"),

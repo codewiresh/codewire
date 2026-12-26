@@ -325,6 +325,8 @@ mod tests {
             shared_memory_disabled: true,
             custom_kernel_modules: false,
             warm_pool: Vec::new(),
+            warm_pool_memory_mib: None,
+            warm_pool_slot_memory_mib: None,
             cached_oci_images: Vec::new(),
             active_vms_by_org: BTreeMap::new(),
             cordoned,

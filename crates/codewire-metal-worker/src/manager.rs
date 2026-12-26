@@ -486,13 +486,18 @@ impl MetalVmManager {
         let effective_total_memory_mib =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
         let used_memory_mib = Arc::new(AtomicU32::new(0));
+        let cgroups_for_pressure = Arc::clone(&cgroups);
         let download_scheduler = Arc::new(DownloadScheduler::with_memory_budget(
             WorkerMemoryBudget::new(
                 effective_total_memory_mib,
                 DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
                 PER_VM_MEMORY_OVERHEAD_MIB,
                 Arc::clone(&used_memory_mib),
-            ),
+            )
+            .with_cow_working_set_mib(vmm.warm_pool_cow_working_set_mib())
+            .with_pressure_reader(Arc::new(move || {
+                cgroups_for_pressure.worker_memory_pressure()
+            })),
         ));
         Ok(Self {
             config,
@@ -674,12 +679,15 @@ impl MetalVmManager {
     /// Return a shared read-only view of this worker's memory ceiling and
     /// active VM reservations for background warm-pool refill budgeting.
     pub fn memory_budget(&self) -> WorkerMemoryBudget {
+        let cgroups = Arc::clone(&self.cgroups);
         WorkerMemoryBudget::new(
             self.effective_total_memory_mib,
             self.worker_memory_headroom_mib,
             self.per_vm_memory_overhead_mib,
             Arc::clone(&self.used_memory_mib),
         )
+        .with_cow_working_set_mib(self.vmm.warm_pool_cow_working_set_mib())
+        .with_pressure_reader(Arc::new(move || cgroups.worker_memory_pressure()))
     }
 
     pub fn node_name(&self) -> &str {
@@ -964,10 +972,33 @@ impl MetalVmManager {
             )));
         }
         let required_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        // Under CoW-aware accounting, claiming a ready warm standby releases
+        // only its idle CoW working-set footprint from `warm_pool` while
+        // strictly reserving 100% of `required_mib` into active `used_memory_mib`.
+        let slot_idle_mib = self
+            .vmm
+            .warm_pool_slot_memory_mib(memory_mib, self.per_vm_memory_overhead_mib);
         let acquired_credit = warm_credit_key.and_then(|key| {
-            self.try_acquire_warm_standby_credit(&key, required_mib)
+            self.try_acquire_warm_standby_credit(&key, slot_idle_mib)
                 .map(|credit_mib| (key, credit_mib))
         });
+        let pressure = self.cgroups.worker_memory_pressure();
+        if !self
+            .memory_budget()
+            .real_rss_within_admission_bound(pressure)
+        {
+            if let Some((ref key, credit_mib)) = acquired_credit {
+                self.release_warm_standby_credit(key, credit_mib);
+            }
+            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            return Err(WorkerError::CapacityExhausted(format!(
+                "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",
+                pressure.memory_current_mib.unwrap_or(0),
+                self.worker_memory_headroom_mib,
+                self.effective_total_memory_mib,
+                self.config.node_name,
+            )));
+        }
         let warm_pool_mib = self
             .vmm
             .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
@@ -1088,8 +1119,68 @@ impl MetalVmManager {
             .prepare_create_vm(req.clone(), |vm_id| ProvisioningGuard::new(self, vm_id))
         {
             Ok(ok) => ok,
-            Err(WorkerError::CapacityExhausted(msg)) => {
-                if let Some(ref key) = warm_credit_key
+            Err(WorkerError::CapacityExhausted(first_msg)) => {
+                // Evict idle warm-pool standbys before rejecting an active
+                // tenant VM with 503 so CoW idle slots never starve real work.
+                let mut last_msg = first_msg;
+                let warm_mib = self
+                    .vmm
+                    .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+                let vcpu_fits = self
+                    .used_vcpus
+                    .load(Ordering::Acquire)
+                    .saturating_add(req.resources.vcpus)
+                    <= self.config.total_vcpus;
+                let vm_slot_fits = self.active_vms.load(Ordering::Acquire) < self.config.max_vms;
+                let mut admitted = None;
+                if warm_mib > 0 && vcpu_fits && vm_slot_fits {
+                    let required_mib = vm_memory_footprint_mib(
+                        req.resources.memory_mib,
+                        self.per_vm_memory_overhead_mib,
+                    );
+                    let avail_mib = self.memory_budget().available_memory_mib(warm_mib);
+                    let deficit_mib = required_mib.saturating_sub(avail_mib).max(
+                        self.vmm.warm_pool_slot_memory_mib(
+                            req.resources.memory_mib,
+                            self.per_vm_memory_overhead_mib,
+                        ),
+                    );
+                    let preserve =
+                        warm_credit_key
+                            .as_ref()
+                            .map(|k| crate::vmm::WarmStandbyEvictionPreserve {
+                                vcpus: k.vcpus,
+                                memory_mib: k.memory_mib,
+                                disk_gib: k.disk_gib,
+                                image_ref: k.image_ref.clone(),
+                            });
+                    let eviction = self
+                        .vmm
+                        .evict_idle_warm_standbys(
+                            deficit_mib,
+                            preserve.as_ref(),
+                            self.per_vm_memory_overhead_mib,
+                        )
+                        .await;
+                    if eviction.evicted_count > 0 {
+                        tracing::info!(
+                            vm_id = %req.vm_id,
+                            evicted = eviction.evicted_count,
+                            reclaimed_mib = eviction.reclaimed_mib,
+                            "evicted idle warm-pool standbys to admit incoming VM"
+                        );
+                        match self.prepare_create_vm(req.clone(), |vm_id| {
+                            ProvisioningGuard::new(self, vm_id)
+                        }) {
+                            Ok(ok) => admitted = Some(ok),
+                            Err(WorkerError::CapacityExhausted(msg)) => last_msg = msg,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                if let Some(ok) = admitted {
+                    ok
+                } else if let Some(ref key) = warm_credit_key
                     && self
                         .vmm
                         .wait_for_in_flight_warm_standby(
@@ -1110,7 +1201,7 @@ impl MetalVmManager {
                     );
                     self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(self, vm_id))?
                 } else {
-                    return Err(WorkerError::CapacityExhausted(msg));
+                    return Err(WorkerError::CapacityExhausted(last_msg));
                 }
             }
             Err(err) => return Err(err),
@@ -2690,6 +2781,11 @@ impl MetalVmManager {
             shared_memory_disabled: true,
             custom_kernel_modules: false,
             warm_pool,
+            warm_pool_memory_mib: Some(warm_pool_memory_mib),
+            warm_pool_slot_memory_mib: Some(
+                self.vmm
+                    .warm_pool_slot_memory_mib(u32::MAX, self.per_vm_memory_overhead_mib),
+            ),
             cached_oci_images,
             active_vms_by_org,
             cordoned: self.is_cordoned(),
