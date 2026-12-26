@@ -424,3 +424,44 @@ async fn upload_and_download_run_admit_stream_and_daemon_concurrently_with_admit
     assert_eq!(downloaded, expected);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn upload_makes_forward_progress_when_replica_budget_is_saturated_and_releases_permits() {
+    let harness = DaemonHarness::spawn().await;
+    let data = (0..(4 * staged::UPLOAD_WRITE_BYTES + 123))
+        .map(|index| ((index * 23 + 11) % 251) as u8)
+        .collect::<Vec<_>>();
+
+    for budget in [0_usize, staged::UPLOAD_WRITE_BYTES] {
+        let bridge = FileBridge::new(TestBackend {
+            daemon: harness.client().await,
+            deny_authorization: false,
+            restart_deadline: None,
+        })
+        .with_stream_budget(budget);
+        let destination = harness
+            .workspace_root()
+            .join(format!("upload-budget-{budget}.bin"));
+        let mut requests = vec![header(&destination.to_string_lossy())];
+        requests.extend(data.chunks(UPLOAD_CHUNK_BYTES).map(chunk));
+        let uploaded = proto::FileService::upload_file(
+            &bridge,
+            RequestContext::default(),
+            Box::pin(futures::stream::iter(requests.into_iter().map(|request| {
+                Ok(connectrpc::StreamMessage::from_message(&request))
+            }))),
+        )
+        .await
+        .expect("upload under constrained replica budget")
+        .body;
+        assert_eq!(uploaded.size, i64::try_from(data.len()).unwrap());
+        assert_eq!(std::fs::read(&destination).unwrap(), data);
+        assert_eq!(
+            bridge.stream_budget.available_bytes(),
+            budget,
+            "upload must release all replica window permits on completion"
+        );
+    }
+
+    harness.shutdown().await;
+}

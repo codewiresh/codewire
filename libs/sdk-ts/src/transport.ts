@@ -1,3 +1,4 @@
+import type * as http2 from "node:http2";
 import {
   createClient,
   type Client,
@@ -137,6 +138,60 @@ const SHARED_H2_MAX_SESSIONS_PER_ORIGIN = 16;
 const SHARED_H2_IDLE_TIMEOUT_MS = 15_000;
 const SHARED_H2_PING_INTERVAL_MS = 30_000;
 const HTTP2_RST_REFUSED_STREAM = 7;
+
+// Match the server and CLI HTTP/2 receive windows (16 MiB per stream, 32 MiB
+// connection). Node.js http2 defaults both to 64 KiB, which caps
+// FileService.DownloadFile at ~5.5 MB/s over ~11 ms RTTs.
+export const SHARED_H2_STREAM_WINDOW_BYTES = 16 * 1024 * 1024;
+export const SHARED_H2_CONNECTION_WINDOW_BYTES = 32 * 1024 * 1024;
+
+/**
+ * `Http2SessionManager` configured with 16 MiB per-stream and 32 MiB
+ * connection-level receive windows so server-streaming RPCs such as
+ * `FileService.DownloadFile` are not throttled by Node's 64 KiB HTTP/2
+ * defaults.
+ */
+export class WindowedHttp2SessionManager extends Http2SessionManager {
+  private readonly sizedSessions = new WeakSet<http2.Http2Session>();
+  private readonly connectionWindowBytes: number;
+
+  constructor(
+    url: URL | string,
+    pingOptions?: ConstructorParameters<typeof Http2SessionManager>[1],
+    http2SessionOptions?: ConstructorParameters<typeof Http2SessionManager>[2],
+    connectionWindowBytes: number = SHARED_H2_CONNECTION_WINDOW_BYTES,
+  ) {
+    super(url, pingOptions, {
+      ...http2SessionOptions,
+      settings: {
+        ...http2SessionOptions?.settings,
+        initialWindowSize:
+          http2SessionOptions?.settings?.initialWindowSize ?? SHARED_H2_STREAM_WINDOW_BYTES,
+      },
+    });
+    this.connectionWindowBytes = connectionWindowBytes;
+  }
+
+  override async request(
+    method: string,
+    path: string,
+    headers: http2.OutgoingHttpHeaders,
+    options: Omit<http2.ClientSessionRequestOptions, "signal">,
+  ): Promise<http2.ClientHttp2Stream> {
+    const stream = await super.request(method, path, headers, options);
+    const session = stream.session;
+    if (session && !session.closed && !session.destroyed && !this.sizedSessions.has(session)) {
+      this.sizedSessions.add(session);
+      try {
+        session.setLocalWindowSize(this.connectionWindowBytes);
+      } catch {
+        // Session closed between the guard and setLocalWindowSize; the stream
+        // itself surfaces the transport error to the caller.
+      }
+    }
+    return stream;
+  }
+}
 
 interface SharedHttp2Slot {
   readonly manager: Http2SessionManager;
@@ -423,7 +478,7 @@ function withBearerHeader(header: HeadersInit | undefined, bearer: string): Head
 }
 
 function defaultCreateSharedHttp2Slot(baseUrl: string): SharedHttp2Slot {
-  const manager = new Http2SessionManager(baseUrl, {
+  const manager = new WindowedHttp2SessionManager(baseUrl, {
     idleConnectionTimeoutMs: SHARED_H2_IDLE_TIMEOUT_MS,
     pingIntervalMs: SHARED_H2_PING_INTERVAL_MS,
   });
@@ -509,7 +564,7 @@ export function createCodewireClients(
   // ExecService.Run is a bidirectional stream, which requires HTTP/2 on Node.
   // Use a short idle timeout and expose close() so scripts and tests do not
   // hold idle HTTP/2 sessions open against servers.
-  const bidiSessionManager = new Http2SessionManager(options.baseUrl, {
+  const bidiSessionManager = new WindowedHttp2SessionManager(options.baseUrl, {
     idleConnectionTimeoutMs: 5_000,
   });
   const bidiTransport = createNodeConnectTransport({

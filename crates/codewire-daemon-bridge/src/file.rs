@@ -36,9 +36,11 @@ pub use admission::{
 mod download;
 use download::relay_download;
 #[cfg(test)]
-use download::{DOWNLOAD_CHUNK_BYTES, DOWNLOAD_READ_BYTES};
+use download::{DOWNLOAD_CHUNK_BYTES, DOWNLOAD_READ_AHEAD, DOWNLOAD_READ_BYTES};
 mod staged;
 use staged::StagedWrites;
+mod window;
+use window::StreamWindowBudget;
 mod write_many;
 pub use write_many::{
     WRITE_FILES_MAX_CONTENT_BYTES, WRITE_FILES_MAX_FILES, WRITE_FILES_MAX_MESSAGE_BYTES,
@@ -170,6 +172,7 @@ pub trait FileBackend: Clone + Send + Sync + 'static {
 pub struct FileBridge<B> {
     backend: B,
     writes: write_many::WriteLimiter,
+    stream_budget: StreamWindowBudget,
     /// [`WRITE_FILES_WORKER_TIMEOUT`], shorter in tests.
     write_timeout: Duration,
     /// [`WRITE_FILES_QUEUE_TIMEOUT`], shorter in tests.
@@ -184,11 +187,18 @@ impl<B> FileBridge<B> {
         Self {
             backend,
             writes: write_many::WriteLimiter::default(),
+            stream_budget: StreamWindowBudget::default(),
             write_timeout: WRITE_FILES_WORKER_TIMEOUT,
             write_queue_timeout: WRITE_FILES_QUEUE_TIMEOUT,
             #[cfg(test)]
             part_written: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_stream_budget(mut self, bytes: usize) -> Self {
+        self.stream_budget = StreamWindowBudget::new(bytes);
+        self
     }
 
     #[cfg(test)]
@@ -369,6 +379,7 @@ where
             metadata.size.max(0),
             info,
             self.backend.clone(),
+            self.stream_budget.clone(),
             request_id,
             tx,
         ));
@@ -452,6 +463,7 @@ where
         // the public request closes response_rx, but cannot race cleanup against
         // a pending create/write or strand the staging file before its guard exists.
         let backend = self.backend.clone();
+        let stream_budget = self.stream_budget.clone();
         let (mut response_tx, response_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let result = upload_to_daemon(
@@ -460,6 +472,7 @@ where
                 destination,
                 requests,
                 backend,
+                stream_budget,
                 request_id,
                 &mut response_tx,
             )
@@ -545,6 +558,7 @@ where
         // As for UploadFile, the worker owns every issued mutation until its
         // reply or deadline.
         let backend = self.backend.clone();
+        let stream_budget = self.stream_budget.clone();
         let part = UploadPart {
             staging_path,
             destination,
@@ -561,6 +575,7 @@ where
                 part,
                 requests,
                 backend,
+                stream_budget,
                 request_id,
                 &mut response_tx,
                 #[cfg(test)]
@@ -725,12 +740,14 @@ where
 // an issued RPC. A mutation deadline separately bounds unknown remote outcomes.
 // Once Rename is issued it may publish successfully; cancellation cleanup only
 // removes the staging name, never a destination that may already be committed.
+#[allow(clippy::too_many_arguments)]
 async fn upload_to_daemon<B: FileBackend>(
     daemon: DaemonClient,
     staging_path: String,
     destination: String,
     mut requests: InboundStream<proto::UploadFileRequest>,
     backend: B,
+    stream_budget: StreamWindowBudget,
     request_id: Option<String>,
     response: &mut tokio::sync::oneshot::Sender<ServiceResult<proto::UploadFileResponse>>,
 ) -> ServiceResult<proto::UploadFileResponse> {
@@ -739,7 +756,7 @@ async fn upload_to_daemon<B: FileBackend>(
     }
     open_staging_file(&daemon, &staging_path, &backend, request_id.as_deref()).await?;
     let mut staging = UploadStaging::new(daemon, staging_path);
-    let mut staged = StagedWrites::pipelined(staging.path().to_string(), 0);
+    let mut staged = StagedWrites::pipelined(staging.path().to_string(), 0, stream_budget);
     let mut restart = restart_deadline(&backend);
 
     while let Some(message) = tokio::select! {
@@ -841,11 +858,13 @@ struct UploadPart {
 // resumes from the size held. A part must start where the held bytes end. The
 // same upload id always carries the same file's bytes, so a late write from an
 // abandoned part rewrites identical bytes.
+#[allow(clippy::too_many_arguments)]
 async fn upload_part_to_daemon<B: FileBackend>(
     daemon: DaemonClient,
     part: UploadPart,
     mut requests: InboundStream<proto::UploadFilePartRequest>,
     backend: B,
+    stream_budget: StreamWindowBudget,
     request_id: Option<String>,
     response: &mut tokio::sync::oneshot::Sender<ServiceResult<proto::UploadFilePartResponse>>,
     #[cfg(test)] part_written: Option<tokio::sync::watch::Sender<i64>>,
@@ -868,7 +887,8 @@ async fn upload_part_to_daemon<B: FileBackend>(
     if part.offset == 0 {
         remove_expired_parts(&daemon, &part.staging_path).await;
     }
-    let mut staged = StagedWrites::pipelined(part.staging_path.clone(), held.unwrap_or(0));
+    let mut staged =
+        StagedWrites::pipelined(part.staging_path.clone(), held.unwrap_or(0), stream_budget);
     let mut started = false;
     let mut restart = restart_deadline(&backend);
 

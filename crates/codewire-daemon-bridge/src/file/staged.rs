@@ -15,9 +15,11 @@
 
 use std::collections::VecDeque;
 
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use super::upload_mutation;
+use super::window::StreamWindowBudget;
 use crate::client::{DaemonClient, DaemonClientError, v1};
 
 /// Minimum buffered bytes before dispatching a pipelined daemon write.
@@ -29,10 +31,11 @@ pub(super) const UPLOAD_WRITE_BYTES: usize = 256 * 1024;
 /// client chunks (e.g. 512 KiB) dispatch directly without extra splitting while
 /// staying well below gRPC message limits.
 const UPLOAD_MAX_WRITE_BYTES: usize = 1024 * 1024;
-/// Maximum concurrent daemon write RPCs per staging file.
-const UPLOAD_MAX_IN_FLIGHT: usize = 16;
-/// Maximum total bytes in flight concurrently per staging file (4 MiB bound).
-const UPLOAD_MAX_IN_FLIGHT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent daemon write RPCs per staging file (32 × 512 KiB = 16 MiB).
+const UPLOAD_MAX_IN_FLIGHT: usize = 32;
+/// Maximum total bytes in flight concurrently per staging file (16 MiB bound,
+/// further bounded replica-wide by `StreamWindowBudget`).
+pub(super) const UPLOAD_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
 
 type WriteTask = JoinHandle<Result<i64, DaemonClientError>>;
 
@@ -45,16 +48,22 @@ pub(super) struct StagedWrites {
     buffer: Vec<u8>,
     max_in_flight: usize,
     in_flight_bytes: usize,
-    in_flight: VecDeque<(i64, usize, WriteTask)>,
+    budget: StreamWindowBudget,
+    in_flight: VecDeque<(i64, usize, WriteTask, Option<OwnedSemaphorePermit>)>,
 }
 
 impl StagedWrites {
     /// A pipelined staging writer starting at `written` bytes on disk.
-    pub(super) fn pipelined(path: String, written: i64) -> Self {
-        Self::with_concurrency(path, written, UPLOAD_MAX_IN_FLIGHT)
+    pub(super) fn pipelined(path: String, written: i64, budget: StreamWindowBudget) -> Self {
+        Self::with_concurrency(path, written, UPLOAD_MAX_IN_FLIGHT, budget)
     }
 
-    fn with_concurrency(path: String, written: i64, max_in_flight: usize) -> Self {
+    fn with_concurrency(
+        path: String,
+        written: i64,
+        max_in_flight: usize,
+        budget: StreamWindowBudget,
+    ) -> Self {
         Self {
             path,
             written,
@@ -62,6 +71,7 @@ impl StagedWrites {
             buffer: Vec::new(),
             max_in_flight: max_in_flight.max(1),
             in_flight_bytes: 0,
+            budget,
             in_flight: VecDeque::with_capacity(max_in_flight.max(1)),
         }
     }
@@ -149,9 +159,9 @@ impl StagedWrites {
         while self
             .in_flight
             .front()
-            .is_some_and(|(_, _, handle)| handle.is_finished())
+            .is_some_and(|(_, _, handle, _)| handle.is_finished())
         {
-            let Some((expected, len, handle)) = self.in_flight.pop_front() else {
+            let Some((expected, len, handle, _permit)) = self.in_flight.pop_front() else {
                 break;
             };
             self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
@@ -166,7 +176,7 @@ impl StagedWrites {
                 _ => break,
             }
         }
-        while let Some((_, len, handle)) = self.in_flight.pop_front() {
+        while let Some((_, len, handle, _permit)) = self.in_flight.pop_front() {
             self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
             handle.abort();
             let _ = handle.await;
@@ -196,18 +206,29 @@ impl StagedWrites {
             return Ok(());
         }
 
-        while self.in_flight.len() >= self.max_in_flight
-            || (!self.in_flight.is_empty()
-                && self.in_flight_bytes.saturating_add(len) > UPLOAD_MAX_IN_FLIGHT_BYTES)
-        {
+        let permit = loop {
+            while self.in_flight.len() >= self.max_in_flight
+                || (!self.in_flight.is_empty()
+                    && self.in_flight_bytes.saturating_add(len) > UPLOAD_MAX_IN_FLIGHT_BYTES)
+            {
+                self.await_oldest().await?;
+            }
+            if let Some(permit) = self.budget.try_acquire(len) {
+                break Some(permit);
+            }
+            // Always allow at least one in-flight write per stream so a
+            // saturated replica budget degrades concurrency instead of stalling.
+            if self.in_flight.is_empty() {
+                break None;
+            }
             self.await_oldest().await?;
-        }
+        };
         self.next_offset = next;
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
         let client = daemon.clone();
         let path = self.path.clone();
         let handle = tokio::spawn(write_batch(client, path, offset, data));
-        self.in_flight.push_back((expected, len, handle));
+        self.in_flight.push_back((expected, len, handle, permit));
         Ok(())
     }
 
@@ -221,11 +242,11 @@ impl StagedWrites {
     /// Cancel-safe: the handle remains in `in_flight` until it completes so
     /// dropping this future in a `tokio::select!` never orphans the write task.
     pub(super) async fn await_oldest(&mut self) -> Result<(), DaemonClientError> {
-        let Some((_, _, handle)) = self.in_flight.front_mut() else {
+        let Some((_, _, handle, _)) = self.in_flight.front_mut() else {
             return Ok(());
         };
         let outcome = handle.await;
-        let Some((expected, len, _)) = self.in_flight.pop_front() else {
+        let Some((expected, len, _, _permit)) = self.in_flight.pop_front() else {
             return Ok(());
         };
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
@@ -254,7 +275,7 @@ impl StagedWrites {
 
 impl Drop for StagedWrites {
     fn drop(&mut self) {
-        while let Some((_, _, handle)) = self.in_flight.pop_front() {
+        while let Some((_, _, handle, _permit)) = self.in_flight.pop_front() {
             handle.abort();
         }
     }

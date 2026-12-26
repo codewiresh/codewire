@@ -73,9 +73,9 @@ async fn pipelined_download_preserves_byte_order_across_many_read_ahead_batches(
         deny_authorization: false,
         restart_deadline: None,
     });
-    // Spans 6 daemon read batches (> DOWNLOAD_READ_AHEAD = 4) with a non-aligned tail.
+    // Spans 18 daemon read batches (> DOWNLOAD_READ_AHEAD = 16) with a non-aligned tail.
     let read_bytes = usize::try_from(DOWNLOAD_READ_BYTES).unwrap();
-    let payload = (0..(5 * read_bytes + 123_457))
+    let payload = (0..((DOWNLOAD_READ_AHEAD + 2) * read_bytes + 123_457))
         .map(|index| ((index * 31 + 7) % 251) as u8)
         .collect::<Vec<_>>();
     let source = harness.workspace_root().join("pipelined-download.bin");
@@ -117,5 +117,94 @@ async fn pipelined_download_preserves_byte_order_across_many_read_ahead_batches(
         }
     }
     assert_eq!(received, payload);
+    assert_eq!(
+        bridge.stream_budget.available_bytes(),
+        window::STREAM_WINDOW_REPLICA_BUDGET_BYTES,
+        "download must return all replica window permits on completion"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn download_makes_forward_progress_when_replica_budget_is_saturated_and_releases_on_drop() {
+    assert_eq!(
+        DOWNLOAD_READ_AHEAD * usize::try_from(DOWNLOAD_READ_BYTES).unwrap(),
+        16 * 1024 * 1024
+    );
+    assert_eq!(staged::UPLOAD_MAX_IN_FLIGHT_BYTES, 16 * 1024 * 1024);
+    assert_eq!(window::STREAM_WINDOW_REPLICA_BUDGET_BYTES, 64 * 1024 * 1024);
+
+    let harness = DaemonHarness::spawn().await;
+    let read_bytes = usize::try_from(DOWNLOAD_READ_BYTES).unwrap();
+    let payload = (0..(3 * read_bytes + 4099))
+        .map(|index| ((index * 19 + 5) % 251) as u8)
+        .collect::<Vec<_>>();
+    let source = harness.workspace_root().join("budget-download.bin");
+    std::fs::write(&source, &payload).expect("write budget download source");
+
+    // Even with a zero-byte replica budget, a download must still make forward
+    // progress one read at a time instead of stalling.
+    let zero_budget_bridge = FileBridge::new(TestBackend {
+        daemon: harness.client().await,
+        deny_authorization: false,
+        restart_deadline: None,
+    })
+    .with_stream_budget(0);
+    let message = proto::DownloadFileRequest {
+        org_id: "local".into(),
+        environment_id: "environment".into(),
+        path: source.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let body = bytes::Bytes::from(message.encode_to_vec());
+    let view = proto::DownloadFileRequest::decode_view(&body).expect("decode download view");
+    let mut frames = proto::FileService::download_file(
+        &zero_budget_bridge,
+        RequestContext::default(),
+        ServiceRequest::from_parts(&view, &body),
+    )
+    .await
+    .expect("download under zero budget")
+    .body;
+    let mut received = Vec::with_capacity(payload.len());
+    while let Some(frame) = frames.next().await {
+        if let Some(proto::download_file_response::Payload::Chunk(chunk)) =
+            frame.expect("download frame").payload
+        {
+            received.extend_from_slice(&chunk);
+        }
+    }
+    assert_eq!(received, payload);
+
+    // Dropping a download mid-stream must release all held replica permits.
+    let tight_budget = 2 * read_bytes;
+    let tight_bridge = FileBridge::new(TestBackend {
+        daemon: harness.client().await,
+        deny_authorization: false,
+        restart_deadline: None,
+    })
+    .with_stream_budget(tight_budget);
+    let mut frames = proto::FileService::download_file(
+        &tight_bridge,
+        RequestContext::default(),
+        ServiceRequest::from_parts(&view, &body),
+    )
+    .await
+    .expect("download under tight budget")
+    .body;
+    let _info = frames.next().await.expect("info frame").expect("info ok");
+    drop(frames);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tight_bridge.stream_budget.available_bytes() == tight_budget {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped download must release replica window permits");
+
     harness.shutdown().await;
 }

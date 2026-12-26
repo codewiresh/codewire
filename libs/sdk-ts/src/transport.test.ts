@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import * as http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 import { Code, ConnectError, type Transport } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
@@ -9,7 +10,10 @@ import { OrganizationService } from "@codewire/proto-ts/gen/codewire/v1/organiza
 import { SnapshotService, SnapshotState } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { Codewire } from "./index.js";
 import {
+  SHARED_H2_CONNECTION_WINDOW_BYTES,
+  SHARED_H2_STREAM_WINDOW_BYTES,
   SharedHttp2Pool,
+  WindowedHttp2SessionManager,
   createCodewireClients,
   isRefusedStreamError,
   shouldUseGrpcForSessionAttach,
@@ -924,6 +928,51 @@ export async function runTransportTests(): Promise<void> {
     sdk.close();
     snapServer.closeAllConnections();
     await new Promise<void>((resolve) => snapServer.close(() => resolve()));
+  }
+
+  // 9. WindowedHttp2SessionManager configures 16 MiB per-stream and 32 MiB
+  //    connection-level HTTP/2 receive windows so server-streaming downloads
+  //    are not throttled by Node's 64 KiB defaults.
+  let observedStreamWindow = 0;
+  let observedConnectionWindow = 0;
+  const h2Server = http2.createServer();
+  h2Server.on("stream", (stream: http2.ServerHttp2Stream) => {
+    const sess = stream.session;
+    // Wait briefly for the client's initial SETTINGS + connection WINDOW_UPDATE
+    // to be applied on the server session before inspecting its remote window.
+    setTimeout(() => {
+      observedStreamWindow = sess?.remoteSettings.initialWindowSize ?? 0;
+      observedConnectionWindow = sess?.state.remoteWindowSize ?? 0;
+      stream.respond({ ":status": 200 });
+      stream.end("ok");
+    }, 25);
+  });
+  await new Promise<void>((resolve) => h2Server.listen(0, "127.0.0.1", resolve));
+  const h2Port = (h2Server.address() as AddressInfo).port;
+  const h2Manager = new WindowedHttp2SessionManager(`http://127.0.0.1:${h2Port}`);
+  try {
+    const req = await h2Manager.request("GET", "/", {}, {});
+    req.on("error", () => {});
+    const closed = new Promise<void>((resolve) => req.once("close", resolve));
+    req.end();
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.from(chunk));
+    }
+    await closed;
+    assert.equal(Buffer.concat(chunks).toString("utf8"), "ok");
+    assert.equal(
+      observedStreamWindow,
+      SHARED_H2_STREAM_WINDOW_BYTES,
+      "stream initialWindowSize should be 16 MiB",
+    );
+    assert.ok(
+      observedConnectionWindow >= SHARED_H2_CONNECTION_WINDOW_BYTES - 1024,
+      `connection remoteWindowSize (${observedConnectionWindow}) should be ~32 MiB, not 64 KiB`,
+    );
+  } finally {
+    h2Manager.abort();
+    await new Promise<void>((resolve) => h2Server.close(() => resolve()));
   }
 
   console.log("transport tests passed");

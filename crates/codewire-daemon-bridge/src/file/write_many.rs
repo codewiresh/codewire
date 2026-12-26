@@ -22,6 +22,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::admission::{BodyCharge, BodyPermit};
 use super::staged::{StagedWrites, UPLOAD_WRITE_BYTES};
+use super::window::StreamWindowBudget;
 use super::{
     FileBackend, FileBridge, MAX_UPLOAD_PATH_BYTES, UploadStaging, coordinate_violations,
     open_staging_file, owned_request_id, reserved_upload_path, restart_deadline, staging_path,
@@ -197,6 +198,7 @@ pub(super) async fn write_files<B: FileBackend>(
     let worker = Worker {
         daemon,
         backend: backend.clone(),
+        stream_budget: bridge.stream_budget.clone(),
         request_id,
         timeout: bridge.write_timeout,
         permit,
@@ -212,6 +214,7 @@ pub(super) async fn write_files<B: FileBackend>(
 struct Worker<B> {
     daemon: DaemonClient,
     backend: B,
+    stream_budget: StreamWindowBudget,
     request_id: Option<String>,
     timeout: Duration,
     permit: WritePermit,
@@ -240,6 +243,7 @@ impl<B: FileBackend> Worker<B> {
                 self.daemon.clone(),
                 files,
                 self.backend.clone(),
+                self.stream_budget.clone(),
                 self.request_id.clone(),
                 &response,
                 &mut written,
@@ -416,6 +420,7 @@ async fn write_to_daemon<B: FileBackend>(
     daemon: DaemonClient,
     files: Vec<PlannedFile>,
     backend: B,
+    stream_budget: StreamWindowBudget,
     request_id: Option<String>,
     response: &oneshot::Sender<ServiceResult<proto::WriteFilesResponse>>,
     written: &mut Vec<proto::UploadFileResponse>,
@@ -427,7 +432,16 @@ async fn write_to_daemon<B: FileBackend>(
     };
     let mut staged = Vec::with_capacity(files.len());
     for file in files {
-        match stage_file(&daemon, file, &backend, request_id, &mut interrupt).await {
+        match stage_file(
+            &daemon,
+            file,
+            &backend,
+            &stream_budget,
+            request_id,
+            &mut interrupt,
+        )
+        .await
+        {
             Ok(file) => staged.push(file),
             Err(error) => {
                 abort_staged(staged).await;
@@ -448,13 +462,23 @@ async fn stage_file<B: FileBackend>(
     daemon: &DaemonClient,
     file: PlannedFile,
     backend: &B,
+    stream_budget: &StreamWindowBudget,
     request_id: Option<&str>,
     interrupt: &mut Interrupt<'_>,
 ) -> Result<StagedFile, connectrpc::ConnectError> {
     interrupt.check()?;
     open_staging_file(daemon, &file.staging_path, backend, request_id).await?;
     let mut staging = UploadStaging::new(daemon.clone(), file.staging_path);
-    match fill_staging(&staging, &file.content, backend, request_id, interrupt).await {
+    match fill_staging(
+        &staging,
+        &file.content,
+        backend,
+        stream_budget.clone(),
+        request_id,
+        interrupt,
+    )
+    .await
+    {
         Ok(size) => Ok(StagedFile {
             staging,
             destination: file.destination,
@@ -473,11 +497,12 @@ async fn fill_staging<B: FileBackend>(
     staging: &UploadStaging,
     content: &[u8],
     backend: &B,
+    stream_budget: StreamWindowBudget,
     request_id: Option<&str>,
     interrupt: &mut Interrupt<'_>,
 ) -> Result<i64, connectrpc::ConnectError> {
     let daemon_error = |error| backend.daemon_error(error, request_id);
-    let mut writes = StagedWrites::pipelined(staging.path().to_owned(), 0);
+    let mut writes = StagedWrites::pipelined(staging.path().to_owned(), 0, stream_budget);
     for chunk in content.chunks(UPLOAD_WRITE_BYTES) {
         if let Err(error) = interrupt.check() {
             writes.abort().await;
