@@ -1432,6 +1432,20 @@ fn apply_hosted_container_plan(
     plan
 }
 
+const READY_DIAGNOSTIC_RUNC_STDERR_LINES: usize = 8;
+const READY_DIAGNOSTIC_WORKLOAD_LINES: usize = 16;
+const READY_DIAGNOSTIC_MAX_LINE_BYTES: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReadyFailureDiagnostics {
+    workspace_pid: u32,
+    workspace_exit: Option<String>,
+    hosted_daemon_running: Option<bool>,
+    daemon_run_entries: Vec<String>,
+    runc_stderr_tail: Vec<String>,
+    workload_log_tail: Vec<String>,
+}
+
 /// After the container starts: the hosted daemon's own readiness marker, and
 /// for a systemd workspace the workspace user's systemd bus so `systemctl
 /// --user` works immediately on the first session.
@@ -1440,23 +1454,183 @@ pub(super) fn wait_until_ready(
     workspace: &mut std::process::Child,
 ) -> Result<()> {
     let deadline = Instant::now() + READY_TIMEOUT;
+    let daemon_run_dir = Path::new(HOSTED_RUN_PATH).join("daemon");
     while !Path::new(HOSTED_READY_PATH).exists() {
         if let Some(status) = workspace
             .try_wait()
             .context("observe workspace container waiting for hosted daemon ready")?
         {
-            bail!("workspace container exited ({status}) before hosted daemon reported ready");
+            let diagnostics = collect_ready_failure_diagnostics(
+                workspace.id(),
+                Some(status.to_string()),
+                &daemon_run_dir,
+                Path::new(super::RUNC_STDERR_PATH),
+                Path::new("/proc"),
+                super::hosted_ingress::recent_workload_log_lines(),
+            );
+            bail!(
+                "workspace container exited ({status}) before hosted daemon reported ready ({})",
+                format_ready_failure_diagnostics(&diagnostics)
+            );
         }
-        ensure!(
-            Instant::now() < deadline,
-            "the hosted daemon did not report ready in time"
-        );
+        if Instant::now() >= deadline {
+            let diagnostics = collect_ready_failure_diagnostics(
+                workspace.id(),
+                None,
+                &daemon_run_dir,
+                Path::new(super::RUNC_STDERR_PATH),
+                Path::new("/proc"),
+                super::hosted_ingress::recent_workload_log_lines(),
+            );
+            bail!(
+                "the hosted daemon did not report ready in time ({})",
+                format_ready_failure_diagnostics(&diagnostics)
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     if super::systemd_init::hosted_user_manager_expected() {
         super::systemd_init::wait_for_user_manager(identity.uid, workspace, deadline)?;
     }
     Ok(())
+}
+
+fn collect_ready_failure_diagnostics(
+    workspace_pid: u32,
+    workspace_exit: Option<String>,
+    daemon_run_dir: &Path,
+    runc_stderr_path: &Path,
+    proc_root: &Path,
+    workload_log_lines: Vec<String>,
+) -> ReadyFailureDiagnostics {
+    let hosted_daemon_running = detect_hosted_daemon_in_proc(proc_root);
+    let daemon_run_entries = list_directory_names(daemon_run_dir);
+    let runc_stderr_tail = read_bounded_tail(runc_stderr_path, READY_DIAGNOSTIC_RUNC_STDERR_LINES);
+    let skip = workload_log_lines
+        .len()
+        .saturating_sub(READY_DIAGNOSTIC_WORKLOAD_LINES);
+    let workload_log_tail = workload_log_lines
+        .into_iter()
+        .skip(skip)
+        .map(|line| sanitize_diagnostic_line(&line))
+        .filter(|line| !line.is_empty())
+        .collect();
+    ReadyFailureDiagnostics {
+        workspace_pid,
+        workspace_exit,
+        hosted_daemon_running,
+        daemon_run_entries,
+        runc_stderr_tail,
+        workload_log_tail,
+    }
+}
+
+fn format_ready_failure_diagnostics(diag: &ReadyFailureDiagnostics) -> String {
+    let mut parts = Vec::new();
+    match &diag.workspace_exit {
+        Some(status) => parts.push(format!(
+            "workspace_pid={} exit={status}",
+            diag.workspace_pid
+        )),
+        None => parts.push(format!("workspace_pid={} alive", diag.workspace_pid)),
+    }
+    let daemon_state = match diag.hosted_daemon_running {
+        Some(true) => "running",
+        Some(false) => "not-running",
+        None => "unknown",
+    };
+    parts.push(format!("hosted_daemon={daemon_state}"));
+    if diag.daemon_run_entries.is_empty() {
+        parts.push("daemon_run_entries=none".to_owned());
+    } else {
+        parts.push(format!(
+            "daemon_run_entries=[{}]",
+            diag.daemon_run_entries.join(",")
+        ));
+    }
+    if !diag.runc_stderr_tail.is_empty() {
+        parts.push(format!(
+            "runc_stderr_tail=[{}]",
+            diag.runc_stderr_tail.join(" | ")
+        ));
+    }
+    if diag.workload_log_tail.is_empty() {
+        parts.push("daemon_log_tail=none".to_owned());
+    } else {
+        parts.push(format!(
+            "daemon_log_tail=[{}]",
+            diag.workload_log_tail.join(" | ")
+        ));
+    }
+    parts.join("; ")
+}
+
+fn detect_hosted_daemon_in_proc(proc_root: &Path) -> Option<bool> {
+    let entries = fs::read_dir(proc_root).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline
+            .windows(b"__hosted-daemon".len())
+            .any(|window| window == b"__hosted-daemon")
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn list_directory_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.truncate(16);
+    names
+}
+
+fn read_bounded_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(sanitize_diagnostic_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    lines.drain(..skip);
+    lines
+}
+
+fn sanitize_diagnostic_line(line: &str) -> String {
+    let cleaned: String = line
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if cleaned.len() > READY_DIAGNOSTIC_MAX_LINE_BYTES {
+        let mut end = READY_DIAGNOSTIC_MAX_LINE_BYTES;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &cleaned[..end])
+    } else {
+        cleaned
+    }
 }
 
 #[cfg(test)]
@@ -2700,5 +2874,68 @@ mod tests {
             .is_err()
         );
         assert_eq!(conflict_slot.get(), None);
+    }
+
+    #[test]
+    fn ready_failure_diagnostics_capture_daemon_state_logs_and_runc_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon_run = dir.path().join("daemon-run");
+        fs::create_dir_all(&daemon_run).unwrap();
+        fs::write(daemon_run.join("access-ready"), b"1").unwrap();
+        fs::write(daemon_run.join("credential"), b"secret-never-read").unwrap();
+
+        let runc_stderr = dir.path().join("runc.stderr");
+        fs::write(&runc_stderr, "line-a\ncontainer stderr failure\n").unwrap();
+
+        let proc_root = dir.path().join("proc");
+        fs::create_dir_all(proc_root.join("42")).unwrap();
+        fs::write(
+            proc_root.join("42/cmdline"),
+            b"/run/codewire/runtime/cw\0__hosted-daemon\0",
+        )
+        .unwrap();
+
+        let diag = collect_ready_failure_diagnostics(
+            1234,
+            None,
+            &daemon_run,
+            &runc_stderr,
+            &proc_root,
+            vec![
+                "daemon: binding failed: EIO".to_owned(),
+                "daemon: exiting status 1".to_owned(),
+            ],
+        );
+        assert_eq!(diag.hosted_daemon_running, Some(true));
+        assert_eq!(
+            diag.daemon_run_entries,
+            vec!["access-ready".to_owned(), "credential".to_owned()]
+        );
+
+        let formatted = format_ready_failure_diagnostics(&diag);
+        assert!(formatted.contains("workspace_pid=1234 alive"));
+        assert!(formatted.contains("hosted_daemon=running"));
+        assert!(formatted.contains("daemon_run_entries=[access-ready,credential]"));
+        assert!(!formatted.contains("secret-never-read"));
+        assert!(formatted.contains("runc_stderr_tail=[line-a | container stderr failure]"));
+        assert!(
+            formatted.contains(
+                "daemon_log_tail=[daemon: binding failed: EIO | daemon: exiting status 1]"
+            )
+        );
+
+        let missing = collect_ready_failure_diagnostics(
+            5678,
+            Some("exit status: 1".to_owned()),
+            &dir.path().join("missing-run"),
+            &dir.path().join("missing-runc.stderr"),
+            &dir.path().join("missing-proc"),
+            Vec::new(),
+        );
+        let missing_formatted = format_ready_failure_diagnostics(&missing);
+        assert!(missing_formatted.contains("workspace_pid=5678 exit=exit status: 1"));
+        assert!(missing_formatted.contains("hosted_daemon=unknown"));
+        assert!(missing_formatted.contains("daemon_run_entries=none"));
+        assert!(missing_formatted.contains("daemon_log_tail=none"));
     }
 }

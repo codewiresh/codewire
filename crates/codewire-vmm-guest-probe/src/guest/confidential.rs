@@ -737,15 +737,17 @@ pub fn unlock_or_initialize_storage(
     );
     let _ = record_boot_stage("confidential-storage-formatting");
 
-    // Probe-activate a 1-block (8-sector) dm-integrity target so Linux writes
-    // the fresh dm-integrity superblock with exact `provided_data_sectors`.
+    // Probe-activate a 1-block (8-sector) dm-integrity target with recalculate
+    // enabled so Linux writes a fresh SB_VERSION_2+ superblock with exact
+    // `provided_data_sectors` and `SB_FLAG_RECALCULATING`.
+    let int_fresh_params = keys.dm_integrity_fresh_params(backing_str);
     let probe_name = format!("{base_name}-int-init");
     dm.create_and_activate(
         &probe_name,
         &format!("CWINTINIT-{}", manifest.protection.luks_uuid),
         8,
         "integrity",
-        int_params.as_str(),
+        int_fresh_params.as_str(),
     )
     .context("initialize fresh dm-integrity superblock")?;
     dm.remove(&probe_name)
@@ -763,7 +765,7 @@ pub fn unlock_or_initialize_storage(
         &format!("CWINT-{}", manifest.protection.luks_uuid),
         data_sectors,
         "integrity",
-        int_params.as_str(),
+        int_fresh_params.as_str(),
     )
     .context("activate freshly initialized dm-integrity target")?;
     if let Err(err) = dm.create_and_activate(

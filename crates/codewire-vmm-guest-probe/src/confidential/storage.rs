@@ -217,13 +217,35 @@ impl DerivedVolumeKeys {
         }
     }
 
-    /// Builds the Linux `dm-integrity` target parameter line (mode `J`,
-    /// 4096-byte sectors, 32-byte `hmac(sha256)` tags).
+    /// Builds the Linux `dm-integrity` target parameter line for existing
+    /// volumes (mode `J`, 4096-byte sectors, 32-byte `hmac(sha256)` tags).
+    ///
+    /// Deliberately omits `recalculate` and `legacy_recalculate` so an
+    /// untrusted host can never abuse `SB_FLAG_RECALCULATING` or reset
+    /// `recalc_sector` to forge tags on a previously initialized volume.
     #[must_use]
     pub fn dm_integrity_params(&self, backing_device: &str) -> Zeroizing<String> {
         let hmac_hex = Zeroizing::new(encode_lower_hex(self.integrity_hmac_key.as_slice()));
         Zeroizing::new(format!(
             "{backing_device} {DATA_OFFSET_SECTORS} 32 J 2 block_size:{STORAGE_SECTOR_SIZE} internal_hash:hmac(sha256):{}",
+            hmac_hex.as_str()
+        ))
+    }
+
+    /// Builds the Linux `dm-integrity` target parameter line for fresh
+    /// first-boot initialization only, enabling background tag recalculation
+    /// (`recalculate` + `legacy_recalculate`).
+    ///
+    /// Modern Linux kernels (`dm_integrity_disable_recalculate`) reject
+    /// `recalculate` with a keyed `hmac(sha256)` internal hash unless
+    /// `legacy_recalculate` is also passed. Callers must use this only after
+    /// verifying both `COCOPV` metadata slots are all-zero; existing volumes
+    /// must always open with [`Self::dm_integrity_params`].
+    #[must_use]
+    pub fn dm_integrity_fresh_params(&self, backing_device: &str) -> Zeroizing<String> {
+        let hmac_hex = Zeroizing::new(encode_lower_hex(self.integrity_hmac_key.as_slice()));
+        Zeroizing::new(format!(
+            "{backing_device} {DATA_OFFSET_SECTORS} 32 J 4 block_size:{STORAGE_SECTOR_SIZE} internal_hash:hmac(sha256):{} recalculate legacy_recalculate",
             hmac_hex.as_str()
         ))
     }
@@ -425,8 +447,25 @@ mod tests {
             keys.integrity_hmac_key.as_slice()
         );
         let integrity = keys.dm_integrity_params("/dev/vdb");
+        assert!(integrity.contains(" 32 J 2 "));
         assert!(integrity.contains("internal_hash:hmac(sha256):"));
         assert!(integrity.contains("block_size:4096"));
+        assert!(!integrity.contains("recalculate"));
+        assert!(!integrity.contains("legacy_recalculate"));
+
+        let fresh_integrity = keys.dm_integrity_fresh_params("/dev/vdb");
+        assert!(fresh_integrity.contains(" 32 J 4 "));
+        assert!(fresh_integrity.contains("internal_hash:hmac(sha256):"));
+        assert!(fresh_integrity.contains("block_size:4096"));
+        assert!(fresh_integrity.ends_with(" recalculate legacy_recalculate"));
+        assert_eq!(
+            fresh_integrity.as_str(),
+            format!(
+                "{} recalculate legacy_recalculate",
+                integrity.replacen(" 32 J 2 ", " 32 J 4 ", 1)
+            )
+        );
+
         let crypt = keys.dm_crypt_params("/dev/mapper/cw-conf-int");
         assert!(crypt.starts_with("capi:xts(aes)-plain64 "));
         assert!(crypt.contains("sector_size:4096"));

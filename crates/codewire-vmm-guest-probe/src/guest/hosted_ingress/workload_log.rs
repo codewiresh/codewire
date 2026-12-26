@@ -11,10 +11,11 @@
 //! the buffer full is dropped, so a slow or absent reader never blocks the
 //! workload.
 
+use std::collections::VecDeque;
 use std::io::BufReader;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -25,6 +26,11 @@ use crate::hosted_control::{HOSTED_LOG_MAX_LINE, HOSTED_LOG_VSOCK_PORT, hosted_g
 
 /// Lines held while the host is not reading; more are dropped.
 const BUFFERED_LINES: usize = 256;
+/// Bounded ring of recent workload lines retained in memory for startup
+/// readiness failure diagnostics.
+const RECENT_DIAGNOSTIC_LINES: usize = 32;
+/// Maximum bytes kept per line in the in-memory diagnostic ring.
+const RECENT_DIAGNOSTIC_LINE_BYTES: usize = 256;
 /// Maximum lines sent for a single guest boot failure report (#6501).
 const BOOT_FAILURE_MAX_LINES: usize = 16;
 /// Bounded wait to connect and flush a guest boot failure to the host log
@@ -39,6 +45,8 @@ const READ_RETRY: Duration = Duration::from_millis(100);
 
 /// The pipe's write end, which the workspace container receives.
 static WRITER: OnceLock<OwnedFd> = OnceLock::new();
+/// Bounded tail of recent workload output for timeout diagnostics.
+static RECENT_LINES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 /// Makes the pipe and starts forwarding it, once, in a standard Pod's boot; a
 /// local VM's boot makes neither.
@@ -86,6 +94,49 @@ pub(in crate::guest) fn writer_fd() -> Option<RawFd> {
     WRITER.get().map(|writer| writer.as_raw_fd())
 }
 
+/// Returns the bounded tail of recent hosted workload lines captured from the
+/// log pipe, for inclusion in startup readiness failure diagnostics.
+pub(in crate::guest) fn recent_lines() -> Vec<String> {
+    RECENT_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
+}
+
+fn record_recent_line(line: &[u8]) {
+    let mut ring = RECENT_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    record_recent_line_in(&mut ring, line);
+}
+
+fn record_recent_line_in(ring: &mut VecDeque<String>, line: &[u8]) {
+    let text = String::from_utf8_lossy(line);
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return;
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let bounded = if sanitized.len() > RECENT_DIAGNOSTIC_LINE_BYTES {
+        let mut end = RECENT_DIAGNOSTIC_LINE_BYTES;
+        while !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &sanitized[..end])
+    } else {
+        sanitized
+    };
+    if ring.len() >= RECENT_DIAGNOSTIC_LINES {
+        ring.pop_front();
+    }
+    ring.push_back(bounded);
+}
+
 /// Reads whole lines and queues them without ever waiting: a full queue
 /// drops the line. This holds the pipe's only read end, and the workload's
 /// stdout and stderr would fail with EPIPE once it closed, so it returns only
@@ -96,6 +147,7 @@ fn read_lines(mut reader: impl std::io::BufRead, lines: &SyncSender<Vec<u8>>) {
     loop {
         match read_line(&mut reader) {
             Ok(Some(line)) => {
+                record_recent_line(&line);
                 if let Some(sender) = queue
                     && let Err(TrySendError::Disconnected(_)) = sender.try_send(line)
                 {
@@ -333,5 +385,25 @@ mod tests {
         assert_eq!(written.len(), BOOT_FAILURE_MAX_LINES);
         assert_eq!(written[0], b"codewire guest probe failed: topology check");
         assert_eq!(written[1].len(), HOSTED_LOG_MAX_LINE + 1);
+    }
+
+    #[test]
+    fn diagnostic_ring_keeps_bounded_tail_and_truncates_long_lines() {
+        let mut ring = VecDeque::new();
+        for idx in 0..(RECENT_DIAGNOSTIC_LINES + 5) {
+            record_recent_line_in(&mut ring, format!("line-{idx}\n").as_bytes());
+        }
+        assert_eq!(ring.len(), RECENT_DIAGNOSTIC_LINES);
+        assert_eq!(ring.front().map(String::as_str), Some("line-5"));
+        assert_eq!(
+            ring.back().map(String::as_str),
+            Some(format!("line-{}", RECENT_DIAGNOSTIC_LINES + 4).as_str())
+        );
+
+        let long = format!("{}\r\n", "x".repeat(RECENT_DIAGNOSTIC_LINE_BYTES + 20));
+        record_recent_line_in(&mut ring, long.as_bytes());
+        let tail = ring.back().unwrap();
+        assert!(tail.ends_with("..."));
+        assert_eq!(tail.len(), RECENT_DIAGNOSTIC_LINE_BYTES + 3);
     }
 }

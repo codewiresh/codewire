@@ -429,6 +429,10 @@ pub(super) fn container_listener_fd() -> Option<std::os::fd::RawFd> {
     CONTAINER_LISTENER.get().map(AsRawFd::as_raw_fd)
 }
 
+pub(super) fn recent_workload_log_lines() -> Vec<String> {
+    workload_log::recent_lines()
+}
+
 pub(super) fn container_root_exec_token_fd() -> Option<std::os::fd::RawFd> {
     CONTAINER_ROOT_EXEC_TOKEN.get().map(AsRawFd::as_raw_fd)
 }
