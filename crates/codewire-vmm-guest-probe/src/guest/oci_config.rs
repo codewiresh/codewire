@@ -60,18 +60,29 @@ fn hosted_seccomp_policy() -> serde_json::Value {
 /// `CAP_SETUID` and `CAP_SETGID`. Without it, the container and everything in
 /// it keep no-new-privileges (`docs/dev/LINUX-LOCAL-VMS.md`, "Root and sudo in
 /// a VM", #5464).
-/// The workspace container's standard character devices, and the cgroup
-/// rules that allow exactly those.
+/// Linux block device major number for loop devices (`CONFIG_BLK_DEV_LOOP=y`).
+const LOOP_DEVICE_MAJOR: i64 = 7;
+/// Number of pre-created `/dev/loopN` nodes, matching `CONFIG_BLK_DEV_LOOP_MIN_COUNT=8`.
+const INITIAL_LOOP_DEVICE_COUNT: i64 = 8;
+
+/// The workspace container's standard devices and cgroup allowlist rules.
+///
+/// Includes `/dev/fuse` (`c 10:229`), `/dev/loop-control` (`c 10:237`), and
+/// `/dev/loop*` (`b 7:*`) inside the KVM guest VM boundary so workloads can
+/// mount FUSE filesystems (including `fuse-overlayfs`) and loop-backed images
+/// without exposing any host or VM disk block devices.
 fn standard_devices() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    let standard_devices = [
+    let char_devices = [
         ("/dev/null", 1, 3, 0o666),
         ("/dev/zero", 1, 5, 0o666),
         ("/dev/full", 1, 7, 0o666),
         ("/dev/tty", 5, 0, 0o666),
         ("/dev/random", 1, 8, 0o666),
         ("/dev/urandom", 1, 9, 0o666),
+        ("/dev/fuse", 10, 229, 0o666),
+        ("/dev/loop-control", 10, 237, 0o660),
     ];
-    let devices = standard_devices
+    let mut devices = char_devices
         .iter()
         .map(|(path, major, minor, mode)| {
             serde_json::json!({
@@ -85,7 +96,19 @@ fn standard_devices() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
             })
         })
         .collect::<Vec<_>>();
-    let allowed_devices = standard_devices
+    devices.extend((0..INITIAL_LOOP_DEVICE_COUNT).map(|minor| {
+        serde_json::json!({
+            "path": format!("/dev/loop{minor}"),
+            "type": "b",
+            "major": LOOP_DEVICE_MAJOR,
+            "minor": minor,
+            "fileMode": 0o660,
+            "uid": 0,
+            "gid": 0
+        })
+    }));
+
+    let mut allowed_devices = char_devices
         .iter()
         .map(|(_, major, minor, _)| {
             serde_json::json!({
@@ -97,6 +120,16 @@ fn standard_devices() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
             })
         })
         .collect::<Vec<_>>();
+    // Omitting `minor` in an OCI device rule allows all minors for major 7
+    // (`b 7:* rwm`) so `/dev/loop-control` can allocate additional loop nodes
+    // beyond the pre-created `/dev/loop0..7` while still denying every other
+    // block device major.
+    allowed_devices.push(serde_json::json!({
+        "allow": true,
+        "type": "b",
+        "major": LOOP_DEVICE_MAJOR,
+        "access": "rwm"
+    }));
     (devices, allowed_devices)
 }
 
@@ -668,7 +701,8 @@ mod tests {
             }
 
             // Default device cgroup denies everything except standard char
-            // devices (never block devices, /dev/mem, /dev/kmem, or /dev/kvm).
+            // devices and guest-local loop block devices (never host disks,
+            // /dev/mem, /dev/kmem, or /dev/kvm).
             let device_rules = config["linux"]["resources"]["devices"].as_array().unwrap();
             assert_eq!(device_rules[0]["allow"], false);
             for device in config["linux"]["devices"].as_array().unwrap() {
@@ -677,7 +711,18 @@ mod tests {
                     !matches!(path, "/dev/mem" | "/dev/kmem" | "/dev/kvm" | "/dev/port"),
                     "sensitive host device {path} must never be exposed"
                 );
-                assert_eq!(device["type"], "c");
+                if device["type"] == "b" {
+                    assert_eq!(
+                        device["major"], LOOP_DEVICE_MAJOR,
+                        "only loop block devices may be exposed, found {path}"
+                    );
+                    assert!(
+                        path.starts_with("/dev/loop"),
+                        "unexpected block device path {path}"
+                    );
+                } else {
+                    assert_eq!(device["type"], "c");
+                }
             }
 
             // Capability bounding check: in-VM CRIU capabilities appear only
@@ -720,6 +765,139 @@ mod tests {
                 hosted && !allow_root,
                 "seccomp presence mismatch for hosted={hosted} systemd={systemd} may_become_root={may_become_root}"
             );
+        }
+    }
+
+    #[test]
+    fn workspace_oci_config_allows_fuse_and_loop_devices_within_vm_boundary() {
+        let plan = super::super::tests::test_workspace_plan();
+        for (hosted, systemd, may_become_root) in [
+            (true, true, true),
+            (true, false, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, may_become_root, hosted, systemd)
+                    .unwrap(),
+            )
+            .unwrap();
+
+            let devices = config["linux"]["devices"].as_array().unwrap();
+            let rules = config["linux"]["resources"]["devices"].as_array().unwrap();
+
+            // Default-deny rule must come first.
+            assert_eq!(
+                rules[0],
+                serde_json::json!({ "allow": false, "access": "rwm" })
+            );
+
+            // Standard char devices plus /dev/fuse (c 10:229) and /dev/loop-control (c 10:237).
+            for (path, major, minor, mode) in [
+                ("/dev/null", 1, 3, 0o666),
+                ("/dev/zero", 1, 5, 0o666),
+                ("/dev/full", 1, 7, 0o666),
+                ("/dev/tty", 5, 0, 0o666),
+                ("/dev/random", 1, 8, 0o666),
+                ("/dev/urandom", 1, 9, 0o666),
+                ("/dev/fuse", 10, 229, 0o666),
+                ("/dev/loop-control", 10, 237, 0o660),
+            ] {
+                assert!(
+                    devices.contains(&serde_json::json!({
+                        "path": path,
+                        "type": "c",
+                        "major": major,
+                        "minor": minor,
+                        "fileMode": mode,
+                        "uid": 0,
+                        "gid": 0
+                    })),
+                    "missing device node {path}"
+                );
+                assert!(
+                    rules.contains(&serde_json::json!({
+                        "allow": true,
+                        "type": "c",
+                        "major": major,
+                        "minor": minor,
+                        "access": "rwm"
+                    })),
+                    "missing cgroup allow rule for {path}"
+                );
+            }
+
+            // Pre-created /dev/loop0..7 nodes and wildcard b 7:* cgroup rule.
+            for minor in 0..INITIAL_LOOP_DEVICE_COUNT {
+                assert!(
+                    devices.contains(&serde_json::json!({
+                        "path": format!("/dev/loop{minor}"),
+                        "type": "b",
+                        "major": LOOP_DEVICE_MAJOR,
+                        "minor": minor,
+                        "fileMode": 0o660,
+                        "uid": 0,
+                        "gid": 0
+                    })),
+                    "missing /dev/loop{minor} device node"
+                );
+            }
+            assert!(
+                rules.contains(&serde_json::json!({
+                    "allow": true,
+                    "type": "b",
+                    "major": LOOP_DEVICE_MAJOR,
+                    "access": "rwm"
+                })),
+                "missing cgroup allow rule for /dev/loop* (b 7:*)"
+            );
+
+            // Security boundaries: no wildcard major, no "all" type allow rules,
+            // and no non-loop block devices or sensitive host char devices.
+            for rule in &rules[1..] {
+                assert_eq!(rule["allow"], true);
+                assert_ne!(
+                    rule["type"], "a",
+                    "wildcard device type must never be allowed"
+                );
+                assert!(
+                    rule.get("major")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some(),
+                    "every allow rule must pin an explicit major number: {rule}"
+                );
+                if rule["type"] == "b" {
+                    assert_eq!(
+                        rule["major"], LOOP_DEVICE_MAJOR,
+                        "only loop block major {LOOP_DEVICE_MAJOR} may be allowed: {rule}"
+                    );
+                } else {
+                    assert_eq!(rule["type"], "c");
+                    assert!(
+                        rule.get("minor")
+                            .and_then(serde_json::Value::as_i64)
+                            .is_some(),
+                        "char device allow rule must pin an explicit minor number: {rule}"
+                    );
+                }
+            }
+            for forbidden in [
+                "/dev/mem",
+                "/dev/kmem",
+                "/dev/kvm",
+                "/dev/port",
+                "/dev/vda",
+                "/dev/sda",
+                "/dev/nvme0n1",
+                "/dev/mapper/control",
+            ] {
+                assert!(
+                    devices.iter().all(|device| device["path"] != forbidden),
+                    "forbidden device {forbidden} must not be exposed"
+                );
+            }
         }
     }
 }
