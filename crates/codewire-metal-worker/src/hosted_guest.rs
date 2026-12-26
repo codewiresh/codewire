@@ -3412,7 +3412,24 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
 
         let engine_root = cold_boot_engine_root;
-        let workspace_block_device = if let Some(pool) = &self.dm_thin {
+        // Backward-compatible fallback: if a file-backed capture was staged
+        // into `engine_root` (`state.raw` exists) on a `dm-thin` node and no
+        // per-VM thin LV was cloned for it, boot/restore directly from the
+        // staged `state.raw` rather than creating a blank thin LV over it.
+        let use_dm_thin_for_launch = match &self.dm_thin {
+            Some(pool) => {
+                let is_file_backed_capture =
+                    matches!(spec.launch_mode, LaunchMode::CaptureRestore { .. })
+                        && metal_hosted_state_disk_exists(&engine_root)
+                        && crate::dm_thin::vm_lv_name(&spec.vm_id)
+                            .and_then(|lv| pool.lv_exists(&lv))
+                            .map(|exists| !exists)
+                            .unwrap_or(false);
+                !is_file_backed_capture
+            }
+            None => false,
+        };
+        let workspace_block_device = if use_dm_thin_for_launch && let Some(pool) = &self.dm_thin {
             self.prepare_engine_root_dir(&engine_root, cold_boot_uid, cold_boot_gid)?;
             // Unified disk size includes workspace + docker + root headroom (matches
             // `PodSettings::unified_disk_bytes()`), rounded up to whole GiB.

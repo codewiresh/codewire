@@ -196,18 +196,42 @@ async fn lock_capturing_for_update(
     .await?)
 }
 
-/// Whether `environment_id`'s live bound Pod ran with `interception = true`
-/// (#4002). Fails closed (`false`) if unbound, released, false, or undecided.
+/// Whether `environment_id`'s live bound Pod/VM is eligible for a live memory
+/// checkpoint without leaking unintercepted credentials (#4002):
+/// - `interception = true` on any runtime (credentials stay behind the TLS
+///   front door), or
+/// - a plain `metal-v2` sandbox with `interception = false`, no credential
+///   projection, no managed credential clients, `bound_secrets = []`, and no
+///   access bindings (zero credentials or secrets ever entered the guest).
+///
+/// Fails closed (`false`) if unbound, released, undecided, or carrying any
+/// non-intercepted credential or secret material.
 pub(super) async fn source_live_interception(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     environment_id: &str,
 ) -> anyhow::Result<bool> {
-    let interception: Option<Option<bool>> = sqlx::query_scalar(
-        "SELECT w.interception
+    let eligible: Option<bool> = sqlx::query_scalar(
+        "SELECT (
+                    w.interception IS TRUE
+                    OR (
+                        e.runtime_profile = 'metal-v2'
+                        AND w.interception IS FALSE
+                        AND w.projection_selection_sha256 IS NULL
+                        AND COALESCE(btrim(w.managed_credential_clients), '') = ''
+                        AND w.bound_secrets = '[]'::jsonb
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM platform_environment_access_bindings ab
+                             WHERE ab.environment_id = w.environment_id
+                        )
+                    )
+                )
            FROM sandbox_workspace_bindings w
            JOIN sandbox_environment_backend b
              ON b.environment_id = w.environment_id
             AND b.pod_uid = w.pod_uid
+           JOIN environments e
+             ON e.id = w.environment_id
           WHERE w.environment_id = $1
             AND w.released_at IS NULL
             AND b.bound_at IS NOT NULL",
@@ -215,7 +239,7 @@ pub(super) async fn source_live_interception(
     .bind(environment_id)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(matches!(interception, Some(Some(true))))
+    Ok(eligible.unwrap_or(false))
 }
 
 /// Run one create while the capture is open, bounded because a lock is held.

@@ -549,6 +549,10 @@ pub struct CaptureRecord {
     pub clearing_state: CaptureClearingState,
     #[serde(default)]
     pub already_exists: bool,
+    /// True when the capture's workspace disk is backed by an O(1) LVM2
+    /// `dm-thin` CoW snapshot logical volume (`cw-snap-<capture_name>`).
+    #[serde(default)]
+    pub dm_thin_snapshot: bool,
 }
 
 /// Request sent to `POST /v1/vms/{vm_id}/desired-size` to record desired

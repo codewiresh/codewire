@@ -428,12 +428,27 @@ impl MetalVmManager {
         ));
         fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
 
+        let dm_thin_snapshot = if let Some(pool) = &self.dm_thin
+            && let Ok(src_lv) = crate::dm_thin::vm_lv_name(&req.source_vm_id)
+            && pool.lv_exists(&src_lv)?
+        {
+            let readonly = req.stage == CaptureStageKind::Kept;
+            pool.snapshot_vm(&req.source_vm_id, &req.capture_name, readonly)?;
+            true
+        } else {
+            false
+        };
+
         let copy_res =
             copy_vm_volume_into_capture(&source_root, &staging_dir, req.volume_mode, disk_gib);
         let size_bytes = match copy_res {
             Ok(size) => size,
             Err(err) => {
                 let _ = remove_capture_dir_if_exists(&staging_dir);
+                if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                    // Best-effort rollback of the freshly created thin snapshot LV.
+                    let _ = pool.remove_snapshot(&req.capture_name);
+                }
                 return Err(err);
             }
         };
@@ -448,9 +463,14 @@ impl MetalVmManager {
             size_bytes,
             clearing_state: CaptureClearingState::NotStarted,
             already_exists: false,
+            dm_thin_snapshot,
         };
         if let Err(err) = write_capture_meta(&staging_dir, &record) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
+            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the freshly created thin snapshot LV.
+                let _ = pool.remove_snapshot(&req.capture_name);
+            }
             return Err(err);
         }
 
@@ -458,6 +478,10 @@ impl MetalVmManager {
             && let Err(err) = seal_capture_dir_readonly(&staging_dir)
         {
             let _ = remove_capture_dir_if_exists(&staging_dir);
+            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the freshly created thin snapshot LV.
+                let _ = pool.remove_snapshot(&req.capture_name);
+            }
             return Err(err);
         }
 
@@ -467,6 +491,10 @@ impl MetalVmManager {
                 let mut existing = read_capture_meta(&target_dir)?;
                 existing.already_exists = true;
                 return Ok(existing);
+            }
+            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the freshly created thin snapshot LV.
+                let _ = pool.remove_snapshot(&req.capture_name);
             }
             return Err(WorkerError::Io(err));
         }
@@ -513,6 +541,19 @@ impl MetalVmManager {
             return Err(WorkerError::Io(err));
         }
 
+        let dm_thin_snapshot = if raw_meta.dm_thin_snapshot
+            && let Some(pool) = &self.dm_thin
+        {
+            let src_lv = crate::dm_thin::snapshot_lv_name(&raw_name)?;
+            let dst_lv = crate::dm_thin::snapshot_lv_name(&clear_name)?;
+            if !pool.lv_exists(&dst_lv)? {
+                pool.clone_thin_snapshot(&src_lv, &dst_lv, false)?;
+            }
+            true
+        } else {
+            false
+        };
+
         let clear_record = CaptureRecord {
             capture_name: clear_name.clone(),
             source_vm_id: raw_meta.source_vm_id,
@@ -523,15 +564,24 @@ impl MetalVmManager {
             size_bytes: raw_meta.size_bytes,
             clearing_state: CaptureClearingState::Pending,
             already_exists: false,
+            dm_thin_snapshot,
         };
         if let Err(err) = write_capture_meta(&staging_dir, &clear_record) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
+            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the clearing thin snapshot LV.
+                let _ = pool.remove_snapshot(&clear_name);
+            }
             return Err(err);
         }
         if let Err(err) = fs::rename(&staging_dir, &clear_dir) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
             if clear_dir.join(CAPTURE_META_FILENAME).is_file() {
                 return read_capture_meta(&clear_dir);
+            }
+            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the clearing thin snapshot LV.
+                let _ = pool.remove_snapshot(&clear_name);
             }
             return Err(WorkerError::Io(err));
         }
@@ -606,15 +656,36 @@ impl MetalVmManager {
             let _ = remove_capture_dir_if_exists(&staging_dir);
             return Err(WorkerError::Io(err));
         }
+        let promoted_dm_thin = if clear_meta.dm_thin_snapshot
+            && let Some(pool) = &self.dm_thin
+        {
+            let clear_name = format!("{kept_name}-clear");
+            let src_lv = crate::dm_thin::snapshot_lv_name(&clear_name)?;
+            let dst_lv = crate::dm_thin::snapshot_lv_name(kept_name)?;
+            if !pool.lv_exists(&dst_lv)? {
+                pool.clone_thin_snapshot(&src_lv, &dst_lv, true)?;
+            }
+            true
+        } else {
+            false
+        };
         clear_meta.capture_name = kept_name.to_owned();
         clear_meta.stage = CaptureStageKind::Kept;
         clear_meta.already_exists = false;
         if let Err(err) = write_capture_meta(&staging_dir, &clear_meta) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
+            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the promoted thin snapshot LV.
+                let _ = pool.remove_snapshot(kept_name);
+            }
             return Err(err);
         }
         if let Err(err) = seal_capture_dir_readonly(&staging_dir) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
+            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the promoted thin snapshot LV.
+                let _ = pool.remove_snapshot(kept_name);
+            }
             return Err(err);
         }
         if let Err(err) = fs::rename(&staging_dir, &kept_dir) {
@@ -623,6 +694,10 @@ impl MetalVmManager {
                 let mut existing = read_capture_meta(&kept_dir)?;
                 existing.already_exists = true;
                 return Ok(existing);
+            }
+            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+                // Best-effort rollback of the promoted thin snapshot LV.
+                let _ = pool.remove_snapshot(kept_name);
             }
             return Err(WorkerError::Io(err));
         }
@@ -640,30 +715,36 @@ impl MetalVmManager {
         validate_vm_id(kept_name).map_err(WorkerError::InvalidRequest)?;
         self.stop_capture_clearing(kept_name).await?;
 
-        let raw_dir = self.config.snapshot_root.join(format!("{kept_name}-raw"));
-        let clear_dir = self.config.snapshot_root.join(format!("{kept_name}-clear"));
+        let raw_name = format!("{kept_name}-raw");
+        let clear_name = format!("{kept_name}-clear");
+        let raw_dir = self.config.snapshot_root.join(&raw_name);
+        let clear_dir = self.config.snapshot_root.join(&clear_name);
         remove_capture_dir_if_exists(&raw_dir)?;
         remove_capture_dir_if_exists(&clear_dir)?;
+        if let Some(pool) = &self.dm_thin {
+            pool.remove_snapshot(&raw_name)?;
+            pool.remove_snapshot(&clear_name)?;
+        }
         if !keep_kept {
             let kept_dir = self.config.snapshot_root.join(kept_name);
             remove_capture_dir_if_exists(&kept_dir)?;
             self.disk_snapshots.remove_snapshot(kept_name);
             self.chunk_store.remove_snapshot(kept_name);
+            if let Some(pool) = &self.dm_thin {
+                pool.remove_snapshot(kept_name)?;
+            }
         }
         Ok(())
     }
 
-    /// Stage a kept capture's disk (and optional live-checkpoint files) into a
-    /// new VM's volume root with strict tenant isolation and per-VM UID ownership.
-    pub(crate) fn stage_capture_into_vm(
+    /// Validate that `capture_name` exists, belongs strictly to
+    /// `organization_id`, and is promoted to `CaptureStageKind::Kept` before
+    /// cloning any `dm-thin` LV or staging capture artifacts.
+    pub(crate) fn validate_capture_for_restore(
         &self,
         organization_id: &str,
         capture_name: &str,
-        dest_root: &Path,
-        uid: u32,
-        gid: u32,
-        restore_generation: Option<u64>,
-    ) -> Result<(), WorkerError> {
+    ) -> Result<CaptureRecord, WorkerError> {
         validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
         let capture_dir = self.config.snapshot_root.join(capture_name);
         let meta = read_capture_meta(&capture_dir)?;
@@ -678,6 +759,22 @@ impl MetalVmManager {
                 meta.stage
             )));
         }
+        Ok(meta)
+    }
+
+    /// Stage a kept capture's disk (and optional live-checkpoint files) into a
+    /// new VM's volume root with strict tenant isolation and per-VM UID ownership.
+    pub(crate) fn stage_capture_into_vm(
+        &self,
+        organization_id: &str,
+        capture_name: &str,
+        dest_root: &Path,
+        uid: u32,
+        gid: u32,
+        restore_generation: Option<u64>,
+    ) -> Result<(), WorkerError> {
+        let _meta = self.validate_capture_for_restore(organization_id, capture_name)?;
+        let capture_dir = self.config.snapshot_root.join(capture_name);
 
         // Stage into metal-v2's `engine_root` layout (`vms/<POD_VM_ID>/disks/state.raw`)
         // with `0o700` private directories while still root-owned, then transfer

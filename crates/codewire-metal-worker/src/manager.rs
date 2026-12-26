@@ -1302,7 +1302,27 @@ impl MetalVmManager {
                         disk_path = vol.device_path;
                     }
                 }
-                LaunchMode::UffdLazyWake { .. } | LaunchMode::CaptureRestore { .. } => {}
+                LaunchMode::CaptureRestore { capture_name, .. } => {
+                    // Enforce strict tenant isolation and Kept stage before
+                    // cloning any dm-thin snapshot LV.
+                    let meta =
+                        self.validate_capture_for_restore(&req.organization_id, capture_name)?;
+                    if meta.dm_thin_snapshot
+                        && let Ok(snap_lv) = crate::dm_thin::snapshot_lv_name(capture_name)
+                        && pool.lv_exists(&snap_lv)?
+                    {
+                        let vol = pool.clone_from_snapshot(
+                            capture_name,
+                            &req.vm_id,
+                            lv_disk_gib,
+                            uid_slot.uid,
+                            uid_slot.gid,
+                        )?;
+                        guard.dm_thin_vm_id = Some(req.vm_id.clone());
+                        disk_path = vol.device_path;
+                    }
+                }
+                LaunchMode::UffdLazyWake { .. } => {}
             }
         }
         let mut restore_generation = None;

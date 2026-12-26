@@ -104,6 +104,7 @@ impl MetalSleepControl {
             build_id: boot.image.build_id_hex().to_owned(),
             vmm_sha256: vmm_sha.clone(),
             runtime_image_digest,
+            local_persistent_checkpoint_store: true,
             emit_line: Box::new(move |line| (sink_for_snapshot)(line)),
         };
         let suspender = Arc::new(
@@ -303,6 +304,17 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
 
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let state_disk_path =
+        crate::state::state_disk_path(&engine_root, crate::pod_runtime::POD_VM_ID);
+    let use_direct_io = spec.workspace_block_device.is_some()
+        || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let runner = runner
+        .with_state_disk_direct(use_direct_io)
+        .with_state_disk_io_uring(use_direct_io)
+        .with_disk_rate_limiter(Some(
+            cfg.disk_rate_limiter
+                .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
+        ));
     let runtime_digest = compute_metal_runtime_digest(&cfg.runtime_root)?;
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
     let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
@@ -336,7 +348,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         restore_generation: Some(expected_generation),
         runtime_image_digest: Some(runtime_digest),
         oci_pull_only: false,
-        workspace_block_device: None,
+        workspace_block_device: spec.workspace_block_device.clone(),
         migration_generation: None,
         migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
         migration_peer_cert_sha256: None,
@@ -512,7 +524,11 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         return Ok(None);
     }
 
-    snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+    snapshot_checkpoint::clear_restore_metadata(&engine_root);
+    sleep
+        .suspender
+        .spawn_restore_checkpoint_cleanup(engine_root.clone())
+        .await;
     (record_sink)(&restore_kind.format_restored_line(expected_generation));
     eprintln!(
         "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} restore_total_ms={}",

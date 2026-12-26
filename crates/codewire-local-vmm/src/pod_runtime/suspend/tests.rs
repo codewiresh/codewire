@@ -925,6 +925,7 @@ async fn snapshot_request_captures_record_while_paused_and_cleans_up_on_wake() {
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(move |line| emit_lines.lock().unwrap().push(line.to_owned())),
         });
 
@@ -999,6 +1000,7 @@ async fn snapshot_capture_failure_leaves_vm_paused_and_emits_failure_record() {
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(move |line| emit_lines.lock().unwrap().push(line.to_owned())),
         });
 
@@ -1066,6 +1068,7 @@ async fn snapshot_request_is_refused_when_hibernate_is_armed_or_digest_missing()
         build_id: "2".repeat(32),
         vmm_sha256: "c".repeat(64),
         runtime_image_digest: digest,
+        local_persistent_checkpoint_store: false,
         emit_line: Box::new(|_| {}),
     });
     let armed = HibernateControl::normal();
@@ -1115,6 +1118,7 @@ async fn wake_returns_before_slow_snapshot_cleanup_and_next_snapshot_waits_for_c
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(|_| {}),
         },
     ));
@@ -1224,6 +1228,7 @@ async fn snapshot_cleanup_panic_preserves_retry_on_next_wake() {
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(|_| {}),
         });
 
@@ -1285,6 +1290,7 @@ async fn inbound_wake_during_active_snapshot_freeze_does_not_prematurely_resume_
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(|_| {}),
         },
     ));
@@ -1407,6 +1413,7 @@ async fn pre_snapshot_open_stream_bytes_do_not_wake_snapshot_freeze_while_idle_s
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(|_| {}),
         },
     ));
@@ -1571,6 +1578,7 @@ async fn stop_awake_during_active_snapshot_freeze_waits_and_resumes_cleanly() {
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(|_| {}),
         },
     ));
@@ -1817,6 +1825,7 @@ async fn raw_block_snapshot_capture_uploads_ram_blob_and_fails_closed_without_gr
             build_id: "2".repeat(32),
             vmm_sha256: "c".repeat(64),
             runtime_image_digest: digest.clone(),
+            local_persistent_checkpoint_store: false,
             emit_line: Box::new(move |line| emitted_sink.lock().unwrap().push(line.to_owned())),
         });
 
@@ -1864,6 +1873,89 @@ async fn raw_block_snapshot_capture_uploads_ram_blob_and_fails_closed_without_gr
             && lines[1].contains("ram-blob-upload-grant-missing"),
         "expected fail-closed capture-failed line, got: {}",
         lines[1]
+    );
+}
+
+#[tokio::test]
+async fn metal_v2_local_persistent_block_device_keeps_live_checkpoint_without_r2_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let engine = temp.path().join("engine");
+    let run_dir = temp.path().join("run");
+    std::fs::create_dir_all(&engine).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let block_dev = temp.path().join("cw-vm-metal-1");
+    std::fs::write(&block_dev, b"dm-thin-block-backing").unwrap();
+
+    let ckpt_dir = super::super::hibernate::vm_checkpoints_dir(&engine);
+    let ckpt_snap = ckpt_dir.join(crate::state::CHECKPOINT_SNAPSHOT);
+    std::fs::create_dir_all(&ckpt_snap).unwrap();
+    std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&ckpt_snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_bytes = br#"{"cpus":{"boot_vcpus":2}}"#;
+    let state_bytes = br#"{"vm":"paused"}"#;
+    let mem_bytes = vec![0x5a_u8; 4096];
+    std::fs::write(ckpt_snap.join("config.json"), cfg_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("state.json"), state_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("memory-ranges"), &mem_bytes).unwrap();
+    for name in ["config.json", "state.json", "memory-ranges"] {
+        std::fs::set_permissions(ckpt_snap.join(name), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+    }
+
+    let config_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("config.json")).unwrap();
+    let state_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("state.json")).unwrap();
+
+    let (mut vm, current, records) = parts();
+    vm.snapshot_hashes = Some((config_sha, state_sha, mem_bytes.len() as u64));
+
+    let mut settings = snapshot_settings(Some(&format!("sha256:{}", "d".repeat(64))));
+    settings.workspace_block_device = Some(block_dev);
+    let digest = settings.runtime_image_digest.clone().unwrap();
+
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emitted_sink = Arc::clone(&emitted);
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            run_directory: run_dir,
+            settings,
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            local_persistent_checkpoint_store: true,
+            emit_line: Box::new(move |line| emitted_sink.lock().unwrap().push(line.to_owned())),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    let lines = emitted.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("\"event\":\"captured\"") && lines[0].contains("\"verified_clean\":true"),
+        "expected verified local metal-v2 captured line, got: {}",
+        lines[0]
+    );
+    assert!(ckpt_snap.join("memory-ranges").is_file());
+    assert!(
+        engine
+            .join("snapshot-checkpoint")
+            .join("record.json")
+            .is_file()
+    );
+    assert!(
+        engine
+            .join("snapshot-checkpoint")
+            .join("generation")
+            .is_file()
     );
 }
 

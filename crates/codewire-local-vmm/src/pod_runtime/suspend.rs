@@ -192,6 +192,11 @@ pub(super) struct SnapshotCaptureContext {
     pub(super) build_id: String,
     pub(super) vmm_sha256: String,
     pub(super) runtime_image_digest: String,
+    /// True on `metal-v2` nodes where `engine_root` lives on persistent local
+    /// NVMe even when `workspace_block_device` (`dm-thin`) backs the VM disk,
+    /// so live checkpoints stay local instead of requiring a K8s R2 upload
+    /// grant.
+    pub(super) local_persistent_checkpoint_store: bool,
     pub(super) emit_line: SnapshotLineSink,
 }
 
@@ -550,7 +555,12 @@ impl<V: PausableVm> Suspender<V> {
                         // live memory checkpoints MUST be uploaded off-disk via a
                         // one-shot presigned R2 RAM blob grant before emitting
                         // `captured`; otherwise fail closed to disk-only (#8177).
+                        // Metal V2 `dm-thin` nodes keep `engine_root` on persistent
+                        // local NVMe (`local_persistent_checkpoint_store = true`)
+                        // and stage `checkpoints/snapshot` directly into the
+                        // worker's capture store.
                         let raw_block_upload_err = if ctx.settings.workspace_block_device.is_some()
+                            && !ctx.local_persistent_checkpoint_store
                         {
                             let grant_path = std::env::var_os(
                                 super::ram_blob::RAM_BLOB_SNAPSHOT_UPLOAD_GRANT_FILE_ENV,

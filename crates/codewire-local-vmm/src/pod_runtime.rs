@@ -1872,6 +1872,7 @@ fn snapshot_capture_context(
         build_id: image.build_id_hex().to_owned(),
         vmm_sha256,
         runtime_image_digest: settings.runtime_image_digest.clone().unwrap_or_default(),
+        local_persistent_checkpoint_store: false,
         emit_line: Box::new(|line| eprintln!("{line}")),
     }
 }
