@@ -77,6 +77,7 @@ fn confidential_create_req(vm_id: &str) -> CreateVmRequest {
         dedicated_cpu: false,
         inline_binding: None,
         confidential: Some(conf),
+        nested_kvm: false,
     }
 }
 
@@ -114,6 +115,7 @@ fn sample_conf_vmm_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
                 "/var/lib/cw-metal-worker/vms/sandbox-conf-1/init_data.raw",
             ),
         }),
+        nested_kvm: false,
     }
 }
 

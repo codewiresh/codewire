@@ -371,6 +371,7 @@ mod tests {
             daemon_ready: true,
             restore_generation: None,
             confidential,
+            nested_kvm: false,
             desired_resources: None,
         }
     }

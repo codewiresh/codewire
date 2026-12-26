@@ -43,12 +43,16 @@ mod gvisor_database_tests;
 #[cfg(test)]
 mod mesh_inbox_database_tests;
 pub mod migrate;
+mod nested_kvm;
+#[cfg(test)]
+mod nested_kvm_database_tests;
 pub mod node_maintenance;
 mod otel_export;
 #[cfg(test)]
 mod otel_export_database_tests;
 #[cfg(test)]
 mod quota_database_tests;
+pub use nested_kvm::set_organization_nested_kvm_core;
 pub(crate) use otel_export::set_organization_otel_export_core;
 pub mod rate_limits;
 #[cfg(test)]
@@ -190,6 +194,7 @@ pub struct AdminOrg {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub nested_kvm: bool,
     pub has_payment_method: bool,
     pub credit_balance_nano_eur: i64,
     pub usage_discount_bps: i32,
@@ -208,7 +213,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
                   o.dedicated_cpu, o.agent_chat, o.automations_enabled,
                   o.gvisor_environments_enabled, o.assistant_channels_enabled,
                   o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
-                  o.otel_export_enabled,
+                  o.otel_export_enabled, o.nested_kvm_enabled,
                   o.has_payment_method,
                   o.usage_discount_bps,
                   o.suspended_at, o.suspended_reason, o.suspended_by,
@@ -251,6 +256,7 @@ pub(crate) async fn list_admin_organizations_core(state: &ApiState) -> AppResult
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
             mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
             otel_export: r.try_get("otel_export_enabled").map_err(AppError::from)?,
+            nested_kvm: r.try_get("nested_kvm_enabled").map_err(AppError::from)?,
             has_payment_method: r.try_get("has_payment_method").map_err(AppError::from)?,
             credit_balance_nano_eur: r
                 .try_get("credit_balance_nano_eur")
@@ -1660,6 +1666,7 @@ pub struct AdminOrganizationOverview {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub nested_kvm: bool,
     pub has_payment_method: bool,
     pub suspended_at: Option<OffsetDateTime>,
     pub suspended_reason: Option<String>,
@@ -1698,6 +1705,7 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub_enabled: bool,
         mesh_inbox_enabled: bool,
         otel_export_enabled: bool,
+        nested_kvm_enabled: bool,
         has_payment_method: bool,
         suspended_at: Option<OffsetDateTime>,
         suspended_reason: Option<String>,
@@ -1707,7 +1715,7 @@ pub(crate) async fn get_organization_overview_core(
         r#"SELECT id, name, slug, created_at, billing_plan, billing_status, billing_exempt,
                   dedicated_cpu, agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, has_payment_method,
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, nested_kvm_enabled, has_payment_method,
                   suspended_at, suspended_reason, suspended_by
            FROM organizations WHERE id = $1"#,
     )
@@ -1732,6 +1740,7 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub_enabled: rex_hub,
         mesh_inbox_enabled: mesh_inbox,
         otel_export_enabled: otel_export,
+        nested_kvm_enabled: nested_kvm,
         has_payment_method,
         suspended_at,
         suspended_reason,
@@ -1854,6 +1863,7 @@ pub(crate) async fn get_organization_overview_core(
         rex_hub,
         mesh_inbox,
         otel_export,
+        nested_kvm,
         has_payment_method,
         suspended_at,
         suspended_reason,

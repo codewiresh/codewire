@@ -301,6 +301,9 @@ pub fn environment_claim_opts(
         && !is_canonical_workspace_runtime_image(image_ref)
         && !image_ref.trim().is_empty())
     .then(|| image_ref.trim().to_owned());
+    let nested_kvm = env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && env.isolation_tier != "confidential"
+        && env.nested_kvm_enabled;
     ClaimOpts {
         environment_id: env_id.to_string(),
         org_id: env.org_id.clone(),
@@ -317,6 +320,7 @@ pub fn environment_claim_opts(
         memory_mib,
         disk_gib,
         dedicated_cpu: env.dedicated_cpu,
+        nested_kvm,
         image_ref: custom_metal_image_ref,
         ..Default::default()
     }
@@ -3130,6 +3134,7 @@ mod tests {
                 dedicated_cpu: false,
                 systemd_workspace: false,
                 systemd_environments_enabled: false,
+                nested_kvm_enabled: false,
                 runtime_profile: "commodity".into(),
                 storage_layout: Default::default(),
                 never_ran: false,
@@ -3240,6 +3245,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "gvisor".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -3665,6 +3671,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: matches!(state, "pending" | "creating"),
@@ -4179,6 +4186,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -4251,6 +4259,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -4338,6 +4347,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -4459,6 +4469,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -4589,6 +4600,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "commodity".into(),
             storage_layout: Default::default(),
             never_ran: false,
@@ -4658,6 +4670,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             runtime_profile: "gvisor".into(),
             storage_layout: Default::default(),
             never_ran: false,

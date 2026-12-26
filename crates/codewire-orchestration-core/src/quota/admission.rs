@@ -507,6 +507,7 @@ pub struct OrgQuotaState {
     allowance_remaining_nano_usd: i64,
     dedicated_cpu: bool,
     systemd_environments_enabled: bool,
+    nested_kvm_enabled: bool,
 }
 
 impl OrgQuotaState {
@@ -559,6 +560,10 @@ impl OrgQuotaState {
 
     pub fn systemd_environments_enabled(&self) -> bool {
         self.systemd_environments_enabled
+    }
+
+    pub fn nested_kvm_enabled(&self) -> bool {
+        self.nested_kvm_enabled
     }
 
     /// Resolves the organization's fresh effective [`OrgQuota`] purely in
@@ -722,7 +727,8 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                   0::bigint AS credit_balance_nano_eur,
                   0::bigint AS allowance_remaining_nano_usd,
                   o.dedicated_cpu,
-                  o.systemd_environments_enabled
+                  o.systemd_environments_enabled,
+                  o.nested_kvm_enabled
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN environment_quota_defaults qd ON qd.singleton
@@ -867,6 +873,7 @@ struct CombinedCreateAdmissionRow {
     allowance_remaining_nano_usd: Option<i64>,
     dedicated_cpu: Option<bool>,
     systemd_environments_enabled: Option<bool>,
+    nested_kvm_enabled: Option<bool>,
 }
 
 /// Acquires `users FOR SHARE` (via `codewire_platform_lock_owner`),
@@ -941,7 +948,8 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                           ELSE 0::bigint
                       END AS allowance_remaining_nano_usd,
                       o.dedicated_cpu,
-                      o.systemd_environments_enabled
+                      o.systemd_environments_enabled,
+                      o.nested_kvm_enabled
                  FROM organizations o
                  LEFT JOIN environment_quotas q ON q.org_id = o.id
                  LEFT JOIN environment_quota_defaults qd ON qd.singleton
@@ -1014,7 +1022,8 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   o.credit_balance_nano_eur,
                   o.allowance_remaining_nano_usd,
                   o.dedicated_cpu,
-                  o.systemd_environments_enabled
+                  o.systemd_environments_enabled,
+                  o.nested_kvm_enabled
              FROM (SELECT 1) AS _one
              LEFT JOIN org_row o ON true
              LEFT JOIN quota_lock ON true"#,
@@ -1058,6 +1067,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
             allowance_remaining_nano_usd: row.allowance_remaining_nano_usd.unwrap_or(0),
             dedicated_cpu: row.dedicated_cpu.unwrap_or(false),
             systemd_environments_enabled: row.systemd_environments_enabled.unwrap_or(false),
+            nested_kvm_enabled: row.nested_kvm_enabled.unwrap_or(false),
         })
     } else {
         None
@@ -1560,6 +1570,7 @@ mod tests {
             allowance_remaining_nano_usd: 0,
             dedicated_cpu: false,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
         }
     }
 

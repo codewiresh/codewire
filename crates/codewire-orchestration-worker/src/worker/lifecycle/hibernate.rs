@@ -1436,6 +1436,7 @@ mod tests {
             runtime_profile: RUNTIME_PROFILE_METAL_V2.into(),
             storage_layout: StandardStorageLayout::Filesystem,
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             never_ran: false,
             ttl_seconds: None,
             project_spec: codewire_project::ProjectSpec::default(),

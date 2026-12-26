@@ -249,6 +249,7 @@ async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("create source VM");
@@ -447,6 +448,7 @@ async fn pre_fence_transfer_failure_resumes_source_and_aborts_target_cleanly() {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("create source VM");

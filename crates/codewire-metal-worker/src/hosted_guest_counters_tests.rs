@@ -202,6 +202,7 @@ fn sample_uffd_launch_spec(root: &std::path::Path, vm_id: &str) -> crate::vmm::V
         restore_generation: None,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 

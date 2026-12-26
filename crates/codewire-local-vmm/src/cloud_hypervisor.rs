@@ -751,6 +751,10 @@ impl CloudHypervisorConfig {
             cmdline.push(' ');
             cmdline.push_str(&layout);
         }
+        if self.nested_kvm {
+            cmdline.push(' ');
+            cmdline.push_str(codewire_vmm_guest_probe::hosted_control::NESTED_KVM_PARAMETER);
+        }
         push_option(&mut arguments, "--cmdline", cmdline);
         let max_vcpus = self.max_vcpus.unwrap_or(self.vcpus);
         let cpus_arg = if self.nested_kvm {
@@ -1108,6 +1112,22 @@ impl CommandSpec {
                     .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
                 if value.is_empty() {
                     return Err(CloudHypervisorConfigError::InvalidArgumentStructure);
+                }
+                if flag == "--cmdline" {
+                    let has_nested =
+                        codewire_vmm_guest_probe::hosted_control::nested_kvm_from_command_line(
+                            value,
+                        );
+                    let raw_has_nested = value.split_whitespace().any(|token| {
+                        token == codewire_vmm_guest_probe::hosted_control::NESTED_KVM_PARAMETER
+                    });
+                    if has_nested != self.expected_nested_kvm
+                        || raw_has_nested != self.expected_nested_kvm
+                    {
+                        return Err(CloudHypervisorConfigError::InvalidFlagValue {
+                            flag: "--cmdline",
+                        });
+                    }
                 }
                 if flag == "--cpus" {
                     let has_nested = value.split(',').any(|token| token == "nested=on");
@@ -2227,6 +2247,18 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(standard_cpus, "boot=4,max=4");
+        let standard_cmdline = standard_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cmdline")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert!(
+            !standard_cmdline
+                .contains(codewire_vmm_guest_probe::hosted_control::NESTED_KVM_PARAMETER),
+            "default cmdline must omit codewire.nested_kvm=1: {standard_cmdline}"
+        );
 
         let nested = standard.clone().with_nested_kvm(true);
         assert!(nested.nested_kvm);
@@ -2240,6 +2272,34 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(nested_cpus, "boot=4,max=4,nested=on");
+        let nested_cmdline = nested_cmd
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cmdline")
+            .unwrap()[1]
+            .to_str()
+            .unwrap();
+        assert!(
+            codewire_vmm_guest_probe::hosted_control::nested_kvm_from_command_line(nested_cmdline),
+            "nested cmdline must include codewire.nested_kvm=1: {nested_cmdline}"
+        );
+
+        // Injecting `codewire.nested_kvm=1` into a non-nested cmdline must fail allowlist validation.
+        let mut tampered_cmdline = standard_cmd.clone();
+        let cmdline_idx = tampered_cmdline
+            .arguments
+            .iter()
+            .position(|arg| arg == "--cmdline")
+            .unwrap()
+            + 1;
+        tampered_cmdline.arguments[cmdline_idx] = OsString::from(format!(
+            "{standard_cmdline} {}",
+            codewire_vmm_guest_probe::hosted_control::NESTED_KVM_PARAMETER
+        ));
+        assert!(matches!(
+            tampered_cmdline.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--cmdline" })
+        ));
 
         let nested_hotplug = standard
             .with_live_resize_headroom(Some(16), Some(2048))

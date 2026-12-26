@@ -1744,6 +1744,7 @@ mod tests {
             runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
             storage_layout: Default::default(),
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             never_ran,
             ttl_seconds: None,
             project_spec: codewire_project::ProjectSpec::default(),

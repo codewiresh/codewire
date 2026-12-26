@@ -64,6 +64,9 @@ fn hosted_seccomp_policy() -> serde_json::Value {
 const LOOP_DEVICE_MAJOR: i64 = 7;
 /// Number of pre-created `/dev/loopN` nodes, matching `CONFIG_BLK_DEV_LOOP_MIN_COUNT=8`.
 const INITIAL_LOOP_DEVICE_COUNT: i64 = 8;
+/// Linux misc character device major/minor for `/dev/kvm` (`c 10:232`).
+const KVM_DEVICE_MAJOR: i64 = 10;
+const KVM_DEVICE_MINOR: i64 = 232;
 
 /// The workspace container's standard devices and cgroup allowlist rules.
 ///
@@ -168,26 +171,51 @@ fn apply_hosted_or_local_options(
     Ok(())
 }
 
+fn nested_kvm_active() -> bool {
+    let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    crate::hosted_control::nested_kvm_from_command_line(&command_line)
+}
+
 pub(super) fn workspace_oci_config_with_cw(
     plan: &WorkspacePlan,
     cw_asset: bool,
     workload_may_become_root: bool,
 ) -> Result<Vec<u8>> {
-    workspace_oci_config_with_options(
+    workspace_oci_config_with_all_options(
         plan,
         cw_asset,
         workload_may_become_root,
         super::hosted::active(),
         super::systemd_init::active(),
+        nested_kvm_active(),
     )
 }
 
+#[cfg(test)]
 fn workspace_oci_config_with_options(
     plan: &WorkspacePlan,
     cw_asset: bool,
     workload_may_become_root: bool,
     hosted_active: bool,
     systemd_workspace: bool,
+) -> Result<Vec<u8>> {
+    workspace_oci_config_with_all_options(
+        plan,
+        cw_asset,
+        workload_may_become_root,
+        hosted_active,
+        systemd_workspace,
+        false,
+    )
+}
+
+fn workspace_oci_config_with_all_options(
+    plan: &WorkspacePlan,
+    cw_asset: bool,
+    workload_may_become_root: bool,
+    hosted_active: bool,
+    systemd_workspace: bool,
+    nested_kvm: bool,
 ) -> Result<Vec<u8>> {
     let allow_root = workload_may_become_root || systemd_workspace;
     let bounding: Vec<&str> = if allow_root {
@@ -239,6 +267,24 @@ fn workspace_oci_config_with_options(
     let (hosted_devices, hosted_allowed) = super::hosted::container_devices();
     devices.extend(hosted_devices);
     allowed_devices.extend(hosted_allowed);
+    if nested_kvm {
+        devices.push(serde_json::json!({
+            "path": "/dev/kvm",
+            "type": "c",
+            "major": KVM_DEVICE_MAJOR,
+            "minor": KVM_DEVICE_MINOR,
+            "fileMode": 0o666,
+            "uid": 0,
+            "gid": 0
+        }));
+        allowed_devices.push(serde_json::json!({
+            "allow": true,
+            "type": "c",
+            "major": KVM_DEVICE_MAJOR,
+            "minor": KVM_DEVICE_MINOR,
+            "access": "rwm"
+        }));
+    }
     let mut configuration = serde_json::json!({
         "ociVersion": "1.2.0",
         "process": {
@@ -962,5 +1008,75 @@ mod tests {
             standard_map.starts_with("daemon=4,log=5,root_exec=6,ssh=7"),
             "standard hosted config must include root_exec at fd 6 and ssh at fd 7: {standard_map}"
         );
+    }
+
+    #[test]
+    fn workspace_oci_config_exposes_dev_kvm_only_when_nested_kvm_enabled() {
+        let plan = super::super::tests::test_workspace_plan();
+        for (hosted, systemd) in [(false, false), (true, false), (true, true)] {
+            let disabled: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_all_options(&plan, true, true, hosted, systemd, false)
+                    .unwrap(),
+            )
+            .unwrap();
+            let disabled_devices = disabled["linux"]["devices"].as_array().unwrap();
+            let disabled_rules = disabled["linux"]["resources"]["devices"]
+                .as_array()
+                .unwrap();
+            assert!(
+                disabled_devices.iter().all(|d| d["path"] != "/dev/kvm"),
+                "default OCI config must never expose /dev/kvm"
+            );
+            assert!(
+                disabled_rules
+                    .iter()
+                    .all(|r| !(r["type"] == "c" && r["major"] == 10 && r["minor"] == 232)),
+                "default OCI config must never allow c 10:232"
+            );
+
+            let enabled: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_all_options(&plan, true, true, hosted, systemd, true)
+                    .unwrap(),
+            )
+            .unwrap();
+            let enabled_devices = enabled["linux"]["devices"].as_array().unwrap();
+            let enabled_rules = enabled["linux"]["resources"]["devices"].as_array().unwrap();
+            assert!(
+                enabled_devices.contains(&serde_json::json!({
+                    "path": "/dev/kvm",
+                    "type": "c",
+                    "major": KVM_DEVICE_MAJOR,
+                    "minor": KVM_DEVICE_MINOR,
+                    "fileMode": 0o666,
+                    "uid": 0,
+                    "gid": 0
+                })),
+                "nested_kvm=true must expose /dev/kvm (c 10:232)"
+            );
+            assert!(
+                enabled_rules.contains(&serde_json::json!({
+                    "allow": true,
+                    "type": "c",
+                    "major": KVM_DEVICE_MAJOR,
+                    "minor": KVM_DEVICE_MINOR,
+                    "access": "rwm"
+                })),
+                "nested_kvm=true must allow c 10:232 in cgroup device rules"
+            );
+        }
+
+        // Kernel command-line parser fails closed by default and refuses confidential SEV-SNP.
+        assert!(!crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 codewire.hosted_broker=1"
+        ));
+        assert!(!crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 codewire.nested_kvm=10 xcodewire.nested_kvm=1"
+        ));
+        assert!(crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 codewire.hosted_broker=1 codewire.nested_kvm=1"
+        ));
+        assert!(!crate::hosted_control::nested_kvm_from_command_line(
+            "console=ttyS0 codewire.hosted_broker=1 codewire.confidential=1 codewire.nested_kvm=1"
+        ));
     }
 }

@@ -330,6 +330,7 @@ pub(super) fn build_plain_inline_row_for_insert(
         runtime_profile: runtime.profile.clone(),
         storage_layout: runtime.storage_layout,
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
+        nested_kvm_enabled: org_state.nested_kvm_enabled(),
         ttl_seconds,
         project_spec: project_spec.clone(),
     })
@@ -376,6 +377,7 @@ pub(super) fn build_plain_inline_row(
         runtime_profile: runtime.profile.clone(),
         storage_layout: runtime.storage_layout,
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
+        nested_kvm_enabled: org_state.nested_kvm_enabled(),
         ttl_seconds: env.ttl_seconds,
         project_spec: project_spec.clone(),
     })

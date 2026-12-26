@@ -321,6 +321,7 @@ impl MetalDriver {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));

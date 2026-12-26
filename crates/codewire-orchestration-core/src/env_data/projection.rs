@@ -37,6 +37,8 @@ macro_rules! environment_query_sql {
            e.systemd_workspace, e.runtime_profile, e.storage_layout,
            (SELECT o.systemd_environments_enabled FROM organizations AS o
              WHERE o.id = e.org_id) AS systemd_environments_enabled,
+           (SELECT o.nested_kvm_enabled FROM organizations AS o
+             WHERE o.id = e.org_id) AS nested_kvm_enabled,
            b.profile_id, b.profile_revision,
            r.profile_id IS NOT NULL AS profile_revision_exists,
            ARRAY(

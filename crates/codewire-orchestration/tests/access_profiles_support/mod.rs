@@ -296,7 +296,7 @@ impl Harness {
                 "UPDATE (managed_credential_clients,projection_selection_sha256) ON public.sandbox_workspace_bindings".into(),
                 "SELECT ON public.platform_credentials".into(),
                 "SELECT (id,is_admin,enabled) ON public.users".into(),
-                "SELECT (id,deletion_state,dedicated_cpu,systemd_environments_enabled) ON public.organizations".into(),
+                "SELECT (id,deletion_state,dedicated_cpu,systemd_environments_enabled,nested_kvm_enabled) ON public.organizations".into(),
                 "SELECT (id,org_id,preset_id,created_by,name,type,state,desired_state,deletion_requested_at,external_cleanup_completed_at,retry_count,started_at,stopped_at,cpu_millicores,memory_mb,disk_gb,source_snapshot_id,isolation_tier,dedicated_cpu,ttl_seconds,project_spec,environment_operation_generation,systemd_workspace,runtime_profile,storage_layout,visibility) ON public.environments".into(),
                 // PostgreSQL row locks need UPDATE privilege on at least one
                 // column. Neither grant authorizes lifecycle/membership edits.

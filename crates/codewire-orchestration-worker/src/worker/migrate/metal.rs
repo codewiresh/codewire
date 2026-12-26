@@ -582,6 +582,7 @@ mod tests {
                     memory_mib: 512,
                     disk_gib: 10,
                     dedicated_cpu: false,
+                    nested_kvm: false,
                     image_ref: None,
                     claim_name_override: None,
                     inline_binding: None,

@@ -366,6 +366,20 @@ pub fn hosted_guest(command_line: &str) -> bool {
     !matches!(HostedEgressMode::from_command_line(command_line), Ok(None))
 }
 
+/// The kernel command-line parameter enabling opt-in nested KVM (`/dev/kvm`,
+/// `c 10:232`) inside the workspace container. Only written by the host VMM
+/// when nested KVM is explicitly enabled for a non-confidential VM.
+pub const NESTED_KVM_PARAMETER: &str = "codewire.nested_kvm=1";
+
+/// Kernel command-line parameter that marks a confidential SEV-SNP guest.
+const CONFIDENTIAL_PARAMETER: &str = "codewire.confidential=1";
+
+/// Returns `true` only when the kernel command line explicitly enables nested
+/// KVM and does not mark the guest as confidential SEV-SNP (fail-closed).
+pub fn nested_kvm_from_command_line(command_line: &str) -> bool {
+    names(command_line, NESTED_KVM_PARAMETER) && !names(command_line, CONFIDENTIAL_PARAMETER)
+}
+
 /// The kernel command-line parameters naming the workspace container's first
 /// process in a standard Pod (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the
 /// `standard` profile", #5638; `docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).

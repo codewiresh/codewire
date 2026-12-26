@@ -304,6 +304,7 @@ async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdow
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .unwrap();
@@ -626,6 +627,7 @@ async fn tunnel_daemon_auto_wakes_paused_vm_and_rejects_stopped_vm() {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("create vm");

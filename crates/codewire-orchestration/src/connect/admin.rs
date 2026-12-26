@@ -1941,6 +1941,7 @@ mod tests {
                 rex_hub: enabled,
                 mesh_inbox: enabled,
                 otel_export: enabled,
+                nested_kvm: false,
                 has_payment_method: enabled,
                 suspended_at: None,
                 suspended_reason: None,

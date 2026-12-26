@@ -1051,25 +1051,28 @@ impl MetalVmManager {
     }
 
     fn warm_credit_key_for(&self, req: &CreateVmRequest) -> Option<WarmStandbyCreditKey> {
-        (matches!(req.launch_mode, LaunchMode::ColdBoot) && req.confidential.is_none()).then(|| {
-            let effective_vcpus = Self::effective_burst_vcpus(
-                req.resources.vcpus,
-                req.dedicated_cpu,
-                self.cpu_burst_max_vcpus,
-                self.config.total_vcpus,
-            );
-            WarmStandbyCreditKey {
-                vcpus: effective_vcpus,
-                memory_mib: req.resources.memory_mib,
-                disk_gib: req.resources.disk_gib,
-                image_ref: req
-                    .image_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            }
-        })
+        (matches!(req.launch_mode, LaunchMode::ColdBoot)
+            && req.confidential.is_none()
+            && !req.nested_kvm)
+            .then(|| {
+                let effective_vcpus = Self::effective_burst_vcpus(
+                    req.resources.vcpus,
+                    req.dedicated_cpu,
+                    self.cpu_burst_max_vcpus,
+                    self.config.total_vcpus,
+                );
+                WarmStandbyCreditKey {
+                    vcpus: effective_vcpus,
+                    memory_mib: req.resources.memory_mib,
+                    disk_gib: req.resources.disk_gib,
+                    image_ref: req
+                        .image_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }
+            })
     }
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
@@ -1168,6 +1171,22 @@ impl MetalVmManager {
                     "confidential SEV-SNP launch requires an admitted IGVM firmware path".into(),
                 ));
             }
+            if req.nested_kvm {
+                return Err(WorkerError::InvalidRequest(
+                    "nested KVM is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
+        }
+        if req.nested_kvm
+            && !matches!(
+                req.launch_mode,
+                LaunchMode::ColdBoot | LaunchMode::CaptureRestore { .. }
+            )
+        {
+            return Err(WorkerError::InvalidRequest(
+                "nested KVM VMs only support ColdBoot or CaptureRestore; golden snapshot fork, UFFD wake, and live migration are forbidden"
+                    .into(),
+            ));
         }
 
         // Atomically reserve `vm_id` in its shard BEFORE touching disk,
@@ -1489,6 +1508,7 @@ impl MetalVmManager {
             restore_generation,
             inline_binding: verified_inline_binding,
             confidential: confidential_vmm.clone(),
+            nested_kvm: req.nested_kvm,
         };
 
         let io_limits = self.disk_io_limits;
@@ -1567,6 +1587,7 @@ impl MetalVmManager {
             daemon_ready: false,
             restore_generation,
             confidential: confidential_vmm.is_some(),
+            nested_kvm: req.nested_kvm,
             desired_resources: None,
         };
 
@@ -1847,6 +1868,7 @@ impl MetalVmManager {
                     restore_generation: vm.restore_generation,
                     inline_binding: None,
                     confidential: vm.confidential.clone(),
+                    nested_kvm: vm.record.nested_kvm,
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -2962,6 +2984,7 @@ mod tests {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -3093,6 +3116,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .expect("create sm VM");
@@ -3233,6 +3257,7 @@ mod tests {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
 
         // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
@@ -3389,6 +3414,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .expect("create_vm must succeed");
@@ -3579,6 +3605,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: Some(valid_inline.clone()),
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -3620,6 +3647,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: Some(bad_inline),
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -3688,6 +3716,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: Some(wrong_tok_inline),
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -3791,6 +3820,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: Some(inline_1),
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -3872,6 +3902,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: Some(inline_2),
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -4042,6 +4073,7 @@ mod tests {
                     dedicated_cpu: false,
                     inline_binding: Some(inline),
                     confidential: None,
+                    nested_kvm: false,
                 })
                 .await
                 .unwrap();
@@ -4107,6 +4139,7 @@ mod tests {
                     dedicated_cpu: false,
                     inline_binding: None,
                     confidential: None,
+                    nested_kvm: false,
                 })
                 .await
                 .expect("cooldown UID past max_vms must pass admission");
@@ -4161,6 +4194,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -4255,6 +4289,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -4332,6 +4367,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -4485,6 +4521,7 @@ mod tests {
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .unwrap();
@@ -4589,5 +4626,102 @@ mod tests {
                 .exists()
         );
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn nested_kvm_is_off_by_default_bypasses_warm_credit_persists_across_restart_and_refuses_confidential_and_golden_fork()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel_path = tmp.path().join("vmlinux");
+        std::fs::write(&kernel_path, b"synthetic-kernel").unwrap();
+        let cfg = WorkerConfig {
+            node_name: "metal-nested-0".into(),
+            state_root: tmp.path().to_path_buf(),
+            kernel_path,
+            snapshot_root: tmp.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 8,
+            uid_base: DEFAULT_UID_BASE,
+        };
+        let vmm = Arc::new(crate::vmm::InProcessVmmBackend::new());
+        vmm.set_sev_snp_capable(true);
+        let mgr = MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_igvm_path(PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm"));
+
+        let base_req = |vm_id: &str| CreateVmRequest {
+            vm_id: vm_id.into(),
+            environment_id: format!("env-{vm_id}"),
+            organization_id: "org-nested".into(),
+            claim_uid: format!("uid-{vm_id}"),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "d-tok".into(),
+            egress_token: "e-tok".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+        };
+
+        // 1. Default off: warm credit key is present and record.nested_kvm is false.
+        let default_req = base_req("vm-nested-default");
+        assert!(mgr.warm_credit_key_for(&default_req).is_some());
+        let default_rec = mgr.create_vm(default_req).await.unwrap();
+        assert!(!default_rec.nested_kvm);
+
+        // 2. Opted-in nested KVM: warm credit key is None (never claims default standby),
+        //    record.nested_kvm is true, and persists across stop_vm -> start_vm.
+        let mut nested_req = base_req("vm-nested-opt-in");
+        nested_req.nested_kvm = true;
+        assert!(mgr.warm_credit_key_for(&nested_req).is_none());
+        let nested_rec = mgr.create_vm(nested_req).await.unwrap();
+        assert!(nested_rec.nested_kvm);
+        mgr.stop_vm("vm-nested-opt-in").await.unwrap();
+        let restarted = mgr.start_vm("vm-nested-opt-in").await.unwrap();
+        assert!(restarted.nested_kvm);
+
+        // 3. Confidential SEV-SNP explicitly refuses nested_kvm = true.
+        let mut conf_nested = base_req("vm-nested-conf");
+        conf_nested.nested_kvm = true;
+        conf_nested.confidential = Some(crate::confidential::ConfidentialLaunchSpec {
+            host_data_hex: "a".repeat(64),
+            init_data_toml: "version = \"0.1.0\"\n".into(),
+            igvm_path: None,
+        });
+        let err = mgr
+            .create_vm(conf_nested)
+            .await
+            .expect_err("confidential SEV-SNP must refuse nested KVM");
+        assert!(matches!(err, WorkerError::InvalidRequest(_)));
+
+        // 4. GoldenSnapshotFork refuses nested_kvm = true.
+        let mut golden_nested = base_req("vm-nested-golden");
+        golden_nested.nested_kvm = true;
+        golden_nested.launch_mode = LaunchMode::GoldenSnapshotFork {
+            snapshot_id: "golden-default".into(),
+        };
+        let err = mgr
+            .create_vm(golden_nested)
+            .await
+            .expect_err("GoldenSnapshotFork must refuse nested KVM");
+        assert!(matches!(err, WorkerError::InvalidRequest(_)));
     }
 }

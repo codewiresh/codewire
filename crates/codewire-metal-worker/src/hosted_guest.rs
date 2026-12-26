@@ -1591,6 +1591,7 @@ impl HostedGuestVmmBackend {
                 custom_image,
                 standby_claim_uid: Some(uuid::Uuid::new_v4().to_string()),
                 workspace_block_device: None,
+                nested_kvm: false,
             },
             output_dir: tmp_out.clone(),
             key: key.to_owned(),
@@ -2107,6 +2108,7 @@ impl HostedGuestVmmBackend {
             restore_generation: None,
             inline_binding,
             workspace_block_device: None,
+            nested_kvm: false,
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -2642,6 +2644,7 @@ impl HostedGuestVmmBackend {
                 custom_image: custom_image.clone(),
                 standby_claim_uid: Some(standby_claim_uid.clone()),
                 workspace_block_device: None,
+                nested_kvm: false,
             },
         })
         .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
@@ -2790,6 +2793,7 @@ impl HostedGuestVmmBackend {
             restore_generation: None,
             inline_binding,
             workspace_block_device: None,
+            nested_kvm: false,
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -3174,6 +3178,22 @@ impl VmmBackend for HostedGuestVmmBackend {
                     .into(),
             ));
         }
+        if spec.nested_kvm && spec.confidential.is_some() {
+            return Err(WorkerError::Vmm(
+                "nested KVM is forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
+        if spec.nested_kvm
+            && !matches!(
+                spec.launch_mode,
+                LaunchMode::ColdBoot | LaunchMode::CaptureRestore { .. }
+            )
+        {
+            return Err(WorkerError::Vmm(
+                "nested KVM VMs only support ColdBoot or CaptureRestore; golden snapshot fork, UFFD wake, and live migration are forbidden"
+                    .into(),
+            ));
+        }
 
         if matches!(spec.launch_mode, LaunchMode::UffdLazyWake { .. }) {
             let ch_binary = self.cloud_hypervisor_binary();
@@ -3251,12 +3271,14 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
 
         // Fast paths (warm-pool standby & golden snapshot) apply ONLY to fresh
-        // ColdBoot creates with no existing engine_root / state.raw and when
-        // file-backed storage is active (dm-thin LVs boot directly on raw block
-        // devices with `direct=on,sparse=on`).
+        // ColdBoot creates with no existing engine_root / state.raw, when nested
+        // KVM is disabled (default standbys and golden snapshots are never
+        // booted with `nested=on`), and when file-backed storage is active
+        // (dm-thin LVs boot directly on raw block devices with `direct=on,sparse=on`).
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
+            && !spec.nested_kvm
             && self.dm_thin.is_none()
         {
             let shape = WarmPoolShape {
@@ -3488,6 +3510,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             // BindWorkspace RPC without recording a false guest_ack_false.
             inline_binding: None,
             workspace_block_device,
+            nested_kvm: spec.nested_kvm,
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
             config: self.config_for_supervisor().await,
@@ -4551,6 +4574,7 @@ mod tests {
             restore_generation: None,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
         assert!(
             backend

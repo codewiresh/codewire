@@ -294,6 +294,7 @@ fn sample_req(vm_id: &str, org_id: &str, launch_mode: LaunchMode) -> CreateVmReq
         dedicated_cpu: false,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 

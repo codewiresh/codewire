@@ -199,6 +199,10 @@ pub struct ClaimOpts {
     /// When `true`, the sandbox requested dedicated 1:1 CPU allocation and must
     /// not receive burstable vCPU headroom on `metal-v2`.
     pub dedicated_cpu: bool,
+    /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
+    /// `/dev/kvm`) on non-confidential `metal-v2` sandboxes for an explicitly
+    /// opted-in organization. Strictly `false` by default.
+    pub nested_kvm: bool,
     /// Optional arbitrary OCI image reference for `metal-v2` custom-image
     /// sandboxes (`None` boots the node's baked default `systemd` image).
     pub image_ref: Option<String>,

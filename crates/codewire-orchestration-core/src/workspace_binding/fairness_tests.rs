@@ -609,6 +609,7 @@ impl MetalFairnessHarness {
                 sandbox_api_token: None,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
                 migration_epoch: None,
                 dedicated_cpu: false,
             })

@@ -276,6 +276,11 @@ pub struct MetalHostedStandbySpec {
     /// instead of file-backed `state.raw` (#8109 Lever L2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_block_device: Option<PathBuf>,
+    /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
+    /// `codewire.nested_kvm=1` on the guest kernel command line). Always
+    /// `false` for default warm-pool standbys and golden snapshots.
+    #[serde(default)]
+    pub nested_kvm: bool,
 }
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
@@ -309,6 +314,10 @@ pub struct MetalHostedVmSpec {
     /// instead of file-backed `state.raw` (#8109 Lever L2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_block_device: Option<PathBuf>,
+    /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
+    /// `codewire.nested_kvm=1` on the guest kernel command line).
+    #[serde(default)]
+    pub nested_kvm: bool,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -619,7 +628,7 @@ async fn boot_standby_with_runner(
             .await?;
     }
 
-    let request = boot_request(
+    let mut request = boot_request(
         &settings,
         &paths,
         &engine_root,
@@ -628,6 +637,7 @@ async fn boot_standby_with_runner(
         None,
         false,
     )?;
+    request.nested_kvm = spec.nested_kvm;
 
     let t_prepare = Instant::now();
     let prepared = runner
@@ -869,7 +879,9 @@ pub async fn boot_metal_hosted_vm_with_records(
         .validate()
         .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
 
-    if let Some(expected_gen) = spec.restore_generation {
+    if !spec.nested_kvm
+        && let Some(expected_gen) = spec.restore_generation
+    {
         if let Some(restored) = sleep::try_restore_metal_hosted_hibernate(
             cfg,
             spec,
@@ -894,6 +906,7 @@ pub async fn boot_metal_hosted_vm_with_records(
             custom_image: spec.custom_image.clone(),
             standby_claim_uid: None,
             workspace_block_device: spec.workspace_block_device.clone(),
+            nested_kvm: spec.nested_kvm,
         },
     )
     .await?;
@@ -1759,6 +1772,7 @@ mod tests {
             restore_generation: None,
             inline_binding: None,
             workspace_block_device: None,
+            nested_kvm: false,
         }
     }
 

@@ -38,6 +38,9 @@ pub struct EnvironmentRow {
     /// The organization's systemd opt-in, read each time a Sandbox is
     /// rendered, so a Pod brought up after the flag goes off is refused.
     pub systemd_environments_enabled: bool,
+    /// Per-organization opt-in for nested KVM on hosted Metal V2 sandboxes.
+    /// Strictly `false` by default and never applied to confidential profiles.
+    pub nested_kvm_enabled: bool,
     /// This is its first attempt and it has never been running or stopped, so
     /// it can hold nothing of the user's. `started_at` alone doesn't prove it:
     /// a failed write leaves that unset on a sandbox that ran.
@@ -78,6 +81,7 @@ pub struct PlainInlineEnvironmentInput {
     pub runtime_profile: String,
     pub storage_layout: crate::sandbox::template::StandardStorageLayout,
     pub systemd_environments_enabled: bool,
+    pub nested_kvm_enabled: bool,
     pub ttl_seconds: Option<i32>,
     pub project_spec: ProjectSpec,
 }
@@ -133,6 +137,7 @@ impl EnvironmentRow {
             runtime_profile: input.runtime_profile,
             storage_layout: input.storage_layout,
             systemd_environments_enabled: input.systemd_environments_enabled,
+            nested_kvm_enabled: input.nested_kvm_enabled,
             never_ran: true,
             ttl_seconds: input.ttl_seconds,
             project_spec: input.project_spec,
@@ -270,6 +275,9 @@ fn decode_environment(
         },
         systemd_environments_enabled: row
             .try_get::<Option<bool>, _>("systemd_environments_enabled")?
+            .unwrap_or(false),
+        nested_kvm_enabled: row
+            .try_get::<Option<bool>, _>("nested_kvm_enabled")?
             .unwrap_or(false),
         never_ran: row.try_get("never_ran")?,
         ttl_seconds: row.try_get("ttl_seconds")?,
@@ -409,6 +417,7 @@ mod tests {
             runtime_profile: "standard".into(),
             storage_layout: Default::default(),
             systemd_environments_enabled: true,
+            nested_kvm_enabled: false,
             ttl_seconds: Some(1800),
             project_spec,
         };

@@ -369,6 +369,7 @@ mod tests {
             inline_binding: None,
             restore_generation: None,
             confidential: None,
+            nested_kvm: false,
         }
     }
 

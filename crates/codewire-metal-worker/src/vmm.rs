@@ -138,6 +138,10 @@ pub struct VmmLaunchSpec {
     pub inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
     /// Optional staged confidential AMD SEV-SNP parameters (#8399).
     pub confidential: Option<ConfidentialVmmSpec>,
+    /// When `true`, pass `nested=on` in `--cpus` and `codewire.nested_kvm=1`
+    /// on the guest kernel command line. Strictly `false` by default and
+    /// forbidden when `confidential` is `Some(_)`.
+    pub nested_kvm: bool,
 }
 
 /// Validated Cloud Hypervisor `v55.0` command line.
@@ -238,6 +242,23 @@ impl CloudHypervisorArgs {
             "--landlock".to_owned(),
         ];
 
+        if spec.nested_kvm && spec.confidential.is_some() {
+            return Err(WorkerError::InvalidRequest(
+                "nested KVM is forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
+        if spec.nested_kvm
+            && !matches!(
+                spec.launch_mode,
+                LaunchMode::ColdBoot | LaunchMode::CaptureRestore { .. }
+            )
+        {
+            return Err(WorkerError::InvalidRequest(
+                "nested KVM VMs only support ColdBoot or CaptureRestore; golden snapshot fork, UFFD wake, and live migration are forbidden"
+                    .into(),
+            ));
+        }
+
         match (&spec.launch_mode, &spec.confidential) {
             (LaunchMode::ColdBoot, Some(conf)) => {
                 validate_sev_snp_resources(spec.resources).map_err(WorkerError::InvalidRequest)?;
@@ -324,11 +345,16 @@ impl CloudHypervisorArgs {
                         spec.resources.memory_mib
                     )
                 };
+                let cpus_arg = if spec.nested_kvm {
+                    format!("boot={},max={max_vcpus},nested=on", spec.resources.vcpus)
+                } else {
+                    format!("boot={},max={max_vcpus}", spec.resources.vcpus)
+                };
                 args.extend([
                     "--landlock-rules".to_owned(),
                     format!("path={},access=rw", spec.vm_state_dir.display()),
                     "--cpus".to_owned(),
-                    format!("boot={},max={max_vcpus}", spec.resources.vcpus),
+                    cpus_arg,
                     "--memory".to_owned(),
                     memory_arg,
                     "--balloon".to_owned(),
@@ -521,6 +547,15 @@ impl CloudHypervisorArgs {
                         "{forbidden} is forbidden for confidential SEV-SNP VMs"
                     )));
                 }
+            }
+            if self
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--cpus" && w[1].split(',').any(|tok| tok == "nested=on"))
+            {
+                return Err(WorkerError::Vmm(
+                    "nested=on is forbidden for confidential SEV-SNP VMs".into(),
+                ));
             }
             if !self
                 .args
@@ -1742,6 +1777,7 @@ mod tests {
             restore_generation: None,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         }
     }
 
@@ -1952,5 +1988,94 @@ mod tests {
             "VMM child must inherit zero parent env vars, got: {:?}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+
+    #[test]
+    fn nested_kvm_sets_cpus_flag_only_when_enabled_and_refuses_confidential_and_snapshot_modes() {
+        // Default off: ColdBoot omits `nested=on`.
+        let default_built = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ColdBoot),
+        )
+        .expect("default cold boot");
+        let default_cpus = default_built
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--cpus")
+            .unwrap()[1]
+            .as_str();
+        assert_eq!(default_cpus, "boot=2,max=32");
+        assert!(!default_cpus.contains("nested=on"));
+
+        // Opted-in ColdBoot emits `nested=on`.
+        let mut nested_spec = sample_spec(LaunchMode::ColdBoot);
+        nested_spec.nested_kvm = true;
+        let nested_built =
+            CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &nested_spec)
+                .expect("opted-in nested KVM cold boot");
+        let nested_cpus = nested_built
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--cpus")
+            .unwrap()[1]
+            .as_str();
+        assert_eq!(nested_cpus, "boot=2,max=32,nested=on");
+
+        // Confidential SEV-SNP explicitly forbids nested KVM.
+        let mut conf_nested = sample_spec(LaunchMode::ColdBoot);
+        conf_nested.nested_kvm = true;
+        conf_nested.confidential = Some(ConfidentialVmmSpec {
+            igvm_path: PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm"),
+            host_data_hex: "a".repeat(64),
+            init_data_disk_path: PathBuf::from("/var/lib/cw-metal-worker/vms/vm-1/init_data.raw"),
+        });
+        let err = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &conf_nested)
+            .expect_err("confidential SEV-SNP must refuse nested KVM");
+        assert!(err.to_string().contains("confidential SEV-SNP"));
+
+        // Tampering `--cpus` on a confidential SEV-SNP command with `nested=on` fails guardrails.
+        let mut conf_ok = sample_spec(LaunchMode::ColdBoot);
+        conf_ok.resources = VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        };
+        conf_ok.confidential = Some(ConfidentialVmmSpec {
+            igvm_path: PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm"),
+            host_data_hex: "a".repeat(64),
+            init_data_disk_path: PathBuf::from("/var/lib/cw-metal-worker/vms/vm-1/init_data.raw"),
+        });
+        let mut conf_built =
+            CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &conf_ok)
+                .expect("valid confidential args");
+        for w in conf_built.args.chunks_mut(1) {
+            if w[0] == "boot=2,max=2" {
+                w[0] = "boot=2,max=2,nested=on".into();
+            }
+        }
+        assert!(
+            conf_built.validate_guardrails().is_err(),
+            "tampered nested=on on confidential SEV-SNP must fail guardrails"
+        );
+
+        // Snapshot fork, UFFD wake, and live migration refuse nested KVM.
+        for forbidden_mode in [
+            LaunchMode::GoldenSnapshotFork {
+                snapshot_id: "golden-default".into(),
+            },
+            LaunchMode::UffdLazyWake {
+                snapshot_id: "snap-1".into(),
+                peer_worker_url: None,
+                r2_source: None,
+            },
+            LaunchMode::ReceiveMigration,
+        ] {
+            let mut spec = sample_spec(forbidden_mode);
+            spec.nested_kvm = true;
+            assert!(
+                CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec).is_err(),
+                "nested KVM must refuse non-ColdBoot/CaptureRestore launch modes"
+            );
+        }
     }
 }

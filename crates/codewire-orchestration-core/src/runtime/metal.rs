@@ -821,6 +821,9 @@ impl RuntimeClaims for MetalDriver {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&vm_id)
             .cloned();
+        if confidential_spec.is_some() && claim.nested_kvm {
+            bail!("nested KVM is forbidden for confidential metal-v2 sandboxes");
+        }
         if confidential_spec.is_some() && prepared_restore.is_some() {
             bail!("confidential metal-v2 sandboxes cannot restore from snapshots or checkpoints");
         }
@@ -842,6 +845,11 @@ impl RuntimeClaims for MetalDriver {
                 capture_name: restore.capture_name,
                 restore_generation: restore.restore_generation,
             }
+        } else if claim.nested_kvm {
+            // Default golden snapshots are captured without `nested=on`;
+            // opted-in nested KVM sandboxes always cold-boot so default
+            // golden snapshots are never tainted or mismatched.
+            LaunchMode::ColdBoot
         } else {
             match &self.config.default_golden_snapshot_id {
                 Some(snapshot_id) => LaunchMode::GoldenSnapshotFork {
@@ -930,6 +938,7 @@ impl RuntimeClaims for MetalDriver {
             dedicated_cpu: claim.dedicated_cpu,
             inline_binding,
             confidential: confidential_spec,
+            nested_kvm: claim.nested_kvm,
         };
 
         let attempt = match pinned_restore_endpoint {

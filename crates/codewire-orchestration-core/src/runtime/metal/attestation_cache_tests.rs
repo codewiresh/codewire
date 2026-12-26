@@ -126,6 +126,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         memory_mib: 2_048,
         disk_gib: 20,
         dedicated_cpu: false,
+        nested_kvm: false,
         operation_generation: 1,
         template_ref: "default".to_owned(),
         warm_pool_ref: String::new(),
@@ -437,6 +438,7 @@ fn live_vm_record_propagates_inline_interception_to_member_facts_across_replicas
         daemon_ready: true,
         restore_generation: None,
         confidential: false,
+        nested_kvm: false,
         desired_resources: None,
     };
 

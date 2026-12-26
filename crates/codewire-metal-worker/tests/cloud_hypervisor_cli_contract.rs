@@ -70,6 +70,7 @@ fn base_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
         restore_generation: None,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 

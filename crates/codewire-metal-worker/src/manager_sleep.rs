@@ -487,6 +487,7 @@ mod tests {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         }
     }
 

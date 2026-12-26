@@ -455,6 +455,7 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         restore_generation: None,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     };
 
     let custom_limits = DiskIoLimits {

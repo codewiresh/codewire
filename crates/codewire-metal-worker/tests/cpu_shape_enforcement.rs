@@ -148,6 +148,7 @@ fn make_req(vm_id: &str, vcpus: u32, memory_mib: u32) -> CreateVmRequest {
         dedicated_cpu: false,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 

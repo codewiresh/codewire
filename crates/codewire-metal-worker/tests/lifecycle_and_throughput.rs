@@ -71,6 +71,7 @@ fn sample_create_req(idx: u32) -> CreateVmRequest {
         dedicated_cpu: false,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 

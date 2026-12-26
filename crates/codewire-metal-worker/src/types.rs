@@ -191,6 +191,12 @@ pub struct CreateVmRequest {
     /// measured IGVM firmware, and stages a read-only `CWINITD1` disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidential: Option<ConfidentialLaunchSpec>,
+    /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
+    /// `codewire.nested_kvm=1`) for an explicitly opted-in organization on
+    /// non-confidential `metal-v2` sandboxes. Strictly `false` by default and
+    /// forbidden when `confidential` is `Some(_)`.
+    #[serde(default)]
+    pub nested_kvm: bool,
 }
 
 /// Optional JSON request body for `POST /v1/vms/{vm_id}/start` (#8399).
@@ -229,6 +235,7 @@ impl std::fmt::Debug for CreateVmRequest {
             .field("dedicated_cpu", &self.dedicated_cpu)
             .field("inline_binding", &self.inline_binding)
             .field("confidential", &self.confidential)
+            .field("nested_kvm", &self.nested_kvm)
             .finish()
     }
 }
@@ -323,6 +330,9 @@ pub struct VmRecord {
     /// True when this VM runs inside an AMD SEV-SNP confidential guest (#8399).
     #[serde(default)]
     pub confidential: bool,
+    /// True when this VM was explicitly provisioned with opt-in nested KVM.
+    #[serde(default)]
+    pub nested_kvm: bool,
     /// Pending desired resources staged via `POST /v1/vms/{vm_id}/desired-size`
     /// or `POST /v1/vms/{vm_id}/grow-disk` to be applied on the next start or
     /// member replacement (#8550).
@@ -666,6 +676,7 @@ mod tests {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));

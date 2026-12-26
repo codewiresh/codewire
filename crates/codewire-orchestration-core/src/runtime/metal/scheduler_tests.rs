@@ -131,6 +131,7 @@ fn claim_opts(env_id: &str, vcpus: i64, memory_mib: i64, image_ref: Option<&str>
         memory_mib,
         disk_gib: 20,
         dedicated_cpu: false,
+        nested_kvm: false,
         image_ref: image_ref.map(str::to_owned),
         claim_name_override: None,
         inline_binding: None,
@@ -162,6 +163,7 @@ async fn seed_vm_directly(manager: &MetalVmManager, vm_id: &str, vcpus: u32, mem
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("seed VM directly on worker");
@@ -559,6 +561,7 @@ fn confidential_vm_request(vm_id: &str) -> CreateVmRequest {
         dedicated_cpu: false,
         inline_binding: None,
         confidential: Some(conf),
+        nested_kvm: false,
     }
 }
 
@@ -689,6 +692,7 @@ async fn two_node_scheduler_spreads_same_org_across_hosts_even_when_peer_has_oth
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .expect("seed other-org VM on node-a");
@@ -926,6 +930,7 @@ async fn spawn_inline_cap_mock_worker(
                         daemon_ready: had_inline,
                         restore_generation: None,
                         confidential: false,
+                        nested_kvm: false,
                         desired_resources: None,
                     };
                     (StatusCode::CREATED, Json(record)).into_response()

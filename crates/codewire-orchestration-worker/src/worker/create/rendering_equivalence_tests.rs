@@ -546,6 +546,7 @@ fn environment() -> EnvironmentRow {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_environments_enabled: false,
+        nested_kvm_enabled: false,
         runtime_profile: "commodity".into(),
         storage_layout: Default::default(),
         never_ran: false,

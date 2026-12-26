@@ -74,6 +74,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         memory_mib: 2_048,
         disk_gib: 20,
         dedicated_cpu: false,
+        nested_kvm: false,
         image_ref: None,
         claim_name_override: None,
         inline_binding: None,
@@ -1555,6 +1556,7 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         daemon_ready: false,
         restore_generation: None,
         confidential: false,
+        nested_kvm: false,
         desired_resources: None,
     };
 
@@ -2070,4 +2072,80 @@ async fn routing_runtime_driver_delegates_metal_telemetry_and_non_metal_fails_cl
     assert!(!unquarantined.paused);
     assert!(!unquarantined.tap_locked);
     assert_eq!(unquarantined.phase, VmPhase::Running);
+}
+
+#[tokio::test]
+async fn nested_kvm_claim_forces_cold_boot_past_golden_snapshot_and_sets_flag_on_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("snapshots").join("golden-default")).unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-nested-0".to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 128,
+        total_memory_mib: 262_144,
+        max_vms: 1_500,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let mgr = Arc::new(
+        MetalVmManager::new_with_epoch_verifier(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+            None,
+        )
+        .expect("init MetalVmManager"),
+    );
+    let app = build_router(ServerState {
+        manager: Arc::clone(&mgr),
+        auth_token: Arc::new("test-nested-token".to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-nested-0".into(),
+            base_url,
+        }],
+        auth_token: "test-nested-token".into(),
+        default_golden_snapshot_id: Some("golden-default".into()),
+        org_gate: MetalV2OrgGate::parse("org-nested").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct MetalDriver");
+    let placement = Placement::new("metal-v2");
+
+    // Default (nested_kvm = false) records nested_kvm = false.
+    let default_claim = sample_claim("org-nested", "env-nested-off");
+    assert!(!default_claim.nested_kvm);
+    let created_off = driver
+        .claim_with_details(&placement, &default_claim)
+        .await
+        .expect("default claim");
+    let rec_off = mgr.get_vm(&created_off.claim.name).expect("vm record off");
+    assert!(!rec_off.nested_kvm);
+
+    // Opted-in (nested_kvm = true) forces ColdBoot even with default_golden_snapshot_id set
+    // (worker refuses GoldenSnapshotFork + nested_kvm, so ColdBoot succeeds) and sets nested_kvm = true.
+    let mut opted_in_claim = sample_claim("org-nested", "env-nested-on");
+    opted_in_claim.nested_kvm = true;
+    let created_on = driver
+        .claim_with_details(&placement, &opted_in_claim)
+        .await
+        .expect("opted-in nested KVM claim must force ColdBoot and succeed");
+    let rec_on = mgr.get_vm(&created_on.claim.name).expect("vm record on");
+    assert!(rec_on.nested_kvm);
 }

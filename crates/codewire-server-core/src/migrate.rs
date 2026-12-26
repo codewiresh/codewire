@@ -171,6 +171,7 @@ mod tests {
     mod oidc_user_tokens;
     mod org_host_spread_node_name;
     mod org_invitation_emails;
+    mod org_nested_kvm_opt_in;
     mod org_otel_export;
     mod org_rate_limit_overrides;
     mod org_usage_discount;
@@ -228,9 +229,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0168.
+    // (which equals the 41-migration history it replaced), 0002 to 0169.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "1981f0e8fd35d4f74f8528bcebf4d7aaed085119c8f2b17a164f03fe29c74c4c";
+        "399904ada881c20ebd80ba9d51c66172cab8e94501c04022638a637e784a38fa";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -588,6 +589,8 @@ mod tests {
     const APPLIED_ORG_RATE_LIMIT_OVERRIDES_CHECKSUM: &str = "5afb35a250f97cbaf4c8b59adc57e44b97e5d09014638ea8cdfab5520c117fdf1852ffa6c9ec20b68e32ad08943e3aac";
     // SHA-384 of 0168_aws_kms_kek_provider.sql (#6706).
     const APPLIED_AWS_KMS_KEK_PROVIDER_CHECKSUM: &str = "1ce7344934c92672aa9176962491e48f89ebcdb6164d7a6482c2b82c40acb3b952593ac563b83d9c9b45fec6cfb1f9c5";
+    // SHA-384 of 0169_org_nested_kvm_opt_in.sql.
+    const APPLIED_ORG_NESTED_KVM_OPT_IN_CHECKSUM: &str = "e684a94ccf39d596a9f6cd5cbf732a1c706d7b71734e6398a17a319e0cf34625d316f6147e1ed05613dbaa7c945907d2";
 
     // Applying the full embedded migration history from an empty database can
     // exceed the 5s production `MIGRATION_LOCK_TIMEOUT` on loaded CI runners,
@@ -1844,6 +1847,7 @@ mod tests {
             (166, APPLIED_SNAPSHOT_STORAGE_BILLING_CHECKSUM),
             (167, APPLIED_ORG_RATE_LIMIT_OVERRIDES_CHECKSUM),
             (168, APPLIED_AWS_KMS_KEK_PROVIDER_CHECKSUM),
+            (169, APPLIED_ORG_NESTED_KVM_OPT_IN_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -2013,8 +2017,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 168
-                    && first.iter().map(|migration| migration.0).eq(1..=168)
+                first.len() == 169
+                    && first.iter().map(|migration| migration.0).eq(1..=169)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

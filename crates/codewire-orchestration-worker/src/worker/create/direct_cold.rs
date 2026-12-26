@@ -1762,6 +1762,7 @@ mod tests {
             runtime_profile: runtime_profile.to_owned(),
             storage_layout: Default::default(),
             systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
             never_ran: true,
             ttl_seconds: None,
             project_spec: Default::default(),

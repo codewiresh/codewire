@@ -1249,6 +1249,7 @@ mod tests {
             runtime_profile: RUNTIME_PROFILE_METAL_V2.to_owned(),
             storage_layout: StandardStorageLayout::Filesystem,
             systemd_environments_enabled: true,
+            nested_kvm_enabled: false,
             never_ran: true,
             ttl_seconds: Some(3600),
             project_spec: ProjectSpec::default(),

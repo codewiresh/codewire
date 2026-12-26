@@ -85,6 +85,7 @@ fn claim_opts(env_id: &str) -> ClaimOpts {
         memory_mib: 2_048,
         disk_gib: 20,
         dedicated_cpu: false,
+        nested_kvm: false,
         image_ref: None,
         claim_name_override: None,
         inline_binding: None,

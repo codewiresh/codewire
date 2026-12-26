@@ -221,6 +221,7 @@ mod tests {
             restore_generation: None,
             inline_binding: None,
             confidential: Some(conf),
+            nested_kvm: false,
         }
     }
 

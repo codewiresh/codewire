@@ -54,7 +54,7 @@ async fn aws_kms_kek_provider_widens_constraints_without_allowing_mixing() -> an
         let upgraded = fingerprint(&pool).await?;
         anyhow::ensure!(upgraded != previous);
         anyhow::ensure!(
-            upgraded == ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT,
+            upgraded == "1981f0e8fd35d4f74f8528bcebf4d7aaed085119c8f2b17a164f03fe29c74c4c",
             "0168 measured fingerprint: {upgraded}"
         );
 

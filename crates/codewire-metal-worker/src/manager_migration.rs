@@ -107,6 +107,7 @@ impl MetalVmManager {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         };
 
         let _ = self.create_vm(create_req).await?;

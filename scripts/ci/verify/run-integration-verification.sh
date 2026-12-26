@@ -1603,6 +1603,12 @@ database_lane_orchestration_admin() {
       'api::admin::otel_export_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "admin organization nested KVM opt-in matrix" admin-organization-nested-kvm \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::admin::nested_kvm_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization Mesh Rex Hub config matrix" organization-mesh-rex-hub \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

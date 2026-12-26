@@ -330,6 +330,7 @@ mod tests {
             daemon_ready: false,
             restore_generation: None,
             confidential: false,
+            nested_kvm: false,
             desired_resources: None,
         }
     }

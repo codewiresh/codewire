@@ -670,6 +670,7 @@ fn create_request(vm_id: &str, launch_mode: LaunchMode) -> CreateVmRequest {
         dedicated_cpu: false,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     }
 }
 
@@ -926,6 +927,7 @@ async fn confinement_posture_derived_from_actual_cloud_hypervisor_args_and_backe
         restore_generation: None,
         inline_binding: None,
         confidential: None,
+        nested_kvm: false,
     };
 
     let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec)
@@ -1046,6 +1048,7 @@ async fn confinement_posture_derived_from_actual_cloud_hypervisor_args_and_backe
                 dedicated_cpu: false,
                 inline_binding: None,
                 confidential: None,
+                nested_kvm: false,
             })
             .await
             .expect_err("weakened backend confinement posture must be denied");
@@ -1104,6 +1107,7 @@ async fn manager_attaches_supervisor_and_vmm_pids_into_per_vm_cgroup() {
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("create vm");
@@ -1168,6 +1172,7 @@ async fn manager_attaches_auxiliary_vmm_launcher_pid_into_per_vm_cgroup_on_creat
             dedicated_cpu: false,
             inline_binding: None,
             confidential: None,
+            nested_kvm: false,
         })
         .await
         .expect("create vm");
