@@ -211,6 +211,11 @@ def main(argv: list[str] | None = None) -> int:
     material_cache_parser.set_defaults(func=check_epoch_material_cache_owner)
     public_address_parser = subparsers.add_parser("public-address-literals")
     public_address_parser.add_argument("--self-test", action="store_true")
+    public_address_parser.add_argument(
+        "--files",
+        nargs="+",
+        help="scan only these repo-relative paths instead of all tracked files",
+    )
     public_address_parser.set_defaults(func=check_public_address_literals)
     private_host_parser = subparsers.add_parser("private-host-literals")
     private_host_parser.add_argument("--self-test", action="store_true")

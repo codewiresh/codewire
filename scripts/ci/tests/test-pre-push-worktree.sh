@@ -175,7 +175,7 @@ git -C "$repo" config user.name 'Preflight Fixture'
 git -C "$repo" config user.email preflight-fixture@codewire.invalid
 git -C "$repo" config tag.gpgSign false
 mkdir -p "$repo"/{.githooks,docs,scripts/dev,scripts/ci/select,scripts/ci/verify} \
-  "$repo"/{scripts/ci/release,scripts/ci/images,crates/codewire-cli/src} "$TMP/bin"
+  "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks,crates/codewire-cli/src} "$TMP/bin"
 for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh \
     scripts/dev/preflight-push.sh scripts/dev/install-hooks.sh scripts/dev/cpu-slice.sh \
     scripts/dev/preflight-lock.sh \
@@ -183,6 +183,8 @@ for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh 
     scripts/ci/verify/resolve-cargo-target-dir.sh scripts/ci/verify/shellcheck-baseline.sh; do
   install -m 755 "$ROOT/$path" "$repo/$path"
 done
+install -m 755 "$ROOT/scripts/checks/repo_checks.py" "$repo/scripts/checks/repo_checks.py"
+cp -R "$ROOT/scripts/checks/repo_policy" "$repo/scripts/checks/"
 printf '.tmp/\n' > "$repo/.gitignore"
 printf '[workspace]\nmembers = ["crates/codewire-cli"]\n' > "$repo/Cargo.toml"
 printf '[package]\nname = "codewire-cli"\nversion = "0.0.0"\n' > "$repo/crates/codewire-cli/Cargo.toml"
@@ -269,6 +271,21 @@ if output="$(PREFLIGHT_TEST_CARGO_FAIL=clippy push HEAD:refs/heads/broken)"; the
   fail 'a failing push check let the push through'
 fi
 assert_contains failed_push "$output" 'pre-push: push check failed; fix it and push again'
+# An unlisted public IP literal in a changed file fails the push check locally.
+git -C "$repo" checkout -q -b bad-ip origin/main
+printf 'endpoint = "9.9.%s.%s:53"\n' 9 9 > "$repo/docs/endpoint.md"
+git -C "$repo" add docs/endpoint.md && git -C "$repo" -c commit.gpgsign=false commit -qm 'docs: bad ip'
+if output="$(push HEAD:refs/heads/bad-ip)"; then
+  fail 'an unlisted public IP literal passed the push check'
+fi
+assert_contains bad_ip_push "$output" 'public address literals: unlisted public IP literals found'
+assert_contains bad_ip_push "$output" 'push check public-address-literals FAILED'
+printf 'endpoint = "203.0.113.5:53"\n' > "$repo/docs/endpoint.md"
+git -C "$repo" -c commit.gpgsign=false commit -qam 'docs: documentation ip'
+output="$(push HEAD:refs/heads/good-ip)" || fail "a documentation IP literal failed the push check: $output"
+assert_contains good_ip_push "$output" 'public-address-literals'
+git -C "$repo" checkout -q main
+git -C "$repo" branch -q -D bad-ip
 # Main takes changes only through pull requests.
 if output="$(push HEAD:refs/heads/main)"; then fail 'a direct push to main was accepted'; fi
 assert_contains main_push "$output" 'main takes changes only through pull requests'

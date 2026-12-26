@@ -78,10 +78,14 @@ def public_address_findings(rel: str, text: str) -> list[str]:
 def scan_public_addresses(paths: list[str]) -> list[str]:
     self_path = Path(__file__).relative_to(ROOT).as_posix()
     findings: list[str] = []
-    for rel in paths:
+    for raw_rel in paths:
+        rel = Path(raw_rel).as_posix()
         if rel == self_path:
             continue
-        data = (ROOT / rel).read_bytes()
+        target = ROOT / rel
+        if not target.is_file():
+            continue
+        data = target.read_bytes()
         if b"\0" in data:
             continue
         findings.extend(public_address_findings(rel, data.decode("utf-8", errors="replace")))
@@ -116,13 +120,16 @@ def public_address_self_test() -> None:
     for literal, reason in ALLOWED_ADDRESSES.items():
         if not public_address(literal) or not reason:
             raise RuntimeError(f"allowlist entry {literal} is not a reasoned public address")
+    if scan_public_addresses(["__nonexistent_public_address_fixture__"]):
+        raise RuntimeError("self-test reported findings for a nonexistent path")
 
 
 def check_public_address_literals(args: argparse.Namespace) -> int:
     try:
         if args.self_test:
             public_address_self_test()
-        findings = scan_public_addresses(git_source_files())
+        paths = args.files if getattr(args, "files", None) is not None else git_source_files()
+        findings = scan_public_addresses(paths)
     except Exception as error:  # noqa: BLE001 - repo check script
         print(f"public address literals: {error}", file=sys.stderr)
         return 1

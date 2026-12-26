@@ -79,6 +79,7 @@ rust_workspace=false
 detached_desktop=false
 shell_files=()
 python_files=()
+existing_files=()
 proto_changed=false
 dashboard_changed=false
 migrations_changed=false
@@ -136,6 +137,7 @@ while IFS= read -r path; do
   esac
   # Deleted files need no lint; pull-request CI checks the rest.
   [ -f "$path" ] || continue
+  existing_files+=("$path")
   case "$path" in
     *.sh | .githooks/*) shell_files+=("$path") ;;
     *.py) python_files+=("$path") ;;
@@ -290,6 +292,9 @@ if [ "$design_js_changed" = true ]; then
 fi
 if [ "$fixture_sidebar_changed" = true ]; then
   step fixture-sidebar-sync python3 scripts/checks/repo_checks.py fixture-sidebar-sync
+fi
+if [ "${#existing_files[@]}" -gt 0 ]; then
+  step public-address-literals python3 scripts/checks/repo_checks.py public-address-literals --files "${existing_files[@]}"
 fi
 if [ "${#darwin_cfg_paths[@]}" -gt 0 ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then

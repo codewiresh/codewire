@@ -19,8 +19,9 @@ command -v shellcheck >/dev/null || fail 'shellcheck is required'
 command -v jq >/dev/null || fail 'jq is required'
 
 repo="$work/repo"
-mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/verify" "$repo/scripts/fixture"
+mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/verify" "$repo/scripts/checks" "$repo/scripts/fixture"
 install -m 755 "$ROOT/scripts/dev/preflight-push.sh" "$repo/scripts/dev/preflight-push.sh"
+printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/repo_checks.py"
 # preflight-push.sh sources the workstation lock (#4215); the fixture's lock is
 # its own, never the workstation's.
 install -m 644 "$ROOT/scripts/dev/preflight-lock.sh" "$repo/scripts/dev/preflight-lock.sh"
@@ -82,9 +83,10 @@ times="$work/preflight-times.tsv"
 timed_line() {
   grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z	$1	$2	[0-9]+	[0-9]+	$repo\$" "$times"
 }
-[ "$(grep -c . "$times")" -eq 6 ] ||
-  { cat "$times" >&2; fail 'two push checks did not log environment, shellcheck and total each'; }
+[ "$(grep -c . "$times")" -eq 7 ] ||
+  { cat "$times" >&2; fail 'two push checks did not log environment, shellcheck, public-address-literals (on pass) and total'; }
 timed_line shellcheck pass || fail 'a passing step was not timed'
+timed_line public-address-literals pass || fail 'a passing public-address-literals step was not timed'
 timed_line total pass || fail 'a passing push check was not timed as a whole'
 timed_line shellcheck fail || fail 'a failing step was not timed'
 timed_line total fail || fail 'a failing push check was not timed as a whole'
