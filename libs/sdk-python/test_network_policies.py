@@ -95,9 +95,11 @@ class NetworkPoliciesTestCase(unittest.TestCase):
                 {"target": "stun.example.org", "ports": [3478], "protocol": "udp"},
             ],
             from_policy="base",
+            allow_public_udp=True,
         )
         request = self.fixture.calls[-1][1]
         self.assertEqual(getattr(request, "from").name, "base")
+        self.assertTrue(request.allow_public_udp)
         self.assertEqual(list(request.allow[0].ports), [443])
         self.assertEqual(request.allow[0].protocol, pb.NETWORK_POLICY_PROTOCOL_TCP)
         self.assertEqual(request.allow[1].protocol, pb.NETWORK_POLICY_PROTOCOL_UDP)
@@ -106,9 +108,13 @@ class NetworkPoliciesTestCase(unittest.TestCase):
         request = self.fixture.calls[-1][1]
         self.assertEqual((request.policy.WhichOneof("selector"), request.revision), ("id", 1))
 
-        self.cw.network_policies.update("web", remove=["pypi.org"], expected_revision=2)
+        self.cw.network_policies.update(
+            "web", remove=["pypi.org"], expected_revision=2, allow_public_udp=False
+        )
         request = self.fixture.calls[-1][1]
         self.assertEqual((list(request.remove), request.expected_revision), (["pypi.org"], 2))
+        self.assertTrue(request.HasField("allow_public_udp"))
+        self.assertFalse(request.allow_public_udp)
 
         self.cw.network_policies.delete("web")
         selected = self.cw.network_policies.select("environment-one", "hosted-default")

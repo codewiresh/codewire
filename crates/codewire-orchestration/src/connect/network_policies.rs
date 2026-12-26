@@ -23,8 +23,8 @@ use time::OffsetDateTime;
 
 use crate::api::network_policies::{
     EnvironmentPolicyView, NetworkPolicyFlags, PolicyUsage, PolicyView, Reselection, RuleInput,
-    Selector, UsageSelection, create_policy, delete_policy, get_policy, list_policies,
-    policy_usage, reselect_for_environment, update_policy,
+    Selector, UsageSelection, create_policy_with_public_udp, delete_policy, get_policy,
+    list_policies, policy_usage, reselect_for_environment, update_policy_with_public_udp,
 };
 
 /// `flags.hosted_egress` is the deployment's hosted egress switch, which
@@ -53,13 +53,14 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
             let from = request.from.into_option();
             let from = from.as_ref().map(selector).transpose()?;
             let allow = rules(&request.allow)?;
-            create_policy(
+            create_policy_with_public_udp(
                 &self.pool,
                 &user,
                 &request.org_id,
                 &request.name,
                 from,
                 &allow,
+                request.allow_public_udp,
             )
             .await
         }
@@ -123,7 +124,7 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
             let allow = rules(&request.allow)?;
             let remove: Vec<&str> = request.remove.iter().map(String::as_str).collect();
             let expected = (request.expected_revision != 0).then_some(request.expected_revision);
-            update_policy(
+            update_policy_with_public_udp(
                 &self.pool,
                 &user,
                 &request.org_id,
@@ -131,12 +132,13 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
                 &allow,
                 &remove,
                 expected,
+                request.allow_public_udp,
             )
             .await
         }
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
-        let added = request
+        let mut added: Vec<String> = request
             .allow
             .iter()
             .flat_map(|rule| {
@@ -153,6 +155,12 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
                 }
             })
             .collect();
+        let mut removed = request.remove.clone();
+        match request.allow_public_udp {
+            Some(true) => added.push("udp:public".to_owned()),
+            Some(false) => removed.push("udp:public".to_owned()),
+            None => {}
+        }
         super::audit::record_policy_edited(
             &self.pool,
             auth_context(&ctx).ok(),
@@ -160,7 +168,7 @@ impl NetworkPolicyService for NetworkPolicyConnectService {
             &request.org_id,
             (&result.id, &result.name, result.revision),
             added,
-            request.remove.clone(),
+            removed,
         )
         .await;
         connectrpc::Response::ok(UpdateNetworkPolicyResponse {
@@ -314,6 +322,7 @@ fn proto_policy(view: PolicyView) -> NetworkPolicy {
         digest: view.digest,
         created_at: Some(proto_timestamp(view.created_at)).into(),
         created_by: view.created_by.unwrap_or_default(),
+        allow_public_udp: view.policy.allow_public_udp(),
         ..Default::default()
     }
 }

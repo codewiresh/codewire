@@ -45,6 +45,7 @@ fn policy(name: &str, rules: &[(&str, &[u32])], usage: Usage) -> PolicyRow {
                 protocol: codewire_egress_policy::typed::RuleProtocol::Tcp,
             })
             .collect(),
+        allow_public_udp: false,
         saved: "4m ago".into(),
         usage,
     }
@@ -483,6 +484,7 @@ fn protocol_parsing_and_udp_policy_rendering_preserve_default_deny_and_443_note(
                 protocol: RuleProtocol::Udp,
             },
         ],
+        allow_public_udp: false,
         saved: "2m ago".into(),
         usage: usage(1, &["voice-agent"]),
     };

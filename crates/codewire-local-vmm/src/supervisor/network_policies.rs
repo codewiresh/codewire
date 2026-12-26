@@ -138,7 +138,7 @@ pub(super) fn create(
     };
     let rules = rules_from(&request.allow)?;
     store
-        .create(&name, &base, rules)
+        .create_with_public_udp(&name, &base, rules, request.allow_public_udp)
         .map(|stored| policy_proto(&stored))
         .map_err(status)
 }
@@ -200,13 +200,14 @@ pub(super) fn update(
         .iter()
         .map(|target| target_from(target))
         .collect::<Result<Vec<_>, _>>()?;
-    if add.is_empty() && deny.is_empty() && remove.is_empty() {
+    if add.is_empty() && deny.is_empty() && remove.is_empty() && request.allow_public_udp.is_none()
+    {
         return Err(Status::invalid_argument(
             "name at least one target to allow, deny or remove",
         ));
     }
     store
-        .update_with_denies(&selector, add, deny, &remove)
+        .update_with_options(&selector, add, deny, &remove, request.allow_public_udp)
         .map(|stored| policy_proto(&stored))
         .map_err(status)
 }
@@ -361,6 +362,7 @@ pub(super) fn policy_proto(stored: &StoredPolicy) -> v1::NetworkPolicy {
         created_unix_ms: stored.created_unix_ms,
         enforced_in: Vec::new(),
         restart_required_in: Vec::new(),
+        allow_public_udp: stored.policy.allow_public_udp(),
     }
 }
 
@@ -414,6 +416,7 @@ mod tests {
                 name: "work".to_owned(),
                 from: None,
                 allow: vec![rule("GitHub.com", &[443, 22])],
+                allow_public_udp: false,
             },
         )
         .unwrap();
@@ -438,6 +441,7 @@ mod tests {
                     name: request.to_owned(),
                     from: None,
                     allow: vec![],
+                    allow_public_udp: false,
                 },
             )
             .unwrap_err();
@@ -463,6 +467,7 @@ mod tests {
                     allow: vec![rule(target, &ports)],
                     remove: vec![],
                     deny: vec![],
+                    allow_public_udp: None,
                 },
             )
             .unwrap_err();
@@ -479,6 +484,7 @@ mod tests {
                 allow: vec![],
                 remove: vec!["pypi.org".to_owned()],
                 deny: vec![],
+                allow_public_udp: None,
             },
         )
         .unwrap_err();
@@ -548,6 +554,7 @@ mod tests {
                 name: "work".to_owned(),
                 from: None,
                 allow: vec![rule("github.com", &[443])],
+                allow_public_udp: false,
             },
         )
         .unwrap();
@@ -580,6 +587,7 @@ mod tests {
                 allow: vec![rule("pypi.org", &[443])],
                 remove: vec![],
                 deny: vec![],
+                allow_public_udp: None,
             },
         )
         .unwrap();
@@ -609,6 +617,7 @@ mod tests {
                 name: "work".to_owned(),
                 from: None,
                 allow: vec![],
+                allow_public_udp: false,
             },
         )
         .unwrap();
@@ -643,6 +652,7 @@ mod tests {
                 name: "no-claude".to_owned(),
                 from: None,
                 allow: vec![],
+                allow_public_udp: false,
             },
         )
         .unwrap();
@@ -654,6 +664,7 @@ mod tests {
                 allow: vec![],
                 remove: vec![],
                 deny: vec![rule("API.Anthropic.com", &[443])],
+                allow_public_udp: None,
             },
         )
         .unwrap();
@@ -668,6 +679,7 @@ mod tests {
                 allow: vec![],
                 remove: vec![],
                 deny: vec![rule("api.anthropic.com", &[443])],
+                allow_public_udp: None,
             },
         )
         .unwrap_err();
@@ -681,6 +693,7 @@ mod tests {
                 allow: vec![],
                 remove: vec!["api.anthropic.com".to_owned()],
                 deny: vec![],
+                allow_public_udp: None,
             },
         )
         .unwrap();
@@ -702,10 +715,12 @@ mod tests {
                 name: "webrtc".to_owned(),
                 from: None,
                 allow: vec![rule("github.com", &[443]), udp_rule],
+                allow_public_udp: false,
             },
         )
         .unwrap();
         assert_eq!(created.revision, 1);
+        assert!(!created.allow_public_udp);
         assert_eq!(
             created.rules,
             [
@@ -718,6 +733,33 @@ mod tests {
             ]
         );
 
+        let public_udp = create(
+            &store,
+            v1::CreateNetworkPolicyRequest {
+                name: "wireguard".to_owned(),
+                from: None,
+                allow: vec![],
+                allow_public_udp: true,
+            },
+        )
+        .unwrap();
+        assert!(public_udp.allow_public_udp);
+        assert_eq!(public_udp.revision, 1);
+
+        let disabled = update(
+            &store,
+            v1::UpdateNetworkPolicyRequest {
+                policy: by_name("wireguard"),
+                allow: vec![],
+                remove: vec![],
+                deny: vec![],
+                allow_public_udp: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!disabled.allow_public_udp);
+        assert_eq!(disabled.revision, 2);
+
         let bad_proto = create(
             &store,
             v1::CreateNetworkPolicyRequest {
@@ -728,6 +770,7 @@ mod tests {
                     ports: vec![3478],
                     protocol: 99,
                 }],
+                allow_public_udp: false,
             },
         )
         .unwrap_err();

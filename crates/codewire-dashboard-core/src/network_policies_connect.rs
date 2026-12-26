@@ -31,6 +31,7 @@ pub struct PolicyRow {
     pub revision: u32,
     pub digest: String,
     pub rules: Vec<RuleRow>,
+    pub allow_public_udp: bool,
     /// "4 minutes ago".
     pub saved: String,
     pub usage: Usage,
@@ -194,6 +195,7 @@ fn policy_row(policy: &NetworkPolicy, usage: Usage) -> PolicyRow {
                 },
             })
             .collect(),
+        allow_public_udp: policy.allow_public_udp,
         saved: policy
             .created_at
             .as_option()
@@ -405,6 +407,7 @@ pub fn check(policy: &PolicyRow, destination: &str) -> Result<CheckAnswer, Check
         .collect::<Result<Vec<_>, _>>()?;
     let compiled = TypedPolicy::new(rules)
         .map_err(|_| CheckError::Policy)?
+        .with_allow_public_udp(policy.allow_public_udp)
         .compile();
     if compiled.digest().to_hex() != policy.digest {
         return Err(CheckError::Policy);
@@ -515,6 +518,7 @@ mod tests {
                     protocol: RuleProtocol::Tcp,
                 })
                 .collect(),
+            allow_public_udp: false,
             saved: String::new(),
             usage: Usage::default(),
         }
@@ -639,6 +643,7 @@ mod tests {
                     protocol: RuleProtocol::Udp,
                 },
             ],
+            allow_public_udp: false,
             saved: String::new(),
             usage: Usage::default(),
         };
@@ -672,6 +677,7 @@ mod tests {
                 ports: vec![443],
                 protocol: RuleProtocol::Udp,
             }],
+            allow_public_udp: false,
             saved: String::new(),
             usage: Usage::default(),
         };
@@ -682,6 +688,33 @@ mod tests {
                 .intercepted_udp_443_note()
                 .is_some_and(|note| note.contains("credential-intercepted hosts"))
         );
+
+        // Policy-level allow_public_udp checks match digest and enforce guards.
+        let public_udp_typed = TypedPolicy::default().with_allow_public_udp(true);
+        let public_udp_policy = PolicyRow {
+            id: "id-public-udp".into(),
+            name: "wireguard".into(),
+            revision: 1,
+            digest: public_udp_typed.compile().digest().to_hex(),
+            rules: Vec::new(),
+            allow_public_udp: true,
+            saved: String::new(),
+            usage: Usage::default(),
+        };
+        assert!(
+            check(&public_udp_policy, "udp:1.1.1.1:51820")
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !check(&public_udp_policy, "udp:10.0.0.1:51820")
+                .unwrap()
+                .allowed
+        );
+        assert!(!check(&public_udp_policy, "udp:8.8.8.8:53").unwrap().allowed);
+        let public_udp_443 = check(&public_udp_policy, "udp:1.1.1.1:443").unwrap();
+        assert!(public_udp_443.allowed);
+        assert!(public_udp_443.intercepted_udp_443_note().is_some());
 
         // UDP check requires an explicit port.
         assert_eq!(

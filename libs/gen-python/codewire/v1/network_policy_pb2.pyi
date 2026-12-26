@@ -51,7 +51,7 @@ class NetworkPolicyRule(_message.Message):
     def __init__(self, target: _Optional[str] = ..., ports: _Optional[_Iterable[int]] = ..., protocol: _Optional[_Union[NetworkPolicyProtocol, str]] = ...) -> None: ...
 
 class NetworkPolicy(_message.Message):
-    __slots__ = ("id", "org_id", "name", "revision", "current_revision", "rules", "digest", "created_at", "created_by")
+    __slots__ = ("id", "org_id", "name", "revision", "current_revision", "rules", "digest", "created_at", "created_by", "allow_public_udp")
     ID_FIELD_NUMBER: _ClassVar[int]
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -61,6 +61,7 @@ class NetworkPolicy(_message.Message):
     DIGEST_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     CREATED_BY_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_PUBLIC_UDP_FIELD_NUMBER: _ClassVar[int]
     id: str
     org_id: str
     name: str
@@ -70,18 +71,21 @@ class NetworkPolicy(_message.Message):
     digest: str
     created_at: _timestamp_pb2.Timestamp
     created_by: str
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., current_revision: _Optional[int] = ..., rules: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., digest: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ...) -> None: ...
+    allow_public_udp: bool
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., revision: _Optional[int] = ..., current_revision: _Optional[int] = ..., rules: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., digest: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., created_by: _Optional[str] = ..., allow_public_udp: bool = ...) -> None: ...
 
 class CreateNetworkPolicyRequest(_message.Message):
-    __slots__ = ("org_id", "name", "allow")
+    __slots__ = ("org_id", "name", "allow", "allow_public_udp")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     FROM_FIELD_NUMBER: _ClassVar[int]
     ALLOW_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_PUBLIC_UDP_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     name: str
     allow: _containers.RepeatedCompositeFieldContainer[NetworkPolicyRule]
-    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., allow: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., **kwargs) -> None: ...
+    allow_public_udp: bool
+    def __init__(self, org_id: _Optional[str] = ..., name: _Optional[str] = ..., allow: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., allow_public_udp: bool = ..., **kwargs) -> None: ...
 
 class CreateNetworkPolicyResponse(_message.Message):
     __slots__ = ("policy",)
@@ -136,18 +140,20 @@ class GetNetworkPolicyResponse(_message.Message):
     def __init__(self, policy: _Optional[_Union[NetworkPolicy, _Mapping]] = ..., hosted_policies_enforced: bool = ...) -> None: ...
 
 class UpdateNetworkPolicyRequest(_message.Message):
-    __slots__ = ("org_id", "policy", "allow", "remove", "expected_revision")
+    __slots__ = ("org_id", "policy", "allow", "remove", "expected_revision", "allow_public_udp")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     POLICY_FIELD_NUMBER: _ClassVar[int]
     ALLOW_FIELD_NUMBER: _ClassVar[int]
     REMOVE_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_REVISION_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_PUBLIC_UDP_FIELD_NUMBER: _ClassVar[int]
     org_id: str
     policy: NetworkPolicySelector
     allow: _containers.RepeatedCompositeFieldContainer[NetworkPolicyRule]
     remove: _containers.RepeatedScalarFieldContainer[str]
     expected_revision: int
-    def __init__(self, org_id: _Optional[str] = ..., policy: _Optional[_Union[NetworkPolicySelector, _Mapping]] = ..., allow: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., remove: _Optional[_Iterable[str]] = ..., expected_revision: _Optional[int] = ...) -> None: ...
+    allow_public_udp: bool
+    def __init__(self, org_id: _Optional[str] = ..., policy: _Optional[_Union[NetworkPolicySelector, _Mapping]] = ..., allow: _Optional[_Iterable[_Union[NetworkPolicyRule, _Mapping]]] = ..., remove: _Optional[_Iterable[str]] = ..., expected_revision: _Optional[int] = ..., allow_public_udp: bool = ...) -> None: ...
 
 class UpdateNetworkPolicyResponse(_message.Message):
     __slots__ = ("policy",)

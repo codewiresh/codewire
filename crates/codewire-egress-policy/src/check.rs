@@ -669,5 +669,77 @@ mod tests {
                 .refusal,
             Some(RefusalReason::UdpNotCarried)
         );
+
+        // Policy-level allow_public_udp allows arbitrary public UDP ports while
+        // still refusing protected addresses, port 53, and default-deny TCP.
+        let public_udp = TypedPolicy::default()
+            .with_allow_public_udp(true)
+            .with_deny_rules([crate::typed::DenyRule::new_udp(
+                AllowTarget::parse("1.1.1.1").unwrap(),
+                [3478],
+            )
+            .unwrap()])
+            .unwrap()
+            .compile();
+        assert!(
+            public_udp
+                .check_protocol(
+                    &CheckDestination::parse("8.8.8.8").unwrap(),
+                    RuleProtocol::Udp,
+                    19302,
+                )
+                .unwrap()
+                .is_allowed()
+        );
+        assert!(
+            public_udp
+                .check_protocol(
+                    &CheckDestination::parse("2606:4700:4700::1111").unwrap(),
+                    RuleProtocol::Udp,
+                    51820,
+                )
+                .unwrap()
+                .is_allowed()
+        );
+        assert_eq!(
+            public_udp
+                .check_protocol(
+                    &CheckDestination::parse("10.0.0.1").unwrap(),
+                    RuleProtocol::Udp,
+                    3478,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::ProtectedAddress)
+        );
+        assert_eq!(
+            public_udp
+                .check_protocol(
+                    &CheckDestination::parse("8.8.8.8").unwrap(),
+                    RuleProtocol::Udp,
+                    53,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::UdpNotCarried)
+        );
+        assert_eq!(
+            public_udp
+                .check_protocol(
+                    &CheckDestination::parse("1.1.1.1").unwrap(),
+                    RuleProtocol::Udp,
+                    3478,
+                )
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::AddressNotAllowed)
+        );
+        assert_eq!(
+            public_udp
+                .check(&CheckDestination::parse("8.8.8.8").unwrap(), 443)
+                .unwrap()
+                .refusal,
+            Some(RefusalReason::AddressNotAllowed)
+        );
     }
 }

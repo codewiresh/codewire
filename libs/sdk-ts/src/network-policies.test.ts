@@ -41,6 +41,7 @@ export async function runNetworkPolicyTests(): Promise<void> {
 
   const listed = await cw.networkPolicies.list();
   assert.deepEqual(listed[0].rules, [{ target: "github.com", ports: [22, 443], protocol: "tcp" }]);
+  assert.equal(listed[0].allow_public_udp, false);
   assert.equal(listed[0].current_revision, 2);
   assert.equal(listed[0].created_at?.toISOString(), "2026-11-11T18:00:00.000Z");
   assert.equal(calls[0].body.orgId, "org-one");
@@ -52,8 +53,10 @@ export async function runNetworkPolicyTests(): Promise<void> {
       { target: "stun.example.org", ports: [3478], protocol: "udp" },
     ],
     "base",
+    { allowPublicUdp: true },
   );
   assert.deepEqual(calls.at(-1)!.body.from, { name: "base" });
+  assert.equal(calls.at(-1)!.body.allowPublicUdp, true);
   assert.deepEqual(calls.at(-1)!.body.allow, [
     { target: "github.com", ports: [443], protocol: "NETWORK_POLICY_PROTOCOL_TCP" },
     { target: "stun.example.org", ports: [3478], protocol: "NETWORK_POLICY_PROTOCOL_UDP" },
@@ -63,9 +66,10 @@ export async function runNetworkPolicyTests(): Promise<void> {
   assert.deepEqual(calls.at(-1)!.body.policy, { id: policy.id });
   assert.equal(calls.at(-1)!.body.revision, 1);
 
-  await cw.networkPolicies.update("web", { remove: ["pypi.org"], expectedRevision: 2 });
+  await cw.networkPolicies.update("web", { remove: ["pypi.org"], expectedRevision: 2, allowPublicUdp: false });
   assert.deepEqual(calls.at(-1)!.body.remove, ["pypi.org"]);
   assert.equal(calls.at(-1)!.body.expectedRevision, 2);
+  assert.equal(calls.at(-1)!.body.allowPublicUdp, false);
 
   await cw.networkPolicies.delete("web");
   assert.equal(calls.at(-1)!.method, "DeleteNetworkPolicy");

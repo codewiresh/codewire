@@ -31,6 +31,9 @@ export interface NetworkPolicy {
   digest: string;
   created_at?: Date;
   created_by: string;
+  /** Policy-level opt-in allowing outbound UDP to any public address and port
+   * (except port 53 and credential-intercepted hosts on port 443). */
+  allow_public_udp: boolean;
 }
 
 /** `not_enforced`: the deployment's hosted egress is off. `unconfirmed`: it is
@@ -111,6 +114,7 @@ function fromPolicy(policy: ProtoNetworkPolicy | undefined): NetworkPolicy {
     digest: policy.digest,
     created_at: policy.createdAt ? new Date(Number(policy.createdAt.seconds) * 1000) : undefined,
     created_by: policy.createdBy,
+    allow_public_udp: policy.allowPublicUdp,
   };
 }
 
@@ -146,13 +150,19 @@ export class NetworkPolicies {
   ) {}
 
   /** A new policy at revision 1: `from`'s current rules, or none, plus `allow`. */
-  async create(name: string, allow: NetworkPolicyRule[], from?: NetworkPolicySelector): Promise<NetworkPolicy> {
+  async create(
+    name: string,
+    allow: NetworkPolicyRule[],
+    from?: NetworkPolicySelector,
+    options?: { allowPublicUdp?: boolean },
+  ): Promise<NetworkPolicy> {
     try {
       const response = await this.client.createNetworkPolicy({
         orgId: resolveOrgId(this.orgId),
         name,
         from: from === undefined ? undefined : selector(from),
         allow: allow.map(toProtoRule),
+        allowPublicUdp: options?.allowPublicUdp ?? false,
       });
       return fromPolicy(response.policy);
     } catch (error) {
@@ -188,7 +198,7 @@ export class NetworkPolicies {
    * `remove`. With `expectedRevision`, a concurrent change is refused. */
   async update(
     policy: NetworkPolicySelector,
-    change: { allow?: NetworkPolicyRule[]; remove?: string[]; expectedRevision?: number },
+    change: { allow?: NetworkPolicyRule[]; remove?: string[]; expectedRevision?: number; allowPublicUdp?: boolean },
   ): Promise<NetworkPolicy> {
     try {
       const response = await this.client.updateNetworkPolicy({
@@ -197,6 +207,7 @@ export class NetworkPolicies {
         allow: (change.allow ?? []).map(toProtoRule),
         remove: change.remove ?? [],
         expectedRevision: change.expectedRevision ?? 0,
+        allowPublicUdp: change.allowPublicUdp,
       });
       return fromPolicy(response.policy);
     } catch (error) {

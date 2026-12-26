@@ -27,8 +27,8 @@ use thiserror::Error;
 use crate::cidr::IpNetwork;
 use crate::hostname::{canonical_hostname, protected_name};
 use crate::{
-    CompiledPolicy, EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction, PolicyDocument,
-    PolicyError, PolicyRule, RouteClass, protected_overlap,
+    ALLOW_PUBLIC_UDP_RULE_ID, CompiledPolicy, EgressProtocol, POLICY_SCHEMA_VERSION, PolicyAction,
+    PolicyDocument, PolicyError, PolicyRule, RouteClass, protected_overlap,
 };
 
 /// Admission limit on rules in one user policy.
@@ -412,13 +412,15 @@ impl DenyRule {
     }
 }
 
-/// A user policy in the supported subset: default deny plus allow rules and
-/// deny rules, each target at most once per action, at most
-/// [`MAX_ALLOW_RULES`] rules in total.
+/// A user policy in the supported subset: default deny plus allow rules,
+/// deny rules, and an optional broad public-UDP opt-in (`allow-public-udp`),
+/// each target at most once per action, at most [`MAX_ALLOW_RULES`] rules in
+/// total.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TypedPolicy {
     rules: Vec<AllowRule>,
     deny_rules: Vec<DenyRule>,
+    allow_public_udp: bool,
 }
 
 impl TypedPolicy {
@@ -488,7 +490,11 @@ impl TypedPolicy {
                 ids.insert(id, &rule.target);
             }
         }
-        Ok(Self { rules, deny_rules })
+        Ok(Self {
+            rules,
+            deny_rules,
+            allow_public_udp: false,
+        })
     }
 
     /// Read a version 1 document that is in the subset's canonical form.
@@ -498,6 +504,7 @@ impl TypedPolicy {
         let canonical = compiled.canonical_document();
         let mut rules = Vec::new();
         let mut deny_rules = Vec::new();
+        let mut allow_public_udp = false;
         for rule in &canonical.rules {
             if rule.id.ends_with(DNS_SUFFIX) {
                 continue;
@@ -506,6 +513,21 @@ impl TypedPolicy {
                 rule_id: rule.id.clone(),
                 detail,
             };
+            if rule.id == ALLOW_PUBLIC_UDP_RULE_ID {
+                if rule.action != PolicyAction::Allow
+                    || rule.protocols != [EgressProtocol::Udp]
+                    || !rule.ports.is_empty()
+                    || rule.cidrs != ["0.0.0.0/0", "::/0"]
+                    || !rule.destinations.is_empty()
+                    || rule.route_classes != [RouteClass::General]
+                {
+                    return Err(unsupported(
+                        "it is not in the canonical form of allow-public-udp",
+                    ));
+                }
+                allow_public_udp = true;
+                continue;
+            }
             let protocol = if rule.id.ends_with(TCP_SUFFIX) {
                 if rule.protocols != [EgressProtocol::Tcp] {
                     return Err(unsupported("a .tcp rule allows TCP only"));
@@ -563,7 +585,8 @@ impl TypedPolicy {
                 }
             }
         }
-        let typed = Self::new_with_denies(rules, deny_rules)?;
+        let typed =
+            Self::new_with_denies(rules, deny_rules)?.with_allow_public_udp(allow_public_udp);
         let expected = typed.to_document().rules;
         let mut expected_rules = expected.iter();
         for rule in &canonical.rules {
@@ -591,6 +614,20 @@ impl TypedPolicy {
     /// Deny rules, ascending by target.
     pub fn deny_rules(&self) -> &[DenyRule] {
         &self.deny_rules
+    }
+
+    /// Whether this policy opts into outbound UDP to any public address and
+    /// port (subject to protected-address, port-53, and intercepted-host UDP
+    /// 443 guards).
+    pub fn allow_public_udp(&self) -> bool {
+        self.allow_public_udp
+    }
+
+    /// Return a copy of this policy with `allow_public_udp` set.
+    pub fn with_allow_public_udp(&self, allow_public_udp: bool) -> Self {
+        let mut copy = self.clone();
+        copy.allow_public_udp = allow_public_udp;
+        copy
     }
 
     /// The allow rule a version 1 rule id from a decision belongs to.
@@ -626,8 +663,9 @@ impl TypedPolicy {
     /// The canonical version 1 document, rules ascending by id.
     pub fn to_document(&self) -> PolicyDocument {
         let mut dns_emitted = BTreeSet::new();
-        let mut rules: Vec<PolicyRule> =
-            Vec::with_capacity(self.rules.len() * 2 + self.deny_rules.len());
+        let mut rules: Vec<PolicyRule> = Vec::with_capacity(
+            self.rules.len() * 2 + self.deny_rules.len() + usize::from(self.allow_public_udp),
+        );
         for rule in &self.rules {
             if let Some(dns) = rule.dns_rule()
                 && dns_emitted.insert(dns.id.clone())
@@ -635,6 +673,17 @@ impl TypedPolicy {
                 rules.push(dns);
             }
             rules.push(rule.transport_rule());
+        }
+        if self.allow_public_udp {
+            rules.push(PolicyRule {
+                id: ALLOW_PUBLIC_UDP_RULE_ID.to_owned(),
+                action: PolicyAction::Allow,
+                protocols: vec![EgressProtocol::Udp],
+                ports: Vec::new(),
+                cidrs: vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()],
+                destinations: Vec::new(),
+                route_classes: vec![RouteClass::General],
+            });
         }
         rules.extend(self.deny_rules.iter().map(DenyRule::rule));
         rules.sort_by(|left, right| left.id.cmp(&right.id));
@@ -678,7 +727,8 @@ impl TypedPolicy {
                 None => merged.push(rule),
             }
         }
-        Self::new_with_denies(merged, self.deny_rules.clone())
+        Ok(Self::new_with_denies(merged, self.deny_rules.clone())?
+            .with_allow_public_udp(self.allow_public_udp))
     }
 
     /// These rules plus `deny_rules`. A target+protocol already denied gains
@@ -705,7 +755,8 @@ impl TypedPolicy {
                 None => merged.push(rule),
             }
         }
-        Self::new_with_denies(self.rules.clone(), merged)
+        Ok(Self::new_with_denies(self.rules.clone(), merged)?
+            .with_allow_public_udp(self.allow_public_udp))
     }
 
     /// These rules without the allow or deny rules for `targets`. Every target
@@ -730,6 +781,7 @@ impl TypedPolicy {
                 .filter(|rule| !targets.contains(&rule.target))
                 .cloned()
                 .collect(),
+            allow_public_udp: self.allow_public_udp,
         })
     }
 }
@@ -1282,5 +1334,51 @@ mod tests {
         }
         // TCP port 53 remains allowed (DNS over TCP).
         assert!(AllowRule::new(target("example.com"), [53]).is_ok());
+    }
+
+    #[test]
+    fn allow_public_udp_round_trips_and_preserves_across_edits() {
+        let base = TypedPolicy::default();
+        assert!(!base.allow_public_udp());
+        assert_eq!(base.to_document().rules.len(), 0);
+
+        let public_udp = base.with_allow_public_udp(true);
+        assert!(public_udp.allow_public_udp());
+        let doc = public_udp.to_document();
+        assert_eq!(doc.rules.len(), 1);
+        assert_eq!(doc.rules[0].id, ALLOW_PUBLIC_UDP_RULE_ID);
+        assert_eq!(doc.rules[0].protocols, vec![EgressProtocol::Udp]);
+        assert!(doc.rules[0].ports.is_empty());
+        assert_eq!(doc.rules[0].cidrs, vec!["0.0.0.0/0", "::/0"]);
+
+        let reparsed = TypedPolicy::from_document(&doc).unwrap();
+        assert_eq!(reparsed, public_udp);
+        assert_eq!(reparsed.compile().digest(), public_udp.compile().digest());
+
+        // Edits preserve allow_public_udp.
+        let with_rule = public_udp
+            .with_rules([AllowRule::new(target("example.com"), [443]).unwrap()])
+            .unwrap();
+        assert!(with_rule.allow_public_udp());
+        let with_deny = with_rule
+            .with_deny_rules([DenyRule::new_udp(target("1.1.1.1"), [3478]).unwrap()])
+            .unwrap();
+        assert!(with_deny.allow_public_udp());
+        assert_eq!(
+            TypedPolicy::from_document(&with_deny.to_document()).unwrap(),
+            with_deny
+        );
+        let removed = with_deny.without_targets(&[target("example.com")]).unwrap();
+        assert!(removed.allow_public_udp());
+
+        // Non-canonical allow-public-udp rules are rejected.
+        let mut bad_doc = doc.clone();
+        bad_doc.rules[0].ports = vec![3478];
+        let err = TypedPolicy::from_document(&bad_doc).unwrap_err();
+        assert!(err.to_string().contains(ALLOW_PUBLIC_UDP_RULE_ID));
+
+        let mut bad_tcp = doc;
+        bad_tcp.rules[0].protocols = vec![EgressProtocol::Tcp];
+        assert!(TypedPolicy::from_document(&bad_tcp).is_err());
     }
 }

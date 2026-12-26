@@ -1,7 +1,7 @@
 ---
 title: Egress policies
 description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom TCP and opt-in UDP allowlists.
-updated: 2026-12-23
+updated: 2026-12-26
 weight: 5
 aliases: ["/networking/egress"]
 ---
@@ -61,6 +61,9 @@ cw --cloud policy create webrtc --allow udp:stun.example.org:3478
 cw --cloud policy allow webrtc udp:turn.example.org:5349
 cw --cloud policy check webrtc udp:stun.example.org:3478
 cw create --cloud --name voice --policy webrtc
+
+# Or opt into broad public outbound UDP (for WebRTC ICE peers, WireGuard, or game dev):
+cw --cloud policy create wireguard --allow-udp
 ```
 
 You can also create and edit opt-in UDP rules in the dashboard under **Settings → Network policies** by selecting **UDP (opt-in)** and entering one or more explicit ports, and verify destinations with `udp:HOST:PORT` in **Check a destination**.
@@ -70,10 +73,13 @@ cw --local policy create webrtc --allow udp:stun.example.org:3478
 cw --local policy allow webrtc udp:turn.example.org:5349
 cw --local policy check webrtc udp:stun.example.org:3478
 cw create --local --name voice --policy webrtc
+
+# Or opt into broad public outbound UDP (for WebRTC ICE peers, WireGuard, or game dev):
+cw --local policy create wireguard --allow-udp
 ```
 {% end %}
 
-- **Explicit ports required:** unlike TCP rules (which default to ports `22`, `80`, and `443` when omitted), every UDP allow rule and `cw policy check` for `udp:` requires an explicit port.
+- **Explicit ports required for scoped rules:** unlike TCP rules (which default to ports `22`, `80`, and `443` when omitted), every `udp:TARGET:PORT` rule and `cw policy check` for `udp:` requires an explicit port. For workloads that dial arbitrary public UDP peers and ports, pass `--allow-udp` on `cw policy create` / `allow` (and `cw policy rm POLICY --allow-udp` to turn it off); external UDP port `53` stays refused so guest DNS always traverses Codewire's resolver.
 - **Protected addresses stay blocked:** private/RFC1918, loopback, link-local, cloud metadata, host, and cluster addresses are refused for UDP identically to TCP.
 - **Intercepted-host UDP 443 protection:** UDP port `443` (QUIC) to any host intercepted by Codewire's credential front door (model providers, GitHub, or host-bound secret hosts) is always refused at runtime even when a policy allows UDP on `443`, so HTTP/3 clients fall back to intercepted TCP HTTPS without sending credential placeholders over QUIC.
 - **Per-Sandbox flow and rate limits:** outbound UDP uses bounded per-Sandbox flow tracking and packet/byte rate limits; excess flows or datagrams are dropped without affecting TCP or DNS.

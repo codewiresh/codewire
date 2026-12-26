@@ -664,6 +664,18 @@ pub async fn create_policy(
     from: Option<Selector<'_>>,
     allow: &[RuleInput<'_>],
 ) -> AppResult<PolicyView> {
+    create_policy_with_public_udp(pool, user, org_id, name, from, allow, false).await
+}
+
+pub async fn create_policy_with_public_udp(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    name: &str,
+    from: Option<Selector<'_>>,
+    allow: &[RuleInput<'_>],
+    allow_public_udp: bool,
+) -> AppResult<PolicyView> {
     require_manager(pool, user, org_id).await?;
     let name = PolicyName::parse(name).map_err(reference_error)?;
     // Older clients clear a selection with this name, so no organization
@@ -701,7 +713,8 @@ pub async fn create_policy(
     };
     let policy = start
         .with_rules(allow)
-        .map_err(|error| AppError::BadRequest(error.to_string().into()))?;
+        .map_err(|error| AppError::BadRequest(error.to_string().into()))?
+        .with_allow_public_udp(start.allow_public_udp() || allow_public_udp);
     let inserted: Result<String, sqlx::Error> = sqlx::query_scalar(
         "INSERT INTO platform_network_policies (org_id, name, current_revision) \
          VALUES ($1, $2, 1) RETURNING id",
@@ -780,6 +793,30 @@ pub async fn update_policy(
     remove: &[&str],
     expected_revision: Option<u32>,
 ) -> AppResult<PolicyView> {
+    update_policy_with_public_udp(
+        pool,
+        user,
+        org_id,
+        selector,
+        allow,
+        remove,
+        expected_revision,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_policy_with_public_udp(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    selector: Selector<'_>,
+    allow: &[RuleInput<'_>],
+    remove: &[&str],
+    expected_revision: Option<u32>,
+    allow_public_udp: Option<bool>,
+) -> AppResult<PolicyView> {
     require_manager(pool, user, org_id).await?;
     let allow = parse_rules(allow)?;
     let remove = parse_targets(remove)?;
@@ -791,13 +828,16 @@ pub async fn update_policy(
         ));
     }
     let existing = load_revision(&mut tx, org_id, &id, current).await?.policy;
-    let edited = existing
+    let mut edited = existing
         .with_rules(allow)
         .map_err(|error| AppError::BadRequest(error.to_string().into()))?
         .without_targets(&remove)
         .map_err(|missing| {
             AppError::Precondition(format!("{name} has no rule for {missing}").into())
         })?;
+    if let Some(allow_public_udp) = allow_public_udp {
+        edited = edited.with_allow_public_udp(allow_public_udp);
+    }
     if edited == existing {
         return Err(AppError::Precondition(
             format!("{name} already allows exactly that").into(),

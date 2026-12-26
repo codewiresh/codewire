@@ -112,6 +112,10 @@ impl ShownPolicy for NetworkPolicy {
             .collect()
     }
 
+    fn allow_public_udp(&self) -> bool {
+        self.allow_public_udp
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -121,6 +125,7 @@ impl ShownPolicy for NetworkPolicy {
             "current_revision": self.current_revision,
             "digest": self.digest,
             "rules": rules_json(self),
+            "allow_public_udp": self.allow_public_udp,
             "org_id": self.org_id,
         })
     }
@@ -144,6 +149,7 @@ pub(super) async fn handle(globals: &Globals, command: PolicyCommand) -> anyhow:
                     name: args.name.context("policy name is required")?,
                     from: from.into(),
                     allow: rules_proto(rules_from(&args.allow)?),
+                    allow_public_udp: args.allow_udp,
                     ..Default::default()
                 })
                 .await
@@ -174,6 +180,7 @@ pub(super) async fn handle(globals: &Globals, command: PolicyCommand) -> anyhow:
                     org_id: org_id.clone(),
                     policy: Some(stored_selector(&args.name)?).into(),
                     allow: rules_proto(rules_from(&args.targets)?),
+                    allow_public_udp: args.allow_udp.then_some(true),
                     ..Default::default()
                 },
             )
@@ -200,6 +207,7 @@ pub(super) async fn handle(globals: &Globals, command: PolicyCommand) -> anyhow:
                     org_id: org_id.clone(),
                     policy: Some(stored_selector(&args.name)?).into(),
                     remove,
+                    allow_public_udp: args.allow_udp.then_some(false),
                     ..Default::default()
                 },
             )

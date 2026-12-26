@@ -43,6 +43,9 @@ pub const POLICY_SCHEMA_VERSION: u32 = 1;
 /// (`standard` runtime, before workspace bind). Not a user-selectable built-in.
 pub const IMAGE_PULL_POLICY_REFERENCE: &str = "image-pull";
 const IMAGE_PULL_POLICY_YAML: &[u8] = include_bytes!("../policies/image-pull-v1.yaml");
+/// Canonical rule id for the policy-level public-UDP opt-in (#6844).
+pub const ALLOW_PUBLIC_UDP_RULE_ID: &str = "allow-public-udp";
+
 /// The ports an allowed destination gets when it names none: those `web`
 /// allows, so an allowed Git host also works over SSH.
 pub const DEFAULT_ALLOW_PORTS: [u16; 3] = [22, 80, 443];
@@ -695,7 +698,6 @@ impl CompiledPolicy {
         port: u16,
         route_class: RouteClass,
     ) -> bool {
-        const ALLOW_PUBLIC_UDP_RULE_ID: &str = "allow-public-udp";
         let Ok(request) = EgressRequest::udp(address, port, None, route_class) else {
             return false;
         };

@@ -37,6 +37,7 @@ class NetworkPolicy(TypedDict):
     rules: list[NetworkPolicyRule]
     digest: str
     created_by: str
+    allow_public_udp: bool
 
 
 # "not_enforced": the deployment's hosted egress is off. "unconfirmed": it is
@@ -114,6 +115,7 @@ def _policy(response) -> NetworkPolicy:
         ],
         "digest": value.digest,
         "created_by": value.created_by,
+        "allow_public_udp": value.allow_public_udp,
     }
 
 
@@ -139,10 +141,12 @@ class NetworkPolicies:
         self._client = context.transport.client(NetworkPolicyServiceClientSync)
 
     def create(self, name: str, allow: Sequence[NetworkPolicyRule],
-               *, from_policy: str | dict[str, str] | None = None) -> NetworkPolicy:
+               *, from_policy: str | dict[str, str] | None = None,
+               allow_public_udp: bool = False) -> NetworkPolicy:
         """Revision 1: ``from_policy``'s current rules, or none, plus ``allow``."""
         request = pb.CreateNetworkPolicyRequest(
-            org_id=self._context.resolve_org_id(), name=name, allow=_rules(allow))
+            org_id=self._context.resolve_org_id(), name=name, allow=_rules(allow),
+            allow_public_udp=allow_public_udp)
         if from_policy is not None:
             # `from` is a Python keyword, so the field is reached by name.
             getattr(request, "from").CopyFrom(_selector(from_policy))
@@ -165,15 +169,16 @@ class NetworkPolicies:
 
     def update(self, policy: str | dict[str, str], *,
                allow: Sequence[NetworkPolicyRule] = (), remove: Sequence[str] = (),
-               expected_revision: int = 0) -> NetworkPolicy:
+               expected_revision: int = 0,
+               allow_public_udp: bool | None = None) -> NetworkPolicy:
         """A new revision. With ``expected_revision``, a concurrent change is
         refused rather than lost."""
-        return _policy(self._context.unary(
-            self._client.update_network_policy,
-            pb.UpdateNetworkPolicyRequest(
-                org_id=self._context.resolve_org_id(), policy=_selector(policy),
-                allow=_rules(allow), remove=list(remove), expected_revision=expected_revision),
-        ))
+        request = pb.UpdateNetworkPolicyRequest(
+            org_id=self._context.resolve_org_id(), policy=_selector(policy),
+            allow=_rules(allow), remove=list(remove), expected_revision=expected_revision)
+        if allow_public_udp is not None:
+            request.allow_public_udp = allow_public_udp
+        return _policy(self._context.unary(self._client.update_network_policy, request))
 
     def delete(self, policy: str | dict[str, str]) -> NetworkPolicy:
         """Refused while an environment selects it; returns it as it was."""

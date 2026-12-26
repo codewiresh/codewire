@@ -98,7 +98,7 @@ pub(crate) struct PolicyArgs {
 pub(crate) enum PolicyCommand {
     #[command(
         about = "Create a network policy from `locked` or another policy",
-        after_help = "Examples:\n  cw policy --local create work --allow github.com,'*.npmjs.org'\n  cw policy --local create work-plus --from work --allow extra.example.org:443\n  cw policy --local create webrtc --allow udp:stun.example.org:3478\n\nA target is a DNS name, a `*.` pattern for every name under a domain, or a public CIDR, with an optional :PORT (repeat the target for more ports). Without a port, TCP rules allow 22, 80 and 443. Prefix `udp:` with an explicit :PORT to opt into outbound UDP (UDP 443 to credential-intercepted hosts is always refused at runtime)."
+        after_help = "Examples:\n  cw policy --local create work --allow github.com,'*.npmjs.org'\n  cw policy --local create work-plus --from work --allow extra.example.org:443\n  cw policy --local create webrtc --allow udp:stun.example.org:3478\n  cw policy --local create wireguard --allow-udp\n\nA target is a DNS name, a `*.` pattern for every name under a domain, or a public CIDR, with an optional :PORT (repeat the target for more ports). Without a port, TCP rules allow 22, 80 and 443. Prefix `udp:` with an explicit :PORT for scoped UDP rules, or pass `--allow-udp` for broad public outbound UDP (port 53 and UDP 443 to credential-intercepted hosts are always refused at runtime)."
     )]
     Create(PolicyCreateArgs),
     #[command(visible_alias = "ls", about = "List network policies and their rules")]
@@ -106,7 +106,7 @@ pub(crate) enum PolicyCommand {
     #[command(about = "Allow more destinations: makes a new revision")]
     Allow(PolicyEditArgs),
     #[command(about = "Deny destinations, even on intercepted hosts: makes a new revision")]
-    Deny(PolicyEditArgs),
+    Deny(PolicyDenyArgs),
     #[command(about = "Remove destinations' rules: makes a new revision")]
     Rm(PolicyEditArgs),
     #[command(about = "Show whether a policy allows a destination, and why")]
@@ -136,6 +136,11 @@ pub(crate) struct PolicyCreateArgs {
         help = "Destinations to allow, comma-separated or repeated"
     )]
     pub(crate) allow: Vec<String>,
+    #[arg(
+        long,
+        help = "Opt into outbound UDP to any public address and port (except port 53 and credential-intercepted hosts on port 443)"
+    )]
+    pub(crate) allow_udp: bool,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
@@ -148,6 +153,25 @@ pub(crate) struct PolicyListArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct PolicyEditArgs {
+    #[arg(help = "The policy to change")]
+    pub(crate) name: String,
+    #[arg(
+        required_unless_present = "allow_udp",
+        value_name = "TARGET[:PORT]",
+        help = "Destinations"
+    )]
+    pub(crate) targets: Vec<String>,
+    #[arg(
+        long,
+        help = "Enable (with `allow`) or disable (with `rm`) policy-level outbound public UDP"
+    )]
+    pub(crate) allow_udp: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PolicyDenyArgs {
     #[arg(help = "The policy to change")]
     pub(crate) name: String,
     #[arg(required = true, value_name = "TARGET[:PORT]", help = "Destinations")]
@@ -182,7 +206,8 @@ impl PolicyCommand {
         let output = match self {
             Self::Create(args) => args.output,
             Self::List(args) => args.output,
-            Self::Allow(args) | Self::Deny(args) | Self::Rm(args) => args.output,
+            Self::Allow(args) | Self::Rm(args) => args.output,
+            Self::Deny(args) => args.output,
             Self::Check(args) => args.output,
             Self::Delete(args) => args.output,
             Self::Log(args) => args.output,
@@ -348,6 +373,7 @@ async fn handle_local_policy_command(
                     name: args.name.context("policy name is required")?,
                     from,
                     allow: allow.into_iter().map(rule_proto).collect(),
+                    allow_public_udp: args.allow_udp,
                 })
                 .await
                 .map_err(status("create the network policy"))?;
@@ -362,6 +388,7 @@ async fn handle_local_policy_command(
                     allow: allow.into_iter().map(rule_proto).collect(),
                     remove: Vec::new(),
                     deny: Vec::new(),
+                    allow_public_udp: args.allow_udp.then_some(true),
                 })
                 .await
                 .map_err(status("change the network policy"))?;
@@ -375,6 +402,7 @@ async fn handle_local_policy_command(
                     allow: Vec::new(),
                     remove: Vec::new(),
                     deny: deny.into_iter().map(deny_rule_proto).collect(),
+                    allow_public_udp: None,
                 })
                 .await
                 .map_err(status("change the network policy"))?;
@@ -392,6 +420,7 @@ async fn handle_local_policy_command(
                     allow: Vec::new(),
                     remove,
                     deny: Vec::new(),
+                    allow_public_udp: args.allow_udp.then_some(false),
                 })
                 .await
                 .map_err(status("change the network policy"))?;
@@ -682,6 +711,9 @@ trait ShownPolicy {
     fn deny_rules(&self) -> Vec<(&str, RuleProtocol, &[u32])> {
         Vec::new()
     }
+    fn allow_public_udp(&self) -> bool {
+        false
+    }
     fn json(&self) -> serde_json::Value;
     /// Where an edit took effect at once, and where it waits for a restart.
     fn applied(&self) -> Vec<String> {
@@ -733,6 +765,10 @@ impl ShownPolicy for codewire_local_vmm::control::v1::NetworkPolicy {
             .collect()
     }
 
+    fn allow_public_udp(&self) -> bool {
+        self.allow_public_udp
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -743,6 +779,7 @@ impl ShownPolicy for codewire_local_vmm::control::v1::NetworkPolicy {
             "digest": self.digest,
             "rules": rules_json(self),
             "deny_rules": deny_rules_json(self),
+            "allow_public_udp": self.allow_public_udp,
             "created_unix_ms": self.created_unix_ms,
             "enforced_in": self.enforced_in,
             "restart_required_in": self.restart_required_in,
@@ -789,7 +826,8 @@ fn typed_from(policy: &impl ShownPolicy, source: &str) -> anyhow::Result<TypedPo
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .with_context(|| format!("the network policy from {source} is invalid"))?;
-    let typed = TypedPolicy::new_with_denies(rules, deny_rules)?;
+    let typed = TypedPolicy::new_with_denies(rules, deny_rules)?
+        .with_allow_public_udp(policy.allow_public_udp());
     anyhow::ensure!(
         typed.compile().digest().to_hex() == policy.digest(),
         "the network policy from {source} has rules that do not match its digest"
@@ -845,10 +883,13 @@ fn format_rule_list(rules: &[(&str, RuleProtocol, &[u32])]) -> String {
 
 fn allow_rules_text(policy: &impl ShownPolicy) -> String {
     let rules = policy.rules();
-    if rules.is_empty() {
-        return "nothing (like `locked`)".to_owned();
+    let public_udp = policy.allow_public_udp();
+    match (rules.is_empty(), public_udp) {
+        (true, false) => "nothing (like `locked`)".to_owned(),
+        (true, true) => "udp:public (all except 53)".to_owned(),
+        (false, false) => format_rule_list(&rules),
+        (false, true) => format!("{}, udp:public (all except 53)", format_rule_list(&rules)),
     }
-    format_rule_list(&rules)
 }
 
 fn rules_text(policy: &impl ShownPolicy) -> String {
@@ -1435,5 +1476,25 @@ mod tests {
             true,
         );
         assert!(udp_443_text.contains("credential-intercepted hosts"));
+
+        let public_udp_typed = TypedPolicy::default().with_allow_public_udp(true);
+        let public_udp_policy = codewire_local_vmm::control::v1::NetworkPolicy {
+            id: "00000000-0000-4000-8000-000000000009".into(),
+            name: "wireguard".into(),
+            revision: 1,
+            current_revision: 1,
+            digest: public_udp_typed.compile().digest().to_hex(),
+            allow_public_udp: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            typed_from(&public_udp_policy, "test").unwrap(),
+            public_udp_typed
+        );
+        let text = policies_text(&[public_udp_policy], true);
+        assert!(
+            text.contains("wireguard  rev 1 · udp:public (all except 53)\n"),
+            "{text}"
+        );
     }
 }

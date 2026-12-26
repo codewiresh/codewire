@@ -373,6 +373,16 @@ impl NetworkPolicyStore {
         base: &PolicyBase,
         rules: Vec<AllowRule>,
     ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
+        self.create_with_public_udp(name, base, rules, false)
+    }
+
+    pub fn create_with_public_udp(
+        &self,
+        name: &PolicyName,
+        base: &PolicyBase,
+        rules: Vec<AllowRule>,
+        allow_public_udp: bool,
+    ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
         let mut connection = self.connection.lock().expect("policy store lock");
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if find_policy(&transaction, &PolicySelector::Name(name.clone()))?.is_some() {
@@ -387,7 +397,9 @@ impl NetworkPolicyStore {
             PolicyBase::Locked => TypedPolicy::default(),
             PolicyBase::Policy(selector) => load_current(&transaction, selector)?.policy,
         };
-        let policy = start.with_rules(rules)?;
+        let policy = start
+            .with_rules(rules)?
+            .with_allow_public_udp(start.allow_public_udp() || allow_public_udp);
         let id = PolicyId::parse(&Uuid::new_v4().to_string())
             .expect("a v4 UUID is a canonical policy id");
         let now = now_unix_ms();
@@ -422,12 +434,26 @@ impl NetworkPolicyStore {
         deny: Vec<DenyRule>,
         remove: &[AllowTarget],
     ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
+        self.update_with_options(selector, add, deny, remove, None)
+    }
+
+    /// Append a revision to `selector`: its current rules plus `add` allow
+    /// rules, `deny` deny rules, optional `allow_public_udp` toggle, minus the
+    /// rules for `remove`. An edit that changes nothing is refused.
+    pub fn update_with_options(
+        &self,
+        selector: &PolicySelector,
+        add: Vec<AllowRule>,
+        deny: Vec<DenyRule>,
+        remove: &[AllowTarget],
+        allow_public_udp: Option<bool>,
+    ) -> Result<StoredPolicy, NetworkPolicyStoreError> {
         let mut connection = self.connection.lock().expect("policy store lock");
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_current(&transaction, selector)?;
         let has_add = !add.is_empty();
         let has_deny = !deny.is_empty();
-        let edited = current
+        let mut edited = current
             .policy
             .with_rules(add)?
             .with_deny_rules(deny)?
@@ -435,6 +461,9 @@ impl NetworkPolicyStore {
             .map_err(|missing| {
                 NetworkPolicyStoreError::Unchanged(format!("the policy has no rule for {missing}"))
             })?;
+        if let Some(allow_public_udp) = allow_public_udp {
+            edited = edited.with_allow_public_udp(allow_public_udp);
+        }
         if edited == current.policy {
             let reason = match (has_add, has_deny) {
                 (false, true) => format!("{} already denies exactly that", current.name),

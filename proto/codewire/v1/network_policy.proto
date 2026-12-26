@@ -105,6 +105,9 @@ message NetworkPolicy {
   // When this revision was made, and by whom.
   google.protobuf.Timestamp created_at = 8;
   string created_by = 9;
+  // Policy-level opt-in allowing outbound UDP to any public address and port
+  // (except port 53 and credential-intercepted hosts on port 443).
+  bool allow_public_udp = 10;
 }
 
 message CreateNetworkPolicyRequest {
@@ -114,6 +117,9 @@ message CreateNetworkPolicyRequest {
   // Unset starts from the built-in `locked`, which has no rules.
   NetworkPolicySelector from = 3;
   repeated NetworkPolicyRule allow = 4;
+  // Enable policy-level outbound public UDP opt-in (preserved from `from` when
+  // unset).
+  bool allow_public_udp = 5;
 }
 
 message CreateNetworkPolicyResponse {
@@ -173,6 +179,8 @@ message UpdateNetworkPolicyRequest {
   // Nonzero: the change applies only to this current revision, so a
   // concurrent change is refused rather than lost.
   uint32 expected_revision = 5;
+  // When set, enables or disables the policy-level outbound public UDP opt-in.
+  optional bool allow_public_udp = 6;
 }
 
 message UpdateNetworkPolicyResponse {

@@ -293,6 +293,9 @@ message NetworkPolicy {
   repeated string restart_required_in = 9;
   // Deny rules, in canonical order (#5456).
   repeated NetworkPolicyRule deny_rules = 10;
+  // Policy-level opt-in allowing outbound UDP to any public address and port
+  // (except port 53 and credential-intercepted hosts on port 443) (#6844).
+  bool allow_public_udp = 11;
 }
 
 message CreateNetworkPolicyRequest {
@@ -300,6 +303,9 @@ message CreateNetworkPolicyRequest {
   // Unset starts from the built-in `locked`.
   NetworkPolicySelector from = 2;
   repeated NetworkPolicyRule allow = 3;
+  // Enable policy-level outbound public UDP opt-in (preserved from `from` when
+  // unset).
+  bool allow_public_udp = 4;
 }
 
 message ListNetworkPoliciesRequest {}
@@ -322,6 +328,8 @@ message UpdateNetworkPolicyRequest {
   repeated string remove = 3;
   // Deny rules to add or merge (#5456).
   repeated NetworkPolicyRule deny = 4;
+  // When set, enables or disables the policy-level outbound public UDP opt-in.
+  optional bool allow_public_udp = 5;
 }
 
 message SshStreamFrame {

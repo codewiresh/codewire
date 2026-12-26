@@ -29,6 +29,7 @@ type NetworkPolicy struct {
 	Rules           []NetworkPolicyRule `json:"rules"`
 	Digest          string              `json:"digest"`
 	CreatedBy       string              `json:"created_by"`
+	AllowPublicUDP  bool                `json:"allow_public_udp"`
 }
 
 // EnvironmentNetworkPolicy is what an environment selects and what its runtime
@@ -93,7 +94,8 @@ func fromProtoNetworkPolicy(policy *codewirev1.NetworkPolicy) (*NetworkPolicy, e
 	result := &NetworkPolicy{ID: policy.GetId(), OrgID: policy.GetOrgId(), Name: policy.GetName(),
 		Revision: policy.GetRevision(), CurrentRevision: policy.GetCurrentRevision(),
 		Digest: policy.GetDigest(), CreatedBy: policy.GetCreatedBy(),
-		Rules: make([]NetworkPolicyRule, 0, len(policy.GetRules()))}
+		AllowPublicUDP: policy.GetAllowPublicUdp(),
+		Rules:          make([]NetworkPolicyRule, 0, len(policy.GetRules()))}
 	for _, rule := range policy.GetRules() {
 		protocol := "tcp"
 		if rule.GetProtocol() == codewirev1.NetworkPolicyProtocol_NETWORK_POLICY_PROTOCOL_UDP {
