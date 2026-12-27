@@ -1614,12 +1614,22 @@ pub(crate) async fn delete_environment_core(
                 // Explicit user deletes are immediate: atomically clear pending
                 // grace-period metadata, transition to destroying, set
                 // desired_state = destroyed, and close open billing sessions in one
-                // transaction; then trigger Temporal asynchronously (the worker
-                // reconciler sweeps any destroying/desired_state=destroyed rows as
-                // a durable backstop).
+                // transaction. When D3B destroy_gc jobs are enabled, the same
+                // transaction enqueues `JobKind::DestroyGc` + `pg_notify`
+                // atomically (zero Temporal, no dispatch_ambiguous); otherwise
+                // Temporal is signaled asynchronously below.
+                let use_destroy_gc_jobs = crate::worker::jobs::destroy_gc_jobs_enabled();
                 let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
                 let (destroy_res, browser_res, descendants_res) = tokio::join!(
-                    lifecycle.request_destroy(&env.id, &env.state),
+                    async {
+                        if use_destroy_gc_jobs {
+                            lifecycle
+                                .request_destroy_with_outbox(&env.id, &env.state)
+                                .await
+                        } else {
+                            lifecycle.request_destroy(&env.id, &env.state).await
+                        }
+                    },
                     sqlx::query(
                         "UPDATE browser_sessions \
                         SET ended_at = COALESCE(ended_at, NOW()), \
@@ -1664,24 +1674,32 @@ pub(crate) async fn delete_environment_core(
                 }
                 crate::daemon_rpc::invalidate_daemon_channels_for_environment(&env.id);
 
-                let mut trigger_ids = vec![env.id.clone()];
+                let mut trigger_ids = if use_destroy_gc_jobs {
+                    Vec::new()
+                } else {
+                    vec![env.id.clone()]
+                };
                 // Parent-bound auto-cleanup (#7192): cascade deletion to any
                 // non-destroyed descendants so no orphaned children remain.
                 if let Ok(descendants) = descendants_res {
                     for child_id in descendants {
-                        let _ = lifecycle.clear_deletion_grace(&child_id).await;
-                        let child_snap = crate::lifecycle::Snapshot {
-                            id: child_id.clone(),
-                            state: String::new(),
-                            ..Default::default()
-                        };
-                        let _ = lifecycle.prepare_destroy(&child_snap).await;
-                        let _ = lifecycle.set_desired_state(&child_id, "destroyed").await;
+                        if use_destroy_gc_jobs {
+                            let _ = lifecycle.request_destroy_with_outbox(&child_id, "").await;
+                        } else {
+                            let _ = lifecycle.clear_deletion_grace(&child_id).await;
+                            let child_snap = crate::lifecycle::Snapshot {
+                                id: child_id.clone(),
+                                state: String::new(),
+                                ..Default::default()
+                            };
+                            let _ = lifecycle.prepare_destroy(&child_snap).await;
+                            let _ = lifecycle.set_desired_state(&child_id, "destroyed").await;
+                            trigger_ids.push(child_id.clone());
+                        }
                         if let Some(runtime) = state.runtime.as_deref() {
                             runtime.invalidate_environment_attestation(None, &child_id);
                         }
                         crate::daemon_rpc::invalidate_daemon_channels_for_environment(&child_id);
-                        trigger_ids.push(child_id);
                     }
                 }
                 Ok(trigger_ids)
@@ -1691,20 +1709,23 @@ pub(crate) async fn delete_environment_core(
         })
         .await?;
 
-    // Dispatch Temporal destroy signals off the HTTP critical path now that
-    // state='destroying' and desired_state='destroyed' are durably committed.
-    let bg_state = state.clone();
-    tokio::spawn(async move {
-        for target_id in ids_to_trigger {
-            if let Err(error) = trigger_environment(&bg_state, &target_id, "destroy").await {
-                tracing::warn!(
-                    environment_id = %target_id,
-                    error = %error,
-                    "async destroy trigger failed; reconciler will drive teardown"
-                );
+    // Dispatch Temporal destroy signals off the HTTP critical path when D3B
+    // destroy_gc jobs are disabled (otherwise `request_destroy_with_outbox`
+    // already committed the durable `orchestration_jobs` row + `pg_notify`).
+    if !ids_to_trigger.is_empty() {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            for target_id in ids_to_trigger {
+                if let Err(error) = trigger_environment(&bg_state, &target_id, "destroy").await {
+                    tracing::warn!(
+                        environment_id = %target_id,
+                        error = %error,
+                        "async destroy trigger failed; reconciler will drive teardown"
+                    );
+                }
             }
-        }
-    });
+        });
+    }
 
     Ok(())
 }

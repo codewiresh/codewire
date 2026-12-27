@@ -32,6 +32,34 @@ pub const ORCHESTRATION_JOBS_CHANNEL: &str = "orchestration_jobs";
 /// Default maximum attempts before a job transitions to terminal `failed`.
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 10;
 
+/// Feature flag enabling atomic transactional outbox dispatch of
+/// `JobKind::DestroyGc` on environment deletion (instead of Temporal trigger).
+pub const DESTROY_GC_JOBS_ENV: &str = "CODEWIRE_D3B_DESTROY_GC_JOBS";
+
+/// Feature flag enabling `JobKind::LiveMigration` dispatch on admin
+/// environment migration (instead of Temporal workflow).
+pub const MIGRATION_JOBS_ENV: &str = "CODEWIRE_D3B_MIGRATION_JOBS";
+
+/// Parse a standard boolean feature-flag environment value (`1`, `true`, `yes`).
+pub fn parse_bool_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether environment deletion should enqueue `JobKind::DestroyGc` atomically
+/// inside the Postgres destroy transaction rather than firing a detached
+/// Temporal `"destroy"` signal.
+pub fn destroy_gc_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(DESTROY_GC_JOBS_ENV).ok().as_deref())
+}
+
+/// Whether admin cross-node migrations should enqueue `JobKind::LiveMigration`
+/// into `orchestration_jobs` rather than starting a Temporal workflow.
+pub fn migration_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(MIGRATION_JOBS_ENV).ok().as_deref())
+}
+
 /// Closed set of orchestration job kinds stored in `public.orchestration_jobs.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

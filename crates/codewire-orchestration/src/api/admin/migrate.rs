@@ -178,7 +178,45 @@ pub async fn migrate_environment_core(
         .is_some_and(|rt| rt.metal_v2_allowed_for_org(&row.organization_id));
     check_env_migratable(&row, has_metal_driver, metal_org_allowed)?;
 
-    let start_result = if should_use_live_migration(&row) {
+    let use_live = should_use_live_migration(&row);
+    if crate::worker::jobs::migration_jobs_enabled() {
+        let mut req = crate::worker::jobs::EnqueueJobRequest::new(
+            crate::worker::jobs::JobKind::LiveMigration,
+            &row.id,
+        )
+        .with_environment_id(&row.id)
+        .with_payload_field("target_node", serde_json::json!(target_node))
+        .with_payload_field("actor_user_id", serde_json::json!(actor_user_id))
+        .with_payload_field(
+            "mode",
+            serde_json::json!(if use_live { "live" } else { "phase1" }),
+        );
+        if let Some(secs) = sync_timeout_secs {
+            req = req.with_payload_field("sync_timeout_secs", serde_json::json!(secs));
+        }
+        let outcome = crate::worker::jobs::store::enqueue_job(&state.pool, &req)
+            .await
+            .map_err(|err| {
+                AppError::Internal(anyhow::anyhow!(
+                    "enqueue migration orchestration job: {err}"
+                ))
+            })?;
+        return match outcome {
+            crate::worker::jobs::EnqueueOutcome::Enqueued { job_id } => {
+                Ok(MigrateEnvironmentView {
+                    workflow_id: format!("job:{job_id}"),
+                    environment_id: row.id,
+                    target_node,
+                    status: "started",
+                })
+            }
+            crate::worker::jobs::EnqueueOutcome::AlreadyActive => Err(AppError::Conflict(
+                format!("migration is already running for environment '{}'", row.id).into(),
+            )),
+        };
+    }
+
+    let start_result = if use_live {
         state
             .temporal_trigger
             .trigger_live_migrate_environment(LiveMigrateEnvironmentCommand {

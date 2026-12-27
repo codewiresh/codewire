@@ -375,7 +375,41 @@ impl ActivityAuthority {
         pool: &PgPool,
         environment_id: &str,
     ) -> anyhow::Result<Option<Self>> {
-        let active_run_id = inline_op_active_run_id("restore", environment_id);
+        Self::claim_inline_for_intent(pool, environment_id, "restore", "started", &["restoring"])
+            .await
+    }
+
+    /// Claims an inline generation fence for a `destroy_gc` job
+    /// (`desired_state = 'destroyed'`, `state IN ('destroying', 'destroyed', 'error')`).
+    ///
+    /// Takes over an already-finished inline claim (`is_inline_done_claim`)
+    /// without bumping `environment_operation_generation`, or allocates
+    /// generation 1 if generation is 0. Returns `Ok(None)` without mutating
+    /// anything if a live Temporal workflow run (or another active inline op)
+    /// currently holds the generation so the caller can hand off to Temporal
+    /// without racing an active workflow.
+    pub async fn claim_inline_destroying(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            "destroy",
+            "destroyed",
+            &["destroying", "destroyed", "error"],
+        )
+        .await
+    }
+
+    async fn claim_inline_for_intent(
+        pool: &PgPool,
+        environment_id: &str,
+        op_kind: &str,
+        required_desired_state: &str,
+        allowed_states: &[&str],
+    ) -> anyhow::Result<Option<Self>> {
+        let active_run_id = inline_op_active_run_id(op_kind, environment_id);
         let mut tx = pool.begin().await?;
         let env_row: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT desired_state, state, environment_operation_generation
@@ -389,7 +423,9 @@ impl ActivityAuthority {
         let Some((desired_state, state, current_generation)) = env_row else {
             return Ok(None);
         };
-        if desired_state != "started" || state != "restoring" {
+        if desired_state != required_desired_state
+            || !allowed_states.iter().any(|allowed| *allowed == state)
+        {
             return Ok(None);
         }
         let holder: Option<String> = sqlx::query_scalar(

@@ -50,5 +50,34 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
         }
     }
 
+    // When D3B destroy_gc jobs are enabled, sweep stranded destroying
+    // environments whose external cleanup has not yet completed.
+    if super::destroy_gc_jobs_enabled() {
+        let stranded_destroys: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'destroyed'
+                AND e.external_cleanup_completed_at IS NULL
+                AND e.state IN ('destroying', 'destroyed', 'error')
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        for env_id in stranded_destroys {
+            let req =
+                EnqueueJobRequest::new(JobKind::DestroyGc, &env_id).with_environment_id(&env_id);
+            if let Err(err) = store::enqueue_job(&ctx.pool, &req).await {
+                tracing::warn!(
+                    environment_id = %env_id,
+                    error = %err,
+                    "orchestration_jobs reconciler failed to enqueue stranded destroy_gc"
+                );
+            }
+        }
+    }
+
     Ok(())
 }

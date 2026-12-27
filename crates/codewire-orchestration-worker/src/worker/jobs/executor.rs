@@ -244,13 +244,11 @@ async fn run_step(
         JobKind::ForkCapture => run_fork_capture_step(ctx, step, job).await,
         JobKind::ForkDelete => run_fork_delete_step(ctx, &job.subject_id).await,
         JobKind::CheckpointRestore => run_checkpoint_restore_step(ctx, step, job).await,
-        JobKind::LiveMigration
-        | JobKind::R2Hibernate
-        | JobKind::R2UffdWake
-        | JobKind::ColdOciPull
-        | JobKind::NodeDrain
-        | JobKind::DestroyGc
-        | JobKind::SevSnpBoot => run_deferred_workflow_step(ctx, kind, job).await,
+        JobKind::DestroyGc => run_destroy_gc_step(ctx, step, job).await,
+        JobKind::LiveMigration | JobKind::NodeDrain => run_migration_step(ctx, kind, job).await,
+        JobKind::R2Hibernate | JobKind::R2UffdWake | JobKind::ColdOciPull | JobKind::SevSnpBoot => {
+            run_deferred_workflow_step(ctx, kind, job).await
+        }
     }
 }
 
@@ -648,9 +646,192 @@ async fn run_checkpoint_restore_step(
     outcome
 }
 
-/// Bridge for slow/multi-node workflow kinds (`live_migration`, `r2_hibernate`,
-/// `r2_uffd_wake`, `cold_oci_pull`, `node_drain`, `destroy_gc`, `sev_snp_boot`)
-/// during staged D3B cutover. Preserves SEV-SNP and cross-node fencing.
+/// Native persisted step machine for `JobKind::DestroyGc`.
+///
+/// Acquires an inline `ActivityAuthority` generation fence and runs the full
+/// idempotent `handle_environment_destroy` teardown (runtime teardown, DNS,
+/// volumes, bindings, confidential key/RVPS revocation, checkpoints, forks,
+/// RAM blobs, and external-cleanup marker) with zero Temporal dependency.
+/// When a live Temporal workflow currently owns the environment's generation,
+/// hands off cleanly to `trigger_environment(env_id, "destroy")` instead of
+/// racing it.
+async fn run_destroy_gc_step(
+    ctx: &WorkerContext,
+    step: JobStep,
+    job: &OrchestrationJobRow,
+) -> StepOutcome {
+    if step != JobStep::Execute {
+        return StepOutcome::FailTerminal(format!(
+            "unexpected step '{}' for destroy_gc",
+            step.as_str()
+        ));
+    }
+
+    let environment_id = job.subject_id.as_str();
+    let needs_cleanup: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM public.environments
+              WHERE id = $1
+                AND desired_state = 'destroyed'
+                AND external_cleanup_completed_at IS NULL
+         )",
+    )
+    .bind(environment_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap_or(true);
+    if !needs_cleanup {
+        return StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "already_settled": true }),
+        };
+    }
+
+    let authority =
+        match ActivityAuthority::claim_inline_destroying(&ctx.pool, environment_id).await {
+            Ok(Some(authority)) => authority,
+            Ok(None) => {
+                // Re-check whether cleanup is still pending; if so, a live Temporal
+                // workflow holds the generation fence, so hand off without racing.
+                let still_pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                     SELECT 1
+                       FROM public.environments
+                      WHERE id = $1
+                        AND desired_state = 'destroyed'
+                        AND external_cleanup_completed_at IS NULL
+                 )",
+                )
+                .bind(environment_id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap_or(false);
+                if !still_pending {
+                    return StepOutcome::Complete {
+                        checkpoint: serde_json::json!({ "already_settled": true }),
+                    };
+                }
+                return match ctx.trigger_environment(environment_id, "destroy").await {
+                    Ok(()) => StepOutcome::Complete {
+                        checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
+                    },
+                    Err(err) => StepOutcome::Retry(format!("{err:#}")),
+                };
+            }
+            Err(err) => return StepOutcome::Retry(format!("{err:#}")),
+        };
+
+    let payload = crate::worker::JobPayload {
+        environment_id: environment_id.to_owned(),
+        action: "destroy".to_owned(),
+        ..Default::default()
+    };
+    let outcome =
+        match crate::worker::lifecycle::handle_environment_destroy(ctx, &payload, &authority).await
+        {
+            Ok(()) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "destroyed_native": true }),
+            },
+            Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "authority_lost": true }),
+            },
+            Err(err) => StepOutcome::Retry(format!("{err:#}")),
+        };
+
+    if let Err(err) = authority.mark_inline_op_done("destroy").await {
+        tracing::warn!(
+            environment_id,
+            error = %format!("{err:#}"),
+            "orchestration_jobs: failed to release destroy generation claim"
+        );
+    }
+    outcome
+}
+
+/// Native execution for `JobKind::LiveMigration` and `JobKind::NodeDrain`.
+///
+/// Supports both `mode = "live"` (Metal V2 / raw-block live migration) and
+/// `mode = "phase1"` (default hibernate-move cross-node migration).
+async fn run_migration_step(
+    ctx: &WorkerContext,
+    kind: JobKind,
+    job: &OrchestrationJobRow,
+) -> StepOutcome {
+    let subject_id = job.subject_id.as_str();
+    let target_node = job
+        .payload_json
+        .get("target_node")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if target_node.is_empty() {
+        return StepOutcome::FailTerminal(format!(
+            "{} job missing payload_json.target_node",
+            kind.as_str()
+        ));
+    }
+    let actor_user_id = job
+        .payload_json
+        .get("actor_user_id")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let sync_timeout = crate::worker::migrate::clamp_sync_timeout(
+        job.payload_json
+            .get("sync_timeout_secs")
+            .and_then(|v| v.as_u64()),
+    );
+    let mode = job
+        .payload_json
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("phase1");
+
+    if mode == "live" {
+        let params = crate::worker::migrate::LiveMigrationParams {
+            environment_id: subject_id.to_owned(),
+            target_node: target_node.to_owned(),
+            actor_user_id,
+            sync_timeout,
+            sync_poll_interval: crate::worker::migrate::DEFAULT_REPLICA_SYNC_POLL_INTERVAL,
+            dual_primary_ttl: job
+                .payload_json
+                .get("dual_primary_ttl_secs")
+                .and_then(|v| v.as_u64())
+                .map(Duration::from_secs),
+        };
+        match crate::worker::migrate::execute_live_migration(ctx, &params).await {
+            Ok(_) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({
+                    "migrated": true,
+                    "mode": "live",
+                    "target_node": target_node,
+                }),
+            },
+            Err(err) => StepOutcome::FailTerminal(format!("{err:#}")),
+        }
+    } else {
+        let params = crate::worker::migrate::Phase1MigrationParams {
+            environment_id: subject_id.to_owned(),
+            target_node: target_node.to_owned(),
+            actor_user_id,
+            sync_timeout,
+            sync_poll_interval: crate::worker::migrate::DEFAULT_REPLICA_SYNC_POLL_INTERVAL,
+        };
+        match crate::worker::migrate::execute_phase1_migration(ctx, &params).await {
+            Ok(_) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({
+                    "migrated": true,
+                    "mode": "phase1",
+                    "target_node": target_node,
+                }),
+            },
+            Err(err) => StepOutcome::FailTerminal(format!("{err:#}")),
+        }
+    }
+}
+
+/// Bridge for remaining deferred workflow kinds (`r2_hibernate`,
+/// `r2_uffd_wake`, `cold_oci_pull`, `sev_snp_boot`) during staged D3B
+/// cutover. Preserves SEV-SNP and cross-node fencing.
 async fn run_deferred_workflow_step(
     ctx: &WorkerContext,
     kind: JobKind,
@@ -658,15 +839,9 @@ async fn run_deferred_workflow_step(
 ) -> StepOutcome {
     let subject_id = job.subject_id.as_str();
     match kind {
-        JobKind::DestroyGc => match ctx.trigger_environment(subject_id, "destroy").await {
+        JobKind::R2Hibernate => match ctx.trigger_environment(subject_id, "stop").await {
             Ok(()) => StepOutcome::Complete {
-                checkpoint: serde_json::json!({ "dispatched": "destroy" }),
-            },
-            Err(err) => StepOutcome::Retry(format!("{err:#}")),
-        },
-        JobKind::R2Hibernate => match ctx.trigger_environment(subject_id, "hibernate").await {
-            Ok(()) => StepOutcome::Complete {
-                checkpoint: serde_json::json!({ "dispatched": "hibernate" }),
+                checkpoint: serde_json::json!({ "dispatched": "stop" }),
             },
             Err(err) => StepOutcome::Retry(format!("{err:#}")),
         },
@@ -676,39 +851,6 @@ async fn run_deferred_workflow_step(
                     checkpoint: serde_json::json!({ "dispatched": "create" }),
                 },
                 Err(err) => StepOutcome::Retry(format!("{err:#}")),
-            }
-        }
-        JobKind::LiveMigration | JobKind::NodeDrain => {
-            let target_node = job
-                .payload_json
-                .get("target_node")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if target_node.is_empty() {
-                return StepOutcome::FailTerminal(
-                    "live_migration/node_drain job missing payload_json.target_node".to_owned(),
-                );
-            }
-            let params = crate::worker::migrate::Phase1MigrationParams {
-                environment_id: subject_id.to_owned(),
-                target_node: target_node.to_owned(),
-                actor_user_id: job
-                    .payload_json
-                    .get("actor_user_id")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned),
-                sync_timeout: crate::worker::migrate::clamp_sync_timeout(
-                    job.payload_json
-                        .get("sync_timeout_secs")
-                        .and_then(|v| v.as_u64()),
-                ),
-                sync_poll_interval: crate::worker::migrate::DEFAULT_REPLICA_SYNC_POLL_INTERVAL,
-            };
-            match crate::worker::migrate::execute_phase1_migration(ctx, &params).await {
-                Ok(_) => StepOutcome::Complete {
-                    checkpoint: serde_json::json!({ "migrated": true, "target_node": target_node }),
-                },
-                Err(err) => StepOutcome::FailTerminal(format!("{err:#}")),
             }
         }
         _ => {

@@ -131,6 +131,11 @@ pub trait LifecycleStore {
         env_id: &str,
         from_state: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn request_destroy_with_outbox(
+        &self,
+        env_id: &str,
+        from_state: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
     fn mark_ttl_warning_sent(
         &self,
         env_id: &str,
@@ -530,6 +535,22 @@ impl<S: LifecycleStore> Service<S> {
             .request_destroy(env_id, from_state)
             .await
             .map_err(|e| anyhow::anyhow!("request destroy ({from_state} -> destroying): {e:#}"))
+    }
+
+    /// Atomically transition to `destroying` / `desired_state = 'destroyed'`,
+    /// close billing sessions, AND enqueue `JobKind::DestroyGc` + `pg_notify`
+    /// inside the same Postgres transaction (D3B atomic outbox, #8840).
+    pub async fn request_destroy_with_outbox(
+        &self,
+        env_id: &str,
+        from_state: &str,
+    ) -> anyhow::Result<bool> {
+        self.store
+            .request_destroy_with_outbox(env_id, from_state)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("request destroy with outbox ({from_state} -> destroying): {e:#}")
+            })
     }
 
     pub async fn mark_ttl_warning_sent(&self, env_id: &str) -> anyhow::Result<()> {
@@ -1082,6 +1103,87 @@ impl PgLifecycleStore {
             }
         }
     }
+
+    async fn request_destroy_inner(
+        &self,
+        env_id: &str,
+        _from_state: &str,
+        enqueue_destroy_gc: bool,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(authority) = &self.authority {
+            authority.lock_transaction(&mut tx).await?;
+        }
+        // Match any non-terminal state so a concurrent `creating -> running`
+        // transition does not fail a user delete with a CAS miss (#8018).
+        let prev_state: Option<(String,)> = sqlx::query_as(
+            r#"WITH prev AS (
+                   SELECT id, state AS prev_state
+                     FROM environments
+                    WHERE id = $1
+                      AND state NOT IN ('destroying', 'destroyed')
+                      AND NOT protected
+                      FOR UPDATE
+               )
+               UPDATE environments
+                  SET deletion_requested_at = NULL,
+                      deletion_requested_by = NULL,
+                      deletion_grace_until = NULL,
+                      state = 'destroying',
+                      desired_state = 'destroyed',
+                      state_changed_at = NOW()
+                 FROM prev
+                WHERE environments.id = prev.id
+               RETURNING prev.prev_state"#,
+        )
+        .bind(env_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((prev_state,)) = prev_state else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        Self::close_open_billing_sessions(&mut tx, env_id).await?;
+        Self::append_log_and_journal(
+            &mut tx,
+            env_id,
+            LogEntry {
+                phase: "lifecycle_transition",
+                status: "completed",
+                message: format!("state transition {prev_state} -> destroying"),
+                metadata: serde_json::json!({
+                    "kind": "state_transition",
+                    "from": prev_state,
+                    "to": "destroying",
+                }),
+            },
+        )
+        .await?;
+        Self::append_log_and_journal(
+            &mut tx,
+            env_id,
+            LogEntry {
+                phase: "lifecycle_intent",
+                status: "completed",
+                message: "desired state -> destroyed".into(),
+                metadata: serde_json::json!({
+                    "kind": "desired_state",
+                    "desired_state": "destroyed",
+                }),
+            },
+        )
+        .await?;
+        if enqueue_destroy_gc {
+            let req = crate::worker::jobs::EnqueueJobRequest::new(
+                crate::worker::jobs::JobKind::DestroyGc,
+                env_id,
+            )
+            .with_environment_id(env_id);
+            crate::worker::jobs::store::enqueue_job_in_tx(&mut tx, &req).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
 }
 
 impl LifecycleStore for PgLifecycleStore {
@@ -1386,72 +1488,16 @@ impl LifecycleStore for PgLifecycleStore {
         Ok(())
     }
 
-    async fn request_destroy(&self, env_id: &str, _from_state: &str) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        if let Some(authority) = &self.authority {
-            authority.lock_transaction(&mut tx).await?;
-        }
-        // Match any non-terminal state so a concurrent `creating -> running`
-        // transition does not fail a user delete with a CAS miss (#8018).
-        let prev_state: Option<(String,)> = sqlx::query_as(
-            r#"WITH prev AS (
-                   SELECT id, state AS prev_state
-                     FROM environments
-                    WHERE id = $1
-                      AND state NOT IN ('destroying', 'destroyed')
-                      AND NOT protected
-                      FOR UPDATE
-               )
-               UPDATE environments
-                  SET deletion_requested_at = NULL,
-                      deletion_requested_by = NULL,
-                      deletion_grace_until = NULL,
-                      state = 'destroying',
-                      desired_state = 'destroyed',
-                      state_changed_at = NOW()
-                 FROM prev
-                WHERE environments.id = prev.id
-               RETURNING prev.prev_state"#,
-        )
-        .bind(env_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((prev_state,)) = prev_state else {
-            tx.commit().await?;
-            return Ok(false);
-        };
-        Self::close_open_billing_sessions(&mut tx, env_id).await?;
-        Self::append_log_and_journal(
-            &mut tx,
-            env_id,
-            LogEntry {
-                phase: "lifecycle_transition",
-                status: "completed",
-                message: format!("state transition {prev_state} -> destroying"),
-                metadata: serde_json::json!({
-                    "kind": "state_transition",
-                    "from": prev_state,
-                    "to": "destroying",
-                }),
-            },
-        )
-        .await?;
-        Self::append_log_and_journal(
-            &mut tx,
-            env_id,
-            LogEntry {
-                phase: "lifecycle_intent",
-                status: "completed",
-                message: "desired state -> destroyed".into(),
-                metadata: serde_json::json!({
-                    "kind": "desired_state",
-                    "desired_state": "destroyed",
-                }),
-            },
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(true)
+    async fn request_destroy(&self, env_id: &str, from_state: &str) -> anyhow::Result<bool> {
+        self.request_destroy_inner(env_id, from_state, false).await
+    }
+
+    async fn request_destroy_with_outbox(
+        &self,
+        env_id: &str,
+        from_state: &str,
+    ) -> anyhow::Result<bool> {
+        self.request_destroy_inner(env_id, from_state, true).await
     }
 
     async fn mark_ttl_warning_sent(&self, env_id: &str) -> anyhow::Result<()> {
@@ -1892,6 +1938,17 @@ mod tests {
             let mut s = self.0.lock().unwrap();
             s.calls
                 .push(format!("request_destroy:{from_state}->destroying"));
+            Ok(s.cas_result)
+        }
+        async fn request_destroy_with_outbox(
+            &self,
+            _: &str,
+            from_state: &str,
+        ) -> anyhow::Result<bool> {
+            let mut s = self.0.lock().unwrap();
+            s.calls.push(format!(
+                "request_destroy_with_outbox:{from_state}->destroying"
+            ));
             Ok(s.cas_result)
         }
         async fn mark_ttl_warning_sent(&self, _: &str) -> anyhow::Result<()> {
