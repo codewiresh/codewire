@@ -22,8 +22,15 @@ use sqlx::PgPool;
 use tracing::Instrument as _;
 
 mod quiesce;
+pub mod r2_disk;
 #[cfg(test)]
 mod tests;
+
+pub use r2_disk::{
+    FRESH_SNAPSHOT_R2_WAIT_TIMEOUT, delete_metal_disk_snapshot_r2_object,
+    prepare_metal_snapshot_r2_download_for_claim, reconcile_pending_metal_r2_uploads,
+    spawn_metal_disk_snapshot_r2_upload, upload_metal_disk_snapshot_to_r2,
+};
 
 pub(super) use quiesce::{
     CaptureMode, CaptureSourceRow, LiveQuiescer, QuiesceConfig, ResumeGuard, RuntimeLiveQuiescer,
@@ -391,7 +398,7 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
             .as_ref()
             .map(|kube| (kube.clone(), ctx.sandbox_cfg.clone()))
     };
-    capture_raw_inner(
+    let outcome = capture_raw_inner(
         &ctx.pool,
         runtime.as_ref(),
         quiescer,
@@ -404,7 +411,11 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
         },
         standby_ctx,
     )
-    .await
+    .await?;
+    if outcome.is_none() && placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        spawn_metal_disk_snapshot_r2_upload(ctx, snapshot_id.to_owned());
+    }
+    Ok(outcome)
 }
 
 pub(super) struct QuiesceTarget<'a> {
@@ -776,6 +787,15 @@ async fn capture_raw_locked(
             Some((kube, _)) => {
                 resolve_pvc_storage_node(kube, &pod_namespace, &source.pvc_name).await
             }
+            None if opts.placement.namespace == RUNTIME_PROFILE_METAL_V2 => runtime
+                .capture_storage_node(
+                    opts.placement,
+                    crate::runtime::CaptureKind::Snapshot,
+                    opts.snapshot_id,
+                )
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         // Stage zero-RAM CoW standby PVCs before committing `state = 'ready'`
@@ -1333,7 +1353,11 @@ pub async fn keep_and_finish(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
     let (runtime, _) = require_runtime(ctx)?;
     let placement = placement_for_snapshot(ctx, snapshot_id).await?;
     let class = snapshot_class_for_placement(ctx, &placement)?;
-    keep_cleared(&ctx.pool, runtime, &placement, class, snapshot_id).await
+    keep_cleared(&ctx.pool, runtime, &placement, class, snapshot_id).await?;
+    if placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        spawn_metal_disk_snapshot_r2_upload(ctx, snapshot_id.to_owned());
+    }
+    Ok(())
 }
 
 /// The source environment sizing read when a snapshot completes, so a
@@ -1402,13 +1426,30 @@ async fn keep_cleared(
             .await?;
     let size_bytes =
         snapshot_recorded_size_bytes(source_sizing.as_ref(), quantity_bytes(&restore_size));
+    let storage_node = if placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        runtime
+            .capture_storage_node(
+                placement,
+                crate::runtime::CaptureKind::Snapshot,
+                snapshot_id,
+            )
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE hosted_snapshots
-            SET state = 'ready', size_bytes = $2, updated_at = now()
+            SET state = 'ready',
+                size_bytes = $2,
+                storage_node = COALESCE($3, storage_node),
+                updated_at = now()
           WHERE id = $1 AND state = 'capturing'",
     )
     .bind(snapshot_id)
     .bind(size_bytes)
+    .bind(storage_node.as_deref())
     .execute(pool)
     .await?;
     Ok(())
@@ -1430,6 +1471,7 @@ pub async fn abandon_capture(
     }
     let (runtime, _) = require_runtime(ctx)?;
     let placement = placement_for_snapshot(ctx, snapshot_id).await?;
+    delete_metal_disk_snapshot_r2_object(ctx, snapshot_id).await?;
     runtime
         .delete_capture(
             &placement,
@@ -1493,6 +1535,7 @@ pub async fn delete_snapshot(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
             OBJECT_TIMEOUT,
         )
         .await?;
+    delete_metal_disk_snapshot_r2_object(ctx, snapshot_id).await?;
     sqlx::query("DELETE FROM hosted_snapshots WHERE id = $1 AND state = 'deleting'")
         .bind(snapshot_id)
         .execute(&ctx.pool)
@@ -1515,6 +1558,7 @@ pub async fn reconcile_snapshots(ctx: &WorkerContext) -> anyhow::Result<()> {
             tracing::warn!(snapshot_id, error = %error, "hosted snapshot: restart enqueue failed");
         }
     }
+    reconcile_pending_metal_r2_uploads(ctx).await?;
     Ok(())
 }
 

@@ -227,6 +227,32 @@ pub struct ClaimOpts {
     /// Optional hard node affinity (`home_node`) when attaching existing
     /// node-local persistent volumes on `metal-v2`.
     pub required_node: Option<String>,
+    /// Optional single-object presigned R2 download grant for portable
+    /// `metal-v2` disk snapshot restores (#8109). When present and the
+    /// originating node lacks capacity, is cordoned/down, or lacks the local
+    /// capture, `MetalDriver` hydrates the encrypted disk snapshot from R2
+    /// onto any healthy `metal-v2` node.
+    pub metal_snapshot_r2_download: Option<MetalSnapshotR2Download>,
+}
+
+/// One-shot single-object presigned R2 download grant passed into
+/// `MetalDriver::claim_with_details` for cross-node portable disk snapshot
+/// hydration (#8109). Secrets and presigned URLs are redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MetalSnapshotR2Download {
+    pub presigned_get_url: String,
+    pub dek_hex: zeroize::Zeroizing<String>,
+    pub expected_sha256_hex: Option<String>,
+}
+
+impl std::fmt::Debug for MetalSnapshotR2Download {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalSnapshotR2Download")
+            .field("presigned_get_url", &"[REDACTED]")
+            .field("dek_hex", &"[REDACTED]")
+            .field("expected_sha256_hex", &self.expected_sha256_hex)
+            .finish()
+    }
 }
 
 /// Build `sandbox-` + environment ID, truncated to the 63-character

@@ -8,6 +8,7 @@ pub mod ch_api;
 pub mod confidential;
 pub mod credentials;
 pub mod disk_io;
+pub mod disk_snapshot_r2;
 pub mod dm_thin;
 pub mod error;
 #[cfg(target_os = "linux")]

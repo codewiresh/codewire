@@ -57,7 +57,8 @@ pub use codewire_metal_worker::telemetry::{
     ThrottleVmResponse, UnquarantineVmRequest, VmTelemetrySnapshot,
 };
 pub use codewire_metal_worker::types::{
-    NodeCapacity as MetalNodeCapacity, VmPhase as MetalVmPhase, VmRecord as MetalVmRecord,
+    CaptureDiskR2MultipartGrant, NodeCapacity as MetalNodeCapacity, UploadCaptureDiskR2Request,
+    UploadCaptureDiskR2Response, VmPhase as MetalVmPhase, VmRecord as MetalVmRecord,
 };
 mod anti_abuse;
 mod attestation_cache;
@@ -766,6 +767,7 @@ impl RuntimeClaims for MetalDriver {
                 .source_capture_kind
                 .unwrap_or(CaptureKind::Snapshot);
             snapshots::PreparedMetalRestore {
+                capture_kind: kind,
                 capture_name: crate::sandbox::snapshots::kept_capture_name(kind, id),
                 restore_generation: intent.identity.vm_restore_generation,
             }
@@ -884,27 +886,43 @@ impl RuntimeClaims for MetalDriver {
                 })?;
             pinned_restore_endpoint = Some(idx);
         }
+        let mut portable_snapshot_restore: Option<(
+            snapshots::PreparedMetalRestore,
+            Option<usize>,
+        )> = None;
         let launch_mode = if confidential_spec.is_some() {
             LaunchMode::ColdBoot
         } else if let Some(restore) = prepared_restore {
-            let (idx, _) = self
-                .find_capture(&restore.capture_name)
-                .await?
-                .ok_or_else(|| {
+            let local_idx = self
+                .find_capture_best_effort(&restore.capture_name)
+                .await
+                .map(|(idx, _)| idx);
+            if restore.capture_kind == CaptureKind::Snapshot
+                && claim.metal_snapshot_r2_download.is_some()
+            {
+                let launch = LaunchMode::CaptureRestore {
+                    capture_name: restore.capture_name.clone(),
+                    restore_generation: restore.restore_generation,
+                };
+                portable_snapshot_restore = Some((restore, local_idx));
+                launch
+            } else {
+                let idx = local_idx.ok_or_else(|| {
                     anyhow!(
                         "kept metal capture {} not found on any worker",
                         restore.capture_name
                     )
                 })?;
-            if let Some(req_idx) = pinned_restore_endpoint
-                && req_idx != idx
-            {
-                bail!("volume home node conflicts with kept metal capture node");
-            }
-            pinned_restore_endpoint = Some(idx);
-            LaunchMode::CaptureRestore {
-                capture_name: restore.capture_name,
-                restore_generation: restore.restore_generation,
+                if let Some(req_idx) = pinned_restore_endpoint
+                    && req_idx != idx
+                {
+                    bail!("volume home node conflicts with kept metal capture node");
+                }
+                pinned_restore_endpoint = Some(idx);
+                LaunchMode::CaptureRestore {
+                    capture_name: restore.capture_name,
+                    restore_generation: restore.restore_generation,
+                }
             }
         } else if claim.nested_kvm || !claim.volumes.is_empty() {
             // Default golden snapshots are captured without `nested=on` or
@@ -1003,12 +1021,28 @@ impl RuntimeClaims for MetalDriver {
             volumes: claim.volumes.clone(),
         };
 
-        let attempt = match pinned_restore_endpoint {
-            Some(idx) => {
-                self.create_vm_on_endpoint_with_sync(idx, &req, claim.sync_live_restore)
-                    .await?
+        let attempt = if let Some((restore, local_idx)) = portable_snapshot_restore {
+            let r2_download = claim
+                .metal_snapshot_r2_download
+                .as_ref()
+                .expect("checked is_some above");
+            self.create_vm_from_portable_snapshot(
+                &req,
+                &restore,
+                r2_download,
+                local_idx,
+                pinned_restore_endpoint,
+                claim.sync_live_restore,
+            )
+            .await?
+        } else {
+            match pinned_restore_endpoint {
+                Some(idx) => {
+                    self.create_vm_on_endpoint_with_sync(idx, &req, claim.sync_live_restore)
+                        .await?
+                }
+                None => self.create_vm_with_failover(&req).await?,
             }
-            None => self.create_vm_with_failover(&req).await?,
         };
         let (idx, record, inline_binding_skipped_for_capability) = match attempt {
             scheduler::CreateVmAttemptOutcome::Created {
@@ -2377,6 +2411,49 @@ impl RuntimeSnapshots for MetalDriver {
         _timeout: Duration,
     ) -> anyhow::Result<()> {
         self.metal_delete_capture(kind, capture_id, kept).await
+    }
+
+    async fn capture_storage_node(
+        &self,
+        _placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.metal_capture_storage_node(kind, capture_id).await
+    }
+
+    async fn upload_capture_disk_to_r2(
+        &self,
+        _placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        self.metal_upload_capture_disk_to_r2(kind, capture_id, req)
+            .await
+    }
+
+    async fn can_serve_local_capture_restore(
+        &self,
+        _placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        org_id: &str,
+        cpu_millicores: i64,
+        memory_mib: i64,
+        disk_gib: i64,
+        nested_kvm: bool,
+    ) -> anyhow::Result<bool> {
+        self.metal_can_serve_local_capture_restore(
+            kind,
+            capture_id,
+            org_id,
+            cpu_millicores,
+            memory_mib,
+            disk_gib,
+            nested_kvm,
+        )
+        .await
     }
 }
 

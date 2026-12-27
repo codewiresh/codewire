@@ -163,6 +163,35 @@ impl MetalScheduler {
         ranked
     }
 
+    /// Return `true` when worker `idx` is currently healthy, uncordoned, and
+    /// has capacity for `resources` (without falling back to rotated order).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn is_node_eligible(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+        idx: usize,
+        org_id: &str,
+        resources: VmResources,
+        image_ref: Option<&str>,
+        nested_kvm: bool,
+        require_sev_snp: bool,
+    ) -> bool {
+        if idx >= config.endpoints.len() {
+            return false;
+        }
+        self.refresh_if_stale(client, config, false).await;
+        self.score_eligible(org_id, resources, image_ref, nested_kvm, require_sev_snp, 0)
+            .contains(&idx)
+    }
+
+    /// Force the next scheduling/eligibility check to refresh `/v1/capacity`
+    /// (e.g. immediately after `cordon_node` or `uncordon_node`).
+    pub(super) fn invalidate_capacity_cache(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last_refresh = None;
+    }
+
     /// Return the count of healthy worker nodes currently advertising
     /// `sev_snp_capable == true` (#8399).
     pub(super) async fn sev_snp_host_count(

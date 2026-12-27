@@ -71,6 +71,7 @@ pub const RAM_BLOB_BAO_AUTH_MOUNT_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_AUTH_MOUNT"
 pub const RAM_BLOB_BAO_ROLE_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_ROLE";
 pub const RAM_BLOB_BAO_AUDIENCE_ENV: &str = "CODEWIRE_RAM_BLOB_BAO_AUDIENCE";
 const AAD_DOMAIN_PREFIX: &[u8] = b"cwram-v1\0";
+const DISK_SNAPSHOT_AAD_DOMAIN_PREFIX: &[u8] = b"cwdisksnap-v1\0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
@@ -298,6 +299,24 @@ impl RamBlobPresigner {
         self.presign_at("GET", key, ttl, SystemTime::now())
     }
 
+    pub fn presign_put_key(
+        &self,
+        object_key: &str,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        let base_url = self.object_url(object_key);
+        self.presign_url_at("PUT", &base_url, object_key, ttl, SystemTime::now())
+    }
+
+    pub fn presign_get_key(
+        &self,
+        object_key: &str,
+        ttl: Duration,
+    ) -> Result<PresignedRamBlobUrl, RamBlobStoreError> {
+        let base_url = self.object_url(object_key);
+        self.presign_url_at("GET", &base_url, object_key, ttl, SystemTime::now())
+    }
+
     pub fn presign_at(
         &self,
         method: &str,
@@ -422,6 +441,89 @@ impl RamBlobPresigner {
             .url;
         let abort_url = self
             .presign_abort_multipart_upload(key, &upload_id, ttl)?
+            .url;
+        Ok(RamBlobMultipartUploadGrant {
+            upload_id,
+            part_size_bytes,
+            part_urls,
+            complete_url,
+            abort_url: Some(abort_url),
+        })
+    }
+
+    /// Creates a multipart upload for an arbitrary validated `object_key` and
+    /// presigns `part_count` part PUT URLs plus the Complete and Abort URLs.
+    pub async fn prepare_multipart_upload_key(
+        &self,
+        object_key: &str,
+        part_count: u32,
+        part_size_bytes: u64,
+        ttl: Duration,
+    ) -> Result<RamBlobMultipartUploadGrant, RamBlobStoreError> {
+        if part_count == 0 || part_count > MAX_MULTIPART_PARTS || part_size_bytes == 0 {
+            return Err(RamBlobStoreError::InvalidConfig(
+                "invalid multipart upload parameters",
+            ));
+        }
+        let url = format!("{}?uploads=", self.object_url(object_key));
+        let headers = self.sign_empty_request_headers("POST", &url)?;
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RamBlobStoreError::StorageBackend(format!(
+                "R2 CreateMultipartUpload failed with HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| RamBlobStoreError::StorageBackend(e.to_string()))?;
+        let upload_id = parse_xml_upload_id(&body).ok_or_else(|| {
+            RamBlobStoreError::StorageBackend(
+                "R2 CreateMultipartUpload response missing <UploadId>".to_owned(),
+            )
+        })?;
+        let mut part_urls = Vec::with_capacity(part_count as usize);
+        for part_number in 1..=part_count {
+            let mut part_url = Url::parse(&self.object_url(object_key))
+                .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+            part_url
+                .query_pairs_mut()
+                .append_pair("partNumber", &part_number.to_string())
+                .append_pair("uploadId", &upload_id);
+            part_urls.push(
+                self.presign_url_at("PUT", part_url.as_str(), object_key, ttl, SystemTime::now())?
+                    .url,
+            );
+        }
+        let mut complete_u = Url::parse(&self.object_url(object_key))
+            .map_err(|e| RamBlobStoreError::Signing(e.to_string()))?;
+        complete_u
+            .query_pairs_mut()
+            .append_pair("uploadId", &upload_id);
+        let complete_url = self
+            .presign_url_at(
+                "POST",
+                complete_u.as_str(),
+                object_key,
+                ttl,
+                SystemTime::now(),
+            )?
+            .url;
+        let abort_url = self
+            .presign_url_at(
+                "DELETE",
+                complete_u.as_str(),
+                object_key,
+                ttl,
+                SystemTime::now(),
+            )?
             .url;
         Ok(RamBlobMultipartUploadGrant {
             upload_id,
@@ -1397,4 +1499,214 @@ impl RamBlobRuntimeStore {
     ) -> Result<OrphanSweepSummary, RamBlobStoreError> {
         sweep_orphan_ram_blobs(pool, &self.presigner, limit).await
     }
+
+    /// Generates a fresh per-snapshot 256-bit DEK, wraps it via OpenBao Transit
+    /// bound to `(org_id, snapshot_id, capture_name)`, and mints a single-object
+    /// presigned `PUT` URL (plus optional S3 Multipart Upload grant for disks
+    /// exceeding [`SINGLE_PART_PUT_THRESHOLD_BYTES`]) for a Metal V2 portable
+    /// disk snapshot (#8109).
+    pub async fn prepare_disk_snapshot_upload(
+        &self,
+        key: &DiskSnapshotObjectKey,
+        ttl: Duration,
+        estimated_plaintext_bytes: Option<u64>,
+    ) -> Result<DiskSnapshotUploadGrant, RamBlobStoreError> {
+        let mut dek = Zeroizing::new([0u8; 32]);
+        getrandom::fill(dek.as_mut())
+            .map_err(|err| RamBlobStoreError::Transit(format!("CSPRNG failed: {err}")))?;
+        let wrapped_dek = self
+            .key_wrapper
+            .wrap_dek(&dek, &key.transit_context())
+            .await?;
+        let presigned_put_url = self.presigner.presign_put_key(key.as_str(), ttl)?;
+        let multipart = match estimated_plaintext_bytes {
+            Some(bytes) if bytes > SINGLE_PART_PUT_THRESHOLD_BYTES => {
+                let needed = bytes
+                    .div_ceil(DEFAULT_MULTIPART_PART_BYTES)
+                    .saturating_add(2);
+                let part_count = u32::try_from(needed).map_err(|_| {
+                    RamBlobStoreError::InvalidConfig("multipart part count overflow")
+                })?;
+                Some(
+                    self.presigner
+                        .prepare_multipart_upload_key(
+                            key.as_str(),
+                            part_count,
+                            DEFAULT_MULTIPART_PART_BYTES,
+                            ttl,
+                        )
+                        .await?,
+                )
+            }
+            _ => None,
+        };
+        let expires_at = time::OffsetDateTime::now_utc()
+            + time::Duration::try_from(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        Ok(DiskSnapshotUploadGrant {
+            object_key: key.as_str().to_owned(),
+            presigned_put_url: presigned_put_url.url,
+            dek_hex: encode_dek_hex(&dek),
+            wrapped_dek,
+            expires_at,
+            multipart,
+        })
+    }
+
+    /// Unwraps the stored Transit-wrapped DEK for `key` and mints a single-object
+    /// presigned `GET` URL for cross-node Metal V2 disk snapshot hydration (#8109).
+    pub async fn prepare_disk_snapshot_download(
+        &self,
+        key: &DiskSnapshotObjectKey,
+        wrapped_dek: &str,
+        ttl: Duration,
+    ) -> Result<DiskSnapshotDownloadGrant, RamBlobStoreError> {
+        let dek = self
+            .key_wrapper
+            .unwrap_dek(wrapped_dek, &key.transit_context())
+            .await?;
+        let presigned_get_url = self.presigner.presign_get_key(key.as_str(), ttl)?;
+        let expires_at = time::OffsetDateTime::now_utc()
+            + time::Duration::try_from(ttl).map_err(|_| RamBlobStoreError::InvalidTtl(ttl))?;
+        Ok(DiskSnapshotDownloadGrant {
+            object_key: key.as_str().to_owned(),
+            presigned_get_url: presigned_get_url.url,
+            dek_hex: encode_dek_hex(&dek),
+            expires_at,
+        })
+    }
+
+    /// Deletes a single R2 object key (used for Metal V2 disk snapshot cleanup
+    /// on snapshot delete or abandoned capture). Treats 404 as already gone.
+    pub async fn delete_object_key(&self, object_key: &str) -> Result<(), RamBlobStoreError> {
+        self.presigner.delete_object(object_key).await
+    }
+}
+
+/// Deterministic single-object R2 key for a Metal V2 portable disk snapshot
+/// scoped strictly to `(org_id, snapshot_id, capture_name)` (#8109).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSnapshotObjectKey {
+    pub org_id: String,
+    pub snapshot_id: String,
+    pub capture_name: String,
+    key: String,
+}
+
+impl DiskSnapshotObjectKey {
+    pub fn new(
+        org_id: impl Into<String>,
+        snapshot_id: impl Into<String>,
+        capture_name: impl Into<String>,
+    ) -> Result<Self, RamBlobStoreError> {
+        let org_id = org_id.into();
+        let snapshot_id = snapshot_id.into();
+        let capture_name = capture_name.into();
+        validate_key_segment(&org_id, "invalid org_id")?;
+        validate_key_segment(&snapshot_id, "invalid snapshot_id")?;
+        validate_key_segment(&capture_name, "invalid capture_name")?;
+        let key =
+            format!("metal-v2-disk-snapshots/orgs/{org_id}/snapshots/{snapshot_id}/disk.cwds");
+        Ok(Self {
+            org_id,
+            snapshot_id,
+            capture_name,
+            key,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.key
+    }
+
+    /// Canonical binary Transit context binding the wrapped DEK to
+    /// `(org_id, snapshot_id, capture_name)`.
+    pub fn transit_context(&self) -> Vec<u8> {
+        let org_bytes = self.org_id.as_bytes();
+        let snap_bytes = self.snapshot_id.as_bytes();
+        let cap_bytes = self.capture_name.as_bytes();
+        let mut out = Vec::with_capacity(
+            DISK_SNAPSHOT_AAD_DOMAIN_PREFIX.len()
+                + 4
+                + org_bytes.len()
+                + 4
+                + snap_bytes.len()
+                + 4
+                + cap_bytes.len(),
+        );
+        out.extend_from_slice(DISK_SNAPSHOT_AAD_DOMAIN_PREFIX);
+        out.extend_from_slice(
+            &u32::try_from(org_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(org_bytes);
+        out.extend_from_slice(
+            &u32::try_from(snap_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(snap_bytes);
+        out.extend_from_slice(
+            &u32::try_from(cap_bytes.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(cap_bytes);
+        out
+    }
+}
+
+/// One-shot single-object presigned upload grant issued by orchestration for a
+/// Metal V2 portable disk snapshot (#8109).
+#[derive(Clone)]
+pub struct DiskSnapshotUploadGrant {
+    pub object_key: String,
+    pub presigned_put_url: Url,
+    pub dek_hex: Zeroizing<String>,
+    pub wrapped_dek: String,
+    pub expires_at: time::OffsetDateTime,
+    pub multipart: Option<RamBlobMultipartUploadGrant>,
+}
+
+impl fmt::Debug for DiskSnapshotUploadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiskSnapshotUploadGrant")
+            .field("object_key", &self.object_key)
+            .field("presigned_put_url", &"<redacted>")
+            .field("dek_hex", &"<redacted>")
+            .field("wrapped_dek", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("multipart", &self.multipart)
+            .finish()
+    }
+}
+
+/// One-shot single-object presigned download grant issued by orchestration for
+/// cross-node Metal V2 disk snapshot hydration (#8109).
+#[derive(Clone)]
+pub struct DiskSnapshotDownloadGrant {
+    pub object_key: String,
+    pub presigned_get_url: Url,
+    pub dek_hex: Zeroizing<String>,
+    pub expires_at: time::OffsetDateTime,
+}
+
+impl fmt::Debug for DiskSnapshotDownloadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiskSnapshotDownloadGrant")
+            .field("object_key", &self.object_key)
+            .field("presigned_get_url", &"<redacted>")
+            .field("dek_hex", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+fn encode_dek_hex(dek: &[u8; 32]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for byte in dek {
+        use std::fmt::Write as _;
+        let _ = write!(&mut *out, "{byte:02x}");
+    }
+    out
 }

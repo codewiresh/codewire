@@ -178,7 +178,8 @@ impl MetalDriver {
             .find(|ep| ep.node_name == node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/cordon", ep.base_url.trim_end_matches('/'));
-        self.client
+        let resp: NodeCordonResponse = self
+            .client
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -188,7 +189,9 @@ impl MetalDriver {
             .with_context(|| format!("POST {url} status"))?
             .json()
             .await
-            .with_context(|| format!("decode {url}"))
+            .with_context(|| format!("decode {url}"))?;
+        self.scheduler.invalidate_capacity_cache();
+        Ok(resp)
     }
 
     /// Uncordon `node_name` (`POST /v1/node/uncordon`) after maintenance/reboot.
@@ -200,7 +203,8 @@ impl MetalDriver {
             .find(|ep| ep.node_name == node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/uncordon", ep.base_url.trim_end_matches('/'));
-        self.client
+        let resp: NodeCordonResponse = self
+            .client
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -210,7 +214,9 @@ impl MetalDriver {
             .with_context(|| format!("POST {url} status"))?
             .json()
             .await
-            .with_context(|| format!("decode {url}"))
+            .with_context(|| format!("decode {url}"))?;
+        self.scheduler.invalidate_capacity_cache();
+        Ok(resp)
     }
 
     /// List all VMs currently tracked on `node_name` (`GET /v1/vms`).

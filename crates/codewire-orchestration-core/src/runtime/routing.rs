@@ -1491,6 +1491,54 @@ impl RuntimeSnapshots for RoutingRuntimeDriver {
             .delete_capture_for(placement, kind, capture_id, kept, timeout)
             .await
     }
+
+    async fn capture_storage_node(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.driver_for_placement(placement)
+            .capture_storage_node(placement, kind, capture_id)
+            .await
+    }
+
+    async fn upload_capture_disk_to_r2(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        self.driver_for_placement(placement)
+            .upload_capture_disk_to_r2(placement, kind, capture_id, req)
+            .await
+    }
+
+    async fn can_serve_local_capture_restore(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        org_id: &str,
+        cpu_millicores: i64,
+        memory_mib: i64,
+        disk_gib: i64,
+        nested_kvm: bool,
+    ) -> anyhow::Result<bool> {
+        self.driver_for_placement(placement)
+            .can_serve_local_capture_restore(
+                placement,
+                kind,
+                capture_id,
+                org_id,
+                cpu_millicores,
+                memory_mib,
+                disk_gib,
+                nested_kvm,
+            )
+            .await
+    }
 }
 
 #[async_trait]

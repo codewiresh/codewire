@@ -1588,6 +1588,13 @@ async fn run_environment_create(
                 // the environment's own.
                 let mut claim_opts = claim_opts;
                 populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
+                super::snapshots::prepare_metal_snapshot_r2_download_for_claim(
+                    ctx,
+                    &env,
+                    &mut claim_opts,
+                    super::snapshots::FRESH_SNAPSHOT_R2_WAIT_TIMEOUT,
+                )
+                .await?;
                 if let Err(e) = run_template_mutation(
                     authority,
                     &intent,

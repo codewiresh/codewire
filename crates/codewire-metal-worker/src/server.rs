@@ -161,6 +161,14 @@ fn build_control_plane_routes() -> Router<ServerState> {
             post(stop_capture_clearing),
         )
         .route("/v1/captures/{capture_name}/promote", post(promote_capture))
+        .route(
+            "/v1/captures/{capture_name}/upload-r2",
+            post(upload_capture_disk_r2),
+        )
+        .route(
+            "/v1/captures/{capture_name}/hydrate-r2",
+            post(hydrate_capture_disk_r2),
+        )
         .route("/v1/volumes", post(ensure_volume))
         .route(
             "/v1/volumes/{volume_id}",
@@ -734,6 +742,36 @@ async fn promote_capture(
 ) -> Result<Json<CaptureRecord>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.promote_capture(&capture_name)?))
+}
+
+async fn upload_capture_disk_r2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+    Json(req): Json<crate::types::UploadCaptureDiskR2Request>,
+) -> Result<Json<crate::types::UploadCaptureDiskR2Response>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state
+            .manager
+            .upload_capture_disk_to_r2(&capture_name, &req)
+            .await?,
+    ))
+}
+
+async fn hydrate_capture_disk_r2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(capture_name): Path<String>,
+    Json(req): Json<crate::types::HydrateCaptureDiskR2Request>,
+) -> Result<Json<CaptureRecord>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(
+        state
+            .manager
+            .hydrate_capture_disk_from_r2(&capture_name, &req)
+            .await?,
+    ))
 }
 
 async fn delete_capture(

@@ -1558,6 +1558,49 @@ pub trait RuntimeSnapshots: Send + Sync {
         self.delete_capture_for(placement, CaptureKind::Snapshot, snapshot_id, kept, timeout)
             .await
     }
+
+    /// Return the originating worker node name holding the kept capture, when
+    /// the driver tracks node-local captures (`metal-v2`, #8109).
+    async fn capture_storage_node(
+        &self,
+        _placement: &Placement,
+        _kind: CaptureKind,
+        _capture_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Ask the originating `metal-v2` worker to seal and upload a kept
+    /// capture's sparse disk (`state.raw`) to R2 using an orchestration-minted
+    /// presigned URL and ephemeral DEK (#8109).
+    async fn upload_capture_disk_to_r2(
+        &self,
+        _placement: &Placement,
+        _kind: CaptureKind,
+        _capture_id: &str,
+        _req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        Ok(None)
+    }
+
+    /// Return `true` when a healthy, uncordoned worker node with sufficient
+    /// capacity currently holds the local kept capture for an immediate local
+    /// CoW restore (used to avoid waiting on an in-flight R2 upload when the
+    /// originating node can serve a fresh snapshot immediately, #8109).
+    #[allow(clippy::too_many_arguments)]
+    async fn can_serve_local_capture_restore(
+        &self,
+        _placement: &Placement,
+        _kind: CaptureKind,
+        _capture_id: &str,
+        _org_id: &str,
+        _cpu_millicores: i64,
+        _memory_mib: i64,
+        _disk_gib: i64,
+        _nested_kvm: bool,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// What a member shows of where and how it runs, for the trust report. Each

@@ -162,6 +162,13 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         authority.operation_generation(),
     );
     populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
+    super::super::snapshots::prepare_metal_snapshot_r2_download_for_claim(
+        ctx,
+        &row,
+        &mut claim_opts,
+        super::super::snapshots::FRESH_SNAPSHOT_R2_WAIT_TIMEOUT,
+    )
+    .await?;
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
     let profile = start_profile(&ctx.sandbox_cfg, &row);

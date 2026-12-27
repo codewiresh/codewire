@@ -817,6 +817,127 @@ impl MetalVmManager {
         Ok(meta)
     }
 
+    /// Seal and upload a kept capture's sparse `state.raw` disk to Cloudflare R2
+    /// using an orchestration-minted single-object presigned URL and ephemeral DEK.
+    pub async fn upload_capture_disk_to_r2(
+        &self,
+        capture_name: &str,
+        req: &crate::types::UploadCaptureDiskR2Request,
+    ) -> Result<crate::types::UploadCaptureDiskR2Response, WorkerError> {
+        let _meta = self.validate_capture_for_restore(&req.organization_id, capture_name)?;
+        let capture_dir = self.config.snapshot_root.join(capture_name);
+        let src_disk = find_capture_state_disk(&capture_dir).ok_or_else(|| {
+            WorkerError::NotFound(format!(
+                "capture {capture_name} has no state.raw disk file to upload"
+            ))
+        })?;
+        crate::disk_snapshot_r2::upload_capture_disk_to_r2(
+            &src_disk,
+            &self.config.snapshot_root,
+            &self.config.node_name,
+            capture_name,
+            req,
+        )
+        .await
+    }
+
+    /// Download, decrypt, verify, and hydrate a portable R2 disk snapshot into
+    /// local XFS storage under `snapshot_root/{capture_name}` as a read-only
+    /// `Kept` capture. Idempotent when the kept capture already exists locally
+    /// for the same organization.
+    pub async fn hydrate_capture_disk_from_r2(
+        &self,
+        capture_name: &str,
+        req: &crate::types::HydrateCaptureDiskR2Request,
+    ) -> Result<CaptureRecord, WorkerError> {
+        validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
+        let target_dir = self.config.snapshot_root.join(capture_name);
+        if target_dir.join(CAPTURE_META_FILENAME).is_file() {
+            let mut existing = read_capture_meta(&target_dir)?;
+            if existing.organization_id != req.organization_id {
+                return Err(WorkerError::EpochFencingViolation(format!(
+                    "cross-tenant capture hydration denied for {capture_name}"
+                )));
+            }
+            if existing.stage != CaptureStageKind::Kept {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "existing local capture {capture_name} is not kept (stage={:?})",
+                    existing.stage
+                )));
+            }
+            existing.already_exists = true;
+            return Ok(existing);
+        }
+
+        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+        let staging_dir = self.config.snapshot_root.join(format!(
+            ".staging-hydrate-{capture_name}-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+
+        let dst_rel = capture_state_disk_rel_path();
+        if let Some(parent_rel) = dst_rel.parent()
+            && let Err(err) = create_private_dir_chain(&staging_dir, parent_rel)
+        {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(WorkerError::Io(err));
+        }
+        let dst_disk_path = staging_dir.join(&dst_rel);
+
+        let stats = match crate::disk_snapshot_r2::download_and_hydrate_capture_disk_from_r2(
+            &dst_disk_path,
+            &staging_dir,
+            capture_name,
+            req,
+        )
+        .await
+        {
+            Ok(stats) => stats,
+            Err(err) => {
+                let _ = remove_capture_dir_if_exists(&staging_dir);
+                return Err(err);
+            }
+        };
+
+        let record = CaptureRecord {
+            capture_name: capture_name.to_owned(),
+            source_vm_id: format!("r2-hydrated-{capture_name}"),
+            organization_id: req.organization_id.clone(),
+            node_name: self.config.node_name.clone(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVm,
+            size_bytes: stats.logical_size_bytes,
+            clearing_state: CaptureClearingState::Succeeded { report: None },
+            already_exists: false,
+            dm_thin_snapshot: false,
+        };
+        if let Err(err) = write_capture_meta(&staging_dir, &record) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = seal_capture_dir_readonly(&staging_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+            let _ = remove_capture_dir_if_exists(&staging_dir);
+            if target_dir.join(CAPTURE_META_FILENAME).is_file() {
+                let mut existing = read_capture_meta(&target_dir)?;
+                if existing.organization_id != req.organization_id {
+                    return Err(WorkerError::EpochFencingViolation(format!(
+                        "cross-tenant capture hydration denied for {capture_name}"
+                    )));
+                }
+                existing.already_exists = true;
+                return Ok(existing);
+            }
+            return Err(WorkerError::Io(err));
+        }
+
+        Ok(record)
+    }
+
     /// Stage a kept capture's disk (and optional live-checkpoint files) into a
     /// new VM's volume root with strict tenant isolation and per-VM UID ownership.
     pub(crate) fn stage_capture_into_vm(

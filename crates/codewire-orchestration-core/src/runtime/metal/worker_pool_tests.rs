@@ -69,6 +69,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         inline_binding: None,
         volumes: Vec::new(),
         required_node: None,
+        metal_snapshot_r2_download: None,
     }
 }
 

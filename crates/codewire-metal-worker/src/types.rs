@@ -597,6 +597,89 @@ pub struct CaptureRecord {
     pub dm_thin_snapshot: bool,
 }
 
+/// Optional S3 Multipart Upload presigned grant for large compressed disk
+/// snapshots exceeding 4 GiB (`POST /v1/captures/{capture_name}/upload-r2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureDiskR2MultipartGrant {
+    pub upload_id: String,
+    pub part_size_bytes: u64,
+    pub part_urls: Vec<String>,
+    pub complete_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_url: Option<String>,
+}
+
+impl std::fmt::Debug for CaptureDiskR2MultipartGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaptureDiskR2MultipartGrant")
+            .field("upload_id", &self.upload_id)
+            .field("part_size_bytes", &self.part_size_bytes)
+            .field("part_count", &self.part_urls.len())
+            .field("complete_url", &"[REDACTED]")
+            .field("abort_url", &self.abort_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Request sent by `MetalDriver` to seal and upload a kept capture's sparse
+/// disk (`state.raw`) to Cloudflare R2 (`POST /v1/captures/{capture_name}/upload-r2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCaptureDiskR2Request {
+    pub organization_id: String,
+    pub presigned_put_url: String,
+    /// 64-character hex-encoded 256-bit AES-GCM DEK (redacted in `Debug`, zeroized on drop).
+    pub dek_hex: zeroize::Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<CaptureDiskR2MultipartGrant>,
+}
+
+impl std::fmt::Debug for UploadCaptureDiskR2Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadCaptureDiskR2Request")
+            .field("organization_id", &self.organization_id)
+            .field("presigned_put_url", &"[REDACTED]")
+            .field("dek_hex", &"[REDACTED]")
+            .field("multipart", &self.multipart)
+            .finish()
+    }
+}
+
+/// Receipt returned by `POST /v1/captures/{capture_name}/upload-r2`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCaptureDiskR2Response {
+    pub capture_name: String,
+    pub organization_id: String,
+    pub node_name: String,
+    pub logical_size_bytes: u64,
+    pub ciphertext_bytes: u64,
+    pub sha256_hex: String,
+    pub chunk_count: u32,
+}
+
+/// Request sent by `MetalDriver` to download, authenticate, decrypt, and
+/// hydrate a portable R2 disk snapshot into local XFS storage
+/// (`POST /v1/captures/{capture_name}/hydrate-r2`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateCaptureDiskR2Request {
+    pub organization_id: String,
+    pub presigned_get_url: String,
+    /// 64-character hex-encoded 256-bit AES-GCM DEK (redacted in `Debug`, zeroized on drop).
+    pub dek_hex: zeroize::Zeroizing<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256_hex: Option<String>,
+}
+
+impl std::fmt::Debug for HydrateCaptureDiskR2Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HydrateCaptureDiskR2Request")
+            .field("organization_id", &self.organization_id)
+            .field("presigned_get_url", &"[REDACTED]")
+            .field("dek_hex", &"[REDACTED]")
+            .field("expected_sha256_hex", &self.expected_sha256_hex)
+            .finish()
+    }
+}
+
 /// Request sent to `POST /v1/vms/{vm_id}/desired-size` to record desired
 /// resources for the next start or replacement (#8550).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
