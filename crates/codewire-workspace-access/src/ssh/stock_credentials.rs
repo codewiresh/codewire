@@ -87,22 +87,26 @@ impl OwnedChild {
         Self { child, group }
     }
 
+    fn poll_exited(&self) -> bool {
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: valid writable siginfo; this unreaped direct child is
+        // owned here. WNOWAIT retains its PID/group against numeric reuse.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.group.unwrap() as libc::id_t,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(result, 0, "observe exact stock child exit");
+        // SAFETY: successful waitid initialized status (zero PID if live).
+        unsafe { status.assume_init().si_pid() != 0 }
+    }
+
     async fn exited(&self) {
         loop {
-            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: valid writable siginfo; this unreaped direct child is
-            // owned here. WNOWAIT retains its PID/group against numeric reuse.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.group.unwrap() as libc::id_t,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            assert_eq!(result, 0, "observe exact stock child exit");
-            // SAFETY: successful waitid initialized status (zero PID if live).
-            if unsafe { status.assume_init().si_pid() } != 0 {
+            if self.poll_exited() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

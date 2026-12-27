@@ -63,7 +63,7 @@ zeroize = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = { workspace = true }
 futures-lite = { workspace = true }
-secret-service = { workspace = true, features = ["rt-async-io-crypto-rust"] }
+secret-service = { workspace = true, features = ["rt-default", "crypto-rust"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

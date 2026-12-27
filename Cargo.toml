@@ -191,7 +191,7 @@ netlink-sys = { version = "=0.9.0", default-features = false }
 rusqlite = { version = "=0.42.0", features = ["bundled"] }
 
 # OAuth & Keychain
-secret-service = "5.2"
+secret-service = "6.0"
 keyring = "3"
 tiny_http = "0.12"
 open = "5"

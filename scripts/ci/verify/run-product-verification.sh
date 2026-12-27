@@ -833,6 +833,8 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py kube-tls-backend
   python3 scripts/checks/repo_checks.py curve25519-dalek-backend --self-test
   python3 scripts/checks/repo_checks.py curve25519-dalek-backend
+  python3 scripts/checks/repo_checks.py zbus-floor --self-test
+  python3 scripts/checks/repo_checks.py zbus-floor
   python3 scripts/checks/repo_checks.py rsa-floor --self-test
   python3 scripts/checks/repo_checks.py rsa-floor
   python3 scripts/checks/repo_checks.py cargo-lock-integrity --self-test

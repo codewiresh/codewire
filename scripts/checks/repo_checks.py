@@ -44,6 +44,7 @@ from repo_policy.proto import check_proto_package_boundaries
 from repo_policy.workspace_identity import check_identity_free_workspace
 from repo_policy.kube_tls_backend import check_kube_tls_backend
 from repo_policy.curve25519_dalek_backend import check_curve25519_dalek_backend
+from repo_policy.zbus_floor import check_zbus_floor
 from repo_policy.rsa_floor import check_rsa_floor
 from repo_policy.cargo_lock_integrity import check_cargo_lock_integrity
 from repo_policy.chart_deletion_guard import check_chart_deletion_guard
@@ -168,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
     curve25519_parser = subparsers.add_parser("curve25519-dalek-backend")
     curve25519_parser.add_argument("--self-test", action="store_true")
     curve25519_parser.set_defaults(func=check_curve25519_dalek_backend)
+    zbus_floor_parser = subparsers.add_parser("zbus-floor")
+    zbus_floor_parser.add_argument("--self-test", action="store_true")
+    zbus_floor_parser.set_defaults(func=check_zbus_floor)
     rsa_floor_parser = subparsers.add_parser("rsa-floor")
     rsa_floor_parser.add_argument("--self-test", action="store_true")
     rsa_floor_parser.set_defaults(func=check_rsa_floor)

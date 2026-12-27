@@ -728,7 +728,6 @@ fn map_linux_secret_service_error(error: secret_service::Error) -> ProtectedStor
         | secret_service::Error::PromptDisconnected
         | secret_service::Error::Zbus(_)
         | secret_service::Error::ZbusFdo(_)
-        | secret_service::Error::Zvariant(_)
         | secret_service::Error::NoResult
         | secret_service::Error::Unavailable => ProtectedStoreError::Unavailable,
         _ => ProtectedStoreError::Unavailable,

@@ -88,23 +88,27 @@ impl OwnedChild {
         })
     }
 
+    fn poll_exited(&self) -> Result<bool, Error> {
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: writable status and an unreaped direct child owned here.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.group.ok_or(Error::Protocol)? as u32,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err(Error::Protocol);
+        }
+        // SAFETY: successful waitid initializes status; a live child has PID 0.
+        Ok(unsafe { status.assume_init().si_pid() } != 0)
+    }
+
     async fn exited(&self) -> Result<(), Error> {
         loop {
-            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: writable status and an unreaped direct child owned here.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.group.ok_or(Error::Protocol)? as u32,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                return Err(Error::Protocol);
-            }
-            // SAFETY: successful waitid initializes status; a live child has PID 0.
-            if unsafe { status.assume_init().si_pid() } != 0 {
+            if self.poll_exited()? {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -214,23 +214,27 @@ impl OwnedChild {
         })
     }
 
+    fn poll_exited(&self) -> Result<bool> {
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: status is writable, and this unreaped direct child is owned.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.group.ok_or("Git group already reaped")? as u32,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            return Err("cannot observe fixed Git process");
+        }
+        // SAFETY: successful waitid initialized status, with zero PID if live.
+        Ok(unsafe { status.assume_init().si_pid() } != 0)
+    }
+
     async fn exited(&self) -> Result<()> {
         loop {
-            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: status is writable, and this unreaped direct child is owned.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.group.ok_or("Git group already reaped")? as u32,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                return Err("cannot observe fixed Git process");
-            }
-            // SAFETY: successful waitid initialized status, with zero PID if live.
-            if unsafe { status.assume_init().si_pid() } != 0 {
+            if self.poll_exited()? {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
