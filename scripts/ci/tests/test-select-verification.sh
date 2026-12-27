@@ -2082,9 +2082,8 @@ run_paths_case cli_deploy_assets pull_request refs/pull/1515/head false \
   apps/cli/k8s/demo-site/deployment.yaml
 run_paths_case runtime_dev_tooling pull_request refs/pull/1516/head false \
   'policy dev_smoke_script_tests security security_js' \
-  scripts/runtime/dev/measure-dev-commodity-overhead.sh \
-  scripts/runtime/dev/smoke-dev.sh \
-  scripts/runtime/kata/kata-genpolicy.sh
+  scripts/runtime/dev/measure-credential-proxy-latency.sh \
+  scripts/runtime/dev/smoke-dev.sh
 run_paths_case runtime_docker_store_journey pull_request refs/pull/3960/head false \
   'policy dev_smoke_script_tests security security_js' \
   scripts/runtime/dev/docker-store-journey.sh \
@@ -2601,7 +2600,7 @@ run_paths_case ws17_wi_c3 pull_request refs/pull/173/head false \
   libs/sdk-ts/src/local.ts \
   scripts/ci/tests/test-retired-local-sdk-contract.sh \
   scripts/ci/verify/smoke-prod.sh \
-  scripts/runtime/dev/measure-dev-commodity-overhead.sh \
+  scripts/runtime/dev/measure-credential-proxy-latency.sh \
   scripts/runtime/dev/smoke-dev.sh
 run_paths_case tag push refs/tags/v1.2.3 false \
   'deploy go_consumer_interop go_support release confidential_script_tests' docs/tag-path-is-ignored.md

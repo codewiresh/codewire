@@ -226,11 +226,9 @@ measurements for:
 - `docker compose up`
 - build and unpack peak
 
-Use `scripts/runtime/dev/measure-dev-commodity-overhead.sh` against a kept
-real-node commodity environment. The script captures Kubernetes
-requests/limits, live `kubectl top` observations when metrics are available,
-guest Docker/dind idle details, and an optional Docker/Postgres load phase.
-Record the generated `summary.md` evidence before changing runtime defaults.
+The legacy `commodity` runtime profile and its Kata overhead measurement
+script have been retired; Dev and Production sandboxes run on the `standard`,
+`confidential`, `gvisor`, or `metal-v2` profiles.
 
 ## Workspace Storage
 
