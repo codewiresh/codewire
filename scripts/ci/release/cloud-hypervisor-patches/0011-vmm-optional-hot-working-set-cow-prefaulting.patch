@@ -1,0 +1,151 @@
+# Vendored Cloud Hypervisor v55.0 patch: optional hot working-set MADV_WILLNEED
+# prefaulting on MAP_PRIVATE CopyOnWrite restore (For #8842, #8109).
+#
+# Reads an optional bounded hot-ranges.bin (magic CWHOT001) alongside
+# memory-ranges and issues best-effort MADV_WILLNEED hints before vCPUs resume.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 72103e6..fab5ea5 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -1156,6 +1156,7 @@ fn mmap_cow_saved_regions(
+                 "Restore (mode=copyonwrite): guest RAM unsuitable for MAP_PRIVATE CoW restore",
+             )));
+         }
++        let hot_ranges_path = file_path.with_file_name("hot-ranges.bin");
+         let memory_file = OpenOptions::new()
+             .read(true)
+             .open(file_path)
+@@ -1170,6 +1171,7 @@ fn mmap_cow_saved_regions(
+             )));
+         }
+         do_mmap_cow_saved_regions(&guest_memory, &memory_file, saved_regions, self.thp)?;
++        apply_hot_working_set_prefault(&guest_memory, &hot_ranges_path);
+         // Landlock applies after the restore, so the pagemap is opened here.
+         self.cow_source = match PageMap::open() {
+             Ok(pagemap) => Some(CowSource {
+@@ -4290,6 +4292,90 @@ fn do_mmap_cow_saved_regions(
+     Ok(())
+ }
+ 
++const HOT_RANGES_MAGIC: &[u8; 8] = b"CWHOT001";
++const HOT_RANGES_MAX_BYTES: usize = 64 * 1024;
++
++fn parse_hot_prefault_ranges(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
++    if bytes.len() < HOT_RANGES_MAGIC.len()
++        || bytes.len() > HOT_RANGES_MAX_BYTES
++        || &bytes[..HOT_RANGES_MAGIC.len()] != HOT_RANGES_MAGIC
++    {
++        return None;
++    }
++    let body = &bytes[HOT_RANGES_MAGIC.len()..];
++    let (chunks, remainder) = body.as_chunks::<16>();
++    if !remainder.is_empty() {
++        return None;
++    }
++    let mut ranges = Vec::with_capacity(chunks.len());
++    for chunk in chunks {
++        let gpa = u64::from_le_bytes(chunk[0..8].try_into().ok()?);
++        let len = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
++        if len > 0 {
++            ranges.push((gpa, len));
++        }
++    }
++    Some(ranges)
++}
++
++// Best-effort MADV_WILLNEED hint for hot working-set ranges recorded alongside
++// a CoW snapshot (`hot-ranges.bin`), warming page-cache / NPT entries before
++// vCPUs resume without ever failing restore.
++fn apply_hot_working_set_prefault(guest_memory: &GuestMemory, hot_ranges_path: &Path) {
++    use io::Read as _;
++    let file = match File::open(hot_ranges_path) {
++        Ok(f) => f,
++        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
++        Err(err) => {
++            warn!("Restore (mode=copyonwrite): failed opening hot-ranges.bin: {err}");
++            return;
++        }
++    };
++    let mut bytes = Vec::new();
++    if let Err(err) = file
++        .take((HOT_RANGES_MAX_BYTES + 1) as u64)
++        .read_to_end(&mut bytes)
++    {
++        warn!("Restore (mode=copyonwrite): failed reading hot-ranges.bin: {err}");
++        return;
++    }
++    let Some(ranges) = parse_hot_prefault_ranges(&bytes) else {
++        warn!("Restore (mode=copyonwrite): ignoring malformed hot-ranges.bin");
++        return;
++    };
++    let page_size = get_page_size();
++    for (gpa, len) in ranges {
++        if gpa % page_size != 0 || len % page_size != 0 {
++            continue;
++        }
++        let Some(region) = guest_memory.find_region(GuestAddress(gpa)) else {
++            continue;
++        };
++        let region_end = region
++            .start_addr()
++            .raw_value()
++            .saturating_add(region.len());
++        let Some(end) = gpa.checked_add(len) else {
++            continue;
++        };
++        if end > region_end {
++            continue;
++        }
++        let Ok(host_addr) = guest_memory.get_host_address(GuestAddress(gpa)) else {
++            continue;
++        };
++        // SAFETY: `host_addr..host_addr+len` is page-aligned and wholly within
++        // an active guest RAM region just mapped by `do_mmap_cow_saved_regions`.
++        let adv = unsafe { libc::madvise(host_addr.cast(), len as usize, libc::MADV_WILLNEED) };
++        if adv != 0 {
++            warn!(
++                "Restore (mode=copyonwrite): MADV_WILLNEED failed for gpa={gpa:#x} len={len:#x}: {}",
++                io::Error::last_os_error()
++            );
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     #[test]
+@@ -4699,4 +4785,34 @@ fn merge_ranges_coalesces_unsorted_overlapping_and_adjacent() {
+             ]
+         );
+     }
++
++    #[test]
++    fn hot_working_set_prefault_parses_and_handles_missing_or_valid_files() {
++        use super::{
++            HOT_RANGES_MAGIC, apply_hot_working_set_prefault, parse_hot_prefault_ranges,
++        };
++        let mut raw = Vec::new();
++        raw.extend_from_slice(HOT_RANGES_MAGIC);
++        raw.extend_from_slice(&0x1000_u64.to_le_bytes());
++        raw.extend_from_slice(&0x2000_u64.to_le_bytes());
++        raw.extend_from_slice(&0x4000_u64.to_le_bytes());
++        raw.extend_from_slice(&0_u64.to_le_bytes());
++        assert_eq!(
++            parse_hot_prefault_ranges(&raw),
++            Some(vec![(0x1000, 0x2000)])
++        );
++        assert!(parse_hot_prefault_ranges(b"BADMAGIC").is_none());
++        assert!(parse_hot_prefault_ranges(&raw[..raw.len() - 1]).is_none());
++
++        let gm = super::GuestMemory::from_ranges(&[(
++            vm_memory::GuestAddress(0),
++            64 * 1024,
++        )])
++        .unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        let missing = dir.path().join("hot-ranges.bin");
++        apply_hot_working_set_prefault(&gm, &missing);
++        std::fs::write(&missing, &raw).unwrap();
++        apply_hot_working_set_prefault(&gm, &missing);
++    }
+ }

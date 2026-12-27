@@ -29,7 +29,7 @@ use super::{
 };
 use crate::image_disk::{CustomImageDiskRecord, admit_custom};
 use crate::runner::{CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm};
-use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES};
+use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES, CHECKPOINT_VMM_OPTIONAL_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
 #[path = "metal_guest/confidential.rs"]
@@ -1360,6 +1360,13 @@ pub async fn capture_metal_hosted_golden_snapshot(
         let dst = out_vmm.join(name);
         move_or_clone_file(&src, &dst, 0o400)?;
     }
+    for name in CHECKPOINT_VMM_OPTIONAL_FILES {
+        let src = src_vmm.join(name);
+        if src.exists() {
+            let dst = out_vmm.join(name);
+            move_or_clone_file(&src, &dst, 0o400)?;
+        }
+    }
     if spec.workspace_block_device.is_none() {
         move_or_clone_file(&src_state_disk, &out_disks.join("state.raw"), 0o400)?;
         let src_docker_disk = vm_dir.join("disks").join("docker.raw");
@@ -1526,6 +1533,15 @@ pub fn stage_golden_snapshot_into_engine_root(
         }
         fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
         created.push(dst_path);
+    }
+    for name in CHECKPOINT_VMM_OPTIONAL_FILES {
+        let src_path = golden_dir.join("vmm").join(name);
+        if src_path.exists() {
+            let dst_path = checkpoint_in_dir.join(name);
+            fs::copy(&src_path, &dst_path)?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
+            created.push(dst_path);
+        }
     }
 
     Ok((manifest, mem_mode, created))

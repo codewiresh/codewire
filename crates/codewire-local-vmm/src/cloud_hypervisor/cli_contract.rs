@@ -470,6 +470,7 @@ const FLAG_SPECS: &[FlagSpec] = &[
                 "source_url",
                 "prefault",
                 "memory_restore_mode",
+                "ready_fd",
                 "external_fds",
                 "resume",
                 "zone_updates",

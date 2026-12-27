@@ -520,6 +520,128 @@ pub async fn wait_for_api_socket(api_socket: &Path, timeout: Duration) -> Result
     }
 }
 
+/// Probe and cache whether `binary` advertises `--restore ...,ready_fd=<fd>`
+/// support in its `--help` output so rolling upgrades against older Cloud
+/// Hypervisor binaries remain seamless.
+pub fn binary_supports_restore_ready_fd(binary: &Path) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = binary.to_path_buf();
+    if let Some(&supported) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return supported;
+    }
+    let supported = std::process::Command::new(binary)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && (String::from_utf8_lossy(&out.stdout).contains("ready_fd=")
+                    || String::from_utf8_lossy(&out.stderr).contains("ready_fd="))
+        });
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, supported);
+    supported
+}
+
+/// Create a non-blocking, close-on-exec readiness pipe `(read_end, write_end)`
+/// for Cloud Hypervisor's `--restore ...,ready_fd=<fd>` direct wakeup path.
+#[cfg(target_os = "linux")]
+pub fn create_restore_ready_pipe()
+-> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), WorkerError> {
+    use std::os::fd::FromRawFd as _;
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` points to a valid 2-element `c_int` array; `pipe2` initializes
+    // both descriptors on success with `O_CLOEXEC`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(WorkerError::Io(std::io::Error::last_os_error()));
+    }
+    // Set O_NONBLOCK only on the parent read end so the child's blocking write
+    // of 8 bytes never fails with EAGAIN.
+    // SAFETY: `fds[0]` is a valid open pipe descriptor just created above.
+    if unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: both descriptors are valid and not yet wrapped in OwnedFd.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(WorkerError::Io(err));
+    }
+    // SAFETY: `pipe2` returned two newly-owned, distinct file descriptors.
+    let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe2` returned two newly-owned, distinct file descriptors.
+    let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+/// Wait for Cloud Hypervisor to write the 8-byte `1u64` readiness signal to
+/// `ready_fd` after `--restore` finishes, waking immediately on completion or
+/// failing immediately on premature EOF if the VMM exits early.
+#[cfg(target_os = "linux")]
+pub async fn wait_for_ready_fd(
+    read_fd: std::os::fd::OwnedFd,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `read_fd` is an exclusively owned, live, non-blocking pipe
+    // descriptor whose lifetime is owned by `AsyncFd` until deregistration.
+    let async_fd = unsafe { tokio::io::unix::AsyncFd::register(read_fd) }
+        .map_err(|err| WorkerError::Io(std::io::Error::other(err.to_string())))?;
+    let wait = async {
+        let mut buf = [0_u8; 8];
+        let mut filled = 0_usize;
+        while filled < buf.len() {
+            let mut guard = async_fd.readable().await.map_err(WorkerError::Io)?;
+            let res = guard.try_io(|inner| {
+                // SAFETY: `inner.as_raw_fd()` is a live non-blocking pipe read fd
+                // and `buf[filled..]` is a valid mutable byte slice.
+                let rc = unsafe {
+                    libc::read(
+                        inner.as_raw_fd(),
+                        buf[filled..].as_mut_ptr().cast(),
+                        buf.len() - filled,
+                    )
+                };
+                if rc < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(rc.cast_unsigned())
+                }
+            });
+            match res {
+                Ok(Ok(0)) => {
+                    return Err(WorkerError::Vmm(
+                        "Cloud Hypervisor exited before signaling restore readiness on ready_fd"
+                            .into(),
+                    ));
+                }
+                Ok(Ok(n)) => filled += n,
+                Ok(Err(err)) => return Err(WorkerError::Io(err)),
+                Err(_would_block) => continue,
+            }
+        }
+        if u64::from_ne_bytes(buf) == 0 {
+            return Err(WorkerError::Vmm(
+                "Cloud Hypervisor signaled zero readiness value on ready_fd".into(),
+            ));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+        WorkerError::Vmm(format!(
+            "Cloud Hypervisor did not signal restore readiness within {}ms",
+            timeout.as_millis()
+        ))
+    })?
+}
+
 /// Resize a running Cloud Hypervisor VMM's vCPUs and/or guest RAM in place
 /// (`PUT /api/v1/vm.resize`).
 pub async fn vm_resize(
@@ -1336,5 +1458,35 @@ mod tests {
         assert_eq!(counters.net_tx_bytes, 8192);
         assert_eq!(counters.net_rx_frames, 16);
         assert_eq!(counters.net_tx_frames, 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ch_api_wait_for_ready_fd_wakes_on_signal_and_fails_on_eof() {
+        use std::os::fd::AsRawFd as _;
+
+        let (read_fd, write_fd) = create_restore_ready_pipe().expect("create ready pipe");
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let signal = 1_u64.to_ne_bytes();
+            // SAFETY: `write_fd` is a live pipe write end and `signal` is 8 initialized bytes.
+            let rc =
+                unsafe { libc::write(write_fd.as_raw_fd(), signal.as_ptr().cast(), signal.len()) };
+            assert_eq!(rc, 8);
+        });
+        wait_for_ready_fd(read_fd, Duration::from_secs(1))
+            .await
+            .expect("wait_for_ready_fd should wake on 1u64");
+        writer.await.expect("writer task");
+
+        let (read_eof, write_eof) = create_restore_ready_pipe().expect("create eof pipe");
+        drop(write_eof);
+        let err = wait_for_ready_fd(read_eof, Duration::from_secs(1))
+            .await
+            .expect_err("premature EOF must fail immediately");
+        assert!(
+            err.to_string().contains("ready_fd"),
+            "unexpected error: {err}"
+        );
     }
 }

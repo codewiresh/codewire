@@ -1,0 +1,77 @@
+# Vendored Cloud Hypervisor v55.0 patch: parallelize small-vCPU restore, skip
+# non-fw_cfg populate_fw_cfg on restore, and skip F_OFD_SETLK on read-only disks
+# (For #8842, #8109).
+#
+# Lowers restore parallel_map chunk threshold to 1 so 2c/4c/8c restores execute
+# in parallel, avoids config-lock fw_cfg checks when fw_cfg is absent, and
+# avoids kernel flc_lock contention on shared read-only disk images.
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+index 5279a1d..2483e84 100644
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -1023,11 +1023,15 @@ fn lock_granularity(&mut self) -> LockGranularity {
+     }
+ 
+     /// Tries to set an advisory lock for the corresponding disk image.
++    ///
++    /// Read-only images are immutable and shared across concurrent VMs;
++    /// skipping `F_OFD_SETLK(F_RDLCK)` avoids kernel `flc_lock` contention
++    /// while preserving exclusive `F_WRLCK` on all writable disks.
+     pub fn try_lock_image(&mut self) -> Result<()> {
+-        let lock_type = match self.read_only() {
+-            true => LockType::Read,
+-            false => LockType::Write,
+-        };
++        if self.read_only() {
++            return Ok(());
++        }
++        let lock_type = LockType::Write;
+         let granularity = self.lock_granularity();
+         debug!(
+             "Attempting to acquire {lock_type:?} lock for disk image: id={},path={},granularity={granularity:?}",
+@@ -1060,6 +1064,9 @@ pub fn try_lock_image(&mut self) -> Result<()> {
+ 
+     /// Releases the advisory lock held for the corresponding disk image.
+     pub fn unlock_image(&mut self) -> Result<()> {
++        if self.read_only() {
++            return Ok(());
++        }
+         let granularity = self.lock_granularity();
+ 
+         // It is very unlikely that this fails;
+diff --git a/vmm/src/cpu.rs b/vmm/src/cpu.rs
+index 85341e5..0f3d97d 100644
+--- a/vmm/src/cpu.rs
++++ b/vmm/src/cpu.rs
+@@ -128,6 +128,7 @@ macro_rules! extract_bits_64_without_offset {
+ // loaded hosts. These values are a sweet spot on developer laptops and servers.
+ const VCPU_SERIALIZE_MAX_THREADS: usize = 32;
+ const VCPU_SERIALIZE_MIN_CHUNKS_PER_THREAD: usize = 4;
++const VCPU_RESTORE_MIN_CHUNKS_PER_THREAD: usize = 1;
+ 
+ #[derive(Debug, Error)]
+ pub enum Error {
+@@ -1199,7 +1200,7 @@ fn create_vcpus(
+                     }
+                 },
+                 VCPU_SERIALIZE_MAX_THREADS,
+-                VCPU_SERIALIZE_MIN_CHUNKS_PER_THREAD,
++                VCPU_RESTORE_MIN_CHUNKS_PER_THREAD,
+             )
+             .map_err(|e| Error::VcpuCreate(e.into()))?;
+         }
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index f76e64e..7932fd4 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -2621,7 +2621,9 @@ pub fn restore(&mut self) -> Result<()> {
+             .map_err(Error::LockingError)?;
+ 
+         #[cfg(feature = "fw_cfg")]
+-        self.populate_fw_cfg()?;
++        if self.device_manager.lock().unwrap().fw_cfg().is_some() {
++            self.populate_fw_cfg()?;
++        }
+ 
+         // Any restore may be a fork, so reseed before the guest runs.
+         #[cfg(not(target_arch = "riscv64"))]

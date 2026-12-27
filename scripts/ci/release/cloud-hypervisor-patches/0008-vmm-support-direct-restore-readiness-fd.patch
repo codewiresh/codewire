@@ -1,0 +1,149 @@
+# Vendored Cloud Hypervisor v55.0 patch: support direct readiness pipe/eventfd
+# on --restore (ready_fd=<fd>) (For #8842, #8109).
+#
+# Writes 1u64 to the inherited descriptor immediately after VmRestore (and
+# optional resume) completes so callers can wake on restore readiness without
+# ch.sock polling or HTTP vmm.ping round-trips.
+diff --git a/cloud-hypervisor/src/main.rs b/cloud-hypervisor/src/main.rs
+index b12ecd9..2af7457 100644
+--- a/cloud-hypervisor/src/main.rs
++++ b/cloud-hypervisor/src/main.rs
+@@ -1012,7 +1012,8 @@ fn start_vmm(
+             api::VmBoot
+                 .send(api_evt.try_clone().unwrap(), sender, ())
+                 .map_err(Error::VmBoot)?;
+-        } else if let Some(restore_config) = restore_config {
++        } else if let Some(mut restore_config) = restore_config {
++            let ready_fd = restore_config.ready_fd.take();
+             api::VmRestore
+                 .send(
+                     api_evt.try_clone().unwrap(),
+@@ -1020,6 +1021,33 @@ fn start_vmm(
+                     restore_config,
+                 )
+                 .map_err(Error::VmRestore)?;
++            if let Some(fd) = ready_fd {
++                let signal = 1u64.to_ne_bytes();
++                let mut written = 0usize;
++                while written < signal.len() {
++                    // SAFETY: `fd` is a live inherited descriptor owned by `ready_fd`
++                    // and `signal[written..]` is a valid initialized byte slice.
++                    let rc = unsafe {
++                        libc::write(
++                            fd.as_raw_fd(),
++                            signal[written..].as_ptr().cast(),
++                            signal.len() - written,
++                        )
++                    };
++                    if rc < 0 {
++                        let err = io::Error::last_os_error();
++                        if err.kind() == io::ErrorKind::Interrupted {
++                            continue;
++                        }
++                        warn!("writing restore readiness signal to ready_fd: {err}");
++                        break;
++                    }
++                    if rc == 0 {
++                        break;
++                    }
++                    written += rc as usize;
++                }
++            }
+         }
+ 
+         Ok(())
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index a27706f..27d7cac 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -3132,6 +3132,12 @@ pub struct RestoreConfig {
+     pub memory_restore_mode: MemoryRestoreMode,
+     #[serde(default)]
+     pub uffd_socket: Option<PathBuf>,
++    /// Optional inherited pipe/eventfd signaled with `1u64` once `--restore`
++    /// completes (and resumes if `resume=true`), eliminating `ch.sock` polling
++    /// and HTTP `vmm.ping` round-trips.
++    // Deserialized FDs are discarded.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ready_fd: ExternalFd,
+     /// Deprecated: use `external_fds` with network targets instead.
+     #[serde(default)]
+     pub net_fds: Option<Vec<RestoredNetConfig>>,
+@@ -3158,6 +3164,7 @@ impl RestoreConfig {
+     pub const SYNTAX: &'static str = "Restore from a VM snapshot.\
+         \nRestore parameters \"source_url=<source_url>,prefault=on|off,\
+         memory_restore_mode=copy|ondemand|ondemand_no_background_fetch_pages|copyonwrite,\
++        ready_fd=<fd>,\
+         external_fds=[net(<id>)@[<fd>,...],vfio(<id>)@[<fd>],iommu@[<fd>]],resume=true|false,\
+         zone_updates=<list_of_updates>,\
+         serial_file=<path>|serial_socket=<path>|serial_tcp=<ip>:<port>,\
+@@ -3192,6 +3199,7 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             .add("prefault")
+             .add("memory_restore_mode")
+             .add("uffd_socket")
++            .add("ready_fd")
+             .add("net_fds")
+             .add("vfio_fds")
+             .add("iommufd_fd")
+@@ -3221,6 +3229,13 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             .map_err(Error::ParseRestore)?
+             .unwrap_or_default();
+         let uffd_socket = parser.get("uffd_socket").map(PathBuf::from);
++        let ready_fd = parser
++            .convert::<RawFd>("ready_fd")
++            .map_err(Error::ParseRestore)?
++            // SAFETY: The caller transfers ownership of the inherited CLI descriptor.
++            .map(|fd| unsafe { take_inherited_fd(fd) })
++            .transpose()?
++            .unwrap_or_default();
+         let mut net_fds = parser
+             .convert::<TupleList<String, Vec<u64>>>("net_fds")
+             .map_err(Error::ParseRestore)?
+@@ -3306,6 +3321,7 @@ pub unsafe fn parse(restore: &str) -> Result<Self> {
+             prefault,
+             memory_restore_mode,
+             uffd_socket,
++            ready_fd,
+             net_fds,
+             vfio_fds,
+             iommufd_fd,
+@@ -4409,6 +4425,7 @@ pub(crate) fn validate_inherited_fds<'a>(configs: impl IntoIterator<Item = &'a s
+         parser
+             .add("fd")
+             .add("iommufd_fd")
++            .add("ready_fd")
+             .add("net_fds")
+             .add("vfio_fds")
+             .add("external_fds");
+@@ -4432,6 +4449,7 @@ pub(crate) fn validate_inherited_fds<'a>(configs: impl IntoIterator<Item = &'a s
+                 |fds| fds.0,
+             );
+         fds.extend(parser.convert::<u64>("iommufd_fd").ok().flatten());
++        fds.extend(parser.convert::<u64>("ready_fd").ok().flatten());
+         if let Some(pairs) = parser
+             .convert::<TupleList<String, Vec<u64>>>("net_fds")
+             .ok()
+@@ -4532,7 +4550,22 @@ fn test_take_inherited_fd() {
+                 Err(Error::DuplicateInheritedFd(_))
+             ));
+         }
+-        validate_inherited_fds(["fd=[3,4]", "fd=5", "iommufd_fd=6"]).unwrap();
++        validate_inherited_fds(["fd=[3,4]", "fd=5", "iommufd_fd=6", "ready_fd=7"]).unwrap();
++        assert!(matches!(
++            validate_inherited_fds(["fd=3", "ready_fd=3"]),
++            Err(Error::DuplicateInheritedFd(_))
++        ));
++
++        let ready_raw = test_fd().into_raw_fd();
++        let restore_arg = format!("source_url=file:///tmp,ready_fd={ready_raw}");
++        // SAFETY: into_raw_fd transferred exclusive ownership of the descriptor.
++        let mut parsed = unsafe { RestoreConfig::parse(&restore_arg) }.unwrap();
++        assert_eq!(
++            parsed.ready_fd.as_ref().unwrap().as_raw_fd(),
++            ready_raw
++        );
++        assert!(parsed.ready_fd.take().is_some());
++        assert!(parsed.ready_fd.is_none());
+     }
+ 
+     #[test]

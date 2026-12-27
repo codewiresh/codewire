@@ -1055,13 +1055,24 @@ pub(crate) const CHECKPOINT_SNAPSHOT: &str = "snapshot";
 /// macOS helper's configuration and saved state (#4654).
 #[cfg(target_os = "linux")]
 pub(crate) const CHECKPOINT_VMM_FILES: [&str; 3] = ["config.json", "state.json", "memory-ranges"];
+#[cfg(target_os = "linux")]
+pub(crate) const CHECKPOINT_VMM_OPTIONAL_FILES: [&str; 2] = ["state.bin", "hot-ranges.bin"];
 #[cfg(target_os = "macos")]
 pub(crate) const CHECKPOINT_VMM_FILES: [&str; 2] =
     [crate::vz::CONFIG_NAME, crate::vz::CHECKPOINT_STATE_NAME];
+#[cfg(target_os = "macos")]
+pub(crate) const CHECKPOINT_VMM_OPTIONAL_FILES: [&str; 0] = [];
 /// What a VM checkpoint's `vmm/` or a VM's `checkpoints/in` may hold: those
-/// files and, on a Mac, the saved state's identity pin (#6124).
+/// files plus optional Cloud Hypervisor tuning artifacts (`state.bin`,
+/// `hot-ranges.bin`) on Linux, or the saved state's identity pin on macOS (#6124).
 #[cfg(target_os = "linux")]
-pub(crate) const CHECKPOINT_VMM_TREE_FILES: [&str; 3] = CHECKPOINT_VMM_FILES;
+pub(crate) const CHECKPOINT_VMM_TREE_FILES: [&str; 5] = [
+    "config.json",
+    "state.json",
+    "memory-ranges",
+    "state.bin",
+    "hot-ranges.bin",
+];
 #[cfg(target_os = "macos")]
 pub(crate) const CHECKPOINT_VMM_TREE_FILES: [&str; 3] = [
     crate::vz::CONFIG_NAME,

@@ -1,0 +1,319 @@
+# Vendored Cloud Hypervisor v55.0 patch: emit and prefer compact binary
+# snapshot state (state.bin) with transparent state.json fallback (For #8842, #8109).
+#
+# Eliminates outer JSON escaping/unescaping of the Snapshot tree during
+# vm.restore while preserving state.json for existing digest verification.
+diff --git a/vm-migration/src/lib.rs b/vm-migration/src/lib.rs
+index ea9c9b4..d0b8429 100644
+--- a/vm-migration/src/lib.rs
++++ b/vm-migration/src/lib.rs
+@@ -139,7 +139,7 @@ fn resume(&mut self) -> result::Result<(), MigratableError> {
+ /// separate sections.
+ /// Splitting a component migration data into different sections
+ /// allows for easier and forward compatible extensions.
+-#[derive(Clone, Default, Deserialize, Serialize)]
++#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+ pub struct SnapshotData {
+     state: String,
+ }
+@@ -179,7 +179,7 @@ pub fn new_from_state<T>(state: &T) -> Result<Self, MigratableError>
+ /// but one Snapshot child per tracked device. Then each device's Snapshot
+ /// would carry an empty snapshots map but a map of SnapshotData, i.e.
+ /// the actual device snapshot data.
+-#[derive(Clone, Default, Deserialize, Serialize)]
++#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+ pub struct Snapshot {
+     /// The Snapshottable component snapshots.
+     pub snapshots: BTreeMap<String, Snapshot>,
+@@ -189,7 +189,98 @@ pub struct Snapshot {
+     pub snapshot_data: Option<SnapshotData>,
+ }
+ 
++const BINARY_SNAPSHOT_MAGIC: &[u8; 8] = b"CWSNAP01";
++const BINARY_SNAPSHOT_MAX_DEPTH: usize = 32;
++
+ impl Snapshot {
++    /// Encode the snapshot tree into a compact, versioned binary envelope
++    /// (`state.bin`) that avoids outer JSON string escaping/unescaping on restore.
++    pub fn to_binary(&self) -> Result<Vec<u8>, MigratableError> {
++        let mut out = Vec::with_capacity(4096);
++        out.extend_from_slice(BINARY_SNAPSHOT_MAGIC);
++        self.encode_binary_node(&mut out)?;
++        Ok(out)
++    }
++
++    fn encode_binary_node(&self, out: &mut Vec<u8>) -> Result<(), MigratableError> {
++        match &self.snapshot_data {
++            Some(data) => {
++                out.push(1);
++                let len = u32::try_from(data.state.len()).map_err(|_| {
++                    MigratableError::MigrateSend(anyhow!("snapshot state section exceeds u32"))
++                })?;
++                out.extend_from_slice(&len.to_le_bytes());
++                out.extend_from_slice(data.state.as_bytes());
++            }
++            None => out.push(0),
++        }
++        let child_count = u32::try_from(self.snapshots.len()).map_err(|_| {
++            MigratableError::MigrateSend(anyhow!("snapshot child count exceeds u32"))
++        })?;
++        out.extend_from_slice(&child_count.to_le_bytes());
++        for (key, child) in &self.snapshots {
++            let key_len = u32::try_from(key.len()).map_err(|_| {
++                MigratableError::MigrateSend(anyhow!("snapshot child key exceeds u32"))
++            })?;
++            out.extend_from_slice(&key_len.to_le_bytes());
++            out.extend_from_slice(key.as_bytes());
++            child.encode_binary_node(out)?;
++        }
++        Ok(())
++    }
++
++    /// Decode a binary snapshot envelope (`state.bin`) produced by [`Self::to_binary`].
++    pub fn from_binary(bytes: &[u8]) -> Result<Self, MigratableError> {
++        if bytes.len() < BINARY_SNAPSHOT_MAGIC.len()
++            || &bytes[..BINARY_SNAPSHOT_MAGIC.len()] != BINARY_SNAPSHOT_MAGIC
++        {
++            return Err(MigratableError::MigrateReceive(anyhow!(
++                "invalid binary snapshot magic"
++            )));
++        }
++        let mut cursor = &bytes[BINARY_SNAPSHOT_MAGIC.len()..];
++        let snapshot = Self::decode_binary_node(&mut cursor, 0)?;
++        if !cursor.is_empty() {
++            return Err(MigratableError::MigrateReceive(anyhow!(
++                "unexpected trailing bytes in binary snapshot"
++            )));
++        }
++        Ok(snapshot)
++    }
++
++    fn decode_binary_node(cursor: &mut &[u8], depth: usize) -> Result<Self, MigratableError> {
++        if depth > BINARY_SNAPSHOT_MAX_DEPTH {
++            return Err(MigratableError::MigrateReceive(anyhow!(
++                "binary snapshot nesting exceeds maximum depth"
++            )));
++        }
++        let has_data = read_u8(cursor)?;
++        let snapshot_data = match has_data {
++            0 => None,
++            1 => {
++                let len = read_u32(cursor)? as usize;
++                let state = read_utf8(cursor, len)?;
++                Some(SnapshotData { state })
++            }
++            tag => {
++                return Err(MigratableError::MigrateReceive(anyhow!(
++                    "invalid binary snapshot data tag {tag}"
++                )));
++            }
++        };
++        let child_count = read_u32(cursor)? as usize;
++        let mut snapshots = BTreeMap::new();
++        for _ in 0..child_count {
++            let key_len = read_u32(cursor)? as usize;
++            let key = read_utf8(cursor, key_len)?;
++            let child = Self::decode_binary_node(cursor, depth + 1)?;
++            snapshots.insert(key, child);
++        }
++        Ok(Snapshot {
++            snapshots,
++            snapshot_data,
++        })
++    }
+     pub fn from_data(data: SnapshotData) -> Self {
+         Snapshot {
+             snapshot_data: Some(data),
+@@ -314,3 +405,65 @@ fn notify_completed_migration(&mut self) -> result::Result<(), MigratableError>
+         Ok(())
+     }
+ }
++
++fn read_u8(cursor: &mut &[u8]) -> Result<u8, MigratableError> {
++    let Some((&byte, rest)) = cursor.split_first() else {
++        return Err(MigratableError::MigrateReceive(anyhow!(
++            "unexpected EOF reading binary snapshot byte"
++        )));
++    };
++    *cursor = rest;
++    Ok(byte)
++}
++
++fn read_u32(cursor: &mut &[u8]) -> Result<u32, MigratableError> {
++    if cursor.len() < 4 {
++        return Err(MigratableError::MigrateReceive(anyhow!(
++            "unexpected EOF reading binary snapshot length"
++        )));
++    }
++    let (head, rest) = cursor.split_at(4);
++    *cursor = rest;
++    Ok(u32::from_le_bytes([head[0], head[1], head[2], head[3]]))
++}
++
++fn read_utf8(cursor: &mut &[u8], len: usize) -> Result<String, MigratableError> {
++    if cursor.len() < len {
++        return Err(MigratableError::MigrateReceive(anyhow!(
++            "unexpected EOF reading binary snapshot string"
++        )));
++    }
++    let (head, rest) = cursor.split_at(len);
++    *cursor = rest;
++    let text = str::from_utf8(head)
++        .map_err(|err| MigratableError::MigrateReceive(anyhow!("invalid UTF-8: {err}")))?;
++    Ok(text.to_owned())
++}
++
++#[cfg(test)]
++mod binary_snapshot_tests {
++    use super::*;
++
++    #[test]
++    fn binary_snapshot_roundtrip_and_validation() {
++        let mut root = Snapshot::new_from_state(&serde_json::json!({"version": 1})).unwrap();
++        let mut devices = Snapshot::default();
++        devices.add_snapshot(
++            "virtio-blk0".to_owned(),
++            Snapshot::new_from_state(&serde_json::json!({"queues": [128, 256], "ok": true}))
++                .unwrap(),
++        );
++        root.add_snapshot("devices".to_owned(), devices);
++
++        let encoded = root.to_binary().unwrap();
++        assert!(encoded.starts_with(BINARY_SNAPSHOT_MAGIC));
++        let decoded = Snapshot::from_binary(&encoded).unwrap();
++        assert_eq!(decoded, root);
++
++        assert!(Snapshot::from_binary(b"BADMAGIC").is_err());
++        assert!(Snapshot::from_binary(&encoded[..encoded.len() - 1]).is_err());
++        let mut with_trailing = encoded.clone();
++        with_trailing.push(0);
++        assert!(Snapshot::from_binary(&with_trailing).is_err());
++    }
++}
+diff --git a/vmm/src/migration/mod.rs b/vmm/src/migration/mod.rs
+index a8473f2..0bdcca0 100644
+--- a/vmm/src/migration/mod.rs
++++ b/vmm/src/migration/mod.rs
+@@ -3,7 +3,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ use std::fs::File;
+-use std::io::Read;
++use std::io::{ErrorKind, Read};
+ use std::path::PathBuf;
+ use std::result;
+ 
+@@ -19,6 +19,7 @@
+ pub(crate) mod worker;
+ 
+ pub const SNAPSHOT_STATE_FILE: &str = "state.json";
++pub const SNAPSHOT_STATE_BIN_FILE: &str = "state.bin";
+ pub const SNAPSHOT_CONFIG_FILE: &str = "config.json";
+ 
+ pub fn url_to_path(url: &str) -> result::Result<PathBuf, MigratableError> {
+@@ -76,9 +77,30 @@ pub fn recv_vm_config(source_url: &str) -> result::Result<VmConfig, MigratableEr
+ }
+ 
+ pub fn recv_vm_state(source_url: &str) -> result::Result<Snapshot, MigratableError> {
+-    let mut vm_state_path = url_to_path(source_url)?;
++    let base_dir = url_to_path(source_url)?;
++    let vm_state_bin_path = base_dir.join(SNAPSHOT_STATE_BIN_FILE);
++    match File::open(&vm_state_bin_path) {
++        Ok(mut vm_state_bin_file) => {
++            let mut bytes = Vec::new();
++            vm_state_bin_file
++                .read_to_end(&mut bytes)
++                .with_context(|| {
++                    format!("Error reading binary VM state snapshot file {vm_state_bin_path:?}")
++                })
++                .map_err(MigratableError::MigrateReceive)?;
++            return Snapshot::from_binary(&bytes);
++        }
++        Err(err) if err.kind() == ErrorKind::NotFound => {}
++        Err(err) => {
++            return Err(MigratableError::MigrateReceive(
++                anyhow!(err).context(format!(
++                    "Error opening binary VM state snapshot file {vm_state_bin_path:?}"
++                )),
++            ));
++        }
++    }
+ 
+-    vm_state_path.push(SNAPSHOT_STATE_FILE);
++    let vm_state_path = base_dir.join(SNAPSHOT_STATE_FILE);
+ 
+     // Try opening the snapshot file
+     let mut vm_state_file = File::open(&vm_state_path)
+@@ -148,4 +170,32 @@ fn recv_vm_config_removes_vfio_paths() {
+             assert_eq!(device, &expected);
+         }
+     }
++
++    #[test]
++    fn recv_vm_state_prefers_state_bin_and_falls_back_to_state_json() {
++        let dir = tempfile::tempdir().unwrap();
++        let url = format!("file://{}", dir.path().display());
++
++        let json_snap =
++            vm_migration::Snapshot::new_from_state(&serde_json::json!({"source": "json"})).unwrap();
++        fs::write(
++            dir.path().join(super::SNAPSHOT_STATE_FILE),
++            serde_json::to_vec(&json_snap).unwrap(),
++        )
++        .unwrap();
++
++        let from_json = super::recv_vm_state(&url).unwrap();
++        assert_eq!(from_json, json_snap);
++
++        let bin_snap =
++            vm_migration::Snapshot::new_from_state(&serde_json::json!({"source": "bin"})).unwrap();
++        fs::write(
++            dir.path().join(super::SNAPSHOT_STATE_BIN_FILE),
++            bin_snap.to_binary().unwrap(),
++        )
++        .unwrap();
++
++        let from_bin = super::recv_vm_state(&url).unwrap();
++        assert_eq!(from_bin, bin_snap);
++    }
+ }
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 7339eda..f76e64e 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -101,7 +101,10 @@
+ };
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+ use crate::migration::url_to_file;
+-use crate::migration::{SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE, get_vm_snapshot, url_to_path};
++use crate::migration::{
++    SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_BIN_FILE, SNAPSHOT_STATE_FILE, get_vm_snapshot,
++    url_to_path,
++};
+ #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+ use crate::sev::MeasuredBootInfo;
+ use crate::util::flatten_error_chain_to_string;
+@@ -3096,6 +3099,23 @@ fn send(
+             .context("Error writing VM state snapshot")
+             .map_err(MigratableError::MigrateSend)?;
+ 
++        // Also emit a compact binary snapshot envelope (`state.bin`) so
++        // restores skip outer JSON unescaping while preserving `state.json`.
++        let mut snapshot_state_bin_path = url_to_path(destination_url)?;
++        snapshot_state_bin_path.push(SNAPSHOT_STATE_BIN_FILE);
++        let mut snapshot_state_bin_file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create_new(true)
++            .open(snapshot_state_bin_path)
++            .context("Error creating binary VM state snapshot file")
++            .map_err(MigratableError::MigrateSend)?;
++        let vm_state_bin = snapshot.to_binary()?;
++        snapshot_state_bin_file
++            .write_all(&vm_state_bin)
++            .context("Error writing binary VM state snapshot")
++            .map_err(MigratableError::MigrateSend)?;
++
+         // Tell the memory manager to also send/write its own snapshot.
+         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
+             self.memory_manager

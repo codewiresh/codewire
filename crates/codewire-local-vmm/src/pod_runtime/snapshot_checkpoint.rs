@@ -30,7 +30,7 @@ use super::{POD_VM_ID, PodRuntimeError, PodSettings};
 use crate::host::path::PrivateRoot;
 use crate::state::{
     CHECKPOINT_IN, CHECKPOINT_OUT_PREFIX, CHECKPOINT_SNAPSHOT, CHECKPOINT_VMM_FILES,
-    remove_checkpoint_tree,
+    CHECKPOINT_VMM_OPTIONAL_FILES, remove_checkpoint_tree,
 };
 
 /// Host-observed Pod log marker for live snapshot checkpoint events. Guest
@@ -352,7 +352,11 @@ pub(super) fn verify_and_clean_for_direct_keep(
 
     let ckpt_dir = checkpoints.path().join(CHECKPOINT_SNAPSHOT);
     let ckpt_root = PrivateRoot::open(&ckpt_dir).map_err(|_| "snapshot_dir_unverified")?;
-    ensure_exact_entries(ckpt_root.path(), &CHECKPOINT_VMM_FILES)?;
+    ensure_exact_entries_with_optional(
+        ckpt_root.path(),
+        &CHECKPOINT_VMM_FILES,
+        &CHECKPOINT_VMM_OPTIONAL_FILES,
+    )?;
     let config_sha = sha256_regular_file(&ckpt_root.path().join("config.json"))
         .map_err(|_| "config_sha_failed")?;
     let state_sha = sha256_regular_file(&ckpt_root.path().join("state.json"))
@@ -377,8 +381,17 @@ pub(super) fn verify_and_clean_for_direct_keep(
 }
 
 fn ensure_exact_entries(dir: &Path, expected: &[&str]) -> Result<(), &'static str> {
-    let expected_set: BTreeSet<&str> = expected.iter().copied().collect();
-    let mut seen = BTreeSet::new();
+    ensure_exact_entries_with_optional(dir, expected, &[])
+}
+
+fn ensure_exact_entries_with_optional(
+    dir: &Path,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), &'static str> {
+    let required_set: BTreeSet<&str> = required.iter().copied().collect();
+    let optional_set: BTreeSet<&str> = optional.iter().copied().collect();
+    let mut seen_required = BTreeSet::new();
     let entries = fs::read_dir(dir).map_err(|_| "dir_unreadable")?;
     for entry in entries {
         let entry = entry.map_err(|_| "dir_entry_unreadable")?;
@@ -386,12 +399,13 @@ fn ensure_exact_entries(dir: &Path, expected: &[&str]) -> Result<(), &'static st
             .file_name()
             .into_string()
             .map_err(|_| "dir_non_utf8_entry")?;
-        if !expected_set.contains(name.as_str()) {
+        if required_set.contains(name.as_str()) {
+            seen_required.insert(name);
+        } else if !optional_set.contains(name.as_str()) {
             return Err("dir_unexpected_entry");
         }
-        seen.insert(name);
     }
-    if seen.len() != expected_set.len() {
+    if seen_required.len() != required_set.len() {
         return Err("dir_missing_expected_entry");
     }
     Ok(())

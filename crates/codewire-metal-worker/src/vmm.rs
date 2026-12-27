@@ -196,6 +196,35 @@ impl CloudHypervisorArgs {
         Self::build_inner(binary, spec, Some(io_limits))
     }
 
+    /// Attach an inherited direct readiness descriptor (`ready_fd=<fd>`) to
+    /// the `--restore` parameter list and re-validate all guardrails.
+    pub fn with_restore_ready_fd(mut self, fd: i32) -> Result<Self, WorkerError> {
+        if fd < 3 {
+            return Err(WorkerError::InvalidRequest(format!(
+                "restore ready_fd must be >= 3, got {fd}"
+            )));
+        }
+        let mut updated = false;
+        let mut idx = 0;
+        while idx < self.args.len() {
+            if self.args[idx] == "--restore"
+                && let Some(val) = self.args.get_mut(idx + 1)
+            {
+                val.push_str(&format!(",ready_fd={fd}"));
+                updated = true;
+                break;
+            }
+            idx += 1;
+        }
+        if !updated {
+            return Err(WorkerError::InvalidRequest(
+                "with_restore_ready_fd requires a --restore invocation".into(),
+            ));
+        }
+        self.validate_guardrails()?;
+        Ok(self)
+    }
+
     /// Derive the actual [`crate::admission::VmmConfinementPosture`] from the
     /// Cloud Hypervisor CLI arguments constructed for `spec`.
     pub fn derive_confinement_posture(
@@ -1021,7 +1050,8 @@ impl CloudHypervisorBackend {
 #[async_trait]
 impl VmmBackend for CloudHypervisorBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
-        let cmd_spec = CloudHypervisorArgs::build(&self.binary, spec)?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut cmd_spec = CloudHypervisorArgs::build(&self.binary, spec)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd as _;
@@ -1102,12 +1132,25 @@ impl VmmBackend for CloudHypervisorBackend {
             )
             .map_err(WorkerError::Io)?;
 
+            let mut ready_pipe =
+                if matches!(spec.launch_mode, LaunchMode::GoldenSnapshotFork { .. })
+                    && ch_api::binary_supports_restore_ready_fd(&cmd_spec.binary)
+                {
+                    let (read_fd, write_fd) = ch_api::create_restore_ready_pipe()?;
+                    let write_raw = write_fd.as_raw_fd();
+                    cmd_spec = cmd_spec.with_restore_ready_fd(write_raw)?;
+                    Some((read_fd, write_fd, write_raw))
+                } else {
+                    None
+                };
+            let ready_write_raw_fd = ready_pipe.as_ref().map(|(_, _, raw)| *raw);
+
             let mut command = build_vmm_command(&cmd_spec, stderr_file);
 
             // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes
             // only async-signal-safe syscalls on pre-built values (`netns_raw_fd`,
-            // `cgroup_procs_raw_fd`, `identity`, `fs_domain`, `seccomp`) without
-            // allocating or taking any locks.
+            // `cgroup_procs_raw_fd`, `ready_write_raw_fd`, `identity`, `fs_domain`,
+            // `seccomp`) without allocating or taking any locks.
             unsafe {
                 command.pre_exec(move || {
                     if let Some(cg_fd) = cgroup_procs_raw_fd {
@@ -1118,6 +1161,11 @@ impl VmmBackend for CloudHypervisorBackend {
                         return Err(std::io::Error::last_os_error());
                     }
                     let _ = libc::close(netns_raw_fd);
+                    if let Some(rfd) = ready_write_raw_fd
+                        && libc::fcntl(rfd, libc::F_SETFD, 0) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     drop_to_unprivileged_identity(identity)?;
                     fs_domain.restrict_self()?;
                     seccomp.install()?;
@@ -1130,6 +1178,10 @@ impl VmmBackend for CloudHypervisorBackend {
                 .map_err(|err| WorkerError::Vmm(format!("spawn cloud-hypervisor: {err}")))?;
             drop(cgroup_procs_file);
             drop(netns_file);
+            let ready_read_fd = ready_pipe.take().map(|(read_fd, write_fd, _)| {
+                drop(write_fd);
+                read_fd
+            });
             let pid = child.id();
             self.children
                 .lock()
@@ -1140,7 +1192,14 @@ impl VmmBackend for CloudHypervisorBackend {
                 pid,
                 api_socket: cmd_spec.api_socket,
             };
-            if matches!(
+            if let Some(read_fd) = ready_read_fd {
+                if let Err(err) =
+                    ch_api::wait_for_ready_fd(read_fd, std::time::Duration::from_secs(5)).await
+                {
+                    let _ = self.destroy(&spec.vm_id, &handle).await;
+                    return Err(err);
+                }
+            } else if matches!(
                 spec.launch_mode,
                 LaunchMode::UffdLazyWake { .. } | LaunchMode::ReceiveMigration
             ) && let Err(err) =
@@ -2262,5 +2321,39 @@ mod tests {
                 "nested KVM must refuse non-ColdBoot/CaptureRestore launch modes"
             );
         }
+    }
+
+    #[test]
+    fn restore_ready_fd_appends_to_restore_arg_and_preserves_cow_guardrails() {
+        let spec = sample_spec(LaunchMode::GoldenSnapshotFork {
+            snapshot_id: "golden-default".into(),
+        });
+        let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec)
+            .expect("golden snapshot fork args");
+        assert!(
+            built.clone().with_restore_ready_fd(2).is_err(),
+            "ready_fd < 3 must be rejected"
+        );
+        let with_fd = built
+            .with_restore_ready_fd(9)
+            .expect("valid ready_fd must pass guardrails");
+        let restore_val = with_fd
+            .args
+            .windows(2)
+            .find_map(|w| (w[0] == "--restore").then_some(w[1].as_str()))
+            .expect("--restore arg");
+        assert!(restore_val.contains("prefault=off"));
+        assert!(restore_val.contains("memory_restore_mode=copyonwrite"));
+        assert!(restore_val.ends_with(",ready_fd=9"));
+
+        let cold = CloudHypervisorArgs::build(
+            Path::new("/usr/bin/cloud-hypervisor"),
+            &sample_spec(LaunchMode::ColdBoot),
+        )
+        .expect("cold boot args");
+        assert!(
+            cold.with_restore_ready_fd(9).is_err(),
+            "ready_fd must be rejected without --restore"
+        );
     }
 }

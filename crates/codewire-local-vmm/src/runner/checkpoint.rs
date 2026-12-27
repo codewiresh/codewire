@@ -30,7 +30,8 @@ use codewire_vmm_guest_probe::{
 
 use super::*;
 use crate::state::{
-    CHECKPOINT_OUT_PREFIX, CHECKPOINT_VMM_FILES, checkpoint_tree_names, remove_checkpoint_tree,
+    CHECKPOINT_OUT_PREFIX, CHECKPOINT_VMM_FILES, CHECKPOINT_VMM_OPTIONAL_FILES,
+    checkpoint_tree_names, remove_checkpoint_tree,
 };
 
 /// One hook exchange, connect to reply.
@@ -434,6 +435,24 @@ pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerE
         file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
+    }
+    for name in CHECKPOINT_VMM_OPTIONAL_FILES {
+        let path = vmm.join(name);
+        match File::open(&path) {
+            Ok(file) => {
+                let io_error = |source| PathError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                file.set_permissions(std::fs::Permissions::from_mode(0o400))
+                    .map_err(io_error)?;
+                file.sync_all().map_err(io_error)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(PathError::Io { path, source }.into());
+            }
+        }
     }
     // Cloud Hypervisor writes the memory as it is; Virtualization.framework's
     // saved state is opaque, so the VM's memory is what it saved.

@@ -61,7 +61,7 @@ pub(in crate::supervisor) fn read_vmm_files(
     vmm: &Path,
     memory_bytes: u64,
 ) -> Result<VmmFiles, SupervisorError> {
-    only_entries(vmm, &CHECKPOINT_VMM_FILES)?;
+    only_entries(vmm, &crate::state::CHECKPOINT_VMM_TREE_FILES)?;
     let root = PrivateRoot::open(vmm)?;
     let config_sha256 = digest_config(&root, vmm, "config.json")?;
     let (state_sha256, _) = digest_sealed(&root, vmm, "state.json", MAXIMUM_VMM_STATE_BYTES)?;

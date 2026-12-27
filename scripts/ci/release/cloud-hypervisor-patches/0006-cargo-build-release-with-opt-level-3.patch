@@ -1,0 +1,18 @@
+# Vendored Cloud Hypervisor v55.0 patch: build release profile with opt-level=3
+# + LTO instead of opt-level=s (For #8842, #8109).
+#
+# Improves startup, seccomp, serde, and KVM ioctl hot paths on CoW restore while
+# keeping codegen-units=1, lto=true, and strip=true.
+diff --git a/Cargo.toml b/Cargo.toml
+index 44c5e1e..07cdfc2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -5,7 +5,7 @@
+ [profile.release]
+ codegen-units = 1
+ lto = true
+-opt-level = "s"
++opt-level = 3
+ strip = true
+ 
+ [profile.profiling]

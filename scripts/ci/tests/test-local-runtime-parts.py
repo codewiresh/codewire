@@ -2012,6 +2012,41 @@ class SourcesTest(unittest.TestCase):
         self.assertIn("CONN_TX_BUF_SIZE: u32 = 256 * 1024", vsock_window_patch)
         self.assertIn("CONN_CREDIT_UPDATE_THRESHOLD: u32 = CONN_TX_BUF_SIZE / 2", vsock_window_patch)
 
+        opt3_patch = (
+            patch_dir / "0006-cargo-build-release-with-opt-level-3.patch"
+        ).read_text()
+        self.assertIn("opt-level = 3", opt3_patch)
+
+        seccomp_bpf_patch = (
+            patch_dir / "0007-vmm-precompile-static-seccomp-bpf-filters.patch"
+        ).read_text()
+        self.assertIn("seccomp_filters_precompiled.rs", seccomp_bpf_patch)
+        self.assertIn("test_precompiled_seccomp_bpf_matches_dynamic_compiler", seccomp_bpf_patch)
+
+        ready_fd_patch = (
+            patch_dir / "0008-vmm-support-direct-restore-readiness-fd.patch"
+        ).read_text()
+        self.assertIn("pub ready_fd: ExternalFd", ready_fd_patch)
+        self.assertIn('.add("ready_fd")', ready_fd_patch)
+
+        state_bin_patch = (
+            patch_dir / "0009-vmm-binary-snapshot-state-with-json-fallback.patch"
+        ).read_text()
+        self.assertIn('SNAPSHOT_STATE_BIN_FILE: &str = "state.bin"', state_bin_patch)
+        self.assertIn('b"CWSNAP01"', state_bin_patch)
+
+        parallel_restore_patch = (
+            patch_dir / "0010-vmm-parallel-vcpu-restore-and-skip-redundant-work.patch"
+        ).read_text()
+        self.assertIn("VCPU_RESTORE_MIN_CHUNKS_PER_THREAD: usize = 1", parallel_restore_patch)
+        self.assertIn("if self.read_only()", parallel_restore_patch)
+
+        hot_prefault_patch = (
+            patch_dir / "0011-vmm-optional-hot-working-set-cow-prefaulting.patch"
+        ).read_text()
+        self.assertIn('b"CWHOT001"', hot_prefault_patch)
+        self.assertIn("libc::MADV_WILLNEED", hot_prefault_patch)
+
     def test_sparse_migration_smoke_verifier_enforces_pagemap_and_byte_budget(self):
         smoke_path = ROOT / "scripts/ci/verify/smoke-ch-sparse-migration.py"
         smoke_text = smoke_path.read_text()
