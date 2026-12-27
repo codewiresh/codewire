@@ -254,9 +254,8 @@ const BYTES_PER_GIB: i128 = 1_073_741_824;
 const DENOMINATOR: i128 = 1_000 * 1_024 * HOUR_MICROSECONDS * (BASIS_POINTS_FULL as i128);
 const SNAPSHOT_DENOMINATOR: i128 = BYTES_PER_GIB * HOUR_MICROSECONDS;
 
-/// Free stored snapshot storage allowance per organization (`10 GiB`),
-/// matching Fly.io volume snapshot pricing (`$0.08/GiB-month`, first 10 GiB
-/// free per organization).
+/// Free stored snapshot storage allowance per organization (`10 GiB`,
+/// with additional stored snapshot capacity billed at `$0.08/GiB-month`).
 pub const SNAPSHOT_STORAGE_FREE_GIB: i64 = 10;
 pub const SNAPSHOT_STORAGE_FREE_BYTES: i64 = SNAPSHOT_STORAGE_FREE_GIB * (1_i64 << 30);
 
