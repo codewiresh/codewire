@@ -680,6 +680,10 @@ mod tests {
             }),
         };
         crate::runner::validate_request(&request).unwrap();
+
+        let mut nested_request = request;
+        nested_request.nested_kvm = true;
+        crate::runner::validate_request(&nested_request).unwrap();
     }
 }
 
@@ -912,6 +916,7 @@ impl CloudHypervisorRunner {
             memory_mib: config.memory_mib,
             shared_memory: config.uses_shared_memory() || config.hosted_egress.is_some(),
             free_page_reporting: config.uses_free_page_reporting(),
+            nested_kvm: config.nested_kvm,
             vsock_cid: config.vsock_cid,
             disks: Default::default(),
             vsock_socket: config.vsock_socket.clone(),

@@ -948,9 +948,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         .validate()
         .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
 
-    if !spec.nested_kvm
-        && let Some(expected_gen) = spec.restore_generation
-    {
+    if let Some(expected_gen) = spec.restore_generation {
         if let Some(restored) = sleep::try_restore_metal_hosted_hibernate(
             cfg,
             spec,
@@ -1924,6 +1922,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         Some(restore),
         false,
     )?;
+    request.nested_kvm = spec.nested_kvm;
     if let Some(custom) = &spec.custom_image {
         request.erofs_layer_disks = custom.erofs_layer_disks.clone();
     }
@@ -2579,5 +2578,87 @@ mod tests {
             !created_golden.contains(&dst_mem),
             "hardlinked shared memory-ranges must not be returned for per-VM chown"
         );
+    }
+
+    #[tokio::test]
+    async fn boot_metal_hosted_vm_preserves_restore_artifacts_for_nested_kvm_and_clears_on_cold_boot()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_root = dir.path().join("missing-runtime");
+        let mut cfg = sample_config(BTreeMap::new());
+        cfg.runtime_root = runtime_root;
+
+        let stage_artifacts = |engine_root: &Path| {
+            let snap_dir = engine_root.join("snapshot-checkpoint");
+            fs::create_dir_all(&snap_dir).unwrap();
+            fs::write(snap_dir.join("record.json"), b"{\"restore_generation\":7}").unwrap();
+            fs::write(snap_dir.join("generation"), b"7\n").unwrap();
+            let vmm_snap = engine_root
+                .join("vms")
+                .join(POD_VM_ID.to_string())
+                .join("checkpoints")
+                .join("snapshot");
+            fs::create_dir_all(&vmm_snap).unwrap();
+            fs::write(vmm_snap.join("config.json"), b"{}").unwrap();
+        };
+
+        // 1. nested_kvm=true with restore_generation=Some(7) takes the restore path
+        // and MUST NOT wipe staged restore artifacts before try_restore_metal_hosted_hibernate.
+        let nested_restore_root = dir.path().join("nested-restore");
+        stage_artifacts(&nested_restore_root);
+        let mut nested_restore_spec = sample_spec();
+        nested_restore_spec.engine_root = nested_restore_root.clone();
+        nested_restore_spec.nested_kvm = true;
+        nested_restore_spec.restore_generation = Some(7);
+        assert!(
+            boot_metal_hosted_vm_with_records(&cfg, &nested_restore_spec, default_record_sink())
+                .await
+                .is_err()
+        );
+        assert!(
+            nested_restore_root
+                .join("snapshot-checkpoint/record.json")
+                .is_file(),
+            "nested_kvm=true restore must enter live restore path without wiping restore artifacts"
+        );
+
+        // 2. nested_kvm=false with restore_generation=Some(7) behaves identically.
+        let std_restore_root = dir.path().join("std-restore");
+        stage_artifacts(&std_restore_root);
+        let mut std_restore_spec = sample_spec();
+        std_restore_spec.engine_root = std_restore_root.clone();
+        std_restore_spec.nested_kvm = false;
+        std_restore_spec.restore_generation = Some(7);
+        assert!(
+            boot_metal_hosted_vm_with_records(&cfg, &std_restore_spec, default_record_sink())
+                .await
+                .is_err()
+        );
+        assert!(
+            std_restore_root
+                .join("snapshot-checkpoint/record.json")
+                .is_file(),
+            "nested_kvm=false restore must enter live restore path without wiping restore artifacts"
+        );
+
+        // 3. Cold boot (restore_generation=None) still clears stale restore artifacts
+        // for both nested_kvm=true and nested_kvm=false.
+        for (name, nested_kvm) in [("nested-cold", true), ("std-cold", false)] {
+            let cold_root = dir.path().join(name);
+            stage_artifacts(&cold_root);
+            let mut cold_spec = sample_spec();
+            cold_spec.engine_root = cold_root.clone();
+            cold_spec.nested_kvm = nested_kvm;
+            cold_spec.restore_generation = None;
+            assert!(
+                boot_metal_hosted_vm_with_records(&cfg, &cold_spec, default_record_sink())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                !cold_root.join("snapshot-checkpoint").exists(),
+                "cold boot (nested_kvm={nested_kvm}) must clear stale snapshot-checkpoint artifacts"
+            );
+        }
     }
 }

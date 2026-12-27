@@ -402,7 +402,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         .validate()
         .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
 
-    let restore_request = boot_request(
+    let mut restore_request = boot_request(
         &settings,
         &paths,
         &engine_root,
@@ -411,6 +411,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         Some(record.to_restore_boot()),
         false,
     )?;
+    restore_request.nested_kvm = spec.nested_kvm;
 
     let t_prepare = Instant::now();
     let prepared = match runner

@@ -539,9 +539,6 @@ impl CloudHypervisorRunner {
 
         #[cfg(target_os = "linux")]
         if request.nested_kvm {
-            if request.checkpoint.is_some() {
-                return Err(RunnerError::InvalidRequest);
-            }
             crate::linux::preflight::require_nested_kvm().map_err(RunnerError::from)?;
         }
         #[cfg(not(target_os = "linux"))]

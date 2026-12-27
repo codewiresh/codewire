@@ -134,6 +134,11 @@ pub(crate) struct RestoreTarget {
     /// free-page-reporting balloon object and legacy `balloon: null`
     /// checkpoints for upgrade compatibility.
     pub(crate) free_page_reporting: bool,
+    /// Whether this restoring VM enables nested KVM virtualization
+    /// (`--cpus ...,nested=on` and `codewire.nested_kvm=1`). Must match the
+    /// checkpoint's `cpus.nested` and `payload.cmdline` so `nested=on` and
+    /// `nested=off` checkpoints never cross-restore.
+    pub(crate) nested_kvm: bool,
     pub(crate) vsock_cid: u32,
     /// Every disk the captured VM had, and where the restoring VM's is.
     pub(crate) disks: BTreeMap<&'static str, (RestoreDisk, PathBuf)>,
@@ -319,13 +324,23 @@ pub(crate) fn admit_and_rewrite(
         }
         _ => return refuse("its filesystem devices are not the recorded direct shares"),
     }
-    if root
+    let cpus = root
         .get("cpus")
-        .and_then(|cpus| cpus.get("boot_vcpus"))
-        .and_then(Value::as_u64)
-        != Some(u64::from(target.vcpus))
-    {
+        .and_then(Value::as_object)
+        .ok_or(RestoreConfigError::Refused("no cpus"))?;
+    if cpus.get("boot_vcpus").and_then(Value::as_u64) != Some(u64::from(target.vcpus)) {
         return refuse("its vCPU count is not the recorded one");
+    }
+    let nested_admitted = if target.nested_kvm {
+        cpus.get("nested").and_then(Value::as_bool) == Some(true)
+    } else {
+        matches!(
+            cpus.get("nested"),
+            None | Some(Value::Null) | Some(Value::Bool(false))
+        )
+    };
+    if !nested_admitted {
+        return refuse("its nested KVM setting does not match the restoring VM");
     }
     if root.get("landlock_enable").and_then(Value::as_bool) != Some(true) {
         return refuse("Landlock is off");
@@ -424,6 +439,18 @@ pub(crate) fn admit_and_rewrite(
     {
         return refuse("its payload is not a direct kernel boot");
     }
+    let cmdline = payload.get("cmdline").and_then(Value::as_str);
+    let has_nested_cmdline =
+        cmdline.is_some_and(codewire_vmm_guest_probe::hosted_control::nested_kvm_from_command_line);
+    let raw_has_nested_cmdline = cmdline.is_some_and(|text| {
+        text.split_whitespace()
+            .any(|token| token == codewire_vmm_guest_probe::hosted_control::NESTED_KVM_PARAMETER)
+    });
+    if has_nested_cmdline != target.nested_kvm || raw_has_nested_cmdline != target.nested_kvm {
+        return refuse(
+            "its kernel command line nested KVM setting does not match the restoring VM",
+        );
+    }
     payload.insert("kernel".to_owned(), path_value(&target.kernel)?);
     payload.insert("initramfs".to_owned(), path_value(&target.initramfs)?);
 
@@ -511,6 +538,7 @@ mod tests {
             memory_mib: 512,
             shared_memory: false,
             free_page_reporting: false,
+            nested_kvm: false,
             vsock_cid: 9,
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
@@ -879,6 +907,7 @@ mod tests {
             memory_mib: 512,
             shared_memory: true,
             free_page_reporting: true,
+            nested_kvm: false,
             vsock_cid: 9,
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
@@ -981,5 +1010,100 @@ mod tests {
         let plugged_rewritten: Value =
             serde_json::from_slice(&plugged_admitted.config_json).unwrap();
         assert_eq!(plugged_rewritten["memory"]["shared"], false);
+    }
+
+    #[test]
+    fn nested_kvm_restore_requires_exact_cpus_nested_and_cmdline_match() {
+        let mut nested_target = target();
+        nested_target.shared_memory = true;
+        nested_target.nested_kvm = true;
+
+        let mut nested_config = captured();
+        nested_config["cpus"]["nested"] = true.into();
+        nested_config["payload"]["cmdline"] =
+            "console=ttyS0 rdinit=/init panic=-1 codewire.nested_kvm=1".into();
+
+        // Matching nested_kvm=true checkpoint is admitted with CopyOnWrite.
+        let admitted =
+            admit_and_rewrite(&serde_json::to_vec(&nested_config).unwrap(), &nested_target)
+                .unwrap();
+        assert_eq!(admitted.memory_restore_mode, RestoreMemoryMode::CopyOnWrite);
+        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
+        assert_eq!(rewritten["cpus"]["nested"], true);
+
+        // Matching nested_kvm=false checkpoint admits explicit false, null, or omitted cpus.nested.
+        for non_nested in [Some(Value::Bool(false)), Some(Value::Null), None] {
+            let mut config = captured();
+            match non_nested {
+                Some(val) => {
+                    config["cpus"]["nested"] = val;
+                }
+                None => {
+                    config["cpus"].as_object_mut().unwrap().remove("nested");
+                }
+            }
+            assert!(admit(&config).is_ok());
+        }
+
+        // Fail closed: nested_kvm=false target MUST refuse a nested_kvm=true checkpoint.
+        assert_eq!(
+            admit(&nested_config).unwrap_err(),
+            RestoreConfigError::Refused("its nested KVM setting does not match the restoring VM")
+        );
+        let mut nested_cpus_only = captured();
+        nested_cpus_only["cpus"]["nested"] = true.into();
+        assert_eq!(
+            admit(&nested_cpus_only).unwrap_err(),
+            RestoreConfigError::Refused("its nested KVM setting does not match the restoring VM")
+        );
+        let mut nested_cmdline_only = captured();
+        nested_cmdline_only["payload"]["cmdline"] =
+            "console=ttyS0 rdinit=/init panic=-1 codewire.nested_kvm=1".into();
+        assert_eq!(
+            admit(&nested_cmdline_only).unwrap_err(),
+            RestoreConfigError::Refused(
+                "its kernel command line nested KVM setting does not match the restoring VM"
+            )
+        );
+        let mut bad_type_nested = captured();
+        bad_type_nested["cpus"]["nested"] = "false".into();
+        assert!(admit(&bad_type_nested).is_err());
+
+        // Fail closed: nested_kvm=true target MUST refuse nested_kvm=false, omitted, null, or mismatched cmdline.
+        for bad_nested in [
+            Some(Value::Bool(false)),
+            Some(Value::Null),
+            Some(Value::String("true".into())),
+            None,
+        ] {
+            let mut config = nested_config.clone();
+            match bad_nested {
+                Some(val) => {
+                    config["cpus"]["nested"] = val;
+                }
+                None => {
+                    config["cpus"].as_object_mut().unwrap().remove("nested");
+                }
+            }
+            assert_eq!(
+                admit_and_rewrite(&serde_json::to_vec(&config).unwrap(), &nested_target)
+                    .unwrap_err(),
+                RestoreConfigError::Refused(
+                    "its nested KVM setting does not match the restoring VM"
+                )
+            );
+        }
+        let mut missing_cmdline_flag = nested_config.clone();
+        missing_cmdline_flag["payload"]["cmdline"] = "console=ttyS0 rdinit=/init panic=-1".into();
+        assert_eq!(
+            admit_and_rewrite(
+                &serde_json::to_vec(&missing_cmdline_flag).unwrap(),
+                &nested_target
+            )
+            .unwrap_err(),
+            RestoreConfigError::Refused(
+                "its kernel command line nested KVM setting does not match the restoring VM"
+            )
+        );
     }
 }
