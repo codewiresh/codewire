@@ -134,6 +134,7 @@ jobs:
           BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
           BATCH: ${{ steps.selection.outputs.batch }}
           EVENT_PATH: ${{ forgejo.event_path }}
+          GITEA_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
           # The mirror's own private patterns. A finding names only the commit and
           # the pattern number; an empty variable fails closed.
@@ -156,13 +157,107 @@ jobs:
           done
           # The squash commit's message comes from the title and body. A
           # merge-queue batch already holds its squash commits, so their
-          # messages are what lands, and they are what is scanned.
+          # messages are what lands, and they are what is scanned. On a pull
+          # request, fetch the live title and body from the Forgejo API so a
+          # rerun after scrubbing the description does not replay the frozen
+          # webhook payload; any API or payload error fails closed.
           text="$(mktemp)"
+          trap 'rm -f "$text"' EXIT
           if [[ "$BATCH" == true ]]; then
+            unset GITEA_TOKEN
             git log --format=%B "$BASE_SHA..$HEAD_SHA" >"$text"
           else
-            jq -r '[.pull_request.title // "", .pull_request.body // ""] | join("\n")' \
-              "$EVENT_PATH" >"$text"
+            python3 -I - "$EVENT_PATH" "$text" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          SERVER_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:-]+$")
+          REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+          def fail(reason):
+              print(f"live pull request metadata fetch failed: {reason}", file=sys.stderr)
+              sys.exit(65)
+
+
+          event_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+          try:
+              event = json.loads(event_path.read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              fail("cannot read pull request event payload")
+          pr_event = event.get("pull_request") if isinstance(event, dict) else None
+          number = pr_event.get("number") if isinstance(pr_event, dict) else None
+          if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+              fail("event carries no valid pull request number")
+
+          server_url = os.environ.get("GITHUB_SERVER_URL", "").rstrip("/")
+          repository = os.environ.get("GITHUB_REPOSITORY", "")
+          token = os.environ.get("GITEA_TOKEN", "")
+          if not SERVER_URL_RE.fullmatch(server_url):
+              fail("invalid GITHUB_SERVER_URL")
+          if not REPOSITORY_RE.fullmatch(repository):
+              fail("invalid GITHUB_REPOSITORY")
+          if not token or any(ord(c) < 0x21 or ord(c) > 0x7E or c in '"\\' for c in token):
+              fail("GITEA_TOKEN unavailable")
+
+          url = f"{server_url}/api/v1/repos/{repository}/pulls/{number}"
+          with tempfile.TemporaryDirectory(prefix="pr-content-fetch-") as tmp:
+              cfg = Path(tmp) / "curl.cfg"
+              body_file = Path(tmp) / "body.json"
+              fd = os.open(cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                  handle.write(f'header = "Authorization: token {token}"\n')
+              try:
+                  proc = subprocess.run(
+                      [
+                          "curl", "--disable", "--silent", "--show-error",
+                          "--proto", "=https,http", "--max-redirs", "0",
+                          "--connect-timeout", "10", "--max-time", "30",
+                          "--max-filesize", "16777216",
+                          "--request", "GET",
+                          "--header", "Accept: application/json",
+                          "--config", str(cfg),
+                          "--output", str(body_file),
+                          "--write-out", "%{http_code}",
+                          "--url", url,
+                      ],
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                      timeout=60,
+                  )
+              except (OSError, subprocess.TimeoutExpired):
+                  fail("Forgejo API request failed")
+              http_code = proc.stdout.strip()
+              if proc.returncode != 0 or http_code != "200":
+                  fail(f"Forgejo API GET /pulls/{number} returned {http_code or f'curl exit {proc.returncode}'}")
+              try:
+                  data = json.loads(body_file.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  fail("Forgejo API returned malformed JSON")
+
+          if not isinstance(data, dict):
+              fail("Forgejo API returned non-object pull request payload")
+          if data.get("number") != number:
+              fail("Forgejo API returned mismatched pull request number")
+          title = data.get("title")
+          if not isinstance(title, str):
+              fail("Forgejo API pull request payload lacks a string title")
+          if "body" not in data:
+              fail("Forgejo API pull request payload lacks a body field")
+          body = data["body"]
+          if body is not None and not isinstance(body, str):
+              fail("Forgejo API pull request payload has a non-string body")
+
+          out_path.write_text(f"{title}\n{body or ''}\n", encoding="utf-8")
+          PY
+            unset GITEA_TOKEN
           fi
           CI=true bash "$trusted/check-mirror-content.sh" --pull-request --no-gitleaks \
             --patterns "$trusted/public-content-patterns.txt" --message-file "$text" \

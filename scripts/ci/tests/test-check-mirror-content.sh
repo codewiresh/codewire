@@ -422,6 +422,241 @@ if grep -Fq 'MIRROR_CONTENT_LOCAL_TEST' "$APPROVAL"; then
   fail 'the supply-chain scan runs the content scan as a local test'
 fi
 
+# On pull_request_target, source-approval.yml fetches the live PR title and body
+# from the Forgejo API instead of replaying the frozen webhook payload, strips
+# GITEA_TOKEN before running check-mirror-content.sh, and fails closed on any
+# API or payload error.
+content_step="$work/content-scan-step.yml"
+awk '/^      - name: Refuse private content before merge$/ { found = 1 }
+     found && /^      - name:/ && !/Refuse private content before merge$/ { exit }
+     found { print }' "$APPROVAL" >"$content_step"
+grep -Fq 'unset GITEA_TOKEN' "$content_step" ||
+  fail 'the content scan step does not unset GITEA_TOKEN before running check-mirror-content.sh'
+if grep -Fq '.pull_request.body' "$content_step" || grep -Fq '.pull_request.title' "$content_step"; then
+  fail 'the content scan step still reads PR title/body from the frozen webhook payload'
+fi
+pr_fetcher="$work/fetch-live-pr-text.py"
+awk '/^            python3 -I - "\$EVENT_PATH" "\$text" <<'\''PY'\''$/ { capture = 1; next }
+     capture && /^          PY$/ { exit }
+     capture { sub(/^          /, ""); print }' "$content_step" >"$pr_fetcher"
+[[ "$(grep -c . "$pr_fetcher")" -gt 30 ]] ||
+  fail 'live PR metadata fetcher Python block could not be extracted from source-approval.yml'
+
+git -C "$repo" checkout -q -b live-pr-test "$base"
+commit_file clean-live.txt 'plain' 'feat: clean commit'
+live_head="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -q main
+python3 -I - "$pr_fetcher" "$repo" "$base" "$live_head" "$private_patterns" "$work/live-pr" <<'PY' ||
+import http.server
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import threading
+
+fetcher_path = Path(sys.argv[1])
+repo = Path(sys.argv[2])
+base_sha, head_sha, private_patterns = sys.argv[3], sys.argv[4], sys.argv[5]
+root = Path(sys.argv[6])
+root.mkdir(parents=True, exist_ok=True)
+TOKEN = "synthetic-content-scan-token"
+
+
+class FakeForgejo:
+    def __init__(self):
+        self.status = 200
+        self.raw_body = None
+        self.payload = None
+        self.expected_token = TOKEN
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path != "/api/v1/repos/codewire/codewire/pulls/8851":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if outer.expected_token and self.headers.get("Authorization") != f"token {outer.expected_token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"message":"unauthorized"}')
+                    return
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if outer.raw_body is not None:
+                    self.wfile.write(outer.raw_body)
+                else:
+                    self.wfile.write(json.dumps(outer.payload).encode("utf-8"))
+
+        class Server(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def run_fetch(event_obj, *, server_url, repository="codewire/codewire", token=TOKEN):
+    event_file = root / "event.json"
+    out_file = root / "pr-text.txt"
+    out_file.unlink(missing_ok=True)
+    event_file.write_text(json.dumps(event_obj), encoding="utf-8")
+    env = dict(os.environ)
+    env["GITHUB_SERVER_URL"] = server_url
+    env["GITHUB_REPOSITORY"] = repository
+    if token is None:
+        env.pop("GITEA_TOKEN", None)
+    else:
+        env["GITEA_TOKEN"] = token
+    res = subprocess.run(
+        [sys.executable, "-I", str(fetcher_path), str(event_file), str(out_file)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return res, out_file
+
+
+def run_mirror_scan(message_file):
+    env = {
+        "PATH": os.environ["PATH"],
+        "CI": "true",
+        "MIRROR_PRIVATE_CONTENT_PATTERNS": private_patterns,
+    }
+    return subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts/ci/release/check-mirror-content.sh"),
+            "--pull-request",
+            "--no-gitleaks",
+            "--patterns",
+            str(repo / "scripts/ci/release/public-content-patterns.txt"),
+            "--message-file",
+            str(message_file),
+            base_sha,
+            head_sha,
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+forge = FakeForgejo()
+try:
+    dirty_event = {
+        "pull_request": {
+            "number": 8851,
+            "title": "fix: wire build-box-7 in",
+            "body": "Saw failure on build-box-7.",
+        }
+    }
+    clean_event = {
+        "pull_request": {
+            "number": 8851,
+            "title": "fix: clean title",
+            "body": "Clean body.",
+        }
+    }
+
+    # 1. Rerun after scrubbing dirty PR body/title: live API is clean -> passes.
+    forge.status = 200
+    forge.raw_body = None
+    forge.payload = {"number": 8851, "title": "fix: clean title", "body": "Scrubbed body."}
+    res, out_file = run_fetch(dirty_event, server_url=forge.url)
+    assert res.returncode == 0, res.stderr
+    scan = run_mirror_scan(out_file)
+    assert scan.returncode == 0, scan.stderr
+
+    # 2. Live API returns null body with clean title -> passes.
+    forge.payload = {"number": 8851, "title": "fix: clean title", "body": None}
+    res, out_file = run_fetch(dirty_event, server_url=forge.url)
+    assert res.returncode == 0, res.stderr
+    scan = run_mirror_scan(out_file)
+    assert scan.returncode == 0, scan.stderr
+
+    # 3. Clean webhook payload, but live PR body was edited to add a private name -> refused.
+    forge.payload = {"number": 8851, "title": "fix: clean title", "body": "Added build-box-7 later."}
+    res, out_file = run_fetch(clean_event, server_url=forge.url)
+    assert res.returncode == 0, res.stderr
+    scan = run_mirror_scan(out_file)
+    assert scan.returncode != 0 and "private pattern 3 found in the pull request title or body" in scan.stderr, scan.stderr
+
+    # 4. Clean webhook payload, but live PR title was edited to add a private name -> refused.
+    forge.payload = {"number": 8851, "title": "fix: build-box-7 title", "body": "Clean body."}
+    res, out_file = run_fetch(clean_event, server_url=forge.url)
+    assert res.returncode == 0, res.stderr
+    scan = run_mirror_scan(out_file)
+    assert scan.returncode != 0 and "private pattern 3 found in the pull request title or body" in scan.stderr, scan.stderr
+
+    # 5. API HTTP errors fail closed (exit 65) and never print the token.
+    for code in (500, 404):
+        forge.status = code
+        forge.payload = {"message": "error"}
+        res, out_file = run_fetch(clean_event, server_url=forge.url)
+        assert res.returncode == 65, f"HTTP {code} exited {res.returncode}"
+        assert TOKEN not in res.stderr and not out_file.exists()
+
+    forge.status = 200
+    forge.payload = {"number": 8851, "title": "ok", "body": "ok"}
+    res, out_file = run_fetch(clean_event, server_url=forge.url, token="wrong-token")
+    assert res.returncode == 65 and "wrong-token" not in res.stderr and not out_file.exists()
+
+    # 6. Malformed or unexpected API payloads fail closed (exit 65).
+    forge.status = 200
+    forge.raw_body = b"not-json{"
+    res, _ = run_fetch(clean_event, server_url=forge.url)
+    assert res.returncode == 65
+    forge.raw_body = None
+    for bad_payload in (
+        [{"number": 8851, "title": "x", "body": "y"}],
+        {"number": 9999, "title": "x", "body": "y"},
+        {"number": 8851, "body": "y"},
+        {"number": 8851, "title": 123, "body": "y"},
+        {"number": 8851, "title": None, "body": "y"},
+        {"number": 8851, "title": "x"},
+        {"number": 8851, "title": "x", "body": ["bad"]},
+    ):
+        forge.payload = bad_payload
+        res, out_file = run_fetch(clean_event, server_url=forge.url)
+        assert res.returncode == 65, f"payload {bad_payload!r} exited {res.returncode}"
+        assert not out_file.exists()
+
+    # 7. Invalid event or environment fails closed (exit 65).
+    forge.payload = {"number": 8851, "title": "ok", "body": "ok"}
+    for bad_event in ({}, {"pull_request": {"number": 0}}, {"pull_request": {"number": True}}, {"pull_request": {"number": "8851"}}):
+        res, _ = run_fetch(bad_event, server_url=forge.url)
+        assert res.returncode == 65, f"event {bad_event!r} exited {res.returncode}"
+    res, _ = run_fetch(clean_event, server_url=forge.url, token=None)
+    assert res.returncode == 65
+    res, _ = run_fetch(clean_event, server_url="ftp://bad.invalid")
+    assert res.returncode == 65
+    res, _ = run_fetch(clean_event, server_url=forge.url, repository="../escape")
+    assert res.returncode == 65
+finally:
+    forge.close()
+
+# 8. Unreachable server fails closed (exit 65).
+res, _ = run_fetch(clean_event, server_url=forge.url)
+assert res.returncode == 65
+PY
+  fail 'live PR metadata fetch contract in source-approval.yml failed'
+git -C "$repo" branch -q -D live-pr-test
+
 # The mirror script scans the pending range before it pushes.
 scan_line="$(grep -n 'check-mirror-content.sh' "$MIRROR" | head -1 | cut -d: -f1)"
 push_line="$(grep -n 'push github HEAD:refs/heads/main' "$MIRROR" | head -1 | cut -d: -f1)"
