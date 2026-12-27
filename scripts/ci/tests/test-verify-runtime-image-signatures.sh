@@ -112,6 +112,16 @@ printf '\n' >>"$DOCKER_LOG"
 case "${1:-} ${2:-}" in
   'login registry.example.invalid')
     [[ "$(cat)" == synthetic-pull-password ]]
+    if [[ -n "${FAKE_LOGIN_FAIL_STATE:-}" && "${FAKE_LOGIN_FAIL_COUNT:-0}" -gt 0 ]]; then
+      seen=0
+      [[ ! -f "$FAKE_LOGIN_FAIL_STATE" ]] || seen="$(<"$FAKE_LOGIN_FAIL_STATE")"
+      seen=$((seen + 1))
+      printf '%s\n' "$seen" >"$FAKE_LOGIN_FAIL_STATE"
+      if [[ "$seen" -le "$FAKE_LOGIN_FAIL_COUNT" ]]; then
+        printf '%s\n' "${FAKE_LOGIN_ERROR:-Error response from daemon: Get \"https://registry.example.invalid/v2/\": read: connection reset by peer}" >&2
+        exit 1
+      fi
+    fi
     mkdir -p "${DOCKER_CONFIG:?}"
     printf '{}\n' >"$DOCKER_CONFIG/config.json"
     ;;
@@ -452,5 +462,98 @@ fi
 if CODEWIRE_REQUIRE_OS_SCAN=maybe run_verifier_os_scan "$bundle" "$public_key" >/dev/null 2>&1; then
   fail 'invalid CODEWIRE_REQUIRE_OS_SCAN value was accepted'
 fi
+
+# Bounded transient-network retry on docker login (For #3013):
+# - transient TCP reset / TLS timeout / 5xx recover within 3 attempts;
+# - single-image stdout stays clean (only source SHA) and password never leaks;
+# - exhausted transient errors fail closed after 3 attempts;
+# - auth/credential errors and non-transient errors fail fast on attempt 1.
+: >"$signatures"
+printf '%s kvm-device-plugin %s main-ci\n' "$plugin_ref" "$source_sha" >>"$signatures"
+
+# 1) Two transient connection resets recover on attempt 3 for --kvm-device-plugin.
+: >"$docker_log"
+login_state="$work/login-reset.state"
+rm -f "$login_state"
+CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS=0 \
+  FAKE_LOGIN_FAIL_STATE="$login_state" \
+  FAKE_LOGIN_FAIL_COUNT=2 \
+  FAKE_LOGIN_ERROR='Error response from daemon: Get "https://registry.example.invalid/v2/": read tcp 10.0.0.1:41234->10.0.0.2:443: read: connection reset by peer' \
+  verify_plugin "$plugin_ref" >"$work/login-reset.out" 2>"$work/login-reset.err" || {
+  cat "$work/login-reset.err" >&2
+  fail 'transient connection reset on docker login did not recover on retry'
+}
+[[ "$(cat "$work/login-reset.out")" == "$source_sha" ]] ||
+  fail "retry logging polluted --kvm-device-plugin stdout: $(cat "$work/login-reset.out")"
+[[ "$(grep -c '^login ' "$docker_log")" -eq 3 ]] ||
+  fail "expected 3 docker login attempts on 2 transient resets, got $(grep -c '^login ' "$docker_log")"
+[[ "$(grep -Fc '[registry-login] transient network failure for registry.example.invalid' "$work/login-reset.err")" -eq 2 ]] ||
+  fail 'transient login retries were not logged to stderr'
+if grep -rq 'synthetic-pull-password' "$work/login-reset.out" "$work/login-reset.err"; then
+  fail 'transient login retry exposed the registry credential'
+fi
+
+# 2) Transient TLS handshake timeout and HTTP 503 recover on retry.
+for transient_err in \
+  'Error response from daemon: Get "https://registry.example.invalid/v2/": net/http: TLS handshake timeout' \
+  'Error response from daemon: login attempt to https://registry.example.invalid/v2/ failed with status: 503 Service Unavailable'; do
+  : >"$docker_log"
+  rm -f "$login_state"
+  CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS=0 \
+    FAKE_LOGIN_FAIL_STATE="$login_state" \
+    FAKE_LOGIN_FAIL_COUNT=1 \
+    FAKE_LOGIN_ERROR="$transient_err" \
+    verify_plugin "$plugin_ref" >"$work/login-transient.out" 2>"$work/login-transient.err" || {
+    cat "$work/login-transient.err" >&2
+    fail "transient login error did not recover: $transient_err"
+  }
+  [[ "$(grep -c '^login ' "$docker_log")" -eq 2 ]] ||
+    fail "expected 2 docker login attempts for transient error ($transient_err), got $(grep -c '^login ' "$docker_log")"
+done
+
+# 3) Persistent transient errors fail closed after 3 bounded attempts.
+: >"$docker_log"
+rm -f "$login_state"
+if CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS=0 \
+    FAKE_LOGIN_FAIL_STATE="$login_state" \
+    FAKE_LOGIN_FAIL_COUNT=5 \
+    FAKE_LOGIN_ERROR='Error response from daemon: Get "https://registry.example.invalid/v2/": read: connection reset by peer' \
+    verify_plugin "$plugin_ref" >"$work/login-exhausted.out" 2>"$work/login-exhausted.err"; then
+  fail 'exhausted transient docker login failures unexpectedly succeeded'
+fi
+[[ "$(grep -c '^login ' "$docker_log")" -eq 3 ]] ||
+  fail "exhausted transient login did not stop at 3 attempts: $(grep -c '^login ' "$docker_log")"
+grep -Fq '[registry-login] class=transient-exhausted host=registry.example.invalid attempts=3' "$work/login-exhausted.err" ||
+  fail 'exhausted transient login did not log transient-exhausted marker'
+
+# 4) Auth/credential errors and non-transient daemon errors fail fast on attempt 1.
+for fast_fail_err in \
+  'Error response from daemon: login attempt to https://registry.example.invalid/v2/ failed with status: 401 Unauthorized' \
+  'Error response from daemon: Get "https://registry.example.invalid/v2/": unauthorized: authentication required' \
+  'Error response from daemon: login attempt to https://registry.example.invalid/v2/ failed with status: 403 Forbidden' \
+  'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'; do
+  : >"$docker_log"
+  rm -f "$login_state"
+  if CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS=0 \
+      FAKE_LOGIN_FAIL_STATE="$login_state" \
+      FAKE_LOGIN_FAIL_COUNT=5 \
+      FAKE_LOGIN_ERROR="$fast_fail_err" \
+      verify_plugin "$plugin_ref" >"$work/login-fastfail.out" 2>"$work/login-fastfail.err"; then
+    fail "non-transient login error unexpectedly succeeded: $fast_fail_err"
+  fi
+  [[ "$(grep -c '^login ' "$docker_log")" -eq 1 ]] ||
+    fail "non-transient login error was retried ($fast_fail_err): $(grep -c '^login ' "$docker_log") attempts"
+  if grep -Fq '[registry-login] transient network failure' "$work/login-fastfail.err"; then
+    fail "non-transient login error logged transient retry ($fast_fail_err)"
+  fi
+done
+
+# 5) Invalid retry delay value fails with exit 2.
+set +e
+CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS=abc verify_plugin "$plugin_ref" >/dev/null 2>&1
+bad_delay_status=$?
+set -e
+[[ "$bad_delay_status" -eq 2 ]] ||
+  fail "invalid CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS exited with $bad_delay_status, expected 2"
 
 printf '[test-verify-runtime-image-signatures] Production signature reuse contract passed\n'

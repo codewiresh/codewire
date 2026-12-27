@@ -35,6 +35,11 @@ case "${CODEWIRE_REQUIRE_OS_SCAN:-0}" in
     exit 2
     ;;
 esac
+registry_login_retry_delay="${CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS:-1}"
+[[ "$registry_login_retry_delay" =~ ^[0-9]{1,3}$ ]] || {
+  echo 'CODEWIRE_REGISTRY_LOGIN_RETRY_DELAY_SECONDS must be 0-999' >&2
+  exit 2
+}
 if [[ "${1:-}" == --require-os-scan ]]; then
   require_os_scan=true
   shift
@@ -124,14 +129,63 @@ else
   }
 fi
 
+registry_login_auth_error() {
+  grep -Eqi \
+    '(unauthorized|authorization failed|failed to authorize|authentication required|incorrect username or password|invalid username or password|access denied|status[^[:cntrl:]]*40[13]|http[[:space:]]+40[13])' \
+    "$1"
+}
+
+registry_login_transient_error() {
+  if registry_login_auth_error "$1"; then
+    return 1
+  fi
+  grep -Eqi \
+    '(connection reset by peer|tls handshake timeout|i/o timeout|connection timed out|context deadline exceeded|unexpected eof|: eof([^a-z0-9]|$)|broken pipe|dial (tcp|udp)[^[:cntrl:]]*(i/o timeout|connection refused|network is unreachable)|connection refused|temporary failure in name resolution|no such host|server misbehaving|status[^[:cntrl:]]*(429|5[0-9]{2})|http[[:space:]]+(429|5[0-9]{2})|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)' \
+    "$1"
+}
+
+registry_login_host() {
+  local registry_host="$1" username_file="$2" password_file="$3"
+  local login_error attempt registry_username wait_seconds
+  local max_attempts=3
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    login_error="$(mktemp "$work/login-error.XXXXXX")"
+    registry_username="$(<"$username_file")"
+    [[ -n "$registry_username" && "$registry_username" != *$'\n'* ]] || {
+      echo 'Registry username is malformed' >&2
+      return 1
+    }
+    if DOCKER_CONFIG="$docker_config" docker login "$registry_host" \
+      --username "$registry_username" \
+      --password-stdin <"$password_file" \
+      >/dev/null 2>"$login_error"; then
+      return 0
+    fi
+    if registry_login_transient_error "$login_error"; then
+      if [ "$attempt" -lt "$max_attempts" ]; then
+        wait_seconds=$((registry_login_retry_delay << (attempt - 1)))
+        printf '[registry-login] transient network failure for %s; retrying in %ds (attempt %d/%d)\n' \
+          "$registry_host" "$wait_seconds" "$((attempt + 1))" "$max_attempts" >&2
+        if [ "$wait_seconds" -gt 0 ]; then
+          sleep "$wait_seconds"
+        fi
+        continue
+      fi
+      printf '[registry-login] class=transient-exhausted host=%s attempts=%d\n' \
+        "$registry_host" "$max_attempts" >&2
+    fi
+    echo "Unable to authenticate to registry $registry_host" >&2
+    sed -n '1,20p' "$login_error" >&2
+    return 1
+  done
+}
+
 # Verification needs only read access: use the pull identity every deployment
 # uses, never the publisher.
 # Its progress line goes to stderr, so --egress and --pod-runtime print only source SHAs.
 "${OPENBAO_HARBOR_CREDENTIAL_FETCHER:-$ROOT/scripts/ci/setup/fetch-openbao-harbor-credentials.sh}" --pull \
   "$work/harbor-username" "$work/harbor-password" >&2
-DOCKER_CONFIG="$docker_config" docker login "$HARBOR_HOST" \
-  --username "$(<"$work/harbor-username")" \
-  --password-stdin <"$work/harbor-password" >/dev/null
+registry_login_host "$HARBOR_HOST" "$work/harbor-username" "$work/harbor-password"
 shred -u "$work/harbor-password" 2>/dev/null || rm -f "$work/harbor-password"
 
 docker image inspect --format '{{.Id}}' "$COSIGN_IMAGE" >/dev/null 2>&1 || {
