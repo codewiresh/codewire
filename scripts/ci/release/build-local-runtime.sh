@@ -145,6 +145,10 @@ case "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" in
        die "set LOCAL_RUNTIME_BUILD_ONLY or LOCAL_RUNTIME_LINUX_X86_64_ONLY, not both" ;;
   *) die "LOCAL_RUNTIME_LINUX_X86_64_ONLY may be only 1" ;;
 esac
+case "${LOCAL_RUNTIME_MISSING_PARTS_FILE:-}" in
+  ''|/*) ;;
+  *) die "LOCAL_RUNTIME_MISSING_PARTS_FILE must be an absolute path" ;;
+esac
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 release_dir="$root/scripts/ci/release"
@@ -176,6 +180,25 @@ fetch() {
   local url="$1" digest="$2" target="$3"
   "$release_dir/fetch-pinned.sh" "$url" "$digest" "$target" || die "download failed: $url"
 }
+# Record every missing slow part (part + recipe SHA) for callers, report them
+# on stderr, and exit 4.
+report_missing_parts() {
+  local entry part recipe formatted=""
+  if [ -n "${LOCAL_RUNTIME_MISSING_PARTS_FILE:-}" ]; then
+    : >"$LOCAL_RUNTIME_MISSING_PARTS_FILE"
+  fi
+  for entry in "$@"; do
+    part="${entry%% *}"
+    recipe="${entry#* }"
+    if [ -n "${LOCAL_RUNTIME_MISSING_PARTS_FILE:-}" ]; then
+      printf '%s %s\n' "$part" "$recipe" >>"$LOCAL_RUNTIME_MISSING_PARTS_FILE"
+    fi
+    formatted+="${formatted:+, }$part (recipe $recipe)"
+  done
+  echo "build-local-runtime: missing cached slow part(s): $formatted; this run builds no slow parts (cli-release.yaml populates cw/v1/runtime-parts/)" >&2
+  exit 4
+}
+
 # A cached part, or a build the caller asks for; returns 0 when cached, 1 to
 # build it, and 2 for an x86_64 kernel that LOCAL_RUNTIME_BUILD_ONLY leaves out.
 cached() {
@@ -188,12 +211,14 @@ cached() {
          case "$part" in
            kernel-x86_64|cloud-hypervisor-x86_64|igvm-stage0-x86_64) return 2 ;;
          esac
-         echo "build-local-runtime: $part is not cached and this run builds only $LOCAL_RUNTIME_BUILD_ONLY" >&2
+         if [ -n "${LOCAL_RUNTIME_MISSING_PARTS_FILE:-}" ]; then
+           printf '%s %s\n' "$part" "$recipe" >"$LOCAL_RUNTIME_MISSING_PARTS_FILE"
+         fi
+         echo "build-local-runtime: $part (recipe $recipe) is not cached and this run builds only $LOCAL_RUNTIME_BUILD_ONLY" >&2
          exit 4
        fi
        if [ -n "${LOCAL_RUNTIME_NO_BUILD:-}" ]; then
-         echo "build-local-runtime: $part is not cached and this run builds no slow parts" >&2
-         exit 4
+         report_missing_parts "$part $recipe"
        fi
        return 1 ;;
     *) die "the $part cache could not be read" ;;
@@ -294,8 +319,8 @@ json.dump({"macos": platform.mac_ver()[0],
 
 # Whether each slow part of this side is cached, without reading its blobs.
 check() {
-  local part missing=0 status recipe
-  local -a facts=()
+  local part status recipe
+  local -a facts=() missing=()
   if [ "$mode" = macos ]; then
     host_facts
     facts=(--host-facts "$work/host.json")
@@ -307,11 +332,11 @@ check() {
     python3 "$parts" present --part "$part" --recipe "$recipe" || status=$?
     case "$status" in
       0) ;;
-      3) missing=1 ;;
+      3) missing+=("$part $recipe") ;;
       *) die "the $part cache could not be read" ;;
     esac
   done
-  [ "$missing" = 0 ] || exit 4
+  [ "${#missing[@]}" -eq 0 ] || report_missing_parts "${missing[@]}"
 }
 
 # The pinned kernel source and bc, once for every kernel this run builds.
@@ -584,7 +609,11 @@ igvm_stage0_build() {
 linux() {
   job_container_args=()
   [ -z "${LOCAL_RUNTIME_JOB_CONTAINER:-}" ] || job_container_args=(--job-container "$LOCAL_RUNTIME_JOB_CONTAINER")
-  # The slow parts first: with LOCAL_RUNTIME_NO_BUILD a miss stops here.
+  # The slow parts first: with LOCAL_RUNTIME_NO_BUILD check every part up front
+  # so a miss reports all missing parts and recipes without downloading blobs.
+  if [ -n "${LOCAL_RUNTIME_NO_BUILD:-}" ]; then
+    check
+  fi
   kernels_missing=()
   linux_parts_missing=()
   linux_target=true

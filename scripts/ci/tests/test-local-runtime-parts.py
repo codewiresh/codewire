@@ -419,6 +419,14 @@ class BuildScriptTest(unittest.TestCase):
             result = self.run_script(*args)
             self.assertEqual(result.returncode, 1, args)
             self.assertIn(message, result.stderr)
+        rel_missing = subprocess.run(
+            ["bash", str(ROOT / "scripts/ci/release/build-local-runtime.sh"), "linux", *release_args,
+             "--output", str(output)],
+            capture_output=True, text=True, check=False,
+            env={**os.environ, "LOCAL_RUNTIME_MISSING_PARTS_FILE": "relative.txt"}, timeout=60,
+        )
+        self.assertEqual(rel_missing.returncode, 1)
+        self.assertIn("LOCAL_RUNTIME_MISSING_PARTS_FILE must be an absolute path", rel_missing.stderr)
         self.assertFalse(output.exists())
 
     def test_a_dispatch_may_build_only_the_arm64_kernel(self):
@@ -1156,7 +1164,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "if cmd == 'recipe':\n"
             "    print('a' * 64)\n"
             "    sys.exit(0)\n"
-            "if cmd == 'fetch':\n"
+            "if cmd in ('present', 'fetch'):\n"
             "    sys.exit(3)\n"
             "sys.exit(1)\n"
         )
@@ -1230,6 +1238,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "cmd = sys.argv[1]\n"
             "if cmd == 'recipe':\n"
             "    print('a' * 64)\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'present':\n"
             "    sys.exit(0)\n"
             "if cmd == 'fetch':\n"
             "    d = Path(sys.argv[sys.argv.index('--dir') + 1])\n"
@@ -1512,6 +1522,85 @@ class ScratchDiskBoundTest(unittest.TestCase):
         cw_builds2 = [r for r in builds2 if r["kind"] == "cw"]
         self.assertEqual([(r["kind"], r["target"]) for r in cw_builds2], [("cw", "x86_64-unknown-linux-musl")])
         self.assertEqual(cw_builds2[0]["jobs"], "3")
+
+    def test_no_build_reports_all_missing_parts_and_recipes(self):
+        base = fx.scratch("runtime-missing-parts.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, bin_dir, head, _ = self._make_orchestrator_harness(base)
+        recipes = {
+            "kernel-arm64": "1" * 64,
+            "kernel-x86_64": "2" * 64,
+            "cloud-hypervisor-x86_64": "93a64d6d" + "3" * 56,
+            "igvm-stage0-x86_64": "4" * 64,
+        }
+        missing_set = {"cloud-hypervisor-x86_64", "igvm-stage0-x86_64"}
+        fetch_marker = base / "fetch-called"
+        (repo / "scripts/ci/release/local_runtime_parts.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"RECIPES = {recipes!r}\n"
+            f"MISSING = {missing_set!r}\n"
+            f"FETCH_MARKER = Path({str(fetch_marker)!r})\n"
+            "cmd = sys.argv[1]\n"
+            "part = sys.argv[sys.argv.index('--part') + 1]\n"
+            "if cmd == 'recipe':\n"
+            "    print(RECIPES[part])\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'present':\n"
+            "    sys.exit(3 if part in MISSING else 0)\n"
+            "if cmd == 'fetch':\n"
+            "    FETCH_MARKER.write_text(part)\n"
+            "    sys.exit(3 if part in MISSING else 0)\n"
+            "sys.exit(1)\n"
+        )
+        out_parent = base / "out-parent"
+        out_parent.mkdir()
+        missing_file = base / "missing-parts.txt"
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(base),
+            "CI": "true",
+            "LOCAL_RUNTIME_NO_BUILD": "1",
+            "LOCAL_RUNTIME_LINUX_X86_64_ONLY": "1",
+            "LOCAL_RUNTIME_MISSING_PARTS_FILE": str(missing_file),
+        }
+        result = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3", "--output", str(out_parent / "out")],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(result.returncode, 4, result.stderr + result.stdout)
+        self.assertFalse(fetch_marker.exists(), "LOCAL_RUNTIME_NO_BUILD=1 should check presence before fetching blobs")
+        self.assertIn(f"cloud-hypervisor-x86_64 (recipe {recipes['cloud-hypervisor-x86_64']})", result.stderr)
+        self.assertIn(f"igvm-stage0-x86_64 (recipe {recipes['igvm-stage0-x86_64']})", result.stderr)
+        self.assertNotIn("kernel-arm64", result.stderr)
+        self.assertNotIn("kernel-x86_64", result.stderr)
+        self.assertIn("cli-release.yaml populates cw/v1/runtime-parts/", result.stderr)
+        self.assertEqual(
+            missing_file.read_text().splitlines(),
+            [
+                f"cloud-hypervisor-x86_64 {recipes['cloud-hypervisor-x86_64']}",
+                f"igvm-stage0-x86_64 {recipes['igvm-stage0-x86_64']}",
+            ],
+        )
+
+        # --check also reports exact missing parts and recipes.
+        missing_file.unlink()
+        check_res = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux", "--check"],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(check_res.returncode, 4, check_res.stderr + check_res.stdout)
+        self.assertIn(f"cloud-hypervisor-x86_64 (recipe {recipes['cloud-hypervisor-x86_64']})", check_res.stderr)
+        self.assertIn(f"igvm-stage0-x86_64 (recipe {recipes['igvm-stage0-x86_64']})", check_res.stderr)
+        self.assertEqual(
+            missing_file.read_text().splitlines(),
+            [
+                f"cloud-hypervisor-x86_64 {recipes['cloud-hypervisor-x86_64']}",
+                f"igvm-stage0-x86_64 {recipes['igvm-stage0-x86_64']}",
+            ],
+        )
 
     def _make_fake_initramfs_toolchain(self, base):
         bin_dir = base / "fake-bin"

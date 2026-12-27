@@ -740,7 +740,15 @@ grep -Fq "if: \${{ steps.in-flight.outputs.in_flight == 'false' }}" <<<"$pod_bui
 grep -Fq "scripts/ci/images/pod-runtime-image-tag.sh exists" <<<"$pod_build_job" ||
   fail 'the pod-runtime build does not look for a signed image of its inputs first'
 grep -Fq 'LOCAL_RUNTIME_NO_BUILD=1' <<<"$pod_build_job" ||
-  fail 'the pod-runtime build may build a kernel instead of skipping on a cache miss'
+  fail 'the pod-runtime build may build a slow part instead of skipping on a cache miss'
+grep -Fq 'LOCAL_RUNTIME_MISSING_PARTS_FILE="$missing_file"' <<<"$pod_build_job" ||
+  fail 'the pod-runtime build does not capture missing runtime parts and recipes'
+if grep -Fq 'a runtime kernel is not in the parts cache' <<<"$pod_build_job"; then
+  fail 'the pod-runtime build still prints the misleading kernel-only cache-miss warning'
+fi
+grep -Fq 'missing cached runtime part(s) in cw/v1/runtime-parts/: $missing_parts; cli-release.yaml populates runtime-parts' <<<"$pod_build_job" &&
+  grep -Fq 'GITHUB_STEP_SUMMARY' <<<"$pod_build_job" ||
+  fail 'the pod-runtime build does not report missing runtime part names, recipes and cli-release.yaml in warning and summary'
 grep -Fq 'select-protected-rust-cache.sh' <<<"$pod_build_job" &&
   grep -Fq 'shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"' <<<"$pod_build_job" ||
   fail 'the pod-runtime build does not select and remove the protected R2 compiler cache credential'

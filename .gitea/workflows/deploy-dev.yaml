@@ -1306,9 +1306,10 @@ jobs:
   # deployment runs. It builds only on the run that holds the delivery turn, so
   # a deferred or replaced commit never builds and nothing on the delivery path
   # needs it. It consumes nothing from publish-runtime-images, so it starts in
-  # parallel right after dev-delivery-turn. Its local runtime takes the kernels
-  # from the release parts cache and never builds one: a cache miss skips the
-  # image for this commit, and the pin stays where it was.
+  # parallel right after dev-delivery-turn. Its local runtime takes slow parts
+  # (kernels, cloud-hypervisor, igvm-stage0) only from the release parts cache
+  # and never builds one: a cache miss skips the image for this commit, and the
+  # pin stays where it was.
   build-pod-runtime-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the pod-runtime image
@@ -1361,8 +1362,9 @@ jobs:
 
       # The release's own Linux side, from this commit: the guest root and the
       # sealed cw runtime built here in their pinned Rust containers (never on
-      # the runner's toolchain), the kernels only from the parts cache
-      # (LOCAL_RUNTIME_NO_BUILD), whose miss exits 4 and skips the image.
+      # the runner's toolchain), and the slow parts (kernels, cloud-hypervisor,
+      # igvm-stage0) only from the parts cache (LOCAL_RUNTIME_NO_BUILD), whose
+      # miss exits 4 and skips the image.
       # The image needs only the Linux x86_64 target, so the aarch64 parts the
       # macOS target needs are left out (LOCAL_RUNTIME_LINUX_X86_64_ONLY).
       # This job runs in parallel with the delivery image builds (which offload
@@ -1385,13 +1387,40 @@ jobs:
           set -euo pipefail
           work="$GITHUB_WORKSPACE/.local-runtime"
           mkdir -m 0700 "$work" "$work/tmp"
+          missing_file="$work/missing-runtime-parts.txt"
           status=0
           TMPDIR="$work/tmp" LOCAL_RUNTIME_JOB_CONTAINER="${HOSTNAME:?}" LOCAL_RUNTIME_NO_BUILD=1 \
+            LOCAL_RUNTIME_MISSING_PARTS_FILE="$missing_file" \
             LOCAL_RUNTIME_LINUX_X86_64_ONLY=1 LOCAL_RUNTIME_CPUS=16 LOCAL_RUNTIME_JOBS=12 CARGO_BUILD_JOBS=4 \
             scripts/ci/release/build-local-runtime.sh linux --source-sha "$GITHUB_SHA" \
             --version "v0.0.0-main.${GITHUB_SHA:0:12}" --output "$work/linux" || status=$?
           if [ "$status" -eq 4 ]; then
-            echo "::warning::a runtime kernel is not in the parts cache; no pod-runtime image for this commit"
+            missing_parts=""
+            if [ -s "$missing_file" ]; then
+              while IFS=' ' read -r part recipe; do
+                [ -n "$part" ] || continue
+                missing_parts+="${missing_parts:+, }$part (recipe $recipe)"
+              done <"$missing_file"
+            fi
+            if [ -z "$missing_parts" ]; then
+              missing_parts="unknown slow runtime part(s)"
+            fi
+            echo "::warning::missing cached runtime part(s) in cw/v1/runtime-parts/: $missing_parts; cli-release.yaml populates runtime-parts; no pod-runtime image for this commit"
+            {
+              echo "### Pod-runtime image skipped"
+              echo ""
+              echo "Missing cached runtime part(s) in \`cw/v1/runtime-parts/\`:"
+              if [ -s "$missing_file" ]; then
+                while IFS=' ' read -r part recipe; do
+                  [ -n "$part" ] || continue
+                  echo "- \`$part\` (recipe \`$recipe\`)"
+                done <"$missing_file"
+              else
+                echo "- $missing_parts"
+              fi
+              echo ""
+              echo "\`cli-release.yaml\` populates \`cw/v1/runtime-parts/\`; no pod-runtime image was built for this commit."
+            } >>"$GITHUB_STEP_SUMMARY"
             echo 'built=false' >>"$GITHUB_OUTPUT"
             exit 0
           fi
