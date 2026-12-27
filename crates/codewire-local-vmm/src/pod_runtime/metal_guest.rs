@@ -75,6 +75,12 @@ pub struct MetalHostedGuestConfig {
     /// daemon (e.g. `CODEWIRE_WORKSPACE_BINDING_URL`, `CODEWIRE_EGRESS_STREAM_ADDR`,
     /// `CODEWIRE_WORKSPACE_BINDING_ADDR`, `CODEWIRE_API_ADDR`, `CODEWIRE_CLUSTER_DNS_IP`).
     pub hosted_env: BTreeMap<String, String>,
+    /// Optional literal `IPv4:port` of the in-cluster pull-through OCI mirror
+    /// (e.g. `10.44.0.50:5000`), used strictly by the isolated Phase 1 OCI
+    /// pull VM for unauthenticated public-registry pulls and never passed to
+    /// Phase 2 workspace daemons (`HostedSettings.environment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_mirror_addr: Option<String>,
     /// Optional runtime artifacts + `cw-runtime` disk already admitted by the
     /// trusted parent `cw-metal-worker` daemon at startup (#8109). The child
     /// supervisor still verifies every entry against on-disk `artifacts.lock`
@@ -962,17 +968,7 @@ pub async fn pull_metal_oci_image(
         .hosted_env
         .get(codewire_daemon_proto::CLUSTER_DNS_IP_ENV)
         .and_then(|raw| raw.trim().parse().ok());
-    let oci_mirror_addr: Option<SocketAddrV4> = cfg
-        .hosted_env
-        .get(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
-        .map(|raw| raw.trim().to_owned())
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| {
-            codewire_egress_policy::platform_peer(&raw).map_err(|_| {
-                PodRuntimeError::Setting(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
-            })
-        })
-        .transpose()?;
+    let oci_mirror_addr = resolve_metal_oci_mirror_addr(cfg)?;
     if spec.egress_token.trim().is_empty() || spec.pod_uid.is_nil() {
         return Err(PodRuntimeError::Setting("metal oci pull credentials"));
     }
@@ -1002,7 +998,33 @@ pub async fn pull_metal_oci_image(
     Ok(admitted.record)
 }
 
-fn build_hosted_settings(
+/// Resolve and validate the optional Phase 1 pull-through OCI mirror endpoint
+/// configured on `cfg`.
+///
+/// Reads `cfg.oci_mirror_addr` first and falls back to
+/// `cfg.hosted_env[CODEWIRE_OCI_MIRROR_ADDR]` when a caller supplies it there.
+pub fn resolve_metal_oci_mirror_addr(
+    cfg: &MetalHostedGuestConfig,
+) -> Result<Option<SocketAddrV4>, PodRuntimeError> {
+    let raw = cfg
+        .oci_mirror_addr
+        .as_deref()
+        .or_else(|| {
+            cfg.hosted_env
+                .get(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+                .map(String::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    raw.map(|value| {
+        codewire_egress_policy::platform_peer(value).map_err(|_| {
+            PodRuntimeError::Setting(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+        })
+    })
+    .transpose()
+}
+
+pub fn build_hosted_settings(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedVmSpec,
 ) -> Result<HostedSettings, PodRuntimeError> {
@@ -1885,6 +1907,7 @@ mod tests {
             platform_peers: vec![],
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env,
+            oci_mirror_addr: None,
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
@@ -1945,6 +1968,46 @@ mod tests {
         let err = build_hosted_settings(&sample_config(env), &sample_spec())
             .expect_err("unknown env var must fail validation");
         assert!(err.to_string().contains("metal hosted daemon settings"));
+    }
+
+    #[test]
+    fn oci_mirror_addr_stays_out_of_hosted_settings_and_resolves_for_phase1() {
+        let mut cfg = sample_config(BTreeMap::from([(
+            "CODEWIRE_EGRESS_STREAM_ADDR".to_owned(),
+            "10.44.76.238:8089".to_owned(),
+        )]));
+        cfg.oci_mirror_addr = Some("10.44.0.50:5000".to_owned());
+
+        let settings = build_hosted_settings(&cfg, &sample_spec())
+            .expect("hosted settings must validate when oci_mirror_addr is set");
+        assert!(
+            !settings
+                .environment
+                .contains_key(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+        );
+        assert!(
+            !settings
+                .environment
+                .contains_key("CODEWIRE_POD_RUNTIME_OCI_MIRROR_ADDR")
+        );
+
+        let resolved = resolve_metal_oci_mirror_addr(&cfg)
+            .expect("valid mirror address must resolve")
+            .expect("mirror address must be present");
+        assert_eq!(resolved, "10.44.0.50:5000".parse::<SocketAddrV4>().unwrap());
+
+        for bad in [
+            "127.0.0.1:5000",
+            "http://10.44.0.50:5000",
+            "mirror.svc:5000",
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.oci_mirror_addr = Some(bad.to_owned());
+            assert!(
+                resolve_metal_oci_mirror_addr(&invalid).is_err(),
+                "invalid mirror {bad:?} must be rejected"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

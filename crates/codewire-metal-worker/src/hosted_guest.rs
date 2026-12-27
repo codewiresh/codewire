@@ -31,9 +31,9 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     boot_metal_hosted_vm_with_records, capture_metal_hosted_golden_snapshot,
     compute_golden_snapshot_key_for_image, compute_golden_snapshot_key_for_image_with_nested_kvm,
     metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
-    prune_stale_golden_snapshots, pull_metal_oci_image, seed_empty_state_disk_from_template,
-    stage_custom_oci_image_disk, stage_golden_snapshot_into_engine_root,
-    verify_sealed_golden_snapshot_bundle,
+    prune_stale_golden_snapshots, pull_metal_oci_image, resolve_metal_oci_mirror_addr,
+    seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
+    stage_golden_snapshot_into_engine_root, verify_sealed_golden_snapshot_bundle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -122,16 +122,54 @@ const OCI_PULL_UID_OFFSET: u32 = 30_000;
 /// Backoff after a failed standby boot before retrying refill.
 const WARM_POOL_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Canonical env var configuring the in-cluster pull-through OCI mirror
+/// (`IPv4:port`, matching `codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV`).
+/// Used strictly by the Phase 1 OCI pull VM and never forwarded into Phase 2
+/// `HostedSettings.environment`.
+pub const CW_METAL_OCI_MIRROR_ADDR_ENV: &str = "CODEWIRE_OCI_MIRROR_ADDR";
+/// Legacy env var name kept as a fallback for existing `cw-metal-worker`
+/// manifests until they switch to `CODEWIRE_OCI_MIRROR_ADDR`.
+pub const CW_METAL_OCI_MIRROR_ADDR_COMPAT_ENV: &str = "CODEWIRE_POD_RUNTIME_OCI_MIRROR_ADDR";
+
 const HOSTED_PASSTHROUGH_ENV_KEYS: &[&str] = &[
     "CODEWIRE_WORKSPACE_BINDING_URL",
     "CODEWIRE_WORKSPACE_BINDING_ADDR",
     "CODEWIRE_EGRESS_STREAM_ADDR",
-    "CODEWIRE_POD_RUNTIME_OCI_MIRROR_ADDR",
     "CODEWIRE_API_ADDR",
     "CODEWIRE_MESH_ADDR",
     "CODEWIRE_DERP_ADDR",
     "CODEWIRE_CLUSTER_DNS_IP",
 ];
+
+fn collect_hosted_passthrough_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut hosted_env = BTreeMap::new();
+    for key in HOSTED_PASSTHROUGH_ENV_KEYS {
+        if let Some(val) = get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                hosted_env.insert((*key).to_owned(), trimmed.to_owned());
+            }
+        }
+    }
+    hosted_env
+}
+
+fn read_oci_mirror_addr(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    for key in [
+        CW_METAL_OCI_MIRROR_ADDR_ENV,
+        CW_METAL_OCI_MIRROR_ADDR_COMPAT_ENV,
+    ] {
+        if let Some(val) = get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
 
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 // Bounded graceful window for supervisor destroy after `vm.shutdown` +
@@ -1229,14 +1267,8 @@ impl HostedGuestVmmBackend {
             .map(|v| PathBuf::from(v.trim()))
             .unwrap_or_else(|| PathBuf::from("/etc/codewire/binding-roots"));
 
-        let mut hosted_env = BTreeMap::new();
-        for key in HOSTED_PASSTHROUGH_ENV_KEYS {
-            if let Ok(val) = std::env::var(key)
-                && !val.trim().is_empty()
-            {
-                hosted_env.insert((*key).to_owned(), val.trim().to_owned());
-            }
-        }
+        let hosted_env = collect_hosted_passthrough_env(|key| std::env::var(key).ok());
+        let oci_mirror_addr = read_oci_mirror_addr(|key| std::env::var(key).ok());
 
         let inline_binding_pubkey = std::env::var("CW_METAL_EPOCH_VERIFIER_PUBKEY")
             .ok()
@@ -1265,10 +1297,13 @@ impl HostedGuestVmmBackend {
             platform_peers,
             binding_tls_roots_dir,
             hosted_env,
+            oci_mirror_addr,
             pre_admitted_runtime: None,
             inline_binding_pubkey,
             disk_rate_limiter: Some(disk_rate_limiter),
         };
+        resolve_metal_oci_mirror_addr(&config)
+            .map_err(|err| anyhow!("configure OCI mirror address: {err}"))?;
         let base_uid = std::env::var("CW_METAL_UID_BASE")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -4938,6 +4973,7 @@ mod tests {
             platform_peers: vec![],
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env: BTreeMap::new(),
+            oci_mirror_addr: None,
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
@@ -5665,6 +5701,7 @@ mod tests {
             platform_peers: vec![],
             binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
             hosted_env: BTreeMap::new(),
+            oci_mirror_addr: None,
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
@@ -5766,6 +5803,113 @@ mod tests {
         assert!(!cache.dir_for_key("key-1").exists());
         assert!(cache.dir_for_key("key-2").exists());
         assert!(cache.dir_for_key("key-3").exists());
+    }
+
+    #[test]
+    fn hosted_passthrough_env_keys_are_all_allowlisted_for_hosted_control() {
+        for key in HOSTED_PASSTHROUGH_ENV_KEYS {
+            assert!(
+                codewire_vmm_guest_probe::hosted_control::HOSTED_ENVIRONMENT_NAMES.contains(key),
+                "HOSTED_PASSTHROUGH_ENV_KEYS entry {key} must be in HOSTED_ENVIRONMENT_NAMES"
+            );
+        }
+    }
+
+    #[test]
+    fn oci_mirror_env_validates_hosted_settings_and_reaches_phase1_pull_vm() {
+        let env = HashMap::from([
+            (
+                "CODEWIRE_WORKSPACE_BINDING_URL",
+                "https://codewire-orchestration-workspace-binding.dev.svc.cluster.local:8087",
+            ),
+            ("CODEWIRE_WORKSPACE_BINDING_ADDR", "10.44.173.213:8087"),
+            ("CODEWIRE_EGRESS_STREAM_ADDR", "10.44.76.238:8089"),
+            ("CODEWIRE_API_ADDR", "10.44.0.44:443"),
+            ("CODEWIRE_DERP_ADDR", "derp.example.test=10.44.247.174:8443"),
+            ("CODEWIRE_CLUSTER_DNS_IP", "10.44.0.10"),
+            (CW_METAL_OCI_MIRROR_ADDR_COMPAT_ENV, "10.44.0.50:5000"),
+        ]);
+        let lookup = |key: &str| env.get(key).map(|v| (*v).to_owned());
+        let config = MetalHostedGuestConfig {
+            runtime_root: PathBuf::from("/opt/codewire/runtime"),
+            cw_binary: PathBuf::from("/opt/codewire/runtime/cw"),
+            image_disk_dir: PathBuf::from("/image"),
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            image_disk_id: "img-test".to_owned(),
+            image_disk_build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            platform_peers: vec!["10.44.76.238:8089".parse().unwrap()],
+            binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
+            hosted_env: collect_hosted_passthrough_env(lookup),
+            oci_mirror_addr: read_oci_mirror_addr(lookup),
+            pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
+            disk_rate_limiter: None,
+        };
+        let spec = MetalHostedVmSpec {
+            engine_root: PathBuf::from("/var/lib/cw-metal-worker/r/0"),
+            vm_id: "sandbox-test".to_owned(),
+            claim_uid: "11111111-2222-3333-4444-555555555555".to_owned(),
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+            daemon_token: "cwmv2.daemon.payload.sig".to_owned(),
+            egress_token: "cwmv2.egress.payload.sig".to_owned(),
+            custom_image: None,
+            restore_generation: None,
+            inline_binding: None,
+            workspace_block_device: None,
+            nested_kvm: false,
+            extra_volumes: Vec::new(),
+        };
+
+        // Phase 2 workspace daemon settings must validate and must not carry the
+        // Phase 1 OCI mirror env var.
+        let settings =
+            codewire_local_vmm::pod_runtime::metal_guest::build_hosted_settings(&config, &spec)
+                .expect("HostedSettings must pass hosted_control validation");
+        settings
+            .validate()
+            .expect("HostedSettings.environment must satisfy HOSTED_ENVIRONMENT_NAMES");
+        assert!(
+            !settings
+                .environment
+                .contains_key(CW_METAL_OCI_MIRROR_ADDR_COMPAT_ENV)
+        );
+        assert!(
+            !settings
+                .environment
+                .contains_key(CW_METAL_OCI_MIRROR_ADDR_ENV)
+        );
+
+        // Phase 1 OCI pull VM must resolve the mirror address and produce a
+        // valid HostedOciPull control payload.
+        let resolved = resolve_metal_oci_mirror_addr(&config)
+            .expect("valid OCI mirror address must resolve")
+            .expect("Phase 1 OCI pull VM must receive the configured mirror");
+        assert_eq!(resolved, "10.44.0.50:5000".parse::<SocketAddrV4>().unwrap());
+        let pull_msg = codewire_vmm_guest_probe::hosted_control::HostedOciPull {
+            image_reference: "docker.io/library/ubuntu:24.04".to_owned(),
+            build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            pod_uid: uuid::Uuid::new_v4(),
+            egress_stream_addr: "10.44.76.238:8089".to_owned(),
+            cluster_dns_ip: Some("10.44.0.10".to_owned()),
+            egress_token: "cwmv2_egress_test_token_0123456789".to_owned(),
+            oci_mirror_addr: Some(resolved.to_string()),
+        };
+        pull_msg
+            .validate()
+            .expect("HostedOciPull with resolved mirror must pass hosted_control validation");
+
+        // Canonical CODEWIRE_OCI_MIRROR_ADDR takes precedence over the legacy
+        // CODEWIRE_POD_RUNTIME_OCI_MIRROR_ADDR alias when both are set.
+        let both = HashMap::from([
+            (CW_METAL_OCI_MIRROR_ADDR_ENV, "10.45.0.50:5000"),
+            (CW_METAL_OCI_MIRROR_ADDR_COMPAT_ENV, "10.44.0.50:5000"),
+        ]);
+        assert_eq!(
+            read_oci_mirror_addr(|key| both.get(key).map(|v| (*v).to_owned())).as_deref(),
+            Some("10.45.0.50:5000")
+        );
     }
 }
 

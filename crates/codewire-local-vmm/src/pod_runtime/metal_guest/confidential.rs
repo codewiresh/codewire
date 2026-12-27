@@ -586,6 +586,7 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
                 "CODEWIRE_EGRESS_STREAM_ADDR".into(),
                 "10.44.76.238:8089".into(),
             )]),
+            oci_mirror_addr: None,
             pre_admitted_runtime: None,
             inline_binding_pubkey: Some("a".repeat(64)),
             disk_rate_limiter: None,

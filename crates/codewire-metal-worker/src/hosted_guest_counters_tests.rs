@@ -25,6 +25,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         platform_peers: vec!["127.0.0.1:443".parse::<SocketAddrV4>().unwrap()],
         binding_tls_roots_dir: state_root.join("roots"),
         hosted_env: std::collections::BTreeMap::new(),
+        oci_mirror_addr: None,
         pre_admitted_runtime: None,
         inline_binding_pubkey: None,
         disk_rate_limiter: None,
