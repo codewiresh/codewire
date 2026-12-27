@@ -265,6 +265,8 @@ struct SuspendTarget {
     isolation_tier: String,
     suspended_at: Option<time::OffsetDateTime>,
     namespace: Option<String>,
+    pod_name: Option<String>,
+    node_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,7 +353,8 @@ async fn fetch_suspend_target(
     env_id: &str,
 ) -> AppResult<SuspendTarget> {
     let target: Option<SuspendTarget> = sqlx::query_as(
-        "SELECT e.state, e.runtime_profile, e.isolation_tier, e.suspended_at, b.namespace \
+        "SELECT e.state, e.runtime_profile, e.isolation_tier, e.suspended_at, \
+                b.namespace, b.pod_name, b.node_name \
          FROM environments e \
          LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id \
          WHERE e.id = $1 AND e.org_id = $2",
@@ -438,6 +441,18 @@ pub(crate) async fn suspend_environment_core(
             return Ok(StatusResponse {
                 status: "already suspended",
             });
+        }
+        if let (Some(runtime), Some(namespace), Some(node_name)) = (
+            state.runtime.as_deref(),
+            target.namespace.as_deref(),
+            target.node_name.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            runtime.hint_environment_node(
+                &crate::runtime::Placement::new(namespace),
+                env_id,
+                target.pod_name.as_deref().unwrap_or_default(),
+                node_name,
+            );
         }
         match crate::worker::metal_inline_ops::suspend_metal_core(
             &state.pool,
@@ -595,6 +610,17 @@ pub(crate) async fn resume_environment_core(
                 "environment has no active runtime to resume",
             )
         })?;
+        if let (Some(runtime), Some(node_name)) = (
+            state.runtime.as_deref(),
+            target.node_name.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            runtime.hint_environment_node(
+                &crate::runtime::Placement::new(namespace),
+                env_id,
+                target.pod_name.as_deref().unwrap_or_default(),
+                node_name,
+            );
+        }
         match crate::worker::metal_inline_ops::resume_metal_core(
             &state.pool,
             state.runtime.as_deref(),
@@ -854,6 +880,8 @@ mod tests {
             isolation_tier: "standard".to_owned(),
             suspended_at: suspended.then(time::OffsetDateTime::now_utc),
             namespace: Some("dev-sandboxes".to_owned()),
+            pod_name: None,
+            node_name: None,
         }
     }
 

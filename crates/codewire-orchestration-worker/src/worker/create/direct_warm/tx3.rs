@@ -441,6 +441,7 @@ pub(in super::super) struct SinglePassCreateTarget {
     pub pod_name: String,
     pub pod_uid: String,
     pub pod_ip: String,
+    pub node_name: Option<String>,
 }
 
 pub(in super::super) struct SinglePassCreateTx3Input {
@@ -508,6 +509,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         pod_name: input.slot.pod_name,
         pod_uid: input.slot.pod_uid,
         pod_ip: input.slot.pod_ip,
+        node_name: (!input.slot.node_name.is_empty()).then_some(input.slot.node_name),
     };
     commit_single_pass_create_tx3(
         authority,
@@ -656,6 +658,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
         pod_name,
         pod_uid,
         pod_ip,
+        node_name,
     } = input.target;
 
     let mut conn = authority.pool().acquire().await?;
@@ -675,6 +678,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
         pod_name: pod_name.clone(),
         pod_uid: pod_uid.clone(),
         pod_ip: pod_ip.clone(),
+        node_name: node_name.clone(),
     };
     let mut deferred_bind_log: Option<serde_json::Value> = None;
     if let Some(deferred) = input.deferred_metal_binding.as_ref() {
@@ -779,6 +783,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
                UPDATE sandbox_environment_backend b
                   SET pod_ip = $1,
                       pod_name = $2,
+                      node_name = COALESCE(NULLIF($31, ''), b.node_name),
                       setup_phase = CASE WHEN e.complete_noop_setup THEN 2 ELSE b.setup_phase END,
                       setup_complete = CASE WHEN e.complete_noop_setup THEN true ELSE b.setup_complete END,
                       setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
@@ -941,6 +946,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
     )
     .bind(inline_claim_done.as_ref().map(|(_, _, done)| done.as_str()))
     .bind(fold_org_lease_id)
+    .bind(node_name.as_deref())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(commit_row) = commit_row else {

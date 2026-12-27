@@ -2203,6 +2203,7 @@ mod tests {
                 "cw-dpool-2000m-8192mi-120gi-aabbccdd-11223344-workspace".to_owned(),
             ),
             workspace_pvc_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            node_name: None,
         };
         assert!(!has_resumable_direct_cold_slot(&prebinding_only));
     }

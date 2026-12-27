@@ -307,6 +307,10 @@ pub struct BackendRow {
     /// The workspace PVC UID recorded by its first resolution or a restore
     /// adoption (design §6, §12). The name is only a lookup key; this decides.
     pub workspace_pvc_uid: Option<String>,
+    /// The worker node hosting this sandbox (`sandbox_environment_backend.node_name`),
+    /// persisted on create and live migration so multi-node metal-v2 routing
+    /// resolves the owning worker in O(1) without scanning (#8837).
+    pub node_name: Option<String>,
 }
 
 /// The resolver anchor the backend row records for workspace storage.
@@ -317,6 +321,36 @@ pub fn workspace_pvc_anchor(backend: &BackendRow) -> crate::sandbox::client::Wor
         recorded_pvc_name: backend.workspace_pvc_name.clone(),
         recorded_pvc_uid: backend.workspace_pvc_uid.clone(),
     }
+}
+
+/// Seed the runtime driver's O(1) worker route cache from a loaded backend row
+/// when `node_name` is present (#8837).
+pub fn hint_backend_node(
+    runtime: &dyn crate::runtime::RuntimeDriver,
+    environment_id: &str,
+    backend: &BackendRow,
+) {
+    let Some(node_name) = backend
+        .node_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    if backend.namespace.is_empty() {
+        return;
+    }
+    let member_name = if !backend.pod_name.trim().is_empty() {
+        backend.pod_name.as_str()
+    } else {
+        backend.claim_name.as_str()
+    };
+    runtime.hint_environment_node(
+        &crate::runtime::Placement::new(&backend.namespace),
+        environment_id,
+        member_name,
+        node_name,
+    );
 }
 
 pub async fn load_backend_row(pool: &PgPool, env_id: &str) -> anyhow::Result<BackendRow> {
@@ -335,7 +369,7 @@ pub async fn load_backend_row_in(
                   COALESCE(setup_phase, 0) AS setup_phase,
                   COALESCE(setup_complete, false) AS setup_complete,
                   COALESCE(setup_error, '') AS setup_error,
-                  pod_uid, workspace_pvc_name, workspace_pvc_uid
+                  pod_uid, workspace_pvc_name, workspace_pvc_uid, node_name
            FROM sandbox_environment_backend WHERE environment_id = $1"#,
     )
     .bind(env_id)
@@ -353,6 +387,7 @@ pub async fn load_backend_row_in(
         pod_uid: row.try_get("pod_uid")?,
         workspace_pvc_name: row.try_get("workspace_pvc_name")?,
         workspace_pvc_uid: row.try_get("workspace_pvc_uid")?,
+        node_name: row.try_get("node_name")?,
     })
 }
 

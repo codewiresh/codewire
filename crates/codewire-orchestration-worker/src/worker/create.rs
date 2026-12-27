@@ -1646,14 +1646,18 @@ async fn run_environment_create(
                         &claim_uid,
                     )
                     .await?;
+                    let claimed_node_name = created.node_name.clone();
                     let result = sqlx::query(
                         "UPDATE sandbox_environment_backend
-                            SET sandbox_claim_name = $1, sandbox_claim_uid = $2
+                            SET sandbox_claim_name = $1,
+                                sandbox_claim_uid = $2,
+                                node_name = COALESCE(NULLIF($4, ''), node_name)
                           WHERE environment_id = $3",
                     )
                     .bind(&created_claim_name)
                     .bind(&claim_uid)
                     .bind(env_id)
+                    .bind(claimed_node_name.as_deref())
                     .execute(&mut **guard.transaction())
                     .await?;
                     if result.rows_affected() != 1 {

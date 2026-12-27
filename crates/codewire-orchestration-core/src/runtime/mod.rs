@@ -884,6 +884,18 @@ pub trait RuntimeObservations: Send + Sync {
         None
     }
 
+    /// Seed the driver's O(1) route cache from a persisted backend node name
+    /// (`sandbox_environment_backend.node_name`) so subsequent operations hit
+    /// the owning worker directly without `O(N)` multi-node scans (#8837).
+    fn hint_environment_node(
+        &self,
+        _placement: &Placement,
+        _environment_id: &str,
+        _member_name: &str,
+        _node_name: &str,
+    ) {
+    }
+
     /// The incarnation the environment's claim names now, through its runtime.
     async fn current_member_facts(
         &self,
@@ -1832,6 +1844,19 @@ pub trait RuntimeAccess: Send + Sync {
         placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream>;
+
+    /// A stream to the environment's daemon for direct control-plane `ExecService`
+    /// RPCs (`Exec`, `StreamExec`, `Run`) on standard non-confidential VMs (#8838).
+    /// Drivers enforcing confidential SEV-SNP boundaries (such as `MetalDriver`)
+    /// open the dedicated non-confidential `exec` tunnel target and refuse
+    /// confidential VMs fail-closed.
+    async fn exec_daemon_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        self.daemon_stream(placement, environment_id).await
+    }
 }
 
 /// Everything orchestration needs from a runtime.

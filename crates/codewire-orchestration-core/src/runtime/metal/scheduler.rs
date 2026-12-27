@@ -45,6 +45,8 @@ struct CandidateScore {
 #[derive(Clone, Debug, Default)]
 struct NodeSnapshot {
     capacity: Option<NodeCapacity>,
+    last_updated: Option<Instant>,
+    last_local_commit: Option<Instant>,
     reserved_vcpus: u32,
     reserved_memory_mib: u32,
     reserved_vms: u32,
@@ -171,23 +173,68 @@ impl MetalScheduler {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
+    /// Apply a push-based capacity heartbeat received over the persistent H2
+    /// `/v1/capacity/watch` stream (#8837). Ignores stale pre-commit frames
+    /// arriving within 500 ms of a local create commit so a concurrent watch
+    /// snapshot captured before `POST /v1/vms` cannot resurrect a just-consumed
+    /// warm slot.
+    pub(super) fn apply_pushed_capacity(&self, idx: usize, cap: NodeCapacity) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.nodes.get_mut(idx) {
+            let in_flight_create = slot.reserved_vms > 0;
+            let stale_after_commit = slot
+                .last_local_commit
+                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500))
+                && slot.capacity.as_ref().is_some_and(|prev| {
+                    cap.cordoned == prev.cordoned && cap.active_vms < prev.active_vms
+                });
+            if !in_flight_create && !stale_after_commit {
+                slot.capacity = Some(cap);
+            }
+            slot.last_updated = Some(now);
+            slot.unhealthy_until = None;
+        }
+        // Mark the fleet snapshot fresh once every configured worker has a
+        // recent pushed/polled update so `rank_candidates` never blocks on
+        // synchronous `GET /v1/capacity` round-trips.
+        if state.nodes.iter().all(|n| {
+            n.last_updated
+                .is_some_and(|at| now.duration_since(at) < self.capacity_ttl)
+        }) {
+            state.last_refresh = Some(now);
+        }
+    }
+
     /// Return whether worker node `idx` explicitly advertises
-    /// `inline_async_access == true` in its latest `GET /v1/capacity`
-    /// snapshot. Refreshes capacity if stale, and fails closed to `false` when
-    /// the worker omits the field, advertises `false`, or is unreachable.
+    /// `inline_async_access == true` in its latest capacity snapshot. Serves
+    /// directly from memory when pushed/cached capacity for `idx` is fresh,
+    /// avoiding a synchronous `GET /v1/capacity` round-trip on create (#8837).
     pub(super) async fn node_supports_inline_async_access(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
         idx: usize,
     ) -> bool {
-        self.refresh_if_stale(client, config, false).await;
+        if !self.is_node_fresh(idx) {
+            self.refresh_if_stale(client, config, false).await;
+        }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state
             .nodes
             .get(idx)
             .and_then(|snapshot| snapshot.capacity.as_ref())
             .is_some_and(|cap| cap.inline_async_access)
+    }
+
+    fn is_node_fresh(&self, idx: usize) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.nodes.get(idx).is_some_and(|slot| {
+            slot.capacity.is_some()
+                && slot
+                    .last_updated
+                    .is_some_and(|at| at.elapsed() < self.capacity_ttl)
+        })
     }
 
     async fn refresh_if_stale(
@@ -230,6 +277,7 @@ impl MetalScheduler {
             match result {
                 Ok(cap) => {
                     slot.capacity = Some(cap);
+                    slot.last_updated = Some(now);
                     slot.unhealthy_until = None;
                 }
                 Err(err) => {
@@ -239,6 +287,7 @@ impl MetalScheduler {
                         "metal worker /v1/capacity poll failed"
                     );
                     slot.capacity = None;
+                    slot.last_updated = None;
                 }
             }
         }
@@ -409,6 +458,32 @@ impl MetalScheduler {
             vcpus: resources.vcpus,
             memory_mib: charged_memory_mib,
             warm_slot_idx,
+        }
+    }
+
+    /// Commit an in-flight reservation once `POST /v1/vms` returns `201 Created`:
+    /// removes the in-flight `reserved_*` entry and applies the delta
+    /// optimistically to the cached `NodeCapacity` so subsequent push heartbeats
+    /// from `/v1/capacity/watch` replace `capacity` cleanly without double-counting.
+    pub(super) fn commit_reservation(&self, receipt: ReservationReceipt) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.nodes.get_mut(receipt.idx) {
+            slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
+            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
+            slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
+            if let Some(org_reserved) = slot.reserved_vms_by_org.get_mut(&receipt.org_id) {
+                *org_reserved = org_reserved.saturating_sub(1);
+                if *org_reserved == 0 {
+                    slot.reserved_vms_by_org.remove(&receipt.org_id);
+                }
+            }
+            if let Some(cap) = slot.capacity.as_mut() {
+                cap.used_vcpus = cap.used_vcpus.saturating_add(receipt.vcpus);
+                cap.used_memory_mib = cap.used_memory_mib.saturating_add(receipt.memory_mib);
+                cap.active_vms = cap.active_vms.saturating_add(1);
+                *cap.active_vms_by_org.entry(receipt.org_id).or_insert(0) += 1;
+            }
+            slot.last_local_commit = Some(Instant::now());
         }
     }
 
@@ -698,6 +773,7 @@ impl MetalDriver {
                 }
             };
 
+            self.scheduler.commit_reservation(receipt);
             return Ok(CreateVmAttemptOutcome::Created {
                 idx,
                 record: Box::new(record),

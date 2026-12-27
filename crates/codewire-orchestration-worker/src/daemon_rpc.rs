@@ -1250,6 +1250,13 @@ pub fn metal_daemon_pool_endpoint(namespace: &str, environment_id: &str) -> Stri
     format!("metal-v2://{namespace}/{environment_id}")
 }
 
+/// Separate pool key for `metal-v2` direct `ExecService` gRPC channels (#8838)
+/// opened over the non-confidential `exec` vsock tunnel so confidential health
+/// channels (`metal-v2://`) can never be reused for exec RPCs.
+pub fn metal_exec_daemon_pool_endpoint(namespace: &str, environment_id: &str) -> String {
+    format!("metal-v2-exec://{namespace}/{environment_id}")
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
 pub async fn connect_metal_daemon_channel(
     runtime: &dyn RuntimeDriver,
@@ -1274,6 +1281,52 @@ pub async fn connect_metal_daemon_channel(
             );
             AppError::Upstream("environment daemon is unavailable".into())
         })?;
+    connect_metal_stream_into_pool(environment_id, pool_endpoint, budget, stream).await
+}
+
+/// Connect (or reuse from the process-local pool) a persistent gRPC HTTP/2
+/// channel over the pooled `orchestration -> cw-metal-worker -> vsock` `"exec"`
+/// tunnel for standard non-confidential `metal-v2` VMs (#8838).
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn connect_metal_exec_daemon_channel(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
+    let pool_endpoint = metal_exec_daemon_pool_endpoint(namespace, environment_id);
+    if let Some(cached) =
+        daemon_channel_pool().get_at(environment_id, &pool_endpoint, budget, Instant::now())
+    {
+        return Ok(cached);
+    }
+    let stream = runtime
+        .exec_daemon_stream(&Placement::new(namespace), environment_id)
+        .await
+        .map_err(|error| {
+            let msg = error.to_string();
+            if msg.contains("confidential SEV-SNP") {
+                return AppError::Precondition(
+                    "direct control-plane exec is disabled for confidential sandboxes; use guest-terminated WireGuard SSH"
+                        .into(),
+                );
+            }
+            tracing::warn!(
+                environment_id,
+                %error,
+                "open metal-v2 exec daemon tunnel failed"
+            );
+            AppError::Upstream("environment daemon is unavailable".into())
+        })?;
+    connect_metal_stream_into_pool(environment_id, pool_endpoint, budget, stream).await
+}
+
+async fn connect_metal_stream_into_pool(
+    environment_id: &str,
+    pool_endpoint: String,
+    budget: DaemonRequestBudget,
+    stream: crate::runtime::RuntimeStream,
+) -> AppResult<Channel> {
     let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked = TrackedMetalStream {
         inner: stream,

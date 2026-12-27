@@ -18,7 +18,7 @@ use tracing::Instrument as _;
 
 use super::WorkerContext;
 use super::activity_authority::EXTERNAL_MUTATION_TIMEOUT;
-use super::env_data::{load_backend_row, workspace_pvc_anchor};
+use super::env_data::{hint_backend_node, load_backend_row, workspace_pvc_anchor};
 use super::snapshots::{
     CAPTURE_SETTLE_LIMIT, CLEARING_POLL, CLEARING_TIMEOUT, CaptureMode, CaptureSourceRow,
     FAILURE_CLEARING, LIVE_SNAPSHOT_CAPTURE_TIMEOUT, LiveQuiescer, OBJECT_TIMEOUT, QuiesceConfig,
@@ -230,6 +230,7 @@ async fn capture_raw_locked(
     }
     let ca_cert_sha256 = active_interception_ca_cert_sha256(&mut tx, environment_id).await?;
     let backend = load_backend_row(pool, environment_id).await?;
+    hint_backend_node(runtime, environment_id, &backend);
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
         .await?;
@@ -546,11 +547,14 @@ pub async fn run_clearing(
     let profile = runtime_profile_spec(&cfg.runtime_profile, &cfg.docker_mode, cfg.dind_enabled);
     let backend = load_backend_row(&ctx.pool, &environment_id).await;
     let storage_class = match backend {
-        Ok(backend) => runtime
-            .volume(&placement, &workspace_pvc_anchor(&backend))
-            .await
-            .map(|storage| storage.storage_class_name)
-            .unwrap_or_else(|_| cfg.workspace_storage_class.clone()),
+        Ok(backend) => {
+            hint_backend_node(runtime, &environment_id, &backend);
+            runtime
+                .volume(&placement, &workspace_pvc_anchor(&backend))
+                .await
+                .map(|storage| storage.storage_class_name)
+                .unwrap_or_else(|_| cfg.workspace_storage_class.clone())
+        }
         Err(_) => cfg.workspace_storage_class.clone(),
     };
     let opts = ClearingOpts {

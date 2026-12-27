@@ -42,6 +42,8 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
     let mut direct_mux_failure: Option<mux::MuxConnectFailure> = None;
     let mut direct_inproc_attempted = false;
     let mut direct_stream_attempted = false;
+    let mut replay_stdin: Vec<u8> = Vec::new();
+    let mut stdin_touched = false;
     if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref()).await?
     {
         if direct::enabled(&args) {
@@ -59,52 +61,95 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                 direct::DirectExecOutcome::Executed(code) => return exit_with(code),
                 direct::DirectExecOutcome::AuthDenied(error)
                 | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
-                direct::DirectExecOutcome::NotRunning(_) | direct::DirectExecOutcome::Fallback => {}
+                direct::DirectExecOutcome::NotRunning(_)
+                | direct::DirectExecOutcome::Fallback { .. } => {}
             }
         } else {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            match mux::try_exec_via_mux(
-                &direct.config_dir,
-                &direct.platform,
-                &direct.org_id,
-                &direct.environment_id,
-                &args,
-                &env,
-            )
-            .await?
-            {
-                mux::MuxOutcome::Executed(code) => return exit_with(code),
-                mux::MuxOutcome::ConnectFailed(failure) => {
-                    direct_mux_failure = Some(failure);
-                }
-                mux::MuxOutcome::Fallback => {}
-            }
-            if !mux_attempted() {
-                direct_inproc_attempted = true;
+            let mut try_tailnet_fast_path = true;
+            if direct::enabled_run(&direct.platform.server_url) {
+                direct_stream_attempted = true;
                 let client = codewire_client(&direct.platform)?;
-                let connect_fut = async {
-                    codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                        &client,
+                match direct::try_run_exec(
+                    &client,
+                    &direct.org_id,
+                    &direct.environment_id,
+                    &args,
+                    &env,
+                )
+                .await
+                {
+                    direct::DirectExecOutcome::Executed(code) => return exit_with(code),
+                    direct::DirectExecOutcome::AuthDenied(error)
+                    | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
+                    direct::DirectExecOutcome::NotRunning(_) => {
+                        try_tailnet_fast_path = false;
+                    }
+                    direct::DirectExecOutcome::Fallback {
+                        replay_stdin: replayed,
+                        stdin_touched: touched,
+                    } => {
+                        replay_stdin = replayed;
+                        stdin_touched = touched;
+                    }
+                }
+            }
+            if try_tailnet_fast_path {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if !stdin_touched {
+                    match mux::try_exec_via_mux(
+                        &direct.config_dir,
+                        &direct.platform,
                         &direct.org_id,
                         &direct.environment_id,
+                        &args,
+                        &env,
                     )
-                    .await
-                    .context("reach the environment over its tailnet")
-                };
-                let dir_fut = async {
-                    match args.workdir {
-                        Some(_) => String::new(),
-                        None => {
-                            declared_working_dir(&client, &direct.org_id, &direct.environment_id)
-                                .await
+                    .await?
+                    {
+                        mux::MuxOutcome::Executed(code) => return exit_with(code),
+                        mux::MuxOutcome::ConnectFailed(failure) => {
+                            direct_mux_failure = Some(failure);
                         }
+                        mux::MuxOutcome::Fallback => {}
                     }
-                };
-                let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
-                if let Ok(tailnet) = connected {
-                    let code =
-                        run_connected_platform_exec(tailnet, &args, &env, &default_dir).await?;
-                    return exit_with(code);
+                }
+                if stdin_touched || !mux_attempted() {
+                    direct_inproc_attempted = true;
+                    let client = codewire_client(&direct.platform)?;
+                    let connect_fut = async {
+                        codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
+                            &client,
+                            &direct.org_id,
+                            &direct.environment_id,
+                        )
+                        .await
+                        .context("reach the environment over its tailnet")
+                    };
+                    let dir_fut = async {
+                        match args.workdir {
+                            Some(_) => String::new(),
+                            None => {
+                                declared_working_dir(
+                                    &client,
+                                    &direct.org_id,
+                                    &direct.environment_id,
+                                )
+                                .await
+                            }
+                        }
+                    };
+                    let (connected, default_dir) = tokio::join!(connect_fut, dir_fut);
+                    if let Ok(tailnet) = connected {
+                        let code = run_connected_platform_exec(
+                            tailnet,
+                            &args,
+                            &env,
+                            &default_dir,
+                            std::mem::take(&mut replay_stdin),
+                        )
+                        .await?;
+                        return exit_with(code);
+                    }
                 }
             }
         }
@@ -198,8 +243,10 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                     .await);
             }
             let transport = PlatformExecTransport {
-                allow_mux: hibernated || !direct_inproc_attempted,
+                allow_mux: !stdin_touched && (hibernated || !direct_inproc_attempted),
                 allow_direct_stream: hibernated || !direct_stream_attempted,
+                replay_stdin,
+                stdin_touched,
             };
             exec_on_platform(
                 globals,
@@ -400,6 +447,9 @@ struct PlatformExecTransport {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     allow_mux: bool,
     allow_direct_stream: bool,
+    replay_stdin: Vec<u8>,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    stdin_touched: bool,
 }
 
 async fn exec_on_platform(
@@ -413,28 +463,59 @@ async fn exec_on_platform(
     environment_id: &str,
     args: &ExecArgs,
     env: &std::collections::BTreeMap<String, String>,
-    transport: PlatformExecTransport,
+    mut transport: PlatformExecTransport,
 ) -> anyhow::Result<i32> {
-    if transport.allow_direct_stream && direct::enabled(args) {
-        match direct::try_stream_exec(client, org_id, environment_id, args, env).await {
-            direct::DirectExecOutcome::Executed(code) => return Ok(code),
-            direct::DirectExecOutcome::AuthDenied(error)
-            | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
-            direct::DirectExecOutcome::NotRunning(error) => {
-                return Err(crate::commands::explain_by_state(
-                    client,
-                    org_id,
-                    environment_id,
-                    args.environment.as_deref(),
-                    error,
-                )
-                .await);
+    if transport.allow_direct_stream {
+        if direct::enabled(args) {
+            match direct::try_stream_exec(client, org_id, environment_id, args, env).await {
+                direct::DirectExecOutcome::Executed(code) => return Ok(code),
+                direct::DirectExecOutcome::AuthDenied(error)
+                | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
+                direct::DirectExecOutcome::NotRunning(error) => {
+                    return Err(crate::commands::explain_by_state(
+                        client,
+                        org_id,
+                        environment_id,
+                        args.environment.as_deref(),
+                        error,
+                    )
+                    .await);
+                }
+                direct::DirectExecOutcome::Fallback { .. } => {}
             }
-            direct::DirectExecOutcome::Fallback => {}
+        } else if direct::enabled_run(client.server_url().as_str()) {
+            match direct::try_run_exec(client, org_id, environment_id, args, env).await {
+                direct::DirectExecOutcome::Executed(code) => return Ok(code),
+                direct::DirectExecOutcome::AuthDenied(error)
+                | direct::DirectExecOutcome::StreamBroken(error) => return Err(error),
+                direct::DirectExecOutcome::NotRunning(error) => {
+                    return Err(crate::commands::explain_by_state(
+                        client,
+                        org_id,
+                        environment_id,
+                        args.environment.as_deref(),
+                        error,
+                    )
+                    .await);
+                }
+                direct::DirectExecOutcome::Fallback {
+                    replay_stdin,
+                    stdin_touched,
+                } => {
+                    if !replay_stdin.is_empty() {
+                        transport.replay_stdin = replay_stdin;
+                    }
+                    if stdin_touched {
+                        transport.stdin_touched = true;
+                        transport.allow_mux = false;
+                    }
+                }
+            }
         }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if transport.allow_mux
+        && !transport.stdin_touched
         && let Ok(paths) = ResolvePaths::from_env(&OsEnv)
         && let Ok(platform) = resolve_platform(globals, &paths, &OsEnv)
     {
@@ -492,7 +573,7 @@ async fn exec_on_platform(
             .await);
         }
     };
-    run_connected_platform_exec(tailnet, args, env, &default_dir).await
+    run_connected_platform_exec(tailnet, args, env, &default_dir, transport.replay_stdin).await
 }
 
 async fn run_connected_platform_exec(
@@ -500,13 +581,14 @@ async fn run_connected_platform_exec(
     args: &ExecArgs,
     env: &std::collections::BTreeMap<String, String>,
     default_dir: &str,
+    replay_stdin: Vec<u8>,
 ) -> anyhow::Result<i32> {
     let start = run_start(args, Default::default(), "")?;
     let tty = args
         .tty
         .then_some((start.term.as_str(), start.columns, start.rows));
     let channel = tailnet.exec(&ssh_line(args, env, default_dir), tty).await?;
-    let code = drive(SshStream(channel), args.tty).await;
+    let code = drive_with_replay(SshStream(channel), args.tty, replay_stdin).await;
     // However the run ended, end the connection while this process can still
     // send: an interrupted command ends with it.
     tailnet.close(std::time::Duration::from_secs(5)).await;
@@ -700,6 +782,28 @@ impl InputSource for crate::terminal_attach::TerminalInput {
     }
 }
 
+/// Prepends stdin bytes read during a pre-output direct `ExecService.Run`
+/// attempt before falling through to the live `InputSource`, so confidential
+/// SEV-SNP fallback never drops piped stdin (#8838).
+struct ReplayInputSource<'a, I> {
+    replay: Vec<u8>,
+    offset: usize,
+    inner: &'a mut I,
+}
+
+impl<I: InputSource> InputSource for ReplayInputSource<'_, I> {
+    async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.offset < self.replay.len() {
+            let remaining = &self.replay[self.offset..];
+            let n = remaining.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&remaining[..n]);
+            self.offset += n;
+            return Ok(n);
+        }
+        self.inner.read(buffer).await
+    }
+}
+
 /// Carries this terminal through one run and returns its exit status.
 /// Without `-t`, Ctrl-C ends the run here and the daemon ends the command;
 /// with `-t` the terminal is raw, Ctrl-C reaches the command, and the end
@@ -708,6 +812,14 @@ impl InputSource for crate::terminal_attach::TerminalInput {
 /// `portable-pty` writes a newline and EOT into the terminal, adding a blank
 /// line before the command's output (docs/dev/CLI-PARITY.md, N1).
 async fn drive(stream: impl RunStream, allocate_tty: bool) -> anyhow::Result<i32> {
+    drive_with_replay(stream, allocate_tty, Vec::new()).await
+}
+
+async fn drive_with_replay(
+    stream: impl RunStream,
+    allocate_tty: bool,
+    replay_stdin: Vec<u8>,
+) -> anyhow::Result<i32> {
     let background = stdin_is_background_terminal();
     let raw_tty = allocate_tty && !background && std::io::stdin().is_terminal();
     let _raw = raw_tty
@@ -717,16 +829,34 @@ async fn drive(stream: impl RunStream, allocate_tty: bool) -> anyhow::Result<i32
     let mut stdin = crate::terminal_attach::terminal_input().await;
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
-    drive_with_io(
-        stream,
-        &mut *stdin,
-        &mut stdout,
-        &mut stderr,
-        allocate_tty,
-        raw_tty,
-        background,
-    )
-    .await
+    if replay_stdin.is_empty() {
+        drive_with_io(
+            stream,
+            &mut *stdin,
+            &mut stdout,
+            &mut stderr,
+            allocate_tty,
+            raw_tty,
+            background,
+        )
+        .await
+    } else {
+        let mut replay = ReplayInputSource {
+            replay: replay_stdin,
+            offset: 0,
+            inner: &mut *stdin,
+        };
+        drive_with_io(
+            stream,
+            &mut replay,
+            &mut stdout,
+            &mut stderr,
+            allocate_tty,
+            raw_tty,
+            background,
+        )
+        .await
+    }
 }
 
 async fn drive_with_io(
@@ -775,16 +905,27 @@ async fn drive_with_io(
                     .await?;
             }
             _ = &mut interrupt, if !raw_tty => return Ok(130),
-            output = stream.next_output() => match output?.and_then(|output| output.event) {
-                Some(run_response::Event::Stdout(bytes)) => {
+            output = stream.next_output() => match output? {
+                Some(RunResponse {
+                    event: Some(run_response::Event::Stdout(bytes)),
+                    ..
+                }) => {
                     stdout.write_all(&bytes)?;
                     stdout.flush()?;
                 }
-                Some(run_response::Event::Stderr(bytes)) => {
+                Some(RunResponse {
+                    event: Some(run_response::Event::Stderr(bytes)),
+                    ..
+                }) => {
                     stderr.write_all(&bytes)?;
                     stderr.flush()?;
                 }
-                Some(run_response::Event::ExitCode(code)) => return Ok(code),
+                Some(RunResponse {
+                    event: Some(run_response::Event::ExitCode(code)),
+                    ..
+                }) => return Ok(code),
+                // Empty keepalive frame emitted every 30 s for silent commands.
+                Some(RunResponse { event: None, .. }) => continue,
                 None => anyhow::bail!(
                     "the connection to the environment ended before the command did; its outcome is unknown"
                 ),

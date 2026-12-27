@@ -104,6 +104,7 @@ pub struct ServerState {
 fn build_control_plane_routes() -> Router<ServerState> {
     Router::new()
         .route("/v1/capacity", get(capacity))
+        .route("/v1/capacity/watch", get(watch_capacity))
         .route("/v1/node/cordon", post(cordon_node))
         .route("/v1/node/uncordon", post(uncordon_node))
         .route("/v1/telemetry", get(list_telemetry))
@@ -304,6 +305,92 @@ async fn capacity(
 ) -> Result<Json<NodeCapacity>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
     Ok(Json(state.manager.capacity_async().await))
+}
+
+const CAPACITY_WATCH_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
+const CAPACITY_WATCH_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// Bounded per-stream watch window so graceful worker shutdowns drain cleanly
+/// without waiting on an unbounded HTTP/2 stream, while active watchers reopen
+/// on the exact same persistent mTLS H2 connection with zero handshake cost.
+const CAPACITY_WATCH_WINDOW: Duration = Duration::from_secs(3);
+
+/// Push-based NDJSON stream of [`NodeCapacity`] snapshots over the persistent
+/// H2 control connection (#8837). Emits an immediate snapshot on connect, then
+/// pushes whenever capacity/warm-slot/cordon state changes (sampled every
+/// 200 ms) or at least every 1 s as a heartbeat until [`CAPACITY_WATCH_WINDOW`]
+/// elapses so graceful shutdowns never stall on open watch streams.
+async fn watch_capacity(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let initial = state.manager.capacity_async().await;
+    let initial_line = encode_capacity_ndjson(&initial)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+    // Channel has capacity 8 and was just created; send cannot fail unless rx dropped.
+    let _ = tx.try_send(Ok(initial_line));
+
+    let manager = Arc::clone(&state.manager);
+    tokio::spawn(async move {
+        let mut last = initial;
+        let started = tokio::time::Instant::now();
+        let mut last_sent = started;
+        let mut ticker = tokio::time::interval(CAPACITY_WATCH_SAMPLE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate first tick (we already sent the initial snapshot).
+        ticker.tick().await;
+        loop {
+            if started.elapsed() >= CAPACITY_WATCH_WINDOW {
+                break;
+            }
+            tokio::select! {
+                () = tx.closed() => break,
+                _ = ticker.tick() => {
+                    if started.elapsed() >= CAPACITY_WATCH_WINDOW {
+                        break;
+                    }
+                    let current = manager.capacity();
+                    let heartbeat_due = last_sent.elapsed() >= CAPACITY_WATCH_HEARTBEAT_INTERVAL;
+                    if current != last || heartbeat_due {
+                        let Ok(line) = encode_capacity_ndjson(&current) else {
+                            break;
+                        };
+                        if tx.send(Ok(line)).await.is_err() {
+                            break;
+                        }
+                        last = current;
+                        last_sent = tokio::time::Instant::now();
+                    }
+                }
+            }
+        }
+    });
+
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+fn encode_capacity_ndjson(cap: &NodeCapacity) -> Result<axum::body::Bytes, WorkerError> {
+    let mut buf = serde_json::to_vec(cap).map_err(|err| {
+        WorkerError::Io(std::io::Error::other(format!(
+            "encode capacity watch snapshot: {err}"
+        )))
+    })?;
+    buf.push(b'\n');
+    Ok(axum::body::Bytes::from(buf))
 }
 
 async fn cordon_node(
@@ -942,6 +1029,15 @@ async fn resolve_and_open_vm_vsock(
 ) -> Result<UnixStream, WorkerError> {
     let vsock_port = match target {
         "daemon" => HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        "exec" => {
+            if state.manager.is_vm_confidential(vm_id)? {
+                return Err(WorkerError::InvalidRequest(
+                    "direct host exec tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
+                        .into(),
+                ));
+            }
+            HOSTED_DAEMON_INGRESS_VSOCK_PORT
+        }
         "ssh" => {
             if state.manager.is_vm_confidential(vm_id)? {
                 return Err(WorkerError::InvalidRequest(
@@ -953,7 +1049,7 @@ async fn resolve_and_open_vm_vsock(
         }
         other => {
             return Err(WorkerError::InvalidRequest(format!(
-                "unsupported tunnel target {other:?}; expected \"daemon\" or \"ssh\""
+                "unsupported tunnel target {other:?}; expected \"daemon\", \"exec\", or \"ssh\""
             )));
         }
     };

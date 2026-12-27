@@ -765,6 +765,17 @@ impl RuntimeObservations for RoutingRuntimeDriver {
             .cached_member(placement, member_name)
     }
 
+    fn hint_environment_node(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        member_name: &str,
+        node_name: &str,
+    ) {
+        self.driver_for_env(placement, environment_id)
+            .hint_environment_node(placement, environment_id, member_name, node_name);
+    }
+
     async fn current_member_facts(
         &self,
         placement: &Placement,
@@ -1792,6 +1803,16 @@ impl RuntimeAccess for RoutingRuntimeDriver {
     ) -> anyhow::Result<RuntimeStream> {
         self.driver_for_env(placement, environment_id)
             .daemon_stream(placement, environment_id)
+            .await
+    }
+
+    async fn exec_daemon_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        self.driver_for_env(placement, environment_id)
+            .exec_daemon_stream(placement, environment_id)
             .await
     }
 }

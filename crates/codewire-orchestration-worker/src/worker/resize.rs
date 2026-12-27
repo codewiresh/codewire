@@ -6,7 +6,9 @@ use tracing::Instrument as _;
 
 use super::WorkerContext;
 use super::activity_authority::ActivityAuthority;
-use super::env_data::{load_backend_row, load_environment, workspace_pvc_anchor};
+use super::env_data::{
+    hint_backend_node, load_backend_row, load_environment, workspace_pvc_anchor,
+};
 use crate::daemon_rpc::{
     list_environment_daemon_sessions_for_worker, stop_environment_daemon_session_for_worker,
 };
@@ -324,6 +326,9 @@ pub async fn handle_environment_resize(
         return Ok(());
     };
     let backend = load_backend_row(&ctx.pool, environment_id).await?;
+    if let Ok(runtime) = require_runtime(ctx) {
+        hint_backend_node(runtime, environment_id, &backend);
+    }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         return handle_direct_environment_resize(
             ctx,

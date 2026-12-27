@@ -84,6 +84,7 @@ pub use drain::{
 mod migration;
 pub use migration::LiveMigrationReceipt;
 mod resize;
+mod route_cache;
 mod scheduler;
 mod sleep;
 mod snapshots;
@@ -99,6 +100,7 @@ pub use uffd_hibernate::{
     MetalUffdWakeOutcome, MetalUffdWakeRequest,
 };
 mod uffd_wake;
+mod worker_pool;
 pub use uffd_wake::{
     R2WakeSource, UffdLazyWakeReceipt, UffdLazyWakeRequest, UploadSnapshotR2Params,
     UploadSnapshotR2Response,
@@ -188,11 +190,15 @@ pub(super) struct VmMigrationCredentials {
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
     client: reqwest::Client,
-    h2_tunnel_client: reqwest::Client,
-    tunnel_client: reqwest::Client,
+    worker_pool: worker_pool::MetalWorkerPool,
     config: MetalDriverConfig,
     next_endpoint: AtomicUsize,
-    scheduler: scheduler::MetalScheduler,
+    scheduler: Arc<scheduler::MetalScheduler>,
+    /// O(1) in-memory + optional Valkey `(env_id, vm_id) -> node_name` route
+    /// cache eliminating multi-replica `O(N)` `find_vm()` worker scans (#8837).
+    route_cache: route_cache::MetalRouteCache,
+    /// Bounded concurrency semaphore for async initial overlay route broadcasts.
+    overlay_sync_semaphore: Arc<tokio::sync::Semaphore>,
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
@@ -293,30 +299,22 @@ impl MetalDriver {
                 );
             }
         }
-        let client = tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
-        let use_h2c = config.tls.is_none()
-            && config
-                .endpoints
-                .iter()
-                .all(|ep| ep.base_url.starts_with("http://"));
-        let h2_tunnel_client = tls::build_metal_h2_tunnel_http_client(
-            config.request_timeout,
-            use_h2c,
-            config.tls.as_ref(),
-        )?;
-        let tunnel_client =
-            tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
         let endpoint_count = config.endpoints.len();
+        let scheduler = Arc::new(scheduler::MetalScheduler::new(
+            endpoint_count,
+            scheduler::DEFAULT_CAPACITY_CACHE_TTL,
+        ));
+        let worker_pool = worker_pool::MetalWorkerPool::new(&config, Arc::clone(&scheduler))?;
+        let client = worker_pool.control_client().clone();
+        let route_cache = route_cache::MetalRouteCache::from_env();
         Ok(Self {
             client,
-            h2_tunnel_client,
-            tunnel_client,
+            worker_pool,
             config,
             next_endpoint: AtomicUsize::new(0),
-            scheduler: scheduler::MetalScheduler::new(
-                endpoint_count,
-                scheduler::DEFAULT_CAPACITY_CACHE_TTL,
-            ),
+            scheduler,
+            route_cache,
+            overlay_sync_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             placement_index: Mutex::new(HashMap::new()),
             env_vm_index: Mutex::new(HashMap::new()),
             capture_index: Mutex::new(HashMap::new()),
@@ -374,6 +372,9 @@ impl MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(vm_id.to_owned(), idx);
+        if let Some(ep) = self.config.endpoints.get(idx) {
+            self.route_cache.record_vm(vm_id, &ep.node_name);
+        }
     }
 
     fn forget_vm_endpoint(&self, vm_id: &str) {
@@ -381,7 +382,35 @@ impl MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        self.route_cache.invalidate_vm(vm_id);
         self.invalidate_verified_claim(vm_id);
+    }
+
+    pub(super) async fn lookup_cached_endpoint_for_vm(&self, vm_id: &str) -> Option<usize> {
+        let node_name = self.route_cache.lookup_vm(vm_id).await?;
+        let idx = route_cache::endpoint_index_by_node_name(&self.config.endpoints, &node_name)?;
+        self.placement_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), idx);
+        Some(idx)
+    }
+
+    pub(super) async fn lookup_cached_route_for_env(
+        &self,
+        environment_id: &str,
+    ) -> Option<(String, usize)> {
+        let (vm_id, node_name) = self.route_cache.lookup_env(environment_id).await?;
+        let idx = route_cache::endpoint_index_by_node_name(&self.config.endpoints, &node_name)?;
+        self.env_vm_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(environment_id.to_owned(), vm_id.clone());
+        self.placement_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.clone(), idx);
+        Some((vm_id, idx))
     }
 
     fn vm_id_for_env(environment_id: &str) -> String {
@@ -411,11 +440,17 @@ impl MetalDriver {
     async fn find_vm(&self, vm_id: &str) -> anyhow::Result<Option<(usize, VmRecord)>> {
         let mut last_err: Option<anyhow::Error> = None;
         let mut any_reachable = false;
-        let cached_idx = self.endpoint_for_vm(vm_id);
+        let cached_idx = match self.endpoint_for_vm(vm_id) {
+            Some(idx) => Some(idx),
+            None => self.lookup_cached_endpoint_for_vm(vm_id).await,
+        };
         if let Some(idx) = cached_idx {
             match self.fetch_vm_on(idx, vm_id).await {
                 Ok(Some(rec)) => return Ok(Some((idx, rec))),
-                Ok(None) => any_reachable = true,
+                Ok(None) => {
+                    self.route_cache.invalidate_vm(vm_id);
+                    any_reachable = true;
+                }
                 Err(err) => {
                     tracing::warn!(
                         vm_id,
@@ -1783,6 +1818,42 @@ impl RuntimeObservations for MetalDriver {
         })
     }
 
+    fn hint_environment_node(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+        member_name: &str,
+        node_name: &str,
+    ) {
+        let Some(idx) = route_cache::endpoint_index_by_node_name(&self.config.endpoints, node_name)
+        else {
+            return;
+        };
+        let vm_id = if member_name.trim().is_empty() {
+            Self::vm_id_for_env(environment_id)
+        } else {
+            member_name.trim().to_owned()
+        };
+        self.placement_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.clone(), idx);
+        if !environment_id.is_empty() {
+            self.env_vm_index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(environment_id.to_owned(), vm_id.clone());
+            self.route_cache.record_env(
+                environment_id,
+                &vm_id,
+                &self.config.endpoints[idx].node_name,
+            );
+        } else {
+            self.route_cache
+                .record_vm(&vm_id, &self.config.endpoints[idx].node_name);
+        }
+    }
+
     async fn observe_member(
         &self,
         placement: &Placement,
@@ -2483,5 +2554,13 @@ impl RuntimeAccess for MetalDriver {
         environment_id: &str,
     ) -> anyhow::Result<RuntimeStream> {
         self.open_env_tunnel(environment_id, "daemon").await
+    }
+
+    async fn exec_daemon_stream(
+        &self,
+        _placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        self.open_env_exec_tunnel(environment_id).await
     }
 }

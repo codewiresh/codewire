@@ -61,13 +61,30 @@ impl MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(environment_id.to_owned(), vm_id.to_owned());
+        if let Some(idx) = self.endpoint_for_vm(vm_id)
+            && let Some(ep) = self.config.endpoints.get(idx)
+        {
+            self.route_cache
+                .record_env(environment_id, vm_id, &ep.node_name);
+        }
     }
 
     pub(super) fn forget_env_vm(&self, vm_id: &str) {
+        let mut removed_envs = Vec::new();
         self.env_vm_index
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, cached| cached != vm_id);
+            .retain(|env_id, cached| {
+                if cached == vm_id {
+                    removed_envs.push(env_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        for env_id in removed_envs {
+            self.route_cache.invalidate_env(&env_id);
+        }
     }
 
     /// Resolve the active `vm_id` for `environment_id`.

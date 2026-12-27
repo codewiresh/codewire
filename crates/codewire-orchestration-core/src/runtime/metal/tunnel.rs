@@ -62,6 +62,36 @@ enum H2TunnelOutcome {
 }
 
 impl MetalDriver {
+    /// Open a direct `ExecService` vsock tunnel for a standard non-confidential
+    /// VM over the pooled worker H2 connection (`POST /v1/vms/{id}/tunnel/exec`,
+    /// #8838). Strictly refuses confidential SEV-SNP (#8399) VMs fail-closed.
+    /// Falls back to `"daemon"` ONLY when talking to an older worker during a
+    /// rolling upgrade that does not recognize target `"exec"`, and ONLY after
+    /// verifying `!rec.confidential`.
+    pub(super) async fn open_env_exec_tunnel(
+        &self,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        match self.open_env_tunnel(environment_id, "exec").await {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("unsupported tunnel target \"exec\"") {
+                    let vm_id = self.resolve_vm_id_for_env(environment_id).await;
+                    let Some((_, rec)) = self.find_vm(&vm_id).await? else {
+                        bail!("metal VM {vm_id} not found");
+                    };
+                    anyhow::ensure!(
+                        !rec.confidential,
+                        "direct host exec tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
+                    );
+                    return self.open_vm_tunnel(&vm_id, "daemon").await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Open a guest vsock tunnel for `environment_id` without a pre-tunnel
     /// `GET /v1/vms/{vm_id}` round-trip when both `env_vm_index` and
     /// `placement_index` are warm. Falls back to full incarnation resolution
@@ -78,9 +108,17 @@ impl MetalDriver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(environment_id)
             .cloned();
-        if let Some(vm_id) = cached_vm_id
-            && let Some(cached_idx) = self.endpoint_for_vm(&vm_id)
-        {
+        let fast_route = match cached_vm_id {
+            Some(vm_id) => match self.endpoint_for_vm(&vm_id) {
+                Some(idx) => Some((vm_id, idx)),
+                None => self
+                    .lookup_cached_endpoint_for_vm(&vm_id)
+                    .await
+                    .map(|idx| (vm_id, idx)),
+            },
+            None => self.lookup_cached_route_for_env(environment_id).await,
+        };
+        if let Some((vm_id, cached_idx)) = fast_route {
             match self.open_h2_tunnel_on(cached_idx, &vm_id, target).await? {
                 H2TunnelOutcome::Opened(stream) => return Ok(stream),
                 H2TunnelOutcome::UnsupportedRoute => {
@@ -111,11 +149,16 @@ impl MetalDriver {
         let cutover_deadline = std::time::Instant::now() + MIGRATION_CUTOVER_RETRY_BUDGET;
 
         loop {
-            // Fast path: when `placement_index` already knows the owning worker,
-            // open the multiplexed H2 stream directly with zero pre-tunnel
-            // `GET /v1/vms/{vm_id}` round-trip. The worker itself enforces
-            // `VmPhase::Running`, epoch fencing, and confidential SSH refusal.
-            if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
+            // Fast path: when local `placement_index` or shared Valkey route
+            // cache already knows the owning worker, open the multiplexed H2
+            // stream directly with zero pre-tunnel `GET /v1/vms/{vm_id}` RTT.
+            // The worker itself enforces `VmPhase::Running`, epoch fencing,
+            // and confidential tunnel refusals.
+            let cached_idx = match self.endpoint_for_vm(vm_id) {
+                Some(idx) => Some(idx),
+                None => self.lookup_cached_endpoint_for_vm(vm_id).await,
+            };
+            if let Some(cached_idx) = cached_idx {
                 match self.open_h2_tunnel_on(cached_idx, vm_id, target).await? {
                     H2TunnelOutcome::Opened(stream) => return Ok(stream),
                     H2TunnelOutcome::UnsupportedRoute => {
@@ -193,7 +236,8 @@ impl MetalDriver {
             );
             let body = reqwest::Body::wrap_stream(ReceiverStream::new(req_rx));
             let send_fut = self
-                .h2_tunnel_client
+                .worker_pool
+                .h2_tunnel_client()
                 .post(&url)
                 .bearer_auth(&self.config.auth_token)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -266,7 +310,8 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .tunnel_client
+            .worker_pool
+            .legacy_upgrade_client()
             .get(&url)
             .version(reqwest::Version::HTTP_11)
             .bearer_auth(&self.config.auth_token)

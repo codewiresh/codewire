@@ -21,7 +21,7 @@ use super::create::{
     reconcile_or_refresh_runtime_identity, reconcile_runtime_identity_for_pod,
     refresh_workspace_bootstrap, requires_running_runtime_identity, run_template_mutation,
 };
-use super::env_data::{load_backend_row, load_environment};
+use super::env_data::{hint_backend_node, load_backend_row, load_environment};
 use super::env_log::emit_authoritative_environment_log_for_states;
 use super::port_dns;
 use super::setup::{
@@ -147,6 +147,9 @@ async fn reconcile_running_runtime_identity(
         .map_err(|_| anyhow::anyhow!("environment runtime backend is unavailable"))?;
     if backend.namespace.is_empty() {
         anyhow::bail!("environment runtime backend is unavailable");
+    }
+    if let Some(runtime) = ctx.runtime.as_deref() {
+        hint_backend_node(runtime, &environment.id, &backend);
     }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         return direct::check_direct_running_identity(ctx, environment, &backend).await;
@@ -385,6 +388,10 @@ pub async fn handle_environment_stop(
         }
     };
 
+    if let (Some(runtime), Some(backend)) = (ctx.runtime.as_deref(), backend.as_ref()) {
+        hint_backend_node(runtime, env_id, backend);
+    }
+
     if let Some(backend) = backend.as_ref()
         && crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name)
     {
@@ -583,6 +590,9 @@ pub async fn handle_environment_restart_sources(
     }
     authority.ensure_for_states(STOP_MUTATION_STATES).await?;
     let backend = load_backend_row(&ctx.pool, &env.id).await?;
+    if let Some(runtime) = ctx.runtime.as_deref() {
+        hint_backend_node(runtime, &env.id, &backend);
+    }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         let svc = Service::for_activity(ctx.pool.clone(), authority.clone());
         await_reconcile_or_cancel(
@@ -895,6 +905,9 @@ pub async fn handle_environment_start(
             return Err(e);
         }
     };
+    if let Some(runtime) = ctx.runtime.as_deref() {
+        hint_backend_node(runtime, env_id, &backend);
+    }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         return Box::pin(direct::start_direct_environment(
             ctx,
@@ -1414,6 +1427,9 @@ pub async fn handle_environment_destroy(
             ));
         }
     };
+    if let (Some(runtime), Some(backend)) = (ctx.runtime.as_deref(), backend.as_ref()) {
+        hint_backend_node(runtime, env_id, backend);
+    }
     let known_sandbox_name = backend
         .as_ref()
         .map(|row| row.pod_name.as_str())

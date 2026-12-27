@@ -2293,12 +2293,23 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
         .register_initial_overlay_route(&record, 0)
         .await
         .expect("register initial overlay route");
-    let elapsed = started.elapsed();
+    let register_elapsed = started.elapsed();
+    // Initial overlay route sync is 100% async on the create hot path (#8837):
+    // local overlay registration returns immediately without waiting for the
+    // 90ms worker broadcasts.
+    assert!(
+        register_elapsed < Duration::from_millis(80),
+        "expected non-blocking local overlay registration (<80ms), got {register_elapsed:?}"
+    );
+    while hits.load(Ordering::Relaxed) < 3 && started.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let fanout_elapsed = started.elapsed();
 
     assert_eq!(hits.load(Ordering::Relaxed), 3);
-    // 3 peers x 90ms serial would be >=270ms; concurrent fan-out completes near 90ms.
+    // 3 peers x 90ms serial would be >=270ms; concurrent background fan-out completes near 90ms.
     assert!(
-        elapsed < Duration::from_millis(220),
-        "expected concurrent overlay route fan-out (<220ms), got {elapsed:?}"
+        fanout_elapsed < Duration::from_millis(220),
+        "expected concurrent overlay route fan-out (<220ms), got {fanout_elapsed:?}"
     );
 }

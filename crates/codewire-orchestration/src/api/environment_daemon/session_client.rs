@@ -45,6 +45,156 @@ fn daemon_pool_endpoint_for_target(
     )
 }
 
+/// Refusal message returned fail-closed when control-plane `ExecService` is
+/// invoked against a confidential SEV-SNP sandbox (#8838, #8399).
+pub(crate) const CONFIDENTIAL_EXEC_REFUSAL: &str = "direct control-plane exec is disabled for confidential sandboxes; use guest-terminated WireGuard SSH";
+
+/// Connects a `DaemonClient` specifically for `ExecService` (`Exec`,
+/// `StreamExec`, `Run`) RPCs (#8838).
+///
+/// Security boundary: strictly disabled on confidential SEV-SNP (`#8399`)
+/// sandboxes (`isolation_tier == "confidential"`). On standard non-confidential
+/// `metal-v2` sandboxes, routes over the pooled `orchestration -> metal-worker
+/// -> /tunnel/exec -> vsock -> cw-daemon` channel with `DaemonRequestBudget::Stream`
+/// so long-running interactive `ExecService.Run` streams never hit control
+/// timeouts and never share a pool slot with confidential health channels.
+pub(crate) async fn connect_environment_exec_daemon_bridge_client(
+    state: &ApiState,
+    target: &super::super::proxy::SandboxTarget,
+) -> AppResult<DaemonClient> {
+    if target.isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
+        return Err(AppError::Precondition(CONFIDENTIAL_EXEC_REFUSAL.into()));
+    }
+    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(&target.environment_id)
+            .is_none();
+    if !is_metal_v2 {
+        return connect_environment_daemon_bridge_client(state, target).await;
+    }
+    let Some(runtime) = state.runtime.as_deref() else {
+        return Err(AppError::ServiceUnavailable(
+            "sandbox client not configured".into(),
+        ));
+    };
+    if !target.node_name.is_empty() {
+        runtime.hint_environment_node(
+            &crate::runtime::Placement::new(&target.namespace),
+            &target.environment_id,
+            &target.pod_name,
+            &target.node_name,
+        );
+    }
+    let endpoint = crate::daemon_rpc::metal_exec_daemon_pool_endpoint(
+        &target.namespace,
+        &target.environment_id,
+    );
+    let pod_uid = target.daemon_binding.as_ref().map(|(uid, _)| uid.as_str());
+    let token = if let Some((pod_uid, scope)) = &target.daemon_binding {
+        crate::worker::environment_auth::daemon_credential_for(
+            &state.session_secret,
+            &target.environment_id,
+            pod_uid,
+            *scope,
+        )
+        .map_err(|error| {
+            tracing::error!(
+                environment_id = %target.environment_id,
+                %error,
+                "issue environment daemon credential from resolved binding failed"
+            );
+            AppError::InternalMsg("failed to authorize environment daemon".into())
+        })?
+    } else {
+        let (_, token) = crate::daemon_rpc::daemon_channel_for_runtime_with_budget(
+            &state.pool,
+            Some(runtime),
+            &state.session_secret,
+            Some(&state.environment_daemon_endpoints),
+            &target.namespace,
+            &target.environment_id,
+            DaemonRequestBudget::Stream,
+        )
+        .await?;
+        token
+    };
+    let channel = crate::daemon_rpc::connect_metal_exec_daemon_channel(
+        runtime,
+        &target.namespace,
+        &target.environment_id,
+        DaemonRequestBudget::Stream,
+    )
+    .await?;
+    let client = DaemonClient::from_channel(channel, token)
+        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
+    let cached_caps = crate::daemon_rpc::cached_daemon_capabilities(
+        &target.environment_id,
+        &endpoint,
+        DaemonRequestBudget::Stream,
+    )
+    .or_else(|| {
+        let control_endpoint = crate::daemon_rpc::metal_daemon_pool_endpoint(
+            &target.namespace,
+            &target.environment_id,
+        );
+        crate::daemon_rpc::cached_daemon_capabilities(
+            &target.environment_id,
+            &control_endpoint,
+            DaemonRequestBudget::Control,
+        )
+    });
+    if let Some(capabilities) = cached_caps {
+        crate::daemon_rpc::record_daemon_capabilities(
+            &target.environment_id,
+            &endpoint,
+            DaemonRequestBudget::Stream,
+            capabilities.clone(),
+        );
+        if let Some(uid) = pod_uid {
+            crate::daemon_rpc::record_daemon_pod_uid(
+                &target.environment_id,
+                &endpoint,
+                DaemonRequestBudget::Stream,
+                uid,
+            );
+        }
+        return Ok(client.with_preverified_capabilities(capabilities));
+    }
+    match client.require_ready(&[]).await {
+        Ok(capabilities) => {
+            crate::daemon_rpc::record_daemon_capabilities(
+                &target.environment_id,
+                &endpoint,
+                DaemonRequestBudget::Stream,
+                capabilities.clone(),
+            );
+            if let Some(uid) = pod_uid {
+                crate::daemon_rpc::record_daemon_pod_uid(
+                    &target.environment_id,
+                    &endpoint,
+                    DaemonRequestBudget::Stream,
+                    uid,
+                );
+            }
+            return Ok(client.with_preverified_capabilities(capabilities));
+        }
+        Err(codewire_daemon_bridge::client::DaemonClientError::Connect) => {
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
+        }
+        Err(codewire_daemon_bridge::client::DaemonClientError::Status(status))
+            if matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unknown
+            ) =>
+        {
+            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
+        }
+        Err(_) => {}
+    }
+    Ok(client)
+}
+
 pub(crate) async fn connect_environment_daemon_bridge_client(
     state: &ApiState,
     target: &super::super::proxy::SandboxTarget,

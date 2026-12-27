@@ -203,6 +203,7 @@ async fn capture_raw_locked(
         return Ok(Some(FAILURE_NOT_FORKABLE.to_owned()));
     }
     let backend = load_backend_row(pool, source_environment_id).await?;
+    super::env_data::hint_backend_node(runtime, source_environment_id, &backend);
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
         .await?;
@@ -489,11 +490,14 @@ pub async fn run_clearing(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<
     let profile = runtime_profile_spec(&cfg.runtime_profile, &cfg.docker_mode, cfg.dind_enabled);
     let backend = load_backend_row(&ctx.pool, &source_environment_id).await;
     let storage_class = match backend {
-        Ok(backend) => runtime
-            .volume(&placement, &workspace_pvc_anchor(&backend))
-            .await
-            .map(|storage| storage.storage_class_name)
-            .unwrap_or_else(|_| cfg.workspace_storage_class.clone()),
+        Ok(backend) => {
+            super::env_data::hint_backend_node(runtime, &source_environment_id, &backend);
+            runtime
+                .volume(&placement, &workspace_pvc_anchor(&backend))
+                .await
+                .map(|storage| storage.storage_class_name)
+                .unwrap_or_else(|_| cfg.workspace_storage_class.clone())
+        }
         Err(_) => cfg.workspace_storage_class.clone(),
     };
     let opts = ClearingOpts {

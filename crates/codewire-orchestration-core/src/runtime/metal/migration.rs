@@ -148,13 +148,69 @@ impl MetalDriver {
             .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
             .context("install initial overlay route")?;
-        // Best-effort worker sync on initial create: workers running without an
-        // EpochVerifier (e.g. M1 single-node mode) reject overlay sync while
-        // M2-enabled workers immediately install the epoch-1 route.
-        let _ = self
-            .sync_overlay_route_to_workers(&cert, owner_ip, DEFAULT_GENEVE_PORT, None)
-            .await;
+        // Async/lazy worker broadcast on the create hot path (#8837): local
+        // overlay state is installed synchronously above (<0.1 ms), while
+        // `POST /v1/overlay/routes` fanout to workers runs on a bounded
+        // background task so create never pays a synchronous cross-WAN peer
+        // broadcast. Live migration (`live_migrate_vm`) continues to call
+        // `sync_overlay_route_to_workers` synchronously before target unpause.
+        self.spawn_initial_overlay_route_sync(cert, owner_ip, DEFAULT_GENEVE_PORT);
         Ok(update)
+    }
+
+    fn spawn_initial_overlay_route_sync(
+        &self,
+        cert: EpochCertificate,
+        owner_node_ip: Ipv4Addr,
+        geneve_port: u16,
+    ) {
+        let Ok(permit) = self.overlay_sync_semaphore.clone().try_acquire_owned() else {
+            tracing::debug!(
+                vm_id = %cert.vm_id,
+                "deferring initial overlay route sync; background sync queue at capacity"
+            );
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let endpoints = self.config.endpoints.clone();
+        let client = self.client.clone();
+        let auth_token = self.config.auth_token.clone();
+        let timeout = self.config.request_timeout;
+        let req = SyncOverlayRouteRequest {
+            certificate: cert,
+            owner_node_ip,
+            geneve_port,
+        };
+        handle.spawn(async move {
+            let _permit = permit;
+            let futures = endpoints.iter().map(|ep| {
+                let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
+                let node_name = ep.node_name.clone();
+                let client = client.clone();
+                let auth_token = auth_token.clone();
+                let req = req.clone();
+                async move {
+                    let res = client
+                        .post(&url)
+                        .timeout(timeout)
+                        .bearer_auth(&auth_token)
+                        .json(&req)
+                        .send()
+                        .await;
+                    if let Err(err) = res {
+                        tracing::debug!(
+                            vm_id = %req.certificate.vm_id,
+                            node = %node_name,
+                            error = %err,
+                            "async initial overlay route sync did not reach worker"
+                        );
+                    }
+                }
+            });
+            futures_util::future::join_all(futures).await;
+        });
     }
 
     pub(super) async fn remove_overlay_route_for_vm(&self, record: &VmRecord) {

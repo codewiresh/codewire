@@ -325,13 +325,15 @@ impl MetalLiveMigrationBackend for WorkerMetalLiveMigrationBackend<'_> {
                 r#"UPDATE sandbox_environment_backend
                       SET pod_ip = $1,
                           pod_name = $2,
-                          sandbox_claim_uid = $3
+                          sandbox_claim_uid = $3,
+                          node_name = COALESCE(NULLIF($5, ''), node_name)
                     WHERE environment_id = $4"#,
             )
             .bind(&vip)
             .bind(&receipt.vm_id)
             .bind(&receipt.target_record.claim_uid)
             .bind(environment_id)
+            .bind(&receipt.target_node)
             .execute(&self.ctx.pool)
             .await
             .map_err(|e| {

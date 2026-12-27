@@ -1013,3 +1013,163 @@ async fn volume_http_crud_fork_rwo_lock_and_confidential_rejection() {
         assert_eq!(del.status(), StatusCode::NO_CONTENT);
     }
 }
+
+#[tokio::test]
+async fn capacity_watch_requires_auth_and_streams_initial_and_delta_snapshots() {
+    use futures::StreamExt as _;
+
+    let (state, _dir) = test_state();
+    let router = build_router(state.clone());
+
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/capacity/watch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/capacity/watch")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/x-ndjson")
+    );
+
+    let mut stream = resp.into_body().into_data_stream();
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("initial capacity chunk")
+        .expect("valid chunk");
+    let first: NodeCapacity =
+        serde_json::from_slice(first_chunk.as_ref().trim_ascii()).expect("decode first");
+    assert!(!first.cordoned);
+
+    // Mutate worker state (cordon) and assert the watch stream pushes the delta.
+    let _ = state.manager.cordon_node().await;
+    let second_chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("delta chunk within timeout")
+        .expect("second chunk present")
+        .expect("valid second chunk");
+    let second: NodeCapacity =
+        serde_json::from_slice(second_chunk.as_ref().trim_ascii()).expect("decode second");
+    assert!(second.cordoned);
+}
+
+#[tokio::test]
+async fn exec_tunnel_refuses_confidential_vm_and_routes_standard_vm() {
+    use crate::confidential::ConfidentialLaunchSpec;
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let cfg = WorkerConfig {
+        node_name: "exec-gate-node".to_owned(),
+        state_root: dir.path().join("state"),
+        snapshot_root: dir.path().join("snapshots"),
+        kernel_path: dir.path().join("vmlinux"),
+        total_vcpus: 8,
+        total_memory_mib: 8192,
+        max_vms: 8,
+        uid_base: 200_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_igvm_path(std::path::PathBuf::from(
+            "/opt/codewire/runtime/artifacts/stage0.igvm",
+        )),
+    );
+    let conf = ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned(),
+        None,
+    )
+    .expect("valid ConfidentialLaunchSpec");
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-conf-exec".to_owned(),
+            environment_id: "env-conf-exec".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-conf-exec".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: Some(conf),
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create confidential VM");
+
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("test-bearer-token".to_owned()),
+    };
+    let router = build_router(state);
+
+    let conf_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/vms/sandbox-conf-exec/tunnel/exec")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        conf_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "confidential SEV-SNP VM must refuse POST /v1/vms/{{id}}/tunnel/exec"
+    );
+    let body = axum::body::to_bytes(conf_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        body_text.contains("confidential SEV-SNP"),
+        "expected confidential refusal message, got: {body_text}"
+    );
+}

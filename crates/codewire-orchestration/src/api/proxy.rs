@@ -19,6 +19,10 @@ pub(crate) struct SandboxTarget {
     pub namespace: String,
     pub pod_name: String,
     pub pod_ip: String,
+    pub isolation_tier: String,
+    /// Persisted worker node hosting this sandbox (`sandbox_environment_backend.node_name`),
+    /// used to seed `MetalDriver`'s O(1) route cache without scanning (#8837).
+    pub node_name: String,
     /// Live workspace binding `(pod_uid, credential_scope)` already loaded and
     /// verified during target resolution so daemon callers can derive the
     /// Pod-scoped credential in memory without a redundant DB round-trip.
@@ -135,6 +139,7 @@ async fn resolve_running_target_inner(
                 COALESCE(b.pod_name, '') AS pod_name, \
                 COALESCE(b.pod_ip, '') AS pod_ip, \
                 COALESCE(b.pod_uid, '') AS pod_uid, \
+                COALESCE(b.node_name, '') AS node_name, \
                 b.setup_owner_generation, \
                 COALESCE(b.setup_owner_status, '') AS setup_owner_status, \
                 COALESCE(sb.pod_uid, '') AS binding_pod_uid, \
@@ -248,6 +253,7 @@ async fn resolve_running_target_inner(
     let pod_name: String = row.get("pod_name");
     let pod_ip: String = row.get("pod_ip");
     let pod_uid: String = row.get("pod_uid");
+    let node_name: String = row.get("node_name");
     let binding_pod_uid: String = row.get("binding_pod_uid");
     let binding_credential_scope: String = row.get("binding_credential_scope");
     let daemon_binding = (!binding_pod_uid.is_empty())
@@ -264,6 +270,9 @@ async fn resolve_running_target_inner(
         "sandbox backend not configured",
     ))?;
     let placement = Placement::new(&namespace);
+    if !node_name.is_empty() {
+        runtime.hint_environment_node(&placement, &id, &pod_name, &node_name);
+    }
     if claim_name
         .strip_prefix(crate::sandbox::DIRECT_CLAIM_PREFIX)
         .is_some_and(|env_id| env_id == id)
@@ -288,6 +297,8 @@ async fn resolve_running_target_inner(
             namespace,
             pod_name,
             pod_ip: member.ip,
+            isolation_tier,
+            node_name,
             daemon_binding,
         }));
     }
@@ -311,6 +322,8 @@ async fn resolve_running_target_inner(
         namespace,
         pod_name,
         pod_ip,
+        isolation_tier,
+        node_name,
         daemon_binding,
     }))
 }

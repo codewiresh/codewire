@@ -109,6 +109,8 @@ impl CaptureBackend for DatabaseBackend {
             namespace: "runtime-sandboxes".into(),
             pod_name: format!("sandbox-{env}"),
             pod_ip: String::new(),
+            isolation_tier: "standard".into(),
+            node_name: String::new(),
             daemon_binding: None,
         })
     }

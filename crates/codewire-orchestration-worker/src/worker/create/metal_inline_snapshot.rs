@@ -276,6 +276,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
     let claimed_member_ip = created.member_ip.filter(|ip| !ip.is_empty());
+    let claimed_node_name = created.node_name.filter(|n| !n.trim().is_empty());
 
     // If a 409 Conflict adopted an already-existing VM with a different UID,
     // swap the pre-committed binding over to the adopted `(vm_id, claim_uid)`.
@@ -407,6 +408,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 pod_name: vm_id.clone(),
                 pod_uid: claim_uid,
                 pod_ip,
+                node_name: claimed_node_name,
             },
             proven_pod_uid,
             gateway_meta,

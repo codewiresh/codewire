@@ -367,6 +367,7 @@ pub async fn try_metal_v2_inline_create(
         .await?;
     }
     let claim_elapsed = claim_started.elapsed();
+    let claimed_node_name = created.node_name.clone().filter(|n| !n.trim().is_empty());
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
@@ -485,7 +486,9 @@ pub async fn try_metal_v2_inline_create(
         };
         let updated = sqlx::query(
             "UPDATE sandbox_environment_backend
-                SET sandbox_claim_name = $1, sandbox_claim_uid = $2
+                SET sandbox_claim_name = $1,
+                    sandbox_claim_uid = $2,
+                    node_name = COALESCE(NULLIF($5, ''), node_name)
               WHERE environment_id = $3
                 AND namespace = $4",
         )
@@ -493,6 +496,7 @@ pub async fn try_metal_v2_inline_create(
         .bind(&claim_uid)
         .bind(env_id)
         .bind(RUNTIME_PROFILE_METAL_V2)
+        .bind(claimed_node_name.as_deref())
         .execute(&mut *tx)
         .await?;
         anyhow::ensure!(
@@ -662,6 +666,7 @@ pub async fn try_metal_v2_inline_create(
                 pod_name: vm_id,
                 pod_uid: claim_uid,
                 pod_ip,
+                node_name: claimed_node_name,
             },
             proven_pod_uid,
             gateway_meta,

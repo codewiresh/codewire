@@ -13,7 +13,7 @@ use connectrpc::RequestContext;
 
 use crate::api::ApiState;
 use crate::api::environment_daemon::{
-    connect_environment_daemon_bridge_client, resolve_environment_daemon_target,
+    connect_environment_exec_daemon_bridge_client, resolve_environment_daemon_target,
 };
 use crate::connect::rendered_workspace_error;
 
@@ -131,7 +131,7 @@ impl ExecBackend for PlatformExecBackend {
             resolve_environment_daemon_target(&self.state, &user, &org_id, &environment_id)
                 .await
                 .map_err(|error| render(&error, request_id(ctx)))?;
-        connect_environment_daemon_bridge_client(&self.state, &target)
+        connect_environment_exec_daemon_bridge_client(&self.state, &target)
             .await
             .map_err(|error| render(&error, request_id(ctx)))
     }
@@ -279,5 +279,19 @@ mod tests {
             daemon_readiness_error(DaemonState::Unhealthy),
             AppError::Precondition(message) if message.contains("daemon status")
         ));
+    }
+
+    #[test]
+    fn confidential_exec_refusal_renders_as_non_state_failed_precondition() {
+        let error = AppError::Precondition(
+            "direct control-plane exec is disabled for confidential sandboxes; use guest-terminated WireGuard SSH"
+                .into(),
+        );
+        let rendered = rendered_workspace_error(&error, Some("req-conf-exec"));
+        assert_eq!(rendered.code, ConnectCode::FailedPrecondition);
+        let lower = rendered.message.to_ascii_lowercase();
+        assert!(lower.contains("confidential"));
+        assert!(!lower.contains("not running"));
+        assert!(!lower.contains("must be running"));
     }
 }

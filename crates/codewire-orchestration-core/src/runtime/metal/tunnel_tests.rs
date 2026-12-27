@@ -208,10 +208,10 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
         .daemon_stream(&placement, "env-pool")
         .await
         .expect("open initial H2 tunnel");
-    assert_eq!(
-        tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels,
-        1,
-        "first tunnel must open exactly 1 H2 TCP connection"
+    let accepts_after_first = tcp_accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts_after_first - accepts_before_tunnels <= 1,
+        "first tunnel must reuse the pre-warmed H2 connection or open at most 1 H2 TCP connection"
     );
 
     let mut d1 = driver
@@ -223,8 +223,8 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
         .await
         .expect("open third concurrent H2 ssh tunnel");
     assert_eq!(
-        tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels,
-        1,
+        tcp_accepts.load(Ordering::SeqCst),
+        accepts_after_first,
         "3 simultaneous daemon+ssh tunnels must multiplex on 1 H2 TCP connection"
     );
 
@@ -266,9 +266,9 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
 
     vsock_server.await.expect("vsock server");
 
-    let tunnel_tcp_accepts = tcp_accepts.load(Ordering::SeqCst) - accepts_before_tunnels;
     assert_eq!(
-        tunnel_tcp_accepts, 1,
+        tcp_accepts.load(Ordering::SeqCst),
+        accepts_after_first,
         "all 4 concurrent+sequential tunnels must multiplex over a single persistent H2 TCP connection"
     );
     assert_eq!(
@@ -928,4 +928,173 @@ async fn vsock_h2_tunnel_rides_across_migration_cutover_without_error() {
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await.expect("read");
     assert_eq!(echoed, b"ping-after-cutover");
+}
+
+#[tokio::test]
+async fn exec_daemon_stream_uses_pooled_h2_exec_tunnel_for_standard_and_refuses_confidential() {
+    use codewire_metal_worker::confidential::ConfidentialLaunchSpec;
+    use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let cfg = WorkerConfig {
+        node_name: "metal-d2-exec-0".to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 220_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .expect("MetalVmManager")
+        .with_igvm_path(std::path::PathBuf::from(
+            "/opt/codewire/runtime/artifacts/stage0.igvm",
+        )),
+    );
+
+    // Pre-create a confidential SEV-SNP VM directly on the worker so we verify
+    // MetalDriver::exec_daemon_stream refuses it fail-closed (never falling back
+    // to /tunnel/daemon).
+    let conf = ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned(),
+        None,
+    )
+    .expect("valid ConfidentialLaunchSpec");
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-env-conf-d2".to_owned(),
+            environment_id: "env-conf-d2".to_owned(),
+            organization_id: "org-d2".to_owned(),
+            claim_uid: "claim-conf-d2".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "cwmv2.daemon.conf.tok".to_owned(),
+            egress_token: "cwmv2.egress.conf.tok".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: Some(conf),
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create confidential VM");
+
+    let exec_tunnel_hits = Arc::new(AtomicUsize::new(0));
+    let daemon_tunnel_hits = Arc::new(AtomicUsize::new(0));
+    let vm_gets = Arc::new(AtomicUsize::new(0));
+    let exec_hits_mw = Arc::clone(&exec_tunnel_hits);
+    let daemon_hits_mw = Arc::clone(&daemon_tunnel_hits);
+
+    let router = with_vm_get_counter(
+        build_router(ServerState {
+            manager,
+            auth_token: Arc::new("d2-tok".into()),
+        }),
+        Arc::clone(&vm_gets),
+    )
+    .layer(middleware::from_fn(move |req: Request, next: Next| {
+        let exec_hits_mw = Arc::clone(&exec_hits_mw);
+        let daemon_hits_mw = Arc::clone(&daemon_hits_mw);
+        async move {
+            let p = req.uri().path();
+            if p.ends_with("/tunnel/exec") {
+                exec_hits_mw.fetch_add(1, Ordering::SeqCst);
+            } else if p.ends_with("/tunnel/daemon") {
+                daemon_hits_mw.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req).await
+        }
+    }));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, router).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-d2-exec-0".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "d2-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-d2").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-d2", "env-std-d2"))
+        .await
+        .expect("claim standard VM");
+    let vsock_path = dir
+        .path()
+        .join("vms")
+        .join(&created.claim.name)
+        .join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 1);
+
+    // 1. Standard VM opens pooled H2 POST /v1/vms/{id}/tunnel/exec directly
+    //    with 0 pre-tunnel GET /v1/vms calls.
+    let mut stream = driver
+        .exec_daemon_stream(&placement, "env-std-d2")
+        .await
+        .expect("standard VM exec_daemon_stream");
+    stream.write_all(b"exec-ping").await.expect("write");
+    let mut reply = [0_u8; 32];
+    let n = stream.read(&mut reply).await.expect("read");
+    assert_eq!(&reply[..n], b"daemon:exec-ping");
+    drop(stream);
+    vsock_server.await.expect("vsock server");
+
+    assert_eq!(exec_tunnel_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(daemon_tunnel_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(vm_gets.load(Ordering::SeqCst), 0);
+
+    // 2. Confidential SEV-SNP VM MUST be refused fail-closed by
+    //    exec_daemon_stream without ever falling back to /tunnel/daemon.
+    let err = match driver.exec_daemon_stream(&placement, "env-conf-d2").await {
+        Ok(_) => panic!("confidential SEV-SNP VM must be refused by exec_daemon_stream"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .to_ascii_lowercase()
+            .contains("confidential"),
+        "expected confidential refusal error, got: {err}"
+    );
+    assert_eq!(
+        daemon_tunnel_hits.load(Ordering::SeqCst),
+        0,
+        "confidential exec refusal must NEVER fall back to /tunnel/daemon"
+    );
+
+    server.abort();
 }
