@@ -171,39 +171,73 @@ pub async fn lease_ready_blank_pvc(
 }
 
 /// Atomically claim one `'ready'` blank PVC matching `(namespace, storage_class,
-/// size_gib)` for a direct warm-pool slot (`cw-dpool-*`). Returns `None` when
-/// the pool has no ready PVC for that size.
+/// size_gib)` for a direct warm-pool slot (`cw-dpool-*`), preferring nodes in
+/// `preferred_nodes` order (ranked by lowest requested-RAM % / most headroom)
+/// and excluding nodes outside `preferred_nodes` when non-empty. Returns `None`
+/// when the pool has no ready PVC matching the eligible nodes.
 pub async fn lease_ready_blank_pvc_for_warm_slot(
     pool: &PgPool,
     namespace: &str,
     storage_class: &str,
     size_gib: i32,
     slot_name: &str,
+    preferred_nodes: &[String],
 ) -> anyhow::Result<Option<LeasedBlankPvc>> {
-    let leased: Option<LeasedBlankPvc> = sqlx::query_as(
-        r#"UPDATE blank_pvc_slots
-              SET state = 'claimed',
-                  claimed_slot_name = $4,
-                  updated_at = now()
-            WHERE pvc_uid = (
-                SELECT pvc_uid
-                  FROM blank_pvc_slots
-                 WHERE namespace = $1
-                   AND storage_class = $2
-                   AND size_gib = $3
-                   AND state = 'ready'
-                 ORDER BY created_at ASC, pvc_uid ASC
-                 FOR UPDATE SKIP LOCKED
-                 LIMIT 1
-            )
-           RETURNING pvc_uid, pvc_name, node_name"#,
-    )
-    .bind(namespace)
-    .bind(storage_class)
-    .bind(size_gib)
-    .bind(slot_name)
-    .fetch_optional(pool)
-    .await?;
+    let leased: Option<LeasedBlankPvc> = if preferred_nodes.is_empty() {
+        sqlx::query_as(
+            r#"UPDATE blank_pvc_slots
+                  SET state = 'claimed',
+                      claimed_slot_name = $4,
+                      updated_at = now()
+                WHERE pvc_uid = (
+                    SELECT pvc_uid
+                      FROM blank_pvc_slots
+                     WHERE namespace = $1
+                       AND storage_class = $2
+                       AND size_gib = $3
+                       AND state = 'ready'
+                     ORDER BY created_at ASC, pvc_uid ASC
+                     FOR UPDATE SKIP LOCKED
+                     LIMIT 1
+                )
+               RETURNING pvc_uid, pvc_name, node_name"#,
+        )
+        .bind(namespace)
+        .bind(storage_class)
+        .bind(size_gib)
+        .bind(slot_name)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"UPDATE blank_pvc_slots
+                  SET state = 'claimed',
+                      claimed_slot_name = $4,
+                      updated_at = now()
+                WHERE pvc_uid = (
+                    SELECT pvc_uid
+                      FROM blank_pvc_slots
+                     WHERE namespace = $1
+                       AND storage_class = $2
+                       AND size_gib = $3
+                       AND state = 'ready'
+                       AND node_name = ANY($5)
+                     ORDER BY array_position($5, node_name) ASC,
+                              created_at ASC,
+                              pvc_uid ASC
+                     FOR UPDATE SKIP LOCKED
+                     LIMIT 1
+                )
+               RETURNING pvc_uid, pvc_name, node_name"#,
+        )
+        .bind(namespace)
+        .bind(storage_class)
+        .bind(size_gib)
+        .bind(slot_name)
+        .bind(preferred_nodes)
+        .fetch_optional(pool)
+        .await?
+    };
     Ok(leased)
 }
 
@@ -507,6 +541,106 @@ mod tests {
             .await?
             .expect("expected single-node blank PVC to lease");
             assert_eq!(packed.node_name, "node-a");
+
+            pool.close().await;
+            anyhow::Ok(())
+        }
+        .await;
+
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{temp_db}\" WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn lease_ready_blank_pvc_for_warm_slot_respects_preferred_nodes() -> anyhow::Result<()> {
+        let base_url = std::env::var("TEST_DATABASE_URL")?;
+        let mut parsed = url::Url::parse(&base_url)?;
+        let temp_db = format!("cw_bpool_warm_pref_{}", uuid::Uuid::new_v4().simple());
+
+        let admin_pool = PgPool::connect(&base_url).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{temp_db}\""
+        )))
+        .execute(&admin_pool)
+        .await?;
+        parsed.set_path(&format!("/{temp_db}"));
+        let test_url = parsed.to_string();
+
+        let result = async {
+            codewire_server_core::migrate::ensure_schema(&test_url).await?;
+            let pool = PgPool::connect(&test_url).await?;
+
+            // Insert older PVC on fra-1 first, then newer PVC on fra-2.
+            for (uid, name, node) in [
+                (
+                    "22222222-2222-4222-8222-222222222201",
+                    "cw-bpool-120gi-22222201-workspace",
+                    "fra-1",
+                ),
+                (
+                    "22222222-2222-4222-8222-222222222202",
+                    "cw-bpool-120gi-22222202-workspace",
+                    "fra-2",
+                ),
+            ] {
+                insert_provisioning_pvc(
+                    &pool,
+                    &NewBlankPvcSlot {
+                        pvc_uid: uid,
+                        namespace: "sandboxes",
+                        pvc_name: name,
+                        storage_class: "linstor-local",
+                        size_gib: 120,
+                        node_name: node,
+                    },
+                )
+                .await?;
+                assert!(promote_blank_pvc_ready(&pool, uid).await?);
+            }
+
+            // Preferring fra-2 over fra-1 must lease fra-2 even though fra-1 is older.
+            let first = lease_ready_blank_pvc_for_warm_slot(
+                &pool,
+                "sandboxes",
+                "linstor-local",
+                120,
+                "cw-dpool-2000m-8192mi-120gi-aaaaaaaa-00000001",
+                &["fra-2".to_owned(), "fra-1".to_owned()],
+            )
+            .await?
+            .expect("expected fra-2 blank PVC");
+            assert_eq!(first.node_name, "fra-2");
+
+            // Excluding overloaded fra-1 (only fra-2 allowed) returns None once fra-2 is empty.
+            let excluded = lease_ready_blank_pvc_for_warm_slot(
+                &pool,
+                "sandboxes",
+                "linstor-local",
+                120,
+                "cw-dpool-2000m-8192mi-120gi-aaaaaaaa-00000002",
+                &["fra-2".to_owned()],
+            )
+            .await?;
+            assert!(excluded.is_none());
+
+            // Empty preferred_nodes falls back to oldest ready PVC (fra-1).
+            let fallback = lease_ready_blank_pvc_for_warm_slot(
+                &pool,
+                "sandboxes",
+                "linstor-local",
+                120,
+                "cw-dpool-2000m-8192mi-120gi-aaaaaaaa-00000003",
+                &[],
+            )
+            .await?
+            .expect("expected fallback fra-1 blank PVC");
+            assert_eq!(fallback.node_name, "fra-1");
 
             pool.close().await;
             anyhow::Ok(())

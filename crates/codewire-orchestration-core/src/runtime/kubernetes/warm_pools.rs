@@ -36,8 +36,8 @@ pub use plan::{
     available_pool_budget_with_host_memory, budget_after, clamp_members, deterministic_jitter,
     host_memory_headroom_bytes, host_memory_psi_pressured, host_memory_rss_pressured,
     image_cache_warm, member_max_age_for_slot, member_reservation, node_budget,
-    node_memory_pressured, node_unfit, plan_legacy_drain, pod_overhead, pod_reservation,
-    quantity_millis, quantity_units, settle_budget, settle_effective_budget,
+    node_memory_pressured, node_schedulable, node_unfit, plan_legacy_drain, pod_overhead,
+    pod_reservation, quantity_millis, quantity_units, settle_budget, settle_effective_budget,
 };
 
 /// The wanted pools as this driver renders them: template/pool objects and

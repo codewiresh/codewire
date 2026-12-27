@@ -22,6 +22,11 @@ use super::attest::{
 };
 use super::blank_pvc::{blank_pvc_lease_key, pvc_matches_layout};
 use super::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc_for_warm_slot};
+use super::node_balance::{
+    MAX_REBALANCE_DRAINS_PER_PASS, NODE_REBALANCE_MEMORY_CAP_PERCENT, RebalancePoolInput,
+    RebalanceSlotCandidate, compute_node_memory_states, plan_node_rebalance_drains,
+    plan_preferred_nodes_for_refill, subtract_pod_memory,
+};
 use super::oci_cache::{
     configured_oci_cache_config, primary_standard_oci_warm_shape, render_seeded_oci_warm_pool_opts,
 };
@@ -51,10 +56,10 @@ use super::{
 use crate::cell_control::{CellControlClient, MAX_EXISTENCE_LOOKUP_IDS};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
-    self, Budget, DesiredPool, RenderedPools, Reservation, age_rotation_drain_count,
-    available_pool_budget_with_host_memory, clamp_members, image_cache_gate,
-    member_max_age_for_slot, member_reservation, node_budget, node_unfit, pod_overhead,
-    runtime_classes, selector_of, settle_effective_budget,
+    self, Budget, ClassOverheads, DesiredPool, RenderedPools, Reservation,
+    age_rotation_drain_count, available_pool_budget_with_host_memory, clamp_members,
+    image_cache_gate, member_max_age_for_slot, member_reservation, node_budget, node_unfit,
+    pod_overhead, runtime_classes, selector_of, settle_effective_budget,
 };
 use crate::runtime::{
     Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPool, WantedPools,
@@ -225,7 +230,12 @@ pub async fn reconcile_once(
         .filter(|p| is_unclaimed_warm_pool_pod(p))
         .collect();
 
-    let (nodes, allowed_targets) = compute_targets(
+    let ComputedTargets {
+        nodes,
+        overheads,
+        reservations,
+        allowed: allowed_targets,
+    } = compute_targets(
         client,
         &rendered,
         &rendered_pools,
@@ -235,6 +245,21 @@ pub async fn reconcile_once(
         state,
     )
     .await?;
+    let mut node_memory = compute_node_memory_states(&nodes, &all_pods_list.items, &overheads);
+    let slot_memory_by_pool_key: BTreeMap<(String, String, String), i128> = rendered
+        .iter()
+        .zip(reservations.iter())
+        .map(|(p, res)| {
+            (
+                (
+                    p.shape.clone(),
+                    p.profile.clone(),
+                    p.desired.objects.name.clone(),
+                ),
+                res.map_or(0, |r| r.memory_bytes),
+            )
+        })
+        .collect();
     let cache_warm = if wanted.draining || rendered.is_empty() {
         false
     } else {
@@ -596,6 +621,90 @@ pub async fn reconcile_once(
         }
     }
 
+    // Exclude already-draining slots from per-node memory before rebalance and refill planning.
+    for slot in &to_teardown {
+        if let Some(pod) = live_pods.get(&slot.pod_name) {
+            subtract_pod_memory(&mut node_memory, pod, &overheads);
+        }
+    }
+
+    // 2c. Gentle bounded per-node rebalancing: when a node exceeds 80%
+    // requested RAM and another schedulable node has headroom, drain at most
+    // MAX_REBALANCE_DRAINS_PER_PASS idle unclaimed Ready slots without dipping
+    // below any pool's healthy ready floor or slashing total warm-pool counts.
+    if !wanted.draining
+        && cache_warm
+        && direct_pool_policy_ok
+        && compatible_stale_by_current_key.is_empty()
+    {
+        let rebalance_inputs: Vec<RebalancePoolInput<'_>> = by_pool_key
+            .iter()
+            .filter_map(|(key, (_, target))| {
+                let target = usize::try_from((*target).max(0)).unwrap_or(0);
+                let active = active_by_key.get(key)?;
+                let ready_slots = active
+                    .iter()
+                    .filter(|slot| slot.state == DirectSlotState::Ready.as_str())
+                    .filter_map(|slot| {
+                        let node_name = live_pods
+                            .get(&slot.pod_name)
+                            .and_then(|pod| pod.spec.as_ref())
+                            .and_then(|spec| spec.node_name.as_deref())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(slot.node_name.as_str());
+                        (!node_name.is_empty()).then_some(RebalanceSlotCandidate {
+                            pod_uid: slot.pod_uid.as_str(),
+                            pod_name: slot.pod_name.as_str(),
+                            node_name,
+                        })
+                    })
+                    .collect();
+                Some(RebalancePoolInput {
+                    pool_key: key.clone(),
+                    target,
+                    current_ready: current_ready_by_key.get(key).copied().unwrap_or(0),
+                    already_draining: draining_by_current_key.get(key).copied().unwrap_or(0),
+                    slot_memory_bytes: slot_memory_by_pool_key.get(key).copied().unwrap_or(0),
+                    ready_slots,
+                })
+            })
+            .collect();
+        let rebalance_drains = plan_node_rebalance_drains(
+            &node_memory,
+            &rebalance_inputs,
+            NODE_REBALANCE_MEMORY_CAP_PERCENT,
+            MAX_REBALANCE_DRAINS_PER_PASS,
+        );
+        for decision in rebalance_drains {
+            if !mark_slot_draining(pool, &decision.pod_uid).await? {
+                continue;
+            }
+            wrote = true;
+            if let Some(active) = active_by_key.get_mut(&decision.pool_key)
+                && let Some(pos) = active.iter().position(|s| s.pod_uid == decision.pod_uid)
+            {
+                let slot = active.remove(pos);
+                if let Some(pod) = live_pods.get(&slot.pod_name) {
+                    subtract_pod_memory(&mut node_memory, pod, &overheads);
+                }
+                to_teardown.push(slot);
+            }
+            if let Some(ready) = current_ready_by_key.get_mut(&decision.pool_key) {
+                *ready = ready.saturating_sub(1);
+            }
+            *draining_by_current_key
+                .entry(decision.pool_key.clone())
+                .or_default() += 1;
+            tracing::info!(
+                slot = %decision.pod_name,
+                pool = %decision.pool_key.2,
+                source_node = %decision.source_node,
+                target_node = %decision.target_node,
+                "direct warm pool: draining idle slot for gentle per-node memory rebalance"
+            );
+        }
+    }
+
     // 3. Tear down draining / orphaned leased slots strictly: Pod -> absent -> PVC -> absent -> DB row.
     let mut teardown_owned: Vec<WarmPoolSlotRow> = to_teardown.into_iter().cloned().collect();
     if let Some(cell_control) = cell_control {
@@ -740,11 +849,22 @@ pub async fn reconcile_once(
                 warming_by_key.get(&key).copied().unwrap_or(0)
             })
             .collect();
-        let create_queue: Vec<&RenderedDirectPool> =
-            plan_fair_refill_indices_with_warming(&demands, &warming_counts, create_budget)
-                .into_iter()
-                .map(|idx| &rendered[idx])
-                .collect();
+        let create_indices =
+            plan_fair_refill_indices_with_warming(&demands, &warming_counts, create_budget);
+        let slot_memories: Vec<i128> = create_indices
+            .iter()
+            .map(|&idx| reservations[idx].map_or(0, |r| r.memory_bytes))
+            .collect();
+        let preferred_nodes_per_create = plan_preferred_nodes_for_refill(
+            &node_memory,
+            &slot_memories,
+            NODE_REBALANCE_MEMORY_CAP_PERCENT,
+        );
+        let create_queue: Vec<(&RenderedDirectPool, Vec<String>)> = create_indices
+            .into_iter()
+            .zip(preferred_nodes_per_create)
+            .map(|(idx, preferred)| (&rendered[idx], preferred))
+            .collect();
 
         if !create_queue.is_empty() {
             let created =
@@ -1121,6 +1241,13 @@ fn is_unclaimed_warm_pool_pod(pod: &Pod) -> bool {
     is_direct_pool && !is_leased_to_env
 }
 
+struct ComputedTargets {
+    nodes: BTreeMap<String, Node>,
+    overheads: ClassOverheads,
+    reservations: Vec<Option<Reservation>>,
+    allowed: Vec<i32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compute_targets(
     client: &kube::Client,
@@ -1130,9 +1257,14 @@ async fn compute_targets(
     warm_pool_pods: &[&Pod],
     capacity_prometheus_url: &str,
     state: &mut DirectPoolReconcilerState,
-) -> anyhow::Result<(BTreeMap<String, Node>, Vec<i32>)> {
+) -> anyhow::Result<ComputedTargets> {
     if rendered.is_empty() || rendered_pools.draining {
-        return Ok((BTreeMap::new(), vec![0; rendered.len()]));
+        return Ok(ComputedTargets {
+            nodes: BTreeMap::new(),
+            overheads: ClassOverheads::new(),
+            reservations: vec![None; rendered.len()],
+            allowed: vec![0; rendered.len()],
+        });
     }
     let classes = runtime_classes(rendered_pools);
     let (overheads, node_selectors) = read_all_runtime_classes(client, &classes).await?;
@@ -1197,7 +1329,12 @@ async fn compute_targets(
             state.clamped.remove(&key);
         }
     }
-    Ok((nodes_by_name, allowed))
+    Ok(ComputedTargets {
+        nodes: nodes_by_name,
+        overheads,
+        reservations,
+        allowed,
+    })
 }
 
 async fn read_all_runtime_classes(
@@ -1660,13 +1797,21 @@ async fn create_slots_bounded(
     pvcs_api: &Api<PersistentVolumeClaim>,
     pool: &PgPool,
     namespace: &str,
-    queue: &[&RenderedDirectPool],
+    queue: &[(&RenderedDirectPool, Vec<String>)],
 ) -> usize {
     let mut created = 0usize;
     for chunk in queue.chunks(CREATE_CONCURRENCY) {
-        let futs = chunk
-            .iter()
-            .map(|pool_def| create_one_slot(client, pods_api, pvcs_api, pool, namespace, pool_def));
+        let futs = chunk.iter().map(|(pool_def, preferred_nodes)| {
+            create_one_slot(
+                client,
+                pods_api,
+                pvcs_api,
+                pool,
+                namespace,
+                pool_def,
+                preferred_nodes,
+            )
+        });
         let results = futures::future::join_all(futs).await;
         for result in results {
             match result {
@@ -1716,6 +1861,7 @@ async fn create_one_slot(
     pool: &PgPool,
     namespace: &str,
     pool_def: &RenderedDirectPool,
+    preferred_nodes: &[String],
 ) -> anyhow::Result<()> {
     let pool_name = &pool_def.desired.objects.name;
     let pool_revision = &pool_def.desired.objects.revision;
@@ -1736,6 +1882,7 @@ async fn create_one_slot(
         namespace,
         &slot,
         pool_def,
+        preferred_nodes,
         &mut objects,
     )
     .await?;
@@ -1814,6 +1961,7 @@ async fn create_one_slot(
 /// Lease a pre-provisioned `Bound` blank PVC for a non-snapshot warm-pool
 /// refill slot when one is ready and matches `pool_def.opts.standard_storage_layout`;
 /// otherwise create `objects.pvc` on demand. Returns `(pvc_name, pvc_uid, leased_blank)`.
+#[allow(clippy::too_many_arguments)]
 async fn acquire_warm_slot_pvc(
     client: &kube::Client,
     pvcs_api: &Api<PersistentVolumeClaim>,
@@ -1821,13 +1969,21 @@ async fn acquire_warm_slot_pvc(
     namespace: &str,
     slot: &str,
     pool_def: &RenderedDirectPool,
+    preferred_nodes: &[String],
     objects: &mut super::DirectSlotObjects,
 ) -> anyhow::Result<(String, String, bool)> {
     if pool_def.source_snapshot_name.is_none()
         && let Some((storage_class, size_gib)) = blank_pvc_lease_key(&objects.pvc)
     {
-        match lease_ready_blank_pvc_for_warm_slot(pool, namespace, &storage_class, size_gib, slot)
-            .await
+        match lease_ready_blank_pvc_for_warm_slot(
+            pool,
+            namespace,
+            &storage_class,
+            size_gib,
+            slot,
+            preferred_nodes,
+        )
+        .await
         {
             Ok(Some(leased)) => {
                 let live_ok = pvcs_api
