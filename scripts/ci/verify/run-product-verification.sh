@@ -2229,6 +2229,8 @@ run_release() {
   scripts/ci/tests/test-sign-runtime-image-set.sh
   scripts/ci/tests/test-sign-support-image-set.sh
   scripts/ci/tests/test-egress-image-tag.sh
+  python3 -B scripts/ci/tests/test-verify-fp-reuse.py
+  python3 -B scripts/ci/tests/test-publish-release-manifest.py
   scripts/ci/tests/test-verify-runtime-image-signatures.sh
   scripts/ci/tests/test-verify-support-image-signatures.sh
   scripts/ci/tests/test-workspace-image-pin-verify.sh

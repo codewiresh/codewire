@@ -41,6 +41,7 @@ METAL_WORKER_ARTIFACT = "metal_worker_image"
 TRUSTEE_CUSTODY_ARTIFACT = "trustee_custody_image"
 # And the standard workspace disk (#5602), built on the KVM runner.
 WORKSPACE_DISK_ARTIFACT = "workspace_disk_image"
+WORKSPACE_ARTIFACT = "workspace_image"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 STATE_VALUES = {"affected", "unaffected", "unclassified"}
@@ -86,6 +87,22 @@ def egress_fingerprint(plan: dict[str, Any], name: str = EGRESS_ARTIFACT) -> str
     entry = artifacts.get(name) if isinstance(artifacts, dict) else None
     if not isinstance(entry, dict):
         raise AdapterError(f"plan omits artifact {name}")
+    fingerprint = entry.get("head_fingerprint")
+    if fingerprint is None:
+        return ""
+    if not isinstance(fingerprint, str) or not HEX64_RE.fullmatch(fingerprint):
+        raise AdapterError(f"plan artifact {name} has an invalid fingerprint")
+    return fingerprint
+
+
+def optional_fingerprint(plan: dict[str, Any], name: str) -> str:
+    """Return an artifact's head fingerprint if present in the plan, or empty."""
+    artifacts = plan.get("artifacts")
+    entry = artifacts.get(name) if isinstance(artifacts, dict) else None
+    if entry is None:
+        return ""
+    if not isinstance(entry, dict):
+        raise AdapterError(f"plan artifact {name} is malformed")
     fingerprint = entry.get("head_fingerprint")
     if fingerprint is None:
         return ""
@@ -164,6 +181,12 @@ def trusted_outputs(path: Path, expected_head: str, expected_head_tree: str) -> 
         "ci_plan_sha256": hashlib.sha256(raw).hexdigest(),
         "ci_policy_sha256": require_string(trusted, "policy_sha256", HEX64_RE),
         "baseline_valid": str(valid).lower(),
+        "dashboard_image_fingerprint": egress_fingerprint(plan, "dashboard_image"),
+        "daemon_image_fingerprint": egress_fingerprint(plan, "daemon_image"),
+        "derp_image_fingerprint": egress_fingerprint(plan, "derp_image"),
+        "services_image_fingerprint": egress_fingerprint(plan, "services_image"),
+        "mesh_image_fingerprint": egress_fingerprint(plan, "mesh_image"),
+        "workspace_image_fingerprint": optional_fingerprint(plan, WORKSPACE_ARTIFACT),
         "egress_image_fingerprint": egress_fingerprint(plan),
         "pod_runtime_image_fingerprint": egress_fingerprint(plan, POD_RUNTIME_ARTIFACT),
         "kvm_device_plugin_image_fingerprint": egress_fingerprint(plan, KVM_DEVICE_PLUGIN_ARTIFACT),
@@ -189,6 +212,12 @@ def fail_closed_outputs(head: str, head_tree: str) -> dict[str, str]:
         "ci_plan_sha256": ZERO_HASH,
         "ci_policy_sha256": ZERO_HASH,
         "baseline_valid": "false",
+        "dashboard_image_fingerprint": "",
+        "daemon_image_fingerprint": "",
+        "derp_image_fingerprint": "",
+        "services_image_fingerprint": "",
+        "mesh_image_fingerprint": "",
+        "workspace_image_fingerprint": "",
         "egress_image_fingerprint": "",
         "pod_runtime_image_fingerprint": "",
         "kvm_device_plugin_image_fingerprint": "",

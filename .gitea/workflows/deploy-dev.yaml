@@ -56,6 +56,12 @@ jobs:
       ci_policy_sha256: ${{ steps.select.outputs.ci_policy_sha256 }}
       baseline_valid: ${{ steps.select.outputs.baseline_valid }}
       dev_release_tree_state: ${{ steps.select.outputs.dev_release_tree_state }}
+      dashboard_image_fingerprint: ${{ steps.select.outputs.dashboard_image_fingerprint }}
+      daemon_image_fingerprint: ${{ steps.select.outputs.daemon_image_fingerprint }}
+      derp_image_fingerprint: ${{ steps.select.outputs.derp_image_fingerprint }}
+      services_image_fingerprint: ${{ steps.select.outputs.services_image_fingerprint }}
+      mesh_image_fingerprint: ${{ steps.select.outputs.mesh_image_fingerprint }}
+      workspace_image_fingerprint: ${{ steps.select.outputs.workspace_image_fingerprint }}
       egress_image_fingerprint: ${{ steps.select.outputs.egress_image_fingerprint }}
       pod_runtime_image_fingerprint: ${{ steps.select.outputs.pod_runtime_image_fingerprint }}
       kvm_device_plugin_image_fingerprint: ${{ steps.select.outputs.kvm_device_plugin_image_fingerprint }}
@@ -1892,6 +1898,215 @@ jobs:
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/workspace-disk-image-tag.sh tag "$CODEWIRE_WORKSPACE_DISK_CANDIDATE" \
             "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT"
+
+  # Phase 1 additive publication of the signed OCI 1.1 release manifest
+  # (<registry>/codewire/release-manifest:<source_sha>, #8904). Runs
+  # after the core 5 and auxiliary image jobs finish or reuse fp-* tags,
+  # without blocking or disrupting existing Dev delivery until Phase 2.
+  publish-release-manifest:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
+    name: Publish the signed OCI release manifest
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 30
+    continue-on-error: true
+    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image, publish-runtime-images, sign-egress-image, sign-kvm-device-plugin-image, sign-metal-worker-image, sign-pod-runtime-image, sign-workspace-disk]
+    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.publish-runtime-images.result == 'success' && needs.publish-runtime-images.outputs.dispatched == 'true' }}
+    env:
+      OPENBAO_ROLE: codewire-source-dev-publisher
+      CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+      OPENBAO_AUDIENCE: openbao-codewire-source-dev-publisher
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Read main CI's verdict for this commit
+        id: verdict
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+
+      - name: Require this commit to move Dev forward before signing
+        id: descent-before-signing
+        if: ${{ steps.verdict.outputs.verified == 'true' }}
+        run: scripts/ci/deploy/require-dev-descent.sh signing
+
+      - name: Assemble, push, and Cosign-sign release-manifest:<source_sha>
+        id: publish-manifest
+        if: ${{ steps.descent-before-signing.outputs.deliver == 'true' }}
+        env:
+          CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
+          HEAD_TREE: ${{ needs.deploy-selection.outputs.head_tree }}
+          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
+          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
+          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
+          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
+          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
+          DASHBOARD_BUILT_FROM: ${{ needs.build-service-images.outputs.dashboard_built_from }}
+          DERP_BUILT_FROM: ${{ needs.build-service-images.outputs.derp_built_from }}
+          DAEMON_BUILT_FROM: ${{ needs.build-daemon-image.outputs.daemon_built_from }}
+          SERVICES_BUILT_FROM: ${{ needs.build-service-images.outputs.services_built_from }}
+          MESH_BUILT_FROM: ${{ needs.build-service-images.outputs.mesh_built_from }}
+          DASHBOARD_FP: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          DERP_FP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          DAEMON_FP: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
+          SERVICES_FP: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          MESH_FP: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
+          POD_RUNTIME_FP: ${{ needs.deploy-selection.outputs.pod_runtime_image_fingerprint }}
+          METAL_WORKER_FP: ${{ needs.deploy-selection.outputs.metal_worker_image_fingerprint }}
+          EGRESS_FP: ${{ needs.deploy-selection.outputs.egress_image_fingerprint }}
+          KVM_DEVICE_PLUGIN_FP: ${{ needs.deploy-selection.outputs.kvm_device_plugin_image_fingerprint }}
+          WORKSPACE_FP: ${{ needs.deploy-selection.outputs.workspace_image_fingerprint }}
+          WORKSPACE_DISK_FP: ${{ needs.deploy-selection.outputs.workspace_disk_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="${RUNNER_TEMP:?}/codewire-release-manifest"
+          rm -rf -- "$work"
+          mkdir -m 0700 -p "$work/docker"
+          cleanup() {
+            find "$work" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+
+          scripts/ci/setup/fetch-openbao-harbor-credentials.sh \
+            "$work/harbor-username" "$work/harbor-password"
+          DOCKER_CONFIG="$work/docker" docker login "$CODEWIRE_IMAGE_REGISTRY" \
+            --username "$(<"$work/harbor-username")" --password-stdin <"$work/harbor-password" >/dev/null
+          shred -u "$work/harbor-password"
+
+          cosign_image="$CODEWIRE_IMAGE_REGISTRY/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
+          cid="$(docker create --pull=never "$cosign_image" version)"
+          docker cp "$cid:/ko-app/cosign" "$work/cosign"
+          docker rm -f "$cid" >/dev/null
+          chmod 0500 "$work/cosign"
+
+          export DOCKER_CONFIG="$work/docker"
+          export CODEWIRE_COSIGN_BIN="$work/cosign"
+
+          python3 -I -B - "$work/components.json" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+
+          out_path = Path(sys.argv[1])
+          registry = os.environ["CODEWIRE_IMAGE_REGISTRY"]
+          head_sha = os.environ["GITHUB_SHA"]
+          runtime_pub = "scripts/ci/trust/codewire-runtime-signing.pub"
+          support_pub = "scripts/ci/trust/codewire-support-signing.pub"
+
+          def verify_component(family: str, fp: str, pub_key: str, digest: str | None = None) -> dict:
+              if not fp:
+                  raise SystemExit(f"missing input fingerprint for {family}")
+              cmd = [
+                  sys.executable, "-I", "-B", "scripts/ci/images/verify-fp-reuse.py", "check",
+                  "--family", family,
+                  "--fingerprint", fp,
+                  "--head-sha", head_sha,
+                  "--public-key", pub_key,
+                  "--registry", registry,
+                  "--strict",
+              ]
+              if digest:
+                  cmd += ["--digest", digest]
+              proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              if proc.returncode != 0:
+                  raise SystemExit(f"verify-fp-reuse failed for {family}: {proc.stdout}\n{proc.stderr}")
+              return json.loads(proc.stdout)
+
+          components = {}
+          for fam, ref_env, fp_env in (
+              ("dashboard", "DASHBOARD_REF", "DASHBOARD_FP"),
+              ("derp", "DERP_REF", "DERP_FP"),
+              ("daemon", "DAEMON_REF", "DAEMON_FP"),
+              ("services", "SERVICES_REF", "SERVICES_FP"),
+              ("mesh", "MESH_REF", "MESH_FP"),
+          ):
+              ref = os.environ[ref_env]
+              digest = ref.rsplit("@", 1)[1]
+              res = verify_component(fam, os.environ[fp_env], runtime_pub, digest=digest)
+              components[fam] = {
+                  "repository": res["repository"],
+                  "digest": res["digest"],
+                  "inputFingerprint": res["fingerprint"],
+                  "builtFromSha": res["builtFromSha"],
+                  "osScan": res["osScan"],
+              }
+
+          for fam, fp_env, key in (
+              ("pod-runtime", "POD_RUNTIME_FP", runtime_pub),
+              ("cw-metal-worker", "METAL_WORKER_FP", runtime_pub),
+              ("cw-egress", "EGRESS_FP", runtime_pub),
+              ("kvm-device-plugin", "KVM_DEVICE_PLUGIN_FP", runtime_pub),
+          ):
+              res = verify_component(fam, os.environ[fp_env], key)
+              components[fam] = {
+                  "repository": res["repository"],
+                  "digest": res["digest"],
+                  "inputFingerprint": res["fingerprint"],
+                  "builtFromSha": res["builtFromSha"],
+                  "osScan": res["osScan"],
+              }
+
+          ws_digest = subprocess.run(
+              [sys.executable, "-I", "-B", "scripts/ci/images/workspace-disk-source.py", "show", "digest"],
+              capture_output=True, text=True, check=True,
+          ).stdout.strip()
+          ws_res = verify_component("workspace", os.environ["WORKSPACE_FP"], support_pub, digest=ws_digest)
+          components["workspace"] = {
+              "repository": ws_res["repository"],
+              "digest": ws_res["digest"],
+              "inputFingerprint": ws_res["fingerprint"],
+              "builtFromSha": ws_res["builtFromSha"],
+              "osScan": ws_res["osScan"],
+          }
+
+          disk_res = verify_component("workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub)
+          # Extract record.json metadata from the verified workspace-disk image.
+          cid = subprocess.run(["docker", "create", disk_res["ref"]], capture_output=True, text=True, check=True).stdout.strip()
+          try:
+              rec_path = out_path.parent / "disk-record.json"
+              subprocess.run(["docker", "cp", f"{cid}:/record.json", str(rec_path)], check=True)
+              record = json.loads(rec_path.read_text(encoding="utf-8"))
+          finally:
+              subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+
+          components["workspace-disk"] = {
+              "repository": disk_res["repository"],
+              "digest": disk_res["digest"],
+              "inputFingerprint": disk_res["fingerprint"],
+              "builtFromSha": disk_res["builtFromSha"],
+              "osScan": disk_res["osScan"],
+              "diskMetadata": {
+                  "workspaceImage": f"{ws_res['repository']}@{ws_res['digest']}",
+                  "verityRootHash": record["verity_root_hash"],
+                  "veritySalt": record["verity_salt"],
+                  "dmVerityRootHash": record["verity_root_hash"],
+                  "dmVerityDataBlocks": int(record["verity_data_blocks"]),
+              },
+          }
+          out_path.write_text(json.dumps(components, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          python3 -I -B scripts/ci/images/publish-release-manifest.py generate \
+            --source-sha "$GITHUB_SHA" \
+            --source-tree "$HEAD_TREE" \
+            --main-ci-run "$CODEWIRE_MAIN_CI_RUN" \
+            --registry "$CODEWIRE_IMAGE_REGISTRY" \
+            --components-json "$work/components.json" \
+            --output "$work/release-manifest.json"
+
+          python3 -I -B scripts/ci/images/publish-release-manifest.py publish \
+            --manifest "$work/release-manifest.json" \
+            --registry "$CODEWIRE_IMAGE_REGISTRY" \
+            --docker-config "$work/docker" \
+            --public-key scripts/ci/trust/codewire-runtime-signing.pub \
+            --repo . \
+            --github-output
 
   # A run that deferred builds nothing; this job's success is how the delivery
   # in flight knows to hand it the turn (wait-for-dev-delivery-turn.py).

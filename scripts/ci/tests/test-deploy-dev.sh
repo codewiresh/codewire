@@ -181,7 +181,8 @@ pod_sign_job="$(sed -n '/^  sign-pod-runtime-image:/,/^  prepare-workspace-disk-
 disk_inputs_job="$(sed -n '/^  prepare-workspace-disk-inputs:/,/^  build-workspace-disk:/p' "$WORKFLOW")"
 disk_build_job="$(sed -n '/^  build-workspace-disk:/,/^  publish-workspace-disk:/p' "$WORKFLOW")"
 disk_publish_job="$(sed -n '/^  publish-workspace-disk:/,/^  sign-workspace-disk:/p' "$WORKFLOW")"
-disk_sign_job="$(sed -n '/^  sign-workspace-disk:/,/^  dev-delivery-deferred:/p' "$WORKFLOW")"
+disk_sign_job="$(sed -n '/^  sign-workspace-disk:/,/^  publish-release-manifest:/p' "$WORKFLOW")"
+manifest_publish_job="$(sed -n '/^  publish-release-manifest:/,/^  dev-delivery-deferred:/p' "$WORKFLOW")"
 
 assert_build_half() {
   local half="$1" job="$2"
@@ -698,8 +699,8 @@ if grep -E '^    needs:' "$WORKFLOW" | grep -Eq 'build-egress-image|sign-egress-
     && [[ "$(grep -cE '^    needs:.*build-egress-image' "$WORKFLOW")" -ne 2 ]]; then
   fail 'a job other than the cw-egress sign or hand-on job waits for the cw-egress build'
 fi
-if grep -E '^    needs:' "$WORKFLOW" | grep -q 'sign-egress-image'; then
-  fail 'a job waits for the cw-egress sign job'
+if [[ "$(grep -cE '^    needs:.*sign-egress-image' "$WORKFLOW")" -ne 1 ]]; then
+  fail 'a job other than the additive manifest job waits for the cw-egress sign job'
 fi
 # The sign job signs only the build's reported digest, after main CI's
 # verdict, and only while this commit's source tag still names it.
@@ -766,9 +767,9 @@ grep -Fq 'select-protected-rust-cache.sh' <<<"$pod_build_job" &&
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$pod_build_job"; then
   fail 'the pod-runtime build signs, tags or dispatches'
 fi
-if grep -E '^    needs:' "$WORKFLOW" | grep -q 'sign-pod-runtime-image' \
+if [[ "$(grep -cE '^    needs:.*sign-pod-runtime-image' "$WORKFLOW")" -ne 1 ]] \
     || [[ "$(grep -cE '^    needs:.*build-pod-runtime-image' "$WORKFLOW")" -ne 2 ]]; then
-  fail 'a job other than the pod-runtime sign or hand-on job waits for the pod-runtime jobs'
+  fail 'a job other than the pod-runtime sign, hand-on, or additive manifest job waits for the pod-runtime jobs'
 fi
 grep -Fq "if: \${{ steps.verdict.outputs.verified == 'true' }}" <<<"$pod_sign_job" ||
   fail 'the pod-runtime sign job signs without a verified verdict'
@@ -1002,8 +1003,20 @@ tag_line="$(grep -n 'workspace-disk-image-tag.sh tag' <<<"$disk_sign_job" | cut 
 for job in prepare-workspace-disk-inputs build-workspace-disk publish-workspace-disk sign-workspace-disk; do
   waiting="$(grep -cE "^    needs:.*\b$job\b" "$WORKFLOW" || true)"
   expected=1
-  [[ "$job" != sign-workspace-disk ]] || expected=0
-  [[ "$waiting" -eq "$expected" ]] || fail "a job outside the workspace disk chain waits for $job"
+  [[ "$waiting" -eq "$expected" ]] || fail "a job outside the workspace disk chain or additive manifest job waits for $job"
 done
+
+# Phase 1 additive release-manifest publication (#8904): trusted runner only,
+# non-disruptive (continue-on-error: true), gated on main CI verdict and Dev
+# descent, and signs via publish-release-manifest.py.
+[[ -n "$manifest_publish_job" ]] || fail 'publish-release-manifest job is missing'
+grep -Fq 'continue-on-error: true' <<<"$manifest_publish_job" ||
+  fail 'Phase 1 publish-release-manifest must be non-disruptive (continue-on-error: true)'
+grep -Fq 'main-ci-verdict.py check' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not read main CI verdict'
+grep -Fq 'scripts/ci/deploy/require-dev-descent.sh signing' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not check Dev descent before signing'
+grep -Fq 'scripts/ci/images/publish-release-manifest.py publish' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not publish through publish-release-manifest.py'
 
 printf '[test-deploy-dev] SHA-only dispatch contract passed\n'

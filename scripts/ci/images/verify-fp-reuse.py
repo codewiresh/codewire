@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Fail-closed Harbor fp-<hash> reuse-or-build verification (#8904).
+
+Before a build job skips building a component, or before `publish-release-manifest`
+records a reused image digest, this script verifies every cryptographic and
+provenance invariant on `<registry>/codewire/<repo>:fp-<fingerprint>`:
+
+1. Tag resolution: `:fp-<fingerprint>` resolves to a lowercase `sha256:<64-hex>` digest.
+2. Cosign signature: `<repository>@<digest>` carries a valid signature under the
+   pinned public key (`codewire-runtime-signing.pub`, or `codewire-support-signing.pub`
+   for `workspace`) with `dev.codewire.image-family=<cosign_family>` and
+   `dev.codewire.verified=main-ci` (`--new-bundle-format=true`).
+3. Git ancestry: `dev.codewire.source-sha` (`builtFromSha`) from the verified
+   signature is a valid 40-hex commit and an ancestor of `--head-sha`.
+4. OS-package scan pass: for all OS-scanned families (everything except
+   `workspace-disk`), `<repository>@<digest>` carries a valid Cosign signature
+   with `dev.codewire.os-scan=pass`, the current pinned scanner revision
+   (`EXPECTED_OS_SCAN_SUPPLYCHAIN`), and a valid RFC3339 UTC `db-built` timestamp.
+
+Any missing tag, signature mismatch, non-ancestor source commit, or stale OS-scan
+revision fails closed (`reusable=false`), instructing the caller to perform a clean
+build from `GITHUB_SHA` (or exiting non-zero under `--strict`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[3]
+EXPECTED_OS_SCAN_SUPPLYCHAIN = "47a53e3035dbbd040f3249bd2ac858617a7c8fd7"
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+REGISTRY_RE = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?$")
+RFC3339_UTC_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|\+00:00)$"
+)
+
+
+@dataclass(frozen=True)
+class FamilySpec:
+    manifest_name: str
+    repository_path: str
+    cosign_family: str
+    os_scan_required: bool
+    uses_support_key: bool = False
+
+
+FAMILY_SPECS: dict[str, FamilySpec] = {
+    "dashboard": FamilySpec("dashboard", "codewire/dashboard", "dashboard", True),
+    "derp": FamilySpec("derp", "codewire/derp", "derp", True),
+    "daemon": FamilySpec("daemon", "codewire/daemon", "daemon", True),
+    "services": FamilySpec("services", "codewire/services", "services", True),
+    "mesh": FamilySpec("mesh", "codewire/mesh", "mesh", True),
+    "pod-runtime": FamilySpec("pod-runtime", "codewire/pod-runtime", "pod-runtime", True),
+    "cw-metal-worker": FamilySpec("cw-metal-worker", "codewire/metal-worker", "metal-worker", True),
+    "metal-worker": FamilySpec("cw-metal-worker", "codewire/metal-worker", "metal-worker", True),
+    "cw-egress": FamilySpec("cw-egress", "codewire/egress", "egress", True),
+    "egress": FamilySpec("cw-egress", "codewire/egress", "egress", True),
+    "kvm-device-plugin": FamilySpec(
+        "kvm-device-plugin", "codewire/kvm-device-plugin", "kvm-device-plugin", True
+    ),
+    "trustee-custody": FamilySpec(
+        "trustee-custody", "codewire/trustee-custody", "trustee-custody", True
+    ),
+    "workspace": FamilySpec("workspace", "codewire/workspace", "workspace", True, True),
+    "workspace-disk": FamilySpec(
+        "workspace-disk", "codewire/workspace-disk", "workspace-disk", False
+    ),
+}
+
+
+def _fail_result(
+    spec: FamilySpec,
+    registry: str,
+    fingerprint: str,
+    reason: str,
+    detail: str,
+    *,
+    digest: str | None = None,
+    built_from_sha: str | None = None,
+) -> dict[str, Any]:
+    repository = f"{registry}/{spec.repository_path}"
+    return {
+        "reusable": False,
+        "family": spec.manifest_name,
+        "repository": repository,
+        "fingerprint": fingerprint,
+        "digest": digest,
+        "ref": f"{repository}@{digest}" if digest else None,
+        "builtFromSha": built_from_sha,
+        "osScan": (
+            {"status": "not-applicable", "scanner": "none", "dbBuilt": None}
+            if not spec.os_scan_required
+            else None
+        ),
+        "reason": reason,
+        "detail": detail,
+    }
+
+
+def resolve_fp_tag_digest(
+    repository: str,
+    fingerprint: str,
+    *,
+    docker_bin: str = "docker",
+    tag_resolver: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve `<repository>:fp-<fingerprint>` to a sha256 digest.
+
+    Returns `(digest, error_reason)`.
+    """
+    tag_ref = f"{repository}:fp-{fingerprint}"
+    run_env = os.environ.copy() if env is None else env.copy()
+
+    if tag_resolver:
+        cmd = [tag_resolver, repository, f"fp-{fingerprint}"]
+    else:
+        cmd = [
+            docker_bin,
+            "buildx",
+            "imagetools",
+            "inspect",
+            "--format",
+            "{{json .Manifest}}",
+            tag_ref,
+        ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, check=False)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        if re.search(
+            r"(manifest unknown|manifest[^\x00-\x1f]*not found|name unknown|: not found|status code: 404)",
+            stderr,
+            re.IGNORECASE,
+        ) or proc.returncode == 3:
+            return None, "missing_tag"
+        return None, f"registry_lookup_failed: {stderr[:200]}"
+
+    raw = proc.stdout.strip()
+    if DIGEST_RE.fullmatch(raw):
+        return raw, None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "invalid_digest"
+    digest = parsed.get("digest") if isinstance(parsed, dict) else None
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        return None, "invalid_digest"
+    return digest, None
+
+
+def verify_cosign_main_signature(
+    ref: str,
+    spec: FamilySpec,
+    public_key: Path,
+    *,
+    cosign_bin: str = "cosign",
+    env: dict[str, str] | None = None,
+) -> tuple[list[str] | None, str | None]:
+    """Verify the main-CI Cosign signature and return all verified source SHAs."""
+    run_env = (os.environ.copy() if env is None else env.copy())
+    run_env.pop("BAO_ADDR", None)
+    run_env.pop("BAO_TOKEN", None)
+    run_env.setdefault("GOMAXPROCS", "2")
+
+    cmd = [
+        cosign_bin,
+        "verify",
+        "--key",
+        str(public_key),
+        "--insecure-ignore-tlog",
+        "--new-bundle-format=true",
+        "--annotations",
+        f"dev.codewire.image-family={spec.cosign_family}",
+        "--annotations",
+        "dev.codewire.verified=main-ci",
+        "--output",
+        "json",
+        ref,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, check=False)
+    if proc.returncode != 0:
+        return None, f"cosign_mismatch: {(proc.stderr or proc.stdout).strip()[:200]}"
+    try:
+        entries = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"cosign_invalid_json: {exc}"
+    if not isinstance(entries, list) or not entries:
+        return None, "cosign_empty_signatures"
+
+    source_shas: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        optional = entry.get("optional")
+        if not isinstance(optional, dict):
+            continue
+        if optional.get("dev.codewire.image-family") != spec.cosign_family:
+            continue
+        if optional.get("dev.codewire.verified") != "main-ci":
+            continue
+        sha = optional.get("dev.codewire.source-sha")
+        if isinstance(sha, str) and HEX40_RE.fullmatch(sha) and sha != "0" * 40:
+            if sha not in source_shas:
+                source_shas.append(sha)
+    if not source_shas:
+        return None, "cosign_missing_source_sha"
+    return source_shas, None
+
+
+def verify_ancestor(
+    repo: Path,
+    candidate_shas: list[str],
+    head_sha: str,
+    *,
+    git_bin: str = "git",
+) -> tuple[str | None, str | None]:
+    """Return the first verified source SHA that is an ancestor of head_sha."""
+    for sha in candidate_shas:
+        proc = subprocess.run(
+            [git_bin, "-C", str(repo), "merge-base", "--is-ancestor", sha, head_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return sha, None
+    return None, f"source SHA(s) {candidate_shas} are not ancestors of {head_sha}"
+
+
+def verify_cosign_os_scan(
+    ref: str,
+    spec: FamilySpec,
+    public_key: Path,
+    expected_scanner: str,
+    *,
+    cosign_bin: str = "cosign",
+    env: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Verify the dev.codewire.os-scan=pass signature and pinned scanner revision."""
+    if not spec.os_scan_required:
+        return {"status": "not-applicable", "scanner": "none", "dbBuilt": None}, None
+
+    run_env = (os.environ.copy() if env is None else env.copy())
+    run_env.pop("BAO_ADDR", None)
+    run_env.pop("BAO_TOKEN", None)
+    run_env.setdefault("GOMAXPROCS", "2")
+
+    cmd = [
+        cosign_bin,
+        "verify",
+        "--key",
+        str(public_key),
+        "--insecure-ignore-tlog",
+        "--new-bundle-format=true",
+        "--annotations",
+        f"dev.codewire.image-family={spec.cosign_family}",
+        "--annotations",
+        "dev.codewire.os-scan=pass",
+        "--output",
+        "json",
+        ref,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, check=False)
+    if proc.returncode != 0:
+        return None, f"missing_os_scan_signature: {(proc.stderr or proc.stdout).strip()[:200]}"
+    try:
+        entries = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"os_scan_invalid_json: {exc}"
+    if not isinstance(entries, list) or not entries:
+        return None, "os_scan_empty_signatures"
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        optional = entry.get("optional")
+        if not isinstance(optional, dict):
+            continue
+        if optional.get("dev.codewire.image-family") != spec.cosign_family:
+            continue
+        if optional.get("dev.codewire.os-scan") != "pass":
+            continue
+        scanner = optional.get("dev.codewire.os-scan-scanner")
+        db_built = optional.get("dev.codewire.os-scan-db-built")
+        if (
+            scanner == expected_scanner
+            and isinstance(db_built, str)
+            and RFC3339_UTC_RE.fullmatch(db_built)
+        ):
+            return {
+                "status": "pass",
+                "scanner": scanner,
+                "dbBuilt": db_built,
+            }, None
+
+    return None, f"stale_or_invalid_os_scan: expected scanner {expected_scanner}"
+
+
+def check_fp_reuse(
+    *,
+    family: str,
+    fingerprint: str,
+    head_sha: str,
+    public_key: Path,
+    registry: str,
+    repo: Path = ROOT,
+    expected_scanner: str = EXPECTED_OS_SCAN_SUPPLYCHAIN,
+    digest_override: str | None = None,
+    docker_bin: str = "docker",
+    cosign_bin: str = "cosign",
+    git_bin: str = "git",
+    tag_resolver: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run all fail-closed reuse checks for one component fingerprint."""
+    if family not in FAMILY_SPECS:
+        raise ValueError(f"unsupported family: {family}")
+    spec = FAMILY_SPECS[family]
+    if not HEX64_RE.fullmatch(fingerprint):
+        raise ValueError(f"fingerprint must be 64 lowercase hex chars, got {fingerprint!r}")
+    if not HEX40_RE.fullmatch(head_sha) or head_sha == "0" * 40:
+        raise ValueError(f"head_sha must be a non-zero 40 lowercase hex SHA, got {head_sha!r}")
+    if not REGISTRY_RE.fullmatch(registry):
+        raise ValueError(f"invalid registry host: {registry!r}")
+    if not HEX40_RE.fullmatch(expected_scanner):
+        raise ValueError(f"invalid expected_scanner revision: {expected_scanner!r}")
+    if not public_key.is_file() or public_key.is_symlink():
+        raise ValueError(f"public key is missing or a symlink: {public_key}")
+
+    repository = f"{registry}/{spec.repository_path}"
+
+    if digest_override is not None:
+        if not DIGEST_RE.fullmatch(digest_override):
+            return _fail_result(
+                spec, registry, fingerprint, "invalid_digest", f"invalid digest {digest_override!r}"
+            )
+        digest = digest_override
+    else:
+        digest, err = resolve_fp_tag_digest(
+            repository,
+            fingerprint,
+            docker_bin=docker_bin,
+            tag_resolver=tag_resolver,
+            env=env,
+        )
+        if digest is None:
+            reason = "missing_tag" if err == "missing_tag" else "tag_resolution_failed"
+            return _fail_result(spec, registry, fingerprint, reason, err or "missing fp tag")
+
+    ref = f"{repository}@{digest}"
+
+    source_shas, cosign_err = verify_cosign_main_signature(
+        ref, spec, public_key, cosign_bin=cosign_bin, env=env
+    )
+    if source_shas is None:
+        return _fail_result(
+            spec,
+            registry,
+            fingerprint,
+            "cosign_mismatch",
+            cosign_err or "Cosign verification failed",
+            digest=digest,
+        )
+
+    built_from_sha, ancestor_err = verify_ancestor(repo, source_shas, head_sha, git_bin=git_bin)
+    if built_from_sha is None:
+        return _fail_result(
+            spec,
+            registry,
+            fingerprint,
+            "not_ancestor",
+            ancestor_err or "signed source SHA is not an ancestor of head",
+            digest=digest,
+        )
+
+    os_scan, scan_err = verify_cosign_os_scan(
+        ref,
+        spec,
+        public_key,
+        expected_scanner,
+        cosign_bin=cosign_bin,
+        env=env,
+    )
+    if os_scan is None:
+        return _fail_result(
+            spec,
+            registry,
+            fingerprint,
+            "stale_os_scan",
+            scan_err or "OS-scan pass signature missing or stale",
+            digest=digest,
+            built_from_sha=built_from_sha,
+        )
+
+    return {
+        "reusable": True,
+        "family": spec.manifest_name,
+        "repository": repository,
+        "fingerprint": fingerprint,
+        "digest": digest,
+        "ref": ref,
+        "builtFromSha": built_from_sha,
+        "osScan": os_scan,
+        "reason": "verified",
+        "detail": f"reused verified {ref} built from {built_from_sha}",
+    }
+
+
+def write_github_output(result: dict[str, Any]) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    lines = [
+        f"reusable={'true' if result['reusable'] else 'false'}\n",
+        f"state={'present' if result['reusable'] else 'absent'}\n",
+        f"digest={result.get('digest') or ''}\n",
+        f"ref={result.get('ref') or ''}\n",
+        f"built_from_sha={result.get('builtFromSha') or ''}\n",
+        f"reason={result.get('reason') or ''}\n",
+    ]
+    with Path(output_path).open("a", encoding="utf-8") as handle:
+        handle.writelines(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check", help="Check whether a Harbor fp-<hash> image can be reused")
+    check.add_argument("--family", required=True, choices=tuple(FAMILY_SPECS))
+    check.add_argument("--fingerprint", required=True)
+    check.add_argument("--head-sha", required=True)
+    check.add_argument("--public-key", type=Path, required=True)
+    check.add_argument(
+        "--registry",
+        default=os.environ.get("CODEWIRE_IMAGE_REGISTRY", ""),
+        help="Image registry host (defaults to CODEWIRE_IMAGE_REGISTRY)",
+    )
+    check.add_argument("--repo", type=Path, default=ROOT)
+    check.add_argument("--expected-scanner", default=EXPECTED_OS_SCAN_SUPPLYCHAIN)
+    check.add_argument(
+        "--digest",
+        default=None,
+        help="Optional explicit sha256:... digest to verify instead of resolving :fp-<hash>",
+    )
+    check.add_argument("--github-output", action="store_true")
+    check.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero when the image is not reusable",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv or sys.argv[1:])
+    try:
+        result = check_fp_reuse(
+            family=args.family,
+            fingerprint=args.fingerprint,
+            head_sha=args.head_sha,
+            public_key=args.public_key,
+            registry=args.registry,
+            repo=args.repo,
+            expected_scanner=args.expected_scanner,
+            digest_override=args.digest,
+            docker_bin=os.environ.get("DOCKER_BIN", "docker"),
+            cosign_bin=os.environ.get("CODEWIRE_COSIGN_BIN", "cosign"),
+            git_bin=os.environ.get("GIT_BIN", "git"),
+            tag_resolver=os.environ.get("CODEWIRE_FP_TAG_RESOLVER") or None,
+        )
+    except ValueError as exc:
+        print(f"verify-fp-reuse: ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.github_output:
+        write_github_output(result)
+    print(json.dumps(result, indent=2))
+    if args.strict and not result["reusable"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

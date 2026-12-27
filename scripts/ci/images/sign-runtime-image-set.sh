@@ -40,6 +40,12 @@ elif [[ "${1:-}" == --os-scan-pass ]]; then
   single_ref="$3"
   os_scan_receipt="$4"
   set -- "$single_ref" "$5"
+elif [[ "${1:-}" == --release-manifest ]]; then
+  sign_target=release-manifest
+  single_family=release-manifest
+  single_ref="${2:-}"
+  shift 2 || true
+  set -- "$single_ref" "$@"
 elif [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --metal-worker || "${1:-}" == --trustee-custody || "${1:-}" == --workspace-disk ]]; then
   sign_target=single
   single_family="${1#--}"
@@ -55,6 +61,7 @@ if [[ $# -ne 2 ]]; then
   echo '       sign-runtime-image-set.sh --metal-worker HARBOR_METAL_WORKER_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --trustee-custody HARBOR_TRUSTEE_CUSTODY_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --workspace-disk HARBOR_WORKSPACE_DISK_REF PUBLIC_KEY' >&2
+  echo '       sign-runtime-image-set.sh --release-manifest HARBOR_RELEASE_MANIFEST_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --os-scan-pass FAMILY HARBOR_REF PASS_RECEIPT PUBLIC_KEY' >&2
   exit 2
 fi
@@ -101,7 +108,7 @@ fi
 signing_inputs=("$PUBLIC_KEY_INPUT" "$SIGNING_CONFIG_SOURCE")
 if [[ "$sign_target" == os-scan-pass ]]; then
   signing_inputs+=("$os_scan_receipt")
-elif [[ "$sign_target" != single ]]; then
+elif [[ "$sign_target" != single && "$sign_target" != release-manifest ]]; then
   signing_inputs+=("$BUNDLE_INPUT")
 fi
 for input in "${signing_inputs[@]}"; do
@@ -134,7 +141,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -m 0700 "$docker_config"
-if [[ "$sign_target" != single && "$sign_target" != os-scan-pass ]]; then
+if [[ "$sign_target" != single && "$sign_target" != os-scan-pass && "$sign_target" != release-manifest ]]; then
   install -m 0400 "$BUNDLE_INPUT" "$bundle"
 fi
 install -m 0400 "$PUBLIC_KEY_INPUT" "$public_key"
@@ -184,7 +191,7 @@ if [[ "$sign_target" == os-scan-pass ]]; then
     echo "OS-package scan pass receipt metadata is incomplete for $single_family" >&2
     exit 1
   }
-elif [[ "$sign_target" == single ]]; then
+elif [[ "$sign_target" == single || "$sign_target" == release-manifest ]]; then
   [[ "$single_ref" =~ ^"$HARBOR_HOST"/codewire/"$single_family"@sha256:[0-9a-f]{64}$ ]] || {
     echo "The $single_family image to sign must be a codewire/$single_family digest reference in Harbor" >&2
     exit 1
@@ -278,8 +285,8 @@ registry_login() {
 }
 
 refresh_openbao_token
-# Delivery, single images, and OS-scan pass attestations sign in Harbor; the mirror signs in GHCR.
-if [[ "$sign_target" == delivery || "$sign_target" == single || "$sign_target" == os-scan-pass ]]; then
+# Delivery, single images, release manifests, and OS-scan pass attestations sign in Harbor; the mirror signs in GHCR.
+if [[ "$sign_target" == delivery || "$sign_target" == single || "$sign_target" == release-manifest || "$sign_target" == os-scan-pass ]]; then
   registry_login platform/data/ci/codewire/harbor-publisher "$HARBOR_HOST" password
 else
   registry_login platform/data/ci/codewire/ghcr-publisher "$GHCR_HOST" token
@@ -445,6 +452,42 @@ sign_os_scan_pass() {
   printf 'OS-package scan pass signature accepted: family=%s ref=%s scanner=%s db_built=%s\n' \
     "$family" "$reference" "$scanner_rev" "$db_built"
 }
+
+if [[ "$sign_target" == release-manifest ]]; then
+  token_dir="$work/sign-release-manifest"
+  mkdir -m 0700 "$token_dir"
+  if ! run_cosign false verify \
+      --key "$public_key" \
+      --insecure-ignore-tlog \
+      --new-bundle-format=true \
+      --annotations "dev.codewire.image-family=release-manifest" \
+      --annotations "dev.codewire.source-sha=$GITHUB_SHA" \
+      --annotations "dev.codewire.verified=main-ci" \
+      --annotations "dev.codewire.main-ci-run=$MAIN_CI_RUN" \
+      "$single_ref" >/dev/null 2>&1; then
+    refresh_openbao_token
+    run_cosign true sign --yes \
+      --key "$OPENBAO_KEY" \
+      --signing-config "$signing_config" \
+      --new-bundle-format=true \
+      --annotations "dev.codewire.image-family=release-manifest" \
+      --annotations "dev.codewire.source-sha=$GITHUB_SHA" \
+      --annotations "dev.codewire.verified=main-ci" \
+      --annotations "dev.codewire.main-ci-run=$MAIN_CI_RUN" \
+      "$single_ref" >/dev/null
+    run_cosign false verify \
+      --key "$public_key" \
+      --insecure-ignore-tlog \
+      --new-bundle-format=true \
+      --annotations "dev.codewire.image-family=release-manifest" \
+      --annotations "dev.codewire.source-sha=$GITHUB_SHA" \
+      --annotations "dev.codewire.verified=main-ci" \
+      --annotations "dev.codewire.main-ci-run=$MAIN_CI_RUN" \
+      "$single_ref" >/dev/null
+  fi
+  echo "Verified and signed the exact release-manifest artifact in Harbor, verified by ci.yaml run $MAIN_CI_RUN"
+  exit 0
+fi
 
 if [[ "$sign_target" == os-scan-pass ]]; then
   sign_os_scan_pass "$single_family" "$single_ref" "$os_scan_scanner_rev" "$os_scan_db_built"

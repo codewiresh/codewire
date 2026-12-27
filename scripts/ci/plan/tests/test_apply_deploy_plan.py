@@ -369,6 +369,27 @@ class DeployPlanAdapterTests(unittest.TestCase):
         self.assertEqual(outputs["reason"], "plan_invalid")
         self.assertEqual(outputs["workspace_disk_image_fingerprint"], "")
 
+    def test_core_and_workspace_fingerprints_pass_through_and_fail_closed(self) -> None:
+        doc = plan_document()
+        for idx, name in enumerate(RUNTIME_ARTIFACTS, start=1):
+            doc["artifacts"][name]["head_fingerprint"] = f"{idx:064x}"
+        doc["artifacts"]["workspace_image"] = {
+            "state": "unaffected",
+            "head_fingerprint": "9" * 64,
+        }
+        outputs, _ = self.apply(doc)
+        self.assertEqual(outputs["dashboard_image_fingerprint"], f"{1:064x}")
+        self.assertEqual(outputs["daemon_image_fingerprint"], f"{2:064x}")
+        self.assertEqual(outputs["derp_image_fingerprint"], f"{3:064x}")
+        self.assertEqual(outputs["services_image_fingerprint"], f"{4:064x}")
+        self.assertEqual(outputs["mesh_image_fingerprint"], f"{5:064x}")
+        self.assertEqual(outputs["workspace_image_fingerprint"], "9" * 64)
+
+        doc["artifacts"]["workspace_image"]["head_fingerprint"] = "Z" * 64
+        bad_outputs, _ = self.apply(doc)
+        self.assertEqual(bad_outputs["reason"], "plan_invalid")
+        self.assertEqual(bad_outputs["workspace_image_fingerprint"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

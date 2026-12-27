@@ -2852,7 +2852,12 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/metal-worker-image-tag.sh|\
       scripts/ci/images/trustee-custody-image-tag.sh|\
       scripts/ci/images/workspace-disk-image-tag.sh|\
+      scripts/ci/images/component-fingerprint.py|\
+      scripts/ci/images/verify-fp-reuse.py|\
+      scripts/ci/images/publish-release-manifest.py|\
       scripts/ci/tests/test-egress-image-tag.sh|\
+      scripts/ci/tests/test-verify-fp-reuse.py|\
+      scripts/ci/tests/test-publish-release-manifest.py|\
       scripts/ci/images/verify-runtime-image-signatures.sh|\
       scripts/ci/tests/test-verify-runtime-image-signatures.sh|\
       scripts/ci/images/verify-support-image-signatures.sh|\
