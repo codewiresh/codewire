@@ -156,11 +156,12 @@ const RUNC_STDERR_PATH: &str = "/state/codewire/runc.stderr";
 const RUNC_LOG_LIMIT: u64 = 64 * 1024;
 const CGROUP_ROOT_PATH: &str = "/sys/fs/cgroup";
 const CGROUP_HIERARCHY_PATH: &str = "/sys/fs/cgroup/codewire";
-/// Only bind the three cgroup v1 controllers that guest PID 1, `runc`, and
-/// `WorkloadCgroup` actually use (`devices.list`, `freezer.state`, `pids.max`),
-/// leaving `cpu`, `memory`, `io`, and `cpuset` free for the delegated cgroup v2
+/// Bind the cgroup v1 controllers required by guest PID 1, `runc` (`devices`),
+/// `WorkloadCgroup` (`freezer`, `pids`), and guest-local `dockerd` (`cpu` CFS
+/// quota for `docker run --cpus` and `cpuacct` for container CPU accounting),
+/// leaving `memory`, `io`, and `cpuset` free for the delegated cgroup v2
 /// hierarchy mounted at `/sys/fs/cgroup` inside non-confidential standard VMs.
-pub(crate) const WORKLOAD_CGROUP_V1_CONTROLLERS: &str = "devices,freezer,pids";
+pub(crate) const WORKLOAD_CGROUP_V1_CONTROLLERS: &str = "cpu,cpuacct,devices,freezer,pids";
 const CGROUP2_MOUNT_PATH: &str = "/run/codewire/cgroup2";
 const CGROUP2_WORKSPACE_PATH: &str = "/run/codewire/cgroup2/workspace";
 const ROOT_LOWER_PATH: &str = "/generation/lower";
@@ -3492,10 +3493,11 @@ fn mount_workspace_cgroups() -> Result<()> {
     )
     .context("mount private cgroup root")?;
     create_dir(Path::new(CGROUP_HIERARCHY_PATH), 0o755)?;
-    // Mount only the three cgroup v1 controllers required by `runc` (`devices`)
-    // and `WorkloadCgroup` (`freezer`, `pids`) so all remaining controllers
-    // (`cpu`, `memory`, `io`, `cpuset`, etc.) remain free for the delegated
-    // cgroup v2 hierarchy inside non-confidential standard VMs.
+    // Mount the cgroup v1 controllers required by `runc` (`devices`),
+    // `WorkloadCgroup` (`freezer`, `pids`), and guest-local `dockerd` (`cpu`,
+    // `cpuacct`) so remaining controllers (`memory`, `io`, `cpuset`, etc.)
+    // stay free for the delegated cgroup v2 hierarchy inside non-confidential
+    // standard VMs.
     mount_fs(
         "codewire",
         CGROUP_HIERARCHY_PATH,

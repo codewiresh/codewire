@@ -343,12 +343,15 @@ fn enable_available_cgroup_controllers_writes_each_listed_controller() {
 }
 
 #[test]
-fn workload_cgroup_v1_controllers_leave_cpu_memory_io_free_for_cgroup2() {
+fn workload_cgroup_v1_controllers_keep_docker_cpu_and_leave_cgroup2_controllers_free() {
     let controllers: Vec<&str> = super::super::WORKLOAD_CGROUP_V1_CONTROLLERS
         .split(',')
         .collect();
-    assert_eq!(controllers, vec!["devices", "freezer", "pids"]);
-    for cgroup2_controller in ["cpu", "memory", "io", "cpuset"] {
+    assert_eq!(
+        controllers,
+        vec!["cpu", "cpuacct", "devices", "freezer", "pids"]
+    );
+    for cgroup2_controller in ["memory", "io", "blkio", "cpuset"] {
         assert!(
             !controllers.contains(&cgroup2_controller),
             "{cgroup2_controller} must remain unbound in cgroup v1 so delegated cgroup v2 can enable it"

@@ -389,4 +389,19 @@ mod tests {
         assert_eq!(docker_tmp.source, super::workspace_tmp::WORKSPACE_TMP_PATH);
         assert_ne!(docker_tmp.source, "/tmp");
     }
+
+    #[test]
+    fn docker_cgroup_v1_hierarchy_binds_cpu_and_pids_for_guest_dockerd() {
+        // `prepare_docker_root_virtual_filesystems` bind-mounts `CGROUP_ROOT_PATH`
+        // (hosting the v1 `CGROUP_HIERARCHY_PATH`) into the private Docker root.
+        // Guest `dockerd` runs in cgroup v1 mode and rejects `docker run --cpus`
+        // with "NanoCPUs can not be set" if `cpu` is absent from that hierarchy.
+        let controllers: Vec<&str> = WORKLOAD_CGROUP_V1_CONTROLLERS.split(',').collect();
+        for required in ["cpu", "cpuacct", "devices", "freezer", "pids"] {
+            assert!(
+                controllers.contains(&required),
+                "guest dockerd cgroup v1 hierarchy must bind {required}; got {controllers:?}"
+            );
+        }
+    }
 }
