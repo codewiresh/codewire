@@ -709,6 +709,9 @@ pub struct PrepareMigrationResponse {
     /// writable disk delta sync (#8109 M2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_receiver_url: Option<String>,
+    /// Target worker's real IPv4 underlay address for overlay route handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_ip: Option<Ipv4Addr>,
 }
 
 /// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/transfer`)

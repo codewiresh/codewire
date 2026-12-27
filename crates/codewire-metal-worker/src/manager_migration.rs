@@ -46,6 +46,12 @@ impl MetalVmManager {
         req: PrepareMigrationRequest,
     ) -> Result<PrepareMigrationResponse, WorkerError> {
         validate_vm_id(&req.vm_id).map_err(WorkerError::InvalidRequest)?;
+        if self.is_cordoned() {
+            return Err(WorkerError::CapacityExhausted(format!(
+                "node {} is cordoned for maintenance; refusing incoming live migration",
+                self.config.node_name
+            )));
+        }
         req.resources
             .validate()
             .map_err(WorkerError::InvalidRequest)?;
@@ -212,6 +218,11 @@ impl MetalVmManager {
             disk_receive_task,
         });
 
+        let worker_ip = self.worker_ip.or(match self.migration_advertise_ip {
+            std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+            _ => None,
+        });
+
         Ok(PrepareMigrationResponse {
             migration_id: req.migration_id,
             vm_id: req.vm_id,
@@ -222,6 +233,7 @@ impl MetalVmManager {
             staged_phase: VmPhase::Paused,
             receiver_url: receiver_url.to_ch_url(),
             disk_receiver_url,
+            worker_ip,
         })
     }
 
@@ -268,6 +280,11 @@ impl MetalVmManager {
             if vm.record.confidential {
                 return Err(WorkerError::InvalidRequest(
                     "VM live migration is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
+            if vm.record.nested_kvm {
+                return Err(WorkerError::InvalidRequest(
+                    "VM live migration is forbidden for nested KVM VMs".into(),
                 ));
             }
             if vm.record.migration_epoch != req.expected_epoch {
@@ -413,6 +430,11 @@ impl MetalVmManager {
                     if vm.record.confidential {
                         return Err(WorkerError::InvalidRequest(
                             "VM live migration is forbidden for confidential SEV-SNP VMs".into(),
+                        ));
+                    }
+                    if vm.record.nested_kvm {
+                        return Err(WorkerError::InvalidRequest(
+                            "VM live migration is forbidden for nested KVM VMs".into(),
                         ));
                     }
                     if vm.record.migration_epoch != req.expected_epoch {

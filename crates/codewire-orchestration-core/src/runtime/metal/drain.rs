@@ -87,7 +87,7 @@ fn plan_peer_assignments(
     let mut unplaced = Vec::new();
 
     for vm in vms {
-        if vm.confidential {
+        if vm.confidential || vm.nested_kvm {
             unmigratable.push(vm.vm_id.clone());
             continue;
         }
@@ -129,6 +129,46 @@ fn is_active_vm_phase(phase: VmPhase) -> bool {
 }
 
 impl MetalDriver {
+    /// Whether `node_name` matches one of this driver's configured Metal V2
+    /// worker endpoints.
+    pub fn has_node(&self, node_name: &str) -> bool {
+        self.config
+            .endpoints
+            .iter()
+            .any(|ep| ep.node_name == node_name)
+    }
+
+    /// Fetch live `GET /v1/capacity` snapshots across all reachable Metal V2
+    /// worker endpoints, skipping unreachable peers with a warning.
+    pub async fn list_capacities(&self) -> Vec<NodeCapacity> {
+        let mut caps = Vec::new();
+        for ep in &self.config.endpoints {
+            let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
+            match self
+                .client
+                .get(&url)
+                .bearer_auth(&self.config.auth_token)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(resp) => {
+                    if let Ok(cap) = resp.json::<NodeCapacity>().await {
+                        caps.push(cap);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        peer = %ep.node_name,
+                        error = %err,
+                        "skipping unreachable peer during metal capacity inspection"
+                    );
+                }
+            }
+        }
+        caps
+    }
+
     /// Cordon `node_name` (`POST /v1/node/cordon`) so no new VMs are placed on it.
     pub async fn cordon_node(&self, node_name: &str) -> anyhow::Result<NodeCordonResponse> {
         let ep = self
@@ -211,34 +251,12 @@ impl MetalDriver {
             .filter(|vm| is_active_vm_phase(vm.phase))
             .collect();
 
-        let mut peer_caps = Vec::new();
-        for ep in &self.config.endpoints {
-            if ep.node_name == node_name {
-                continue;
-            }
-            let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
-            match self
-                .client
-                .get(&url)
-                .bearer_auth(&self.config.auth_token)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-            {
-                Ok(resp) => {
-                    if let Ok(cap) = resp.json::<NodeCapacity>().await {
-                        peer_caps.push(cap);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        peer = %ep.node_name,
-                        error = %err,
-                        "skipping unreachable peer during metal node drain planning"
-                    );
-                }
-            }
-        }
+        let peer_caps: Vec<NodeCapacity> = self
+            .list_capacities()
+            .await
+            .into_iter()
+            .filter(|cap| cap.node_name != node_name)
+            .collect();
 
         let (assignments, unmigratable_vms, unplaced_vms) =
             plan_peer_assignments(&source_vms, &peer_caps, node_name);

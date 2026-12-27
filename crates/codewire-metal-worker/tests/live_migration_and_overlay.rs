@@ -1677,3 +1677,181 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
         .expect("abort target cleans receive task");
     assert_eq!(target.capacity().active_vms, 0);
 }
+
+#[tokio::test]
+async fn cordoned_target_refuses_prepare_migration_and_propagates_worker_ip() {
+    let authority = EpochAuthority::from_seed([0x6b_u8; 32]);
+    let verifier = authority.verifier();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target_ip = Ipv4Addr::new(10, 60, 240, 22);
+    let target = MetalVmManager::new_with_epoch_verifier(
+        WorkerConfig {
+            node_name: "metal-cordon-dst".into(),
+            state_root: dir.path().to_path_buf(),
+            kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 16,
+            uid_base: DEFAULT_UID_BASE,
+        },
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::new()),
+        Some(verifier),
+    )
+    .expect("init target")
+    .with_worker_ip(target_ip);
+
+    let vni = derive_tenant_vni("org-cordon");
+    let vip = Ipv4Addr::new(100, 96, 12, 9);
+    let make_req = || PrepareMigrationRequest {
+        migration_id: "mig-cordon-check".into(),
+        vm_id: "sandbox-cordon-1".into(),
+        environment_id: "env-cordon-1".into(),
+        organization_id: "org-cordon".into(),
+        claim_uid: "uid-cordon-1".into(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 1024,
+            disk_gib: 10,
+        },
+        launch_mode: LaunchMode::ReceiveMigration,
+        source_node: "metal-cordon-src".into(),
+        source_epoch: 1,
+        target_epoch: 2,
+        tenant_vni: vni,
+        virtual_ip: vip,
+        daemon_token: "tok-d".into(),
+        egress_token: "tok-e".into(),
+        sandbox_api_token: None,
+        host_public_key_openssh: None,
+        image_digest: None,
+        stream_key_hex: None,
+        sync_disk: false,
+    };
+
+    // Cordoned target must refuse incoming live migration staging with 503.
+    let cordon = target.cordon_node().await;
+    assert!(cordon.cordoned);
+    let err = target
+        .prepare_migration_target(make_req())
+        .await
+        .expect_err("cordoned node must refuse incoming migration");
+    assert!(matches!(err, WorkerError::CapacityExhausted(_)));
+    assert_eq!(target.capacity().active_vms, 0);
+
+    // Uncordoning restores migration staging and propagates real worker_ip.
+    let uncordon = target.uncordon_node();
+    assert!(!uncordon.cordoned);
+    let prepared = target
+        .prepare_migration_target(make_req())
+        .await
+        .expect("uncordoned target accepts migration");
+    assert_eq!(prepared.worker_ip, Some(target_ip));
+
+    target
+        .abort_migration_target(
+            "sandbox-cordon-1",
+            AbortMigrationRequest {
+                migration_id: "mig-cordon-check".into(),
+            },
+        )
+        .await
+        .expect("abort staged VM");
+}
+
+#[tokio::test]
+async fn nested_kvm_vm_refuses_transfer_and_quiesce_without_killing_or_fencing() {
+    let authority = EpochAuthority::from_seed([0x6c_u8; 32]);
+    let verifier = authority.verifier();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = MetalVmManager::new_with_epoch_verifier(
+        WorkerConfig {
+            node_name: "metal-nested-src".into(),
+            state_root: dir.path().to_path_buf(),
+            kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 16,
+            uid_base: DEFAULT_UID_BASE,
+        },
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::new()),
+        Some(verifier),
+    )
+    .expect("init source");
+
+    let created = source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-nested-1".into(),
+            environment_id: "env-nested-1".into(),
+            organization_id: "org-nested".into(),
+            claim_uid: "uid-nested-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "tok-d".into(),
+            egress_token: "tok-e".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: true,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create nested_kvm VM");
+    assert!(created.nested_kvm);
+    assert_eq!(created.phase, VmPhase::Running);
+    assert_eq!(created.migration_epoch, 1);
+
+    let transfer_err = source
+        .transfer_migration_source(
+            "sandbox-nested-1",
+            TransferMigrationRequest {
+                migration_id: "mig-nested-1".into(),
+                expected_epoch: 1,
+                destination_url: "unix:/tmp/ignored.sock".into(),
+                stream_key_hex: None,
+                disk_destination_url: None,
+            },
+        )
+        .await
+        .expect_err("transfer must refuse nested_kvm VM");
+    assert!(matches!(transfer_err, WorkerError::InvalidRequest(_)));
+
+    let quiesce_err = source
+        .quiesce_and_fence_source(
+            "sandbox-nested-1",
+            QuiesceAndFenceRequest {
+                migration_id: "mig-nested-1".into(),
+                expected_epoch: 1,
+                target_node: "metal-nested-dst".into(),
+            },
+        )
+        .await
+        .expect_err("quiesce_and_fence must refuse nested_kvm VM");
+    assert!(matches!(quiesce_err, WorkerError::InvalidRequest(_)));
+
+    // VM remains Running at epoch 1 and was never fenced or torn down.
+    let still_running = source
+        .get_vm("sandbox-nested-1")
+        .expect("nested_kvm VM must remain alive after refused quiesce");
+    assert_eq!(still_running.phase, VmPhase::Running);
+    assert_eq!(still_running.migration_epoch, 1);
+    assert_eq!(source.fenced_epoch_for("sandbox-nested-1"), None);
+    assert_eq!(source.capacity().active_vms, 1);
+}

@@ -51,11 +51,14 @@ pub use codewire_metal_worker::cgroup::{
     CgroupCpuStat, CgroupIoStat, CgroupVmStats, PsiPressure, PsiWindow,
 };
 pub use codewire_metal_worker::ch_api::VmCounters;
+pub use codewire_metal_worker::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB;
 pub use codewire_metal_worker::telemetry::{
     DEFAULT_TELEMETRY_POLL_INTERVAL, QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest,
     ThrottleVmResponse, UnquarantineVmRequest, VmTelemetrySnapshot,
 };
-pub use codewire_metal_worker::types::VmPhase as MetalVmPhase;
+pub use codewire_metal_worker::types::{
+    NodeCapacity as MetalNodeCapacity, VmPhase as MetalVmPhase, VmRecord as MetalVmRecord,
+};
 mod anti_abuse;
 mod attestation_cache;
 pub use anti_abuse::{
@@ -1179,6 +1182,23 @@ impl RuntimeLifecycle for MetalDriver {
         target_node: &str,
     ) -> anyhow::Result<LiveMigrationReceipt> {
         self.live_migrate_vm(vm_id, target_node).await
+    }
+
+    fn has_metal_node(&self, node_name: &str) -> bool {
+        self.has_node(node_name)
+    }
+
+    async fn list_metal_node_vms(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+        self.list_vms_on_node(node_name).await
+    }
+
+    async fn list_metal_capacities(
+        &self,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+        Ok(self.list_capacities().await)
     }
 
     async fn cordon_metal_node(

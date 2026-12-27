@@ -325,6 +325,23 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
         self.metal.live_migrate_metal_vm(vm_id, target_node).await
     }
 
+    fn has_metal_node(&self, node_name: &str) -> bool {
+        self.metal.has_metal_node(node_name)
+    }
+
+    async fn list_metal_node_vms(
+        &self,
+        node_name: &str,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+        self.metal.list_metal_node_vms(node_name).await
+    }
+
+    async fn list_metal_capacities(
+        &self,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+        self.metal.list_metal_capacities().await
+    }
+
     async fn cordon_metal_node(
         &self,
         node_name: &str,

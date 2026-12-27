@@ -980,6 +980,9 @@ pub trait VmmBackend: Send + Sync {
     /// Notify the backend that active VM capacity was released so any
     /// budget-deferred warm-pool refill can resume.
     fn notify_capacity_available(&self) {}
+    /// Pause or resume background warm-pool standby replenishment (used when a
+    /// worker is cordoned for maintenance drain and uncordoned after reboot).
+    fn set_warm_pool_paused(&self, _paused: bool) {}
     /// Wait up to `timeout` for an in-flight warm-pool standby boot matching
     /// `(vcpus, memory_mib, disk_gib, image_ref)` to finish (or return `true`
     /// immediately if a matching standby is already ready).

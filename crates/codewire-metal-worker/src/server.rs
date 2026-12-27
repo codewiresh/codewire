@@ -311,7 +311,7 @@ async fn cordon_node(
     headers: HeaderMap,
 ) -> Result<Json<crate::types::NodeCordonResponse>, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    Ok(Json(state.manager.cordon_node()))
+    Ok(Json(state.manager.cordon_node().await))
 }
 
 async fn uncordon_node(

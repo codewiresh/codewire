@@ -458,6 +458,27 @@ pub trait RuntimeLifecycle: Send + Sync {
         )
     }
 
+    /// Whether `node_name` is a configured `metal-v2` worker node (#8109 M2).
+    fn has_metal_node(&self, _node_name: &str) -> bool {
+        false
+    }
+
+    /// List all VMs currently tracked on `node_name` (`GET /v1/vms`) (#8109 M2).
+    async fn list_metal_node_vms(
+        &self,
+        _node_name: &str,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+        Ok(Vec::new())
+    }
+
+    /// Snapshot `GET /v1/capacity` across all reachable `metal-v2` worker nodes
+    /// (#8109 M2).
+    async fn list_metal_capacities(
+        &self,
+    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+        Ok(Vec::new())
+    }
+
     /// Cordon a `metal-v2` worker node so no new VMs are placed on it (#8109 M2).
     async fn cordon_metal_node(
         &self,

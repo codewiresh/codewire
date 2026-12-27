@@ -416,7 +416,7 @@ pub struct MetalVmManager {
     /// Optional bearer token used when accessing an internal R2 HTTP gateway.
     pub(crate) r2_auth_token: Option<Arc<String>>,
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
-    worker_ip: Option<Ipv4Addr>,
+    pub(crate) worker_ip: Option<Ipv4Addr>,
     /// Maximum bounded burst vCPUs granted to non-dedicated VMs (`0` = disabled).
     pub(crate) cpu_burst_max_vcpus: u32,
     /// Effective memory ceiling (MiB), clamped to any enclosing cgroup v2 `memory.max`.
@@ -1144,7 +1144,7 @@ impl MetalVmManager {
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmRecord, WorkerError> {
-        if self.is_cordoned() && !matches!(req.launch_mode, LaunchMode::ReceiveMigration) {
+        if self.is_cordoned() {
             return Err(WorkerError::CapacityExhausted(format!(
                 "node {} is cordoned for maintenance; refusing new VM placement",
                 self.config.node_name
@@ -1339,7 +1339,7 @@ impl MetalVmManager {
 
         let mut guard = make_guard(req.vm_id.clone());
 
-        if self.is_cordoned() && !matches!(req.launch_mode, LaunchMode::ReceiveMigration) {
+        if self.is_cordoned() {
             return Err(WorkerError::CapacityExhausted(format!(
                 "node {} is cordoned for maintenance; refusing new VM placement",
                 self.config.node_name
@@ -2795,10 +2795,24 @@ impl MetalVmManager {
         self.cordoned.load(Ordering::Acquire)
     }
 
-    /// Cordon this worker so new non-migration VM creates are rejected with
-    /// `503 CapacityExceeded` and `MetalScheduler` excludes this node.
-    pub fn cordon_node(&self) -> crate::types::NodeCordonResponse {
+    /// Cordon this worker so new VM creates and incoming migrations are
+    /// rejected with `503 CapacityExceeded`, pause warm-pool replenishment,
+    /// and evict idle warm standbys so the node drains cleanly before reboot.
+    pub async fn cordon_node(&self) -> crate::types::NodeCordonResponse {
         self.cordoned.store(true, Ordering::Release);
+        self.vmm.set_warm_pool_paused(true);
+        let evicted = self
+            .vmm
+            .evict_idle_warm_standbys(u32::MAX, None, self.per_vm_memory_overhead_mib)
+            .await;
+        if evicted.evicted_count > 0 {
+            tracing::info!(
+                node = %self.config.node_name,
+                evicted_standbys = evicted.evicted_count,
+                reclaimed_mib = evicted.reclaimed_mib,
+                "drained idle warm-pool standbys on node cordon"
+            );
+        }
         crate::types::NodeCordonResponse {
             node_name: self.config.node_name.clone(),
             cordoned: true,
@@ -2806,9 +2820,10 @@ impl MetalVmManager {
         }
     }
 
-    /// Uncordon this worker to resume normal VM placement.
+    /// Uncordon this worker to resume normal VM placement and warm-pool refill.
     pub fn uncordon_node(&self) -> crate::types::NodeCordonResponse {
         self.cordoned.store(false, Ordering::Release);
+        self.vmm.set_warm_pool_paused(false);
         crate::types::NodeCordonResponse {
             node_name: self.config.node_name.clone(),
             cordoned: false,

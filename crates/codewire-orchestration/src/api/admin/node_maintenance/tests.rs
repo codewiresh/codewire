@@ -331,3 +331,89 @@ fn evacuation_planner_filters_ineligible_peers_balances_and_falls_back() {
     // All eligible same-region peers are exhausted -> None signals hibernate fallback.
     assert_eq!(planner.assign(2_000, 8_192), None);
 }
+
+#[test]
+fn metal_capacities_to_peer_nodes_excludes_source_cordoned_and_full_workers() {
+    use std::collections::BTreeMap;
+
+    use crate::api::admin::node_maintenance::evacuation::metal_capacities_to_peer_nodes;
+    use crate::runtime::metal::MetalNodeCapacity;
+
+    let cap = |name: &str, used_vcpus: u32, used_mem: u32, active: u32, cordoned: bool| {
+        MetalNodeCapacity {
+            node_name: name.to_owned(),
+            total_vcpus: 32,
+            used_vcpus,
+            total_memory_mib: 65_536,
+            used_memory_mib: used_mem,
+            max_vms: 32,
+            active_vms: active,
+            pagemap_verified: true,
+            uffd_available: false,
+            sev_snp_capable: false,
+            inline_async_access: true,
+            shared_memory_disabled: true,
+            custom_kernel_modules: false,
+            warm_pool: Vec::new(),
+            warm_pool_memory_mib: None,
+            warm_pool_slot_memory_mib: None,
+            cached_oci_images: Vec::new(),
+            active_vms_by_org: BTreeMap::new(),
+            cordoned,
+        }
+    };
+
+    let peers = metal_capacities_to_peer_nodes(
+        "metal-a",
+        &[
+            cap("metal-a", 4, 8_192, 2, true),
+            cap("metal-cordoned", 0, 0, 0, true),
+            cap("metal-full", 0, 0, 32, false),
+            cap("metal-b", 4, 8_192, 1, false),
+            cap("metal-c", 0, 0, 0, false),
+        ],
+    );
+
+    let mut planner = EvacuationPlanner::new("metal-a", None, &peers);
+    // metal-c has 0 active sandboxes and full headroom -> picked first.
+    assert_eq!(planner.assign(2_000, 4_096).as_deref(), Some("metal-c"));
+    // metal-b and metal-c both have 1 active sandbox; metal-c has more free memory -> picked again.
+    assert_eq!(planner.assign(2_000, 4_096).as_deref(), Some("metal-c"));
+    // metal-b now has fewest active sandboxes (1 < 2) -> picked next.
+    assert_eq!(planner.assign(2_000, 4_096).as_deref(), Some("metal-b"));
+    // Cordoned and full peers are never assigned.
+    assert!(!peers.iter().any(|p| p.node_name == "metal-a"));
+}
+
+#[test]
+fn metal_v2_concurrency_and_warm_standby_readiness_gate() {
+    assert_eq!(
+        max_concurrent_operations_for_profiles(true),
+        METAL_V2_MAX_CONCURRENT_OPERATIONS
+    );
+    assert_eq!(
+        max_concurrent_operations_for_profiles(false),
+        MAX_CONCURRENT_OPERATIONS
+    );
+
+    // Even when all metal-v2 sandboxes are migrated, remaining warm standbys
+    // (counted in remaining_node_pods / remaining_warm_pool_pods) block Ready.
+    let migrated = vec![NodeMaintenanceSandboxView {
+        environment_id: "env-m2-1".to_owned(),
+        organization_id: "org-1".to_owned(),
+        environment_name: "env-m2-1".to_owned(),
+        runtime_profile: RUNTIME_PROFILE_METAL_V2.to_owned(),
+        action: MaintenanceAction::Migrate,
+        phase: MaintenanceSandboxPhase::Migrated,
+        error_message: String::new(),
+        target_node: Some("metal-b".to_owned()),
+    }];
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &migrated, 1, 1),
+        MaintenanceRunState::Preparing
+    );
+    assert_eq!(
+        effective_run_state(MaintenanceRunState::Preparing, &migrated, 0, 0),
+        MaintenanceRunState::Ready
+    );
+}

@@ -883,6 +883,40 @@ async fn cordon_drain_migrates_all_vms_verifies_zero_remaining_and_uncordons() {
         .expect("uncordon 0");
     assert!(!u0.cordoned);
     assert_eq!(u0.active_vms, 0);
+
+    // Verify has_node / list_capacities and that migrating onto a cordoned
+    // target fails closed before touching source.
+    assert!(driver.has_node("drain-node-0"));
+    assert!(driver.has_node("drain-node-1"));
+    assert!(!driver.has_node("drain-node-missing"));
+    assert_eq!(driver.list_capacities().await.len(), 2);
+
+    let _ = driver
+        .cordon_node("drain-node-0")
+        .await
+        .expect("re-cordon node-0");
+    let vm_on_1 = driver
+        .list_vms_on_node("drain-node-1")
+        .await
+        .expect("list node-1")
+        .pop()
+        .expect("at least one VM on node-1");
+    let err = driver
+        .live_migrate_vm(&vm_on_1.vm_id, "drain-node-0")
+        .await
+        .expect_err("live migration onto a cordoned target must fail closed");
+    assert!(
+        format!("{err:#}").contains("503") || format!("{err:#}").contains("cordoned"),
+        "expected cordoned rejection, got: {err:#}"
+    );
+    assert_eq!(
+        driver
+            .list_vms_on_node("drain-node-1")
+            .await
+            .expect("list node-1 after failed move")
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]

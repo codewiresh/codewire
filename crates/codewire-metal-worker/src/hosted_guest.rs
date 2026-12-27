@@ -612,6 +612,7 @@ struct WarmPoolState {
     oci_lru_max: usize,
     oci_lru_ttl: Duration,
     oci_targets: Mutex<VecDeque<OciWarmTarget>>,
+    paused: std::sync::atomic::AtomicBool,
     refill_notify: Notify,
     uid_base: u32,
     next_seq: AtomicU64,
@@ -1343,6 +1344,7 @@ impl HostedGuestVmmBackend {
                         oci_lru_max,
                         oci_lru_ttl: Duration::from_secs(oci_lru_ttl_secs),
                         oci_targets: Mutex::new(VecDeque::new()),
+                        paused: std::sync::atomic::AtomicBool::new(false),
                         refill_notify: Notify::new(),
                         uid_base: base_uid.saturating_add(WARM_POOL_UID_OFFSET),
                         next_seq: AtomicU64::new(0),
@@ -2644,6 +2646,10 @@ impl HostedGuestVmmBackend {
             return;
         };
         loop {
+            if pool.paused.load(Ordering::Acquire) {
+                pool.refill_notify.notified().await;
+                continue;
+            }
             self.reap_expired_oci_warm_targets().await;
             let pressure_action = {
                 let budget = self
@@ -4457,6 +4463,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
     }
 
+    fn set_warm_pool_paused(&self, paused: bool) {
+        if let Some(pool) = self.warm_pool.as_ref() {
+            pool.paused.store(paused, Ordering::Release);
+            pool.refill_notify.notify_one();
+        }
+    }
+
     async fn wait_for_in_flight_warm_standby(
         &self,
         vcpus: u32,
@@ -5424,6 +5437,7 @@ mod tests {
             oci_lru_max: 1,
             oci_lru_ttl: Duration::from_secs(60),
             oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
             uid_base: 210_000,
             next_seq: AtomicU64::new(0),

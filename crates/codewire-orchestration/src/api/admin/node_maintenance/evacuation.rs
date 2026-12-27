@@ -18,6 +18,7 @@ use crate::api::ApiState;
 use crate::runtime::kubernetes::warm_pools::{
     node_unfit, quantity_millis, quantity_units, read_runtime_classes,
 };
+use crate::runtime::metal::MetalNodeCapacity;
 use crate::sandbox::warm_pool::WorkspaceShape;
 use crate::worker::create::render_configured_warm_pool;
 
@@ -398,6 +399,57 @@ pub(crate) async fn inspect_peer_nodes(state: &ApiState, source_node: &str) -> P
     PeerClusterSnapshot {
         source_region,
         peers,
+    }
+}
+
+/// Convert `cw-metal-worker` `GET /v1/capacity` snapshots into
+/// [`PeerNodeCapacity`] entries for [`EvacuationPlanner`], excluding
+/// `source_node` and marking cordoned or full workers unschedulable.
+pub(crate) fn metal_capacities_to_peer_nodes(
+    source_node: &str,
+    capacities: &[MetalNodeCapacity],
+) -> Vec<PeerNodeCapacity> {
+    capacities
+        .iter()
+        .filter(|cap| cap.node_name != source_node)
+        .map(|cap| {
+            let free_vcpus = cap.total_vcpus.saturating_sub(cap.used_vcpus);
+            let free_mem = cap.total_memory_mib.saturating_sub(cap.used_memory_mib);
+            PeerNodeCapacity {
+                node_name: cap.node_name.clone(),
+                region: None,
+                ready: cap.max_vms > cap.active_vms,
+                schedulable: !cap.cordoned,
+                free_cpu_millicores: i64::from(free_vcpus).saturating_mul(1_000),
+                free_memory_mib: i64::from(free_mem),
+                active_sandboxes: usize::try_from(cap.active_vms).unwrap_or(usize::MAX),
+            }
+        })
+        .collect()
+}
+
+/// Inspect reachable Metal V2 peer worker capacities for `source_node`.
+pub(crate) async fn inspect_metal_peer_capacities(
+    state: &ApiState,
+    source_node: &str,
+) -> Vec<PeerNodeCapacity> {
+    let Some(runtime) = state
+        .runtime
+        .as_ref()
+        .filter(|rt| rt.has_metal_node(source_node))
+    else {
+        return Vec::new();
+    };
+    match runtime.list_metal_capacities().await {
+        Ok(caps) => metal_capacities_to_peer_nodes(source_node, &caps),
+        Err(error) => {
+            tracing::warn!(
+                node = source_node,
+                error = %error,
+                "node_maintenance: failed to inspect metal-v2 peer capacities; falling back to hibernate"
+            );
+            Vec::new()
+        }
     }
 }
 

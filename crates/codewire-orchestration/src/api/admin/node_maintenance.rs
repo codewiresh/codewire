@@ -32,21 +32,28 @@ use sqlx::{FromRow, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use self::evacuation::{EvacuationPlanner, PeerClusterSnapshot, inspect_peer_nodes};
+use self::evacuation::{
+    EvacuationPlanner, PeerClusterSnapshot, PeerNodeCapacity, inspect_metal_peer_capacities,
+    inspect_peer_nodes,
+};
 use crate::api::ApiState;
 use crate::api::environments::trigger_environment;
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::runtime::metal::{MetalVmPhase, PER_VM_MEMORY_OVERHEAD_MIB};
+use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 use crate::sandbox::warm_pool::MEMBER_POOL_LABEL;
-use crate::temporal::MigrateEnvironmentCommand;
+use crate::temporal::{LiveMigrateEnvironmentCommand, MigrateEnvironmentCommand};
 use crate::worker::migrate::SANDBOX_MIGRATED_AUDIT_ACTION;
 
 const KUBERNETES_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ESTIMATED_MINUTES: i32 = 5;
 const MAX_ESTIMATED_MINUTES: i32 = 1_440;
-/// Advance at most one Sandbox migration or hibernation per draining node at a
-/// time so simultaneous DRBD syncs or multi-GiB memory writes do not saturate
-/// the node's LINSTOR/DRBD storage pool.
+/// Advance at most one Kubernetes LINSTOR/DRBD Sandbox migration or
+/// hibernation per draining node at a time so simultaneous DRBD syncs or
+/// multi-GiB memory writes do not saturate the storage pool.
 const MAX_CONCURRENT_OPERATIONS: usize = 1;
+/// Bounded parallelism for Metal V2 (`metal-v2`) live migrations off a
+/// draining node (#8109 M2).
+const METAL_V2_MAX_CONCURRENT_OPERATIONS: usize = 2;
 const LABEL_ENVIRONMENT_ID: &str = "codewire.sh/environment-id";
 const LABEL_TYPE: &str = "codewire.sh/type";
 
@@ -330,6 +337,67 @@ async fn inspect_node_pods(state: &ApiState, node_name: &str) -> AppResult<NodeP
     Ok(snapshot)
 }
 
+async fn inspect_node_workloads(state: &ApiState, node_name: &str) -> AppResult<NodePodSnapshot> {
+    let metal_runtime = state
+        .runtime
+        .as_ref()
+        .filter(|rt| rt.has_metal_node(node_name));
+    let mut snapshot = if state.kube.is_some() {
+        inspect_node_pods(state, node_name).await?
+    } else if metal_runtime.is_some() {
+        NodePodSnapshot::default()
+    } else {
+        return Err(AppError::ServiceUnavailable(
+            "Kubernetes client is not configured".into(),
+        ));
+    };
+
+    if let Some(runtime) = metal_runtime {
+        let vms = runtime
+            .list_metal_node_vms(node_name)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    node = node_name,
+                    error = %error,
+                    "node_maintenance: failed to list metal-v2 VMs on node"
+                );
+                AppError::ServiceUnavailable(
+                    format!("failed to list metal-v2 VMs on node {node_name}").into(),
+                )
+            })?;
+        let mut seen: HashSet<String> = snapshot.claimed_env_ids.iter().cloned().collect();
+        for vm in vms {
+            if !matches!(
+                vm.phase,
+                MetalVmPhase::Creating
+                    | MetalVmPhase::Running
+                    | MetalVmPhase::Paused
+                    | MetalVmPhase::Migrating
+            ) {
+                continue;
+            }
+            snapshot.total_node_pods += 1;
+            if !vm.environment_id.trim().is_empty() && seen.insert(vm.environment_id.clone()) {
+                snapshot.claimed_env_ids.push(vm.environment_id);
+            }
+        }
+        if let Ok(caps) = runtime.list_metal_capacities().await
+            && let Some(cap) = caps.iter().find(|c| c.node_name == node_name)
+        {
+            let metal_warm_standbys: i64 = cap
+                .warm_pool
+                .iter()
+                .map(|hint| i64::from(hint.ready_count))
+                .sum();
+            snapshot.warm_pool_pods += metal_warm_standbys;
+            snapshot.total_node_pods += metal_warm_standbys;
+        }
+    }
+
+    Ok(snapshot)
+}
+
 struct MaintenanceEmailNotice<'a> {
     run_id: Uuid,
     env_id: &'a str,
@@ -371,6 +439,7 @@ async fn queue_maintenance_email(
 struct ClaimedOperation {
     environment_id: String,
     org_id: String,
+    runtime_profile: String,
     action: String,
     target_node: Option<String>,
 }
@@ -451,7 +520,7 @@ async fn claim_next_pending_operation(
         return Ok(None);
     }
     let next: Option<ClaimedOperation> = sqlx::query_as(
-        r#"SELECT environment_id, org_id, action, target_node
+        r#"SELECT environment_id, org_id, runtime_profile, action, target_node
              FROM node_maintenance_sandboxes
             WHERE run_id = $1
               AND action IN ('hibernate', 'migrate')
@@ -502,7 +571,7 @@ async fn advance_pending_operations_with<FStop, FutStop, FMigrate, FutMigrate>(
 where
     FStop: FnMut(String) -> FutStop,
     FutStop: Future<Output = Result<(), String>>,
-    FMigrate: FnMut(String, String) -> FutMigrate,
+    FMigrate: FnMut(String, String, String) -> FutMigrate,
     FutMigrate: Future<Output = Result<(), String>>,
 {
     let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
@@ -527,8 +596,12 @@ where
                     .await?;
                     continue;
                 };
-                if let Err(error) =
-                    trigger_migrate(claimed.environment_id.clone(), target_node.clone()).await
+                if let Err(error) = trigger_migrate(
+                    claimed.environment_id.clone(),
+                    claimed.runtime_profile.clone(),
+                    target_node.clone(),
+                )
+                .await
                 {
                     tracing::error!(
                         environment_id = claimed.environment_id,
@@ -614,8 +687,24 @@ async fn dispatch_maintenance_migration(
     state: &ApiState,
     actor_user_id: &str,
     environment_id: String,
+    runtime_profile: String,
     target_node: String,
 ) -> Result<(), String> {
+    if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+        return state
+            .temporal_trigger
+            .trigger_live_migrate_environment(LiveMigrateEnvironmentCommand {
+                environment_id,
+                target_node,
+                actor_user_id: Some(actor_user_id.to_owned()),
+                sync_timeout_secs: None,
+                dual_primary_ttl_secs: None,
+                trace_context: Default::default(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}"));
+    }
     state
         .temporal_trigger
         .trigger_migrate_environment(MigrateEnvironmentCommand {
@@ -630,6 +719,14 @@ async fn dispatch_maintenance_migration(
         .map_err(|error| format!("{error:#}"))
 }
 
+fn max_concurrent_operations_for_profiles(has_metal_v2_only: bool) -> usize {
+    if has_metal_v2_only {
+        METAL_V2_MAX_CONCURRENT_OPERATIONS
+    } else {
+        MAX_CONCURRENT_OPERATIONS
+    }
+}
+
 pub(crate) async fn prepare_node_maintenance_core(
     state: &ApiState,
     admin_user_id: &str,
@@ -638,27 +735,56 @@ pub(crate) async fn prepare_node_maintenance_core(
 ) -> AppResult<NodeMaintenanceRunView> {
     let node_name = validate_node_name(node_name)?;
     let estimated_minutes = normalize_estimated_minutes(estimated_minutes)?;
-    let pods = inspect_node_pods(state, &node_name).await?;
+    if let Some(runtime) = state
+        .runtime
+        .as_ref()
+        .filter(|rt| rt.has_metal_node(&node_name))
+    {
+        runtime
+            .cordon_metal_node(&node_name)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    node = %node_name,
+                    error = %error,
+                    "node_maintenance: failed to cordon metal-v2 worker"
+                );
+                AppError::ServiceUnavailable(
+                    format!("failed to cordon metal-v2 worker on node {node_name}").into(),
+                )
+            })?;
+    }
+    let pods = inspect_node_workloads(state, &node_name).await?;
     let peer_snapshot = inspect_peer_nodes(state, &node_name).await;
-    prepare_node_maintenance_with(
+    let metal_peers = inspect_metal_peer_capacities(state, &node_name).await;
+    prepare_node_maintenance_with_metal(
         &state.pool,
         admin_user_id,
         &node_name,
         estimated_minutes,
         &pods,
         &peer_snapshot,
+        &metal_peers,
         |env_id| async move {
             trigger_environment(state, &env_id, "stop")
                 .await
                 .map_err(|error| error.to_string())
         },
-        |env_id, target_node| async move {
-            dispatch_maintenance_migration(state, admin_user_id, env_id, target_node).await
+        |env_id, runtime_profile, target_node| async move {
+            dispatch_maintenance_migration(
+                state,
+                admin_user_id,
+                env_id,
+                runtime_profile,
+                target_node,
+            )
+            .await
         },
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn prepare_node_maintenance_with<FStop, FutStop, FMigrate, FutMigrate>(
     pool: &PgPool,
@@ -668,12 +794,44 @@ async fn prepare_node_maintenance_with<FStop, FutStop, FMigrate, FutMigrate>(
     pods: &NodePodSnapshot,
     peer_snapshot: &PeerClusterSnapshot,
     trigger_stop: FStop,
-    trigger_migrate: FMigrate,
+    mut trigger_migrate: FMigrate,
 ) -> AppResult<NodeMaintenanceRunView>
 where
     FStop: FnMut(String) -> FutStop,
     FutStop: Future<Output = Result<(), String>>,
     FMigrate: FnMut(String, String) -> FutMigrate,
+    FutMigrate: Future<Output = Result<(), String>>,
+{
+    prepare_node_maintenance_with_metal(
+        pool,
+        admin_user_id,
+        node_name,
+        estimated_minutes,
+        pods,
+        peer_snapshot,
+        &[],
+        trigger_stop,
+        move |env_id, _runtime_profile, target_node| trigger_migrate(env_id, target_node),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_node_maintenance_with_metal<FStop, FutStop, FMigrate, FutMigrate>(
+    pool: &PgPool,
+    admin_user_id: &str,
+    node_name: &str,
+    estimated_minutes: i32,
+    pods: &NodePodSnapshot,
+    peer_snapshot: &PeerClusterSnapshot,
+    metal_peers: &[PeerNodeCapacity],
+    trigger_stop: FStop,
+    trigger_migrate: FMigrate,
+) -> AppResult<NodeMaintenanceRunView>
+where
+    FStop: FnMut(String) -> FutStop,
+    FutStop: Future<Output = Result<(), String>>,
+    FMigrate: FnMut(String, String, String) -> FutMigrate,
     FutMigrate: Future<Output = Result<(), String>>,
 {
     let envs: Vec<DiscoveredEnvRow> = if pods.claimed_env_ids.is_empty() {
@@ -701,13 +859,17 @@ where
     };
 
     let run_id = Uuid::new_v4();
-    let is_standard_running = |e: &DiscoveredEnvRow| {
-        e.runtime_profile == RUNTIME_PROFILE_STANDARD
-            && e.isolation_tier != "confidential"
+    let is_migratable_or_hibernatable_running = |e: &DiscoveredEnvRow| {
+        matches!(
+            e.runtime_profile.as_str(),
+            RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
+        ) && e.isolation_tier != "confidential"
             && e.state == "running"
     };
-    let has_actionable = envs.iter().any(is_standard_running);
-    let has_unsupported = envs.iter().any(|e| !is_standard_running(e));
+    let has_actionable = envs.iter().any(is_migratable_or_hibernatable_running);
+    let has_unsupported = envs
+        .iter()
+        .any(|e| !is_migratable_or_hibernatable_running(e));
     let initial_state = if !has_actionable && !has_unsupported && pods.total_node_pods == 0 {
         MaintenanceRunState::Ready
     } else {
@@ -731,12 +893,18 @@ where
         peer_snapshot.source_region.as_deref(),
         &peer_snapshot.peers,
     );
+    let mut metal_planner = EvacuationPlanner::new(node_name, None, metal_peers);
 
     for env in &envs {
-        let (action, target_node) = if is_standard_running(env) {
-            if let Some(peer) =
+        let (action, target_node) = if is_migratable_or_hibernatable_running(env) {
+            let assigned = if env.runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+                let need_mem =
+                    i64::from(env.memory_mb).saturating_add(i64::from(PER_VM_MEMORY_OVERHEAD_MIB));
+                metal_planner.assign(i64::from(env.cpu_millicores), need_mem)
+            } else {
                 planner.assign(i64::from(env.cpu_millicores), i64::from(env.memory_mb))
-            {
+            };
+            if let Some(peer) = assigned {
                 (MaintenanceAction::Migrate, Some(peer))
             } else {
                 (MaintenanceAction::Hibernate, None)
@@ -791,11 +959,16 @@ where
         .await?;
     }
 
+    let has_metal_v2_only = !envs.is_empty()
+        && envs
+            .iter()
+            .filter(|e| is_migratable_or_hibernatable_running(e))
+            .all(|e| e.runtime_profile == RUNTIME_PROFILE_METAL_V2);
     if initial_state == MaintenanceRunState::Preparing {
         advance_pending_operations_with(
             pool,
             run_id,
-            MAX_CONCURRENT_OPERATIONS,
+            max_concurrent_operations_for_profiles(has_metal_v2_only),
             trigger_stop,
             trigger_migrate,
         )
@@ -811,9 +984,9 @@ pub(crate) async fn get_node_maintenance_status_core(
 ) -> AppResult<NodeMaintenanceRunView> {
     let run_id = parse_run_id(run_id_raw)?;
     let run = load_run_row(&state.pool, run_id).await?;
-    let pods = inspect_node_pods(state, &run.node_name).await?;
+    let pods = inspect_node_workloads(state, &run.node_name).await?;
     let actor = run.started_by.clone();
-    get_node_maintenance_status_with(
+    get_node_maintenance_status_with_profiles(
         &state.pool,
         run,
         &pods,
@@ -822,9 +995,12 @@ pub(crate) async fn get_node_maintenance_status_core(
                 .await
                 .map_err(|error| error.to_string())
         },
-        move |env_id, target_node| {
+        move |env_id, runtime_profile, target_node| {
             let actor = actor.clone();
-            async move { dispatch_maintenance_migration(state, &actor, env_id, target_node).await }
+            async move {
+                dispatch_maintenance_migration(state, &actor, env_id, runtime_profile, target_node)
+                    .await
+            }
         },
     )
     .await
@@ -1069,7 +1245,31 @@ async fn reconcile_resumed_sandbox(
     .await
 }
 
+#[cfg(test)]
 async fn get_node_maintenance_status_with<FStop, FutStop, FMigrate, FutMigrate>(
+    pool: &PgPool,
+    run: RunRow,
+    pods: &NodePodSnapshot,
+    trigger_stop: FStop,
+    mut trigger_migrate: FMigrate,
+) -> AppResult<NodeMaintenanceRunView>
+where
+    FStop: FnMut(String) -> FutStop,
+    FutStop: Future<Output = Result<(), String>>,
+    FMigrate: FnMut(String, String) -> FutMigrate,
+    FutMigrate: Future<Output = Result<(), String>>,
+{
+    get_node_maintenance_status_with_profiles(
+        pool,
+        run,
+        pods,
+        trigger_stop,
+        move |env_id, _runtime_profile, target_node| trigger_migrate(env_id, target_node),
+    )
+    .await
+}
+
+async fn get_node_maintenance_status_with_profiles<FStop, FutStop, FMigrate, FutMigrate>(
     pool: &PgPool,
     run: RunRow,
     pods: &NodePodSnapshot,
@@ -1079,7 +1279,7 @@ async fn get_node_maintenance_status_with<FStop, FutStop, FMigrate, FutMigrate>(
 where
     FStop: FnMut(String) -> FutStop,
     FutStop: Future<Output = Result<(), String>>,
-    FMigrate: FnMut(String, String) -> FutMigrate,
+    FMigrate: FnMut(String, String, String) -> FutMigrate,
     FutMigrate: Future<Output = Result<(), String>>,
 {
     let sandboxes: Vec<SandboxRow> = sqlx::query_as(
@@ -1096,10 +1296,20 @@ where
     let any_resuming = reconcile_active_sandboxes(pool, &run, &sandboxes, pods).await?;
     let current_state = MaintenanceRunState::parse(&run.state);
     if current_state == MaintenanceRunState::Preparing {
+        let has_metal_v2_only = !sandboxes.is_empty()
+            && sandboxes
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        MaintenanceAction::parse(&s.action),
+                        MaintenanceAction::Migrate | MaintenanceAction::Hibernate
+                    )
+                })
+                .all(|s| s.runtime_profile == RUNTIME_PROFILE_METAL_V2);
         advance_pending_operations_with(
             pool,
             run.id,
-            MAX_CONCURRENT_OPERATIONS,
+            max_concurrent_operations_for_profiles(has_metal_v2_only),
             trigger_stop,
             trigger_migrate,
         )
@@ -1131,7 +1341,30 @@ pub(crate) async fn complete_node_maintenance_core(
 ) -> AppResult<NodeMaintenanceRunView> {
     let run_id = parse_run_id(run_id_raw)?;
     let run = load_run_row(&state.pool, run_id).await?;
-    let pods = inspect_node_pods(state, &run.node_name).await?;
+    if let Some(runtime) = state
+        .runtime
+        .as_ref()
+        .filter(|rt| rt.has_metal_node(&run.node_name))
+    {
+        runtime
+            .uncordon_metal_node(&run.node_name)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    node = %run.node_name,
+                    error = %error,
+                    "node_maintenance: failed to uncordon metal-v2 worker"
+                );
+                AppError::ServiceUnavailable(
+                    format!(
+                        "failed to uncordon metal-v2 worker on node {}",
+                        run.node_name
+                    )
+                    .into(),
+                )
+            })?;
+    }
+    let pods = inspect_node_workloads(state, &run.node_name).await?;
     complete_node_maintenance_with(&state.pool, run, &pods, |env_id| async move {
         trigger_environment(state, &env_id, "start")
             .await

@@ -198,6 +198,12 @@ impl MetalDriver {
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found for live migration"))?;
+        if source_record.confidential {
+            bail!("live migration is forbidden for confidential SEV-SNP VM {vm_id}");
+        }
+        if source_record.nested_kvm {
+            bail!("live migration is forbidden for nested KVM VM {vm_id}");
+        }
         let target_idx = self
             .config
             .endpoints
@@ -320,7 +326,8 @@ impl MetalDriver {
                 ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
             })
             .context("mint target epoch certificate")?;
-        let target_node_ip = resolve_worker_overlay_ip(None, &target_ep.base_url, target_idx);
+        let target_node_ip =
+            resolve_worker_overlay_ip(prepared.worker_ip, &target_ep.base_url, target_idx);
         self.overlay
             .upsert_route(&cert, target_node_ip, DEFAULT_GENEVE_PORT, now)
             .context("commit epoch-fenced overlay cutover")?;
