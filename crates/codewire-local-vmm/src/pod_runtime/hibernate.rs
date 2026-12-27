@@ -126,6 +126,8 @@ impl HibernateRecord {
             }),
             bound_secrets: Default::default(),
             state_identity: None,
+            state_bytes: None,
+            sealed_verified: false,
         }
     }
 }
@@ -945,6 +947,8 @@ mod tests {
             }),
             bound_secrets: Default::default(),
             state_identity: None,
+            state_bytes: None,
+            sealed_verified: false,
         };
         let record = build_record(
             settings,
@@ -1394,6 +1398,8 @@ mod tests {
                 }),
                 bound_secrets: Default::default(),
                 state_identity: None,
+                state_bytes: None,
+                sealed_verified: false,
             };
             let record = build_record(
                 &settings,

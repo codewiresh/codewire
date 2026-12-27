@@ -8,9 +8,15 @@
 //! bounded timeout before falling back to `SIGKILL` so KVM fds close cleanly in
 //! userspace while teardown can never hang.
 
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Child;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
 
 use crate::ch_api;
 use crate::error::WorkerError;
@@ -157,6 +163,91 @@ pub(crate) fn send_sigterm_to_pid(pid: u32) {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn send_sigterm_to_pid(_pid: u32) {}
+
+type TeardownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Default capacity of the bounded background VM teardown queue (#8841).
+pub const DEFAULT_ASYNC_TEARDOWN_CAPACITY: usize = 256;
+
+/// Bounded lock-free background reap queue for VM teardown work (`close(vm_fd)`,
+/// supervisor stop, directory removal) so teardown never stalls create/burst
+/// paths or warm-pool refill (#8841).
+pub struct AsyncTeardownQueue {
+    tx: mpsc::Sender<TeardownFuture>,
+    enqueued: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
+}
+
+impl AsyncTeardownQueue {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, mut rx) = mpsc::channel::<TeardownFuture>(capacity.max(1));
+        let enqueued = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let completed_worker = Arc::clone(&completed);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                let done = Arc::clone(&completed_worker);
+                tokio::spawn(async move {
+                    job.await;
+                    done.fetch_add(1, Ordering::Release);
+                });
+            }
+        });
+        Self {
+            tx,
+            enqueued,
+            completed,
+        }
+    }
+
+    /// Enqueue an async teardown job without blocking the caller or holding any
+    /// shard lock. Falls back to a detached `tokio::spawn` if the bounded
+    /// channel is saturated so teardown is never dropped.
+    pub fn enqueue<F>(&self, job: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.enqueued.fetch_add(1, Ordering::Relaxed);
+        let boxed: TeardownFuture = Box::pin(job);
+        if let Err(err) = self.tx.try_send(boxed) {
+            let job = err.into_inner();
+            let completed = Arc::clone(&self.completed);
+            tokio::spawn(async move {
+                job.await;
+                completed.fetch_add(1, Ordering::Release);
+            });
+        }
+    }
+
+    /// Enqueue a best-effort recursive directory removal on Tokio's blocking
+    /// pool so disk cleanup never blocks async worker threads.
+    pub fn enqueue_dir_remove(&self, path: PathBuf) {
+        self.enqueue(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                // Best-effort background cleanup of disposable VM directory.
+                let _ = std::fs::remove_dir_all(&path);
+            })
+            .await;
+        });
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.enqueued.load(Ordering::Acquire),
+            self.completed.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Enqueue a best-effort background teardown job onto a detached Tokio task
+/// without holding any caller lock or stalling create/burst paths (#8841).
+#[cfg(feature = "hosted-guest")]
+pub(crate) fn spawn_background_teardown<F>(job: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(job);
+}
 
 #[cfg(test)]
 mod tests {
@@ -410,5 +501,33 @@ mod tests {
             started.elapsed() < Duration::from_millis(200),
             "already-exited child should return immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn async_teardown_queue_reaps_dirs_and_jobs_off_caller_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim-vm");
+        std::fs::create_dir_all(victim.join("nested")).expect("mkdir");
+        std::fs::write(victim.join("nested/state.raw"), b"disposable").expect("write");
+
+        let queue = AsyncTeardownQueue::new(DEFAULT_ASYNC_TEARDOWN_CAPACITY);
+        queue.enqueue_dir_remove(victim.clone());
+        let done_flag = Arc::new(AtomicU64::new(0));
+        let flag_clone = Arc::clone(&done_flag);
+        queue.enqueue(async move {
+            flag_clone.store(1, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let (enqueued, completed) = queue.stats();
+            if enqueued == 2 && completed == 2 && !victim.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!victim.exists(), "queued directory must be removed");
+        assert_eq!(done_flag.load(Ordering::Acquire), 1);
+        assert_eq!(queue.stats(), (2, 2));
     }
 }

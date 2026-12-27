@@ -2511,6 +2511,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-metal-vmm-shim"
+version = "0.1.0"
+dependencies = [
+ "codewire-workspace-hack",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codewire-metal-worker"
 version = "0.1.0"
 dependencies = [

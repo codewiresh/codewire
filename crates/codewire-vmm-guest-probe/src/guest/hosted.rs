@@ -18,11 +18,12 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener, VsockStream};
 use super::*;
 use crate::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_DAEMON_LISTENER_FD, HOSTED_DAEMON_LISTENER_FD_ENV,
-    HOSTED_HELLO_LEN, HOSTED_PLATFORM_DIAL_FD, HOSTED_PLATFORM_DIAL_FD_ENV,
-    HOSTED_REQUEST_HEADER_LEN, HOSTED_SSH_LISTENER_FD, HOSTED_SSH_LISTENER_FD_ENV,
-    HostedControlKey, HostedEgressMode, HostedMessage, HostedSettings, HostedTokens,
-    HostedWorkspaceInit, InlineBindAckFile, RestoreSettingsFile, TokensAck,
-    binding_token_sha256_hex, encode_hello, encode_reply, encode_reply_with_ack,
+    HOSTED_HELLO_LEN, HOSTED_MESSAGE_KIND_RESUME_AND_BIND, HOSTED_PLATFORM_DIAL_FD,
+    HOSTED_PLATFORM_DIAL_FD_ENV, HOSTED_REQUEST_HEADER_LEN, HOSTED_SSH_LISTENER_FD,
+    HOSTED_SSH_LISTENER_FD_ENV, HostedControlKey, HostedEgressMode, HostedMessage,
+    HostedResumeAndBind, HostedSettings, HostedTokens, HostedWorkspaceInit, InlineBindAckFile,
+    RestoreSettingsFile, ResumeAndBindReply, TokensAck, binding_token_sha256_hex, encode_hello,
+    encode_reply, encode_reply_with_ack, encode_resume_and_bind_reply,
 };
 
 pub(super) mod api_relay;
@@ -309,6 +310,46 @@ impl HostedState {
         self.lock().owner.is_some()
     }
 
+    /// Returns whether this boot is running in confidential AMD SEV-SNP mode.
+    fn is_confidential(&self) -> bool {
+        self.confidential_init_data.is_some()
+            || self.attested_binding_token.is_some()
+            || confidential()
+    }
+
+    /// Apply the settings and tokens carried by an atomic
+    /// [`HostedMessage::ResumeAndBind`] handover after `checkpoint::resume`
+    /// has rotated identity and prepared the restore phase (#8841).
+    fn apply_resume_and_bind_payload(
+        &self,
+        settings: Option<HostedSettings>,
+        tokens: HostedTokens,
+    ) -> Result<()> {
+        ensure!(
+            !self.is_confidential(),
+            "atomic resume-and-bind is forbidden in confidential SEV-SNP mode"
+        );
+        let phase = self.lock().restore;
+        match (phase, settings) {
+            (RestorePhase::AwaitingSettings { .. }, Some(restore_settings)) => {
+                self.accept(HostedMessage::RestoreSettings(restore_settings))?;
+            }
+            (RestorePhase::AwaitingSettings { .. }, None) => {
+                anyhow::bail!("atomic resume-and-bind requires settings for post-handover restore");
+            }
+            (RestorePhase::Idle, Some(initial_settings)) => {
+                if !self.has_received_first() {
+                    self.accept(HostedMessage::Settings(initial_settings))?;
+                }
+            }
+            (RestorePhase::Idle, None) => {}
+            _ => {
+                anyhow::bail!("atomic resume-and-bind refused in unexpected restore phase");
+            }
+        }
+        self.accept(HostedMessage::Tokens(tokens))
+    }
+
     /// Locks the hosted guest out of `Idle` before `checkpoint::resume`
     /// rotates `IDENTITY`, so any failure during resume fails closed and
     /// refuses `Thaw`, `RestoreSettings`, and `Tokens` (#6647).
@@ -483,6 +524,9 @@ impl HostedState {
             }
             HostedMessage::OciPull(_) => {
                 anyhow::bail!("OCI pull control messages are refused on a workspace boot");
+            }
+            HostedMessage::ResumeAndBind(_) => {
+                anyhow::bail!("atomic resume-and-bind must be handled by the atomic serve path");
             }
         }
         self.changed.notify_all();
@@ -711,7 +755,6 @@ pub(super) fn configured_workspace_init() -> Option<HostedWorkspaceInit> {
 }
 
 async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
-    let key = current_control_key()?;
     let mut challenge = [0_u8; crate::hosted_control::HOSTED_CHALLENGE_LEN];
     super::checkpoint::fill_random(&mut challenge)?;
     let hello: [u8; HOSTED_HELLO_LEN] = encode_hello(&challenge);
@@ -723,10 +766,15 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
         .await
         .context("read the hosted message header")?;
     let length = HostedMessage::payload_len(&frame).context("decode the hosted header")?;
+    let kind = HostedMessage::peek_kind(&frame).context("peek the hosted message kind")?;
     frame.resize(HOSTED_REQUEST_HEADER_LEN + length + 32, 0);
     tokio::io::AsyncReadExt::read_exact(&mut stream, &mut frame[HOSTED_REQUEST_HEADER_LEN..])
         .await
         .context("read the hosted message")?;
+    if kind == HOSTED_MESSAGE_KIND_RESUME_AND_BIND {
+        return serve_resume_and_bind(stream, state, &frame, &challenge).await;
+    }
+    let key = current_control_key()?;
     let message = HostedMessage::decode(&frame, &key, &challenge)
         .context("authenticate the hosted message")?;
     let inline_target = match &message {
@@ -766,6 +814,123 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
     tokio::io::AsyncWriteExt::flush(&mut stream)
         .await
         .context("flush the hosted reply")
+}
+
+/// Handles an atomic [`HostedMessage::ResumeAndBind`] exchange (#8841):
+/// authenticates against the restored boot's seed disk, refuses confidential
+/// SEV-SNP boots, executes `Resume` + `Settings`/`RestoreSettings` + `Tokens`
+/// + `Thaw` in one vsock round-trip, and returns a v3 `CWHCR3` reply.
+async fn serve_resume_and_bind(
+    mut stream: VsockStream,
+    state: &HostedState,
+    frame: &[u8],
+    challenge: &[u8; crate::hosted_control::HOSTED_CHALLENGE_LEN],
+) -> Result<()> {
+    let seed = tokio::task::spawn_blocking(super::checkpoint::read_seed_direct_for_hosted)
+        .await
+        .context("reread the seed for resume-and-bind")??;
+    let key = HostedControlKey::derive(seed.auth_token(), seed.vm_id(), seed.generation())
+        .context("derive the restored boot's hosted control key")?;
+    let HostedMessage::ResumeAndBind(req) = HostedMessage::decode(frame, &key, challenge)
+        .context("authenticate the resume-and-bind message")?
+    else {
+        anyhow::bail!("unexpected message decoded for resume-and-bind kind");
+    };
+    ensure!(
+        req.vm_id == seed.vm_id() && req.generation == seed.generation(),
+        "the resume-and-bind request does not name the identity in the seed"
+    );
+    let inline_target = req.tokens.inline_binding.as_ref().map(|inline| {
+        (
+            inline.environment_id.clone(),
+            inline.pod_uid.clone(),
+            u64::try_from(inline.operation_generation).unwrap_or(0),
+        )
+    });
+    let (applied, mut reply) = if state.is_confidential() {
+        eprintln!(
+            "codewire guest: hosted control: refusing resume-and-bind in confidential SEV-SNP mode"
+        );
+        (false, ResumeAndBindReply::default())
+    } else {
+        let req_box: HostedResumeAndBind = *req;
+        let state_ref = HOSTED_STATE
+            .get()
+            .cloned()
+            .context("hosted control state is not initialized")?;
+        tokio::task::spawn_blocking(move || run_atomic_resume_and_bind(&state_ref, req_box))
+            .await
+            .context("join atomic resume-and-bind task")?
+    };
+    if applied
+        && state.has_owner()
+        && let Some((environment_id, pod_uid, generation)) = inline_target
+    {
+        reply.tokens_ack =
+            wait_for_inline_bind_ack(&state.layout.run_dir, &environment_id, &pod_uid, generation)
+                .await;
+    }
+    let encoded = encode_resume_and_bind_reply(&key, challenge, applied, &reply)
+        .context("encode the hosted v3 resume-and-bind reply")?;
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &encoded)
+        .await
+        .context("write the hosted v3 resume-and-bind reply")?;
+    tokio::io::AsyncWriteExt::flush(&mut stream)
+        .await
+        .context("flush the hosted v3 resume-and-bind reply")
+}
+
+fn run_atomic_resume_and_bind(
+    state: &HostedState,
+    mut req: HostedResumeAndBind,
+) -> (bool, ResumeAndBindReply) {
+    let host_entropy = match req.decode_host_entropy() {
+        Ok(entropy) => entropy,
+        Err(error) => {
+            eprintln!("codewire guest: resume-and-bind invalid entropy: {error:#}");
+            return (false, ResumeAndBindReply::default());
+        }
+    };
+    let checkpoint_req = crate::CheckpointRequest {
+        abi: req.abi,
+        action: crate::CheckpointAction::Resume,
+        operation_id: req.operation_id,
+        vm_id: req.vm_id,
+        generation: req.generation,
+        host_entropy,
+        host_time_ns: req.host_time_ns,
+    };
+    let (resume_report, clock_skew_ms) =
+        match super::checkpoint::resume_for_atomic_bind(&checkpoint_req) {
+            Ok(Some((report, skew_ms))) => (report, skew_ms),
+            Ok(None) => {
+                eprintln!("codewire guest: resume-and-bind refused transition");
+                return (false, ResumeAndBindReply::default());
+            }
+            Err(error) => {
+                eprintln!("codewire guest: resume-and-bind resume failed: {error:#}");
+                return (false, ResumeAndBindReply::default());
+            }
+        };
+    if let Err(error) = state.apply_resume_and_bind_payload(req.settings.take(), req.tokens.clone())
+    {
+        eprintln!("codewire guest: resume-and-bind payload failed: {error:#}");
+        return (false, ResumeAndBindReply::default());
+    }
+    if let Err(error) = super::checkpoint::thaw_for_atomic_bind() {
+        eprintln!("codewire guest: resume-and-bind thaw failed: {error:#}");
+        return (false, ResumeAndBindReply::default());
+    }
+    (
+        true,
+        ResumeAndBindReply {
+            reseeded: resume_report.reseeded,
+            vmgenid_driver: resume_report.vmgenid_driver,
+            removed_logins: resume_report.removed_logins,
+            clock_skew_ms,
+            tokens_ack: TokensAck::default(),
+        },
+    )
 }
 
 /// Polls briefly for `cw-daemon` to verify and install the signed inline

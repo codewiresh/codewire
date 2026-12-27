@@ -2624,31 +2624,48 @@ impl MetalVmManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
-        let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::error!(
-                    vm_id = %vm_id,
-                    uid = managed.uid_slot.uid,
-                    cgroup = %managed.cgroup.path.display(),
-                    error = %err,
-                    "cgroup teardown failed during destroy_vm; quarantining UID slot"
-                );
-                false
-            }
-        };
-        let _ = self.netns.destroy(&managed.netns);
         managed.credentials.wipe();
-        let _ = fs::remove_dir_all(&managed.vm_state_dir);
-        if let Some(pool) = &self.dm_thin
-            && let Err(err) = pool.remove_vm_volume(vm_id)
-        {
-            tracing::warn!(
-                vm_id = %vm_id,
-                error = %err,
-                "failed to remove dm-thin LV during destroy_vm"
-            );
-        }
+        // Offload blocking cgroup, netns, directory, and dm-thin teardown onto
+        // Tokio's blocking pool so concurrent create/burst handlers on async
+        // worker threads are never stalled (#8841).
+        let cgroups = Arc::clone(&self.cgroups);
+        let netns = Arc::clone(&self.netns);
+        let dm_thin = self.dm_thin.clone();
+        let vm_id_owned = vm_id.to_owned();
+        let uid = managed.uid_slot.uid;
+        let cgroup = managed.cgroup;
+        let vm_netns = managed.netns;
+        let vm_state_dir = managed.vm_state_dir;
+        let cgroup_destroyed = tokio::task::spawn_blocking(move || {
+            let cgroup_ok = match cgroups.destroy(&cgroup) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %vm_id_owned,
+                        uid,
+                        cgroup = %cgroup.path.display(),
+                        error = %err,
+                        "cgroup teardown failed during destroy_vm; quarantining UID slot"
+                    );
+                    false
+                }
+            };
+            // Best-effort netns and state-directory cleanup after cgroup teardown.
+            let _ = netns.destroy(&vm_netns);
+            let _ = fs::remove_dir_all(&vm_state_dir);
+            if let Some(pool) = dm_thin
+                && let Err(err) = pool.remove_vm_volume(&vm_id_owned)
+            {
+                tracing::warn!(
+                    vm_id = %vm_id_owned,
+                    error = %err,
+                    "failed to remove dm-thin LV during destroy_vm"
+                );
+            }
+            cgroup_ok
+        })
+        .await
+        .unwrap_or(false);
         if cgroup_destroyed {
             self.uid_pool.release(managed.uid_slot);
         } else {

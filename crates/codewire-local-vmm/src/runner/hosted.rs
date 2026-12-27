@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REPLY_ACK_HEADER_LEN, HOSTED_REPLY_LEN,
-    HostedControlError, HostedControlKey, HostedMessage, HostedSettings, TokensAck, decode_hello,
-    decode_reply, decode_reply_with_ack, reply_ack_payload_len,
+    HostedControlError, HostedControlKey, HostedMessage, HostedResumeAndBind, HostedSettings,
+    ResumeAndBindReply, TokensAck, decode_hello, decode_reply, decode_reply_with_ack,
+    decode_resume_and_bind_reply, reply_ack_payload_len, reply_resume_payload_len,
 };
 use codewire_vmm_guest_probe::vsock_auth::VsockRelayPreface;
 use codewire_vmm_guest_probe::{
@@ -387,6 +388,44 @@ pub(super) async fn send_hosted_target(
             return Err(HostedSendError::NotApplied);
         }
         Ok(())
+    };
+    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| HostedSendError::Timeout)?
+}
+
+/// Sends an atomic [`HostedMessage::ResumeAndBind`] over `hybrid`, collapsing
+/// `Resume` + `RestoreSettings`/`Settings` + `Tokens` + `Thaw` into 1 vsock
+/// round-trip (#8841).
+pub(super) async fn send_resume_and_bind_target(
+    hybrid: &HybridVsockTarget,
+    token: &str,
+    vm_id: Uuid,
+    generation: u64,
+    request: HostedResumeAndBind,
+) -> Result<ResumeAndBindReply, HostedSendError> {
+    let key = HostedControlKey::derive(token, vm_id, generation)?;
+    let message = HostedMessage::ResumeAndBind(Box::new(request));
+    let exchange = async {
+        let mut stream = hybrid.connect_guest_port(HOSTED_CONTROL_VSOCK_PORT).await?;
+        let mut hello = [0_u8; HOSTED_HELLO_LEN];
+        stream.read_exact(&mut hello).await?;
+        let challenge = decode_hello(&hello)?;
+        stream.write_all(&message.encode(&key, &challenge)?).await?;
+        stream.flush().await?;
+        let mut header = [0_u8; HOSTED_REPLY_ACK_HEADER_LEN];
+        stream.read_exact(&mut header).await?;
+        let payload_len = reply_resume_payload_len(&header)?;
+        let mut reply = vec![0_u8; HOSTED_REPLY_ACK_HEADER_LEN + payload_len + 32];
+        reply[..HOSTED_REPLY_ACK_HEADER_LEN].copy_from_slice(&header);
+        stream
+            .read_exact(&mut reply[HOSTED_REPLY_ACK_HEADER_LEN..])
+            .await?;
+        let (applied, body) = decode_resume_and_bind_reply(&reply, &key, &challenge)?;
+        if !applied {
+            return Err(HostedSendError::NotApplied);
+        }
+        Ok(body)
     };
     tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
         .await

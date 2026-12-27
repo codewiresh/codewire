@@ -91,6 +91,8 @@ fn write_fake_snapshot(
         }),
         bound_secrets: Default::default(),
         state_identity: None,
+        state_bytes: None,
+        sealed_verified: false,
     };
     let record = hibernate::build_record(
         settings,
@@ -371,6 +373,8 @@ fn admit_snapshot_restore_accepts_sparse_memory_ranges_matching_logical_length()
         }),
         bound_secrets: Default::default(),
         state_identity: None,
+        state_bytes: None,
+        sealed_verified: false,
     };
     let record = hibernate::build_record(
         &settings,

@@ -1176,6 +1176,10 @@ pub struct GoldenSnapshotManifest {
     /// `workspace_block_device`.
     #[serde(default)]
     pub dm_thin_backed: bool,
+    /// Exact byte length of `vmm/state.json` verified at snapshot seal time
+    /// so subsequent golden restores can skip re-hashing `state.json` (#8841).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_bytes: Option<u64>,
 }
 
 impl GoldenSnapshotManifest {
@@ -1207,10 +1211,22 @@ impl GoldenSnapshotManifest {
             image_disk: restore.image_disk.clone(),
             prebooted_claim_uid,
             dm_thin_backed: spec.workspace_block_device.is_some(),
+            state_bytes: restore.state_bytes,
         }
     }
 
     pub fn to_restore_boot(&self) -> RestoreBoot {
+        self.to_restore_boot_inner(false)
+    }
+
+    /// Build a [`RestoreBoot`] for a golden snapshot whose `config.json` and
+    /// `state.json` SHA-256 digests were already verified at seal time inside
+    /// a root-owned sealed directory (#8841).
+    pub fn to_sealed_restore_boot(&self) -> RestoreBoot {
+        self.to_restore_boot_inner(self.state_bytes.is_some())
+    }
+
+    fn to_restore_boot_inner(&self, sealed_verified: bool) -> RestoreBoot {
         RestoreBoot {
             checkpoint_id: self.checkpoint_id,
             source_environment_id: self.source_environment_id,
@@ -1231,8 +1247,53 @@ impl GoldenSnapshotManifest {
             image_disk: self.image_disk.clone(),
             bound_secrets: Default::default(),
             state_identity: None,
+            state_bytes: self.state_bytes,
+            sealed_verified,
         }
     }
+}
+
+/// Verify a golden snapshot bundle's `manifest.json`, `vmm/config.json`
+/// SHA-256, `vmm/state.json` SHA-256 + byte length, and `vmm/memory-ranges`
+/// byte length once at seal time (#8841).
+pub fn verify_sealed_golden_snapshot_bundle(
+    bundle_dir: &Path,
+) -> Result<GoldenSnapshotManifest, PodRuntimeError> {
+    let manifest_bytes = fs::read(bundle_dir.join(GOLDEN_MANIFEST_FILE))?;
+    let manifest: GoldenSnapshotManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| PodRuntimeError::Setting("decode golden snapshot manifest"))?;
+    if manifest.schema_version != GOLDEN_SNAPSHOT_SCHEMA_VERSION {
+        return Err(PodRuntimeError::Setting(
+            "unsupported golden snapshot schema version",
+        ));
+    }
+    let vmm_dir = bundle_dir.join("vmm");
+    let config_bytes = fs::read(vmm_dir.join("config.json"))?;
+    if format!("{:x}", Sha256::digest(&config_bytes)) != manifest.config_sha256 {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot config.json SHA-256 mismatch at seal time",
+        ));
+    }
+    let state_bytes = fs::read(vmm_dir.join("state.json"))?;
+    if format!("{:x}", Sha256::digest(&state_bytes)) != manifest.state_sha256 {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot state.json SHA-256 mismatch at seal time",
+        ));
+    }
+    if let Some(expected_state_bytes) = manifest.state_bytes
+        && u64::try_from(state_bytes.len()).ok() != Some(expected_state_bytes)
+    {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot state.json size mismatch at seal time",
+        ));
+    }
+    let mem_meta = fs::metadata(vmm_dir.join("memory-ranges"))?;
+    if mem_meta.len() != manifest.memory_bytes {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot memory-ranges size mismatch at seal time",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn feed_hash_field(hasher: &mut Sha256, bytes: &[u8]) {
@@ -1693,7 +1754,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         )?,
     };
 
-    let restore = manifest.to_restore_boot();
+    let restore = manifest.to_sealed_restore_boot();
     let request = boot_request(
         &settings,
         &paths,
@@ -2042,6 +2103,7 @@ mod tests {
             }),
             prebooted_claim_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
             dm_thin_backed: false,
+            state_bytes: Some(2),
         };
         fs::write(
             active_dir.join(GOLDEN_MANIFEST_FILE),
@@ -2112,6 +2174,7 @@ mod tests {
             image_disk: None,
             prebooted_claim_uid: None,
             dm_thin_backed: false,
+            state_bytes: Some(2),
         };
         fs::write(
             golden_dir.join(GOLDEN_MANIFEST_FILE),
@@ -2170,6 +2233,7 @@ mod tests {
             image_disk: None,
             prebooted_claim_uid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
             dm_thin_backed: true,
+            state_bytes: Some(2),
         };
         fs::write(
             golden_dir.join(GOLDEN_MANIFEST_FILE),

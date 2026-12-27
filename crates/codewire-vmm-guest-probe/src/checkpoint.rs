@@ -482,6 +482,30 @@ fn resume(request: &CheckpointRequest) -> Result<Option<(ResumeReport, i64)>> {
     )))
 }
 
+/// Execute the `CheckpointAction::Resume` step on behalf of an atomic
+/// `HostedMessage::ResumeAndBind` exchange (#8841).
+pub(super) fn resume_for_atomic_bind(
+    request: &CheckpointRequest,
+) -> Result<Option<(ResumeReport, i64)>> {
+    resume(request)
+}
+
+/// Execute the `CheckpointAction::Thaw` step on behalf of an atomic
+/// `HostedMessage::ResumeAndBind` exchange (#8841), enforcing `admit_thaw()`
+/// before thawing `/workload`.
+pub(super) fn thaw_for_atomic_bind() -> Result<()> {
+    super::hosted::admit_thaw()?;
+    let workload = WorkloadCgroup::at(Path::new(super::CGROUP_HIERARCHY_PATH));
+    workload.thaw(THAW_TIMEOUT)
+}
+
+/// Reads the restored boot's seed disk directly (bypassing page cache) so
+/// `Resume` and atomic `ResumeAndBind` authenticate against the new boot's
+/// identity.
+pub(super) fn read_seed_direct_for_hosted() -> Result<Seed> {
+    read_seed_direct()
+}
+
 /// Mixes the host's entropy into the input pool, credited in full, and
 /// reseeds the CRNG from it, so every later draw differs between forks.
 fn reseed(entropy: &[u8]) -> Result<()> {

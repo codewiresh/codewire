@@ -576,10 +576,15 @@ const HELLO_MAGIC: &[u8; 8] = b"CWHCH1\0\0";
 const REQUEST_MAGIC: &[u8; 8] = b"CWHCQ1\0\0";
 const REPLY_MAGIC: &[u8; 8] = b"CWHCR1\0\0";
 const REPLY_ACK_MAGIC: &[u8; 8] = b"CWHCR2\0\0";
+const REPLY_RESUME_MAGIC: &[u8; 8] = b"CWHCR3\0\0";
 const KEY_DOMAIN: &[u8] = b"codewire-hosted-control-v1\0";
 const REQUEST_DOMAIN: &[u8] = b"codewire-hosted-control-request-v1\0";
 const REPLY_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v1\0";
 const REPLY_ACK_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v2\0";
+const REPLY_RESUME_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v3\0";
+
+/// Wire message kind for [`HostedMessage::ResumeAndBind`].
+pub const HOSTED_MESSAGE_KIND_RESUME_AND_BIND: u16 = 5;
 const TOKEN_MIN_LEN: usize = 32;
 const TOKEN_MAX_LEN: usize = 512;
 
@@ -679,6 +684,136 @@ pub enum HostedMessage {
     /// optional cluster DNS IP for self-check, and the Pod's egress token.
     /// Never carries binding or credential tokens.
     OciPull(HostedOciPull),
+    /// Atomic post-restore resume + settings + tokens + thaw handover (#8841),
+    /// collapsing 4 serial vsock RPCs into 1 authenticated round-trip.
+    /// Strictly refused in confidential SEV-SNP mode.
+    ResumeAndBind(Box<HostedResumeAndBind>),
+}
+
+/// Atomic post-restore resume + settings + tokens + thaw payload (#8841).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedResumeAndBind {
+    pub abi: u32,
+    pub operation_id: Uuid,
+    pub vm_id: Uuid,
+    pub generation: u64,
+    /// 64-byte lowercase-hex host entropy for CRNG reseed.
+    pub host_entropy_hex: String,
+    /// Host wall clock in nanoseconds since the Unix epoch.
+    pub host_time_ns: u64,
+    /// Optional new Pod settings (`RestoreSettings` on post-handover restore,
+    /// `Settings` on pre-handover golden snapshot, or `None` on prebooted
+    /// golden snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<HostedSettings>,
+    /// New Pod tokens (binding, credential, egress, optional inline binding).
+    pub tokens: HostedTokens,
+}
+
+impl std::fmt::Debug for HostedResumeAndBind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostedResumeAndBind")
+            .field("abi", &self.abi)
+            .field("operation_id", &self.operation_id)
+            .field("vm_id", &self.vm_id)
+            .field("generation", &self.generation)
+            .field("host_entropy_hex", &"[REDACTED]")
+            .field("host_time_ns", &self.host_time_ns)
+            .field("has_settings", &self.settings.is_some())
+            .field("tokens", &self.tokens)
+            .finish()
+    }
+}
+
+impl Drop for HostedResumeAndBind {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.host_entropy_hex);
+    }
+}
+
+impl HostedResumeAndBind {
+    /// Encode raw 64-byte host entropy as 128 lowercase hex characters.
+    pub fn encode_host_entropy(entropy: &[u8; crate::CHECKPOINT_HOST_ENTROPY_LEN]) -> String {
+        let mut out = String::with_capacity(crate::CHECKPOINT_HOST_ENTROPY_LEN * 2);
+        for byte in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// Decode and validate the 64-byte host entropy array.
+    pub fn decode_host_entropy(
+        &self,
+    ) -> Result<[u8; crate::CHECKPOINT_HOST_ENTROPY_LEN], HostedControlError> {
+        if !is_lower_hex(
+            &self.host_entropy_hex,
+            crate::CHECKPOINT_HOST_ENTROPY_LEN * 2,
+        ) {
+            return Err(HostedControlError::InvalidContent);
+        }
+        let mut out = [0_u8; crate::CHECKPOINT_HOST_ENTROPY_LEN];
+        let raw = self.host_entropy_hex.as_bytes();
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let hi = decode_hex_nibble(raw[idx * 2]).ok_or(HostedControlError::InvalidContent)?;
+            let lo =
+                decode_hex_nibble(raw[idx * 2 + 1]).ok_or(HostedControlError::InvalidContent)?;
+            *slot = (hi << 4) | lo;
+        }
+        if out.iter().all(|byte| *byte == 0) {
+            return Err(HostedControlError::InvalidContent);
+        }
+        Ok(out)
+    }
+
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        if !matches!(
+            self.abi,
+            crate::GUEST_CHECKPOINT_ABI | crate::GUEST_CHECKPOINT_THAW_CLOCK_ABI
+        ) {
+            return Err(HostedControlError::InvalidContent);
+        }
+        if self.operation_id.is_nil() || self.vm_id.is_nil() || self.generation == 0 {
+            return Err(HostedControlError::InvalidIdentity);
+        }
+        let _ = self.decode_host_entropy()?;
+        if self.host_time_ns == 0 {
+            return Err(HostedControlError::InvalidContent);
+        }
+        if let Some(settings) = &self.settings {
+            settings.validate()?;
+        }
+        self.tokens.validate()?;
+        Ok(())
+    }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Guest acknowledgement returned in a v3 reply (`CWHCR3`) to
+/// [`HostedMessage::ResumeAndBind`] (#8841).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeAndBindReply {
+    pub reseeded: bool,
+    pub vmgenid_driver: bool,
+    pub removed_logins: bool,
+    pub clock_skew_ms: i64,
+    #[serde(default)]
+    pub tokens_ack: TokensAck,
+}
+
+impl ResumeAndBindReply {
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        self.tokens_ack.validate()
+    }
 }
 
 /// Phase 1 arbitrary-OCI pull parameters delivered once over the authenticated
@@ -1248,7 +1383,19 @@ impl HostedMessage {
             Self::Tokens(_) => 2,
             Self::RestoreSettings(_) => 3,
             Self::OciPull(_) => 4,
+            Self::ResumeAndBind(_) => HOSTED_MESSAGE_KIND_RESUME_AND_BIND,
         }
+    }
+
+    /// Peek the wire message kind from a validated header before checking the
+    /// MAC (used by guest PID 1 to select the restored seed key for
+    /// [`Self::ResumeAndBind`]). Nothing in the frame is trusted until
+    /// [`Self::decode`] succeeds.
+    pub fn peek_kind(header: &[u8]) -> Result<u16, HostedControlError> {
+        let _ = Self::payload_len(header)?;
+        Ok(u16::from_le_bytes(
+            header[8..10].try_into().expect("fixed kind"),
+        ))
     }
 
     /// The whole frame: header, payload and the tag over both.
@@ -1269,6 +1416,10 @@ impl HostedMessage {
             Self::OciPull(pull) => {
                 pull.validate()?;
                 serde_json::to_vec(pull)
+            }
+            Self::ResumeAndBind(req) => {
+                req.validate()?;
+                serde_json::to_vec(req)
             }
         }
         .map_err(|_| HostedControlError::InvalidContent)?;
@@ -1344,12 +1495,16 @@ impl HostedMessage {
             4 => Self::OciPull(
                 serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
             ),
+            HOSTED_MESSAGE_KIND_RESUME_AND_BIND => Self::ResumeAndBind(Box::new(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            )),
             _ => return Err(HostedControlError::InvalidFraming),
         };
         match &message {
             Self::Settings(settings) | Self::RestoreSettings(settings) => settings.validate()?,
             Self::Tokens(tokens) => tokens.validate()?,
             Self::OciPull(pull) => pull.validate()?,
+            Self::ResumeAndBind(req) => req.validate()?,
         }
         Ok(message)
     }
@@ -1484,6 +1639,85 @@ pub fn decode_reply_with_ack(
         .map_err(|_| HostedControlError::InvalidContent)?;
     ack.validate()?;
     Ok((applied, ack))
+}
+
+/// Encodes a v3 hosted control reply (`CWHCR3`) carrying `applied` and a
+/// [`ResumeAndBindReply`] JSON payload, MACed over the exchange challenge.
+pub fn encode_resume_and_bind_reply(
+    key: &HostedControlKey,
+    challenge: &[u8; HOSTED_CHALLENGE_LEN],
+    applied: bool,
+    reply: &ResumeAndBindReply,
+) -> Result<Vec<u8>, HostedControlError> {
+    reply.validate()?;
+    let payload = serde_json::to_vec(reply).map_err(|_| HostedControlError::InvalidContent)?;
+    if payload.len() > HOSTED_MAX_REPLY_PAYLOAD {
+        return Err(HostedControlError::InvalidContent);
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| HostedControlError::InvalidContent)?;
+    let mut bytes = Vec::with_capacity(HOSTED_REPLY_ACK_HEADER_LEN + payload.len() + TAG_LEN);
+    bytes.extend_from_slice(REPLY_RESUME_MAGIC);
+    bytes.extend_from_slice(&u16::from(applied).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    let mut mac = key.mac(REPLY_RESUME_DOMAIN, challenge);
+    mac.update(&bytes);
+    bytes.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(bytes)
+}
+
+/// Inspects the first 16 bytes of a v3 (`CWHCR3`) reply header and returns its
+/// bounded payload length.
+pub fn reply_resume_payload_len(header: &[u8]) -> Result<usize, HostedControlError> {
+    if header.len() != HOSTED_REPLY_ACK_HEADER_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    if &header[..8] != REPLY_RESUME_MAGIC {
+        return Err(HostedControlError::InvalidMagic);
+    }
+    if header[10..12] != [0, 0] {
+        return Err(HostedControlError::InvalidFraming);
+    }
+    let length = usize::try_from(u32::from_le_bytes(
+        header[12..16].try_into().expect("fixed length"),
+    ))
+    .map_err(|_| HostedControlError::InvalidFraming)?;
+    if length > HOSTED_MAX_REPLY_PAYLOAD {
+        return Err(HostedControlError::InvalidLength);
+    }
+    Ok(length)
+}
+
+/// Decodes a v3 (`CWHCR3`) reply frame, verifying its HMAC before parsing
+/// [`ResumeAndBindReply`].
+pub fn decode_resume_and_bind_reply(
+    bytes: &[u8],
+    key: &HostedControlKey,
+    challenge: &[u8; HOSTED_CHALLENGE_LEN],
+) -> Result<(bool, ResumeAndBindReply), HostedControlError> {
+    if bytes.len() < HOSTED_REPLY_ACK_HEADER_LEN + TAG_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    let length = reply_resume_payload_len(&bytes[..HOSTED_REPLY_ACK_HEADER_LEN])?;
+    if bytes.len() != HOSTED_REPLY_ACK_HEADER_LEN + length + TAG_LEN {
+        return Err(HostedControlError::InvalidLength);
+    }
+    let (authenticated, tag) = bytes.split_at(bytes.len() - TAG_LEN);
+    let mut mac = key.mac(REPLY_RESUME_DOMAIN, challenge);
+    mac.update(authenticated);
+    mac.verify_slice(tag)
+        .map_err(|_| HostedControlError::InvalidTag)?;
+    let applied = match u16::from_le_bytes(bytes[8..10].try_into().expect("fixed status")) {
+        0 => false,
+        1 => true,
+        _ => return Err(HostedControlError::InvalidFraming),
+    };
+    let reply: ResumeAndBindReply =
+        serde_json::from_slice(&authenticated[HOSTED_REPLY_ACK_HEADER_LEN..])
+            .map_err(|_| HostedControlError::InvalidContent)?;
+    reply.validate()?;
+    Ok((applied, reply))
 }
 
 #[cfg(test)]
@@ -2109,6 +2343,85 @@ mod tests {
         );
         assert_eq!(
             decode_reply_with_ack(&v2, &key(1), &[14_u8; HOSTED_CHALLENGE_LEN]),
+            Err(HostedControlError::InvalidTag)
+        );
+    }
+
+    #[test]
+    fn resume_and_bind_request_and_v3_reply_round_trip_and_reject_invalid_inputs() {
+        let challenge = [15_u8; HOSTED_CHALLENGE_LEN];
+        let entropy = [0x42_u8; crate::CHECKPOINT_HOST_ENTROPY_LEN];
+        let req = HostedResumeAndBind {
+            abi: crate::GUEST_CHECKPOINT_ABI,
+            operation_id: Uuid::from_u128(11),
+            vm_id: Uuid::from_u128(7),
+            generation: 2,
+            host_entropy_hex: HostedResumeAndBind::encode_host_entropy(&entropy),
+            host_time_ns: 1_700_000_000_000_000_000,
+            settings: Some(settings()),
+            tokens: tokens(),
+        };
+        let frame = HostedMessage::ResumeAndBind(Box::new(req.clone()))
+            .encode(&key(2), &challenge)
+            .unwrap();
+        assert_eq!(
+            HostedMessage::peek_kind(&frame[..HOSTED_REQUEST_HEADER_LEN]).unwrap(),
+            HOSTED_MESSAGE_KIND_RESUME_AND_BIND
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(2), &challenge).unwrap(),
+            HostedMessage::ResumeAndBind(Box::new(req.clone()))
+        );
+        assert_eq!(req.decode_host_entropy().unwrap(), entropy);
+
+        // Zero entropy is refused.
+        let mut zero_entropy = req.clone();
+        zero_entropy.host_entropy_hex =
+            HostedResumeAndBind::encode_host_entropy(&[0_u8; crate::CHECKPOINT_HOST_ENTROPY_LEN]);
+        assert_eq!(
+            HostedMessage::ResumeAndBind(Box::new(zero_entropy)).encode(&key(2), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // Zero host time is refused.
+        let mut zero_time = req.clone();
+        zero_time.host_time_ns = 0;
+        assert_eq!(
+            HostedMessage::ResumeAndBind(Box::new(zero_time)).encode(&key(2), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // V3 reply round-trips and fails closed on tampering or wrong key.
+        let reply = ResumeAndBindReply {
+            reseeded: true,
+            vmgenid_driver: true,
+            removed_logins: false,
+            clock_skew_ms: -42,
+            tokens_ack: TokensAck {
+                inline_bound: true,
+                host_public_key_openssh: Some(
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest".to_owned(),
+                ),
+                egress_self_check_passed: true,
+                daemon_bound: true,
+                defaults_generation: Some(2),
+                daemon_ready: true,
+                async_access_supported: true,
+            },
+        };
+        let encoded = encode_resume_and_bind_reply(&key(2), &challenge, true, &reply).unwrap();
+        assert_eq!(
+            decode_resume_and_bind_reply(&encoded, &key(2), &challenge).unwrap(),
+            (true, reply)
+        );
+        let mut tampered = encoded.clone();
+        tampered[HOSTED_REPLY_ACK_HEADER_LEN] ^= 1;
+        assert_eq!(
+            decode_resume_and_bind_reply(&tampered, &key(2), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+        assert_eq!(
+            decode_resume_and_bind_reply(&encoded, &key(1), &challenge),
             Err(HostedControlError::InvalidTag)
         );
     }

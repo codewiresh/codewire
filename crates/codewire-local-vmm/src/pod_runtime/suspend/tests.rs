@@ -93,6 +93,8 @@ impl PausableVm for FakeVm {
             }),
             bound_secrets: Default::default(),
             state_identity: None,
+            state_bytes: None,
+            sealed_verified: false,
         })
     }
 

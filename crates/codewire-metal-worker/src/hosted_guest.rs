@@ -33,6 +33,7 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
     prune_stale_golden_snapshots, pull_metal_oci_image, seed_empty_state_disk_from_template,
     stage_custom_oci_image_disk, stage_golden_snapshot_into_engine_root,
+    verify_sealed_golden_snapshot_bundle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -933,6 +934,14 @@ fn seal_golden_snapshot_dir_for_publish(
             "golden snapshot staging dir missing required manifest.json, vmm, or disks".into(),
         ));
     }
+    // Verify `config.json` and `state.json` SHA-256 + `memory-ranges` length
+    // once at seal time after ownership/mode sealing so every subsequent
+    // golden fork can skip re-hashing `state.json` (#8841).
+    verify_sealed_golden_snapshot_bundle(tmp_out).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "golden snapshot integrity verification failed at seal time: {err}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -3259,7 +3268,11 @@ fn required_env(key: &str) -> anyhow::Result<String> {
 }
 
 async fn stop_supervisor_child(child: SupervisorChild) {
-    stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+    // Reap discarded warm-pool standbys and failed-boot supervisors strictly
+    // asynchronously off create/burst and warm-pool refill paths (#8841).
+    crate::vmm_teardown::spawn_background_teardown(async move {
+        stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+    });
 }
 
 /// Removes a freshly created `<state_root>/r/<slot>` directory when a
@@ -4121,16 +4134,23 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
         self.runtime_logs.remove(vm_id);
         if let Some((engine_root, _owner_uid)) = tracked_root {
-            let _ = fs::remove_dir_all(&engine_root);
+            // Offload recursive directory cleanup off Tokio worker threads (#8841).
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&engine_root);
+            })
+            .await;
         }
-        if let Some(pool) = &self.dm_thin
-            && let Err(err) = pool.remove_vm_volume(vm_id)
-        {
-            tracing::warn!(
-                vm_id = %vm_id,
-                error = %err,
-                "failed to remove dm-thin LV during destroy"
-            );
+        if let Some(pool) = self.dm_thin.clone() {
+            let vm_id_owned = vm_id.to_owned();
+            let remove_res =
+                tokio::task::spawn_blocking(move || pool.remove_vm_volume(&vm_id_owned)).await;
+            if let Ok(Err(err)) = remove_res {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %err,
+                    "failed to remove dm-thin LV during destroy"
+                );
+            }
         }
         Ok(())
     }
@@ -5170,12 +5190,45 @@ mod tests {
         fs::write(extra_dir.join("poison"), b"x").unwrap();
         assert!(seal_golden_snapshot_dir_for_publish(&extra_dir, None).is_err());
 
-        // 4. Valid bundle seals dirs to 0500 and files to 0400.
+        // 4. Valid bundle verifies SHA-256 at seal time and seals dirs to 0500 and files to 0400.
         let ok_dir = dir.path().join("golden-ok");
         fs::create_dir_all(ok_dir.join("vmm")).unwrap();
         fs::create_dir_all(ok_dir.join("disks")).unwrap();
-        fs::write(ok_dir.join(GOLDEN_MANIFEST_FILE), b"{}").unwrap();
-        fs::write(ok_dir.join("vmm/config.json"), b"{}").unwrap();
+        let config_bytes = b"{}";
+        let state_bytes = b"{\"vcpus\":1}";
+        let memory_bytes = vec![0x5a_u8; 4096];
+        let manifest = codewire_local_vmm::pod_runtime::metal_guest::GoldenSnapshotManifest {
+            schema_version:
+                codewire_local_vmm::pod_runtime::metal_guest::GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: "a".repeat(64),
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: uuid::Uuid::new_v4(),
+            source_generation: 1,
+            config_sha256: format!("{:x}", sha2::Sha256::digest(config_bytes)),
+            state_sha256: format!("{:x}", sha2::Sha256::digest(state_bytes)),
+            memory_bytes: u64::try_from(memory_bytes.len()).unwrap(),
+            setup_disk_bytes: None,
+            vmm_sha256: "e".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            image_disk: None,
+            prebooted_claim_uid: None,
+            dm_thin_backed: false,
+            state_bytes: Some(u64::try_from(state_bytes.len()).unwrap()),
+        };
+        fs::write(
+            ok_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(ok_dir.join("vmm/config.json"), config_bytes).unwrap();
+        fs::write(ok_dir.join("vmm/state.json"), state_bytes).unwrap();
+        fs::write(ok_dir.join("vmm/memory-ranges"), &memory_bytes).unwrap();
         fs::write(ok_dir.join("disks/state.raw"), b"disk").unwrap();
         seal_golden_snapshot_dir_for_publish(&ok_dir, None).unwrap();
         assert_eq!(
@@ -5190,6 +5243,25 @@ mod tests {
                 & 0o777,
             0o400
         );
+
+        // 5. Rejects tampered `state.json` at seal time.
+        let bad_dir = dir.path().join("golden-bad-state");
+        fs::create_dir_all(bad_dir.join("vmm")).unwrap();
+        fs::create_dir_all(bad_dir.join("disks")).unwrap();
+        fs::write(
+            bad_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(bad_dir.join("vmm/config.json"), config_bytes).unwrap();
+        fs::write(bad_dir.join("vmm/state.json"), b"{\"vcpus\":9}").unwrap();
+        fs::write(bad_dir.join("vmm/memory-ranges"), &memory_bytes).unwrap();
+        fs::write(bad_dir.join("disks/state.raw"), b"disk").unwrap();
+        assert!(seal_golden_snapshot_dir_for_publish(&bad_dir, None).is_err());
+        let _ = fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(bad_dir.join("vmm"), fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(bad_dir.join("disks"), fs::Permissions::from_mode(0o700));
+
         let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(ok_dir.join("vmm"), fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(ok_dir.join("disks"), fs::Permissions::from_mode(0o700));

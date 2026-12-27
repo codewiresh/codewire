@@ -674,6 +674,8 @@ mod tests {
                 }),
                 bound_secrets: Default::default(),
                 state_identity: None,
+                state_bytes: None,
+                sealed_verified: false,
             }),
         };
         crate::runner::validate_request(&request).unwrap();
@@ -715,6 +717,11 @@ pub struct RestoreBoot {
     /// On a Mac, the identity the supervisor pinned for the saved state it
     /// cloned into `checkpoints/in`: a match skips the digest (#6124).
     pub(crate) state_identity: Option<crate::checkpoint_pin::StateIdentity>,
+    /// Exact byte length of `state.json` captured at seal time (#8841).
+    pub state_bytes: Option<u64>,
+    /// True only when the trusted host already verified `state.json` SHA-256
+    /// inside a root-owned sealed snapshot directory before staging (#8841).
+    pub sealed_verified: bool,
 }
 
 /// The image disk a checkpointed boot sat on: which disk and which build.
@@ -869,13 +876,31 @@ impl CloudHypervisorRunner {
             "config.json",
             crate::cloud_hypervisor_restore::MAXIMUM_CONFIG_BYTES,
         )?;
-        let state = read("state.json", 64 * 1024 * 1024)?;
-        if format!("{:x}", Sha256::digest(&captured)) != restore.config_sha256
-            || format!("{:x}", Sha256::digest(&state)) != restore.state_sha256
-        {
+        if format!("{:x}", Sha256::digest(&captured)) != restore.config_sha256 {
             return Err(RunnerError::Checkpoint(
                 "the placed VM checkpoint is not the recorded one",
             ));
+        }
+        if restore.sealed_verified
+            && let Some(expected_state_bytes) = restore.state_bytes
+        {
+            // Seal-time verification already checked `state.json` SHA-256 in the
+            // root-owned golden directory; confirm regular-file mode and exact
+            // byte length without re-reading and re-hashing megabytes on every fork.
+            input.open_regular(
+                Path::new("state.json"),
+                false,
+                Some(expected_state_bytes),
+                false,
+                Some(0o400),
+            )?;
+        } else {
+            let state = read("state.json", 64 * 1024 * 1024)?;
+            if format!("{:x}", Sha256::digest(&state)) != restore.state_sha256 {
+                return Err(RunnerError::Checkpoint(
+                    "the placed VM checkpoint is not the recorded one",
+                ));
+            }
         }
         input.open_regular(
             Path::new("memory-ranges"),

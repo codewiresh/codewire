@@ -56,6 +56,6 @@ pub mod uffd_snapshot;
 pub mod uffd_zstd;
 pub mod uid_pool;
 pub mod vmm;
-pub(crate) mod vmm_teardown;
+pub mod vmm_teardown;
 pub mod volumes;
 pub mod warm_pool_metrics;

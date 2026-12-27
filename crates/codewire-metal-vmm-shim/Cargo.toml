@@ -1,0 +1,27 @@
+[package]
+name = "codewire-metal-vmm-shim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "AGPL-3.0-only"
+description = "Lean (<1MB) zero-Tokio per-VM netns launcher shim for cw-metal-worker"
+
+[[bin]]
+name = "cw-metal-vmm-shim"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+codewire-workspace-hack.workspace = true
+
+[lints]
+workspace = true

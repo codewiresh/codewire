@@ -235,21 +235,19 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("build Tokio runtime")?
-        .block_on(async_main())
-}
-
-async fn async_main() -> anyhow::Result<()> {
+    // Run the per-VM hosted supervisor on a single-threaded Tokio runtime so
+    // each VM never spawns `num_cpus` worker threads (e.g. 64-128 on EPYC).
     #[cfg(feature = "hosted-guest")]
     if std::env::args().nth(1).as_deref()
         == Some(codewire_metal_worker::hosted_guest::HOSTED_SUPERVISOR_ARG)
     {
         use std::io::Write as _;
 
-        let result = codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin().await;
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build single-threaded supervisor Tokio runtime")?
+            .block_on(codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin());
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         // Exit explicitly after vm.stop() / hibernate completes so Tokio's
@@ -265,6 +263,14 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build Tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

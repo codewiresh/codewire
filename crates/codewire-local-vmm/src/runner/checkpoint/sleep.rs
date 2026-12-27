@@ -200,16 +200,19 @@ pub(in crate::runner) fn build_hibernate_restore(
     docker: bool,
     vmm_sha256: String,
 ) -> Result<RestoreBoot, RunnerError> {
-    let digest = |name: &str| -> Result<String, RunnerError> {
+    let digest_and_len = |name: &str| -> Result<(String, u64), RunnerError> {
         let path = input.join(name);
         let bytes = std::fs::read(&path).map_err(|source| PathError::Io { path, source })?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        Ok((format!("{:x}", Sha256::digest(bytes)), len))
     };
+    let (config_sha256, _) = digest_and_len("config.json")?;
+    let (state_sha256, state_bytes) = digest_and_len("state.json")?;
     Ok(RestoreBoot {
         checkpoint_id: operation_id,
         source_environment_id: request.vm_id,
-        config_sha256: digest("config.json")?,
-        state_sha256: digest("state.json")?,
+        config_sha256,
+        state_sha256,
         memory_bytes,
         setup_disk_bytes,
         vmm_sha256,
@@ -225,6 +228,8 @@ pub(in crate::runner) fn build_hibernate_restore(
         image_disk: request.image_disk.as_ref().map(CheckpointImageDisk::from),
         bound_secrets: request.bound_secrets.clone(),
         state_identity: None,
+        state_bytes: Some(state_bytes),
+        sealed_verified: false,
     })
 }
 

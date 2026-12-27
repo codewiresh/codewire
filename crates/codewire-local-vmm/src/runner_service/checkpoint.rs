@@ -246,6 +246,8 @@ pub(super) fn parse_checkpoint_boot(
                 sha256: identity.sha256.clone(),
             }
         }),
+        state_bytes: None,
+        sealed_verified: false,
     }))
 }
 

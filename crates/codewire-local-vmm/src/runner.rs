@@ -916,51 +916,118 @@ impl CloudHypervisorRunner {
                         #[cfg(target_os = "linux")]
                         {
                             if let Some((restore_settings, restore_tokens)) = hosted_restore {
-                                let frozen = checkpoint::resume_restored_frozen(
-                                    &prepared.paths.vsock_socket,
-                                    &prepared.token,
-                                    prepared.request.vm_id,
-                                    prepared.request.generation,
-                                    abi,
+                                let atomic_started = std::time::Instant::now();
+                                let mut host_entropy =
+                                    [0_u8; codewire_vmm_guest_probe::CHECKPOINT_HOST_ENTROPY_LEN];
+                                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut host_entropy);
+                                let host_time_ns = u64::try_from(
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_err(|_| {
+                                            RunnerError::Checkpoint(
+                                                "host clock precedes the Unix epoch",
+                                            )
+                                        })?
+                                        .as_nanos(),
                                 )
-                                .await?;
-                                hosted::send_restore_settings_target(
+                                .map_err(|_| {
+                                    RunnerError::Checkpoint("host clock exceeds u64 nanoseconds")
+                                })?;
+                                let atomic_req = codewire_vmm_guest_probe::hosted_control::HostedResumeAndBind {
+                                    abi,
+                                    operation_id: Uuid::new_v4(),
+                                    vm_id: prepared.request.vm_id,
+                                    generation: prepared.request.generation,
+                                    host_entropy_hex: codewire_vmm_guest_probe::hosted_control::HostedResumeAndBind::encode_host_entropy(&host_entropy),
+                                    host_time_ns,
+                                    settings: Some(restore_settings.clone()),
+                                    tokens: restore_tokens.clone(),
+                                };
+                                match hosted::send_resume_and_bind_target(
                                     &hybrid,
                                     &prepared.token,
                                     prepared.request.vm_id,
                                     prepared.request.generation,
-                                    restore_settings,
+                                    atomic_req,
                                 )
                                 .await
-                                .map_err(|_| {
-                                    RunnerError::Checkpoint(
-                                        "could not deliver restored Pod settings before thaw",
-                                    )
-                                })?;
-                                hosted::send_hosted_target(
-                                    &hybrid,
-                                    &prepared.token,
-                                    prepared.request.vm_id,
-                                    prepared.request.generation,
-                                    &codewire_vmm_guest_probe::hosted_control::HostedMessage::Tokens(
-                                        restore_tokens,
-                                    ),
-                                )
-                                .await
-                                .map_err(|_| {
-                                    RunnerError::Checkpoint(
-                                        "could not deliver restored Pod tokens before thaw",
-                                    )
-                                })?;
-                                checkpoint::thaw_restored(
-                                    frozen,
-                                    &prepared.paths.vsock_socket,
-                                    &prepared.token,
-                                    prepared.request.vm_id,
-                                    prepared.request.generation,
-                                    abi,
-                                )
-                                .await?
+                                {
+                                    Ok(reply) if reply.reseeded => checkpoint::RestoreReport {
+                                        reseeded: reply.reseeded,
+                                        vmgenid_driver: reply.vmgenid_driver,
+                                        removed_logins: reply.removed_logins,
+                                        clock_skew_ms: reply.clock_skew_ms,
+                                        admit: Duration::ZERO,
+                                        shares: Duration::ZERO,
+                                        vmm: Duration::ZERO,
+                                        resume: atomic_started.elapsed(),
+                                        thaw: Duration::ZERO,
+                                    },
+                                    Ok(_) => {
+                                        return Err(RunnerError::Checkpoint(
+                                            "the restored guest refused to move to this boot's identity",
+                                        ));
+                                    }
+                                    Err(
+                                        hosted::HostedSendError::Io(_)
+                                        | hosted::HostedSendError::Protocol(_),
+                                    ) => {
+                                        // Older guest initramfs without atomic `ResumeAndBind`
+                                        // closes the connection on unknown message kind / old-key
+                                        // MAC mismatch without mutating guest state; fall back to
+                                        // the legacy 4-RPC handover sequence.
+                                        let frozen = checkpoint::resume_restored_frozen(
+                                            &prepared.paths.vsock_socket,
+                                            &prepared.token,
+                                            prepared.request.vm_id,
+                                            prepared.request.generation,
+                                            abi,
+                                        )
+                                        .await?;
+                                        hosted::send_restore_settings_target(
+                                            &hybrid,
+                                            &prepared.token,
+                                            prepared.request.vm_id,
+                                            prepared.request.generation,
+                                            restore_settings,
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RunnerError::Checkpoint(
+                                                "could not deliver restored Pod settings before thaw",
+                                            )
+                                        })?;
+                                        hosted::send_hosted_target(
+                                            &hybrid,
+                                            &prepared.token,
+                                            prepared.request.vm_id,
+                                            prepared.request.generation,
+                                            &codewire_vmm_guest_probe::hosted_control::HostedMessage::Tokens(
+                                                restore_tokens,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RunnerError::Checkpoint(
+                                                "could not deliver restored Pod tokens before thaw",
+                                            )
+                                        })?;
+                                        checkpoint::thaw_restored(
+                                            frozen,
+                                            &prepared.paths.vsock_socket,
+                                            &prepared.token,
+                                            prepared.request.vm_id,
+                                            prepared.request.generation,
+                                            abi,
+                                        )
+                                        .await?
+                                    }
+                                    Err(_) => {
+                                        return Err(RunnerError::Checkpoint(
+                                            "could not complete atomic resume-and-bind handover",
+                                        ));
+                                    }
+                                }
                             } else {
                                 checkpoint::resume_restored(
                                     &prepared.paths.vsock_socket,

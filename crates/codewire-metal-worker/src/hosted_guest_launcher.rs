@@ -28,6 +28,34 @@ use crate::error::WorkerError;
 /// netns launcher process spawned by `cw-metal-worker`.
 pub const VMM_NETNS_LAUNCHER_ARG: &str = "__metal-vmm-launcher";
 
+/// Optional environment variable overriding the standalone lean (<1 MB)
+/// zero-Tokio per-VM netns shim binary (`cw-metal-vmm-shim`).
+pub const VMM_SHIM_BINARY_ENV: &str = "CW_METAL_VMM_SHIM_BINARY";
+
+/// Default sibling binary name for the standalone lean (<1 MB) zero-Tokio
+/// per-VM netns launcher shim.
+pub const VMM_SHIM_BINARY_NAME: &str = "cw-metal-vmm-shim";
+
+/// Resolve the standalone `cw-metal-vmm-shim` binary if configured via
+/// [`VMM_SHIM_BINARY_ENV`] or installed alongside `current_exe`, falling back
+/// to `current_exe` when the standalone binary is absent (e.g. unit test
+/// binaries).
+pub(crate) fn resolve_vmm_shim_binary(current_exe: &Path) -> (std::path::PathBuf, bool) {
+    if let Ok(raw) = std::env::var(VMM_SHIM_BINARY_ENV) {
+        let candidate = std::path::PathBuf::from(raw.trim());
+        if !candidate.as_os_str().is_empty() && candidate.is_file() {
+            return (candidate, true);
+        }
+    }
+    if let Some(dir) = current_exe.parent() {
+        let sibling = dir.join(VMM_SHIM_BINARY_NAME);
+        if sibling.is_file() {
+            return (sibling, true);
+        }
+    }
+    (current_exe.to_path_buf(), false)
+}
+
 /// Maximum wait for the launcher to exit after its paired supervisor exits
 /// (closing the launcher's control channel triggers immediate exit).
 const LAUNCHER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -116,9 +144,12 @@ pub(crate) fn spawn_unprivileged_supervisor(
     let expected_parent_pid = unsafe { libc::getpid() };
     let unprivileged_netns = codewire_local_vmm::PreparedVmmNetnsIsolation::prepare();
 
-    let mut launcher_cmd = Command::new(&exe);
+    let (launcher_exe, is_standalone_shim) = resolve_vmm_shim_binary(&exe);
+    let mut launcher_cmd = Command::new(&launcher_exe);
+    if !is_standalone_shim {
+        launcher_cmd.arg(VMM_NETNS_LAUNCHER_ARG);
+    }
     launcher_cmd
-        .arg(VMM_NETNS_LAUNCHER_ARG)
         .arg(launcher_raw_fd.to_string())
         .env_clear()
         .stdin(Stdio::null())
