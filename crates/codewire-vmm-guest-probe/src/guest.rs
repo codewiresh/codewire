@@ -563,7 +563,7 @@ pub fn run_init() -> Result<()> {
         }
     };
     let allow_root = allow_workspace_root(docker_active, systemd_init::active());
-    prepare_workspace_generation(&plan, allow_root, cw_runtime_catalog.is_some())?;
+    prepare_workspace_generation(&plan, allow_root)?;
     if hosted.is_some() {
         hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     }
@@ -612,6 +612,9 @@ pub fn run_init() -> Result<()> {
     } else {
         hosted::api_relay::start_local(plan.identity.uid, plan.identity.gid)?;
     }
+    // Publish the OCI bundle config after `hosted.prepare` so mounted
+    // persistent volumes (`CWVOL0..CWVOL3`) are included in container mounts.
+    publish_workspace_oci_config(&plan, allow_root, cw_runtime_catalog.is_some())?;
     systemd_init::prepare_for_boot(hosted.is_some(), allow_root, hosted::confidential())?;
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
     let mut workspace = spawn_workspace_container(
@@ -1004,7 +1007,7 @@ fn finish_confidential_hosted_boot(
         DockerActivation::Active
     );
     let allow_root = allow_workspace_root(docker_active, systemd_init::active());
-    prepare_workspace_generation(&plan, allow_root, true)?;
+    prepare_workspace_generation(&plan, allow_root)?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
     egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
     record_boot_stage("root-generation-ready")?;
@@ -1028,6 +1031,7 @@ fn finish_confidential_hosted_boot(
         None
     };
     hosted.prepare(&plan, allow_root)?;
+    publish_workspace_oci_config(&plan, allow_root, true)?;
     systemd_init::prepare_for_boot(true, allow_root, true)?;
     zram::configure_default();
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
@@ -4642,7 +4646,6 @@ fn allow_workspace_root(docker_active: bool, systemd_active: bool) -> bool {
 fn prepare_workspace_generation(
     plan: &WorkspacePlan,
     workload_may_become_root: bool,
-    has_cw_runtime: bool,
 ) -> Result<()> {
     for (path, mode) in [
         (ROOT_UPPER_PATH, 0o700),
@@ -4670,8 +4673,6 @@ fn prepare_workspace_generation(
         "completed OCI lower directory is invalid"
     );
 
-    let config = workspace_oci_config_with_cw(plan, has_cw_runtime, workload_may_become_root)?;
-    runc_config::publish(Path::new(RUNC_CONFIG_PATH), &config)?;
     inherit_root_directory_metadata(Path::new(root_lower_path()), Path::new(ROOT_UPPER_PATH))?;
 
     mount_fs(
@@ -4686,6 +4687,15 @@ fn prepare_workspace_generation(
     )
     .context("mount workspace root overlay")?;
     Ok(())
+}
+
+fn publish_workspace_oci_config(
+    plan: &WorkspacePlan,
+    workload_may_become_root: bool,
+    has_cw_runtime: bool,
+) -> Result<()> {
+    let config = workspace_oci_config_with_cw(plan, has_cw_runtime, workload_may_become_root)?;
+    runc_config::publish(Path::new(RUNC_CONFIG_PATH), &config)
 }
 
 /// The image's own `sudo` is on its root, so with Docker on the root allows

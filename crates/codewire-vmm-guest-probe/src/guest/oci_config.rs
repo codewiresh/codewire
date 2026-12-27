@@ -1260,4 +1260,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hosted_oci_config_includes_mounted_persistent_volumes_after_hosted_prepare() {
+        let mut plan = super::super::tests::test_workspace_plan();
+        plan.workload_args = vec![
+            crate::cw_runtime_live::LIVE_RUNTIME_LAUNCHER.to_owned(),
+            "__hosted-daemon".to_owned(),
+        ];
+        let mounted = vec![super::super::volumes::MountedVolume {
+            source_path: "/run/codewire/volumes/CWVOL0".into(),
+            mount_path: "/mnt/bench-volume".into(),
+            read_only: false,
+        }];
+        let rendered = super::super::volumes::render_container_mounts(&mounted);
+        for systemd in [false, true] {
+            let mut config: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_all_options(
+                    &plan, true, true, true, systemd, false, false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            config["mounts"]
+                .as_array_mut()
+                .unwrap()
+                .extend(rendered.clone());
+            let bench_mount = config["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["destination"] == "/mnt/bench-volume")
+                .expect("persistent volume mount must appear in OCI config");
+            assert_eq!(bench_mount["source"], "/run/codewire/volumes/CWVOL0");
+            assert_eq!(
+                bench_mount["options"],
+                serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+            );
+        }
+
+        // Regression guard: `publish_workspace_oci_config` must run after
+        // `hosted.prepare` in `guest.rs` so `MOUNTED_VOLUMES` is populated
+        // before `/generation/bundle/config.json` is written.
+        let guest_src = include_str!("../guest.rs");
+        let prepare_pos = guest_src
+            .find("hosted.prepare(&plan, allow_root)?;")
+            .expect("hosted.prepare call in run_init");
+        let publish_pos = guest_src
+            .find("publish_workspace_oci_config(&plan, allow_root, cw_runtime_catalog.is_some())?;")
+            .expect("publish_workspace_oci_config call in run_init");
+        assert!(
+            publish_pos > prepare_pos,
+            "publish_workspace_oci_config must run after hosted.prepare"
+        );
+    }
 }

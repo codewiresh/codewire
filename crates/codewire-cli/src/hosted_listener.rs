@@ -28,6 +28,9 @@ static ROOT_EXEC_DEFAULT_ROOT: std::sync::atomic::AtomicBool =
 /// passed them. Call from `main` before any thread starts: it changes the
 /// process environment.
 pub fn take_from_environment() -> anyhow::Result<()> {
+    // Clear ambient and inheritable capabilities on the main thread before
+    // Tokio spawns worker threads so every thread inherits confined caps.
+    codewire_daemon::confine_hosted_daemon_capabilities();
     take_root_exec_token_from_environment()?;
     take_ssh_listener_from_environment()?;
     take_platform_dial_from_environment()?;

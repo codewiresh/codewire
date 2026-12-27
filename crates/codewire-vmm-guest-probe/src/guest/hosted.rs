@@ -1014,9 +1014,40 @@ fn read_inline_bind_ack(
     Some(ack)
 }
 
+fn environment_with_volume_file_roots(
+    environment: &BTreeMap<String, String>,
+    volume_mounts: &[crate::volumes::HostedVolumeMount],
+) -> BTreeMap<String, String> {
+    let mut env = environment.clone();
+    if volume_mounts.is_empty() {
+        return env;
+    }
+    let mut roots: Vec<String> = match env.get(codewire_daemon::FILE_ROOTS_ENV) {
+        Some(raw) => raw
+            .split(':')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => codewire_daemon::DEFAULT_HOSTED_FILE_ROOTS
+            .iter()
+            .map(|root| (*root).to_owned())
+            .collect(),
+    };
+    for mount in volume_mounts {
+        if !roots.iter().any(|existing| existing == &mount.mount_path) {
+            roots.push(mount.mount_path.clone());
+        }
+    }
+    env.insert(codewire_daemon::FILE_ROOTS_ENV.to_owned(), roots.join(":"));
+    env
+}
+
 fn write_settings(layout: &HostedLayout, settings: &HostedSettings) -> Result<()> {
-    let environment = serde_json::to_vec(&settings.environment)
-        .context("encode the hosted daemon's environment")?;
+    let resolved_env =
+        environment_with_volume_file_roots(&settings.environment, &settings.volume_mounts);
+    let environment =
+        serde_json::to_vec(&resolved_env).context("encode the hosted daemon's environment")?;
     write_durable(&layout.environment, &environment, 0o400)?;
     write_roots(layout, settings)
 }
@@ -3139,5 +3170,37 @@ mod tests {
         assert!(missing_formatted.contains("hosted_daemon=unknown"));
         assert!(missing_formatted.contains("daemon_run_entries=none"));
         assert!(missing_formatted.contains("daemon_log_tail=none"));
+    }
+
+    #[test]
+    fn volume_mounts_append_to_daemon_file_roots_without_dropping_defaults() {
+        let base = BTreeMap::from([("CODEWIRE_POD_UID".to_owned(), "pod-1".to_owned())]);
+        let unchanged = environment_with_volume_file_roots(&base, &[]);
+        assert!(!unchanged.contains_key(codewire_daemon::FILE_ROOTS_ENV));
+
+        let mounts = vec![
+            crate::volumes::HostedVolumeMount {
+                serial: "CWVOL0".into(),
+                mount_path: "/mnt/bench-volume".into(),
+                read_only: false,
+            },
+            crate::volumes::HostedVolumeMount {
+                serial: "CWVOL1".into(),
+                mount_path: "/mnt/shared".into(),
+                read_only: true,
+            },
+        ];
+        let with_volumes = environment_with_volume_file_roots(&base, &mounts);
+        let roots: Vec<&str> = with_volumes[codewire_daemon::FILE_ROOTS_ENV]
+            .split(':')
+            .collect();
+        for default_root in codewire_daemon::DEFAULT_HOSTED_FILE_ROOTS {
+            assert!(
+                roots.contains(default_root),
+                "missing default root {default_root}"
+            );
+        }
+        assert!(roots.contains(&"/mnt/bench-volume"));
+        assert!(roots.contains(&"/mnt/shared"));
     }
 }

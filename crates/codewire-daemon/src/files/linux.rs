@@ -2362,4 +2362,55 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         renamer.join().expect("join renamer");
     }
+
+    #[test]
+    fn volume_file_root_allows_staged_write_and_rename_while_refusing_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, mut config, _workspace) = roots();
+        let vol_root = tempfile::tempdir().expect("volume tempdir");
+        let vol_path = fs::canonicalize(vol_root.path()).expect("canonical volume root");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"secret").expect("write outside");
+
+        config.file_roots = vec![vol_path.clone()];
+
+        let staging = vol_path.join(".codewire-upload-test");
+        let target = vol_path.join("marker.txt");
+        open_file(
+            &config,
+            staging.to_str().unwrap(),
+            Some(&v1::FileOpenOptions {
+                write: true,
+                create: true,
+                truncate: true,
+                exclusive: true,
+                ..Default::default()
+            }),
+            0o600,
+        )
+        .expect("open staging inside volume root");
+        write(&config, staging.to_str().unwrap(), 0, b"volume-ok")
+            .expect("write staging inside volume root");
+        rename(&config, staging.to_str().unwrap(), target.to_str().unwrap())
+            .expect("rename staging inside volume root");
+        assert_eq!(
+            read(&config, target.to_str().unwrap(), 0, 0).expect("read from volume root"),
+            b"volume-ok"
+        );
+
+        let escape_link = vol_path.join("escape");
+        symlink(&outside_file, &escape_link).expect("create escape symlink");
+        assert!(matches!(
+            read(&config, escape_link.to_str().unwrap(), 0, 0),
+            Err(FileError::TraversalDenied)
+        ));
+        let platform_link = vol_path.join("platform");
+        symlink("/codewire/run", &platform_link).expect("create platform symlink");
+        assert!(matches!(
+            read(&config, platform_link.join("token").to_str().unwrap(), 0, 0),
+            Err(FileError::PlatformDirectory | FileError::TraversalDenied)
+        ));
+    }
 }

@@ -97,16 +97,16 @@ pub use codewire_daemon_proto::{DaemonAuthToken, HOSTED_EXEC_AMBIGUOUS_EXIT_CODE
 pub use config::{
     BindResponseFields, BrokerPlatform, CODEX_LOGIN_CHECK_PERIOD, CODEX_LOGIN_CHECK_PERIOD_ENV,
     CODEX_LOGIN_CHECK_PERIOD_MIN, Config, ConfigError, CredentialBridgeConfig,
-    CredentialBridgeTransport, DEFAULT_HOME_ROOT, DEFAULT_LISTEN_ADDR, DEFAULT_WORKSPACE_ROOT,
-    DeclaredMount, DerpAddress, HOME_ROOT_ENV, HostConfig, HostedDaemonMode,
-    InvalidWorkspaceBinding, LaunchProjectionConfig, MeasuredAnchors, NativeLaunchProjectionConfig,
-    SHIM_ADDR_ENV, WORKSPACE_ROOT_ENV, WorkspaceBinding, WorkspaceBindingConfig,
-    codex_login_check_period,
+    CredentialBridgeTransport, DEFAULT_HOME_ROOT, DEFAULT_HOSTED_FILE_ROOTS, DEFAULT_LISTEN_ADDR,
+    DEFAULT_WORKSPACE_ROOT, DeclaredMount, DerpAddress, FILE_ROOTS_ENV, HOME_ROOT_ENV, HostConfig,
+    HostedDaemonMode, InvalidWorkspaceBinding, LaunchProjectionConfig, MeasuredAnchors,
+    NativeLaunchProjectionConfig, SHIM_ADDR_ENV, WORKSPACE_ROOT_ENV, WorkspaceBinding,
+    WorkspaceBindingConfig, codex_login_check_period,
 };
 pub use durable_session::NeverRestarts;
 #[cfg(unix)]
 pub use identity_bridge::LocalIdentityConfig;
-pub use server::serve_grpc_with_incoming;
+pub use server::{confine_hosted_daemon_capabilities, serve_grpc_with_incoming};
 #[cfg(target_os = "linux")]
 pub use server::{
     serve_bound_hosted_grpc_with_incoming, serve_hosted_grpc_with_incoming,

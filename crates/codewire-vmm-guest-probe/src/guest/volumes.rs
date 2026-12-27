@@ -28,10 +28,10 @@ const PROBE_BYTES: usize = 2048;
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MountedVolume {
-    source_path: String,
-    mount_path: String,
-    read_only: bool,
+pub(super) struct MountedVolume {
+    pub(super) source_path: String,
+    pub(super) mount_path: String,
+    pub(super) read_only: bool,
 }
 
 static MOUNTED_VOLUMES: OnceLock<Vec<MountedVolume>> = OnceLock::new();
@@ -226,7 +226,7 @@ pub(super) fn container_mounts() -> Vec<serde_json::Value> {
     render_container_mounts(mounted)
 }
 
-fn render_container_mounts(mounted: &[MountedVolume]) -> Vec<serde_json::Value> {
+pub(super) fn render_container_mounts(mounted: &[MountedVolume]) -> Vec<serde_json::Value> {
     mounted
         .iter()
         .map(|vol| {
