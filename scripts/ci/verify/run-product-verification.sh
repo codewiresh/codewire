@@ -134,7 +134,8 @@ run_rust_packages() {
   rust_package_args "$prefix"
   # The selector gives Rust and transport distinct package/feature graphs.
   # Preserve every generic invocation; only workspace formatting is shared.
-  if [[ "$RUST_COMPOSE_FORMAT" != true || "$RUST_COMPOSE_FORMAT_DONE" != true ]]; then
+  if [[ "${RUST_SKIP_FORMAT_CHECK:-}" != true ]] &&
+      [[ "$RUST_COMPOSE_FORMAT" != true || "$RUST_COMPOSE_FORMAT_DONE" != true ]]; then
     cargo fmt --all --check || return $?
     RUST_COMPOSE_FORMAT_DONE=true
   fi
@@ -199,7 +200,11 @@ run_rust_archive_tests() {
   rm -rf -- "$root"
   mkdir -p "$root/targets/archive/tmp"
   if [ -n "${BUILD_SOURCE_DIR:-}" ]; then
-    cp -a --reflink=auto "$BUILD_SOURCE_DIR/." "$root/src"
+    # Copy tracked files without duplicating .git's thousands of loose objects
+    # across filesystems; link .git as the main/mq branch below already does.
+    mkdir -p "$root/src"
+    tar --exclude='./.git' -cf - -C "$BUILD_SOURCE_DIR" . | tar -xf - -C "$root/src"
+    [ ! -e "$BUILD_SOURCE_DIR/.git" ] || ln -s "$BUILD_SOURCE_DIR/.git" "$root/src/.git"
   else
     # Match pull requests' source layout without copying .git objects or target/
     # across filesystems on main/mq runs; link .git so tests calling git

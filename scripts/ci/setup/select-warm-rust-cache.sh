@@ -164,7 +164,7 @@ remove_idle_seats() {
   local seats="$1" seat days="${WARM_CACHE_SEAT_MAX_IDLE_DAYS:-3}"
   [[ "$days" =~ ^[1-9][0-9]*$ ]] || days=3
   while IFS= read -r seat; do
-    [[ -d "$seat" && ! -L "$seat" ]] || continue
+    [[ -d "$seat" && ! -L "$seat" && -e "$seat.lock" ]] || continue
     if flock -n "$seat.lock" rm -rf -- "$seat"; then
       rm -f -- "$seat.lock" "$seat.holder"
       printf '[warm-rust-cache] removed the seat %s, unused for %s days\n' "${seat##*/}" "$days"

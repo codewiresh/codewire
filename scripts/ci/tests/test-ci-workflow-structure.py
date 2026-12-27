@@ -426,8 +426,23 @@ def policy_drift_errors(workflow):
         with_ = checkouts.get(ref) or {}
         if with_.get("path") != path or with_.get("persist-credentials") is not False:
             errors.append(f"{POLICY_DRIFT} checks out {ref} at {with_.get('path')!r}, not apart at {path!r}")
-        if path == "candidate" and with_.get("fetch-depth") != 0:
-            errors.append(f"{POLICY_DRIFT} checks out candidate with fetch-depth {with_.get('fetch-depth')!r}, not 0")
+        if path == "candidate":
+            depth = with_.get("fetch-depth")
+            if depth == 0:
+                pass
+            elif depth == 1:
+                has_merge_fetch = any(
+                    "+refs/heads/main:refs/remotes/origin/main" in str(step.get("run", ""))
+                    and "merge-base" in str(step.get("run", ""))
+                    and "core.hooksPath" in str(step.get("run", ""))
+                    for step in steps
+                )
+                if not has_merge_fetch:
+                    errors.append(
+                        f"{POLICY_DRIFT} checks out candidate with fetch-depth 1 without fetching main merge-base history"
+                    )
+            else:
+                errors.append(f"{POLICY_DRIFT} checks out candidate with fetch-depth {depth!r}, not 0 or 1")
     # The integration refuses a token from any base but main, so a stacked pull
     # request fails before anything is selected, naming its base (#4686).
     selection = next((str(step.get("run", "")) for step in steps if step.get("id") == "selection"), "")
@@ -849,8 +864,7 @@ WORKFLOW_MUTATIONS = {
     "the drift check drops merge-onto evaluation": ("policy-drift.yml", lambda t: t.replace(
         "            --merge-onto refs/remotes/origin/main \\\n", "", 1)),
     "the drift check shallow-clones candidate": ("policy-drift.yml", lambda t: t.replace(
-        "          path: candidate\n          fetch-depth: 0\n",
-        "          path: candidate\n          fetch-depth: 1\n", 1)),
+        "'+refs/heads/main:refs/remotes/origin/main'", "'HEAD'", 1)),
     "Dev selection holds OIDC on the untrusted runner": ("deploy-dev.yaml", lambda t: in_job(
         t, "deploy-selection", f"runs-on: {runners.TRUSTED_LIGHT}", f"runs-on: {runners.UNTRUSTED_LIGHT}")),
     "cancel-closed-pr-ci shares CI's workflow name": (CANCEL_CLOSED_PR, lambda t: t.replace(

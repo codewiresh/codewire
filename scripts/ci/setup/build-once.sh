@@ -886,37 +886,70 @@ emit_slim_default_archives() {
   [ -n "$selection" ] || return 0
   [ -f "$out/archive.tar.zst" ] || return 0
   local full_count=0
+  local -A scope_pkgs=()
   if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
     full_count=999
   else
     full_count=$(( ${#ARCHIVE_PACKAGE_ARGS[@]} / 2 ))
+    local arg
+    for arg in "${ARCHIVE_PACKAGE_ARGS[@]}"; do
+      [ "$arg" = -p ] || scope_pkgs["$arg"]=1
+    done
   fi
 
   local -a slice_specs=()
-  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ] \
-      && [[ "$selection" == *'|rust|'* || "$selection" == *'|transport|'* ]]; then
-    slice_specs+=(
-      "$out/archive_packages_1.tar.zst=@shard:1/4"
-      "$out/archive_packages_2.tar.zst=@shard:2/4"
-      "$out/archive_packages_3.tar.zst=@shard:3/4"
-      "$out/archive_packages_4.tar.zst=@shard:4/4"
-    )
+  local packages_need=false packages_sliced=false
+  local features_need=false features_sliced=false
+  local db_need=false db_sliced=false
+  local svc_need=false svc_sliced=false
+
+  if [[ "$selection" == *'|rust|'* || "$selection" == *'|transport|'* ]]; then
+    packages_need=true
+    if (( full_count >= 4 )); then
+      slice_specs+=(
+        "$out/archive_packages_1.tar.zst=@shard:1/4"
+        "$out/archive_packages_2.tar.zst=@shard:2/4"
+        "$out/archive_packages_3.tar.zst=@shard:3/4"
+        "$out/archive_packages_4.tar.zst=@shard:4/4"
+      )
+      packages_sliced=true
+    fi
   fi
   # Rust / transport feature graphs reads only codewire-cli-bin (host-interface
   # refusal) and codewire-daemon (stock gh ingress) from the default-feature
-  # workspace archive; give it its own slim slice so full-workspace runs never
-  # upload or download the 2.5 GiB archive.tar.zst (#7909).
-  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ] && [[ "$selection" == *'|rust|'* ]]; then
-    slice_specs+=("$out/archive_features_workspace.tar.zst=codewire-cli-bin,codewire-daemon")
+  # archive; give it its own slim slice so neither workspace nor PR-scoped runs
+  # upload or download the multi-GiB archive.tar.zst (#7909, #3013).
+  if [[ "$selection" == *'|rust|'* ]]; then
+    features_need=true
+    if (( full_count >= 4 )); then
+      local -a feat_pkgs=()
+      if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+        feat_pkgs=(codewire-cli-bin codewire-daemon)
+      else
+        [ -z "${scope_pkgs[codewire-cli-bin]:-}" ] || feat_pkgs+=(codewire-cli-bin)
+        [ -z "${scope_pkgs[codewire-daemon]:-}" ] || feat_pkgs+=(codewire-daemon)
+      fi
+      if (( ${#feat_pkgs[@]} > 0 )); then
+        local IFS=','
+        slice_specs+=("$out/archive_features_workspace.tar.zst=${feat_pkgs[*]}")
+      else
+        slice_specs+=("$out/archive_features_workspace.tar.zst=@none")
+      fi
+      features_sliced=true
+    fi
   fi
   local -a db_pkgs=(
     codewire-billing codewire-cache codewire-credential-service codewire-mesh
     codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials
     codewire-server-core
   )
-  if [[ "$selection" == *'|database|'* ]] && (( ${#db_pkgs[@]} < full_count )); then
-    local IFS=','
-    slice_specs+=("$out/archive_database.tar.zst=${db_pkgs[*]}")
+  if [[ "$selection" == *'|database|'* ]]; then
+    db_need=true
+    if (( ${#db_pkgs[@]} < full_count )); then
+      local IFS=','
+      slice_specs+=("$out/archive_database.tar.zst=${db_pkgs[*]}")
+      db_sliced=true
+    fi
   fi
 
   local -A svc_seen=()
@@ -951,25 +984,35 @@ emit_slim_default_archives() {
     add_svc_pkg codewire-orchestration
     add_svc_pkg codewire-server-core
   fi
-  if (( ${#svc_pkgs[@]} > 0 && ${#svc_pkgs[@]} < full_count )); then
-    mapfile -t svc_pkgs < <(printf '%s\n' "${svc_pkgs[@]}" | LC_ALL=C sort)
-    local IFS=','
-    slice_specs+=("$out/archive_services.tar.zst=${svc_pkgs[*]}")
+  if (( ${#svc_pkgs[@]} > 0 )); then
+    svc_need=true
+    if (( ${#svc_pkgs[@]} < full_count )); then
+      mapfile -t svc_pkgs < <(printf '%s\n' "${svc_pkgs[@]}" | LC_ALL=C sort)
+      local IFS=','
+      slice_specs+=("$out/archive_services.tar.zst=${svc_pkgs[*]}")
+      svc_sliced=true
+    fi
   fi
 
   [ "${#slice_specs[@]}" -gt 0 ] || return 0
+  local drop_full_archive=true
+  if { [ "$packages_need" = true ] && [ "$packages_sliced" != true ]; } ||
+     { [ "$features_need" = true ] && [ "$features_sliced" != true ]; } ||
+     { [ "$db_need" = true ] && [ "$db_sliced" != true ]; } ||
+     { [ "$svc_need" = true ] && [ "$svc_sliced" != true ]; }; then
+    drop_full_archive=false
+  fi
   local -a slice_flags=()
-  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+  if [ "$drop_full_archive" = true ]; then
     slice_flags+=(--input-sha256-out "$out/.archive-sha256")
   fi
   phase 'slim default archives' python3 -I "$ROOT/scripts/ci/setup/slice-nextest-archive.py" \
     ${slice_flags[@]+"${slice_flags[@]}"} "$out/archive.tar.zst" "${slice_specs[@]}"
-  # On a full-workspace run where every selected consumer of archive.tar.zst
-  # received its own slim slice, keep archive_sha256 as the publish receipt
-  # (COMPILE_ARCHIVE_SHA256, computed concurrently during slicing above) and
-  # drop the unused 2.5 GiB archive.tar.zst so we cut archive-store upload time
-  # and bandwidth in half (#7909).
-  if [ "$ARCHIVE_SCOPE_LABEL" = workspace ]; then
+  # Whenever every selected consumer of archive.tar.zst received its own slim
+  # slice, keep archive_sha256 as the publish receipt (COMPILE_ARCHIVE_SHA256,
+  # computed concurrently during slicing above) and drop the unused
+  # archive.tar.zst so we cut archive-store upload time and bandwidth (#7909).
+  if [ "$drop_full_archive" = true ]; then
     rm -f -- "$out/archive.tar.zst"
   fi
 }

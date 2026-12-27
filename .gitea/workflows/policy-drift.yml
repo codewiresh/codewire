@@ -73,11 +73,46 @@ jobs:
         with:
           ref: ${{ steps.selection.outputs.head_sha }}
           path: candidate
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
           submodules: false
           lfs: false
           clean: true
+
+      - name: Fetch candidate merge-base history without branch or tag sweep
+        shell: bash
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          server_root="${GITHUB_SERVER_URL%/}"
+          remote_url="$(git -c core.hooksPath=/dev/null -C "$PWD/candidate" remote get-url origin)"
+          [[ "$remote_url" == "${server_root}/"* ]] || { echo '::error::origin remote does not match GITHUB_SERVER_URL' >&2; exit 2; }
+          auth="$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w 0)"
+          started=$SECONDS
+          mode=shallow
+          fetch_merge_refs() {
+            local depth_flag="$1"
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_COUNT=3 \
+              GIT_CONFIG_KEY_0=core.hooksPath \
+              GIT_CONFIG_VALUE_0=/dev/null \
+              GIT_CONFIG_KEY_1=core.fsmonitor \
+              GIT_CONFIG_VALUE_1=false \
+              GIT_CONFIG_KEY_2="http.${server_root}/.extraHeader" \
+              GIT_CONFIG_VALUE_2="Authorization: Basic ${auth}" \
+              git -C "$PWD/candidate" -c protocol.version=2 fetch -q --no-tags "$depth_flag" origin \
+                "$HEAD_SHA" '+refs/heads/main:refs/remotes/origin/main'
+          }
+          fetch_merge_refs --depth=50
+          if ! git -c core.hooksPath=/dev/null -C "$PWD/candidate" merge-base "$HEAD_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+            mode=unshallow
+            fetch_merge_refs --unshallow
+            git -c core.hooksPath=/dev/null -C "$PWD/candidate" merge-base "$HEAD_SHA" refs/remotes/origin/main >/dev/null
+          fi
+          echo "policy-drift-fetch: mode=$mode elapsed=$((SECONDS - started))s"
 
       - name: Check the candidate against deploy's guards and the clusters' sandbox policy
         shell: bash

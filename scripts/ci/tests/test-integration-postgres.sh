@@ -876,9 +876,10 @@ for step in steps:
     for label in ('run=${GITHUB_RUN_ID}', 'attempt=${GITHUB_RUN_ATTEMPT}', 'job=${GITHUB_JOB}'):
         assert f'--label "codewire.ci.{label}"' in command.group(0), (label, command.group(0))
 # Each job makes its fixture images present right before its PostgreSQL
-# starts, under the same condition, with the guest's warm cache.
+# starts, under the same condition (load-fixture-images.sh uses the guest's
+# seat-free warm tool cache automatically when CODEWIRE_TOOL_CACHE is unset).
 loads = re.findall(r"      - name: Make the fixture images present\n        if: ([^\n]*)\n"
-                   r"        env:\n          CODEWIRE_TOOL_CACHE: [^\n]*/target/ci-rust-cargo-home/codewire-tools\n"
+                   r"(?:        env:\n          CODEWIRE_TOOL_CACHE: [^\n]*/target/ci-rust-cargo-home/codewire-tools\n)?"
                    r"        run: scripts/ci/setup/load-fixture-images.sh ([a-z ]+)\n\n"
                    r"      - name: Start integration Postgres\n        if: ([^\n]*)\n", workflow)
 assert len(loads) == len(steps), f"{len(steps)} Postgres steps but {len(loads)} fixture image steps before them"

@@ -10,6 +10,7 @@ Usage:
 Where SPEC is either:
     pkg1,pkg2,...    keep only binaries belonging to those package names
     @shard:I/N       keep deterministic shard I of N (1 <= I <= N) of all binaries
+    @none            keep metadata only (no test or non-test binaries)
 """
 
 from __future__ import annotations
@@ -56,7 +57,9 @@ def parse_specs(args: list[str]) -> list[tuple[Path, tuple[str, object]]]:
         out_str, spec_str = raw.split("=", 1)
         if not out_str or not spec_str:
             die(f"empty output or spec in slice spec: {raw}")
-        if spec_str.startswith("@shard:"):
+        if spec_str == "@none":
+            specs.append((Path(out_str), ("none", None)))
+        elif spec_str.startswith("@shard:"):
             parts = spec_str[len("@shard:") :].split("/")
             if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
                 die(f"invalid shard spec (expected @shard:I/N): {raw}")
@@ -93,7 +96,10 @@ def build_slice_plan(
         die("binaries-metadata.json missing rust-binaries")
 
     kind, value = spec
-    if kind == "pkgs":
+    if kind == "none":
+        kept_binaries = {}
+        non_test_pkg_ids: set[str] = set()
+    elif kind == "pkgs":
         keep_pkgs = value
         assert isinstance(keep_pkgs, set)
         keep_pkg_ids = {
@@ -124,8 +130,6 @@ def build_slice_plan(
             for pos, (bid, entry) in enumerate(ordered)
             if (pos % total) == (idx - 1)
         }
-        if not kept_binaries:
-            die(f"no test binaries matched shard {idx}/{total}")
         non_test_pkg_ids = {
             str(entry.get("package-id"))
             for entry in kept_binaries.values()

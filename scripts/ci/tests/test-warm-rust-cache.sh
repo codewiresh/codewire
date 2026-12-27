@@ -252,6 +252,15 @@ jobs = yaml.safe_load(open(sys.argv[1]))["jobs"]
 # Rust SDK package job keeps its registry dependencies there (infra#1534).
 expected = {"contracts", "standard", "rust-sdk-package", "rust-packages", "rust-features",
             "rust-transport", "database", "services-control", "services-runtime"}
+# Archive-backed jobs that compile nothing when their test archive is ready
+# acquire a warm compile seat only on an archive miss (#3013).
+archive_gated = {
+    "rust-packages": "test-archive",
+    "rust-features": "feature-archives",
+    "database": "database-archives",
+    "services-control": "services-archives",
+    "services-runtime": "services-archives",
+}
 wired = set()
 for name, job in jobs.items():
     steps = job.get("steps") or []
@@ -261,24 +270,36 @@ for name, job in jobs.items():
         continue
     wired.add(name)
     index = names.index("Select the warm Rust cache")
-    # On a pull request a costly job first asks whether a check of its run has
-    # already failed (fail-fast-watch.py --at-start); the checkout comes before.
-    before = index - 1
-    if steps[before].get("name") == "Stop if a check of this run has already failed":
-        before -= 1
-    checkout = steps[before]
-    assert str(checkout.get("uses", "")).startswith("noel/actions-checkout@"), name
-    # A job that compiles once on the build runner (infra#1632) uses the warm
-    # cache only where it still compiles: a main push.
-    gate = checkout["if"]
-    if "BUILD_ONCE" in (job.get("env") or {}):
-        gate = gate[:-len(" }}")] + " && env.BUILD_ONCE != 'true' }}"
-    assert steps[index]["if"] == gate, name
-    assert steps[index]["run"] == "scripts/ci/setup/select-warm-rust-cache.sh", name
-    # The report is the job's last step.
-    report = steps[-1]
-    assert report["name"] == "Report the warm Rust cache", name
-    assert report["if"] == gate.replace("${{ ", "${{ always() && ", 1), name
+    if name in archive_gated:
+        archive_id = archive_gated[name]
+        fetch_idx = next(i for i, s in enumerate(steps) if s.get("id") == archive_id)
+        assert index > fetch_idx, name
+        miss_guard = f"steps.{archive_id}.outputs.ready != 'true'"
+        assert miss_guard in steps[index]["if"], name
+        assert steps[index]["run"] == "scripts/ci/setup/select-warm-rust-cache.sh", name
+        report = steps[-1]
+        assert report["name"] == "Report the warm Rust cache", name
+        assert report["if"].startswith("${{ always() && "), name
+        assert miss_guard in report["if"], name
+    else:
+        # On a pull request a costly job first asks whether a check of its run has
+        # already failed (fail-fast-watch.py --at-start); the checkout comes before.
+        before = index - 1
+        if steps[before].get("name") == "Stop if a check of this run has already failed":
+            before -= 1
+        checkout = steps[before]
+        assert str(checkout.get("uses", "")).startswith("noel/actions-checkout@"), name
+        # A job that compiles once on the build runner (infra#1632) uses the warm
+        # cache only where it still compiles: a main push.
+        gate = checkout["if"]
+        if "BUILD_ONCE" in (job.get("env") or {}):
+            gate = gate[:-len(" }}")] + " && env.BUILD_ONCE != 'true' }}"
+        assert steps[index]["if"] == gate, name
+        assert steps[index]["run"] == "scripts/ci/setup/select-warm-rust-cache.sh", name
+        # The report is the job's last step.
+        report = steps[-1]
+        assert report["name"] == "Report the warm Rust cache", name
+        assert report["if"] == gate.replace("${{ ", "${{ always() && ", 1), name
 assert wired == expected, sorted(wired ^ expected)
 WIRING
 

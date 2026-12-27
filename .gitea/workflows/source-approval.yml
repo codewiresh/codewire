@@ -67,7 +67,7 @@ jobs:
         with:
           ref: ${{ steps.selection.outputs.head_sha }}
           path: .batch-history
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
           submodules: false
           lfs: false
@@ -79,9 +79,36 @@ jobs:
         shell: bash
         working-directory: .batch-history
         env:
+          GITEA_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
         run: |
           set -euo pipefail
+          server_root="${GITHUB_SERVER_URL%/}"
+          remote_url="$(git -c core.hooksPath=/dev/null remote get-url origin)"
+          [[ "$remote_url" == "${server_root}/"* ]] || { echo '::error::origin remote does not match GITHUB_SERVER_URL' >&2; exit 2; }
+          auth="$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w 0)"
+          unset GITEA_TOKEN
+          started=$SECONDS
+          mode=shallow
+          fetch_batch_refs() {
+            local depth_flag="$1"
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_COUNT=3 \
+              GIT_CONFIG_KEY_0=core.hooksPath \
+              GIT_CONFIG_VALUE_0=/dev/null \
+              GIT_CONFIG_KEY_1=core.fsmonitor \
+              GIT_CONFIG_VALUE_1=false \
+              GIT_CONFIG_KEY_2="http.${server_root}/.extraHeader" \
+              GIT_CONFIG_VALUE_2="Authorization: Basic ${auth}" \
+              git -c protocol.version=2 fetch -q --no-tags "$depth_flag" origin \
+                "$HEAD_SHA" '+refs/heads/main:refs/remotes/origin/main'
+          }
+          fetch_batch_refs --depth=50
+          if ! git -c core.hooksPath=/dev/null merge-base HEAD refs/remotes/origin/main >/dev/null 2>&1; then
+            mode=unshallow
+            fetch_batch_refs --unshallow
+          fi
+          unset auth
           export GIT_CONFIG_NOSYSTEM=1
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0=core.hooksPath
@@ -89,7 +116,7 @@ jobs:
           [[ "$(git rev-parse --verify HEAD^{commit})" == "$HEAD_SHA" ]]
           base="$(git merge-base HEAD refs/remotes/origin/main)"
           [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$HEAD_SHA" ]]
-          echo "merge-queue batch: scanned with the policy of main commit $base"
+          echo "merge-queue batch: scanned with the policy of main commit $base (fetch=$mode elapsed=$((SECONDS - started))s)"
           echo "base_sha=$base" >> "$FORGEJO_OUTPUT"
 
       - name: Check out protected policy base
@@ -120,11 +147,61 @@ jobs:
         with:
           ref: ${{ steps.selection.outputs.head_sha }}
           path: .content-scan
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
           submodules: false
           lfs: false
           clean: true
+
+      - name: Fetch candidate history for content scan without branch or tag sweep
+        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'
+        shell: bash
+        working-directory: .content-scan
+        env:
+          BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
+          GITEA_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          server_root="${GITHUB_SERVER_URL%/}"
+          remote_url="$(git -c core.hooksPath=/dev/null remote get-url origin)"
+          [[ "$remote_url" == "${server_root}/"* ]] || { echo '::error::origin remote does not match GITHUB_SERVER_URL' >&2; exit 2; }
+          auth="$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 -w 0)"
+          unset GITEA_TOKEN
+          started=$SECONDS
+          mode=shallow
+          fetch_scan_refs() {
+            local depth_flag="$1"
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_COUNT=3 \
+              GIT_CONFIG_KEY_0=core.hooksPath \
+              GIT_CONFIG_VALUE_0=/dev/null \
+              GIT_CONFIG_KEY_1=core.fsmonitor \
+              GIT_CONFIG_VALUE_1=false \
+              GIT_CONFIG_KEY_2="http.${server_root}/.extraHeader" \
+              GIT_CONFIG_VALUE_2="Authorization: Basic ${auth}" \
+              git -c protocol.version=2 fetch -q --no-tags "$depth_flag" origin \
+                "$HEAD_SHA" "$BASE_SHA"
+          }
+          fetch_scan_refs --depth=50
+          need_unshallow=false
+          if ! git -c core.hooksPath=/dev/null merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1; then
+            need_unshallow=true
+          fi
+          # A changed workspace image pin verifies SOURCE_SHA ancestry against
+          # BASE_SHA; unshallow BASE_SHA when the pin file changed.
+          base_pin="$GITHUB_WORKSPACE/.source-approval-base/crates/codewire-workspace-image/src/pin.rs"
+          cand_pin="$GITHUB_WORKSPACE/candidate/crates/codewire-workspace-image/src/pin.rs"
+          if [ -f "$base_pin" ] && [ -f "$cand_pin" ] && ! cmp -s "$base_pin" "$cand_pin"; then
+            need_unshallow=true
+          fi
+          if [ "$need_unshallow" = true ]; then
+            mode=unshallow
+            fetch_scan_refs --unshallow
+          fi
+          unset auth
+          echo "content-scan-fetch: mode=$mode elapsed=$((SECONDS - started))s"
 
       - name: Refuse private content before merge
         if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'

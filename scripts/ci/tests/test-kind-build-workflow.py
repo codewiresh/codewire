@@ -120,9 +120,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual((gate_checkout["with"]["ref"], gate_checkout["with"]["path"],
                           gate_checkout["with"]["persist-credentials"]),
                          ("${{ github.event.pull_request.base.sha }}", ".trusted-ci-admission", False))
-        first, choose, switch = selection["steps"][2:5]
+        first, fetch_history, choose, switch = selection["steps"][2:6]
         self.assertIn("actions-checkout@", first["uses"])
-        self.assertEqual(first["with"], {"fetch-depth": 0})
+        self.assertEqual(first["with"], {"fetch-depth": 1})
+        self.assertEqual(fetch_history["name"], "Fetch selection history without branch or tag sweep")
+        self.assertIn("--no-tags", fetch_history["run"])
         self.assertEqual(choose["id"], "source")
         self.assertEqual(choose["env"]["DISPATCH_SOURCE_SHA"], "${{ github.event.inputs.source_sha }}")
         self.assertTrue(choose["run"].rstrip().endswith(

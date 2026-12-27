@@ -51,11 +51,11 @@ grep -Fq 'base="$(git merge-base HEAD refs/remotes/origin/main)"' "$WORKFLOW" ||
 [[ "$(grep -cF 'ref: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 1 ]] ||
   fail "the protected policy base is not a merge-queue batch's main commit"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
-[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 4 ]] ||
-  fail "the content, workspace-pin, stamp-verification and sealed scans do not check the batch's protected policy base"
+[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 5 ]] ||
+  fail "the history-fetch, content, workspace-pin, stamp-verification and sealed scans do not check the batch's protected policy base"
 # The private-content scan and stamp verification run for a batch too, over its
 # merge base to its head, with the squash messages the queue made.
-[[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 3 ]] ||
+[[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 4 ]] ||
   fail "a merge-queue batch lands without the private-content scan or policy stamp check"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
 grep -Fq 'git log --format=%B "$BASE_SHA..$HEAD_SHA" >"$text"' "$WORKFLOW" ||

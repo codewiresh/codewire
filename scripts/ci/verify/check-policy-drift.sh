@@ -117,16 +117,31 @@ VALUES
 
 failed=0
 
+# Run the two independent read-only deploy render.py checks concurrently and
+# print their logs in deterministic order once both complete (#3013).
+policy_rc=0
+placeholders_rc=0
+python3 -I -B "$deploy/scripts/render.py" check-source-policy \
+  --source-directory "$eval_tree" --deploy-directory "$deploy" \
+  >"$work/source-policy.out" 2>&1 &
+pid_policy=$!
+python3 -I -B "$deploy/scripts/render.py" check-source-placeholders \
+  --source-directory "$eval_tree" --deploy-directory "$deploy" \
+  >"$work/source-placeholders.out" 2>&1 &
+pid_placeholders=$!
+wait "$pid_policy" || policy_rc=$?
+wait "$pid_placeholders" || placeholders_rc=$?
+
 printf '[check-policy-drift] deploy hosted guards (codewire/deploy main)\n'
-if ! python3 -I -B "$deploy/scripts/render.py" check-source-policy \
-  --source-directory "$eval_tree" --deploy-directory "$deploy"; then
+cat "$work/source-policy.out"
+if [[ "$policy_rc" -ne 0 ]]; then
   printf '[check-policy-drift] REFUSED by codewire/deploy scripts/hosted_policy: land the deploy pull request that admits this change first, then rerun.\n' >&2
   failed=1
 fi
 
 printf '[check-policy-drift] Dev promotion placeholder check (codewire/deploy main)\n'
-if ! python3 -I -B "$deploy/scripts/render.py" check-source-placeholders \
-  --source-directory "$eval_tree" --deploy-directory "$deploy"; then
+cat "$work/source-placeholders.out"
+if [[ "$placeholders_rc" -ne 0 ]]; then
   printf '[check-policy-drift] REFUSED by codewire/deploy scripts/render.py: Dev'"'"'s next promotion would refuse this tree. Land the deploy pull request that admits the value first, or keep the value inside the rule deploy allows, then rerun.\n' >&2
   failed=1
 fi
@@ -140,6 +155,31 @@ done
 [[ "${#clusters[@]}" -ge 2 ]] ||
   fail "the infrastructure repository has a sandbox policy for ${#clusters[@]} clusters; Dev and Production each need one"
 
+# Bound Kyverno concurrency from CODEWIRE_CI_CPU_SHARE (never raw nproc on
+# 61-vCPU Kata guests).
+kyverno_jobs="${POLICY_DRIFT_KYVERNO_JOBS:-}"
+if [[ ! "$kyverno_jobs" =~ ^[1-9][0-9]*$ ]]; then
+  share=''
+  if [[ -f "$here/../setup/cpu-share.sh" ]]; then
+    # shellcheck source=scripts/ci/setup/cpu-share.sh
+    source "$here/../setup/cpu-share.sh"
+    share="$(ci_cpu_share)"
+  fi
+  if [[ "$share" =~ ^[1-9][0-9]*$ ]]; then
+    kyverno_jobs=$(( share * 2 ))
+  else
+    kyverno_jobs=4
+  fi
+  (( kyverno_jobs >= 2 )) || kyverno_jobs=2
+  (( kyverno_jobs <= 8 )) || kyverno_jobs=8
+fi
+
+mkdir -p "$work/kyverno-results"
+case_clusters=()
+case_policies=()
+case_names=()
+case_files=()
+
 for cluster in "${clusters[@]}"; do
   policy="$infra/clusters/$cluster/infrastructure/kyverno-policies/sandbox-runtime-security.yaml"
   printf '[check-policy-drift] %s sandbox Kyverno policy (infrastructure main)\n' "$cluster"
@@ -147,29 +187,65 @@ for cluster in "${clusters[@]}"; do
   python3 -I -B "$here/kyverno-pods-from-goldens.py" "$goldens" "$policy" "$registry" "$pods" >/dev/null ||
     fail "cannot build Pods from the sandbox goldens for $cluster"
   for case in "$pods"/*.json; do
-    name="$(basename "$case" .json)"
-    output="$("$kyverno" apply "$policy" --resource "$case" --values-file "$work/values.yaml" 2>&1 || true)"
-    summary="$(grep -oE 'pass: [0-9]+, fail: [0-9]+, warn: [0-9]+, error: [0-9]+, skip: [0-9]+' <<<"$output" | tail -n 1)"
-    [[ -n "$summary" ]] || fail "kyverno gave no result for $cluster/$name"
-    read -r passed refused errors < <(sed -E 's/pass: ([0-9]+), fail: ([0-9]+), warn: [0-9]+, error: ([0-9]+).*/\1 \2 \3/' <<<"$summary")
-    [[ "$errors" -eq 0 ]] || fail "kyverno errored on $cluster/$name"
-    case "$name" in
-      pass-*)
-        if [[ "$refused" -ne 0 || "$passed" -eq 0 ]]; then
-          printf '[check-policy-drift] REFUSED by infrastructure %s: %s is not admitted:\n%s\n' \
-            "${policy#"$infra"/}" "${name#pass-}" "$(grep -E '^[0-9]+ - ' <<<"$output")" >&2
-          printf '[check-policy-drift] land the infra pull request that admits this change first, then rerun.\n' >&2
-          failed=1
-        fi
-        ;;
-      deny-*)
-        # A mutation the policy admits means the CLI is not evaluating it:
-        # the check proves nothing, so it fails rather than passing.
-        [[ "$refused" -gt 0 ]] || fail "$cluster admitted the control case $name; the policy evaluation is not trustworthy"
-        ;;
-      *) fail "unexpected case $name" ;;
-    esac
+    [[ -f "$case" ]] || continue
+    case_clusters+=("$cluster")
+    case_policies+=("$policy")
+    case_names+=("$(basename "$case" .json)")
+    case_files+=("$case")
   done
+done
+
+# Run kyverno apply across all clusters and cases in parallel, then evaluate
+# verdicts in deterministic order so failures and hard errors are identical.
+pids=()
+for idx in "${!case_files[@]}"; do
+  while (( ${#pids[@]} >= kyverno_jobs )); do
+    wait -n || true
+    alive=()
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive+=("$pid")
+      fi
+    done
+    pids=("${alive[@]}")
+  done
+  (
+    "$kyverno" apply "${case_policies[$idx]}" \
+      --resource "${case_files[$idx]}" \
+      --values-file "$work/values.yaml" \
+      >"$work/kyverno-results/$idx.out" 2>&1 || true
+  ) &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do
+  wait "$pid" || true
+done
+
+for idx in "${!case_files[@]}"; do
+  cluster="${case_clusters[$idx]}"
+  policy="${case_policies[$idx]}"
+  name="${case_names[$idx]}"
+  output="$(cat "$work/kyverno-results/$idx.out")"
+  summary="$(grep -oE 'pass: [0-9]+, fail: [0-9]+, warn: [0-9]+, error: [0-9]+, skip: [0-9]+' <<<"$output" | tail -n 1)"
+  [[ -n "$summary" ]] || fail "kyverno gave no result for $cluster/$name"
+  read -r passed refused errors < <(sed -E 's/pass: ([0-9]+), fail: ([0-9]+), warn: [0-9]+, error: ([0-9]+).*/\1 \2 \3/' <<<"$summary")
+  [[ "$errors" -eq 0 ]] || fail "kyverno errored on $cluster/$name"
+  case "$name" in
+    pass-*)
+      if [[ "$refused" -ne 0 || "$passed" -eq 0 ]]; then
+        printf '[check-policy-drift] REFUSED by infrastructure %s: %s is not admitted:\n%s\n' \
+          "${policy#"$infra"/}" "${name#pass-}" "$(grep -E '^[0-9]+ - ' <<<"$output")" >&2
+        printf '[check-policy-drift] land the infra pull request that admits this change first, then rerun.\n' >&2
+        failed=1
+      fi
+      ;;
+    deny-*)
+      # A mutation the policy admits means the CLI is not evaluating it:
+      # the check proves nothing, so it fails rather than passing.
+      [[ "$refused" -gt 0 ]] || fail "$cluster admitted the control case $name; the policy evaluation is not trustworthy"
+      ;;
+    *) fail "unexpected case $name" ;;
+  esac
 done
 
 [[ "$failed" -eq 0 ]] || exit 1

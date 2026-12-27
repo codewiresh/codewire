@@ -1294,11 +1294,17 @@ finally:
 
 sha_out = out_dir / "input.sha256"
 sliced = out_dir / "sliced.tar.zst"
-rc = mod.main(["slice-nextest-archive.py", "--zstd-level", "1", "--input-sha256-out", str(sha_out), str(sample_archive), f"{sliced}=codewire-idp"])
+none_out = out_dir / "none.tar.zst"
+rc = mod.main(["slice-nextest-archive.py", "--zstd-level", "1", "--input-sha256-out", str(sha_out), str(sample_archive), f"{sliced}=codewire-idp", f"{none_out}=@none"])
 assert rc == 0
 expected_sha = hashlib.sha256(sample_archive.read_bytes()).hexdigest()
 assert sha_out.read_text(encoding="utf-8").strip() == expected_sha
 assert sliced.is_file() and sliced.stat().st_size > 0
+assert none_out.is_file() and none_out.stat().st_size > 0
+import json
+none_meta = json.loads(subprocess.check_output(["tar", "--zstd", "-xOf", str(none_out), "target/nextest/binaries-metadata.json"]))
+assert none_meta["rust-binaries"] == {}
+assert none_meta["rust-build-meta"]["non-test-binaries"] == {}
 bad = subprocess.run([sys.executable, "-I", str(script), "--zstd-level", "0", str(sample_archive), f"{sliced}=codewire-idp"], capture_output=True)
 assert bad.returncode == 2
 PY

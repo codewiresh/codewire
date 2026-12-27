@@ -49,6 +49,14 @@ holds() {
 load_image() {
   local name="$1" reference id variable cache="${CODEWIRE_TOOL_CACHE:-}" archive="" tmp
   local started="$SECONDS" run_as how
+  if [ -z "${CODEWIRE_TOOL_CACHE+x}" ]; then
+    if [ -n "${CODEWIRE_CI_WARM_SEATS:-}" ] &&
+        [ "$(stat -f -c %T "$CODEWIRE_CI_WARM_SEATS" 2>/dev/null || true)" = ext2/ext3 ]; then
+      cache="$CODEWIRE_CI_WARM_SEATS/.codewire-tools"
+    elif [ "$(stat -f -c %T /ci-cache 2>/dev/null || true)" = ext2/ext3 ]; then
+      cache="/ci-cache/.codewire-tools"
+    fi
+  fi
   case "$name" in
     postgres) reference="$INTEGRATION_POSTGRES_PINNED_IMAGE" id="$INTEGRATION_POSTGRES_PINNED_ID" ;;
     nats) reference="$INTEGRATION_NATS_PINNED_IMAGE" id="$INTEGRATION_NATS_PINNED_ID" ;;

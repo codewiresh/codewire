@@ -202,7 +202,78 @@ jobs:
 
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+
+      # Fetch only the refs selection needs without sweeping every remote branch
+      # and tag (#3013). Starts shallow (depth 50/100) and automatically
+      # unshallows only those refs when a branch is further behind its base.
+      - name: Fetch selection history without branch or tag sweep
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DISPATCH_SOURCE_SHA: ${{ github.event.inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          started=$SECONDS
+          mode=shallow
+          fetch_refs() {
+            local depth_flag="$1"
+            shift
+            git -c protocol.version=2 fetch -q --no-tags "$depth_flag" origin "$@"
+          }
+          if [ "$EVENT_NAME" = pull_request ]; then
+            [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ && "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            fetch_refs --depth=50 "$GITHUB_SHA" "$PR_BASE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            if ! git merge-base "$GITHUB_SHA" "refs/remotes/origin/${BASE_REF}" >/dev/null 2>&1 ||
+               ! git merge-base "$GITHUB_SHA" "$PR_BASE_SHA" >/dev/null 2>&1; then
+              mode=unshallow
+              fetch_refs --unshallow "$GITHUB_SHA" "$PR_BASE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            else
+              # select-verification.sh checks ancestry against #5263's main
+              # commit (df3ef3f23ef0); unshallow commits only (--filter=tree:0)
+              # so merge-base --is-ancestor has full commit ancestry without
+              # downloading historical trees or blobs.
+              mode=commit-unshallow
+              if ! git -c protocol.version=2 fetch -q --no-tags --filter=tree:0 --unshallow origin \
+                  "$GITHUB_SHA" "$PR_BASE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
+                mode=unshallow
+                fetch_refs --unshallow "$GITHUB_SHA" "$PR_BASE_SHA" "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+              fi
+            fi
+          elif [ "$EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/heads/mq/* ]]; then
+            fetch_refs --depth=50 "$GITHUB_SHA" "+refs/heads/main:refs/remotes/origin/main"
+            if ! git merge-base "$GITHUB_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+              mode=unshallow
+              fetch_refs --unshallow "$GITHUB_SHA" "+refs/heads/main:refs/remotes/origin/main"
+            fi
+          elif [ "$EVENT_NAME" = push ]; then
+            refs=("$GITHUB_SHA" "+refs/heads/main:refs/remotes/origin/main")
+            if [[ "${PUSH_BEFORE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+              refs+=("$PUSH_BEFORE_SHA")
+            fi
+            fetch_refs --depth=100 "${refs[@]}"
+            if [[ "${PUSH_BEFORE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$PUSH_BEFORE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+              if ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null ||
+                 ! git merge-base "$PUSH_BEFORE_SHA" "$GITHUB_SHA" >/dev/null 2>&1; then
+                mode=unshallow
+                fetch_refs --unshallow "${refs[@]}"
+              fi
+            fi
+          else
+            refs=("$GITHUB_SHA" "+refs/heads/main:refs/remotes/origin/main")
+            if [[ "${DISPATCH_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+              refs+=("$DISPATCH_SOURCE_SHA")
+            fi
+            fetch_refs --depth=50 "${refs[@]}"
+            if [[ "${DISPATCH_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] &&
+               ! git merge-base "$DISPATCH_SOURCE_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+              mode=unshallow
+              fetch_refs --unshallow "${refs[@]}"
+            fi
+          fi
+          echo "selection-fetch: mode=$mode elapsed=$((SECONDS - started))s"
 
       # The commit this run verifies: its own, or, for a Kind dispatch, the
       # earlier main commit it names, so a release candidate is verified while
@@ -337,6 +408,12 @@ jobs:
             rm -f "$base_output"
             if [[ "$verified_base" =~ ^[0-9a-f]{40}$ ]]; then
               selector_before="$verified_base"
+              if [ -f .git/shallow ] && {
+                ! git cat-file -e "${verified_base}^{commit}" 2>/dev/null ||
+                ! git merge-base "$verified_base" "$GITHUB_SHA" >/dev/null 2>&1
+              }; then
+                git -c protocol.version=2 fetch -q --no-tags --unshallow origin "$GITHUB_SHA" "$verified_base"
+              fi
             else
               verified_base=''
               push_base_unverified=true
@@ -1311,14 +1388,6 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
 
-      # On a main push or a pull request in a metal guest, start from that
-      # guest's warm Rust cache (infra#1534); anywhere else this changes nothing.
-      - name: Select the warm Rust cache
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
-        env:
-          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
-        run: scripts/ci/setup/select-warm-rust-cache.sh
-
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -1350,6 +1419,14 @@ jobs:
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$ARCHIVE_SHA256" "$RUNNER_TEMP/tests"
+
+      # Acquire a warm compile seat only when the test archive is unavailable
+      # and this shard must compile in place (#3013).
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (contains(needs.verification-selection.outputs.selection, '|rust|') || contains(needs.verification-selection.outputs.selection, '|transport|')) && steps.test-archive.outputs.ready != 'true' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
 
       # The merged source this pull request's archives were built from, at the
       # build path instead of the head's checkout, so the tests read and run
@@ -1387,8 +1464,6 @@ jobs:
 
       - name: Install pinned cargo-nextest
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (contains(needs.verification-selection.outputs.selection, '|rust|') || contains(needs.verification-selection.outputs.selection, '|transport|')) && steps.test-archive.outputs.ready == 'true' }}
-        env:
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/install-cargo-nextest.sh "$RUNNER_TEMP/nextest"
 
       - name: Run the Rust packages shard
@@ -1396,11 +1471,12 @@ jobs:
         env:
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
           RUST_TRANSPORT_SHARD: packages
+          RUST_SKIP_FORMAT_CHECK: ${{ matrix.shard.slug != '1' && 'true' || '' }}
           RUST_TEST_ARCHIVE: ${{ steps.test-archive.outputs.ready == 'true' && format('{0}/tests', runner.temp) || '' }}
           RUST_TEST_NEXTEST: ${{ runner.temp }}/nextest/cargo-nextest
           # When Build test archives emitted pre-sliced per-shard archives
-          # (workspace builds), each shard runs every test in its own quarter;
-          # on narrow PRs (no pre-sliced quarter), nextest hashes across the four shards.
+          # (workspace or >=4-package PR builds), each shard runs every test in
+          # its own quarter; on narrower PRs, nextest hashes across the four shards.
           RUST_TEST_PARTITION: ${{ (matrix.shard.slug == '1' && needs.rust-compile.outputs.archive_packages_1_sha256 == '' && 'hash:1/4') || (matrix.shard.slug == '2' && needs.rust-compile.outputs.archive_packages_2_sha256 == '' && 'hash:2/4') || (matrix.shard.slug == '3' && needs.rust-compile.outputs.archive_packages_3_sha256 == '' && 'hash:3/4') || (matrix.shard.slug == '4' && needs.rust-compile.outputs.archive_packages_4_sha256 == '' && 'hash:4/4') || '' }}
           # These tests mostly wait: 2x CPU share per shard on PR/mq's parallel
           # medium pool; 1x CPU share per shard on main's shared warm VM to avoid
@@ -1413,7 +1489,7 @@ jobs:
         run: scripts/ci/setup/finish-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
 
       - name: Report the warm Rust cache
-        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        if: ${{ always() && steps.test-archive.outputs.ready != 'true' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && (contains(needs.verification-selection.outputs.selection, '|rust|') || contains(needs.verification-selection.outputs.selection, '|transport|')) }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   rust-features:
@@ -1451,14 +1527,6 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
 
-      # On a main push or a pull request in a metal guest, start from that
-      # guest's warm Rust cache (infra#1534); anywhere else this changes nothing.
-      - name: Select the warm Rust cache
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
-        env:
-          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
-        run: scripts/ci/setup/select-warm-rust-cache.sh
-
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -1486,6 +1554,14 @@ jobs:
           else
             cat "$out_a" >> "$GITHUB_OUTPUT"
           fi
+
+      # Acquire a warm compile seat only when the feature archives are
+      # unavailable and this job must compile in place (#3013).
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.rust_features_expected == 'true' && steps.feature-archives.outputs.ready != 'true' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
 
       # The merged source this pull request's archives were built from, at the
       # build path instead of the head's checkout, so the tests read and run
@@ -1536,8 +1612,6 @@ jobs:
 
       - name: Install pinned cargo-nextest
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.rust_features_expected == 'true' && steps.feature-archives.outputs.ready == 'true' }}
-        env:
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/install-cargo-nextest.sh "$RUNNER_TEMP/nextest"
 
       - name: Run the Rust features shard
@@ -1556,7 +1630,7 @@ jobs:
         run: scripts/ci/setup/finish-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
 
       - name: Report the warm Rust cache
-        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        if: ${{ always() && steps.feature-archives.outputs.ready != 'true' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.rust_features_expected == 'true' }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   rust-transport:
@@ -1772,14 +1846,6 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
 
-      # On a main push or a pull request in a metal guest, start from that
-      # guest's warm Rust cache (infra#1534); anywhere else this changes nothing.
-      - name: Select the warm Rust cache
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
-        env:
-          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
-        run: scripts/ci/setup/select-warm-rust-cache.sh
-
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -1794,8 +1860,6 @@ jobs:
       # while the archives download and extract.
       - name: Make the fixture images present
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') }}
-        env:
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/load-fixture-images.sh postgres
 
       - name: Start integration Postgres
@@ -1867,6 +1931,12 @@ jobs:
           HEAD_SHA: ${{ needs.verification-selection.outputs.source_sha }}
         run: scripts/ci/setup/place-build-source.sh "$SOURCE_SHA256" "$RUNNER_TEMP/merged-source"
 
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') && steps.database-archives.outputs.ready != 'true' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
+
       - name: Select best-effort shared Rust cache
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') && steps.database-archives.outputs.ready != 'true' }}
         env:
@@ -1915,10 +1985,6 @@ jobs:
 
       - name: Install pinned cargo-nextest
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') && steps.database-archives.outputs.ready == 'true' }}
-        env:
-          # The warm Rust cache's Cargo home (select-warm-rust-cache.sh) keeps
-          # the verified tarball between jobs on a metal guest.
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/install-cargo-nextest.sh "$RUNNER_TEMP/nextest"
 
       - name: Run Database
@@ -1943,7 +2009,7 @@ jobs:
         run: scripts/ci/setup/finish-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
 
       - name: Report the warm Rust cache
-        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') && steps.database-archives.outputs.ready != 'true' }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   services-control:
@@ -2001,14 +2067,6 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
 
-      # On a main push or a pull request in a metal guest, start from that
-      # guest's warm Rust cache (infra#1534); anywhere else this changes nothing.
-      - name: Select the warm Rust cache
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
-        env:
-          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
-        run: scripts/ci/setup/select-warm-rust-cache.sh
-
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -2023,6 +2081,12 @@ jobs:
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$ARCHIVE_SHA256" "$RUNNER_TEMP/service-workspace"
+
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready != 'true' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
 
       # The merged source this pull request's archives were built from, at the
       # build path instead of the head's checkout, so the tests read and run
@@ -2062,8 +2126,6 @@ jobs:
       # digest from Docker Hub only when neither holds it (infra#1534).
       - name: Make the fixture images present
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
-        env:
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/load-fixture-images.sh postgres
 
       - name: Start integration Postgres
@@ -2127,9 +2189,6 @@ jobs:
 
       - name: Install pinned cargo-nextest
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready == 'true' }}
-        env:
-          # As in the Database job: the warm cache keeps the verified tarball.
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/install-cargo-nextest.sh "$RUNNER_TEMP/nextest"
 
       - name: Run Service integration
@@ -2149,7 +2208,7 @@ jobs:
         run: scripts/ci/setup/finish-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
 
       - name: Report the warm Rust cache
-        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready != 'true' }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   services-runtime:
@@ -2207,14 +2266,6 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
 
-      # On a main push or a pull request in a metal guest, start from that
-      # guest's warm Rust cache (infra#1534); anywhere else this changes nothing.
-      - name: Select the warm Rust cache
-        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
-        env:
-          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
-        run: scripts/ci/setup/select-warm-rust-cache.sh
-
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -2231,6 +2282,12 @@ jobs:
           COMPILE_ARCHIVE_SHA256: ${{ needs.rust-compile.outputs.archive_sha256 }}
           COMPILE_RESULT: ${{ needs.rust-compile.result }}
         run: scripts/ci/setup/fetch-test-archive.sh --or-build --extract "$ARCHIVE_SHA256" "$RUNNER_TEMP/service-workspace"
+
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready != 'true' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
 
       # The merged source this pull request's archives were built from, at the
       # build path instead of the head's checkout, so the tests read and run
@@ -2271,8 +2328,6 @@ jobs:
       # (infra#1534).
       - name: Make the fixture images present
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
-        env:
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/load-fixture-images.sh postgres nats
 
       - name: Start integration Postgres
@@ -2336,9 +2391,6 @@ jobs:
 
       - name: Install pinned cargo-nextest
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready == 'true' }}
-        env:
-          # As in the Database job: the warm cache keeps the verified tarball.
-          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
         run: scripts/ci/setup/install-cargo-nextest.sh "$RUNNER_TEMP/nextest"
 
       - name: Run Service integration
@@ -2361,7 +2413,7 @@ jobs:
   # carry exact outputs; the consumer never treats cache entries as proof.
 
       - name: Report the warm Rust cache
-        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' }}
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && steps.service-scope.outputs.selected == 'true' && steps.services-archives.outputs.ready != 'true' }}
         run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   kind-workspace:

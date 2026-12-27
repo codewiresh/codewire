@@ -35,9 +35,18 @@ mkdir -p "$dir"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cargo-nextest.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 tarball="$work/nextest.tar.gz"
-if [ -n "${CODEWIRE_TOOL_CACHE:-}" ]; then
-  mkdir -p "$CODEWIRE_TOOL_CACHE"
-  tarball="$CODEWIRE_TOOL_CACHE/$NEXTEST_SHA256.tar.gz"
+tool_cache="${CODEWIRE_TOOL_CACHE:-}"
+if [ -z "${CODEWIRE_TOOL_CACHE+x}" ]; then
+  if [ -n "${CODEWIRE_CI_WARM_SEATS:-}" ] &&
+      [ "$(stat -f -c %T "$CODEWIRE_CI_WARM_SEATS" 2>/dev/null || true)" = ext2/ext3 ]; then
+    tool_cache="$CODEWIRE_CI_WARM_SEATS/.codewire-tools"
+  elif [ "$(stat -f -c %T /ci-cache 2>/dev/null || true)" = ext2/ext3 ]; then
+    tool_cache="/ci-cache/.codewire-tools"
+  fi
+fi
+if [ -n "$tool_cache" ]; then
+  mkdir -p "$tool_cache"
+  tarball="$tool_cache/$NEXTEST_SHA256.tar.gz"
   if [ -f "$tarball" ] && [ "$(sha256sum "$tarball" | cut -d' ' -f1)" = "$NEXTEST_SHA256" ]; then
     echo "install-cargo-nextest: the kept $NEXTEST_VERSION tarball matches its SHA-256"
   else
