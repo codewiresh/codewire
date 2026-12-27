@@ -549,13 +549,17 @@ class HarborEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(env.start())
         await asyncio.to_thread(entered.wait, 5)
         task.cancel()
-        release.set()
         with self.assertRaises(asyncio.CancelledError):
             await task
+        release.set()
 
-        # Wait briefly for the worker thread cleanup to finish.
-        for _ in range(50):
-            if FakeSandbox.instances and FakeSandbox.instances[0].deleted:
+        # Wait for the worker thread cleanup to finish deleting and closing.
+        for _ in range(500):
+            if (
+                FakeSandbox.instances
+                and FakeSandbox.instances[0].deleted
+                and FakeSandbox.instances[0].closed
+            ):
                 break
             await asyncio.sleep(0.01)
 

@@ -872,17 +872,34 @@ async fn metal_v2_stale_vm_churn_never_locks_out_shared_worker_ip() {
 
     // A single destroyed VM spamming retries past its 5-token identity burst
     // is still rate-limited with ResourceExhausted at zero extra attest cost.
+    // Earlier churn steps may take >1s on a loaded runner and refill vm 0's
+    // 1/s identity bucket up to its 5-token burst, so drain the remaining
+    // burst deterministically (at most 5 unauthenticated retries) before
+    // asserting the zero-attest ResourceExhausted rejection.
     let spam_headers = &vms[0].2;
-    // vm 0 already spent 1 initial bind + 1 destroyed retry = 2; 3 more hits 5.
-    for _ in 0..3 {
-        assert_eq!(
-            harness
-                .state
-                .bind(spam_headers, Some(worker_peer), 0, None)
-                .await,
-            Err(BindError::Unauthenticated)
-        );
+    let mut unauth_retries = 0usize;
+    let mut throttled = false;
+    for _ in 0..6 {
+        match harness
+            .state
+            .bind(spam_headers, Some(worker_peer), 0, None)
+            .await
+        {
+            Err(BindError::Unauthenticated) => unauth_retries += 1,
+            Err(BindError::ResourceExhausted) => {
+                throttled = true;
+                break;
+            }
+            other => {
+                panic!("unexpected bind result while draining destroyed VM burst: {other:?}")
+            }
+        }
     }
+    assert!(
+        throttled && (1..=5).contains(&unauth_retries),
+        "destroyed VM must throttle within its 5-token identity burst \
+         (throttled={throttled}, unauth_retries={unauth_retries})"
+    );
     let attests_before = harness.attests.load(Ordering::SeqCst);
     assert_eq!(
         harness

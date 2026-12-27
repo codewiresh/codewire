@@ -283,30 +283,43 @@ class CodewireEnvironment(BaseEnvironment):
             create_kwargs["client"] = self._client
 
         cancelled = threading.Event()
+        cleanup_lock = threading.Lock()
+        created: list[Any] = []
+
+        def _cleanup_cancelled(sb: Any) -> None:
+            try:
+                sb.delete()
+            except Exception as cleanup_exc:
+                if not is_idempotent_delete_error(cleanup_exc) and self.logger:
+                    self.logger.warning(
+                        "Failed to delete sandbox %r created after start() cancellation: %s",
+                        getattr(sb, "id", None),
+                        cleanup_exc,
+                    )
+            finally:
+                close = getattr(sb, "close", None)
+                if callable(close):
+                    close()
 
         def _create() -> Any:
             sb = sandbox_cls.create(**create_kwargs)
-            if cancelled.is_set():
-                try:
-                    sb.delete()
-                except Exception as cleanup_exc:
-                    if not is_idempotent_delete_error(cleanup_exc) and self.logger:
-                        self.logger.warning(
-                            "Failed to delete sandbox %r created after start() cancellation: %s",
-                            getattr(sb, "id", None),
-                            cleanup_exc,
-                        )
-                finally:
-                    close = getattr(sb, "close", None)
-                    if callable(close):
-                        close()
-                return None
-            return sb
+            with cleanup_lock:
+                if not cancelled.is_set():
+                    created.append(sb)
+                    return sb
+            _cleanup_cancelled(sb)
+            return None
 
         try:
             sandbox = await asyncio.to_thread(_create)
         except BaseException:
-            cancelled.set()
+            leaked: Any | None = None
+            with cleanup_lock:
+                cancelled.set()
+                if created:
+                    leaked = created.pop()
+            if leaked is not None:
+                await asyncio.to_thread(_cleanup_cancelled, leaked)
             raise
         if sandbox is None:
             raise asyncio.CancelledError()
