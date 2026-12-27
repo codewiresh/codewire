@@ -7,18 +7,17 @@
 //! - `CWRUNTIM1` (ro): sealed `cw-runtime` ext4 catalog containing static `cw`.
 //! - `CWIMAGE1` (rw): 20 GiB sparse staging ext4 disk for unpacked layers,
 //!   `/meta.json`, `/config.json`, and the completion marker.
-//! - `CWSCRATCH1` (rw): 4 GiB sparse transient ext4 scratch disk for single-layer
-//!   compressed downloads (deleted by the host immediately after exit).
 //!
-//! No state disk, root disk, Docker disk, binding token, or credential token
-//! enters this VM. It pulls exclusively over `cwegress0` -> `cw-egress` with
-//! `StreamPurpose::ImagePull`, reports `root-layers-ready`, and powers off.
+//! No state disk, root disk, scratch disk, Docker disk, binding token, or
+//! credential token enters this VM. It pulls exclusively over `cwegress0` ->
+//! `cw-egress` with `StreamPurpose::ImagePull`, streaming layers directly in
+//! memory onto `CWIMAGE1`, reports `root-layers-ready`, and powers off.
 
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -37,20 +36,17 @@ use crate::hosted_control::{
 };
 use crate::image_disk::{IMAGE_DISK_MOUNT, IMAGE_DISK_SERIAL};
 use crate::setup_apply::COMPLETION_FILE;
-use crate::{GuestBootStage, SCRATCH_DISK_SERIAL, Seed};
+use crate::{GuestBootStage, Seed};
 
 const OCI_PULL_PARENT_DIR: &str = "/run/codewire";
 const OCI_PULL_RUNTIME_DIR: &str = "/run/codewire/oci-pull";
-const OCI_PULL_SCRATCH_MOUNT: &str = "/run/codewire/scratch";
 const OCI_PULL_TOKEN_PATH: &str = "/run/codewire/oci-pull/egress-token";
-const OCI_PULL_GUEST_DIRS: [&str; 5] = [
+const OCI_PULL_GUEST_DIRS: [&str; 4] = [
     CONTROL_PATH,
     OCI_PULL_PARENT_DIR,
     OCI_PULL_RUNTIME_DIR,
     IMAGE_DISK_MOUNT,
-    OCI_PULL_SCRATCH_MOUNT,
 ];
-const CONTROL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run the isolated Phase 1 arbitrary-OCI pull+unpack boot, then power off.
@@ -72,24 +68,12 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         IMAGE_DISK_SERIAL,
         DISK_DISCOVERY_TIMEOUT,
     )?;
-    let scratch_device = wait_for_disk_by_serial(
-        Path::new(SYS_BLOCK_PATH),
-        Path::new(DEV_PATH),
-        SCRATCH_DISK_SERIAL,
-        DISK_DISCOVERY_TIMEOUT,
-    )?;
     ensure!(
-        cw_device != seed_device
-            && staging_device != seed_device
-            && scratch_device != seed_device
-            && cw_device != staging_device
-            && cw_device != scratch_device
-            && staging_device != scratch_device,
-        "an OCI pull boot's seed, runtime, staging, and scratch disks must be distinct"
+        cw_device != seed_device && staging_device != seed_device && cw_device != staging_device,
+        "an OCI pull boot's seed, runtime, and staging disks must be distinct"
     );
     validate_block_device(&cw_device)?;
     validate_block_device(&staging_device)?;
-    validate_block_device(&scratch_device)?;
 
     // No persistent state disk: boot stages live in memory for this one boot.
     create_dir(Path::new(STATE_MOUNT_PATH), 0o700)?;
@@ -115,32 +99,6 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         "errors=remount-ro",
     )
     .context("mount the staging image disk")?;
-    let scratch_path = scratch_device
-        .to_str()
-        .context("the scratch disk path is not UTF-8")?;
-    let scratch_flags =
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOATIME | libc::MS_NODIRATIME;
-    // The scratch disk is transient and deleted by the host immediately after
-    // VM exit, so skipping journal barriers avoids pointless flushes during
-    // layer downloads. Fall back to default ext4 options if rejected.
-    if mount_fs(
-        scratch_path,
-        OCI_PULL_SCRATCH_MOUNT,
-        "ext4",
-        scratch_flags,
-        "data=writeback,barrier=0,commit=600,errors=remount-ro",
-    )
-    .is_err()
-    {
-        mount_fs(
-            scratch_path,
-            OCI_PULL_SCRATCH_MOUNT,
-            "ext4",
-            scratch_flags,
-            "errors=remount-ro",
-        )
-        .context("mount the OCI pull scratch disk")?;
-    }
     let cw_catalog = mount_cw_runtime_catalog(&cw_device, catalog_sha, true)?;
     let active_cw = cw_catalog.active().map_err(anyhow::Error::msg)?;
     let cw_binary = Path::new(CW_RUNTIME_SOURCE)
@@ -201,14 +159,13 @@ fn receive_pull_request(seed: &Seed) -> Result<HostedOciPull> {
         let listener =
             VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, HOSTED_CONTROL_VSOCK_PORT))
                 .context("bind OCI pull control listener")?;
-        let deadline = Instant::now() + CONTROL_RECEIVE_TIMEOUT;
+        // Parked warm Phase-1 pull VMs may sit idle until claimed or terminated
+        // by the host, so accept indefinitely while enforcing per-connection IO
+        // timeouts inside `handle_control_connection`.
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .context("timed out waiting for OCI pull control request")?;
-            let (stream, peer) = tokio::time::timeout(remaining, listener.accept())
+            let (stream, peer) = listener
+                .accept()
                 .await
-                .context("timed out waiting for OCI pull control connection")?
                 .context("accept OCI pull control connection")?;
             if peer.cid() != tokio_vsock::VMADDR_CID_HOST {
                 continue;
@@ -265,7 +222,6 @@ fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::proces
     let netns = std::fs::File::open(NETWORK_NAMESPACE_PATH)
         .context("open workspace network namespace for OCI pull helper")?;
     let netns_fd = netns.as_raw_fd();
-    let scratch_file = Path::new(OCI_PULL_SCRATCH_MOUNT).join("layer.blob");
 
     let mut cmd = Command::new(cw_binary);
     cmd.arg("__guest-oci-pull")
@@ -273,8 +229,6 @@ fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::proces
         .arg(&pull.image_reference)
         .arg("--image-dir")
         .arg(IMAGE_DISK_MOUNT)
-        .arg("--scratch-file")
-        .arg(&scratch_file)
         .arg("--build-id")
         .arg(&pull.build_id)
         .arg("--egress-stream-addr")

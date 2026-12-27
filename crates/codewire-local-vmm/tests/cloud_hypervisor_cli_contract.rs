@@ -178,7 +178,6 @@ fn all_generated_command_vectors() -> Vec<(&'static str, Vec<String>)> {
         seed_disk: PathBuf::from("/var/codewire/pull/seed.raw"),
         cw_runtime_disk: PathBuf::from("/opt/codewire/runtime/cw-runtime.raw"),
         image_disk: PathBuf::from("/var/codewire/pull/image.raw"),
-        scratch_disk: PathBuf::from("/var/codewire/pull/scratch.raw"),
         api_socket: PathBuf::from("/run/codewire/pull-api/api.sock"),
         vsock_socket: PathBuf::from("/run/codewire/pull-vsock/vsock.sock"),
         vsock_cid: 45,

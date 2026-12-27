@@ -5,14 +5,18 @@
 //! - `CWSEED1` (ro): `Seed::for_oci_pull`
 //! - `CWRUNTIM1` (ro): sealed `cw-runtime` catalog
 //! - `CWIMAGE1` (rw): 20 GiB sparse staging ext4 `image.raw`
-//! - `CWSCRATCH1` (rw): 4 GiB sparse transient scratch ext4 `pull-scratch.raw`
 //! - Host network worker locked to `cw-egress` alone (no other platform peers,
 //!   no UDP peers, no interception).
 //!
+//! Layers stream directly inside the guest VM with zero scratch disk I/O
+//! (no `pull-scratch.raw`). A zero-secret pull VM can also be pre-booted via
+//! [`CloudHypervisorRunner::boot_warm_oci_pull_vm`] and consumed once via
+//! [`CloudHypervisorRunner::execute_oci_pull_on_warm_vm`].
+//!
 //! Only after the guest reports `GuestBootStage::RootLayersReady` and Cloud
-//! Hypervisor exits cleanly does the host delete `pull-scratch.raw`, seal
-//! `image.raw` to `0400`, write host-owned `record.json`, and atomically
-//! promote the custom image disk directory.
+//! Hypervisor exits cleanly does the host seal `image.raw` to `0400`, write
+//! host-owned `record.json`, and atomically promote the custom image disk
+//! directory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -49,11 +53,12 @@ use crate::image_disk::{
 };
 use crate::state::{StateError, publish_seed};
 
-/// Transient single-layer scratch disk size (4 GiB sparse, deleted after Phase 1).
-const SCRATCH_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Total pull + unpack wall-clock bound (matches guest's 10 min pull limit plus
 /// boot and exit headroom).
 const OCI_PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60 + 45);
+/// Maximum time a freshly spawned Phase 1 pull VM may take to reach
+/// `GuestBootStage::RootMounted` (vsock socket + ext4 + cw-runtime ready).
+const WARM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the guest may take to listen on the hosted control channel after
 /// network startup.
 const CONTROL_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -129,7 +134,6 @@ struct PullWorkDir {
     path: PathBuf,
     seed: PathBuf,
     image_disk: PathBuf,
-    scratch_disk: PathBuf,
     api_socket: PathBuf,
     vsock_socket: PathBuf,
 }
@@ -151,7 +155,6 @@ impl PullWorkDir {
         Ok(Self {
             seed: path.join("seed.raw"),
             image_disk: path.join(DISK_NAME),
-            scratch_disk: path.join("pull-scratch.raw"),
             api_socket: api_dir.join("api.sock"),
             vsock_socket: vsock_dir.join("vsock.sock"),
             path,
@@ -165,20 +168,49 @@ impl Drop for PullWorkDir {
     }
 }
 
+/// A pre-booted, zero-secret, single-use Phase 1 OCI pull VM parked with a
+/// pre-assigned staging `image.raw` disk and its guest control listener ready.
+///
+/// Consumed by value in [`CloudHypervisorRunner::execute_oci_pull_on_warm_vm`]
+/// so a pull VM can never be reused across two image pulls.
+pub struct WarmOciPullVm {
+    child: VmmChild,
+    work: PullWorkDir,
+    pull_vm_id: Uuid,
+    auth_token: Zeroizing<String>,
+}
+
+impl WarmOciPullVm {
+    pub fn pid(&self) -> u32 {
+        self.child.id().unwrap_or(0)
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Terminate the parked pull VM and release its temporary workspace.
+    pub async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
 impl CloudHypervisorRunner {
-    /// Runs the isolated Phase 1 pull+unpack VM for `request` and atomically
-    /// seals the unpacked `image.raw` (`0400`) + host-owned `record.json` into
-    /// `request.target_directory`.
-    pub async fn run_oci_pull_vm(
+    /// Pre-boot a zero-secret Phase 1 pull VM with a pre-assigned sparse
+    /// staging `image.raw` disk, waiting until the guest reaches
+    /// `GuestBootStage::RootMounted` and its vsock socket is ready.
+    pub async fn boot_warm_oci_pull_vm(
         &self,
-        request: OciPullRequest,
+        cw_runtime_catalog_generation: &str,
+        vcpus: u8,
+        memory_mib: u32,
         stop: impl std::future::Future<Output = ()>,
-    ) -> Result<AdmittedCustomImageDisk, OciPullError> {
+    ) -> Result<WarmOciPullVm, OciPullError> {
         let pull_vm_id = Uuid::new_v4();
-        let build_id = new_build_id();
         let auth_token = generate_pull_token();
         let cw_runtime = self
-            .open_cw_runtime_disk(Some(&request.cw_runtime_catalog_generation))?
+            .open_cw_runtime_disk(Some(cw_runtime_catalog_generation))?
             .ok_or(RunnerError::InvalidNetworkWorker)?;
         let work = PullWorkDir::create(&self.state_root, pull_vm_id)?;
 
@@ -188,12 +220,6 @@ impl CloudHypervisorRunner {
             &work.image_disk,
             CUSTOM_IMAGE_DISK_BYTES,
             "CWIMAGE",
-        )?;
-        seed_or_format_sparse_ext4(
-            &template_dir,
-            &work.scratch_disk,
-            SCRATCH_DISK_BYTES,
-            "CWSCRATCH",
         )?;
 
         let catalog_sha = codewire_vmm_guest_probe::Sha256Value::parse_hex(&cw_runtime.generation)
@@ -207,14 +233,13 @@ impl CloudHypervisorRunner {
         .map_err(|_| RunnerError::InvalidNetworkWorker)?;
         publish_seed(&work.seed, &seed.encode())?;
 
-        let vcpus = request.vcpus.clamp(1, 4);
-        let memory_mib = request.memory_mib.clamp(512, 2_048);
+        let vcpus = vcpus.clamp(1, 4);
+        let memory_mib = memory_mib.clamp(512, 2_048);
         let mut pull_config = OciPullVmConfig::new(
             &self.artifacts,
             work.seed.clone(),
             cw_runtime.path.clone(),
             work.image_disk.clone(),
-            work.scratch_disk.clone(),
             work.api_socket.clone(),
             work.vsock_socket.clone(),
             pull_cid(pull_vm_id),
@@ -233,13 +258,39 @@ impl CloudHypervisorRunner {
             self.vmm_netns_launcher.as_deref(),
         )?;
 
+        if let Err(err) =
+            wait_for_warm_pull_vm_ready(&mut child, &work, pull_vm_id, &auth_token, stop).await
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(err);
+        }
+
+        Ok(WarmOciPullVm {
+            child,
+            work,
+            pull_vm_id,
+            auth_token,
+        })
+    }
+
+    /// Execute one OCI pull+unpack on a pre-booted [`WarmOciPullVm`], consuming
+    /// it so the VM is always single-use, then seal and atomically promote
+    /// `image.raw` (`0400`) + host-owned `record.json` into
+    /// `request.target_directory`.
+    pub async fn execute_oci_pull_on_warm_vm(
+        mut vm: WarmOciPullVm,
+        request: OciPullRequest,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<AdmittedCustomImageDisk, OciPullError> {
+        let build_id = new_build_id();
         let mut worker: Option<NetworkWorkerProcess> = None;
         let outcome = run_pull_session(
-            &mut child,
+            &mut vm.child,
             &mut worker,
-            &work,
-            pull_vm_id,
-            &auth_token,
+            &vm.work,
+            vm.pull_vm_id,
+            &vm.auth_token,
             &build_id,
             &request,
             stop,
@@ -253,19 +304,100 @@ impl CloudHypervisorRunner {
             }
         }
         if let Err(error) = outcome {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = vm.child.start_kill();
+            let _ = vm.child.wait().await;
             return Err(error);
         }
 
-        // Delete transient scratch immediately before sealing & promoting.
-        let _ = fs::remove_file(&work.scratch_disk);
         seal_and_promote_custom_disk(
-            &work.image_disk,
+            &vm.work.image_disk,
             &request.target_directory,
             &build_id,
             &request.image_reference,
         )
+    }
+
+    /// Runs the isolated Phase 1 pull+unpack VM for `request` and atomically
+    /// seals the unpacked `image.raw` (`0400`) + host-owned `record.json` into
+    /// `request.target_directory`.
+    pub async fn run_oci_pull_vm(
+        &self,
+        request: OciPullRequest,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<AdmittedCustomImageDisk, OciPullError> {
+        tokio::pin!(stop);
+        let vm = self
+            .boot_warm_oci_pull_vm(
+                &request.cw_runtime_catalog_generation,
+                request.vcpus,
+                request.memory_mib,
+                stop.as_mut(),
+            )
+            .await?;
+        Self::execute_oci_pull_on_warm_vm(vm, request, stop).await
+    }
+}
+
+async fn wait_for_warm_pull_vm_ready(
+    child: &mut VmmChild,
+    work: &PullWorkDir,
+    pull_vm_id: Uuid,
+    auth_token: &str,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), OciPullError> {
+    tokio::pin!(stop);
+    let deadline = tokio::time::Instant::now() + WARM_BOOT_TIMEOUT;
+
+    let mut vsock_delay = INITIAL_RETRY_DELAY;
+    while !work.vsock_socket.exists() {
+        if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+            return Err(OciPullError::Incomplete);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OciPullError::Timeout);
+        }
+        tokio::select! {
+            () = &mut stop => return Err(OciPullError::Cancelled),
+            () = tokio::time::sleep(vsock_delay) => {}
+        }
+        vsock_delay = next_retry_delay(vsock_delay);
+    }
+    set_socket_private(&work.vsock_socket)?;
+
+    let progress_hybrid =
+        HybridVsockTarget::new(work.vsock_socket.clone(), GUEST_PROGRESS_VSOCK_PORT)?;
+    let mut progress_delay = INITIAL_RETRY_DELAY;
+    loop {
+        let attempt = tokio::select! {
+            () = &mut stop => return Err(OciPullError::Cancelled),
+            res = wait_for_network_progress_attempt(
+                &progress_hybrid,
+                auth_token,
+                pull_vm_id,
+                1,
+                deadline,
+                NetworkProgressGoal::RootMounted,
+                None,
+            ) => res,
+        };
+        match attempt {
+            Ok(GuestBootStage::RootMounted) => return Ok(()),
+            Ok(stage) => return Err(OciPullError::GuestFailed(stage)),
+            Err(NetworkProgressAttemptError::Timeout) => return Err(OciPullError::Timeout),
+            Err(NetworkProgressAttemptError::Rejected) => {
+                return Err(OciPullError::ProgressRejected);
+            }
+            Err(NetworkProgressAttemptError::Retry) => {
+                if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+                    return Err(OciPullError::Incomplete);
+                }
+                tokio::select! {
+                    () = &mut stop => return Err(OciPullError::Cancelled),
+                    () = tokio::time::sleep(progress_delay) => {}
+                }
+                progress_delay = next_retry_delay(progress_delay);
+            }
+        }
     }
 }
 
@@ -283,21 +415,9 @@ async fn run_pull_session(
     tokio::pin!(stop);
     let deadline = tokio::time::Instant::now() + OCI_PULL_TIMEOUT;
 
-    let mut vsock_delay = INITIAL_RETRY_DELAY;
-    while !work.vsock_socket.exists() {
-        if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
-            return Err(OciPullError::Incomplete);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(OciPullError::Timeout);
-        }
-        tokio::select! {
-            () = &mut stop => return Err(OciPullError::Cancelled),
-            () = tokio::time::sleep(vsock_delay) => {}
-        }
-        vsock_delay = next_retry_delay(vsock_delay);
+    if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+        return Err(OciPullError::Incomplete);
     }
-    set_socket_private(&work.vsock_socket)?;
 
     let executable = match &request.network_worker_executable {
         Some(path) => fs::canonicalize(path)?,

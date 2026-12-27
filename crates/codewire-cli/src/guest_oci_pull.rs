@@ -26,9 +26,9 @@ pub(crate) struct GuestOciPullArgs {
     /// Mounted staging ext4 directory (`CWIMAGE1`).
     #[arg(long)]
     image_dir: PathBuf,
-    /// Transient single-layer scratch file on `CWSCRATCH1` (truncated per layer).
+    /// Deprecated no-op path kept for compatibility with older guest-probe callers.
     #[arg(long)]
-    scratch_file: PathBuf,
+    scratch_file: Option<PathBuf>,
     /// 32-hex host-chosen build id stamped into the completion marker.
     #[arg(long)]
     build_id: String,
@@ -101,7 +101,6 @@ pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
     let result = pull_and_unpack_image_disk_with_options(
         &args.image,
         &args.image_dir,
-        &args.scratch_file,
         build_id,
         StreamingPullLimits::HOSTED_DEFAULT,
         pull_auth,

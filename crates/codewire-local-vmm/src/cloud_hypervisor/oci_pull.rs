@@ -5,18 +5,17 @@
 //! 1. `cw-seed` (`CWSEED1`, ro): `Seed::for_oci_pull`
 //! 2. `cw-runtime` (`CWRUNTIM1`, ro): sealed `cw-runtime` catalog containing static `cw`
 //! 3. `cw-image` (`CWIMAGE1`, rw, sparse): 20 GiB staging ext4 `image.raw`
-//! 4. `cw-scratch` (`CWSCRATCH1`, rw, sparse): 4 GiB transient single-layer scratch ext4
 //!
-//! No state disk, root disk, Docker disk, setup pack, or virtiofs share is
-//! attached. Guest networking runs exclusively over hybrid vsock into the
-//! host network worker (locked to `cw-egress` alone).
+//! No state disk, root disk, scratch disk, Docker disk, setup pack, or
+//! virtiofs share is attached. Guest networking runs exclusively over hybrid
+//! vsock into the host network worker (locked to `cw-egress` alone).
 
 use std::path::{Path, PathBuf};
 
+use codewire_vmm_guest_probe::SEED_DISK_SERIAL;
 use codewire_vmm_guest_probe::cw_runtime::CW_RUNTIME_DISK_SERIAL;
 use codewire_vmm_guest_probe::hosted_control::HOSTED_BROKER_PARAMETER;
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
-use codewire_vmm_guest_probe::{SCRATCH_DISK_SERIAL, SEED_DISK_SERIAL};
 
 use super::{
     CloudHypervisorConfigError, CommandSpec, display, guest_kernel_cmdline,
@@ -33,7 +32,6 @@ pub struct OciPullVmConfig {
     pub seed_disk: PathBuf,
     pub cw_runtime_disk: PathBuf,
     pub image_disk: PathBuf,
-    pub scratch_disk: PathBuf,
     pub api_socket: PathBuf,
     pub vsock_socket: PathBuf,
     pub vsock_cid: u32,
@@ -48,7 +46,6 @@ impl OciPullVmConfig {
         seed_disk: PathBuf,
         cw_runtime_disk: PathBuf,
         image_disk: PathBuf,
-        scratch_disk: PathBuf,
         api_socket: PathBuf,
         vsock_socket: PathBuf,
         vsock_cid: u32,
@@ -62,7 +59,6 @@ impl OciPullVmConfig {
             seed_disk,
             cw_runtime_disk,
             image_disk,
-            scratch_disk,
             api_socket,
             vsock_socket,
             vsock_cid,
@@ -94,12 +90,7 @@ impl OciPullVmConfig {
             }
             validate_parameter_path(path).map_err(CloudHypervisorConfigError::UnsafePath)?;
         }
-        let disks = [
-            &self.seed_disk,
-            &self.cw_runtime_disk,
-            &self.image_disk,
-            &self.scratch_disk,
-        ];
+        let disks = [&self.seed_disk, &self.cw_runtime_disk, &self.image_disk];
         for (i, left) in disks.iter().enumerate() {
             for right in &disks[i + 1..] {
                 if left == right {
@@ -167,15 +158,6 @@ impl OciPullVmConfig {
         );
         push_option(
             &mut arguments,
-            "--disk",
-            format!(
-                "path={},readonly=off,direct=off,id=cw-scratch,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
-                display(&self.scratch_disk)?,
-                SCRATCH_DISK_SERIAL,
-            ),
-        );
-        push_option(
-            &mut arguments,
             "--vsock",
             format!(
                 "cid={},socket={},id=cw-vsock",
@@ -191,7 +173,7 @@ impl OciPullVmConfig {
         let command = CommandSpec {
             program: self.executable.clone(),
             arguments,
-            expected_disk_count: 4,
+            expected_disk_count: 3,
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
@@ -202,7 +184,7 @@ impl OciPullVmConfig {
         Ok(command)
     }
 
-    fn paths(&self) -> [&Path; 9] {
+    fn paths(&self) -> [&Path; 8] {
         [
             &self.executable,
             &self.kernel,
@@ -210,7 +192,6 @@ impl OciPullVmConfig {
             &self.seed_disk,
             &self.cw_runtime_disk,
             &self.image_disk,
-            &self.scratch_disk,
             &self.api_socket,
             &self.vsock_socket,
         ]
@@ -229,7 +210,6 @@ mod tests {
             seed_disk: PathBuf::from("/state/runtime/oci-pull/seed.raw"),
             cw_runtime_disk: PathBuf::from("/opt/codewire/runtime/cw-runtime.raw"),
             image_disk: PathBuf::from("/state/runtime/oci-pull/image.raw"),
-            scratch_disk: PathBuf::from("/state/runtime/oci-pull/scratch.raw"),
             api_socket: PathBuf::from("/run/codewire/pull-api/api.sock"),
             vsock_socket: PathBuf::from("/run/codewire/pull-vsock/vsock.sock"),
             vsock_cid: 42,
@@ -247,22 +227,17 @@ mod tests {
     }
 
     #[test]
-    fn oci_pull_vm_attaches_only_four_expected_disks_and_broker_cmdline() {
+    fn oci_pull_vm_attaches_only_three_expected_disks_and_broker_cmdline() {
         let command = config().command().unwrap();
         let arguments = command.arguments();
         let disks = values(arguments, "--disk");
-        assert_eq!(disks.len(), 4);
+        assert_eq!(disks.len(), 3);
         assert!(disks[0].contains("id=cw-seed") && disks[0].contains("readonly=on"));
         assert!(disks[1].contains("id=cw-runtime") && disks[1].contains("readonly=on"));
         assert!(
             disks[2].contains("id=cw-image")
                 && disks[2].contains("readonly=off")
                 && disks[2].contains(&format!("serial={IMAGE_DISK_SERIAL}"))
-        );
-        assert!(
-            disks[3].contains("id=cw-scratch")
-                && disks[3].contains("readonly=off")
-                && disks[3].contains(&format!("serial={SCRATCH_DISK_SERIAL}"))
         );
         let cmdline = values(arguments, "--cmdline");
         assert_eq!(cmdline.len(), 1);
@@ -276,7 +251,7 @@ mod tests {
     #[test]
     fn oci_pull_vm_refuses_aliased_disks() {
         let mut aliased = config();
-        aliased.scratch_disk = aliased.image_disk.clone();
+        aliased.cw_runtime_disk = aliased.image_disk.clone();
         assert!(matches!(
             aliased.command(),
             Err(CloudHypervisorConfigError::AliasedDiskPaths)

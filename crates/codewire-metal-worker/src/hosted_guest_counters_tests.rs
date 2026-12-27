@@ -50,6 +50,10 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
             230_000,
             crate::hosted_guest_golden::DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
         ),
+        warm_pull_vm: crate::hosted_guest_oci_pull::WarmPullVmState::new(false),
+        oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(
+            crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None),
+        ),
     }
 }
 

@@ -124,7 +124,7 @@ mod vmm_netns;
 pub use vmm_netns::PreparedVmmNetnsIsolation;
 mod vmm_netns_launcher;
 #[cfg(target_os = "linux")]
-pub use oci_pull::{OciPullError, OciPullRequest};
+pub use oci_pull::{OciPullError, OciPullRequest, WarmOciPullVm};
 use vmm_netns_launcher::{ChildProcess, VmmChild};
 #[cfg(target_os = "linux")]
 pub use vmm_netns_launcher::{

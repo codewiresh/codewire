@@ -1,26 +1,22 @@
-//! Streaming single-layer OCI pull and confined image-disk unpack for the
+//! Zero-scratch streaming OCI pull and confined image-disk unpack for the
 //! disposable Phase 1 hosted `standard` pull+unpack KVM VM
 //! (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
 //!
 //! Runs exclusively inside KVM (invoked via `cw __guest-oci-pull`). Resolves an
 //! arbitrary OCI image reference through the guest's `cw-egress` network path,
-//! enforces tight hosted compressed/unpacked/layer/timeout bounds, downloads
-//! one compressed layer at a time into a single reusable scratch file, verifies
-//! compressed SHA-256 + uncompressed diff-ID + confined tar safety via
-//! `codewire_vmm_guest_probe::oci_unpack::StreamingImageDiskUnpacker`, and
-//! truncates the scratch file immediately after each layer.
+//! enforces tight hosted compressed/unpacked/layer/timeout bounds, streams
+//! layer 0 directly from HTTP into `StreamingImageDiskUnpacker` while
+//! downloading upcoming layers concurrently in memory (bounded by guest RAM
+//! budget), and verifies compressed SHA-256 + uncompressed diff-ID + confined
+//! tar safety with zero scratch disk I/O.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek as _, SeekFrom, Write as _};
+use std::io;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
 #[path = "streaming_pull/pipeline.rs"]
 mod pipeline;
-
-const SCRATCH_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 use codewire_vmm_guest_probe::image_disk::BuildId;
 use codewire_vmm_guest_probe::oci_unpack::{
@@ -342,7 +338,6 @@ impl PullClient {
         &self,
         image_ref: &str,
         image_dir: &Path,
-        scratch_file_path: &Path,
         build_id: BuildId,
     ) -> Result<StreamingPullOutcome, StreamingPullError> {
         let parsed = RegistryReference::parse_normalized(image_ref)?;
@@ -364,15 +359,8 @@ impl PullClient {
             self.resolve_plan(&parsed, self.upstream_endpoint(&parsed)?)
                 .await?
         };
-        self.unpack_plan(
-            &parsed,
-            plan,
-            &upstream,
-            image_dir,
-            scratch_file_path,
-            build_id,
-        )
-        .await
+        self.unpack_plan(&parsed, plan, &upstream, image_dir, build_id)
+            .await
     }
 
     fn upstream_endpoint(
@@ -507,61 +495,10 @@ impl PullClient {
         plan: ResolvedPullPlan,
         upstream: &PullEndpoint,
         image_dir: &Path,
-        scratch_file_path: &Path,
         build_id: BuildId,
     ) -> Result<StreamingPullOutcome, StreamingPullError> {
-        let mut unpacker = StreamingImageDiskUnpacker::begin(image_dir, self.limits.unpack_limits)?;
-        if plan.layers.len() > 1 {
-            unpacker = pipeline::unpack_layers_pipelined(
-                self,
-                &plan,
-                upstream,
-                scratch_file_path,
-                unpacker,
-            )
-            .await?;
-        } else {
-            let mut scratch = open_scratch_file(scratch_file_path)?;
-            let mut cleanup = ScratchCleanup(scratch_file_path.to_owned());
-            let mut upstream_auth: Option<RegistryAuthHeader> = None;
-
-            for (layer, diff_id) in plan.layers.iter().zip(&plan.diff_ids) {
-                let encoding = layer_encoding(&layer.media_type)?;
-                self.download_layer_with_fallback(
-                    &plan.endpoint,
-                    plan.auth_header.as_ref(),
-                    upstream,
-                    &mut upstream_auth,
-                    layer,
-                    &mut scratch,
-                )
-                .await?;
-                let compressed_sha = sha256_value(&layer.digest)?;
-                let diff_sha = sha256_value(diff_id)?;
-                let expected_size = layer.size;
-                let (returned_unpacker, returned_scratch) =
-                    tokio::task::spawn_blocking(move || -> Result<_, StreamingPullError> {
-                        unpacker.apply_verified_layer(
-                            &mut scratch,
-                            expected_size,
-                            compressed_sha,
-                            diff_sha,
-                            encoding,
-                        )?;
-                        scratch.set_len(0)?;
-                        scratch.seek(SeekFrom::Start(0))?;
-                        Ok((unpacker, scratch))
-                    })
-                    .await
-                    .map_err(|_| {
-                        StreamingPullError::Io(io::Error::other("layer unpack task terminated"))
-                    })??;
-                unpacker = returned_unpacker;
-                scratch = returned_scratch;
-            }
-            drop(scratch);
-            cleanup.remove_now();
-        }
+        let unpacker = StreamingImageDiskUnpacker::begin(image_dir, self.limits.unpack_limits)?;
+        let unpacker = pipeline::unpack_layers_pipelined(self, &plan, upstream, unpacker).await?;
 
         let manifest_sha256 = sha256_value(&plan.manifest_digest)?;
         let setup_arch = match self.architecture {
@@ -581,108 +518,119 @@ impl PullClient {
         })
     }
 
-    async fn download_layer_with_fallback(
+    async fn resolve_shared_upstream_auth(
         &self,
-        endpoint: &PullEndpoint,
-        auth: Option<&RegistryAuthHeader>,
         upstream: &PullEndpoint,
-        upstream_auth: &mut Option<RegistryAuthHeader>,
+        upstream_auth: &tokio::sync::Mutex<Option<RegistryAuthHeader>>,
         descriptor: &ResolvedDescriptor,
-        scratch: &mut File,
-    ) -> Result<(), StreamingPullError> {
-        if !endpoint.via_mirror {
-            return self
-                .download_blob_to_file(endpoint, descriptor, auth, scratch)
-                .await;
-        }
-        scratch.set_len(0)?;
-        scratch.seek(SeekFrom::Start(0))?;
-        match self
-            .download_blob_once(endpoint, descriptor, None, scratch)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(error) if is_mirror_fallback_error(&error) => {
-                eprintln!(
-                    "guest-oci-pull: OCI mirror blob {} failed ({error}); falling back to direct HTTPS pull",
-                    descriptor.digest
-                );
-                if upstream_auth.is_none() {
-                    let blob_url = distribution_url(
-                        &upstream.base,
-                        &upstream.repository,
-                        "blobs",
-                        descriptor.digest.as_str(),
-                    )?;
-                    let probe = self
-                        .send_blob(&blob_url, None, self.limits.document_timeout, false)
-                        .await?;
-                    if probe.status() == StatusCode::UNAUTHORIZED {
-                        *upstream_auth = Some(
-                            self.resolve_unauthorized_auth(probe.headers(), &upstream.repository)
-                                .await?,
-                        );
-                    }
+    ) -> Result<Option<RegistryAuthHeader>, StreamingPullError> {
+        let resolved = {
+            let mut guard = upstream_auth.lock().await;
+            if guard.is_none() {
+                let blob_url = distribution_url(
+                    &upstream.base,
+                    &upstream.repository,
+                    "blobs",
+                    descriptor.digest.as_str(),
+                )?;
+                let probe = self
+                    .send_blob(&blob_url, None, self.limits.document_timeout, false)
+                    .await?;
+                if probe.status() == StatusCode::UNAUTHORIZED {
+                    *guard = Some(
+                        self.resolve_unauthorized_auth(probe.headers(), &upstream.repository)
+                            .await?,
+                    );
                 }
-                self.download_blob_to_file(upstream, descriptor, upstream_auth.as_ref(), scratch)
-                    .await
             }
-            Err(error) => Err(error),
-        }
+            guard.as_ref().map(|h| h.header_value()).transpose()?
+        };
+        Ok(resolved.map(RegistryAuthHeader::Basic))
     }
 
-    pub(super) async fn download_layer_with_shared_fallback(
+    pub(super) async fn open_layer_response_with_shared_fallback(
         &self,
         endpoint: &PullEndpoint,
         auth: Option<&RegistryAuthHeader>,
         upstream: &PullEndpoint,
         upstream_auth: &tokio::sync::Mutex<Option<RegistryAuthHeader>>,
         descriptor: &ResolvedDescriptor,
-        scratch: &mut File,
-    ) -> Result<(), StreamingPullError> {
+    ) -> Result<Response, StreamingPullError> {
         if !endpoint.via_mirror {
-            return self
-                .download_blob_to_file(endpoint, descriptor, auth, scratch)
-                .await;
+            let mut attempt = 1;
+            loop {
+                match self
+                    .open_blob_response(endpoint, descriptor, auth, self.limits.pull_timeout)
+                    .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(RegistryResolverError::Transport) if attempt < BLOB_ATTEMPTS => {
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
-        scratch.set_len(0)?;
-        scratch.seek(SeekFrom::Start(0))?;
         match self
-            .download_blob_once(endpoint, descriptor, None, scratch)
+            .open_blob_response(endpoint, descriptor, None, self.limits.pull_timeout)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(response) => Ok(response),
+            Err(error) => {
+                eprintln!(
+                    "guest-oci-pull: OCI mirror blob {} failed ({error}); falling back to direct HTTPS pull",
+                    descriptor.digest
+                );
+                let auth_header = self
+                    .resolve_shared_upstream_auth(upstream, upstream_auth, descriptor)
+                    .await?;
+                let mut attempt = 1;
+                loop {
+                    match self
+                        .open_blob_response(
+                            upstream,
+                            descriptor,
+                            auth_header.as_ref(),
+                            self.limits.pull_timeout,
+                        )
+                        .await
+                    {
+                        Ok(response) => return Ok(response),
+                        Err(RegistryResolverError::Transport) if attempt < BLOB_ATTEMPTS => {
+                            attempt += 1;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) async fn download_layer_bytes_with_shared_fallback(
+        &self,
+        endpoint: &PullEndpoint,
+        auth: Option<&RegistryAuthHeader>,
+        upstream: &PullEndpoint,
+        upstream_auth: &tokio::sync::Mutex<Option<RegistryAuthHeader>>,
+        descriptor: &ResolvedDescriptor,
+    ) -> Result<Vec<u8>, StreamingPullError> {
+        if !endpoint.via_mirror {
+            return self.download_blob_to_vec(endpoint, descriptor, auth).await;
+        }
+        match self
+            .download_blob_vec_once(endpoint, descriptor, None)
+            .await
+        {
+            Ok(bytes) => Ok(bytes),
             Err(error) if is_mirror_fallback_error(&error) => {
                 eprintln!(
                     "guest-oci-pull: OCI mirror blob {} failed ({error}); falling back to direct HTTPS pull",
                     descriptor.digest
                 );
-                let resolved = {
-                    let mut guard = upstream_auth.lock().await;
-                    if guard.is_none() {
-                        let blob_url = distribution_url(
-                            &upstream.base,
-                            &upstream.repository,
-                            "blobs",
-                            descriptor.digest.as_str(),
-                        )?;
-                        let probe = self
-                            .send_blob(&blob_url, None, self.limits.document_timeout, false)
-                            .await?;
-                        if probe.status() == StatusCode::UNAUTHORIZED {
-                            *guard = Some(
-                                self.resolve_unauthorized_auth(
-                                    probe.headers(),
-                                    &upstream.repository,
-                                )
-                                .await?,
-                            );
-                        }
-                    }
-                    guard.as_ref().map(|h| h.header_value()).transpose()?
-                };
-                let auth_header = resolved.map(RegistryAuthHeader::Basic);
-                self.download_blob_to_file(upstream, descriptor, auth_header.as_ref(), scratch)
+                let auth_header = self
+                    .resolve_shared_upstream_auth(upstream, upstream_auth, descriptor)
+                    .await?;
+                self.download_blob_to_vec(upstream, descriptor, auth_header.as_ref())
                     .await
             }
             Err(error) => Err(error),
@@ -895,22 +843,19 @@ impl PullClient {
         Ok(bytes)
     }
 
-    async fn download_blob_to_file(
+    async fn download_blob_to_vec(
         &self,
         endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
-        scratch: &mut File,
-    ) -> Result<(), StreamingPullError> {
+    ) -> Result<Vec<u8>, StreamingPullError> {
         let mut attempt = 1;
         loop {
-            scratch.set_len(0)?;
-            scratch.seek(SeekFrom::Start(0))?;
             match self
-                .download_blob_once(endpoint, descriptor, auth, scratch)
+                .download_blob_vec_once(endpoint, descriptor, auth)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(bytes) => return Ok(bytes),
                 Err(StreamingPullError::Registry(RegistryResolverError::Transport))
                     if attempt < BLOB_ATTEMPTS =>
                 {
@@ -921,18 +866,18 @@ impl PullClient {
         }
     }
 
-    async fn download_blob_once(
+    async fn download_blob_vec_once(
         &self,
         endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
-        scratch: &mut File,
-    ) -> Result<(), StreamingPullError> {
+    ) -> Result<Vec<u8>, StreamingPullError> {
         let response = self
             .open_blob_response(endpoint, descriptor, auth, self.limits.pull_timeout)
             .await?;
         let mut stream = response.bytes_stream();
-        let mut writer = BufWriter::with_capacity(SCRATCH_WRITE_BUFFER_BYTES, &mut *scratch);
+        let cap = usize::try_from(descriptor.size).unwrap_or(0);
+        let mut out = Vec::with_capacity(cap);
         let mut written = 0_u64;
         let mut digest = Sha256::new();
         while let Some(chunk) = stream.next().await {
@@ -943,12 +888,10 @@ impl PullClient {
             if next_written > descriptor.size {
                 return Err(RegistryResolverError::DescriptorMismatch.into());
             }
-            writer.write_all(&chunk)?;
+            out.extend_from_slice(&chunk);
             digest.update(&chunk);
             written = next_written;
         }
-        writer.flush()?;
-        drop(writer);
         if written != descriptor.size {
             return Err(RegistryResolverError::Transport.into());
         }
@@ -956,7 +899,7 @@ impl PullClient {
         if actual != descriptor.digest {
             return Err(RegistryResolverError::DigestMismatch.into());
         }
-        Ok(())
+        Ok(out)
     }
 
     async fn open_blob_response(
@@ -1036,42 +979,16 @@ struct FetchedDocument {
     bytes: Vec<u8>,
 }
 
-struct ScratchCleanup(std::path::PathBuf);
-
-impl ScratchCleanup {
-    fn remove_now(&mut self) {
-        let _ = fs::remove_file(&self.0); // Best-effort scratch cleanup.
-        self.0.clear();
-    }
-}
-
-impl Drop for ScratchCleanup {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0); // Best-effort scratch cleanup on error/drop.
-        }
-    }
-}
-
-/// Pull an arbitrary OCI image reference and unpack it layer by layer onto
-/// `image_dir`, using `scratch_file_path` to hold at most one compressed layer
-/// at a time. Enforces `limits.pull_timeout` end-to-end.
+/// Pull an arbitrary OCI image reference and stream-unpack it layer by layer
+/// onto `image_dir` with zero scratch disk I/O. Enforces `limits.pull_timeout`
+/// end-to-end.
 pub async fn pull_and_unpack_image_disk(
     image_ref: &str,
     image_dir: &Path,
-    scratch_file_path: &Path,
     build_id: BuildId,
     limits: StreamingPullLimits,
 ) -> Result<StreamingPullOutcome, StreamingPullError> {
-    pull_and_unpack_image_disk_with_auth(
-        image_ref,
-        image_dir,
-        scratch_file_path,
-        build_id,
-        limits,
-        None,
-    )
-    .await
+    pull_and_unpack_image_disk_with_auth(image_ref, image_dir, build_id, limits, None).await
 }
 
 /// [`pull_and_unpack_image_disk`] with optional private registry authentication
@@ -1080,21 +997,12 @@ pub async fn pull_and_unpack_image_disk(
 pub async fn pull_and_unpack_image_disk_with_auth(
     image_ref: &str,
     image_dir: &Path,
-    scratch_file_path: &Path,
     build_id: BuildId,
     limits: StreamingPullLimits,
     auth: Option<OciPullAuth>,
 ) -> Result<StreamingPullOutcome, StreamingPullError> {
-    pull_and_unpack_image_disk_with_options(
-        image_ref,
-        image_dir,
-        scratch_file_path,
-        build_id,
-        limits,
-        auth,
-        None,
-    )
-    .await
+    pull_and_unpack_image_disk_with_options(image_ref, image_dir, build_id, limits, auth, None)
+        .await
 }
 
 /// [`pull_and_unpack_image_disk_with_auth`] with an optional in-cluster
@@ -1103,7 +1011,6 @@ pub async fn pull_and_unpack_image_disk_with_auth(
 pub async fn pull_and_unpack_image_disk_with_options(
     image_ref: &str,
     image_dir: &Path,
-    scratch_file_path: &Path,
     build_id: BuildId,
     limits: StreamingPullLimits,
     auth: Option<OciPullAuth>,
@@ -1112,7 +1019,7 @@ pub async fn pull_and_unpack_image_disk_with_options(
     let client = PullClient::new(limits, auth, oci_mirror_addr)?;
     tokio::time::timeout(
         limits.pull_timeout,
-        client.pull_and_unpack(image_ref, image_dir, scratch_file_path, build_id),
+        client.pull_and_unpack(image_ref, image_dir, build_id),
     )
     .await
     .map_err(|_| StreamingPullError::Timeout)?
@@ -1157,17 +1064,6 @@ fn is_mirror_fallback_error(error: &StreamingPullError) -> bool {
     matches!(error, StreamingPullError::Registry(_))
 }
 
-fn open_scratch_file(path: &Path) -> io::Result<File> {
-    let _ = fs::remove_file(path); // Clear any abandoned scratch file from a crashed pull.
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-}
-
 fn layer_encoding(media_type: &str) -> Result<LayerEncoding, StreamingPullError> {
     match media_type {
         OCI_LAYER => Ok(LayerEncoding::Tar),
@@ -1185,6 +1081,9 @@ fn sha256_value(digest: &Sha256Digest) -> Result<Sha256Value, RegistryResolverEr
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::Write as _;
+
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
@@ -1318,8 +1217,6 @@ mod tests {
         }
 
         let image_dir = tempfile::tempdir().unwrap();
-        let scratch_dir = tempfile::tempdir().unwrap();
-        let scratch_path = scratch_dir.path().join("layer.scratch");
         let client = PullClient::for_test(
             base,
             OciArchitecture::Amd64,
@@ -1328,7 +1225,7 @@ mod tests {
         .unwrap();
 
         let outcome = client
-            .pull_and_unpack("ubuntu:24.04", image_dir.path(), &scratch_path, [0x55; 16])
+            .pull_and_unpack("ubuntu:24.04", image_dir.path(), [0x55; 16])
             .await
             .unwrap();
         assert_eq!(
@@ -1340,7 +1237,6 @@ mod tests {
             outcome.total_compressed_bytes,
             (layer1_gz.len() + layer2_zst.len()) as u64
         );
-        assert!(!scratch_path.exists());
         assert_eq!(
             fs::read_to_string(image_dir.path().join("lower/etc/os-release")).unwrap(),
             "NAME=CustomOS\n"
@@ -1402,14 +1298,8 @@ mod tests {
         limits.max_compressed_layer_bytes = 16;
         let client = PullClient::for_test(base, OciArchitecture::Amd64, limits).unwrap();
         let image_dir = tempfile::tempdir().unwrap();
-        let scratch_dir = tempfile::tempdir().unwrap();
         let err = client
-            .pull_and_unpack(
-                "ubuntu",
-                image_dir.path(),
-                &scratch_dir.path().join("layer.scratch"),
-                [0x11; 16],
-            )
+            .pull_and_unpack("ubuntu", image_dir.path(), [0x11; 16])
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1484,14 +1374,8 @@ mod tests {
         )
         .unwrap();
         let image_dir = tempfile::tempdir().unwrap();
-        let scratch_dir = tempfile::tempdir().unwrap();
         let outcome = client
-            .pull_and_unpack(
-                "alpine:3.21",
-                image_dir.path(),
-                &scratch_dir.path().join("layer.scratch"),
-                [0x22; 16],
-            )
+            .pull_and_unpack("alpine:3.21", image_dir.path(), [0x22; 16])
             .await
             .unwrap();
         assert_eq!(outcome.canonical_reference, "docker.io/library/alpine:3.21");
@@ -1520,12 +1404,7 @@ mod tests {
         .unwrap();
         let fallback_dir = tempfile::tempdir().unwrap();
         let fallback_outcome = fallback_client
-            .pull_and_unpack(
-                "alpine:3.21",
-                fallback_dir.path(),
-                &scratch_dir.path().join("fallback.scratch"),
-                [0x33; 16],
-            )
+            .pull_and_unpack("alpine:3.21", fallback_dir.path(), [0x33; 16])
             .await
             .unwrap();
         assert_eq!(
@@ -1559,14 +1438,8 @@ mod tests {
         )
         .unwrap();
         let dir1 = tempfile::tempdir().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
         auth_client
-            .pull_and_unpack(
-                "alpine:3.21",
-                dir1.path(),
-                &scratch.path().join("auth.scratch"),
-                [0x44; 16],
-            )
+            .pull_and_unpack("alpine:3.21", dir1.path(), [0x44; 16])
             .await
             .unwrap();
         assert!(mirror.received_requests().await.unwrap().is_empty());
@@ -1585,7 +1458,6 @@ mod tests {
             .pull_and_unpack(
                 "registry.example.com/team/custom:1.0",
                 dir2.path(),
-                &scratch.path().join("custom.scratch"),
                 [0x55; 16],
             )
             .await
@@ -1698,8 +1570,6 @@ mod tests {
             .await;
 
         let image_dir = tempfile::tempdir().unwrap();
-        let scratch_dir = tempfile::tempdir().unwrap();
-        let scratch_path = scratch_dir.path().join("layer.blob");
         let client = PullClient::for_test(
             base,
             OciArchitecture::Amd64,
@@ -1707,7 +1577,7 @@ mod tests {
         )
         .unwrap();
         let outcome = client
-            .pull_and_unpack("multi:latest", image_dir.path(), &scratch_path, [0x77; 16])
+            .pull_and_unpack("multi:latest", image_dir.path(), [0x77; 16])
             .await
             .unwrap();
         assert_eq!(outcome.layer_count, 5);
@@ -1724,8 +1594,5 @@ mod tests {
             fs::read(image_dir.path().join("lower/etc/layer4.txt")).unwrap(),
             b"4"
         );
-        // All per-layer scratch files must be deleted after unpack.
-        let leftover: Vec<_> = fs::read_dir(scratch_dir.path()).unwrap().collect();
-        assert!(leftover.is_empty(), "leftover scratch files: {leftover:?}");
     }
 }

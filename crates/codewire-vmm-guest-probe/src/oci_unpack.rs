@@ -128,7 +128,27 @@ impl StreamingImageDiskUnpacker {
         if actual_len != expected_compressed_size {
             return Err(OciUnpackError::TruncatedLayer);
         }
+        compressed.seek(SeekFrom::Start(0))?;
+        self.apply_verified_layer_reader(
+            io::Read::by_ref(compressed),
+            expected_compressed_size,
+            expected_compressed_sha256,
+            expected_diff_id,
+            encoding,
+        )
+    }
 
+    /// Stream-verify a single compressed layer from any sequential `Read`
+    /// source (e.g. a live HTTP chunk channel or in-memory buffer, with zero
+    /// scratch disk I/O) and unpack it into `<image_dir>/lower`.
+    pub fn apply_verified_layer_reader<R: io::Read>(
+        &mut self,
+        reader: R,
+        expected_compressed_size: u64,
+        expected_compressed_sha256: Sha256Value,
+        expected_diff_id: Sha256Value,
+        encoding: LayerEncoding,
+    ) -> Result<u64, OciUnpackError> {
         let remaining_image = self
             .limits
             .max_image_uncompressed_bytes
@@ -149,9 +169,7 @@ impl StreamingImageDiskUnpacker {
         // compressed-SHA-256, diff-ID, tar safety, whiteout, and budget checks.
         // Completion (`rootfs.complete`) is only published by `finish()` after
         // every layer passes all verifications.
-        compressed.seek(SeekFrom::Start(0))?;
-        let buffered =
-            BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, io::Read::by_ref(compressed));
+        let buffered = BufReader::with_capacity(UNPACK_READ_BUFFER_BYTES, reader);
         let mut range = CompressedHashingReader::new(buffered.take(expected_compressed_size));
         let streamed = match encoding {
             LayerEncoding::Tar => self.writer.apply_layer_streaming(
@@ -680,5 +698,50 @@ mod tests {
             Err(OciUnpackError::Archive(_))
         ));
         assert!(!dir.path().join(COMPLETION_FILE).exists());
+    }
+
+    #[test]
+    fn apply_verified_layer_reader_streams_non_seekable_gzip_and_rejects_mismatch() {
+        struct NonSeekable<'a>(&'a [u8]);
+        impl io::Read for NonSeekable<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.len().min(buf.len()).min(17);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let layer_tar = tar_entries(&[("etc/streamed.txt", b"zero-scratch-zlib-rs")]);
+        let layer_gz = gzip(&layer_tar);
+        let mut unpacker =
+            StreamingImageDiskUnpacker::begin(dir.path(), OciUnpackLimits::HOSTED_DEFAULT).unwrap();
+
+        let bytes = unpacker
+            .apply_verified_layer_reader(
+                NonSeekable(&layer_gz),
+                layer_gz.len() as u64,
+                Sha256Value::calculate(&layer_gz),
+                Sha256Value::calculate(&layer_tar),
+                LayerEncoding::Gzip,
+            )
+            .unwrap();
+        assert_eq!(bytes, layer_tar.len() as u64);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("lower/etc/streamed.txt")).unwrap(),
+            "zero-scratch-zlib-rs"
+        );
+
+        let err = unpacker
+            .apply_verified_layer_reader(
+                NonSeekable(&layer_gz),
+                layer_gz.len() as u64,
+                Sha256Value::calculate(b"wrong-compressed-sha"),
+                Sha256Value::calculate(&layer_tar),
+                LayerEncoding::Gzip,
+            )
+            .unwrap_err();
+        assert!(matches!(err, OciUnpackError::CompressedDigestMismatch));
     }
 }

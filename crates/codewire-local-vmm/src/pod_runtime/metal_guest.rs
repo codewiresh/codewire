@@ -28,7 +28,9 @@ use super::{
     guest_log, hibernate, hosted, oci_pull,
 };
 use crate::image_disk::{CustomImageDiskRecord, admit_custom};
-use crate::runner::{CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm};
+use crate::runner::{
+    CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm, WarmOciPullVm,
+};
 use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES, CHECKPOINT_VMM_OPTIONAL_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
@@ -255,6 +257,37 @@ pub struct MetalOciPullSpec {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub target_directory: PathBuf,
+}
+
+/// Inputs for pre-booting a zero-secret, single-use Phase 1 OCI pull VM parked
+/// with a pre-assigned sparse staging `image.raw` disk.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetalWarmOciPullSpec {
+    pub engine_root: PathBuf,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+}
+
+/// Handle to a pre-booted, zero-secret Phase 1 OCI pull VM awaiting one
+/// [`execute_metal_oci_pull_on_warm_vm`] call.
+pub struct MetalWarmOciPullVm {
+    vm: WarmOciPullVm,
+    cw_runtime_catalog_generation: String,
+}
+
+impl MetalWarmOciPullVm {
+    pub fn pid(&self) -> u32 {
+        self.vm.pid()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.vm.is_alive()
+    }
+
+    pub async fn stop(self) {
+        self.vm.stop().await;
+    }
 }
 
 /// Shape inputs for booting an unclaimed standby VM (zero tenant identity or
@@ -930,6 +963,104 @@ pub async fn boot_metal_hosted_vm_with_records(
     activate_metal_hosted_standby_with_records(standby, cfg, spec, record_sink).await
 }
 
+fn build_metal_oci_pull_request(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalOciPullSpec,
+    catalog: String,
+) -> Result<OciPullRequest, PodRuntimeError> {
+    let egress_stream_addr: SocketAddrV4 = cfg
+        .hosted_env
+        .get(codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV)
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|addr| cfg.platform_peers.contains(addr))
+        .ok_or(PodRuntimeError::Setting(
+            codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV,
+        ))?;
+    let cluster_dns_ip: Option<Ipv4Addr> = cfg
+        .hosted_env
+        .get(codewire_daemon_proto::CLUSTER_DNS_IP_ENV)
+        .and_then(|raw| raw.trim().parse().ok());
+    let oci_mirror_addr = resolve_metal_oci_mirror_addr(cfg)?;
+    if spec.egress_token.trim().is_empty() || spec.pod_uid.is_nil() {
+        return Err(PodRuntimeError::Setting("metal oci pull credentials"));
+    }
+    Ok(OciPullRequest {
+        image_reference: spec.image_reference.clone(),
+        pod_uid: spec.pod_uid,
+        egress_stream_addr,
+        cluster_dns_ip,
+        oci_mirror_addr,
+        egress_token: Zeroizing::new(spec.egress_token.clone()),
+        cw_runtime_catalog_generation: catalog,
+        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2),
+        memory_mib: spec.memory_mib.max(1024),
+        target_directory: spec.target_directory.clone(),
+        network_worker_executable: Some(cfg.cw_binary.clone()),
+    })
+}
+
+/// Pre-boot a zero-secret, single-use Phase 1 OCI pull VM with a pre-assigned
+/// sparse staging `image.raw` disk.
+pub async fn boot_metal_warm_oci_pull_vm(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalWarmOciPullSpec,
+) -> Result<MetalWarmOciPullVm, PodRuntimeError> {
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let vcpus = u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2);
+    let memory_mib = spec.memory_mib.max(1024);
+    let t_boot = Instant::now();
+    let vm = runner
+        .boot_warm_oci_pull_vm(&catalog, vcpus, memory_mib, std::future::pending())
+        .await?;
+    eprintln!(
+        "metal-hosted-timing: phase=oci-pull-warm-boot pid={} boot_ms={}",
+        vm.pid(),
+        t_boot.elapsed().as_millis(),
+    );
+    Ok(MetalWarmOciPullVm {
+        vm,
+        cw_runtime_catalog_generation: catalog,
+    })
+}
+
+/// Execute a single OCI pull+unpack on a pre-booted [`MetalWarmOciPullVm`],
+/// consuming it so the VM is never reused across pulls.
+pub async fn execute_metal_oci_pull_on_warm_vm(
+    vm: MetalWarmOciPullVm,
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalOciPullSpec,
+) -> Result<CustomImageDiskRecord, PodRuntimeError> {
+    let request = build_metal_oci_pull_request(cfg, spec, vm.cw_runtime_catalog_generation)?;
+    let t_pull = Instant::now();
+    let admitted =
+        CloudHypervisorRunner::execute_oci_pull_on_warm_vm(vm.vm, request, std::future::pending())
+            .await?;
+    eprintln!(
+        "metal-hosted-timing: phase=oci-pull-warm image={} build_id={} pull_ms={}",
+        admitted.record.image_reference,
+        admitted.record.build_id,
+        t_pull.elapsed().as_millis(),
+    );
+    Ok(admitted.record)
+}
+
 /// Run the isolated Phase 1 arbitrary-OCI pull+unpack VM for `metal-v2`,
 /// streaming layers through `cw-egress` (`StreamPurpose::ImagePull`) and
 /// sealing `image.raw` (`0400`) + host-owned `record.json` into
@@ -956,35 +1087,7 @@ pub async fn pull_metal_oci_image(
 
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
-    let egress_stream_addr: SocketAddrV4 = cfg
-        .hosted_env
-        .get(codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV)
-        .and_then(|raw| raw.trim().parse().ok())
-        .filter(|addr| cfg.platform_peers.contains(addr))
-        .ok_or(PodRuntimeError::Setting(
-            codewire_daemon_proto::EGRESS_STREAM_ADDR_ENV,
-        ))?;
-    let cluster_dns_ip: Option<Ipv4Addr> = cfg
-        .hosted_env
-        .get(codewire_daemon_proto::CLUSTER_DNS_IP_ENV)
-        .and_then(|raw| raw.trim().parse().ok());
-    let oci_mirror_addr = resolve_metal_oci_mirror_addr(cfg)?;
-    if spec.egress_token.trim().is_empty() || spec.pod_uid.is_nil() {
-        return Err(PodRuntimeError::Setting("metal oci pull credentials"));
-    }
-    let request = OciPullRequest {
-        image_reference: spec.image_reference.clone(),
-        pod_uid: spec.pod_uid,
-        egress_stream_addr,
-        cluster_dns_ip,
-        oci_mirror_addr,
-        egress_token: Zeroizing::new(spec.egress_token.clone()),
-        cw_runtime_catalog_generation: catalog,
-        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2),
-        memory_mib: spec.memory_mib.max(1024),
-        target_directory: spec.target_directory.clone(),
-        network_worker_executable: Some(cfg.cw_binary.clone()),
-    };
+    let request = build_metal_oci_pull_request(cfg, spec, catalog)?;
     let t_pull = Instant::now();
     let admitted = runner
         .run_oci_pull_vm(request, std::future::pending())
