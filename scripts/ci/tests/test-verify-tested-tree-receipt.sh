@@ -126,6 +126,25 @@ case "$url" in
         ;;
     esac
     ;;
+  */pulls/*)
+    case "$mode" in
+      missing_pr)
+        status=404
+        body='{"message":"not found"}'
+        ;;
+      mq_closed_pr)
+        body="{\"number\":${FIXTURE_PR_NUMBER},\"merged\":true,\"state\":\"closed\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"codewire/codewire\"}},\"head\":{\"sha\":\"${FIXTURE_HEAD_SHA}\",\"repo\":{\"full_name\":\"codewire/codewire\"}}}"
+        ;;
+      mq_fork_pr)
+        body="{\"number\":${FIXTURE_PR_NUMBER},\"merged\":false,\"state\":\"open\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"codewire/codewire\"}},\"head\":{\"sha\":\"${FIXTURE_HEAD_SHA}\",\"repo\":{\"full_name\":\"fork/codewire\"}}}"
+        ;;
+      *)
+        head_sha="$FIXTURE_HEAD_SHA"
+        if [ "$mode" = stale_head ]; then head_sha="$FIXTURE_BASE_SHA"; fi
+        body="{\"number\":${FIXTURE_PR_NUMBER},\"merged\":false,\"state\":\"open\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"codewire/codewire\"}},\"head\":{\"sha\":\"${head_sha}\",\"repo\":{\"full_name\":\"codewire/codewire\"}}}"
+        ;;
+    esac
+    ;;
   */actions/runs\?*)
     case "$url" in
       *"head_sha=${FIXTURE_HEAD_SHA}"*'workflow_id=ci.yaml'*)
@@ -369,6 +388,109 @@ done
 grep -Fq 'full main verification required (receipt-control-change)' \
   "$TMP/emitter_self_certification.log" || {
   echo 'a receipt emitter change was not treated as receipt control' >&2
+  exit 1
+}
+
+# Solo merge-queue (refs/heads/mq/*) bit-identical tree fast-path tests:
+# a single-squash mq/* batch whose sole parent is PUSH_BASE and whose tree
+# matches an open same-repo PR's exact green receipt reuses that PR's verdict.
+mq_solo_commit="$(printf 'feat: solo squash (#42)\n\nReviewed-on: #42\n' \
+  | git -C "$repo" commit-tree "$tested_tree" -p "$base_sha")"
+mq_multi_commit="$(printf 'feat: second squash (#42)\n\nReviewed-on: #42\n' \
+  | git -C "$repo" commit-tree "$tested_tree" -p "$mq_solo_commit")"
+mq_no_trailer="$(printf 'feat: no trailer (#42)\n' \
+  | git -C "$repo" commit-tree "$tested_tree" -p "$base_sha")"
+mq_dup_trailer="$(printf 'feat: dup\n\nReviewed-on: #42\nReviewed-on: #43\n' \
+  | git -C "$repo" commit-tree "$tested_tree" -p "$base_sha")"
+mq_tree_mismatch="$(printf 'feat: wrong tree (#42)\n\nReviewed-on: #42\n' \
+  | git -C "$repo" commit-tree "$base_tree" -p "$base_sha")"
+mq_control_commit="$(printf 'ci: control (#43)\n\nReviewed-on: #43\n' \
+  | git -C "$repo" commit-tree "$control_tree" -p "$base_sha")"
+
+run_mq_case() {
+  local name="$1" expected="$2" mq_sha="$3" pr="$4" head="$5" mode="$6"
+  local push_base="${7:-$base_sha}"
+  local verification_selection="${8:-|valid:v3|policy|rust|complete|}"
+  local mq_ref="${9:-refs/heads/mq/1798381001788}"
+  local output="$TMP/${name}.out" log="$TMP/${name}.log"
+  local tested_tree receipt_json receipt_b64
+
+  tested_tree="$(git -C "$repo" rev-parse "${head}^{tree}")"
+  receipt_json="$(jq -cn \
+    --arg repository codewire/codewire \
+    --argjson pr "$pr" \
+    --arg workflow "ci.yaml@refs/pull/${pr}/head" \
+    --arg base "$base_sha" \
+    --arg head "$head" \
+    --arg tree "$tested_tree" '
+      {
+        schema: "codewire.ci-verification-receipt/v1",
+        repository: $repository,
+        event: "pull_request",
+        pull_request: $pr,
+        workflow_path: $workflow,
+        run: {id: 501, attempt: 1, job: "Required verification"},
+        source: {base_commit: $base, head_commit: $head, head_tree: $tree}
+      }
+    ')"
+  receipt_b64="$(printf '%s' "$receipt_json" | base64 -w0)"
+  git -C "$repo" checkout -q --detach "$mq_sha"
+  : > "$output"
+  if ! (cd "$repo" && env \
+      PATH="$mock_bin:$PATH" \
+      FIXTURE_MODE="$mode" \
+      FIXTURE_MERGE_SHA="$mq_sha" \
+      FIXTURE_HEAD_SHA="$head" \
+      FIXTURE_BASE_SHA="$base_sha" \
+      FIXTURE_PR_NUMBER="$pr" \
+      FIXTURE_RECEIPT_B64="$receipt_b64" \
+      FIXTURE_MQ_RECEIPT_B64='' \
+      GITEA_TOKEN=fixture-token \
+      PUSH_VERIFIED_BASE='' \
+      PUSH_BASE="$push_base" \
+      VERIFICATION_SELECTION="$verification_selection" \
+      GITHUB_EVENT_NAME=push \
+      GITHUB_REF="$mq_ref" \
+      GITHUB_SHA="$mq_sha" \
+      GITHUB_REPOSITORY=codewire/codewire \
+      GITHUB_SERVER_URL=https://git.test \
+      GITHUB_OUTPUT="$output" \
+      VERIFICATION_REMOTE=origin \
+      "$CHECK") >"$log" 2>&1; then
+    echo "$name: mq receipt checker returned failure" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  grep -Fxq "tested_tree_receipt=${expected}" "$output" || {
+    echo "$name: expected ${expected}" >&2
+    cat "$output" >&2
+    cat "$log" >&2
+    exit 1
+  }
+  if [ "$expected" = accepted ]; then
+    grep -Fxq "tested_tree_pr=${pr}" "$output"
+    grep -Fxq "tested_tree_head=${head}" "$output"
+    grep -Fxq "tested_tree_run=501" "$output"
+  fi
+}
+
+run_mq_case mq_solo_accepted accepted "$mq_solo_commit" 42 "$tested_head" success
+run_mq_case mq_solo_multi_batch fallback "$mq_multi_commit" 42 "$tested_head" success "$base_sha"
+run_mq_case mq_solo_no_trailer fallback "$mq_no_trailer" 42 "$tested_head" success
+run_mq_case mq_solo_dup_trailer fallback "$mq_dup_trailer" 42 "$tested_head" success
+run_mq_case mq_solo_tree_mismatch fallback "$mq_tree_mismatch" 42 "$tested_head" success
+run_mq_case mq_solo_closed_pr fallback "$mq_solo_commit" 42 "$tested_head" mq_closed_pr
+run_mq_case mq_solo_fork_pr fallback "$mq_solo_commit" 42 "$tested_head" mq_fork_pr
+run_mq_case mq_solo_stale_head fallback "$mq_solo_commit" 42 "$tested_head" stale_head
+run_mq_case mq_solo_control_change fallback "$mq_control_commit" 43 "$control_head" success
+run_mq_case mq_solo_kind_selected fallback "$mq_solo_commit" 42 "$tested_head" success "$base_sha" '|valid:v3|policy|kind|complete|'
+run_mq_case mq_solo_bad_ref fallback "$mq_solo_commit" 42 "$tested_head" success "$base_sha" '|valid:v3|policy|complete|' 'refs/heads/mq/bad/branch'
+grep -Fq 'full main verification required (mq-not-solo-batch)' "$TMP/mq_solo_multi_batch.log" || {
+  echo 'multi-PR mq batch did not fall back with mq-not-solo-batch' >&2
+  exit 1
+}
+grep -Fq 'full main verification required (receipt-control-change)' "$TMP/mq_solo_control_change.log" || {
+  echo 'mq receipt-control change did not fall back with receipt-control-change' >&2
   exit 1
 }
 

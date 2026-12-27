@@ -122,8 +122,9 @@ jobs:
       cw_package_selected: ${{ steps.select.outputs.cw_package_selected }}
       desktop_package_state: ${{ steps.select.outputs.desktop_package_state }}
       desktop_package_selected: ${{ steps.select.outputs.desktop_package_selected }}
-      # The receipt is checked only on a push to main; any other run falls
-      # back to full verification, as the checker itself answered.
+      # The receipt is checked on a push to main or a solo merge-queue batch;
+      # any other run falls back to full verification, as the checker itself
+      # answered.
       tested_tree_receipt: ${{ steps.receipt.outputs.tested_tree_receipt || 'fallback' }}
       tested_tree_reason: ${{ steps.receipt.outputs.tested_tree_reason }}
       tested_tree_pr: ${{ steps.receipt.outputs.tested_tree_pr }}
@@ -473,23 +474,30 @@ jobs:
             cat "$facts_output" >> "$workflow_output"
           fi
 
-      # Only a push to main can carry a tested-tree receipt; for every other
-      # run the checker printed "fallback" and stopped, a 5 s step of runner
-      # overhead on each pull request (codewire#5311).
+      # Only a push to main or a solo merge-queue batch (refs/heads/mq/*) can
+      # carry a tested-tree receipt; pull requests skip this step to avoid 5 s
+      # of runner overhead (codewire#5311). On mq/*, only the trusted main
+      # base's copy ever runs with GITEA_TOKEN.
       - name: Verify exact tested-tree receipt
         id: receipt
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/')) }}
         env:
           GITEA_TOKEN: ${{ github.token }}
-          # A receipt covers only its pull request's change, so it stands for
-          # a push only when main CI verified the commit it merged onto.
+          # A receipt covers only its pull request's change: on main, main CI
+          # must have verified the commit it merged onto; on mq/*, the batch
+          # must be a single squash directly on its main base commit.
           PUSH_VERIFIED_BASE: ${{ steps.select.outputs.push_verified_base }}
+          PUSH_BASE: ${{ steps.batch.outputs.base }}
           VERIFICATION_SELECTION: ${{ steps.select.outputs.selection }}
         run: |
           set -euo pipefail
-          receipt_checker='scripts/ci/receipts/verify-tested-tree-receipt.sh'
-          if [ -f .trusted-ci-policy/scripts/ci/receipts/verify-tested-tree-receipt.sh ]; then
-            receipt_checker='.trusted-ci-policy/scripts/ci/receipts/verify-tested-tree-receipt.sh'
+          receipt_checker='.trusted-ci-policy/scripts/ci/receipts/verify-tested-tree-receipt.sh'
+          if [ ! -f "$receipt_checker" ]; then
+            if [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; then
+              printf 'tested_tree_receipt=fallback\ntested_tree_reason=trusted-checker-unavailable\ntested_tree_pr=\ntested_tree_head=\ntested_tree_run=\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            receipt_checker='scripts/ci/receipts/verify-tested-tree-receipt.sh'
           fi
           "$receipt_checker"
 

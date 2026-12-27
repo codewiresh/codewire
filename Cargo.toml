@@ -421,6 +421,14 @@ opt-level = 2
 [profile.dev.package.prost-reflect]
 opt-level = 2
 
+# `[profile.dev.package.*]` overrides do not apply to `[build-dependencies]` or
+# proc-macros. Optimizing build scripts (codewire-proto's 57-file protox +
+# connectrpc-build codegen, ~22 s unoptimized per leg) and proc-macros
+# (serde_derive, sqlx-macros, clap_derive) at level 1 keeps cold compile cost
+# low while shortening codegen and macro expansion across warm CI legs (#3013).
+[profile.dev.build-override]
+opt-level = 1
+
 # In-process VMM RPC fixtures admit their own test executable. Omit linked
 # debug information so it fits the unchanged 256MiB executable bound.
 [profile.test.package.codewire-local-vmm]

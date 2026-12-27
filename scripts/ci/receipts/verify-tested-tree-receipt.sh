@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Reuse exact PR-head verification only when canonical main has the same tree.
+# Reuse exact PR-head verification only when canonical main or a solo
+# merge-queue batch (refs/heads/mq/*) has the exact same tree on the same base.
 set -euo pipefail
 
 tmp="$(mktemp -d)"
@@ -36,7 +37,14 @@ case "${GITHUB_EVENT_NAME:-}" in
   push) ;;
   *) fallback 'not-main-push' ;;
 esac
-[ "${GITHUB_REF:-}" = 'refs/heads/main' ] || fallback 'not-main-push'
+is_mq_push=false
+if [ "${GITHUB_REF:-}" = 'refs/heads/main' ]; then
+  :
+elif [[ "${GITHUB_REF:-}" =~ ^refs/heads/mq/[0-9A-Za-z._-]+$ ]]; then
+  is_mq_push=true
+else
+  fallback 'not-main-push'
+fi
 
 canonical_sha="${GITHUB_SHA:-}"
 [[ "$canonical_sha" =~ ^[0-9a-f]{40}$ ]] || fallback 'invalid-canonical-sha'
@@ -70,10 +78,21 @@ case "${#commit_line[@]}" in
     ;;
 esac
 
-# A receipt covers only its pull request's change. Its parent must be the
-# newest main commit main CI verified (main-ci-verdict.py base); otherwise
-# commits between them went unverified and the push verifies them (#3176).
-[ "${PUSH_VERIFIED_BASE:-}" = "$parent_sha" ] || fallback 'parent-not-verified'
+# A receipt covers only its pull request's change. On main, its parent must be
+# the newest main commit main CI verified (main-ci-verdict.py base); otherwise
+# commits between them went unverified and the push verifies them (#3176). On a
+# merge-queue branch (refs/heads/mq/*), only a solo single-squash batch whose
+# sole parent equals its main base commit (PUSH_BASE) may reuse its PR receipt.
+if [ "$is_mq_push" = true ]; then
+  [ -z "$merge_head_parent" ] || fallback 'mq-commit-parent-shape-unsupported'
+  [[ "${PUSH_BASE:-}" =~ ^[0-9a-f]{40}$ ]] || fallback 'mq-base-unavailable'
+  [ "$PUSH_BASE" = "$parent_sha" ] || fallback 'mq-not-solo-batch'
+  if [[ "${VERIFICATION_SELECTION:-}" == *'|kind|'* ]]; then
+    fallback 'mq-kind-selected'
+  fi
+else
+  [ "${PUSH_VERIFIED_BASE:-}" = "$parent_sha" ] || fallback 'parent-not-verified'
+fi
 
 changed_paths="$tmp/changed-paths"
 git diff --name-only "$parent_sha" "$canonical_sha" > "$changed_paths" \
@@ -125,23 +144,45 @@ api_get() {
 }
 
 pull_json="$tmp/pull.json"
-api_get "/commits/${canonical_sha}/pull" "$pull_json" \
-  || fallback 'merged-pr-unavailable'
+if [ "$is_mq_push" = true ]; then
+  mapfile -t reviewed_on < <(
+    git show -s --format=%B "$canonical_sha" \
+      | sed -nE 's/^Reviewed-on: #([1-9][0-9]*)$/\1/p'
+  )
+  [ "${#reviewed_on[@]}" -eq 1 ] || fallback 'mq-pr-trailer-unavailable'
+  pr_number="${reviewed_on[0]}"
+  [[ "$pr_number" =~ ^[1-9][0-9]*$ ]] || fallback 'invalid-pr-number'
+  api_get "/pulls/${pr_number}" "$pull_json" \
+    || fallback 'mq-pr-unavailable'
+  if ! jq -e \
+      --argjson pr "$pr_number" --arg repo "$repository" '
+        select(type == "object")
+        | select(.number == $pr)
+        | select(.merged == false and .state == "open")
+        | select(.base.ref == "main" and .base.repo.full_name == $repo)
+        | select(.head.repo.full_name == $repo)
+      ' "$pull_json" >/dev/null; then
+    fallback 'mq-pr-provenance-mismatch'
+  fi
+else
+  api_get "/commits/${canonical_sha}/pull" "$pull_json" \
+    || fallback 'merged-pr-unavailable'
 
-if ! pr_number="$(jq -er \
-    --arg sha "$canonical_sha" --arg repo "$repository" '
-      select(type == "object")
-      | select(.merged == true and .state == "closed")
-      | select(.merge_commit_sha == $sha)
-      | select(.base.ref == "main" and .base.repo.full_name == $repo)
-      | select(.head.repo.full_name == $repo)
-      | .number
-      | select(type == "number" and . > 0)
-      | tostring
-    ' "$pull_json")"; then
-  fallback 'merged-pr-provenance-mismatch'
+  if ! pr_number="$(jq -er \
+      --arg sha "$canonical_sha" --arg repo "$repository" '
+        select(type == "object")
+        | select(.merged == true and .state == "closed")
+        | select(.merge_commit_sha == $sha)
+        | select(.base.ref == "main" and .base.repo.full_name == $repo)
+        | select(.head.repo.full_name == $repo)
+        | .number
+        | select(type == "number" and . > 0)
+        | tostring
+      ' "$pull_json")"; then
+    fallback 'merged-pr-provenance-mismatch'
+  fi
+  [[ "$pr_number" =~ ^[1-9][0-9]*$ ]] || fallback 'invalid-pr-number'
 fi
-[[ "$pr_number" =~ ^[1-9][0-9]*$ ]] || fallback 'invalid-pr-number'
 
 if ! tested_head="$(jq -er '.head.sha' "$pull_json")"; then
   fallback 'tested-head-unavailable'
@@ -233,6 +274,9 @@ read_required_job_receipt() {
 # canonical commit when the PR head itself was based on an older main. Only
 # accepted when main does not require Kind (mq/ runs omit Kind, matching PRs).
 try_mq_receipt() {
+  if [ "$is_mq_push" = true ]; then
+    return 1
+  fi
   if [[ "${VERIFICATION_SELECTION:-}" == *'|kind|'* ]]; then
     return 1
   fi

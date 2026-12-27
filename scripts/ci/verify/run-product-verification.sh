@@ -391,6 +391,7 @@ SHARD_ARCHIVE_QUEUE=false
 # shard_archive_batch KEY: the batch that builds KEY's archive.
 shard_archive_batch() {
   case "$1" in
+    credential-broker-platform) echo credential-broker ;;
     server-core-kubernetes-identity) echo server-core ;;
     cli-bin-host-interface-refusal|credential-service-enrollment|daemon-stock-gh) echo cli-bin ;;
     *) echo leg ;;
@@ -452,6 +453,81 @@ build_shard_archive_batches() {
   done
   rm -rf -- "$logs"
   SHARD_ARCHIVE_QUEUE=false SHARD_QUEUED_KEYS=() SHARD_QUEUED_BUILDS=()
+  [ "$failed" = false ]
+}
+
+# Feature-graph checks (RUST_SHARD_STAGE=checks) run their independent Cargo
+# invocations in bounded parallel batches, each in its own target folder inside
+# CARGO_TARGET_DIR (clippy_features/batch-*), sharing build-once.sh's jobserver
+# (#3013). Running them serially in one folder took 350-694 s on full Rust PRs.
+FEATURE_CHECK_QUEUE=false
+FEATURE_CHECK_NAMES=()
+FEATURE_CHECK_CMDS=()
+
+queue_feature_check_batch() {
+  local batch="$1" cmd="$2"
+  if [ "${FEATURE_CHECK_QUEUE:-false}" = true ]; then
+    FEATURE_CHECK_NAMES+=("$batch")
+    FEATURE_CHECK_CMDS+=("$cmd")
+    return 0
+  fi
+  eval "$cmd"
+}
+
+run_feature_check_batches() {
+  local index batch dir status failed=false logs max_parallel active=0
+  local -a batches=() pids=()
+  if [ "${#FEATURE_CHECK_NAMES[@]}" -eq 0 ]; then
+    FEATURE_CHECK_QUEUE=false
+    return 0
+  fi
+  : "${CARGO_TARGET_DIR:?feature-graph checks need CARGO_TARGET_DIR}"
+  max_parallel="${CODEWIRE_FEATURE_CHECK_MAX_PARALLEL:-4}"
+  [[ "$max_parallel" =~ ^[1-9][0-9]*$ ]] || max_parallel=4
+  local -A members=()
+  for index in "${!FEATURE_CHECK_NAMES[@]}"; do
+    batch="${FEATURE_CHECK_NAMES[$index]}"
+    [ -n "${members[$batch]+set}" ] || batches+=("$batch")
+    members[$batch]+="$index "
+  done
+  logs="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/feature-check-batches.XXXXXX")"
+  for batch in "${batches[@]}"; do
+    while [ "$active" -ge "$max_parallel" ]; do
+      wait -n 2>/dev/null || true
+      active=$((active - 1))
+    done
+    local -a size_args=()
+    if [ "$batch" = leg ]; then
+      dir="$CARGO_TARGET_DIR"
+      size_args=(--exclude="$CARGO_TARGET_DIR/batch-*")
+    else
+      dir="$CARGO_TARGET_DIR/batch-$batch"
+    fi
+    (
+      started=$SECONDS
+      echo "[feature-check batch] $batch: start (folder ${dir##*/})"
+      export CARGO_TARGET_DIR="$dir"
+      for index in ${members[$batch]}; do
+        eval "${FEATURE_CHECK_CMDS[$index]}" || exit $?
+      done
+      echo "[feature-check batch] $batch: finish (elapsed_seconds=$((SECONDS - started)) folder_size=$(
+        du -sh "${size_args[@]}" "$dir" 2>/dev/null | cut -f1))"
+    ) > "$logs/$batch.log" 2>&1 < /dev/null &
+    pids+=("$!")
+    active=$((active + 1))
+  done
+  for index in "${!batches[@]}"; do
+    batch="${batches[$index]}"
+    status=0
+    wait "${pids[$index]}" || status=$?
+    cat "$logs/$batch.log"
+    if [ "$status" -ne 0 ]; then
+      echo "::error::the feature-graph check batch $batch failed (status $status)"
+      failed=true
+    fi
+  done
+  rm -rf -- "$logs"
+  FEATURE_CHECK_QUEUE=false FEATURE_CHECK_NAMES=() FEATURE_CHECK_CMDS=()
   [ "$failed" = false ]
 }
 
@@ -1732,6 +1808,8 @@ run_rust() {
   local feature_tests_before="${SHARD_TESTS:-0}"
   if [ "$RUST_SHARD_STAGE" = archives ]; then
     SHARD_ARCHIVE_QUEUE=true SHARD_QUEUED_KEYS=() SHARD_QUEUED_BUILDS=()
+  elif [ "$RUST_SHARD_STAGE" = checks ] && [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    FEATURE_CHECK_QUEUE=true FEATURE_CHECK_NAMES=() FEATURE_CHECK_CMDS=()
   fi
   if shard_stage tests && { selected rust_workspace || selected rust_pkg_codewire_cli || selected rust_pkg_codewire_cli_bin; }; then
     python3 -B scripts/ci/tests/test-cli-host-managed.py || return $?
@@ -1751,13 +1829,15 @@ run_rust() {
     scripts/ci/tests/test-openbao-only-secret-authority.sh --production-features
   fi
   if shard_stage checks && selected rust_pkg_codewire_metal_worker; then
-    scripts/runtime/tests/test-metal-worker-m4-security-parity.sh
+    queue_feature_check_batch metal-worker-m4 \
+      'scripts/runtime/tests/test-metal-worker-m4-security-parity.sh'
   fi
   if selected rust_workspace || selected rust_pkg_codewire_protected_store; then
     # Platform primitives are optional; default workspace/package tests alone
     # do not promise that their tests or warning-denied targets are exercised.
     if shard_stage checks; then
-      cargo clippy --locked -p codewire-protected-store --features platform --all-targets -- -D warnings
+      queue_feature_check_batch leg \
+        'cargo clippy --locked -p codewire-protected-store --features platform --all-targets -- -D warnings'
     fi
     shard_test protected-store-platform '' \
       -p codewire-protected-store --features platform --all-targets
@@ -1766,8 +1846,8 @@ run_rust() {
     # Exercise the isolated platform build explicitly; the default local
     # feature cannot qualify platform admission or its production graph.
     if shard_stage checks; then
-      scripts/ci/tests/test-openbao-only-secret-authority.sh --production-broker-features
-      cargo clippy --locked -p codewire-credential-broker --no-default-features --features platform --all-targets -- -D warnings
+      queue_feature_check_batch credential-broker \
+        'scripts/ci/tests/test-openbao-only-secret-authority.sh --production-broker-features && cargo clippy --locked -p codewire-credential-broker --no-default-features --features platform --all-targets -- -D warnings'
     fi
     shard_test credential-broker-platform '' \
       -p codewire-credential-broker --no-default-features --features platform --all-targets
@@ -1778,15 +1858,16 @@ run_rust() {
     # The shared projected-Pod verifier is opt-in. Exercise its real feature
     # and focused identity tests without depending on workspace unification.
     if shard_stage checks; then
-      cargo clippy --locked -p codewire-server-core --features kubernetes-identity --all-targets -- -D warnings
+      queue_feature_check_batch server-core \
+        'cargo clippy --locked -p codewire-server-core --features kubernetes-identity --all-targets -- -D warnings'
     fi
     shard_test server-core-kubernetes-identity '-E test(pod_identity::)' \
       -p codewire-server-core --features kubernetes-identity --lib -- pod_identity::
   fi
   if selected rust_workspace || selected rust_pkg_codewire_credential_service; then
     if shard_stage checks; then
-      scripts/ci/tests/test-openbao-only-secret-authority.sh --production-service-features
-      cargo clippy --locked -p codewire-credential-service --features enrollment --all-targets -- -D warnings
+      queue_feature_check_batch credential-service \
+        'scripts/ci/tests/test-openbao-only-secret-authority.sh --production-service-features && cargo clippy --locked -p codewire-credential-service --features enrollment --all-targets -- -D warnings'
     fi
     shard_test credential-service-enrollment '' \
       -p codewire-credential-service --features enrollment --all-targets
@@ -1799,12 +1880,10 @@ run_rust() {
   fi
   if selected rust_pkg_codewire_oidc; then
     if shard_stage checks; then
-      cargo check -p codewire-oidc --no-default-features
+      queue_feature_check_batch leg \
+        'cargo check -p codewire-oidc --no-default-features && cargo run -p codewire-oidc --example in_memory >/dev/null'
     fi
     shard_test oidc-axum '' -p codewire-oidc --features axum
-    if shard_stage checks; then
-      cargo run -p codewire-oidc --example in_memory >/dev/null
-    fi
   fi
   if selected rust_workspace || selected rust_pkg_codewire_client_ffi; then
     # The Swift bindings committed under apps/ios match the crate (#3825).
@@ -1813,6 +1892,8 @@ run_rust() {
   fi
   if [ "$RUST_SHARD_STAGE" = archives ]; then
     build_shard_archive_batches || return $?
+  elif [ "${FEATURE_CHECK_QUEUE:-false}" = true ]; then
+    run_feature_check_batches || return $?
   fi
   # The features job is dispatched only when a token in
   # scripts/ci/select/feature-graph-tokens is selected, so there a run that
