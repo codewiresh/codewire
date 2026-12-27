@@ -18,6 +18,7 @@ use crate::vmm::VmmHandle;
 
 struct TelemetryPollTarget {
     vm_id: String,
+    pod_uid: String,
     environment_id: String,
     organization_id: String,
     phase: VmPhase,
@@ -27,6 +28,17 @@ struct TelemetryPollTarget {
     vmm: Option<VmmHandle>,
     throttled_cpu_percent: Option<u8>,
     quarantined: bool,
+}
+
+enum TargetPollOutcome {
+    /// VM was removed or its incarnation changed while the poll target was in flight.
+    Stale,
+    /// VM is still the same managed incarnation; `had_error` is `true` iff a
+    /// genuine telemetry failure occurred on a live VM.
+    Polled {
+        snapshot: Box<VmTelemetrySnapshot>,
+        had_error: bool,
+    },
 }
 
 impl MetalVmManager {
@@ -40,11 +52,18 @@ impl MetalVmManager {
         let mut had_errors = false;
 
         for target in targets {
-            let (snapshot, poll_err) = self.poll_target(target).await;
-            if poll_err {
-                had_errors = true;
+            match self.poll_target(target).await {
+                TargetPollOutcome::Stale => {}
+                TargetPollOutcome::Polled {
+                    snapshot,
+                    had_error,
+                } => {
+                    if had_error {
+                        had_errors = true;
+                    }
+                    snapshots.push(*snapshot);
+                }
             }
-            snapshots.push(snapshot);
         }
 
         {
@@ -81,23 +100,19 @@ impl MetalVmManager {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get(vm_id) {
-                Some(ShardSlot::Ready(vm)) => TelemetryPollTarget {
-                    vm_id: vm.record.vm_id.clone(),
-                    environment_id: vm.record.environment_id.clone(),
-                    organization_id: vm.record.organization_id.clone(),
-                    phase: vm.record.phase,
-                    confidential: vm.record.confidential,
-                    cgroup: vm.cgroup.clone(),
-                    baseline_cpu_quota_us: vm.baseline_cpu_quota_us,
-                    vmm: vm.vmm.clone(),
-                    throttled_cpu_percent: vm.throttled_cpu_percent,
-                    quarantined: vm.quarantined,
-                },
+                Some(ShardSlot::Ready(vm))
+                    if !matches!(vm.record.phase, VmPhase::Terminated | VmPhase::Fenced) =>
+                {
+                    Self::build_telemetry_target(vm)
+                }
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             }
         };
 
-        let (snapshot, _) = self.poll_target(target).await;
+        let TargetPollOutcome::Polled { snapshot, .. } = self.poll_target(target).await else {
+            return Err(WorkerError::NotFound(vm_id.to_owned()));
+        };
+        let snapshot = *snapshot;
         self.latest_telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -382,35 +397,96 @@ impl MetalVmManager {
         })
     }
 
+    fn build_telemetry_target(vm: &crate::manager::ManagedVm) -> TelemetryPollTarget {
+        let pollable_vmm = if !vm.stopping
+            && !vm.replacing
+            && matches!(vm.record.phase, VmPhase::Running | VmPhase::Paused)
+        {
+            vm.vmm.clone()
+        } else {
+            None
+        };
+        TelemetryPollTarget {
+            vm_id: vm.record.vm_id.clone(),
+            pod_uid: vm.record.pod_uid().to_owned(),
+            environment_id: vm.record.environment_id.clone(),
+            organization_id: vm.record.organization_id.clone(),
+            phase: vm.record.phase,
+            confidential: vm.record.confidential,
+            cgroup: vm.cgroup.clone(),
+            baseline_cpu_quota_us: vm.baseline_cpu_quota_us,
+            vmm: pollable_vmm,
+            throttled_cpu_percent: vm.throttled_cpu_percent,
+            quarantined: vm.quarantined,
+        }
+    }
+
     fn collect_telemetry_targets(&self) -> Vec<TelemetryPollTarget> {
         let mut targets = Vec::new();
         for shard in &self.shards {
             let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
             for slot in guard.values() {
-                if let ShardSlot::Ready(vm) = slot {
-                    targets.push(TelemetryPollTarget {
-                        vm_id: vm.record.vm_id.clone(),
-                        environment_id: vm.record.environment_id.clone(),
-                        organization_id: vm.record.organization_id.clone(),
-                        phase: vm.record.phase,
-                        confidential: vm.record.confidential,
-                        cgroup: vm.cgroup.clone(),
-                        baseline_cpu_quota_us: vm.baseline_cpu_quota_us,
-                        vmm: vm.vmm.clone(),
-                        throttled_cpu_percent: vm.throttled_cpu_percent,
-                        quarantined: vm.quarantined,
-                    });
+                if let ShardSlot::Ready(vm) = slot
+                    && !matches!(vm.record.phase, VmPhase::Terminated | VmPhase::Fenced)
+                {
+                    targets.push(Self::build_telemetry_target(vm));
                 }
             }
         }
         targets
     }
 
-    async fn poll_target(&self, target: TelemetryPollTarget) -> (VmTelemetrySnapshot, bool) {
+    fn is_telemetry_target_current(&self, target: &TelemetryPollTarget) -> bool {
+        let shard = self
+            .shard_for(&target.vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.get(&target.vm_id),
+            Some(ShardSlot::Ready(vm))
+                if vm.record.pod_uid() == target.pod_uid
+                    && vm.cgroup.path == target.cgroup.path
+                    && !matches!(vm.record.phase, VmPhase::Terminated | VmPhase::Fenced)
+        )
+    }
+
+    fn is_telemetry_vmm_handle_current(
+        &self,
+        target: &TelemetryPollTarget,
+        handle: &VmmHandle,
+    ) -> bool {
+        let shard = self
+            .shard_for(&target.vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.get(&target.vm_id),
+            Some(ShardSlot::Ready(vm))
+                if vm.record.pod_uid() == target.pod_uid
+                    && !vm.stopping
+                    && !vm.replacing
+                    && matches!(vm.record.phase, VmPhase::Running | VmPhase::Paused)
+                    && vm.vmm.as_ref() == Some(handle)
+        )
+    }
+
+    async fn poll_target(&self, target: TelemetryPollTarget) -> TargetPollOutcome {
+        if !self.is_telemetry_target_current(&target) {
+            return TargetPollOutcome::Stale;
+        }
+
         let mut had_error = false;
         let cgroup_stats = match self.cgroups.read_stats(&target.cgroup) {
             Ok(stats) => stats,
             Err(err) => {
+                if !self.is_telemetry_target_current(&target) {
+                    tracing::debug!(
+                        vm_id = %target.vm_id,
+                        error = %err,
+                        "ignoring cgroup v2 telemetry error for removed or replaced VM target"
+                    );
+                    return TargetPollOutcome::Stale;
+                }
                 had_error = true;
                 tracing::warn!(
                     vm_id = %target.vm_id,
@@ -421,24 +497,14 @@ impl MetalVmManager {
             }
         };
 
-        let counters = if matches!(target.phase, VmPhase::Running | VmPhase::Paused)
-            && let Some(handle) = &target.vmm
-        {
-            match self.vmm.counters(&target.vm_id, handle).await {
-                Ok(c) => c,
-                Err(err) => {
-                    had_error = true;
-                    tracing::warn!(
-                        vm_id = %target.vm_id,
-                        error = %err,
-                        "failed polling Cloud Hypervisor vm.counters"
-                    );
-                    VmCounters::default()
-                }
-            }
-        } else {
-            VmCounters::default()
+        let counters = match self.poll_target_counters(&target, &mut had_error).await {
+            Some(counters) => counters,
+            None => return TargetPollOutcome::Stale,
         };
+
+        if !self.is_telemetry_target_current(&target) {
+            return TargetPollOutcome::Stale;
+        }
 
         let tap_drops_total = self.tap_ebpf.vm_drop_count(&target.vm_id);
         let snapshot = VmTelemetrySnapshot {
@@ -460,6 +526,76 @@ impl MetalVmManager {
             throttled_cpu_percent: target.throttled_cpu_percent,
             quarantined: target.quarantined,
         };
-        (snapshot, had_error)
+        TargetPollOutcome::Polled {
+            snapshot: Box::new(snapshot),
+            had_error,
+        }
+    }
+
+    /// Poll `vm.counters` for `target`, returning `None` if the VM was removed
+    /// or its incarnation rotated mid-poll, or `Some(counters)` otherwise.
+    async fn poll_target_counters(
+        &self,
+        target: &TelemetryPollTarget,
+        had_error: &mut bool,
+    ) -> Option<VmCounters> {
+        let (VmPhase::Running | VmPhase::Paused, Some(handle)) = (target.phase, &target.vmm) else {
+            return Some(VmCounters::default());
+        };
+        if !self.is_telemetry_vmm_handle_current(target, handle) {
+            return self
+                .is_telemetry_target_current(target)
+                .then(VmCounters::default);
+        }
+        if self.vmm.is_vmm_exited(&target.vm_id, handle) {
+            tracing::debug!(
+                vm_id = %target.vm_id,
+                pid = handle.pid,
+                "skipping vm.counters poll for exited VMM awaiting slot cleanup"
+            );
+            return Some(VmCounters::default());
+        }
+
+        match self.vmm.counters(&target.vm_id, handle).await {
+            Ok(counters) => Some(counters),
+            Err(err) => {
+                if !self.is_telemetry_vmm_handle_current(target, handle) {
+                    if !self.is_telemetry_target_current(target) {
+                        tracing::debug!(
+                            vm_id = %target.vm_id,
+                            error = %err,
+                            "ignoring vm.counters error for removed or replaced VM target"
+                        );
+                        return None;
+                    }
+                    tracing::debug!(
+                        vm_id = %target.vm_id,
+                        error = %err,
+                        "ignoring vm.counters error for stopping or stopped VM"
+                    );
+                    return Some(VmCounters::default());
+                }
+                if self.vmm.is_vmm_exited(&target.vm_id, handle) {
+                    tracing::debug!(
+                        vm_id = %target.vm_id,
+                        pid = handle.pid,
+                        error = %err,
+                        "ignoring vm.counters error for exited VMM awaiting slot cleanup"
+                    );
+                    return Some(VmCounters::default());
+                }
+                *had_error = true;
+                tracing::warn!(
+                    vm_id = %target.vm_id,
+                    error = %err,
+                    "failed polling Cloud Hypervisor vm.counters"
+                );
+                Some(VmCounters::default())
+            }
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "manager_containment_tests.rs"]
+mod tests;

@@ -1228,6 +1228,7 @@ impl GoldenSnapshotState {
 
 struct ActiveHostedVm {
     child: SupervisorChild,
+    vmm_pid: u32,
     vsock_root: PathBuf,
     vsock_socket: PathBuf,
     owner_uid: u32,
@@ -3129,6 +3130,7 @@ impl HostedGuestVmmBackend {
                 spec.vm_id.clone(),
                 ActiveHostedVm {
                     child,
+                    vmm_pid: pid,
                     vsock_root,
                     vsock_socket,
                     owner_uid: spec.uid_slot.uid,
@@ -4084,6 +4086,7 @@ impl HostedGuestVmmBackend {
                 spec.vm_id.clone(),
                 ActiveHostedVm {
                     child,
+                    vmm_pid: pid,
                     vsock_root,
                     vsock_socket,
                     owner_uid: cold_boot_uid,
@@ -4328,6 +4331,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     spec.vm_id.clone(),
                                     ActiveHostedVm {
                                         child,
+                                        vmm_pid: pid,
                                         vsock_root,
                                         vsock_socket,
                                         owner_uid,
@@ -4598,6 +4602,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             spec.vm_id.clone(),
             ActiveHostedVm {
                 child,
+                vmm_pid: pid,
                 vsock_root,
                 vsock_socket,
                 owner_uid: cold_boot_uid,
@@ -4766,6 +4771,21 @@ impl VmmBackend for HostedGuestVmmBackend {
         handle: &VmmHandle,
     ) -> Result<crate::ch_api::VmCounters, WorkerError> {
         ch_api::vm_counters(&handle.api_socket).await
+    }
+
+    fn is_vmm_exited(&self, vm_id: &str, handle: &VmmHandle) -> bool {
+        {
+            let mut vms = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = vms.get_mut(vm_id) {
+                if active.vmm_pid != handle.pid {
+                    return false;
+                }
+                return active.live.has_exited()
+                    || matches!(active.child.try_wait(), Ok(Some(_)))
+                    || crate::vmm_teardown::is_pid_exited_or_zombie(handle.pid);
+            }
+        }
+        self.bare_uffd_vms.is_exited(vm_id, handle.pid)
     }
 
     fn supports_external_uffd_restore(&self) -> bool {

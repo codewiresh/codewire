@@ -164,6 +164,38 @@ pub(crate) fn send_sigterm_to_pid(pid: u32) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn send_sigterm_to_pid(_pid: u32) {}
 
+/// Parse the process state character (field 3) from a Linux `/proc/<pid>/stat`
+/// line, handling process names (`comm`) containing spaces or parentheses.
+#[cfg(all(feature = "hosted-guest", any(target_os = "linux", test)))]
+pub(crate) fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+/// Return `true` only when Linux `/proc/<pid>/stat` proves `pid` has already
+/// exited (`ENOENT`) or is a zombie/dead process (`Z`, `X`, `x`).
+///
+/// Fails closed to `false` on any unexpected read/permission error so live VMs
+/// are never misclassified as exited.
+#[cfg(all(feature = "hosted-guest", target_os = "linux"))]
+pub(crate) fn is_pid_exited_or_zombie(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            parse_proc_stat_state(&stat).is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(all(feature = "hosted-guest", not(target_os = "linux")))]
+pub(crate) fn is_pid_exited_or_zombie(_pid: u32) -> bool {
+    false
+}
+
 type TeardownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Default capacity of the bounded background VM teardown queue (#8841).
@@ -529,5 +561,20 @@ mod tests {
         assert!(!victim.exists(), "queued directory must be removed");
         assert_eq!(done_flag.load(Ordering::Acquire), 1);
         assert_eq!(queue.stats(), (2, 2));
+    }
+
+    #[cfg(feature = "hosted-guest")]
+    #[test]
+    fn parse_proc_stat_state_handles_comm_with_spaces_and_parens() {
+        assert_eq!(
+            parse_proc_stat_state("1234 (cloud-hypervisor) S 1 1234 1234 0 -1"),
+            Some('S')
+        );
+        assert_eq!(
+            parse_proc_stat_state("5678 (ch (vmm) worker) Z 1 5678 5678 0 -1"),
+            Some('Z')
+        );
+        assert_eq!(parse_proc_stat_state("9999 (vmm) X 1 9999"), Some('X'));
+        assert_eq!(parse_proc_stat_state("malformed"), None);
     }
 }

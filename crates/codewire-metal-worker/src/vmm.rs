@@ -840,6 +840,14 @@ pub trait VmmBackend: Send + Sync {
     ) -> Result<ch_api::VmCounters, WorkerError> {
         Ok(ch_api::VmCounters::default())
     }
+    /// Return `true` only when the VMM process identified by `(vm_id, handle)`
+    /// is proven to have exited while its manager slot still awaits cleanup.
+    ///
+    /// Fails closed to `false` so genuine errors or handle drift on still-live
+    /// VMs remain visible to telemetry alerting.
+    fn is_vmm_exited(&self, _vm_id: &str, _handle: &VmmHandle) -> bool {
+        false
+    }
     fn verify_pagemap(&self) -> Result<bool, WorkerError>;
     fn verify_uffd(&self) -> Result<bool, WorkerError> {
         Ok(crate::uffd::probe_uffd_capability().supported)
@@ -1327,6 +1335,14 @@ impl VmmBackend for CloudHypervisorBackend {
         handle: &VmmHandle,
     ) -> Result<ch_api::VmCounters, WorkerError> {
         ch_api::vm_counters(&handle.api_socket).await
+    }
+
+    fn is_vmm_exited(&self, vm_id: &str, handle: &VmmHandle) -> bool {
+        let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(child) = children.get_mut(vm_id) else {
+            return false;
+        };
+        child.id() == handle.pid && matches!(child.try_wait(), Ok(Some(_)))
     }
 
     fn verify_pagemap(&self) -> Result<bool, WorkerError> {

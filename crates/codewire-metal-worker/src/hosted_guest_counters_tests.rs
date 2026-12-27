@@ -363,3 +363,85 @@ async fn hosted_guest_vmm_backend_fatal_fault_callback_terminates_bare_uffd_vmm_
         "teardown should issue clean vm.shutdown / vmm.shutdown before SIGTERM"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_guest_vmm_backend_is_vmm_exited_distinguishes_exited_from_live_and_drifted_pid() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend = test_hosted_backend(tmp.path());
+
+    // 1. Live child process -> is_vmm_exited must be false.
+    let mut live_child = Command::new("sh")
+        .arg("-c")
+        .arg("IFS= read -r _ || true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live child");
+    let live_pid = live_child.id();
+    let live_stdin = live_child.stdin.take();
+    backend
+        .bare_uffd_vms
+        .insert_test_child("vm-live-child", live_child);
+    let live_handle = VmmHandle {
+        pid: live_pid,
+        api_socket: tmp.path().join("live.sock"),
+    };
+    assert!(
+        !backend.is_vmm_exited("vm-live-child", &live_handle),
+        "still-running child must not be reported as exited"
+    );
+
+    // 2. Exited child process with matching PID -> is_vmm_exited must be true
+    //    across repeated polls, while a mismatched PID (handle drift) stays false.
+    let exited_child = Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn exited child");
+    let exited_pid = exited_child.id();
+    backend
+        .bare_uffd_vms
+        .insert_test_child("vm-exited-child", exited_child);
+    let exited_handle = VmmHandle {
+        pid: exited_pid,
+        api_socket: tmp.path().join("exited.sock"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !backend.is_vmm_exited("vm-exited-child", &exited_handle) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        backend.is_vmm_exited("vm-exited-child", &exited_handle),
+        "exited child with matching PID must be reported as exited"
+    );
+    assert!(
+        backend.is_vmm_exited("vm-exited-child", &exited_handle),
+        "repeated checks on exited child must remain true across polls"
+    );
+
+    let drifted_handle = VmmHandle {
+        pid: exited_pid.saturating_add(1),
+        api_socket: tmp.path().join("exited.sock"),
+    };
+    assert!(
+        !backend.is_vmm_exited("vm-exited-child", &drifted_handle),
+        "mismatched PID (handle drift) must fail closed to false"
+    );
+    assert!(
+        !backend.is_vmm_exited("vm-unknown", &exited_handle),
+        "untracked VM must fail closed to false"
+    );
+
+    // Clean up live child.
+    drop(live_stdin);
+    let _ = backend.destroy("vm-live-child", &live_handle).await;
+    let _ = backend.destroy("vm-exited-child", &exited_handle).await;
+}

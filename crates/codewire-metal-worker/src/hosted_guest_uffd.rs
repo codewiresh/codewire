@@ -52,6 +52,16 @@ impl BareUffdVmmRegistry {
             .len()
     }
 
+    /// Return `true` only when the tracked bare UFFD VMM child for `vm_id`
+    /// matches `expected_pid` and has already exited.
+    pub fn is_exited(&self, vm_id: &str, expected_pid: u32) -> bool {
+        let mut children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(child) = children.get_mut(vm_id) else {
+            return false;
+        };
+        child.id() == expected_pid && matches!(child.try_wait(), Ok(Some(_)))
+    }
+
     #[cfg(test)]
     pub(crate) fn insert_test_child(&self, vm_id: &str, child: std::process::Child) {
         self.children

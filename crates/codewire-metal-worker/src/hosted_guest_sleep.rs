@@ -319,6 +319,7 @@ pub(crate) struct SupervisorLiveBridge {
     wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     reader_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -332,10 +333,12 @@ impl SupervisorLiveBridge {
         let wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
 
         let waiters_bg = Arc::clone(&wake_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
+        let exited_bg = Arc::clone(&exited);
         let reader_task = tokio::spawn(async move {
             let mut reader = stdout_reader;
             let mut line = String::new();
@@ -388,6 +391,7 @@ impl SupervisorLiveBridge {
                     }
                 }
             }
+            exited_bg.store(true, Ordering::Release);
             let mut pending = waiters_bg.lock().unwrap_or_else(PoisonError::into_inner);
             while let Some(tx) = pending.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
@@ -399,6 +403,7 @@ impl SupervisorLiveBridge {
             wake_waiters,
             may_be_paused,
             hibernate_armed,
+            exited,
             reader_task: tokio::sync::Mutex::new(Some(reader_task)),
         })
     }
@@ -409,6 +414,10 @@ impl SupervisorLiveBridge {
 
     pub(crate) fn is_hibernate_armed(&self) -> bool {
         self.hibernate_armed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
     }
 
     /// Sends a live `Wake` command to the supervisor child and waits for it to
