@@ -790,7 +790,7 @@ async fn release_unused_precommitted(
 /// Decodes `WorkspaceBindingClients` to its active-client wire encoding (exact
 /// parity with `WorkspaceBindingService::respond`) and strips `CODEWIRE_HOME_ROOT`
 /// from project defaults so a project can never redirect defaults writes.
-fn build_metal_inline_binding_spec(
+pub(super) fn build_metal_inline_binding_spec(
     session_secret: &str,
     env_id: &str,
     row: &EnvironmentRow,

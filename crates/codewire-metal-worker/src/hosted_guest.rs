@@ -4393,9 +4393,13 @@ impl VmmBackend for HostedGuestVmmBackend {
             restore_generation: spec.restore_generation,
             // Cold boots deliver HostedMessage::Tokens before systemd and
             // cw-daemon start (`!state.has_owner()`), so inline binding cannot
-            // be acknowledged synchronously; omit it cleanly so the guest uses
-            // BindWorkspace RPC without recording a false guest_ack_false.
-            inline_binding: None,
+            // be acknowledged synchronously; live snapshot/hibernate restores
+            // (`restore_generation.is_some()`) already have `cw-daemon` running
+            // inside the checkpoint and accept `SignedInlineBinding` over
+            // atomic `ResumeAndBind`.
+            inline_binding: spec
+                .restore_generation
+                .and_then(|_| effective_inline_binding.clone()),
             workspace_block_device,
             nested_kvm: spec.nested_kvm,
             extra_volumes: spec
@@ -4522,7 +4526,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 live,
             },
         );
-        let cold_boot_fallback = if spec.inline_binding.is_some() {
+        let cold_boot_fallback = if spec.inline_binding.is_some() && !tokens_ack.inline_bound {
             Some(
                 capability_fallback
                     .unwrap_or(crate::manager::InlineBindingFallbackReason::ColdBoot),

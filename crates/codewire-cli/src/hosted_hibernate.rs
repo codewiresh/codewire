@@ -53,7 +53,7 @@ use crate::hosted_access;
 use crate::hosted_binding::{self, BindTiming, BindingClient, BindingRoots};
 use crate::hosted_egress::{self, EgressHandle};
 
-const RESTORE_SETTINGS_POLL: Duration = Duration::from_millis(50);
+const RESTORE_SETTINGS_POLL: Duration = Duration::from_millis(5);
 const REBIND_OK_ATTEMPTS: u32 = 10;
 const REBIND_OK_RETRY: Duration = Duration::from_millis(200);
 
@@ -97,16 +97,25 @@ pub(crate) struct HostedHibernateConfig {
     pub carried: bool,
     pub refusal: Option<PlatformRefusal>,
     pub derp_extra_roots: codewire_tailnet::platform_dial::PlatformRoots,
-    pub egress: Option<EgressHandle>,
+    pub egress: Option<Arc<EgressHandle>>,
     pub identity_tokens: crate::hosted_identity::SandboxTokens,
     pub home_root: PathBuf,
     pub workspace_root: PathBuf,
     pub suspend_binding: Arc<std::sync::Mutex<Arc<BindingClient>>>,
+    pub inline_binding_pubkey: Option<String>,
+}
+
+struct PendingInlineAck {
+    environment_id: String,
+    pod_uid: String,
+    operation_generation: u64,
+    host_public_key_openssh: Option<String>,
 }
 
 struct PendingAccess {
     bound: hosted_access::BoundAccess,
     client: Arc<BindingClient>,
+    inline_ack: Option<PendingInlineAck>,
 }
 
 pub(crate) struct HostedHibernate {
@@ -158,6 +167,52 @@ impl HostedHibernate {
         let mut prepared = self.prepare_restored_binding(&settings).await?;
         let egress_settings = prepared.egress_settings.take();
 
+        // Fast path for non-credentialed live snapshot/fork restores (#8109):
+        // when guest PID 1 delivered a signed `inline-binding.json` alongside
+        // the restored Pod's binding token and interception is off, verify it
+        // locally in ~1 ms and restart broker egress asynchronously in the
+        // background instead of blocking `rebind-ok\n` on `BindWorkspace` +
+        // `EgressService.Admit` network round-trips.
+        if let Some(bound) = try_inline_restore_binding(
+            &prepared.restored_config,
+            self.config.inline_binding_pubkey.as_deref(),
+        )
+        .await
+        {
+            if let (Some(handle), Some(egress_settings)) =
+                (self.config.egress.as_ref().map(Arc::clone), egress_settings)
+                && !self.config.carried
+            {
+                let refusal = self.config.refusal.clone().unwrap_or_default();
+                let home_root = self.config.home_root.clone();
+                tokio::spawn(async move {
+                    match handle.restart(egress_settings, refusal).await {
+                        Ok(trust) => {
+                            let mut interception = None;
+                            if let Err(error) =
+                                hosted_egress::install_trust(&trust, &mut interception)
+                            {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "background restored egress trust install failed"
+                                );
+                            }
+                            codewire_daemon::nss_trust::sync_hosted_nss_trust(&home_root, None);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "background restored egress restart failed"
+                            );
+                        }
+                    }
+                });
+            }
+            return self
+                .finalize_restored_binding(&settings, prepared, bound, None, true)
+                .await;
+        }
+
         // Run `BindWorkspace` (over `pod_dial`) and broker egress restart
         // concurrently, matching cold boot (`hosted_daemon::bind_with_check_and_pause`):
         // - `BindWorkspace` waits for `EgressService.Admit` to report the Pod's
@@ -193,7 +248,7 @@ impl HostedHibernate {
         )
         .await?;
 
-        self.finalize_restored_binding(&settings, prepared, bound, trust)
+        self.finalize_restored_binding(&settings, prepared, bound, trust, false)
             .await
     }
 
@@ -290,6 +345,7 @@ impl HostedHibernate {
         prepared: PreparedRestoreBinding,
         bound: hosted_binding::BoundWorkspace,
         trust: Option<codewire_network_session::EgressTrust>,
+        from_inline: bool,
     ) -> Result<ReboundIdentity, String> {
         if let Some(trust) = trust {
             let mut interception = bound
@@ -346,7 +402,7 @@ impl HostedHibernate {
             codewire_daemon::ssh_known_hosts::SshKnownHosts::new(&self.config.home_root)
                 .prepare(bound.binding.managed_credential_clients());
         }
-        let recorded_host_key = if bound.host_key_recorded {
+        let recorded_host_key = if bound.host_key_recorded || from_inline {
             prepared
                 .host_key_store
                 .adopt(
@@ -406,6 +462,13 @@ impl HostedHibernate {
         );
         let identity_tokens = self.config.identity_tokens.clone();
 
+        let inline_ack = from_inline.then(|| PendingInlineAck {
+            environment_id: bound.binding.environment_id().to_string(),
+            pod_uid: prepared.restored_config.pod_uid().to_owned(),
+            operation_generation: bound.binding.operation_generation(),
+            host_public_key_openssh: recorded_host_key.clone(),
+        });
+
         // Hold the new workspace access (fresh per-generation SSH host key +
         // fresh tailnet node & disco keys) until `codewire-daemon` finishes
         // `complete_hosted_rebind` and calls `on_rebind_serving`.
@@ -420,10 +483,11 @@ impl HostedHibernate {
                 measured: self.config.measured,
                 platform,
                 identity_tokens,
-                recorded_host_key,
+                recorded_host_key: if from_inline { None } else { recorded_host_key },
                 notify_host_tailnet: false,
             },
             client: prepared.client,
+            inline_ack,
         });
 
         Ok(ReboundIdentity {
@@ -442,6 +506,18 @@ impl HostedHibernate {
         let Some(pending) = self.pending_access.lock().await.take() else {
             return;
         };
+        if let Some(ack) = pending.inline_ack {
+            crate::hosted_daemon::write_inline_bind_ack(
+                &self.config.paths,
+                &ack.environment_id,
+                &ack.pod_uid,
+                ack.operation_generation,
+                ack.host_public_key_openssh.as_deref(),
+                false,
+                None,
+                true,
+            );
+        }
         self.config.quiet.release();
         let (access_shutdown, access_shutdown_rx) = watch::channel(false);
         let access = hosted_access::serve(
@@ -569,6 +645,49 @@ where
     EgressFut: std::future::Future<Output = Result<T, String>>,
 {
     tokio::try_join!(async move { Ok::<B, String>(bind.await) }, restart_egress)
+}
+
+/// Verifies a host-delivered `SignedInlineBinding` for a restored Pod when
+/// present, returning `Some(bound)` only when verification succeeds AND
+/// `interception` is false (so credentialed sandboxes continue using the full
+/// synchronous `BindWorkspace` + `EgressService.Admit` CA handshake).
+async fn try_inline_restore_binding(
+    restored_config: &WorkspaceBindingConfig,
+    pubkey_hex: Option<&str>,
+) -> Option<hosted_binding::BoundWorkspace> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    match hosted_binding::try_verify_inline_binding(
+        restored_config.token_path(),
+        restored_config,
+        pubkey_hex,
+        false,
+        now,
+    )
+    .await
+    {
+        Ok(Some((bound, _))) if !bound.binding.interception() => {
+            tracing::info!("restored workspace binding accepted inline over vsock");
+            Some(bound)
+        }
+        Ok(Some(_)) => {
+            tracing::debug!(
+                "restored inline binding requests interception; falling back to BindWorkspace + egress handshake"
+            );
+            None
+        }
+        Ok(None) => None,
+        Err(reason) => {
+            tracing::warn!(
+                reason,
+                "restored inline binding verification failed; falling back to BindWorkspace RPC"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

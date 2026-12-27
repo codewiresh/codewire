@@ -111,6 +111,12 @@ pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 /// bulk `FileService` transfers.
 pub const DEFAULT_HTTP2_MAX_FRAME_SIZE: u32 = 256 * 1024;
 
+/// Default HTTP/2 per-stream send buffer ceiling (4 MiB), up from hyper's
+/// ~400 KiB default so high-BDP server-streaming downloads
+/// (`FileService/DownloadFile`) keep multiple megabytes in flight without
+/// stalling between poll turns.
+pub const DEFAULT_HTTP2_MAX_SEND_BUF_SIZE: usize = 4 * 1024 * 1024;
+
 fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>
 {
     let mut builder =
@@ -119,8 +125,31 @@ fn default_auto_builder() -> hyper_util::server::conn::auto::Builder<hyper_util:
         .http2()
         .initial_stream_window_size(DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE)
         .initial_connection_window_size(DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
-        .max_frame_size(DEFAULT_HTTP2_MAX_FRAME_SIZE);
+        .max_frame_size(DEFAULT_HTTP2_MAX_FRAME_SIZE)
+        .max_send_buf_size(DEFAULT_HTTP2_MAX_SEND_BUF_SIZE);
     builder
+}
+
+/// Thin [`axum::serve::Listener`] wrapper around [`tokio::net::TcpListener`]
+/// that enables `TCP_NODELAY` on every accepted connection so server-streaming
+/// HTTP/2 frames are never delayed by Nagle + delayed ACK.
+struct NoDelayTcpListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) =
+            <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.0).await;
+        // Best-effort latency optimization; failure only keeps kernel default pacing.
+        let _ = stream.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 /// [`serve`] on an already-bound listener (tests bind port 0 and read the
@@ -135,7 +164,7 @@ pub async fn serve_with_listener(
     app: Router,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    serve_auto_listener(app, listener, default_auto_builder()).await
+    serve_auto_listener(app, NoDelayTcpListener(listener), default_auto_builder()).await
 }
 
 /// [`serve_with_listener`] on any axum listener, such as one that completes a
@@ -203,7 +232,7 @@ pub async fn serve_with_listener_h2_keepalive(
     listener: tokio::net::TcpListener,
     keepalive: Http2KeepaliveConfig,
 ) -> anyhow::Result<()> {
-    serve_auto_listener(app, listener, keepalive.auto_builder()).await
+    serve_auto_listener(app, NoDelayTcpListener(listener), keepalive.auto_builder()).await
 }
 
 async fn serve_auto_listener<L>(
@@ -280,6 +309,23 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod keepalive_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nodelay_tcp_listener_enables_tcp_nodelay_on_accepted_streams() {
+        use axum::serve::Listener as _;
+
+        let raw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = raw.local_addr().unwrap();
+        let mut listener = NoDelayTcpListener(raw);
+        let client =
+            tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let (accepted, _) = listener.accept().await;
+        assert!(
+            accepted.nodelay().unwrap(),
+            "accepted server TCP stream must set TCP_NODELAY"
+        );
+        let _ = client.await.unwrap();
+    }
 
     #[test]
     fn opt_in_builder_keeps_auto_protocol_selection_with_configured_keepalive() {

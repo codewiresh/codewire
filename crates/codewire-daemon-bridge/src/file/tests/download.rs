@@ -240,3 +240,34 @@ async fn download_makes_forward_progress_when_replica_budget_is_saturated_and_re
 
     harness.shutdown().await;
 }
+
+#[test]
+fn download_read_ahead_slow_start_ramps_smoothly_to_full_window() {
+    use crate::file::download::{
+        DOWNLOAD_CHUNK_BYTES, DOWNLOAD_FIRST_READ_BYTES, DOWNLOAD_READ_AHEAD,
+        next_read_ahead_target,
+    };
+
+    assert_eq!(
+        DOWNLOAD_FIRST_READ_BYTES,
+        i64::try_from(DOWNLOAD_CHUNK_BYTES).unwrap()
+    );
+    let mut target = 1_usize;
+    let mut sequence = vec![target];
+    for _ in 0..6 {
+        target = next_read_ahead_target(target);
+        sequence.push(target);
+    }
+    assert_eq!(
+        sequence,
+        vec![
+            1,
+            2,
+            4,
+            8,
+            DOWNLOAD_READ_AHEAD,
+            DOWNLOAD_READ_AHEAD,
+            DOWNLOAD_READ_AHEAD,
+        ]
+    );
+}

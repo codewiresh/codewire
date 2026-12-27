@@ -140,3 +140,114 @@ fn host_key_store_remove_all_rotates_same_generation_key_for_snapshot_forks() {
     assert_eq!(fork_pub, pending.public_key_line());
     assert_ne!(fork_pub, source_pub);
 }
+
+#[tokio::test]
+async fn inline_restore_binding_accepts_non_intercepted_and_falls_back_on_interception_or_missing()
+{
+    use codewire_vmm_guest_probe::hosted_control::{SignedInlineBinding, binding_token_sha256_hex};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    let token_value = "cwmv2.daemon.sandbox-restore.secret";
+    std::fs::write(&token_path, token_value).unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let env_id = uuid::Uuid::new_v4();
+    let pod_uid = uuid::Uuid::new_v4().to_string();
+    let roots_path = dir.path().join("ca.crt");
+    std::fs::write(
+        &roots_path,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let lookup = |name: &str| -> Option<std::ffi::OsString> {
+        match name {
+            codewire_daemon_proto::WORKSPACE_BINDING_URL_ENV => {
+                Some("https://codewire.example".into())
+            }
+            codewire_daemon_proto::WORKSPACE_POD_UID_ENV => Some(pod_uid.clone().into()),
+            _ => None,
+        }
+    };
+    let config = match codewire_daemon::HostedDaemonMode::from_lookup(lookup).unwrap() {
+        codewire_daemon::HostedDaemonMode::Binding(cfg) => cfg
+            .with_token_path(&token_path)
+            .with_tls_roots_file(&roots_path),
+        _ => panic!("expected binding mode"),
+    };
+
+    // Missing inline-binding.json returns None (falls back to BindWorkspace).
+    assert!(
+        try_inline_restore_binding(&config, Some(&pubkey_hex))
+            .await
+            .is_none()
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let make_signed = |interception: bool| {
+        let mut binding = SignedInlineBinding {
+            environment_id: env_id.to_string(),
+            pod_uid: pod_uid.clone(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.restore.sig".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: "v1:none".to_owned(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception,
+            has_defaults: false,
+            defaults_environment: BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(token_value),
+            issued_at_unix_secs: now - 5,
+            expires_at_unix_secs: now + 60,
+            signature_hex: String::new(),
+        };
+        let sig = signing_key.sign(&binding.canonical_signing_bytes());
+        binding.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        binding
+    };
+
+    let inline_path = dir
+        .path()
+        .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+
+    // Valid non-intercepted inline binding succeeds locally without network RPC.
+    std::fs::write(
+        &inline_path,
+        serde_json::to_vec(&make_signed(false)).unwrap(),
+    )
+    .unwrap();
+    let bound = try_inline_restore_binding(&config, Some(&pubkey_hex))
+        .await
+        .expect("non-intercepted inline restore binding should succeed");
+    assert_eq!(bound.binding.environment_id(), env_id);
+    assert!(!bound.binding.interception());
+
+    // Intercepted inline binding falls back to None so BindWorkspace + egress
+    // CA handshake still runs synchronously.
+    std::fs::write(
+        &inline_path,
+        serde_json::to_vec(&make_signed(true)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        try_inline_restore_binding(&config, Some(&pubkey_hex))
+            .await
+            .is_none(),
+        "intercepted inline restore must fall back to synchronous BindWorkspace + egress handshake"
+    );
+}

@@ -88,6 +88,9 @@ impl Stream for TlsIncoming {
             }
             match this.listener.poll_accept(cx) {
                 Poll::Ready(Ok((socket, _))) => {
+                    // Disable Nagle on accepted TLS/mTLS streams so bulk H2
+                    // server-streaming responses never stall on delayed ACKs.
+                    let _ = socket.set_nodelay(true);
                     let files = this.files.clone();
                     let http1 = this.http1;
                     let deadline = tokio::time::Instant::now() + TLS_TIMEOUT;

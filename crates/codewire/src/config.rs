@@ -21,6 +21,7 @@ pub const DEFAULT_CODEWIRE_URL: &str = "https://codewire.sh";
 pub const DEFAULT_UNARY_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 256 * 1024;
 
 /// Connection settings shared by every generated Connect service client.
 #[derive(Clone, Debug)]
@@ -153,7 +154,8 @@ impl ClientConfig {
         // stalling multi-MB transfers across many WINDOW_UPDATE round trips.
         let builder = reqwest::Client::builder()
             .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
-            .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES));
+            .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
+            .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES));
         let Some(trust) = &self.deployment_trust else {
             return Ok(builder);
         };

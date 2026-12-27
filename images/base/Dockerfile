@@ -43,6 +43,8 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
       bash build-essential ca-certificates curl file fuse3 fuse-overlayfs git htop iproute2 iptables jq locales man \
       login=1:4.13+dfsg1-4ubuntu3.4 passwd=1:4.13+dfsg1-4ubuntu3.4 \
       openssh-client postgresql-client python3 python3-pip python3-setuptools sudo tmux unzip vim wget rsync && \
+    printf 'user_allow_other\n' > /etc/fuse.conf && \
+    chmod 0644 /etc/fuse.conf && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=fj-build --chmod=0755 /out/fj /usr/local/bin/fj

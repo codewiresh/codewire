@@ -156,6 +156,11 @@ const RUNC_STDERR_PATH: &str = "/state/codewire/runc.stderr";
 const RUNC_LOG_LIMIT: u64 = 64 * 1024;
 const CGROUP_ROOT_PATH: &str = "/sys/fs/cgroup";
 const CGROUP_HIERARCHY_PATH: &str = "/sys/fs/cgroup/codewire";
+/// Only bind the three cgroup v1 controllers that guest PID 1, `runc`, and
+/// `WorkloadCgroup` actually use (`devices.list`, `freezer.state`, `pids.max`),
+/// leaving `cpu`, `memory`, `io`, and `cpuset` free for the delegated cgroup v2
+/// hierarchy mounted at `/sys/fs/cgroup` inside non-confidential standard VMs.
+pub(crate) const WORKLOAD_CGROUP_V1_CONTROLLERS: &str = "devices,freezer,pids";
 const CGROUP2_MOUNT_PATH: &str = "/run/codewire/cgroup2";
 const CGROUP2_WORKSPACE_PATH: &str = "/run/codewire/cgroup2/workspace";
 const ROOT_LOWER_PATH: &str = "/generation/lower";
@@ -1612,6 +1617,11 @@ pub fn run_runc_exec(container_id: &OsStr, process_spec: &Path) -> Result<()> {
         .map(|argument| argument.as_ptr())
         .chain(std::iter::once(std::ptr::null()))
         .collect::<Vec<_>>();
+    // Join the delegated cgroup v2 subtree before execing `runc exec` when
+    // active on this VM so root-exec and daemon sessions enter the container's
+    // delegated cgroup v2 hierarchy rather than staying in the host root cgroup
+    // where `nsdelegate` refuses writes under `/sys/fs/cgroup`.
+    join_delegated_cgroup2_procs(Path::new(CGROUP2_WORKSPACE_PATH));
     let result = unsafe { libc::execv(arguments[0].as_ptr(), pointers.as_ptr()) };
     debug_assert_eq!(result, -1);
     Err(io::Error::last_os_error()).context("execute sealed runc session helper")
@@ -2866,9 +2876,56 @@ pub fn run_workspace_exec(command: Vec<OsString>) -> Result<()> {
         .map(|argument| argument.as_ptr())
         .chain(std::iter::once(std::ptr::null()))
         .collect::<Vec<_>>();
+    join_container_init_cgroup_ns();
     let result = unsafe { libc::execvp(arguments[0].as_ptr(), pointers.as_ptr()) };
     debug_assert_eq!(result, -1);
     Err(crate::exec_failure::ExecFailed::last_os_error(&command[0]).into())
+}
+
+/// Move the current process into the container's delegated cgroup v2 subtree
+/// (`<workspace_cgroup>/init.scope/cgroup.procs`, falling back to
+/// `<workspace_cgroup>/cgroup.procs`) when present. No-op when delegated
+/// cgroup v2 is not active (confidential SEV-SNP or non-root containers).
+pub(crate) fn join_delegated_cgroup2_procs(workspace_cgroup: &Path) -> bool {
+    for candidate in [
+        workspace_cgroup.join("init.scope").join("cgroup.procs"),
+        workspace_cgroup.join("cgroup.procs"),
+    ] {
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.file_type().is_file()
+            && fs::write(&candidate, b"0\n").is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// When delegated cgroup v2 is mounted at `/sys/fs/cgroup` and this `runc exec`
+/// process is still in the host cgroup namespace (because `oci_config` keeps
+/// `runc` on cgroup v1 while container PID 1 unshares `CLONE_NEWCGROUP`), join
+/// container PID 1's cgroup namespace so `/proc/self/cgroup` and
+/// `/sys/fs/cgroup` align under `nsdelegate`.
+fn join_container_init_cgroup_ns() {
+    if fs::symlink_metadata("/sys/fs/cgroup/cgroup.controllers").is_err() {
+        return;
+    }
+    let (Ok(init_ns), Ok(self_ns)) = (
+        fs::read_link("/proc/1/ns/cgroup"),
+        fs::read_link("/proc/self/ns/cgroup"),
+    ) else {
+        return;
+    };
+    if init_ns == self_ns {
+        return;
+    }
+    let Ok(ns_file) = File::open("/proc/1/ns/cgroup") else {
+        return;
+    };
+    // SAFETY: `ns_file` is a valid open cgroup namespace descriptor for
+    // container PID 1; best-effort so non-root sessions without CAP_SYS_ADMIN
+    // continue unaffected.
+    let _ = unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWCGROUP) };
 }
 
 fn read_seed_from_discovered_disk() -> Result<Seed> {
@@ -3435,16 +3492,16 @@ fn mount_workspace_cgroups() -> Result<()> {
     )
     .context("mount private cgroup root")?;
     create_dir(Path::new(CGROUP_HIERARCHY_PATH), 0o755)?;
-    // This admitted kernel exposes cgroup v1. With no subsystem option the
-    // kernel binds every registered controller into this single, private
-    // hierarchy. runc can then enforce the OCI device allowlist without a
-    // host-visible or shared cgroup boundary.
+    // Mount only the three cgroup v1 controllers required by `runc` (`devices`)
+    // and `WorkloadCgroup` (`freezer`, `pids`) so all remaining controllers
+    // (`cpu`, `memory`, `io`, `cpuset`, etc.) remain free for the delegated
+    // cgroup v2 hierarchy inside non-confidential standard VMs.
     mount_fs(
         "codewire",
         CGROUP_HIERARCHY_PATH,
         "cgroup",
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        "",
+        WORKLOAD_CGROUP_V1_CONTROLLERS,
     )
     .context("mount private cgroup v1 hierarchy")?;
     let mut statistics: libc::statfs = unsafe { std::mem::zeroed() };

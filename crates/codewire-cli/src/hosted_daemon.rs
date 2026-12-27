@@ -625,7 +625,7 @@ fn adopt_inline_bind_host_key(
 /// PID 1 can return `TokensAck` over `HostedMessage::Tokens` (#8109).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-fn write_inline_bind_ack(
+pub(crate) fn write_inline_bind_ack(
     paths: &codewire_daemon::hosted_state::HostedStatePaths,
     environment_id: &str,
     pod_uid: &str,
@@ -999,11 +999,17 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                         carried,
                         refusal: refusal.clone(),
                         derp_extra_roots,
-                        egress: egress_handle,
+                        egress: egress_handle.map(std::sync::Arc::new),
                         identity_tokens: identity_tokens.clone(),
                         home_root: daemon_config.home_root.clone(),
                         workspace_root: daemon_config.workspace_root.clone(),
                         suspend_binding,
+                        inline_binding_pubkey: std::env::var(
+                            codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV,
+                        )
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty()),
                     },
                     crate::hosted_hibernate::AccessTask::new(access_shutdown, access_join),
                 ),

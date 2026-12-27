@@ -483,8 +483,11 @@ impl HostedState {
                             "inline binding is forbidden in confidential SEV-SNP mode"
                         );
                         ensure!(
-                            received.restore == RestorePhase::Idle,
-                            "inline binding is refused during hibernate restore"
+                            matches!(
+                                received.restore,
+                                RestorePhase::Idle | RestorePhase::AwaitingTokens { .. }
+                            ),
+                            "inline binding requires either normal activation or post-settings restore"
                         );
                         ensure!(
                             inline.binding_token_sha256
@@ -2941,6 +2944,39 @@ mod tests {
         let decoded: SignedInlineBinding =
             serde_json::from_slice(&fs::read(&inline_path).unwrap()).unwrap();
         assert_eq!(decoded, inline);
+
+        // Live snapshot/hibernate restore (`RestorePhase::AwaitingTokens`) also
+        // accepts a token-fenced inline binding after RestoreSettings arrives,
+        // while refusing it before RestoreSettings.
+        state.prepare_restore(2).unwrap();
+        assert!(
+            state
+                .accept(HostedMessage::Tokens(HostedTokens {
+                    binding: binding_tok.to_owned(),
+                    credential: Some(binding_tok.to_owned()),
+                    egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
+                    inline_binding: Some(Box::new(inline.clone())),
+                }))
+                .is_err(),
+            "inline binding must be refused before RestoreSettings arrives"
+        );
+        state
+            .accept(HostedMessage::RestoreSettings(test_settings(
+                "22222222-2222-3333-4444-555555555555",
+                "ca.crt",
+                "PEM",
+            )))
+            .unwrap();
+        state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: binding_tok.to_owned(),
+                credential: Some(binding_tok.to_owned()),
+                egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
+                inline_binding: Some(Box::new(inline.clone())),
+            }))
+            .unwrap();
+        assert!(inline_path.is_file());
+        state.admit_thaw().unwrap();
 
         // Subsequent token rotation without inline_binding removes stale inline-binding.json.
         state

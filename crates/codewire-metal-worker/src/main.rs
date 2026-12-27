@@ -785,9 +785,11 @@ async fn async_main() -> anyhow::Result<()> {
                     .await
                     .context("serve cw-metal-worker TLS control API")
             }
-            (None, _) => serve_control_listener(listener, build_router(state), shutdown)
-                .await
-                .context("serve cw-metal-worker control API"),
+            (None, _) => {
+                serve_control_listener(NoDelayTcpListener(listener), build_router(state), shutdown)
+                    .await
+                    .context("serve cw-metal-worker control API")
+            }
             (Some((_, true)), None) => {
                 anyhow::bail!("mTLS enabled without caller SAN authorizer")
             }
@@ -797,12 +799,32 @@ async fn async_main() -> anyhow::Result<()> {
     tokio::try_join!(control_fut, metrics_fut).map(|_| ())
 }
 
+struct NoDelayTcpListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayTcpListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) =
+            <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.0).await;
+        // Best-effort latency optimization; failure only keeps kernel default pacing.
+        let _ = stream.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 // Match the 16 MiB / 32 MiB HTTP/2 receive windows on `codewire-server-core`
 // and `MetalDriver` so multiplexed H2 vsock tunnels (`POST /v1/vms/{id}/tunnel/{target}`)
 // do not stall on hyper's default 64 KiB stream window during `cw cp` uploads (#8109).
 const CONTROL_HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const CONTROL_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
 const CONTROL_HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 256 * 1024;
+const CONTROL_HTTP2_MAX_SEND_BUF_SIZE_BYTES: usize = 4 * 1024 * 1024;
 
 async fn serve_control_listener<L, S>(
     mut listener: L,
@@ -825,7 +847,8 @@ where
         .http2()
         .initial_stream_window_size(CONTROL_HTTP2_INITIAL_STREAM_WINDOW_BYTES)
         .initial_connection_window_size(CONTROL_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES)
-        .max_frame_size(CONTROL_HTTP2_MAX_FRAME_SIZE_BYTES);
+        .max_frame_size(CONTROL_HTTP2_MAX_FRAME_SIZE_BYTES)
+        .max_send_buf_size(CONTROL_HTTP2_MAX_SEND_BUF_SIZE_BYTES);
 
     let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);

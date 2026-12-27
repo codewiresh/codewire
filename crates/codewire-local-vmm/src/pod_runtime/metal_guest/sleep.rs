@@ -396,7 +396,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
-        inline_binding: None,
+        inline_binding: spec.inline_binding.clone().map(Box::new),
     };
     tokens
         .validate()

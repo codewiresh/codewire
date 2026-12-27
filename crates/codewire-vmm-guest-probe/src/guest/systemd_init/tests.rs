@@ -341,3 +341,32 @@ fn enable_available_cgroup_controllers_writes_each_listed_controller() {
         "+pids\n"
     );
 }
+
+#[test]
+fn workload_cgroup_v1_controllers_leave_cpu_memory_io_free_for_cgroup2() {
+    let controllers: Vec<&str> = super::super::WORKLOAD_CGROUP_V1_CONTROLLERS
+        .split(',')
+        .collect();
+    assert_eq!(controllers, vec!["devices", "freezer", "pids"]);
+    for cgroup2_controller in ["cpu", "memory", "io", "cpuset"] {
+        assert!(
+            !controllers.contains(&cgroup2_controller),
+            "{cgroup2_controller} must remain unbound in cgroup v1 so delegated cgroup v2 can enable it"
+        );
+    }
+}
+
+#[test]
+fn join_delegated_cgroup2_procs_writes_zero_to_init_scope_or_noops_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    // Absent delegated cgroup2 (confidential or non-root): clean no-op.
+    assert!(!super::super::join_delegated_cgroup2_procs(dir.path()));
+
+    // Delegated cgroup2 present with `init.scope/cgroup.procs`: writes `0\n`.
+    let init_scope = dir.path().join("init.scope");
+    fs::create_dir_all(&init_scope).unwrap();
+    let procs = init_scope.join("cgroup.procs");
+    fs::write(&procs, "").unwrap();
+    assert!(super::super::join_delegated_cgroup2_procs(dir.path()));
+    assert_eq!(fs::read_to_string(&procs).unwrap(), "0\n");
+}

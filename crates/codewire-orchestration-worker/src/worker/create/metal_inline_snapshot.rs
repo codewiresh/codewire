@@ -40,7 +40,7 @@ use super::direct_warm::{
     commit_single_pass_create_tx3,
 };
 use super::metal_inline::{
-    commit_credentialed_inline_tx1, read_metal_daemon_readiness,
+    build_metal_inline_binding_spec, commit_credentialed_inline_tx1, read_metal_daemon_readiness,
     release_precommitted_credentialed_inline_tx1, verify_inline_interception_and_front_door,
 };
 use super::{
@@ -99,7 +99,10 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         }
         None => load_environment(&ctx.pool, env_id).await?,
     };
-    if !can_single_pass_metal_snapshot_restore(&row) || pod_scope_capture(&row).is_none() {
+    let Some(pre_captured) = pod_scope_capture(&row) else {
+        return Ok(None);
+    };
+    if !can_single_pass_metal_snapshot_restore(&row) {
         return Ok(None);
     }
 
@@ -170,15 +173,28 @@ pub async fn try_metal_v2_inline_snapshot_restore(
     claim_opts.claim_uid_override = Some(pre_claim_uid.clone());
     // When `vm_restore_generation` is set, pre-committing the binding below
     // lets `cw-metal-worker` run `CaptureRestore` synchronously and return
-    // `VmPhase::Running` as soon as `rebind-ok\n` arrives.
+    // `VmPhase::Running` as soon as `rebind-ok\n` arrives. For non-credentialed
+    // live restores, also attach `SignedInlineBinding` so the restored guest
+    // rebinds locally over vsock instead of blocking on `BindWorkspace` +
+    // `EgressService.Admit` network round-trips.
     claim_opts.sync_live_restore = intent.identity.vm_restore_generation.is_some();
+    let has_credentials = row.project_spec.credentials.is_some();
+    let wants_interception = has_credentials && ctx.front_doors.is_some();
+    if claim_opts.sync_live_restore && !has_credentials {
+        claim_opts.inline_binding = build_metal_inline_binding_spec(
+            &ctx.sandbox_cfg.session_secret,
+            env_id,
+            &row,
+            &pre_captured,
+            false,
+            None,
+            Some(pre_claim_uid.as_str()),
+        );
+    }
 
     runtime
         .prepare_cold_claim(&placement, &intent, &claim_opts, None)
         .await?;
-
-    let has_credentials = row.project_spec.credentials.is_some();
-    let wants_interception = has_credentials && ctx.front_doors.is_some();
 
     let host_key_notify = ctx
         .host_key_notifications

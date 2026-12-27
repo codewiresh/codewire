@@ -16,13 +16,25 @@ use super::window::StreamWindowBudget;
 use crate::client::{DaemonClient, DaemonClientError, v1};
 
 pub(super) const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+// Initial read size matches one public chunk so the first chunk streams to the
+// HTTP client immediately without waiting for a full 1 MiB read-ahead batch or
+// contending with 15 later reads on the shared guest vsock HTTP/2 tunnel.
+pub(super) const DOWNLOAD_FIRST_READ_BYTES: i64 = DOWNLOAD_CHUNK_BYTES as i64;
 // One daemon read is one round trip to the sandbox, which may be in another
-// site, so each read carries multiple public chunks.
+// site, so steady-state reads carry multiple public chunks.
 pub(super) const DOWNLOAD_READ_BYTES: i64 = 1024 * 1024;
 // Bound in-flight read-ahead memory to 16 MiB per active download stream
 // (further bounded replica-wide by `StreamWindowBudget`) to saturate high-BDP
 // links across HTTP/2 streams.
 pub(super) const DOWNLOAD_READ_AHEAD: usize = 16;
+
+/// Next read-ahead concurrency target during progressive slow-start (`1 -> 2 ->
+/// 4 -> 8 -> DOWNLOAD_READ_AHEAD`). Starting at 1 prevents 16 concurrent 1 MiB
+/// responses from round-robin contending on the single vsock HTTP/2 tunnel and
+/// stalling byte 0 while still reaching full 16 MiB pipelining on large files.
+pub(super) fn next_read_ahead_target(current: usize) -> usize {
+    current.saturating_mul(2).clamp(1, DOWNLOAD_READ_AHEAD)
+}
 
 type ReadTask = JoinHandle<Result<Vec<u8>, DaemonClientError>>;
 
@@ -91,11 +103,17 @@ pub(super) async fn relay_download<B: FileBackend>(
     let mut queue = ReadAheadQueue::new();
     let mut next_offset = 0_i64;
     let mut delivered = 0_i64;
+    let mut target_in_flight = 1_usize;
 
-    let spawn_reads = |queue: &mut ReadAheadQueue, next_offset: &mut i64| {
-        while queue.len() < DOWNLOAD_READ_AHEAD && *next_offset < size {
+    let spawn_reads = |queue: &mut ReadAheadQueue, next_offset: &mut i64, limit: usize| {
+        while queue.len() < limit && *next_offset < size {
             let offset = *next_offset;
-            let length = DOWNLOAD_READ_BYTES.min(size - offset);
+            let batch_bytes = if offset == 0 {
+                DOWNLOAD_FIRST_READ_BYTES
+            } else {
+                DOWNLOAD_READ_BYTES
+            };
+            let length = batch_bytes.min(size - offset);
             let permit = budget.try_acquire(usize::try_from(length).unwrap_or(usize::MAX));
             // Always allow at least one in-flight read per stream so a
             // saturated replica budget degrades concurrency instead of stalling.
@@ -118,7 +136,7 @@ pub(super) async fn relay_download<B: FileBackend>(
         }
     };
 
-    spawn_reads(&mut queue, &mut next_offset);
+    spawn_reads(&mut queue, &mut next_offset, target_in_flight);
 
     while let Some((requested_len, handle, _permit)) = queue.pop_front() {
         let data = match handle.await {
@@ -195,9 +213,11 @@ pub(super) async fn relay_download<B: FileBackend>(
         }
         delivered = next_delivered;
 
-        // Refill read-ahead before sending chunks so the next daemon read
-        // overlaps with streaming this buffer to the public HTTP client.
-        spawn_reads(&mut queue, &mut next_offset);
+        // Ramp read-ahead concurrency (`1 -> 2 -> 4 -> 8 -> 16`) and refill
+        // before sending chunks so the next daemon reads overlap with
+        // streaming this buffer to the public HTTP client.
+        target_in_flight = next_read_ahead_target(target_in_flight);
+        spawn_reads(&mut queue, &mut next_offset, target_in_flight);
 
         if data.len() <= DOWNLOAD_CHUNK_BYTES {
             if tx
