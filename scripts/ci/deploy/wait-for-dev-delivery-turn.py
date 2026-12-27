@@ -65,7 +65,15 @@ MAIN_REF = "refs/heads/main"
 SELECTION_JOB = "Deploy selection"
 TURN_JOB = "Dev delivery turn"
 DEFERRED_JOB = "Deferred to the delivery in flight"
-BUILD_JOBS = ("Build and push the service runtime images", "Build and push the daemon runtime image")
+BUILD_JOBS = (
+    "Build and push the service runtime images",
+    "Build and push the daemon runtime image",
+    "Build and push the cw-egress image",
+    "Build and push the kvm device plugin image",
+    "Build and push the metal-worker image",
+    "Build and push the trustee-custody image",
+    "Build and push the pod-runtime image",
+)
 PUBLISH_JOB = "Publish the exact runtime image set"
 UNFINISHED_RUN_STATES = ("waiting", "blocked", "running", "unknown")
 POLL_SECONDS = 30

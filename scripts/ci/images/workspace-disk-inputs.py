@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
@@ -124,32 +125,59 @@ def add(archive, path, name, file_mode):
         archive.addfile(info, stream)
 
 
+def _stream_compressed(cmd, output, members):
+    digest = hashlib.sha256()
+    with open(output, "xb") as raw:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert proc.stdin is not None and proc.stdout is not None
+        reader_error = []
+
+        def drain():
+            try:
+                while chunk := proc.stdout.read(1 << 20):
+                    digest.update(chunk)
+                    raw.write(chunk)
+            except BaseException as exc:
+                reader_error.append(exc)
+            finally:
+                proc.stdout.close()
+
+        thread = threading.Thread(target=drain, daemon=True)
+        thread.start()
+        try:
+            with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+                for path, name, file_mode in members:
+                    add(archive, path, name, file_mode)
+        finally:
+            proc.stdin.close()
+        thread.join()
+        rc = proc.wait()
+        if reader_error:
+            raise reader_error[0]
+        require(rc == 0, f"{cmd[0]} exited with status {rc}")
+    return digest.hexdigest()
+
+
 def write_tar(output, members):
     require(not os.path.lexists(output), f"{output} already exists")
-    if str(output).endswith(".gz"):
+    name = str(output)
+    if name.endswith(".zst"):
+        zstd = shutil.which("zstd")
+        require(zstd is not None, "zstd is required to write a .zst archive")
+        return _stream_compressed([zstd, "-T0", "-3", "-q", "-c"], output, members)
+    if name.endswith(".gz"):
         pigz = shutil.which("pigz")
         if pigz is not None:
-            with open(output, "xb") as raw:
-                proc = subprocess.Popen([pigz, "-1", "-n", "-c"], stdin=subprocess.PIPE, stdout=raw)
-                assert proc.stdin is not None
-                try:
-                    with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as archive:
-                        for path, name, file_mode in members:
-                            add(archive, path, name, file_mode)
-                finally:
-                    proc.stdin.close()
-                rc = proc.wait()
-                require(rc == 0, f"pigz exited with status {rc}")
-        else:
-            with open(output, "xb") as raw:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as gz:
-                    with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as archive:
-                        for path, name, file_mode in members:
-                            add(archive, path, name, file_mode)
-    else:
-        with tarfile.open(output, "x", format=tarfile.PAX_FORMAT) as archive:
-            for path, name, file_mode in members:
-                add(archive, path, name, file_mode)
+            return _stream_compressed([pigz, "-1", "-n", "-c"], output, members)
+        with open(output, "xb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=1, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+                    for path, name, file_mode in members:
+                        add(archive, path, name, file_mode)
+        return sha256_file(output)
+    with tarfile.open(output, "x", format=tarfile.PAX_FORMAT) as archive:
+        for path, name, file_mode in members:
+            add(archive, path, name, file_mode)
     return sha256_file(output)
 
 
@@ -162,6 +190,31 @@ def pack_inputs(runtime, smoke, output):
     return write_tar(output, members)
 
 
+def _extract_archive(archive, output, allowed):
+    members = []
+    seen = set()
+    for member in archive:
+        require(member.name not in seen, "the tar names a member twice")
+        seen.add(member.name)
+        require(member.isreg() or member.isdir(), f"{member.name} is not a regular file or directory")
+        require(allowed(member.name, member.isdir()), f"{member.name} is not a member this hand-off carries")
+        # A tampered hand-back must not carry a setuid, setgid or sticky bit.
+        require(member.mode & ~0o777 == 0, f"{member.name} has a mode beyond 0777")
+        members.append((member.name, member.mode))
+        target = output / member.name
+        if member.isdir():
+            target.mkdir(mode=0o700)
+        else:
+            source = archive.extractfile(member)
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                while block := source.read(1 << 20):
+                    stream.write(block)
+    # Modes last, so a 0500 directory never refuses its own files.
+    for member_name, member_mode in sorted(members, key=lambda item: item[0].count("/"), reverse=True):
+        os.chmod(output / member_name, member_mode)
+
+
 def unpack(tar, digest, output, allowed):
     """Extract TAR, whose sha256 must be DIGEST, into the new directory OUTPUT:
     only regular files and directories whose names ALLOWED accepts."""
@@ -169,29 +222,23 @@ def unpack(tar, digest, output, allowed):
     require(sha256_file(tar) == digest, "the tar is not the one the job output names")
     require(not os.path.lexists(output), f"{output} already exists")
     output.mkdir(mode=0o700)
-    tar_mode = "r:gz" if str(tar).endswith(".gz") else "r:"
+    tar_str = str(tar)
+    if tar_str.endswith(".zst"):
+        zstd = shutil.which("zstd")
+        require(zstd is not None, "zstd is required to unpack a .zst archive")
+        proc = subprocess.Popen([zstd, "-d", "-q", "-c", tar_str], stdout=subprocess.PIPE)
+        assert proc.stdout is not None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                _extract_archive(archive, output, allowed)
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+        require(rc == 0, f"zstd exited with status {rc}")
+        return
+    tar_mode = "r:gz" if tar_str.endswith(".gz") else "r:"
     with tarfile.open(tar, tar_mode) as archive:
-        members = archive.getmembers()
-        names = [member.name for member in members]
-        require(len(names) == len(set(names)), "the tar names a member twice")
-        for member in members:
-            require(member.isreg() or member.isdir(), f"{member.name} is not a regular file or directory")
-            require(allowed(member.name, member.isdir()), f"{member.name} is not a member this hand-off carries")
-            # A tampered hand-back must not carry a setuid, setgid or sticky bit.
-            require(member.mode & ~0o777 == 0, f"{member.name} has a mode beyond 0777")
-        for member in members:
-            target = output / member.name
-            if member.isdir():
-                target.mkdir(mode=0o700)
-            else:
-                source = archive.extractfile(member)
-                descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(descriptor, "wb") as stream:
-                    while block := source.read(1 << 20):
-                        stream.write(block)
-        # Modes last, so a 0500 directory never refuses its own files.
-        for member in sorted(members, key=lambda item: item.name.count("/"), reverse=True):
-            os.chmod(output / member.name, member.mode)
+        _extract_archive(archive, output, allowed)
 
 
 def unpack_inputs(tar, digest, output):

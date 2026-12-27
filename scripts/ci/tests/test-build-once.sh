@@ -1427,17 +1427,18 @@ SHARED_MODE='' shared_legs_build || fail "a read-write pull request build failed
 grep -q "the job's shared compiler cache does not name its own bucket, prefix and trust" "$work/legs.log" ||
   fail "a pull request's shared cache without read-only was not refused"
 ! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail "a pull request's read-write shared cache reached the leg"
-# On a warm untrusted build (pull request or mq/*), build-once drops the
-# read-only R2 level cleanly and keeps only the writable local disk cache so
-# sccache 0.17 does not mark the whole disk,s3 server ReadOnly (#7909).
-LEGS_COLD=false shared_legs_build || fail "a warm pull request build failed: $(cat "$work/legs.log")"
+# On a warm untrusted build (pull request or mq/*), build-once keeps the
+# read-only R2 level behind local disk (disk,s3 + READ_ONLY) so PR and mq/*
+# builds hit main-compiled crates from R2 alongside warm Cargo targets (#3013).
+FAKE_SCCACHE_LEVELS="$shared_levels" LEGS_COLD=false shared_legs_build || fail "a warm pull request build failed: $(cat "$work/legs.log")"
 ! grep -q "does not name its own bucket" "$work/legs.log" ||
-  fail "a warm pull request build warned when dropping the read-only shared level: $(cat "$work/legs.log")"
-! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail 'a warm pull request build kept the read-only S3 level'
-! grep -q '^SCCACHE_MULTILEVEL_CHAIN=' "$server_env" || fail 'a warm pull request build kept disk,s3 multilevel'
-grep -qx 'SCCACHE_CONF=/dev/null' "$server_env" || fail 'a warm pull request build left a remote sccache config'
-grep -q "^\[build-once\] leg archive: sccache hits=3 misses=1 hit_rate=75.0 .* location=Local disk: \"$work/legs-root/build/sccache\"" "$work/legs.log" ||
-  fail "a warm pull request build did not use writable local disk sccache: $(cat "$work/legs.log")"
+  fail "a warm pull request build warned on the read-only shared level: $(cat "$work/legs.log")"
+for kept in SCCACHE_BUCKET=protected-bucket SCCACHE_S3_RW_MODE=READ_ONLY SCCACHE_MULTILEVEL_CHAIN=disk,s3 \
+    CODEWIRE_R2_CACHE_TRUST=protected-read; do
+  grep -qxF "$kept" "$server_env" || fail "a warm pull request build lost $kept"
+done
+grep -q "^\[build-once\] leg archive: sccache hits=3 misses=1 hit_rate=75.0 .* location=Multi-level (2 levels)" "$work/legs.log" ||
+  fail "a warm pull request build did not keep disk,s3 multilevel sccache: $(cat "$work/legs.log")"
 # A warm main push keeps the read-write disk,s3 shared level.
 FAKE_SCCACHE_LEVELS="$shared_levels" \
   CODEWIRE_BUILD_ONCE_SCCACHE=local BUILD_ONCE_SCCACHE_BIN="$work/legs-bin/fake-sccache" \
@@ -1639,5 +1640,74 @@ for link_disk in "$tdir/link-tools-disk" "$tdir/link-work-disk"; do
   [ ! -e "$link_disk/.build-once-kind" ] || fail "a refused symlink prepare touched $link_disk"
 done
 [ -z "$(ls -A "$tdir/elsewhere")" ] || fail 'a refused symlink prepare wrote through the symlink'
+
+# Stale hashed test binaries and workspace libcodewire_* rlib/rmeta files inside
+# debug/deps/ are pruned by recency (newest 2 binaries, newest 3 workspace libs)
+# together with their .d and .fingerprint/*-<hash> entries, while third-party
+# rlibs stay untouched.
+prune_root="$work/prune-root"
+prune_deps="$prune_root/build/targets/archive/debug/deps"
+prune_fp="$prune_root/build/targets/archive/debug/.fingerprint"
+prune_darwin="$prune_root/build/targets/darwin/aarch64-apple-darwin/debug/deps"
+mkdir -p "$prune_deps" "$prune_fp" "$prune_darwin" "$prune_root/build/targets/archive/cargo-timings"
+printf '1\n' >"$prune_root/build/targets/archive/.build-once-epoch"
+for idx in 1 2 3 4; do
+  h="$(printf '%016x' "$idx")"
+  printf 'bin%s' "$idx" >"$prune_deps/codewire_orchestration-$h"
+  chmod +x "$prune_deps/codewire_orchestration-$h"
+  printf 'dep%s' "$idx" >"$prune_deps/codewire_orchestration-$h.d"
+  mkdir -p "$prune_fp/codewire-orchestration-$h"
+  printf 'fp%s' "$idx" >"$prune_fp/codewire-orchestration-$h/dep-test-bin"
+  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/codewire_orchestration-$h"
+
+  lh="$(printf '1%015x' "$idx")"
+  printf 'rlib%s' "$idx" >"$prune_deps/libcodewire_server_core-$lh.rlib"
+  printf 'dep%s' "$idx" >"$prune_deps/libcodewire_server_core-$lh.d"
+  mkdir -p "$prune_fp/codewire-server-core-$lh"
+  printf 'fp%s' "$idx" >"$prune_fp/codewire-server-core-$lh/dep-lib"
+  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/libcodewire_server_core-$lh.rlib"
+
+  tph="$(printf '2%015x' "$idx")"
+  printf 'serde%s' "$idx" >"$prune_deps/libserde-$tph.rlib"
+  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/libserde-$tph.rlib"
+
+  printf 'rmeta%s' "$idx" >"$prune_darwin/libcodewire_cli-$lh.rmeta"
+  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_darwin/libcodewire_cli-$lh.rmeta"
+
+  printf '<html>%s</html>' "$idx" >"$prune_root/build/targets/archive/cargo-timings/cargo-timing-000$idx.html"
+  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_root/build/targets/archive/cargo-timings/cargo-timing-000$idx.html"
+done
+BUILD_ONCE_ROOT="$prune_root" BUILD_ONCE_TEST_STOP_AFTER_TARGETS=1 \
+  BUILD_ONCE_DF="$work/fake-df" FAKE_DF_TARGETS="$prune_root/build/targets" \
+  GITHUB_ENV="$work/env/env" GITHUB_PATH="$work/env/path" RUNNER_TEMP="$tdir/job" \
+  "$SCRIPT" prepare "$work/lock-checkout" build >"$work/prune.log" 2>&1 ||
+  fail "prepare with stale hashed deps failed: $(cat "$work/prune.log")"
+grep -q 'build-once: pruned ' "$work/prune.log" || fail "stale hashed deps pruner did not log: $(cat "$work/prune.log")"
+for old in 1 2; do
+  h="$(printf '%016x' "$old")"
+  [ ! -e "$prune_deps/codewire_orchestration-$h" ] || fail "old test binary $h survived"
+  [ ! -e "$prune_deps/codewire_orchestration-$h.d" ] || fail "old test binary dep $h survived"
+  [ ! -e "$prune_fp/codewire-orchestration-$h" ] || fail "old test binary fingerprint $h survived"
+done
+for kept in 3 4; do
+  h="$(printf '%016x' "$kept")"
+  [ -f "$prune_deps/codewire_orchestration-$h" ] || fail "newest test binary $h was removed"
+  [ -d "$prune_fp/codewire-orchestration-$h" ] || fail "newest test binary fingerprint $h was removed"
+done
+old_lh="$(printf '1%015x' 1)"
+[ ! -e "$prune_deps/libcodewire_server_core-$old_lh.rlib" ] || fail "oldest workspace rlib survived"
+[ ! -e "$prune_fp/codewire-server-core-$old_lh" ] || fail "oldest workspace rlib fingerprint survived"
+[ ! -e "$prune_darwin/libcodewire_cli-$old_lh.rmeta" ] || fail "oldest cross-target workspace rmeta survived"
+for kept in 2 3 4; do
+  lh="$(printf '1%015x' "$kept")"
+  [ -f "$prune_deps/libcodewire_server_core-$lh.rlib" ] || fail "newest workspace rlib $lh was removed"
+  [ -f "$prune_darwin/libcodewire_cli-$lh.rmeta" ] || fail "newest cross-target workspace rmeta $lh was removed"
+done
+for idx in 1 2 3 4; do
+  tph="$(printf '2%015x' "$idx")"
+  [ -f "$prune_deps/libserde-$tph.rlib" ] || fail "third-party rlib $tph was removed by recency pruner"
+done
+[ ! -e "$prune_root/build/targets/archive/cargo-timings/cargo-timing-0001.html" ] || fail "oldest cargo timing report survived"
+[ -f "$prune_root/build/targets/archive/cargo-timings/cargo-timing-0004.html" ] || fail "newest cargo timing report was removed"
 
 echo 'test-build-once: shallow checkouts sync into the persistent clone; the leg table, the one build folder and its kind, the archive fetch and its build fallback, interrupted folders and lockfile changes kept warm, the disk bound (idle folders first, live ones kept, the folders a job uses never removed), the corrupt-output rebuild and publish hold, the local compiler cache stays local and reads only the shared level its job selected, pinned tools extract only from verified job-local copies and refuse symlinks, and main and pull request builds share one path; bad input refused'

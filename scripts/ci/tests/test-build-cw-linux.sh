@@ -128,7 +128,7 @@ grep -q 'extraheader\|AUTHORIZATION\|remote\.' "$work/bake-record" && fail "the 
 grep -q '^has_runtime=0 runtime=.*/no-runtime$' "$work/bake-record" || fail "a run without a runtime passed one"
 grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credentials outlived the builder login"
 [ -z "$(find "$work" -maxdepth 1 -name 'codewire-cw-release.*')" ] || fail "the client left its private work directory behind"
-grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=8 cw_jobs=4" "$work/bake-record" ||
+grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=6 cw_jobs=4" "$work/bake-record" ||
   fail "the bake variables are not the release's: $(cat "$work/bake-record")"
 grep -Fxq 'zig=0.15.2 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f zigbuild=0.23.0' "$work/bake-record" ||
   fail "the tool pins are not local-runtime-sources.json's"
@@ -154,7 +154,7 @@ grep -q -- 'servername=ci-arm64-builder.example.invalid tcp://ci-arm64-builder.e
   fail "the arm64 builder did not use ARM64_BUILDKIT_HOST"
 grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credentials outlived the arm64 builder login"
 grep -Fxq "target=cw-release-aarch64-unknown-linux-gnu" "$work/bake-record" || fail "bake was not asked for the arm64 target"
-grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=8 cw_jobs=16" "$work/bake-record" ||
+grep -Fxq "version=v1.2.3 source=$sha tag= cache=warm jobs=6 cw_jobs=16" "$work/bake-record" ||
   fail "the arm64 bake variables are not the release's: $(cat "$work/bake-record")"
 
 # A packed runtime reaches the build as its own context.

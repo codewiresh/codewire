@@ -550,6 +550,125 @@ bound_targets() {
   [ "$swept" -eq 0 ] || echo "build-once: removed $swept target files no build read for $days days"
   [ "$units" -eq 0 ] ||
     echo "build-once: removed $units build-script units no build read for $days days or left without out/ or invoked.timestamp"
+  # Cargo never removes older hashed test binaries or workspace rlibs inside
+  # debug/deps/, so consecutive PR/mq builds accumulate ~8-9 GB per run long
+  # before the 2-day relatime sweep triggers, bloating archive to 150-168 GB
+  # and forcing whole-folder evictions. Keep only the newest hashed versions
+  # per stem (leaf test executables and workspace libcodewire_* rlib/rmeta)
+  # together with their .d and .fingerprint/*-<hash> entries.
+  python3 -I - "$work/targets" "${BUILD_ONCE_KEEP_TEST_BINARIES:-2}" "${BUILD_ONCE_KEEP_WORKSPACE_RLIBS:-3}" <<'PY'
+import os
+import re
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+targets_root = Path(sys.argv[1])
+keep_bins = max(1, int(sys.argv[2]))
+keep_rlibs = max(1, int(sys.argv[3]))
+
+bin_re = re.compile(r"^([A-Za-z0-9_]+)-([0-9a-f]{16})$")
+ws_lib_re = re.compile(r"^(libcodewire_[A-Za-z0-9_]+)-([0-9a-f]{16})\.(rlib|rmeta)$")
+
+deps_dirs = []
+for pattern in ("*/debug/deps", "*/*/debug/deps"):
+    for path in targets_root.glob(pattern):
+        if path.is_dir() and not path.is_symlink():
+            deps_dirs.append(path)
+
+removed_files = 0
+removed_bytes = 0
+removed_fps = 0
+
+def unlink_counted(path: Path) -> None:
+    global removed_files, removed_bytes
+    try:
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode):
+            removed_bytes += st.st_size
+            removed_files += 1
+        path.unlink()
+    except OSError:
+        pass
+
+for deps in deps_dirs:
+    bins_by_stem: dict[str, list[tuple[float, str, str, Path]]] = {}
+    libs_by_key: dict[tuple[str, str], list[tuple[float, str, str, Path]]] = {}
+    try:
+        entries = list(os.scandir(deps))
+    except OSError:
+        continue
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        name = entry.name
+        m_lib = ws_lib_re.match(name)
+        if m_lib:
+            stem, h, ext = m_lib.groups()
+            libs_by_key.setdefault((stem, ext), []).append((st.st_mtime, name, h, Path(entry.path)))
+            continue
+        if st.st_mode & 0o111:
+            m_bin = bin_re.match(name)
+            if m_bin:
+                stem, h = m_bin.groups()
+                bins_by_stem.setdefault(stem, []).append((st.st_mtime, name, h, Path(entry.path)))
+
+    stale_hashes: set[str] = set()
+    for items in bins_by_stem.values():
+        if len(items) <= keep_bins:
+            continue
+        items.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        for _, name, h, path in items[keep_bins:]:
+            unlink_counted(path)
+            unlink_counted(deps / f"{name}.d")
+            stale_hashes.add(h)
+
+    for (stem, _ext), items in libs_by_key.items():
+        if len(items) <= keep_rlibs:
+            continue
+        items.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        for _, name, h, path in items[keep_rlibs:]:
+            unlink_counted(path)
+            unlink_counted(deps / f"{stem}-{h}.d")
+            stale_hashes.add(h)
+
+    if stale_hashes:
+        fp_dir = deps.parent / ".fingerprint"
+        if fp_dir.is_dir() and not fp_dir.is_symlink():
+            try:
+                fp_entries = list(os.scandir(fp_dir))
+            except OSError:
+                fp_entries = []
+            for fp in fp_entries:
+                parts = fp.name.rsplit("-", 1)
+                if len(parts) == 2 and parts[1] in stale_hashes:
+                    shutil.rmtree(fp.path, ignore_errors=True)
+                    removed_fps += 1
+
+for timings_dir in targets_root.glob("*/cargo-timings"):
+    if not timings_dir.is_dir() or timings_dir.is_symlink():
+        continue
+    reports = []
+    for entry in os.scandir(timings_dir):
+        if entry.name.startswith("cargo-timing-") and entry.name.endswith(".html"):
+            try:
+                reports.append((entry.stat(follow_symlinks=False).st_mtime, entry.name, Path(entry.path)))
+            except OSError:
+                pass
+    if len(reports) > 3:
+        reports.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        for _, _, path in reports[3:]:
+            unlink_counted(path)
+
+if removed_files or removed_fps:
+    mib = removed_bytes / (1024 * 1024)
+    print(f"build-once: pruned {removed_files} stale hashed target files ({mib:.1f} MiB) and {removed_fps} fingerprints")
+PY
   read -r used used_kib size_kib < <(disk_usage) || true
   [[ "$used" =~ ^[0-9]+$ && "$used_kib" =~ ^[0-9]+$ && "$size_kib" =~ ^[0-9]+$ ]] ||
     die "cannot read the build disk's use: ${used:-nothing}"
@@ -1146,17 +1265,11 @@ sccache_selected_only() {
   # level's only when sccache_shared names the job's own, and reads no
   # configuration but its own. Its disk level is always this build folder's.
   #
-  # In sccache 0.17, a read-only S3 level in SCCACHE_MULTILEVEL_CHAIN=disk,s3
-  # makes MultiLevelStorage::check() return ReadOnly for the entire server,
-  # refusing writes to L0 local disk as well. Warm untrusted builds
-  # (BUILD_ONCE_COLD != true) therefore keep only the writable local disk
-  # cache so consecutive PR and mq/* builds share compiled workspace crates
-  # (#7909).
-  local name keep=" " trust=protected-read
-  [ "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" != 'push|refs/heads/main' ] || trust=main
-  if [ "$trust" = protected-read ] && [ "${BUILD_ONCE_COLD:-false}" != true ]; then
-    keep=" "
-  elif sccache_shared; then
+  # Keep the shared R2 level (disk,s3 with READ_ONLY on untrusted runs) for
+  # both cold and warm untrusted builds so PR and mq/* builds still hit
+  # main-compiled crates from R2 while Cargo's warm targets handle local reuse.
+  local name keep=" "
+  if sccache_shared; then
     keep="$SCCACHE_SHARED_KEYS"
   elif [ "${CODEWIRE_SCCACHE_MODE:-}" = r2 ]; then
     echo "::warning::build-once: the job's shared compiler cache does not name its own bucket, prefix and trust; the legs keep only the local one"

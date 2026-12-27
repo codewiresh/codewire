@@ -12,24 +12,18 @@
 
 readonly TRUSTED_BUILDKIT_HOST='ams3-1-trusted-builder-large-0.forgejo-ci-builder.svc.cluster.local'
 readonly TRUSTED_BUILDKIT_ENDPOINT="tcp://$TRUSTED_BUILDKIT_HOST:1234"
-# Cargo jobs per build step. The builder's guest is 16 GiB and runs two build
-# steps at once (infra's ci-buildkit/builder.yaml: max-parallelism 2,
-# infra#1534), sized for two Linux release compiles of 8 jobs each (8.47 GiB
-# together). At 14 jobs a step, buildkitd's cgroup sat at 93-94.5% of 16 GiB
-# with 10,837 socket-memory throttles (infra#1534, 2026-11-13). More jobs need
-# more guest memory, not this value. The "frontend grpc server closed
-# unexpectedly" drops seen then were not memory: a `# syntax=` frontend's
-# container outlasted BuildKit's fixed 10 s start on a slow disk, so the
-# Dockerfiles use the builder's built-in frontend instead (#4495).
-readonly TRUSTED_BUILDKIT_CARGO_BUILD_JOBS=8
+# Cargo jobs per build step. The builder's guest is 20 GiB and runs two build
+# steps at once (infra's ci-buildkit/builder.yaml: max-parallelism 2), sized
+# for two concurrent Rust release compiles of 6 jobs each (12 rustc processes
+# total, leaving headroom under 20 GiB; 3 steps x 8 jobs OOM'd deploy-dev on
+# 50% of runs). More jobs need more guest memory, not this value.
+readonly TRUSTED_BUILDKIT_CARGO_BUILD_JOBS=6
 # The static CW producer sizes its own Cargo jobs from the machine it runs on
 # (finalize-cw-runtime-source.py, 3 GiB per job), and the job that verifies its
 # receipt recomputes that exact command. On a remote builder those machines
-# differ, so the job pins the count both sides use: the same 8 as every other
-# build step, since it runs beside one. Fewer jobs also hold each optimized
-# Codewire crate to fewer codegen units, so the cw compile is slower (579 s at
-# 7, support-images run 22393); a faster one needs a bigger guest.
-readonly TRUSTED_BUILDKIT_CW_PRODUCER_JOBS=8
+# differ, so the job pins the count both sides use: the same 6 as every other
+# build step, since it runs beside one inside the 20 GiB builder.
+readonly TRUSTED_BUILDKIT_CW_PRODUCER_JOBS=6
 # deploy-dev.yaml and support-images.yaml pass no artifacts between jobs, and
 # a failed half cancels its run, so the recovery reruns the whole run.
 readonly TRUSTED_BUILDKIT_RECOVERY='after checking the builder (infra docs/runbooks/ci-buildkit-trusted.md), the owner may build this commit in the job: set the repository variable CODEWIRE_IN_JOB_BUILD_SHA to this commit and rerun all jobs of this run'

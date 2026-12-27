@@ -119,7 +119,7 @@ grep -Fxq "context_head=$sha" "$work/bake-record" || fail "the build context is 
 grep -q 'extraheader\|AUTHORIZATION\|remote\.' "$work/bake-record" && fail "the job credential reached the build context"
 grep -Fxq 'oidc_request=' "$work/bake-record" || fail "the OIDC request credentials outlived the builder login"
 [ -z "$(find "$work" -maxdepth 1 -name 'codewire-cw-windows.*')" ] || fail "the client left its private work directory behind"
-grep -Fxq "version=v1.2.3 source=$sha cache=warm jobs=8 cw_jobs=8" "$work/bake-record" ||
+grep -Fxq "version=v1.2.3 source=$sha cache=warm jobs=6 cw_jobs=8" "$work/bake-record" ||
   fail "the bake variables are not the release's: $(cat "$work/bake-record")"
 grep -Fxq 'zig=0.15.2 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 zigbuild=0.23.0' "$work/bake-record" ||
   fail "the tool pins are not local-runtime-sources.json's"

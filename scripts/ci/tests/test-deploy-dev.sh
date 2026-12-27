@@ -127,8 +127,18 @@ assert deferred["name"] == "Deferred to the delivery in flight", deferred["name"
 assert "needs.dev-delivery-turn.outputs.turn == 'deferred'" in deferred["if"], deferred["if"]
 assert all("run" in step and "uses" not in step for step in deferred["steps"]), "the deferred marker runs more than a line"
 hand_on = jobs["dev-delivery-hand-on"]
-assert set(hand_on["needs"]) == {"deploy-selection", "dev-delivery-turn", "build-service-images",
-                                 "build-daemon-image", "publish-runtime-images"}, hand_on["needs"]
+assert set(hand_on["needs"]) == {
+    "deploy-selection",
+    "dev-delivery-turn",
+    "build-service-images",
+    "build-daemon-image",
+    "publish-runtime-images",
+    "build-egress-image",
+    "build-kvm-device-plugin-image",
+    "build-metal-worker-image",
+    "build-trustee-custody-image",
+    "build-pod-runtime-image",
+}, hand_on["needs"]
 assert hand_on["if"].startswith("${{ always() && ") and "needs.dev-delivery-turn.outputs.turn == 'go'" in hand_on["if"]
 for job in (deferred, hand_on):
     assert job["runs-on"] == light and not job.get("enable-openid-connect"), job["name"]
@@ -682,10 +692,11 @@ grep -Fq "scripts/ci/images/egress-image-tag.sh exists" <<<"$egress_build_job" |
 if grep -Eq 'sign-runtime-image-set|cosign|egress-image-tag.sh tag|dispatch-deploy-dev' <<<"$egress_build_job"; then
   fail 'the cw-egress build signs, tags or dispatches'
 fi
-# Nothing on the delivery path waits for either egress job.
+# Nothing on the delivery path waits for either egress job (only sign-egress-image
+# and dev-delivery-hand-on, which holds the BuildKit turn until builds settle).
 if grep -E '^    needs:' "$WORKFLOW" | grep -Eq 'build-egress-image|sign-egress-image' \
-    && [[ "$(grep -cE '^    needs:.*build-egress-image' "$WORKFLOW")" -ne 1 ]]; then
-  fail 'a job other than the cw-egress sign job waits for the cw-egress build'
+    && [[ "$(grep -cE '^    needs:.*build-egress-image' "$WORKFLOW")" -ne 2 ]]; then
+  fail 'a job other than the cw-egress sign or hand-on job waits for the cw-egress build'
 fi
 if grep -E '^    needs:' "$WORKFLOW" | grep -q 'sign-egress-image'; then
   fail 'a job waits for the cw-egress sign job'
@@ -756,8 +767,8 @@ if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev'
   fail 'the pod-runtime build signs, tags or dispatches'
 fi
 if grep -E '^    needs:' "$WORKFLOW" | grep -q 'sign-pod-runtime-image' \
-    || [[ "$(grep -cE '^    needs:.*build-pod-runtime-image' "$WORKFLOW")" -ne 1 ]]; then
-  fail 'a job other than the pod-runtime sign job waits for the pod-runtime jobs'
+    || [[ "$(grep -cE '^    needs:.*build-pod-runtime-image' "$WORKFLOW")" -ne 2 ]]; then
+  fail 'a job other than the pod-runtime sign or hand-on job waits for the pod-runtime jobs'
 fi
 grep -Fq "if: \${{ steps.verdict.outputs.verified == 'true' }}" <<<"$pod_sign_job" ||
   fail 'the pod-runtime sign job signs without a verified verdict'
@@ -785,8 +796,8 @@ grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh kvm-device-plugin'
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$plugin_build_job"; then
   fail 'the device plugin build signs, tags or dispatches'
 fi
-if [[ "$(grep -cE '^    needs:.*build-kvm-device-plugin-image' "$WORKFLOW")" -ne 1 ]]; then
-  fail 'a job other than the device plugin sign job waits for the device plugin build'
+if [[ "$(grep -cE '^    needs:.*build-kvm-device-plugin-image' "$WORKFLOW")" -ne 2 ]]; then
+  fail 'a job other than the device plugin sign or hand-on job waits for the device plugin build'
 fi
 grep -Fq 'main-ci-verdict.py check' <<<"$plugin_sign_job" ||
   fail 'the device plugin sign job does not read main CI'"'"'s verdict'
@@ -817,8 +828,8 @@ grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh metal-worker' <<<"
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$metal_worker_build_job"; then
   fail 'the metal-worker build signs, tags or dispatches'
 fi
-if [[ "$(grep -cE '^    needs:.*build-metal-worker-image' "$WORKFLOW")" -ne 1 ]]; then
-  fail 'a job other than the metal-worker sign job waits for the metal-worker build'
+if [[ "$(grep -cE '^    needs:.*build-metal-worker-image' "$WORKFLOW")" -ne 2 ]]; then
+  fail 'a job other than the metal-worker sign or hand-on job waits for the metal-worker build'
 fi
 grep -Fq 'main-ci-verdict.py check' <<<"$metal_worker_sign_job" ||
   fail 'the metal-worker sign job does not read main CI'"'"'s verdict'
@@ -847,8 +858,8 @@ grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh trustee-custody' <
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$trustee_custody_build_job"; then
   fail 'the trustee-custody build signs, tags or dispatches'
 fi
-if [[ "$(grep -cE '^    needs:.*build-trustee-custody-image' "$WORKFLOW")" -ne 1 ]]; then
-  fail 'a job other than the trustee-custody sign job waits for the trustee-custody build'
+if [[ "$(grep -cE '^    needs:.*build-trustee-custody-image' "$WORKFLOW")" -ne 2 ]]; then
+  fail 'a job other than the trustee-custody sign or hand-on job waits for the trustee-custody build'
 fi
 grep -Fq 'main-ci-verdict.py check' <<<"$trustee_custody_sign_job" ||
   fail 'the trustee-custody sign job does not read main CI'"'"'s verdict'
