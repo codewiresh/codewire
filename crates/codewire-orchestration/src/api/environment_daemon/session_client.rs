@@ -119,17 +119,25 @@ pub(crate) async fn connect_environment_exec_daemon_bridge_client(
         .await?;
         token
     };
-    let channel = crate::daemon_rpc::connect_metal_exec_daemon_channel(
+    let channel = crate::daemon_rpc::connect_metal_exec_daemon_channel_for_claim(
         runtime,
         &target.namespace,
         &target.environment_id,
+        pod_uid,
+        crate::daemon_rpc::DaemonPoolPolicy::Pooled,
         DaemonRequestBudget::Stream,
     )
     .await?;
     let client = DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
-    let cached_caps = crate::daemon_rpc::cached_daemon_capabilities(
+    // Pinned metal-v2 guest daemons are proven Ready before transitioning to
+    // `running` and always implement Exec/PTY on DAEMON_PROTOCOL_VERSION.
+    // Skip the redundant first-exec GetCapabilities round-trip (#8109): if the
+    // daemon is actually unready or the tunnel broke, ExecSession itself fails
+    // and TrackedMetalStream evicts the pooled channel.
+    let capabilities = crate::daemon_rpc::cached_daemon_capabilities_for_claim(
         &target.environment_id,
+        pod_uid,
         &endpoint,
         DaemonRequestBudget::Stream,
     )
@@ -138,74 +146,48 @@ pub(crate) async fn connect_environment_exec_daemon_bridge_client(
             &target.namespace,
             &target.environment_id,
         );
-        crate::daemon_rpc::cached_daemon_capabilities(
+        crate::daemon_rpc::cached_daemon_capabilities_for_claim(
             &target.environment_id,
+            pod_uid,
             &control_endpoint,
             DaemonRequestBudget::Control,
         )
-    });
-    if let Some(capabilities) = cached_caps {
-        crate::daemon_rpc::record_daemon_capabilities(
+    })
+    .unwrap_or_else(crate::daemon_rpc::metal_v2_default_exec_capabilities);
+    crate::daemon_rpc::record_daemon_capabilities_for_claim(
+        &target.environment_id,
+        pod_uid,
+        &endpoint,
+        DaemonRequestBudget::Stream,
+        capabilities.clone(),
+    );
+    if let Some(uid) = pod_uid {
+        crate::daemon_rpc::record_daemon_pod_uid(
             &target.environment_id,
             &endpoint,
             DaemonRequestBudget::Stream,
-            capabilities.clone(),
+            uid,
         );
-        if let Some(uid) = pod_uid {
-            crate::daemon_rpc::record_daemon_pod_uid(
-                &target.environment_id,
-                &endpoint,
-                DaemonRequestBudget::Stream,
-                uid,
-            );
-        }
-        return Ok(client.with_preverified_capabilities(capabilities));
     }
-    match client.require_ready(&[]).await {
-        Ok(capabilities) => {
-            crate::daemon_rpc::record_daemon_capabilities(
-                &target.environment_id,
-                &endpoint,
-                DaemonRequestBudget::Stream,
-                capabilities.clone(),
-            );
-            if let Some(uid) = pod_uid {
-                crate::daemon_rpc::record_daemon_pod_uid(
-                    &target.environment_id,
-                    &endpoint,
-                    DaemonRequestBudget::Stream,
-                    uid,
-                );
-            }
-            return Ok(client.with_preverified_capabilities(capabilities));
-        }
-        Err(codewire_daemon_bridge::client::DaemonClientError::Connect) => {
-            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
-        }
-        Err(codewire_daemon_bridge::client::DaemonClientError::Status(status))
-            if matches!(
-                status.code(),
-                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Unknown
-            ) =>
-        {
-            crate::daemon_rpc::invalidate_daemon_channels_for_environment(&target.environment_id);
-        }
-        Err(_) => {}
-    }
-    Ok(client)
+    Ok(client.with_preverified_capabilities(capabilities))
 }
 
 pub(crate) async fn connect_environment_daemon_bridge_client(
     state: &ApiState,
     target: &super::super::proxy::SandboxTarget,
 ) -> AppResult<DaemonClient> {
+    let policy = crate::daemon_rpc::DaemonPoolPolicy::from_isolation_tier(&target.isolation_tier);
     let endpoint = daemon_pool_endpoint_for_target(state, target);
     let pod_uid = target.daemon_binding.as_ref().map(|(uid, _)| uid.as_str());
     let (channel, token) = daemon_channel_for_target(state, target).await?;
     let client = DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))?;
-    if let Some(capabilities) = crate::daemon_rpc::cached_daemon_capabilities(
+    if policy == crate::daemon_rpc::DaemonPoolPolicy::ConfidentialBypass {
+        return Ok(client);
+    }
+    if let Some(capabilities) = crate::daemon_rpc::cached_daemon_capabilities_for_claim(
         &target.environment_id,
+        pod_uid,
         &endpoint,
         DaemonRequestBudget::Control,
     ) {
@@ -227,8 +209,9 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
     // mapping, evicting any dead pooled channel on transport failure.
     match client.require_ready(&[]).await {
         Ok(capabilities) => {
-            crate::daemon_rpc::record_daemon_capabilities(
+            crate::daemon_rpc::record_daemon_capabilities_for_claim(
                 &target.environment_id,
+                pod_uid,
                 &endpoint,
                 DaemonRequestBudget::Control,
                 capabilities.clone(),
@@ -365,6 +348,8 @@ pub(super) async fn daemon_channel(
                 &target.environment_id,
                 Some(&target.pod_ip),
             );
+            let policy =
+                crate::daemon_rpc::DaemonPoolPolicy::from_isolation_tier(&target.isolation_tier);
             if let Some((pod_uid, scope)) = &target.daemon_binding {
                 let token = crate::worker::environment_auth::daemon_credential_for(
                     &state.session_secret,
@@ -381,31 +366,36 @@ pub(super) async fn daemon_channel(
                     AppError::InternalMsg("failed to authorize environment daemon".into())
                 })?;
                 if is_metal_v2 {
-                    let channel = crate::daemon_rpc::connect_metal_daemon_channel(
+                    let channel = crate::daemon_rpc::connect_metal_daemon_channel_for_claim(
                         runtime,
                         &target.namespace,
                         &target.environment_id,
+                        Some(pod_uid.as_str()),
+                        policy,
                         budget,
                     )
                     .await?;
                     return Ok((channel, token));
                 }
-                return daemon_channel_for_endpoint_with_token(
+                return crate::daemon_rpc::daemon_channel_for_endpoint_with_token_and_policy(
                     &target.environment_id,
+                    Some(pod_uid.as_str()),
                     endpoint,
                     token,
+                    policy,
                     budget,
                 )
                 .await;
             }
             if is_metal_v2 {
-                return crate::daemon_rpc::daemon_channel_for_runtime_with_budget(
+                return crate::daemon_rpc::daemon_channel_for_runtime_with_budget_and_policy(
                     &state.pool,
                     Some(runtime),
                     &state.session_secret,
                     Some(&state.environment_daemon_endpoints),
                     &target.namespace,
                     &target.environment_id,
+                    policy,
                     budget,
                 )
                 .await;

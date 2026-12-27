@@ -996,9 +996,10 @@ impl OciImageCacheState {
 /// - rejects symlinks on the directory itself, `image.raw`, and `record.json`
 /// - rejects hardlink aliasing (`nlink != 1`) and unexpected extra entries
 /// - transfers ownership to `target_owner` (`Some((0, 0))` in production) and
-///   seals permissions (`0400` files, `0500` directory) BEFORE reading and
+///   seals permissions (`0444` files, `0500` directory) BEFORE reading and
 ///   validating `record.json` so the pull UID can never TOCTOU-swap or poison
-///   cached images for subsequent tenants.
+///   cached images for subsequent tenants, while per-VM hardlinks can share the
+///   sealed RO `image.raw` inode directly without cloning/fsync (#8109).
 fn seal_oci_cache_dir_for_publish(
     tmp_dir: &Path,
     expected_ref: &str,
@@ -1010,7 +1011,7 @@ fn seal_oci_cache_dir_for_publish(
         tmp_dir,
         target_owner,
         0o500,
-        0o400,
+        0o444,
         false,
         Some(&["image.raw", "record.json"]),
     )?;
@@ -1069,6 +1070,22 @@ fn seal_golden_snapshot_dir_for_publish(
         return Err(WorkerError::Vmm(
             "golden snapshot staging dir missing required manifest.json, vmm, or disks".into(),
         ));
+    }
+    // Seal `vmm/memory-ranges` as `0o444` (still owned by `target_owner`,
+    // unwritable by any unprivileged VM UID) so per-VM golden restores can
+    // hardlink and `MAP_PRIVATE`-share the sealed memory file directly without
+    // cloning or fsync (#8109).
+    let mem_path = tmp_out.join("vmm").join("memory-ranges");
+    if mem_path.exists() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mem_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&mem_path)
+            .map_err(WorkerError::Io)?;
+        mem_file
+            .set_permissions(fs::Permissions::from_mode(0o444))
+            .map_err(WorkerError::Io)?;
     }
     // Verify `config.json` and `state.json` SHA-256 + `memory-ranges` length
     // once at seal time after ownership/mode sealing so every subsequent
@@ -5737,7 +5754,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o400
+            0o444
         );
         assert_eq!(
             fs::symlink_metadata(ok_dir.join("record.json"))
@@ -5745,7 +5762,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o400
+            0o444
         );
         // Restore write bit so tempdir cleanup succeeds as non-root.
         let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
@@ -5833,6 +5850,14 @@ mod tests {
                 .mode()
                 & 0o777,
             0o400
+        );
+        assert_eq!(
+            fs::symlink_metadata(ok_dir.join("vmm/memory-ranges"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
         );
 
         // 5. Rejects tampered `state.json` at seal time.

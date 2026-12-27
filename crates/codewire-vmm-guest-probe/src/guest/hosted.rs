@@ -64,6 +64,7 @@ const CREDENTIAL_FILE_NAME: &CStr = c"credential";
 const BOUND_MARKER_FILE_NAME: &CStr = c"bound";
 const ACCESS_READY_FILE_NAME: &CStr = c"access-ready";
 const INLINE_BIND_ACK_CSTR: &CStr = c"inline-bind-ack.json";
+const INLINE_BIND_SOCKET_CSTR: &CStr = c"inline-bind.sock";
 const MAX_INLINE_BIND_ACK_BYTES: usize = 4 * 1024;
 const INLINE_BIND_ACK_TIMEOUT: Duration = Duration::from_millis(1_000);
 const INLINE_BIND_ACK_POLL: Duration = Duration::from_millis(1);
@@ -780,14 +781,11 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
     let key = current_control_key()?;
     let message = HostedMessage::decode(&frame, &key, &challenge)
         .context("authenticate the hosted message")?;
-    let inline_target = match &message {
-        HostedMessage::Tokens(tokens) => tokens.inline_binding.as_ref().map(|inline| {
-            (
-                inline.environment_id.clone(),
-                inline.pod_uid.clone(),
-                u64::try_from(inline.operation_generation).unwrap_or(0),
-            )
-        }),
+    let inline_push = match &message {
+        HostedMessage::Tokens(tokens) => tokens
+            .inline_binding
+            .as_ref()
+            .map(|inline| ((**inline).clone(), tokens.binding.clone())),
         _ => None,
     };
     let applied = match state.accept(message) {
@@ -797,9 +795,9 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
             false
         }
     };
-    if let Some((environment_id, pod_uid, generation)) = inline_target {
+    if let Some((inline, binding_token)) = inline_push {
         let ack = if applied && state.has_owner() {
-            wait_for_inline_bind_ack(&state.layout.run_dir, &environment_id, &pod_uid, generation)
+            deliver_inline_binding_and_wait_ack(&state.layout.run_dir, &inline, &binding_token)
                 .await
         } else {
             TokensAck::default()
@@ -843,13 +841,11 @@ async fn serve_resume_and_bind(
         req.vm_id == seed.vm_id() && req.generation == seed.generation(),
         "the resume-and-bind request does not name the identity in the seed"
     );
-    let inline_target = req.tokens.inline_binding.as_ref().map(|inline| {
-        (
-            inline.environment_id.clone(),
-            inline.pod_uid.clone(),
-            u64::try_from(inline.operation_generation).unwrap_or(0),
-        )
-    });
+    let inline_push = req
+        .tokens
+        .inline_binding
+        .as_ref()
+        .map(|inline| ((**inline).clone(), req.tokens.binding.clone()));
     let (applied, mut reply) = if state.is_confidential() {
         eprintln!(
             "codewire guest: hosted control: refusing resume-and-bind in confidential SEV-SNP mode"
@@ -867,10 +863,10 @@ async fn serve_resume_and_bind(
     };
     if applied
         && state.has_owner()
-        && let Some((environment_id, pod_uid, generation)) = inline_target
+        && let Some((inline, binding_token)) = inline_push
     {
         reply.tokens_ack =
-            wait_for_inline_bind_ack(&state.layout.run_dir, &environment_id, &pod_uid, generation)
+            deliver_inline_binding_and_wait_ack(&state.layout.run_dir, &inline, &binding_token)
                 .await;
     }
     let encoded = encode_resume_and_bind_reply(&key, challenge, applied, &reply)
@@ -936,6 +932,93 @@ fn run_atomic_resume_and_bind(
     )
 }
 
+/// Delivers a verified `SignedInlineBinding` + binding token directly over the
+/// in-VM Unix domain socket `/run/codewire/hosted/run/daemon/inline-bind.sock`
+/// and awaits the `InlineBindAckFile` response on the same stream (zero
+/// polling, zero tmpfs `sync_all()`). Falls back cleanly to polling
+/// `inline-bind-ack.json` when the socket is not listening (e.g. cold boot or
+/// legacy `cw-daemon`, #8109).
+async fn deliver_inline_binding_and_wait_ack(
+    run_dir: &Path,
+    inline: &crate::hosted_control::SignedInlineBinding,
+    binding_token: &str,
+) -> TokensAck {
+    let generation = u64::try_from(inline.operation_generation).unwrap_or(0);
+    if let Some(ack) = push_inline_binding_over_socket(run_dir, inline, binding_token).await {
+        return ack;
+    }
+    wait_for_inline_bind_ack(run_dir, &inline.environment_id, &inline.pod_uid, generation).await
+}
+
+/// Pushes `InlineBindSocketPush` over `<run_dir>/daemon/inline-bind.sock`
+/// without following symlinks at any directory or socket component, and reads
+/// the validated `TokensAck` back from the same socket before `INLINE_BIND_ACK_TIMEOUT`.
+async fn push_inline_binding_over_socket(
+    run_dir: &Path,
+    inline: &crate::hosted_control::SignedInlineBinding,
+    binding_token: &str,
+) -> Option<TokensAck> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let daemon_dir = open_run_daemon_dir(run_dir).ok().flatten()?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `daemon_dir` is an open directory fd, `INLINE_BIND_SOCKET_CSTR` is
+    // NUL-terminated, and `stat` is valid writable storage for `libc::stat`.
+    let rc = unsafe {
+        libc::fstatat(
+            daemon_dir.as_raw_fd(),
+            INLINE_BIND_SOCKET_CSTR.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `fstatat` returned 0, so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return None;
+    }
+    let socket_path = PathBuf::from(format!(
+        "/proc/self/fd/{}/{}",
+        daemon_dir.as_raw_fd(),
+        codewire_daemon_proto::INLINE_BIND_SOCKET_NAME
+    ));
+    let mut stream = tokio::net::UnixStream::connect(&socket_path).await.ok()?;
+    // Keep `daemon_dir` alive until after `connect()` resolves `/proc/self/fd/<fd>`.
+    drop(daemon_dir);
+
+    let push = crate::hosted_control::InlineBindSocketPush {
+        binding_token: binding_token.to_owned(),
+        inline_binding: inline.clone(),
+    };
+    let payload = serde_json::to_vec(&push).ok()?;
+    let len = u32::try_from(payload.len()).ok()?;
+    let generation = u64::try_from(inline.operation_generation).unwrap_or(0);
+    let environment_id = inline.environment_id.as_str();
+    let pod_uid = inline.pod_uid.as_str();
+
+    tokio::time::timeout(INLINE_BIND_ACK_TIMEOUT, async {
+        stream.write_all(&len.to_be_bytes()).await.ok()?;
+        stream.write_all(&payload).await.ok()?;
+        stream.shutdown().await.ok()?;
+
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).await.ok()?;
+        let reply_len = usize::try_from(u32::from_be_bytes(header)).ok()?;
+        if reply_len == 0 || reply_len > MAX_INLINE_BIND_ACK_BYTES {
+            return None;
+        }
+        let mut raw = vec![0_u8; reply_len];
+        stream.read_exact(&mut raw).await.ok()?;
+        parse_inline_bind_ack(&raw, environment_id, pod_uid, generation)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Polls briefly for `cw-daemon` to verify and install the signed inline
 /// binding and publish `inline-bind-ack.json` inside `/run/codewire/hosted/run/daemon`.
 /// Returns `TokensAck::default()` (`inline_bound = false`) on timeout or
@@ -992,7 +1075,16 @@ fn read_inline_bind_ack(
     if raw.len() > MAX_INLINE_BIND_ACK_BYTES {
         return None;
     }
-    let parsed: InlineBindAckFile = serde_json::from_slice(&raw).ok()?;
+    parse_inline_bind_ack(&raw, environment_id, pod_uid, operation_generation)
+}
+
+fn parse_inline_bind_ack(
+    raw: &[u8],
+    environment_id: &str,
+    pod_uid: &str,
+    operation_generation: u64,
+) -> Option<TokensAck> {
+    let parsed: InlineBindAckFile = serde_json::from_slice(raw).ok()?;
     if parsed.environment_id != environment_id
         || parsed.pod_uid != pod_uid
         || parsed.operation_generation != operation_generation
@@ -1255,7 +1347,7 @@ fn write_tokens(
             ".{}",
             codewire_daemon_proto::INLINE_BINDING_FILE_NAME
         ));
-        write_durable(&staged, &encoded, 0o600)?;
+        write_atomic_tmpfs(&staged, &encoded, 0o600)?;
         lchown(&staged, uid, gid)?;
         fs::rename(&staged, &inline_path).context("publish hosted inline workspace binding")?;
     } else {
@@ -1280,12 +1372,31 @@ fn write_tokens(
     Ok(())
 }
 
+/// Writes bytes to a staged file on memory-backed tmpfs without `sync_all()`
+/// barriers; callers atomically rename the staged file over its target (#8109).
+fn write_atomic_tmpfs(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("create tmpfs staged file {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write tmpfs staged file {}", path.display()))?;
+    Ok(())
+}
+
 /// One token, written whole beside its file and renamed over it. A daemon
 /// rereading it on every reconnect (the egress stream's included) reads the
 /// last token or this one, never part of either.
 fn write_token(directory: &Path, token: &str, uid: u32, gid: u32) -> Result<()> {
     let staged = directory.join(format!(".{TOKEN_NAME}"));
-    write_durable(&staged, token.as_bytes(), 0o600)?;
+    write_atomic_tmpfs(&staged, token.as_bytes(), 0o600)?;
     lchown(&staged, uid, gid)?;
     fs::rename(&staged, directory.join(TOKEN_NAME)).context("publish a hosted token")
 }
@@ -3238,5 +3349,96 @@ mod tests {
         }
         assert!(roots.contains(&"/mnt/bench-volume"));
         assert!(roots.contains(&"/mnt/shared"));
+    }
+
+    #[tokio::test]
+    async fn inline_binding_unix_socket_handover_pushes_binding_and_receives_ack_and_rejects_symlink()
+     {
+        use crate::hosted_control::{InlineBindSocketPush, SignedInlineBinding};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let run_dir = root.path().join("run");
+        let daemon_dir = run_dir.join("daemon");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        let socket_path = daemon_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+        let binding_tok = "cwmv2.bind.sock-test.secret";
+        let inline = SignedInlineBinding {
+            environment_id: "env-sock-1".to_owned(),
+            pod_uid: "pod-sock-1".to_owned(),
+            operation_generation: 4,
+            daemon_credential: "cred-sock-1".to_owned(),
+            projection_selection_sha256: "a".repeat(64),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://api.example.test".to_owned(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex(binding_tok),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "cd".repeat(64),
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut hdr = [0_u8; 4];
+            peer.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut buf = vec![0_u8; len];
+            peer.read_exact(&mut buf).await.unwrap();
+            let push: InlineBindSocketPush = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(push.binding_token, binding_tok);
+            assert_eq!(push.inline_binding.environment_id, "env-sock-1");
+
+            let ack = InlineBindAckFile {
+                environment_id: "env-sock-1".to_owned(),
+                pod_uid: "pod-sock-1".to_owned(),
+                operation_generation: 4,
+                host_public_key_openssh: Some(
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForSocketTest".to_owned(),
+                ),
+                egress_self_check_passed: true,
+                defaults_generation: Some(4),
+                daemon_ready: true,
+                async_access_supported: true,
+            };
+            let reply = serde_json::to_vec(&ack).unwrap();
+            peer.write_all(&u32::try_from(reply.len()).unwrap().to_be_bytes())
+                .await
+                .unwrap();
+            peer.write_all(&reply).await.unwrap();
+            peer.shutdown().await.unwrap();
+        });
+
+        let ack = push_inline_binding_over_socket(&run_dir, &inline, binding_tok)
+            .await
+            .expect("unix socket inline binding push must succeed without polling");
+        server.await.unwrap();
+        assert!(ack.inline_bound);
+        assert!(ack.daemon_ready);
+        assert_eq!(ack.defaults_generation, Some(4));
+        assert_eq!(
+            ack.host_public_key_openssh.as_deref(),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForSocketTest")
+        );
+
+        // Symlinked socket inside /codewire/run/daemon must be refused fail-closed.
+        let outside_sock = root.path().join("outside.sock");
+        let _outside_listener = tokio::net::UnixListener::bind(&outside_sock).unwrap();
+        fs::remove_file(&socket_path).unwrap();
+        std::os::unix::fs::symlink(&outside_sock, &socket_path).unwrap();
+        assert!(
+            push_inline_binding_over_socket(&run_dir, &inline, binding_tok)
+                .await
+                .is_none(),
+            "symlinked inline-bind.sock must be refused fail-closed"
+        );
     }
 }

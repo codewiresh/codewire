@@ -526,6 +526,11 @@ pub const INLINE_BINDING_FILE_NAME: &str = "inline-binding.json";
 /// PID 1 can return `TokensAck` (including the daemon's SSH host public key)
 /// over `HostedMessage::Tokens` (#8109).
 pub const INLINE_BIND_ACK_FILE_NAME: &str = "inline-bind-ack.json";
+/// In-VM Unix domain socket name inside `/codewire/run/daemon/` over which
+/// guest PID 1 pushes `SignedInlineBinding` + binding token directly to
+/// `cw-daemon` and receives `InlineBindAckFile` back without tmpfs polling
+/// (#8109).
+pub const INLINE_BIND_SOCKET_NAME: &str = "inline-bind.sock";
 /// Workspace access is ready: the daemon is bound, its SSH server listens on
 /// [`WORKSPACE_SSH_PORT`] and its host key is recorded. Tailnet comes up
 /// after, asynchronously, and is not part of this marker.

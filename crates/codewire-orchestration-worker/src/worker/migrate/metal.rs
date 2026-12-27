@@ -181,6 +181,10 @@ pub async fn run_metal_v2_live_migration(
         return Err(LiveMigrationWorkflowError::CutoverFailed(err));
     }
 
+    // Invalidate any pooled daemon channels bound to the pre-migration node so
+    // post-cutover RPCs open against the target worker.
+    crate::daemon_rpc::invalidate_daemon_channels_for_environment(&params.environment_id);
+
     backend
         .record_audit(&SandboxMigratedAuditEvent {
             environment_id: params.environment_id.clone(),

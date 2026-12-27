@@ -516,6 +516,7 @@ impl HostedHibernate {
                 false,
                 None,
                 true,
+                None,
             );
         }
         self.config.quiet.release();

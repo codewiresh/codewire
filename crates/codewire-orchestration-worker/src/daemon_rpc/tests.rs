@@ -1179,3 +1179,190 @@ async fn metal_v2_suspend_transport_retry_and_dead_channel_eviction() {
     );
     invalidate_daemon_channels_for_environment(env_id);
 }
+
+#[tokio::test]
+async fn connect_metal_daemon_channel_confidential_bypass_never_pools_and_refuses_exec() {
+    assert_eq!(
+        DaemonPoolPolicy::from_isolation_tier(
+            crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
+        ),
+        DaemonPoolPolicy::ConfidentialBypass
+    );
+    assert_eq!(
+        DaemonPoolPolicy::from_isolation_tier("standard"),
+        DaemonPoolPolicy::Pooled
+    );
+
+    let env_id = "env-metal-confidential-no-pool";
+    let ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+    let pool_endpoint = metal_daemon_pool_endpoint(ns, env_id);
+    invalidate_daemon_channels_for_environment(env_id);
+
+    let (client_1, _server_1) = tokio::io::duplex(4096);
+    let (client_2, _server_2) = tokio::io::duplex(4096);
+    let driver = FakeRuntimeDriver::default();
+    {
+        let mut streams = driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_1));
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(client_2));
+    }
+
+    let _ch1 = connect_metal_daemon_channel_for_claim(
+        &driver,
+        ns,
+        env_id,
+        Some("claim-conf-1"),
+        DaemonPoolPolicy::ConfidentialBypass,
+        DaemonRequestBudget::Control,
+    )
+    .await
+    .expect("first confidential connect");
+    let _ch2 = connect_metal_daemon_channel_for_claim(
+        &driver,
+        ns,
+        env_id,
+        Some("claim-conf-1"),
+        DaemonPoolPolicy::ConfidentialBypass,
+        DaemonRequestBudget::Control,
+    )
+    .await
+    .expect("second confidential connect must open a fresh stream");
+
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        2,
+        "confidential SEV-SNP sandboxes must never reuse a pooled daemon channel"
+    );
+    assert!(
+        !has_cached_daemon_channel_for_claim(
+            env_id,
+            Some("claim-conf-1"),
+            &pool_endpoint,
+            DaemonRequestBudget::Control
+        ),
+        "confidential SEV-SNP channel must never be stored in DaemonChannelPool"
+    );
+
+    let exec_err = connect_metal_exec_daemon_channel_for_claim(
+        &driver,
+        ns,
+        env_id,
+        Some("claim-conf-1"),
+        DaemonPoolPolicy::ConfidentialBypass,
+        DaemonRequestBudget::Stream,
+    )
+    .await
+    .expect_err("confidential SEV-SNP exec channel must fail closed");
+    assert!(
+        matches!(exec_err, AppError::Precondition(ref msg) if msg == CONFIDENTIAL_EXEC_REFUSAL),
+        "expected CONFIDENTIAL_EXEC_REFUSAL, got {exec_err:?}"
+    );
+    invalidate_daemon_channels_for_environment(env_id);
+}
+
+#[tokio::test]
+async fn daemon_channel_pool_invalidates_prior_generation_on_claim_uid_bump() {
+    let pool = DaemonChannelPool::default();
+    let now = Instant::now();
+    let env_id = "env-claim-gen-bump";
+    let endpoint =
+        metal_exec_daemon_pool_endpoint(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2, env_id);
+    let ch_gen1 = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let ch_gen2 = Endpoint::from_static("http://127.0.0.1:2").connect_lazy();
+
+    pool.insert_for_claim_with_closed_at(
+        env_id,
+        Some("claim-uid-gen-1"),
+        &endpoint,
+        DaemonRequestBudget::Stream,
+        ch_gen1,
+        None,
+        now,
+    );
+    pool.record_capabilities_for_claim_at(
+        env_id,
+        Some("claim-uid-gen-1"),
+        &endpoint,
+        DaemonRequestBudget::Stream,
+        metal_v2_default_exec_capabilities(),
+        now,
+    );
+
+    assert!(
+        pool.get_for_claim_at(
+            env_id,
+            Some("claim-uid-gen-1"),
+            &endpoint,
+            DaemonRequestBudget::Stream,
+            now
+        )
+        .is_some()
+    );
+    assert!(
+        pool.get_for_claim_at(
+            env_id,
+            Some("claim-uid-gen-2"),
+            &endpoint,
+            DaemonRequestBudget::Stream,
+            now
+        )
+        .is_none(),
+        "bumped claim_uid/generation must miss the prior generation's pooled channel"
+    );
+
+    // Inserting the new generation immediately evicts the superseded generation.
+    pool.insert_for_claim_with_closed_at(
+        env_id,
+        Some("claim-uid-gen-2"),
+        &endpoint,
+        DaemonRequestBudget::Stream,
+        ch_gen2,
+        None,
+        now + Duration::from_millis(5),
+    );
+    assert!(
+        pool.get_for_claim_at(
+            env_id,
+            Some("claim-uid-gen-1"),
+            &endpoint,
+            DaemonRequestBudget::Stream,
+            now + Duration::from_millis(5)
+        )
+        .is_none(),
+        "superseded generation must be evicted when the new claim_uid is inserted"
+    );
+    assert!(
+        pool.get_for_claim_at(
+            env_id,
+            Some("claim-uid-gen-2"),
+            &endpoint,
+            DaemonRequestBudget::Stream,
+            now + Duration::from_millis(5)
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn metal_v2_default_exec_capabilities_advertises_ready_exec_and_pty() {
+    let caps = metal_v2_default_exec_capabilities();
+    assert_eq!(
+        v1::DaemonState::try_from(caps.state).ok(),
+        Some(v1::DaemonState::Ready)
+    );
+    assert_eq!(caps.protocol_version, DAEMON_PROTOCOL_VERSION);
+    assert_eq!(caps.minimum_protocol_version, DAEMON_PROTOCOL_VERSION);
+    assert!(
+        caps.capabilities
+            .iter()
+            .any(|c| c == DAEMON_CAPABILITY_EXEC)
+    );
+    assert!(caps.capabilities.iter().any(|c| c == DAEMON_CAPABILITY_PTY));
+}

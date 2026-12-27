@@ -1272,6 +1272,31 @@ impl TokensAck {
     }
 }
 
+/// Payload pushed by guest PID 1 over `/codewire/run/daemon/inline-bind.sock`
+/// directly to `cw-daemon` so warm handover avoids tmpfs `sync_all()` and
+/// polling loops (#8109).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineBindSocketPush {
+    pub binding_token: String,
+    pub inline_binding: SignedInlineBinding,
+}
+
+impl std::fmt::Debug for InlineBindSocketPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineBindSocketPush")
+            .field("binding_token", &"<redacted>")
+            .field("inline_binding", &self.inline_binding)
+            .finish()
+    }
+}
+
+impl Drop for InlineBindSocketPush {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.binding_token);
+    }
+}
+
 /// File written atomically by `cw-daemon` inside `/codewire/run/daemon/` after
 /// verifying and installing a [`SignedInlineBinding`] so guest PID 1 can
 /// construct [`TokensAck`] (#8109).

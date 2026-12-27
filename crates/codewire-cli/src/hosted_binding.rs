@@ -985,6 +985,11 @@ pub(crate) struct InlineBindResult {
     /// disk (post-CRNG reseed on golden snapshot restore) so pre-booted golden
     /// snapshots never freeze a shared host private key in RAM (#8109).
     pub bind_host_key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    /// Optional open in-VM Unix socket connected from guest PID 1 when the
+    /// `SignedInlineBinding` was pushed over `inline-bind.sock`, allowing
+    /// `cw-daemon` to reply directly with `InlineBindAckFile` without tmpfs
+    /// polling (#8109).
+    pub ack_stream: Option<std::os::unix::net::UnixStream>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1059,6 +1064,39 @@ pub(crate) async fn try_verify_inline_binding(
     }
     let inline: codewire_vmm_guest_probe::hosted_control::SignedInlineBinding =
         serde_json::from_slice(&raw).map_err(|_| "malformed_json")?;
+    let binding_token = read_binding_token(token_path)
+        .await
+        .ok_or("binding_token_unavailable")?;
+    verify_inline_binding_payload(
+        inline,
+        &binding_token,
+        config,
+        Some(pubkey_hex),
+        allow_pod_uid_adoption,
+        now_unix_secs,
+    )
+    .map(Some)
+}
+
+/// Fail-closed cryptographic and policy verification of a
+/// [`codewire_vmm_guest_probe::hosted_control::SignedInlineBinding`] paired
+/// with its live binding token, shared by both file-based and Unix-socket
+/// handover paths (#8109).
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_inline_binding_payload(
+    inline: codewire_vmm_guest_probe::hosted_control::SignedInlineBinding,
+    binding_token: &str,
+    config: &WorkspaceBindingConfig,
+    pubkey_hex: Option<&str>,
+    allow_pod_uid_adoption: bool,
+    now_unix_secs: i64,
+) -> Result<(BoundWorkspace, Option<String>), &'static str> {
+    if config.measured().is_some() {
+        return Err("confidential_forbidden");
+    }
+    let Some(pubkey_hex) = pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("missing_pubkey");
+    };
     inline.validate().map_err(|_| "invalid_fields")?;
     if now_unix_secs > inline.expires_at_unix_secs
         || now_unix_secs.saturating_add(INLINE_BINDING_CLOCK_SKEW_SECS) < inline.issued_at_unix_secs
@@ -1067,11 +1105,11 @@ pub(crate) async fn try_verify_inline_binding(
     }
 
     // Token fencing: binding_token_sha256 must match the live projected token.
-    let binding_token = read_binding_token(token_path)
-        .await
-        .ok_or("binding_token_unavailable")?;
+    if binding_token.is_empty() {
+        return Err("binding_token_unavailable");
+    }
     let expected_digest =
-        codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(&binding_token);
+        codewire_vmm_guest_probe::hosted_control::binding_token_sha256_hex(binding_token);
     if !ct_eq_bytes(
         expected_digest.as_bytes(),
         inline.binding_token_sha256.as_bytes(),
@@ -1120,7 +1158,7 @@ pub(crate) async fn try_verify_inline_binding(
         .validate(&fields)
         .map_err(|_| "binding_validation_failed")?
         .with_interception(inline.interception);
-    Ok(Some((
+    Ok((
         BoundWorkspace {
             binding,
             access: None,
@@ -1142,7 +1180,66 @@ pub(crate) async fn try_verify_inline_binding(
             build_cache: None,
         },
         adopted_pod_uid,
-    )))
+    ))
+}
+
+#[cfg(target_os = "linux")]
+const MAX_INLINE_SOCKET_PUSH_BYTES: usize = MAX_INLINE_BINDING_BYTES + 4 * 1024;
+
+#[cfg(target_os = "linux")]
+fn bind_inline_socket_listener(state_dir: &Path) -> Option<(tokio::net::UnixListener, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _ = std::fs::create_dir_all(state_dir);
+    let socket_path = state_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = tokio::net::UnixListener::bind(&socket_path).ok()?;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    Some((listener, socket_path))
+}
+
+#[cfg(target_os = "linux")]
+async fn read_inline_binding_from_socket_stream(
+    mut stream: tokio::net::UnixStream,
+    config: &WorkspaceBindingConfig,
+    pubkey_hex: Option<&str>,
+    allow_pod_uid_adoption: bool,
+    now_unix_secs: i64,
+) -> Result<
+    (
+        BoundWorkspace,
+        Option<String>,
+        std::os::unix::net::UnixStream,
+    ),
+    &'static str,
+> {
+    let mut header = [0_u8; 4];
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| "socket_read_error")?;
+    let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| "oversized")?;
+    if len == 0 || len > MAX_INLINE_SOCKET_PUSH_BYTES {
+        return Err("oversized");
+    }
+    let mut raw = Zeroizing::new(vec![0_u8; len]);
+    stream
+        .read_exact(&mut raw)
+        .await
+        .map_err(|_| "socket_read_error")?;
+    let push: codewire_vmm_guest_probe::hosted_control::InlineBindSocketPush =
+        serde_json::from_slice(&raw).map_err(|_| "malformed_json")?;
+    let (bound, adopted_pod_uid) = verify_inline_binding_payload(
+        push.inline_binding.clone(),
+        &push.binding_token,
+        config,
+        pubkey_hex,
+        allow_pod_uid_adoption,
+        now_unix_secs,
+    )?;
+    let std_stream = stream.into_std().map_err(|_| "socket_convert_error")?;
+    let _ = std_stream.set_nonblocking(false);
+    Ok((bound, adopted_pod_uid, std_stream))
 }
 
 /// Like [`bind_until_accepted`], checking for a verified signed inline binding
@@ -1160,6 +1257,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
     config: &WorkspaceBindingConfig,
     pubkey_hex: Option<&str>,
     allow_pod_uid_adoption: bool,
+    inline_socket_dir: Option<&Path>,
     mut prepare_host_key: impl FnMut()
         -> Option<codewire_workspace_access::daemon_access::PendingHostKey>,
     mut on_inline_fallback: impl FnMut(),
@@ -1171,6 +1269,11 @@ pub(crate) async fn bind_until_accepted_with_inline(
     let mut inline_checked_failed = false;
     let mut host_key_prepared = false;
     let mut bind_host_key = None;
+    let inline_listener = if config.measured().is_none() {
+        inline_socket_dir.and_then(bind_inline_socket_listener)
+    } else {
+        None
+    };
     loop {
         let token_present = tokio::fs::try_exists(&client.token_path).await.ok() == Some(true);
         if token_present && !host_key_prepared {
@@ -1193,6 +1296,9 @@ pub(crate) async fn bind_until_accepted_with_inline(
             .await
             {
                 Ok(Some((bound, adopted_pod_uid))) => {
+                    if let Some((_, ref sock_path)) = inline_listener {
+                        let _ = std::fs::remove_file(sock_path);
+                    }
                     tracing::info!(
                         adopted_pod_uid = adopted_pod_uid.is_some(),
                         "workspace binding accepted inline over vsock"
@@ -1202,6 +1308,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
                         adopted_pod_uid,
                         from_inline: true,
                         bind_host_key,
+                        ack_stream: None,
                     };
                 }
                 Ok(None) => {
@@ -1220,10 +1327,69 @@ pub(crate) async fn bind_until_accepted_with_inline(
                 }
             }
         }
+        if !token_present && let Some((ref listener, ref sock_path)) = inline_listener {
+            if !logged_waiting_for_token {
+                logged_waiting_for_token = true;
+                tracing::info!(
+                    "workspace binding waiting for projected binding token or inline-bind.sock push (pre-booted standby)"
+                );
+            }
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let now = SystemTime::now()
+                            .duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| i64::try_from(d.as_secs()).ok())
+                            .unwrap_or(0);
+                        match read_inline_binding_from_socket_stream(
+                            stream,
+                            config,
+                            pubkey_hex,
+                            allow_pod_uid_adoption,
+                            now,
+                        )
+                        .await
+                        {
+                            Ok((bound, adopted_pod_uid, ack_stream)) => {
+                                if !host_key_prepared {
+                                    bind_host_key = prepare_host_key();
+                                }
+                                let _ = std::fs::remove_file(sock_path);
+                                tracing::info!(
+                                    adopted_pod_uid = adopted_pod_uid.is_some(),
+                                    "workspace binding accepted inline over in-VM unix socket"
+                                );
+                                return InlineBindResult {
+                                    bound,
+                                    adopted_pod_uid,
+                                    from_inline: true,
+                                    bind_host_key,
+                                    ack_stream: Some(ack_stream),
+                                };
+                            }
+                            Err(reason) => {
+                                tracing::warn!(
+                                    reason,
+                                    "inline workspace binding socket push failed verification; falling back"
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                () = tokio::time::sleep(PREBOOT_TOKEN_POLL) => {
+                    continue;
+                }
+            }
+        }
         attempts = attempts.saturating_add(1);
         let started = tokio::time::Instant::now();
         let error = match client.attempt(config).await {
             Ok(bound) => {
+                if let Some((_, ref sock_path)) = inline_listener {
+                    let _ = std::fs::remove_file(sock_path);
+                }
                 tracing::info!(
                     attempts,
                     access = bound.access.is_some(),
@@ -1234,6 +1400,7 @@ pub(crate) async fn bind_until_accepted_with_inline(
                     adopted_pod_uid: None,
                     from_inline: false,
                     bind_host_key,
+                    ack_stream: None,
                 };
             }
             Err(error) => error,

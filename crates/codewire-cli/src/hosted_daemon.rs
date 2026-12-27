@@ -204,6 +204,11 @@ pub(crate) async fn run_bound_hosted_daemon_with(
     #[cfg(target_os = "linux")]
     let (inline_result, check) = {
         let fallback_tx = egress_activation_tx.clone();
+        // Only bind `inline-bind.sock` on pre-booted non-confidential standbys
+        // carrying an immutable Ed25519 inline-binding pubkey so cold-boot
+        // unbound daemons hold zero listening sockets before binding.
+        let inline_socket_dir = (preboot_standby && inline_binding_pubkey.is_some())
+            .then_some(paths.state_directory.as_path());
         bind_with_check_and_pause(
             || {
                 let fallback_tx = fallback_tx.clone();
@@ -212,6 +217,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                     &config,
                     inline_binding_pubkey.as_deref(),
                     preboot_standby,
+                    inline_socket_dir,
                     || prepare_bind_host_key(&paths, &client),
                     move || {
                         let _ = fallback_tx.send(hosted_egress::EgressActivation::Fallback);
@@ -238,7 +244,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         (bound, check, false)
     };
     #[cfg(target_os = "linux")]
-    let (config, bound, inline_bound, bind_host_key) = {
+    let (config, bound, inline_bound, bind_host_key, inline_ack_stream) = {
         let mut cfg = config;
         if let Some(adopted_uid) = inline_result.adopted_pod_uid {
             cfg = cfg
@@ -250,6 +256,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             inline_result.bound,
             inline_result.from_inline,
             inline_result.bind_host_key,
+            inline_result.ack_stream,
         )
     };
     install_bound_state(&paths, &bound.binding, !standard_guest)
@@ -320,6 +327,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             let ack_pod_uid = pod_uid.clone();
             let ack_generation = bound.binding.operation_generation();
             let ack_host_key = inline_ack_host_key.clone();
+            let ack_stream = inline_ack_stream;
             pending_inline_ack = Some(Box::new(move || {
                 write_inline_bind_ack(
                     &ack_paths,
@@ -330,6 +338,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                     self_check_ok,
                     defaults_generation,
                     true,
+                    ack_stream,
                 );
             }));
         } else {
@@ -342,6 +351,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                 self_check_ok,
                 defaults_generation,
                 false,
+                inline_ack_stream,
             );
         }
     }
@@ -621,8 +631,10 @@ fn adopt_inline_bind_host_key(
     }
 }
 
-/// Atomically publishes `/codewire/run/daemon/inline-bind-ack.json` so guest
-/// PID 1 can return `TokensAck` over `HostedMessage::Tokens` (#8109).
+/// Delivers `InlineBindAckFile` directly over the in-VM `inline-bind.sock`
+/// peer stream when present, or falls back to atomically publishing
+/// `/codewire/run/daemon/inline-bind-ack.json` so guest PID 1 can return
+/// `TokensAck` over `HostedMessage::Tokens` (#8109).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_inline_bind_ack(
@@ -634,7 +646,9 @@ pub(crate) fn write_inline_bind_ack(
     egress_self_check_passed: bool,
     defaults_generation: Option<i64>,
     daemon_ready: bool,
+    ack_stream: Option<std::os::unix::net::UnixStream>,
 ) {
+    use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let ack = codewire_vmm_guest_probe::hosted_control::InlineBindAckFile {
         environment_id: environment_id.to_owned(),
@@ -649,6 +663,19 @@ pub(crate) fn write_inline_bind_ack(
     let Ok(bytes) = serde_json::to_vec(&ack) else {
         return;
     };
+    if let Some(mut stream) = ack_stream
+        && let Ok(len) = u32::try_from(bytes.len())
+    {
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        if stream
+            .write_all(&len.to_be_bytes())
+            .and_then(|()| stream.write_all(&bytes))
+            .and_then(|()| stream.flush())
+            .is_ok()
+        {
+            return;
+        }
+    }
     let _ = std::fs::create_dir_all(&paths.state_directory);
     let tmp = paths.state_directory.join(format!(
         ".{}",
@@ -663,7 +690,7 @@ pub(crate) fn write_inline_bind_ack(
         .truncate(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .and_then(|mut file| file.write_all(&bytes))
         .and_then(|()| std::fs::rename(&tmp, &dest));
     if let Err(error) = write_res {
         tracing::warn!(error = %error, "could not write inline-bind-ack.json");

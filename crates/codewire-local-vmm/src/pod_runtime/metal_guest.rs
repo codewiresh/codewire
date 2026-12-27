@@ -1621,10 +1621,25 @@ fn move_or_clone_file(src: &Path, dst: &Path, mode: u32) -> Result<(), PodRuntim
     Ok(())
 }
 
+/// Returns `true` when `path` is a regular file sealed read-only and
+/// world-readable (`0o444`, no write bits) so it can be hardlinked directly
+/// into a per-VM `engine_root` without cloning, fsync, or per-VM `chown`.
+fn is_sealed_shared_ro_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    meta.file_type().is_file() && (mode & 0o222 == 0) && (mode & 0o444 == 0o444)
+}
+
 /// Stage a cached sealed custom OCI image disk (`image.raw` + `record.json`)
-/// into `<engine_root>/image-disks/custom/` via CoW reflink (with copy
-/// fallback), returning `(custom_dir, created_paths)` so the caller can
-/// `chown` every created path to the VM's dedicated unprivileged UID/GID.
+/// into `<engine_root>/image-disks/custom/`.
+///
+/// When the sealed source files are `0o444` read-only, hardlinks them directly
+/// (zero clone, zero fsync, shared kernel page cache) and omits them from
+/// `created_paths` so the caller never `chown`s the shared root-owned inode.
+/// Falls back to unsynced CoW reflink/copy + `0o400` on cross-device or
+/// legacy `0o400` caches (#8109).
 pub fn stage_custom_oci_image_disk(
     cache_dir: &Path,
     engine_root: &Path,
@@ -1636,6 +1651,9 @@ pub fn stage_custom_oci_image_disk(
         let src_path = cache_dir.join(file_name);
         let dst_path = custom_dir.join(file_name);
         if dst_path.exists() {
+            continue;
+        }
+        if is_sealed_shared_ro_file(&src_path) && fs::hard_link(&src_path, &dst_path).is_ok() {
             continue;
         }
         let src = File::open(&src_path)?;
@@ -1726,6 +1744,14 @@ pub fn stage_golden_snapshot_into_engine_root(
         let src_path = golden_dir.join("vmm").join(name);
         let dst_path = checkpoint_in_dir.join(name);
         if name == "memory-ranges" {
+            if is_sealed_shared_ro_file(&src_path) && fs::hard_link(&src_path, &dst_path).is_ok() {
+                // Share the sealed `0o444` root-owned `memory-ranges` inode
+                // directly for `MAP_PRIVATE` CoW restore without cloning or
+                // fsync; omit from `created` so the caller never `chown`s the
+                // shared golden inode (#8109).
+                mem_mode = "hardlink";
+                continue;
+            }
             let src = File::open(&src_path)?;
             let (_target, mode) =
                 crate::fs_clone::clone_or_copy_unsynced(&src, &dst_path, |_| Ok(()))?;
@@ -2443,6 +2469,94 @@ mod tests {
                 .join(CHECKPOINT_IN)
                 .join("memory-ranges")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn stage_sealed_ro_image_and_memory_ranges_hardlink_directly_without_cloning_or_chown_list() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let oci_cache = dir.path().join("oci-cache");
+        fs::create_dir_all(&oci_cache).unwrap();
+        let src_image = oci_cache.join("image.raw");
+        let src_record = oci_cache.join("record.json");
+        fs::write(&src_image, vec![0x11_u8; 4096]).unwrap();
+        fs::write(&src_record, b"{}").unwrap();
+        fs::set_permissions(&src_image, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&src_record, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let engine_root = dir.path().join("engine");
+        fs::create_dir_all(&engine_root).unwrap();
+        let (custom_dir, created_oci) =
+            stage_custom_oci_image_disk(&oci_cache, &engine_root).unwrap();
+        let dst_image = custom_dir.join("image.raw");
+        let dst_record = custom_dir.join("record.json");
+        assert_eq!(
+            fs::metadata(&src_image).unwrap().ino(),
+            fs::metadata(&dst_image).unwrap().ino(),
+            "sealed 0o444 image.raw must be hardlinked directly without cloning"
+        );
+        assert_eq!(fs::metadata(&dst_image).unwrap().nlink(), 2);
+        assert!(
+            !created_oci.contains(&dst_image) && !created_oci.contains(&dst_record),
+            "hardlinked shared RO files must not be returned for per-VM chown"
+        );
+
+        let golden_dir = dir.path().join("golden");
+        fs::create_dir_all(golden_dir.join("vmm")).unwrap();
+        fs::create_dir_all(golden_dir.join("disks")).unwrap();
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: "a".repeat(64),
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+            workspace_image: "docker.io/library/ubuntu:24.04".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: POD_VM_ID,
+            source_generation: 1,
+            config_sha256: "c".repeat(64),
+            state_sha256: "d".repeat(64),
+            memory_bytes: 4096,
+            setup_disk_bytes: None,
+            vmm_sha256: "e".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: Some("f".repeat(64)),
+            daemon_vsock_port: 7777,
+            image_disk: None,
+            prebooted_claim_uid: None,
+            dm_thin_backed: true,
+            state_bytes: Some(2),
+        };
+        fs::write(
+            golden_dir.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(golden_dir.join("vmm/config.json"), b"{}").unwrap();
+        fs::write(golden_dir.join("vmm/state.json"), b"{}").unwrap();
+        let src_mem = golden_dir.join("vmm/memory-ranges");
+        fs::write(&src_mem, vec![0x5a_u8; 4096]).unwrap();
+        fs::set_permissions(&src_mem, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let (_staged, mem_mode, created_golden) =
+            stage_golden_snapshot_into_engine_root(&golden_dir, &engine_root).unwrap();
+        let dst_mem = engine_root
+            .join("vms")
+            .join(POD_VM_ID.to_string())
+            .join("checkpoints")
+            .join(CHECKPOINT_IN)
+            .join("memory-ranges");
+        assert_eq!(mem_mode, "hardlink");
+        assert_eq!(
+            fs::metadata(&src_mem).unwrap().ino(),
+            fs::metadata(&dst_mem).unwrap().ino(),
+            "sealed 0o444 memory-ranges must be hardlinked directly for MAP_PRIVATE sharing"
+        );
+        assert!(
+            !created_golden.contains(&dst_mem),
+            "hardlinked shared memory-ranges must not be returned for per-VM chown"
         );
     }
 }

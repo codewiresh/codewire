@@ -1638,6 +1638,7 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
             &capture_cfg,
             Some(&pubkey_hex),
             true,
+            None,
             move || {
                 capture_calls_ref.fetch_add(1, Ordering::SeqCst);
                 let key = PendingHostKey::generate();
@@ -1689,6 +1690,7 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
                 &cfg,
                 Some(&pubkey_hex),
                 true,
+                None,
                 move || {
                     calls_ref.fetch_add(1, Ordering::SeqCst);
                     let key = PendingHostKey::generate();
@@ -1721,4 +1723,161 @@ async fn preboot_standby_defers_ssh_host_key_generation_until_tenant_tokens_arri
         public_keys[0], public_keys[1],
         "each tenant restored from a post-systemd golden snapshot must generate a distinct SSH host key"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ack_stream() {
+    use codewire_vmm_guest_probe::hosted_control::{
+        InlineBindSocketPush, SignedInlineBinding, binding_token_sha256_hex,
+    };
+    use codewire_workspace_access::daemon_access::PendingHostKey;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let signing_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let tenant_token = "tenant-socket-token-1";
+
+    let mut inline = SignedInlineBinding {
+        environment_id: ENVIRONMENT.to_owned(),
+        pod_uid: POD.to_owned(),
+        operation_generation: 2,
+        daemon_credential: SYNTHETIC_CREDENTIAL.to_owned(),
+        projection_selection_sha256: String::new(),
+        managed_credential_clients: "v1:none".to_owned(),
+        working_directory: "/workspace".to_owned(),
+        server_url: "https://codewire.test".to_owned(),
+        interception: false,
+        has_defaults: false,
+        defaults_environment: std::collections::BTreeMap::new(),
+        git_email: None,
+        git_name: None,
+        migration_epoch: 1,
+        binding_token_sha256: binding_token_sha256_hex(tenant_token),
+        issued_at_unix_secs: now - 5,
+        expires_at_unix_secs: now + 120,
+        signature_hex: String::new(),
+    };
+    let sig = signing_key.sign(&inline.canonical_signing_bytes());
+    inline.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_dir = dir.path().join("tokens");
+    let state_dir = dir.path().join("daemon");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let token_path = token_dir.join("token");
+    let roots_path = dir.path().join("roots.pem");
+    let pki = SyntheticPki::new("localhost");
+    std::fs::copy(&pki.roots, &roots_path).unwrap();
+    let values = [
+        (
+            WORKSPACE_BINDING_URL_ENV,
+            "https://binding.internal:8087".to_owned(),
+        ),
+        (WORKSPACE_POD_UID_ENV, OTHER_POD.to_owned()),
+    ];
+    let HostedDaemonMode::Binding(cfg) = HostedDaemonMode::from_lookup(|name| {
+        values
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| OsString::from(v))
+    })
+    .unwrap() else {
+        panic!("binding mode expected");
+    };
+    let cfg = cfg
+        .with_token_path(&token_path)
+        .with_tls_roots_file(&roots_path);
+    let client = Arc::new(
+        BindingClient::new(
+            cfg.binding_url(),
+            BindingRoots::Mounted(&roots_path),
+            cfg.token_path(),
+            timing(),
+        )
+        .unwrap(),
+    );
+
+    let socket_path = state_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
+    let pusher_socket_path = socket_path.clone();
+    let push_payload = serde_json::to_vec(&InlineBindSocketPush {
+        binding_token: tenant_token.to_owned(),
+        inline_binding: inline,
+    })
+    .unwrap();
+    let pusher = tokio::spawn(async move {
+        let mut stream = loop {
+            match tokio::net::UnixStream::connect(&pusher_socket_path).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+            }
+        };
+        stream
+            .write_all(&u32::try_from(push_payload.len()).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&push_payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut hdr = [0_u8; 4];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut reply = vec![0_u8; len];
+        stream.read_exact(&mut reply).await.unwrap();
+        reply
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        bind_until_accepted_with_inline(
+            &client,
+            &cfg,
+            Some(&pubkey_hex),
+            true,
+            Some(&state_dir),
+            move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Some(PendingHostKey::generate())
+            },
+            || {},
+        ),
+    )
+    .await
+    .expect("unix socket push must wake bind_until_accepted_with_inline immediately");
+    assert!(result.from_inline);
+    assert_eq!(result.adopted_pod_uid.as_deref(), Some(POD));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !socket_path.exists(),
+        "listener socket must be unlinked after handover"
+    );
+
+    let mut ack_stream = result
+        .ack_stream
+        .expect("unix socket handover must return open ack_stream");
+    let ack_bytes = b"{\"ok\":true}";
+    ack_stream
+        .write_all(&u32::try_from(ack_bytes.len()).unwrap().to_be_bytes())
+        .unwrap();
+    ack_stream.write_all(ack_bytes).unwrap();
+    ack_stream.flush().unwrap();
+    drop(ack_stream);
+
+    let received = pusher.await.unwrap();
+    assert_eq!(received, ack_bytes);
 }

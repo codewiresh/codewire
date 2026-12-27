@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use codewire_daemon_proto::daemon::v1;
 use codewire_daemon_proto::{
-    DAEMON_AUTH_TOKEN_HEADER, DAEMON_CAPABILITY_ATTACH, DAEMON_CAPABILITY_FILES,
-    DAEMON_CAPABILITY_HEALTH, DAEMON_CAPABILITY_SESSIONS, DAEMON_PROTOCOL_VERSION,
+    DAEMON_AUTH_TOKEN_HEADER, DAEMON_CAPABILITY_ATTACH, DAEMON_CAPABILITY_EXEC,
+    DAEMON_CAPABILITY_FILES, DAEMON_CAPABILITY_HEALTH, DAEMON_CAPABILITY_PTY,
+    DAEMON_CAPABILITY_SESSIONS, DAEMON_PROTOCOL_VERSION,
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
@@ -631,19 +632,60 @@ pub async fn daemon_channel_for_runtime_with_budget(
     environment_id: &str,
     budget: DaemonRequestBudget,
 ) -> AppResult<(Channel, String)> {
+    daemon_channel_for_runtime_with_budget_and_policy(
+        pool,
+        runtime,
+        session_secret,
+        endpoints,
+        namespace,
+        environment_id,
+        DaemonPoolPolicy::Pooled,
+        budget,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`daemon_channel_for_runtime_with_budget`] that
+/// bypasses `DaemonChannelPool` completely for confidential SEV-SNP sandboxes
+/// (#8399, #8109).
+#[allow(clippy::too_many_arguments)]
+pub async fn daemon_channel_for_runtime_with_budget_and_policy(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    endpoints: Option<&EnvironmentDaemonEndpointOverrides>,
+    namespace: &str,
+    environment_id: &str,
+    policy: DaemonPoolPolicy,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
     // Resolve the credential once up front so DaemonNotBound fails immediately
     // without a second lookup and ClusterIP fallback reuses the same token.
     let token = resolve_daemon_credential(pool, runtime, session_secret, environment_id).await?;
     if let Some(override_endpoint) = endpoints.and_then(|o| o.override_for(environment_id)) {
-        let channel =
-            connect_daemon_endpoint(environment_id, override_endpoint.to_owned(), budget).await?;
+        let channel = connect_daemon_endpoint_for_claim(
+            environment_id,
+            None,
+            override_endpoint.to_owned(),
+            policy,
+            budget,
+            DAEMON_CONNECT_TIMEOUT,
+        )
+        .await?;
         return Ok((channel, token));
     }
     if namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
         && let Some(runtime) = runtime
     {
-        let channel =
-            connect_metal_daemon_channel(runtime, namespace, environment_id, budget).await?;
+        let channel = connect_metal_daemon_channel_for_claim(
+            runtime,
+            namespace,
+            environment_id,
+            None,
+            policy,
+            budget,
+        )
+        .await?;
         return Ok((channel, token));
     }
     let verified_pod_ip =
@@ -652,7 +694,16 @@ pub async fn daemon_channel_for_runtime_with_budget(
         runtime_daemon_endpoints(namespace, environment_id, verified_pod_ip.as_deref());
     let last_index = candidates.len().saturating_sub(1);
     for (index, endpoint) in candidates.into_iter().enumerate() {
-        match connect_daemon_endpoint(environment_id, endpoint, budget).await {
+        match connect_daemon_endpoint_for_claim(
+            environment_id,
+            None,
+            endpoint,
+            policy,
+            budget,
+            DAEMON_CONNECT_TIMEOUT,
+        )
+        .await
+        {
             Ok(channel) => return Ok((channel, token)),
             Err(AppError::Upstream(_)) if index < last_index => continue,
             Err(error) => return Err(error),
@@ -731,9 +782,37 @@ const DAEMON_CHANNEL_IDLE_TTL: Duration = Duration::from_secs(60);
 const DAEMON_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DAEMON_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Refusal message returned fail-closed when control-plane `ExecService` is
+/// invoked against a confidential SEV-SNP sandbox (#8838, #8399).
+pub const CONFIDENTIAL_EXEC_REFUSAL: &str = "direct control-plane exec is disabled for confidential sandboxes; use guest-terminated WireGuard SSH";
+
+/// Controls whether a daemon gRPC transport channel may be pooled in
+/// `DaemonChannelPool`. Confidential SEV-SNP sandboxes (#8399) strictly bypass
+/// pooling so no transport or capability state is ever cached across calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonPoolPolicy {
+    Pooled,
+    ConfidentialBypass,
+}
+
+impl DaemonPoolPolicy {
+    pub fn from_isolation_tier(isolation_tier: &str) -> Self {
+        if isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
+            Self::ConfidentialBypass
+        } else {
+            Self::Pooled
+        }
+    }
+}
+
+fn normalize_claim_uid(claim_uid: Option<&str>) -> Option<String> {
+    claim_uid.filter(|uid| !uid.is_empty()).map(str::to_owned)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DaemonChannelKey {
     environment_id: String,
+    claim_uid: Option<String>,
     endpoint: String,
     budget: DaemonRequestBudget,
 }
@@ -832,22 +911,26 @@ impl tokio::io::AsyncWrite for TrackedMetalStream {
     }
 }
 
-/// Process-local, bounded, short-TTL HTTP/2 transport pool for environment
-/// daemons (#8009).
+/// Process-local, LRU-bounded, short-TTL HTTP/2 transport pool for environment
+/// daemons (#8009, #8109).
 ///
 /// Security invariants:
-/// - Keyed strictly by `(environment_id, endpoint, budget)` so a recycled Pod
-///   IP can never serve another environment's channel.
+/// - Keyed strictly by `(environment_id, claim_uid, endpoint, budget)` so a
+///   recycled Pod IP or bumped claim generation can never reuse a stale channel.
+/// - Strictly bypassed (`DaemonPoolPolicy::ConfidentialBypass`) for
+///   confidential SEV-SNP sandboxes (#8399).
 /// - Caches only the tonic HTTP/2 transport `Channel`; never caches bearer
 ///   credentials or authorization decisions (every RPC still derives and
 ///   attaches its own per-Pod credential).
-/// - Explicitly invalidated on environment delete, stop, or transport failure.
+/// - Explicitly invalidated on environment stop, delete, migrate, or transport
+///   failure.
 #[derive(Default)]
 struct DaemonChannelPool {
     entries: Mutex<HashMap<DaemonChannelKey, CachedDaemonChannel>>,
 }
 
 impl DaemonChannelPool {
+    #[cfg(test)]
     fn get_at(
         &self,
         environment_id: &str,
@@ -855,8 +938,20 @@ impl DaemonChannelPool {
         budget: DaemonRequestBudget,
         now: Instant,
     ) -> Option<Channel> {
+        self.get_for_claim_at(environment_id, None, endpoint, budget, now)
+    }
+
+    fn get_for_claim_at(
+        &self,
+        environment_id: &str,
+        claim_uid: Option<&str>,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        now: Instant,
+    ) -> Option<Channel> {
         let key = DaemonChannelKey {
             environment_id: environment_id.to_owned(),
+            claim_uid: normalize_claim_uid(claim_uid),
             endpoint: endpoint.to_owned(),
             budget,
         };
@@ -878,6 +973,7 @@ impl DaemonChannelPool {
         Some(entry.channel.clone())
     }
 
+    #[cfg(test)]
     fn insert_at(
         &self,
         environment_id: &str,
@@ -886,20 +982,32 @@ impl DaemonChannelPool {
         channel: Channel,
         now: Instant,
     ) {
-        self.insert_with_closed_at(environment_id, endpoint, budget, channel, None, now);
+        self.insert_for_claim_with_closed_at(
+            environment_id,
+            None,
+            endpoint,
+            budget,
+            channel,
+            None,
+            now,
+        );
     }
 
-    fn insert_with_closed_at(
+    #[allow(clippy::too_many_arguments)]
+    fn insert_for_claim_with_closed_at(
         &self,
         environment_id: &str,
+        claim_uid: Option<&str>,
         endpoint: &str,
         budget: DaemonRequestBudget,
         channel: Channel,
         closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         now: Instant,
     ) {
+        let normalized_claim = normalize_claim_uid(claim_uid);
         let key = DaemonChannelKey {
             environment_id: environment_id.to_owned(),
+            claim_uid: normalized_claim.clone(),
             endpoint: endpoint.to_owned(),
             budget,
         };
@@ -907,9 +1015,16 @@ impl DaemonChannelPool {
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.retain(|_, entry| {
-            now.saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
-                && !entry.is_closed()
+        // Evict expired/closed entries and any prior generation for the same
+        // `(environment_id, endpoint, budget)` when `claim_uid` advances.
+        entries.retain(|existing_key, entry| {
+            let alive = now.saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
+                && !entry.is_closed();
+            let superseded_generation = existing_key.environment_id == key.environment_id
+                && existing_key.endpoint == key.endpoint
+                && existing_key.budget == key.budget
+                && existing_key.claim_uid != key.claim_uid;
+            alive && !superseded_generation
         });
         if !entries.contains_key(&key)
             && entries.len() >= MAX_DAEMON_CHANNELS
@@ -926,7 +1041,7 @@ impl DaemonChannelPool {
                 channel,
                 closed,
                 verified_capabilities: None,
-                pod_uid: None,
+                pod_uid: normalized_claim,
                 last_used_at: now,
             },
         );
@@ -943,16 +1058,28 @@ impl DaemonChannelPool {
         if pod_uid.is_empty() {
             return;
         }
-        let key = DaemonChannelKey {
-            environment_id: environment_id.to_owned(),
-            endpoint: endpoint.to_owned(),
-            budget,
-        };
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = entries.get_mut(&key) {
+        let keyed = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            claim_uid: Some(pod_uid.to_owned()),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        if let Some(entry) = entries.get_mut(&keyed) {
+            entry.pod_uid = Some(pod_uid.to_owned());
+            entry.last_used_at = now;
+            return;
+        }
+        let legacy_key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            claim_uid: None,
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        if let Some(entry) = entries.get_mut(&legacy_key) {
             entry.pod_uid = Some(pod_uid.to_owned());
             entry.last_used_at = now;
         }
@@ -969,15 +1096,26 @@ impl DaemonChannelPool {
         if pod_uid.is_empty() {
             return false;
         }
-        let key = DaemonChannelKey {
-            environment_id: environment_id.to_owned(),
-            endpoint: endpoint.to_owned(),
-            budget,
-        };
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claimed_key = DaemonChannelKey {
+            environment_id: environment_id.to_owned(),
+            claim_uid: Some(pod_uid.to_owned()),
+            endpoint: endpoint.to_owned(),
+            budget,
+        };
+        let key = if entries.contains_key(&claimed_key) {
+            claimed_key
+        } else {
+            DaemonChannelKey {
+                environment_id: environment_id.to_owned(),
+                claim_uid: None,
+                endpoint: endpoint.to_owned(),
+                budget,
+            }
+        };
         let Some(entry) = entries.get(&key) else {
             return false;
         };
@@ -1001,9 +1139,10 @@ impl DaemonChannelPool {
         true
     }
 
-    fn record_capabilities_at(
+    fn record_capabilities_for_claim_at(
         &self,
         environment_id: &str,
+        claim_uid: Option<&str>,
         endpoint: &str,
         budget: DaemonRequestBudget,
         capabilities: v1::GetCapabilitiesResponse,
@@ -1014,6 +1153,7 @@ impl DaemonChannelPool {
         }
         let key = DaemonChannelKey {
             environment_id: environment_id.to_owned(),
+            claim_uid: normalize_claim_uid(claim_uid),
             endpoint: endpoint.to_owned(),
             budget,
         };
@@ -1027,6 +1167,25 @@ impl DaemonChannelPool {
         }
     }
 
+    fn record_capabilities_at(
+        &self,
+        environment_id: &str,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        capabilities: v1::GetCapabilitiesResponse,
+        now: Instant,
+    ) {
+        self.record_capabilities_for_claim_at(
+            environment_id,
+            None,
+            endpoint,
+            budget,
+            capabilities,
+            now,
+        );
+    }
+
+    #[cfg(test)]
     fn capabilities_at(
         &self,
         environment_id: &str,
@@ -1034,8 +1193,20 @@ impl DaemonChannelPool {
         budget: DaemonRequestBudget,
         now: Instant,
     ) -> Option<v1::GetCapabilitiesResponse> {
+        self.capabilities_for_claim_at(environment_id, None, endpoint, budget, now)
+    }
+
+    fn capabilities_for_claim_at(
+        &self,
+        environment_id: &str,
+        claim_uid: Option<&str>,
+        endpoint: &str,
+        budget: DaemonRequestBudget,
+        now: Instant,
+    ) -> Option<v1::GetCapabilitiesResponse> {
         let key = DaemonChannelKey {
             environment_id: environment_id.to_owned(),
+            claim_uid: normalize_claim_uid(claim_uid),
             endpoint: endpoint.to_owned(),
             budget,
         };
@@ -1050,9 +1221,9 @@ impl DaemonChannelPool {
             entries.remove(&key);
             return None;
         }
-        entries
-            .get(&key)
-            .and_then(|entry| entry.verified_capabilities.clone())
+        let entry = entries.get_mut(&key)?;
+        entry.last_used_at = now;
+        entry.verified_capabilities.clone()
     }
 
     fn invalidate_environment(&self, environment_id: &str) {
@@ -1138,23 +1309,37 @@ fn channel_is_healthy(channel: &Channel) -> bool {
 }
 
 /// Returns `true` when `DaemonChannelPool` currently holds a live, unexpired
-/// channel for `(environment_id, endpoint, budget)`.
+/// channel for `(environment_id, endpoint, budget)` (matching any claim UID).
 pub fn has_cached_daemon_channel(
     environment_id: &str,
     endpoint: &str,
     budget: DaemonRequestBudget,
 ) -> bool {
-    let key = DaemonChannelKey {
-        environment_id: environment_id.to_owned(),
-        endpoint: endpoint.to_owned(),
-        budget,
-    };
+    has_cached_daemon_channel_for_claim(environment_id, None, endpoint, budget)
+}
+
+/// Returns `true` when `DaemonChannelPool` currently holds a live, unexpired
+/// channel for `(environment_id, claim_uid, endpoint, budget)`. When `claim_uid`
+/// is `None`, matches any live entry for `(environment_id, endpoint, budget)`.
+pub fn has_cached_daemon_channel_for_claim(
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+) -> bool {
+    let normalized = normalize_claim_uid(claim_uid);
+    let now = Instant::now();
     let entries = daemon_channel_pool()
         .entries
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries.get(&key).is_some_and(|entry| {
-        Instant::now().saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
+    entries.iter().any(|(key, entry)| {
+        key.environment_id == environment_id
+            && key.endpoint == endpoint
+            && key.budget == budget
+            && (normalized.is_none() || key.claim_uid == normalized)
+            && !entry.is_closed()
+            && now.saturating_duration_since(entry.last_used_at) < DAEMON_CHANNEL_IDLE_TTL
     })
 }
 
@@ -1165,7 +1350,23 @@ pub fn cached_daemon_capabilities(
     endpoint: &str,
     budget: DaemonRequestBudget,
 ) -> Option<v1::GetCapabilitiesResponse> {
-    daemon_channel_pool().capabilities_at(environment_id, endpoint, budget, Instant::now())
+    cached_daemon_capabilities_for_claim(environment_id, None, endpoint, budget)
+}
+
+/// Claim-keyed variant of [`cached_daemon_capabilities`].
+pub fn cached_daemon_capabilities_for_claim(
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+) -> Option<v1::GetCapabilitiesResponse> {
+    daemon_channel_pool().capabilities_for_claim_at(
+        environment_id,
+        claim_uid,
+        endpoint,
+        budget,
+        Instant::now(),
+    )
 }
 
 /// Records recently verified `Ready` daemon capabilities onto the pooled
@@ -1178,8 +1379,20 @@ pub fn record_daemon_capabilities(
     budget: DaemonRequestBudget,
     capabilities: v1::GetCapabilitiesResponse,
 ) {
-    daemon_channel_pool().record_capabilities_at(
+    record_daemon_capabilities_for_claim(environment_id, None, endpoint, budget, capabilities);
+}
+
+/// Claim-keyed variant of [`record_daemon_capabilities`].
+pub fn record_daemon_capabilities_for_claim(
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    endpoint: &str,
+    budget: DaemonRequestBudget,
+    capabilities: v1::GetCapabilitiesResponse,
+) {
+    daemon_channel_pool().record_capabilities_for_claim_at(
         environment_id,
+        claim_uid,
         endpoint,
         budget,
         capabilities,
@@ -1187,13 +1400,36 @@ pub fn record_daemon_capabilities(
     );
 }
 
+/// Default `Ready` exec capabilities for pinned `metal-v2` guest daemons so
+/// the first `Exec`/`StreamExec` call on a freshly created running sandbox
+/// skips the redundant `GetCapabilities` round-trip (#8109).
+pub fn metal_v2_default_exec_capabilities() -> v1::GetCapabilitiesResponse {
+    v1::GetCapabilitiesResponse {
+        state: v1::DaemonState::Ready as i32,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        minimum_protocol_version: DAEMON_PROTOCOL_VERSION,
+        capabilities: vec![
+            DAEMON_CAPABILITY_EXEC.to_owned(),
+            DAEMON_CAPABILITY_PTY.to_owned(),
+        ],
+        ..Default::default()
+    }
+}
+
 async fn connect_daemon_endpoint(
     environment_id: &str,
     endpoint: String,
     budget: DaemonRequestBudget,
 ) -> AppResult<Channel> {
-    connect_daemon_endpoint_with_timeout(environment_id, endpoint, budget, DAEMON_CONNECT_TIMEOUT)
-        .await
+    connect_daemon_endpoint_for_claim(
+        environment_id,
+        None,
+        endpoint,
+        DaemonPoolPolicy::Pooled,
+        budget,
+        DAEMON_CONNECT_TIMEOUT,
+    )
+    .await
 }
 
 async fn connect_daemon_endpoint_with_timeout(
@@ -1202,8 +1438,33 @@ async fn connect_daemon_endpoint_with_timeout(
     budget: DaemonRequestBudget,
     connect_timeout: Duration,
 ) -> AppResult<Channel> {
-    if let Some(cached) =
-        daemon_channel_pool().get_at(environment_id, &endpoint, budget, Instant::now())
+    connect_daemon_endpoint_for_claim(
+        environment_id,
+        None,
+        endpoint,
+        DaemonPoolPolicy::Pooled,
+        budget,
+        connect_timeout,
+    )
+    .await
+}
+
+async fn connect_daemon_endpoint_for_claim(
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    endpoint: String,
+    policy: DaemonPoolPolicy,
+    budget: DaemonRequestBudget,
+    connect_timeout: Duration,
+) -> AppResult<Channel> {
+    if policy == DaemonPoolPolicy::Pooled
+        && let Some(cached) = daemon_channel_pool().get_for_claim_at(
+            environment_id,
+            claim_uid,
+            &endpoint,
+            budget,
+            Instant::now(),
+        )
     {
         return Ok(cached);
     }
@@ -1232,13 +1493,17 @@ async fn connect_daemon_endpoint_with_timeout(
         tracing::warn!(environment_id, %endpoint, %error, "connect environment daemon failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
-    daemon_channel_pool().insert_at(
-        environment_id,
-        &endpoint,
-        budget,
-        channel.clone(),
-        Instant::now(),
-    );
+    if policy == DaemonPoolPolicy::Pooled {
+        daemon_channel_pool().insert_for_claim_with_closed_at(
+            environment_id,
+            claim_uid,
+            &endpoint,
+            budget,
+            channel.clone(),
+            None,
+            Instant::now(),
+        );
+    }
     Ok(channel)
 }
 
@@ -1264,9 +1529,39 @@ pub async fn connect_metal_daemon_channel(
     environment_id: &str,
     budget: DaemonRequestBudget,
 ) -> AppResult<Channel> {
+    connect_metal_daemon_channel_for_claim(
+        runtime,
+        namespace,
+        environment_id,
+        None,
+        DaemonPoolPolicy::Pooled,
+        budget,
+    )
+    .await
+}
+
+/// Connect (or reuse from the claim-keyed LRU pool when `policy == Pooled`) a
+/// gRPC HTTP/2 channel over `orchestration -> cw-metal-worker -> vsock`.
+/// Confidential SEV-SNP sandboxes (`DaemonPoolPolicy::ConfidentialBypass`)
+/// never read from or insert into the shared channel pool (#8399, #8109).
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn connect_metal_daemon_channel_for_claim(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    policy: DaemonPoolPolicy,
+    budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
     let pool_endpoint = metal_daemon_pool_endpoint(namespace, environment_id);
-    if let Some(cached) =
-        daemon_channel_pool().get_at(environment_id, &pool_endpoint, budget, Instant::now())
+    if policy == DaemonPoolPolicy::Pooled
+        && let Some(cached) = daemon_channel_pool().get_for_claim_at(
+            environment_id,
+            claim_uid,
+            &pool_endpoint,
+            budget,
+            Instant::now(),
+        )
     {
         return Ok(cached);
     }
@@ -1281,7 +1576,15 @@ pub async fn connect_metal_daemon_channel(
             );
             AppError::Upstream("environment daemon is unavailable".into())
         })?;
-    connect_metal_stream_into_pool(environment_id, pool_endpoint, budget, stream).await
+    connect_metal_stream_with_policy(
+        environment_id,
+        claim_uid,
+        pool_endpoint,
+        policy,
+        budget,
+        stream,
+    )
+    .await
 }
 
 /// Connect (or reuse from the process-local pool) a persistent gRPC HTTP/2
@@ -1294,10 +1597,39 @@ pub async fn connect_metal_exec_daemon_channel(
     environment_id: &str,
     budget: DaemonRequestBudget,
 ) -> AppResult<Channel> {
+    connect_metal_exec_daemon_channel_for_claim(
+        runtime,
+        namespace,
+        environment_id,
+        None,
+        DaemonPoolPolicy::Pooled,
+        budget,
+    )
+    .await
+}
+
+/// Claim-keyed variant of [`connect_metal_exec_daemon_channel`]. Refuses
+/// `DaemonPoolPolicy::ConfidentialBypass` fail-closed (#8399, #8838).
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn connect_metal_exec_daemon_channel_for_claim(
+    runtime: &dyn RuntimeDriver,
+    namespace: &str,
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    policy: DaemonPoolPolicy,
+    budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
+    if policy == DaemonPoolPolicy::ConfidentialBypass {
+        return Err(AppError::Precondition(CONFIDENTIAL_EXEC_REFUSAL.into()));
+    }
     let pool_endpoint = metal_exec_daemon_pool_endpoint(namespace, environment_id);
-    if let Some(cached) =
-        daemon_channel_pool().get_at(environment_id, &pool_endpoint, budget, Instant::now())
-    {
+    if let Some(cached) = daemon_channel_pool().get_for_claim_at(
+        environment_id,
+        claim_uid,
+        &pool_endpoint,
+        budget,
+        Instant::now(),
+    ) {
         return Ok(cached);
     }
     let stream = runtime
@@ -1306,10 +1638,7 @@ pub async fn connect_metal_exec_daemon_channel(
         .map_err(|error| {
             let msg = error.to_string();
             if msg.contains("confidential SEV-SNP") {
-                return AppError::Precondition(
-                    "direct control-plane exec is disabled for confidential sandboxes; use guest-terminated WireGuard SSH"
-                        .into(),
-                );
+                return AppError::Precondition(CONFIDENTIAL_EXEC_REFUSAL.into());
             }
             tracing::warn!(
                 environment_id,
@@ -1318,12 +1647,22 @@ pub async fn connect_metal_exec_daemon_channel(
             );
             AppError::Upstream("environment daemon is unavailable".into())
         })?;
-    connect_metal_stream_into_pool(environment_id, pool_endpoint, budget, stream).await
+    connect_metal_stream_with_policy(
+        environment_id,
+        claim_uid,
+        pool_endpoint,
+        policy,
+        budget,
+        stream,
+    )
+    .await
 }
 
-async fn connect_metal_stream_into_pool(
+async fn connect_metal_stream_with_policy(
     environment_id: &str,
+    claim_uid: Option<&str>,
     pool_endpoint: String,
+    policy: DaemonPoolPolicy,
     budget: DaemonRequestBudget,
     stream: crate::runtime::RuntimeStream,
 ) -> AppResult<Channel> {
@@ -1358,7 +1697,9 @@ async fn connect_metal_stream_into_pool(
             match taken {
                 Some(stream) => Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream)),
                 None => {
-                    invalidate_daemon_channels_for_environment(&env_id_for_evict);
+                    if policy == DaemonPoolPolicy::Pooled {
+                        invalidate_daemon_channels_for_environment(&env_id_for_evict);
+                    }
                     Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "metal-v2 daemon tunnel already consumed",
@@ -1373,14 +1714,17 @@ async fn connect_metal_stream_into_pool(
         tracing::warn!(environment_id, %error, "connect metal-v2 daemon channel failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
-    daemon_channel_pool().insert_with_closed_at(
-        environment_id,
-        &pool_endpoint,
-        budget,
-        channel.clone(),
-        Some(closed),
-        Instant::now(),
-    );
+    if policy == DaemonPoolPolicy::Pooled {
+        daemon_channel_pool().insert_for_claim_with_closed_at(
+            environment_id,
+            claim_uid,
+            &pool_endpoint,
+            budget,
+            channel.clone(),
+            Some(closed),
+            Instant::now(),
+        );
+    }
     Ok(channel)
 }
 
@@ -1410,7 +1754,36 @@ pub async fn daemon_channel_for_endpoint_with_token(
     token: String,
     budget: DaemonRequestBudget,
 ) -> AppResult<(Channel, String)> {
-    let channel = connect_daemon_endpoint(environment_id, endpoint, budget).await?;
+    daemon_channel_for_endpoint_with_token_and_policy(
+        environment_id,
+        None,
+        endpoint,
+        token,
+        DaemonPoolPolicy::Pooled,
+        budget,
+    )
+    .await
+}
+
+/// Claim-keyed, policy-aware variant of [`daemon_channel_for_endpoint_with_token`].
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn daemon_channel_for_endpoint_with_token_and_policy(
+    environment_id: &str,
+    claim_uid: Option<&str>,
+    endpoint: String,
+    token: String,
+    policy: DaemonPoolPolicy,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
+    let channel = connect_daemon_endpoint_for_claim(
+        environment_id,
+        claim_uid,
+        endpoint,
+        policy,
+        budget,
+        DAEMON_CONNECT_TIMEOUT,
+    )
+    .await?;
     Ok((channel, token))
 }
 
