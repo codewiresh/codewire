@@ -15,9 +15,12 @@ Deadlock avoidance for `pod-runtime`: `deploy-dev.yaml` builds `pod-runtime`
 with `LOCAL_RUNTIME_NO_BUILD=1`, which skips building and signing the image
 whenever any Linux runtime part (`SIDE_PARTS["linux"]` in
 `scripts/ci/release/local_runtime_parts.py`) has a cache miss. Only
-`cli-release.yaml` populates newly changed runtime-part recipes in the cache,
-so `pod-runtime` staleness is deferred when at least one Linux runtime-part
-recipe has changed between the pinned commit and the candidate commit.
+`cli-release.yaml` (on a `vX.Y.Z` release tag) populates newly changed
+runtime-part recipes in the cache, so `pod-runtime` staleness is deferred when
+at least one Linux runtime-part recipe has changed since the latest semver
+release tag strictly before the candidate commit (falling back to `pin_commit`
+when no prior release tag exists). This prevents a deadlock when an older
+`pod-runtime` pin PR merges after a runtime-part recipe change.
 `cw-metal-worker` and invalid/unpinned digests always fail closed.
 """
 
@@ -39,6 +42,7 @@ from typing import Any
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 METAL_WORKER_PLACEHOLDER = "git.example.com/codewire/metal-worker"
 METAL_WORKER_PIN_RE = re.compile(
     r"^images:\n  - name: " + re.escape(METAL_WORKER_PLACEHOLDER) + r"\n    digest: (\S+)\n",
@@ -282,14 +286,28 @@ def _compute_linux_part_recipes(
     return recipes
 
 
+def _latest_release_tag_commit(root: Path, commit: str) -> str | None:
+    """Return the commit of the newest semver release tag strictly before `commit`."""
+    out = _git(root, "tag", "--merged", commit, "--sort=-v:refname", "v*")
+    for tag in out.splitlines():
+        tag = tag.strip()
+        if not RELEASE_TAG_RE.fullmatch(tag):
+            continue
+        tag_commit = _git(root, "rev-list", "-n", "1", f"refs/tags/{tag}").strip()
+        if SHA_RE.fullmatch(tag_commit) and tag_commit != commit:
+            return tag_commit
+    return None
+
+
 def _changed_linux_runtime_parts(
     root: Path, pin_commit: str, commit: str
 ) -> tuple[str, ...]:
-    """Return Linux runtime part names whose recipe changed between pin_commit and commit."""
+    """Return Linux runtime part names whose recipe changed since the last release (or pin_commit)."""
     new_recipes = _compute_linux_part_recipes(root, commit, strict=True)
     if new_recipes is None:
         return ()
-    old_recipes = _compute_linux_part_recipes(root, pin_commit, strict=False)
+    baseline_commit = _latest_release_tag_commit(root, commit) or pin_commit
+    old_recipes = _compute_linux_part_recipes(root, baseline_commit, strict=False)
     if old_recipes is None:
         return tuple(new_recipes.keys())
     return tuple(

@@ -438,6 +438,48 @@ class RuntimeImagePinsTest(unittest.TestCase):
             self.assertEqual(res_inv.returncode, 1)
             self.assertIn("runtime-pin-invalid", res_inv.stderr)
 
+    def test_pod_runtime_deferred_when_pin_merged_after_unreleased_runtime_part_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            sha_rel = self._add_runtime_parts_fixture(repo)
+            _git(repo, "-c", "tag.gpgsign=false", "tag", "v0.4.130", sha_rel)
+
+            # Change a Linux runtime-part recipe after v0.4.130 (uncached until v0.4.131).
+            _write(repo, "scripts/ci/release/cloud-hypervisor-patches/0001.patch", "patch 1 d5\n")
+            _commit_all(repo, "update CH patch after v0.4.130")
+
+            # An older pod-runtime pin PR merges AFTER the CH patch change, so pin_commit's
+            # tree already contains the uncached CH recipe.
+            _write(repo, "deployments/k8s/orchestration/pod-runtime-image.digest", f"{DIGEST_D}\n")
+            _commit_all(repo, "merge older pod-runtime pin PR after CH change")
+
+            # A subsequent commit modifies pod-runtime inputs; pod-runtime MUST still be deferred
+            # because v0.4.130 does not have the new CH recipe in R2 runtime-parts.
+            _write(repo, "crates/codewire-cli/src/lib.rs", "pub fn cli() { let _ = 42; }\n")
+            sha_candidate = _commit_all(repo, "update cli after pin merge")
+
+            res = _run_check(repo, sha_candidate)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("runtime-pins: OK:", res.stdout)
+            self.assertIn("pod-runtime refresh deferred", res.stdout)
+            self.assertIn("cloud-hypervisor-x86_64", res.stdout)
+
+            # A local tag pointing directly at the candidate commit must not mask the deferral.
+            _git(repo, "-c", "tag.gpgsign=false", "tag", "v0.4.131", sha_candidate)
+            res_same_tag = _run_check(repo, sha_candidate)
+            self.assertEqual(res_same_tag.returncode, 0, res_same_tag.stderr)
+            self.assertIn("cloud-hypervisor-x86_64", res_same_tag.stdout)
+
+            # Once v0.4.131 is strictly before a later commit, the new CH recipe is populated
+            # in R2 and stale pod-runtime MUST fail closed again.
+            _write(repo, "crates/codewire-cli/src/lib.rs", "pub fn cli() { let _ = 43; }\n")
+            sha_after_rel = _commit_all(repo, "update cli after v0.4.131")
+            res_after = _run_check(repo, sha_after_rel)
+            self.assertEqual(res_after.returncode, 1)
+            self.assertIn("runtime-pin-stale", res_after.stderr)
+            self.assertIn("pod-runtime", res_after.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
