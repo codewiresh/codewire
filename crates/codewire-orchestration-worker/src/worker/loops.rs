@@ -705,6 +705,9 @@ async fn run_reconciliation(ctx: &WorkerContext) {
     if let Err(error) = super::forks::reconcile_fork_captures(ctx).await {
         tracing::warn!(error = %error, "reconciler: hosted fork capture reconcile failed");
     }
+    if let Err(error) = super::jobs::reconciler::reconcile_orchestration_jobs(ctx).await {
+        tracing::warn!(error = %error, "reconciler: orchestration_jobs reconcile failed");
+    }
     // Trial expiry checks stay with the Go reconciler until the
     // billing-usage port (billing concern, not orchestration).
 }

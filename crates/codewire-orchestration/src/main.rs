@@ -975,6 +975,17 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         task_queue,
         drain.begun(),
     );
+    // Durable NVMe Postgres orchestration_jobs worker (D3B, #8840): claims
+    // jobs via FOR UPDATE SKIP LOCKED + pg_notify and drains cleanly on SIGTERM.
+    let jobs_worker_owner = match lease_owner.key() {
+        Some(key) => format!("orchestration-jobs-incarnation-{key}"),
+        None => format!("orchestration-jobs-{}", uuid::Uuid::new_v4().simple()),
+    };
+    let jobs_worker_handle = worker::jobs::runner::spawn_orchestration_job_worker(
+        ctx.clone(),
+        jobs_worker_owner,
+        drain.begun(),
+    );
 
     // Environments surface (#38): reads (slice 1) + lifecycle intents
     // (slice 2), served behind the same auth stack as billing; edge
@@ -1563,6 +1574,12 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         worker::loops::BACKGROUND_SHUTDOWN_GRACE,
     )
     .await;
+    if tokio::time::timeout(worker::loops::BACKGROUND_SHUTDOWN_GRACE, jobs_worker_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("orchestration_jobs worker did not finish within shutdown grace");
+    }
     // Drain buffered audit events before exiting so graceful shutdown never drops
     // queued lifecycle audit rows (#8613).
     audit_batch_writer.shutdown().await;

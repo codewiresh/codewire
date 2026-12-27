@@ -2217,6 +2217,7 @@ if [ "$event_selected" = false ]; then
       crates/codewire-orchestration-worker/src/worker/activity_authority/*|\
       crates/codewire-orchestration-worker/src/worker/host_lifecycle.rs|\
       crates/codewire-orchestration-worker/src/worker/host_lifecycle/*|\
+      crates/codewire-orchestration-worker/src/worker/jobs/*|\
       crates/codewire-orchestration-worker/src/worker/confidential_slots.rs|\
       crates/codewire-orchestration-worker/src/worker/setup_lease.rs|\
       crates/codewire-orchestration-worker/src/worker/setup_lease/*|\

@@ -791,16 +791,17 @@ pub(crate) async fn delete_fork_capture_with(
 /// that has gone quiet.
 pub async fn reconcile_fork_captures(ctx: &WorkerContext) -> anyhow::Result<()> {
     for (fork_id, state) in unsettled_fork_captures(&ctx.pool).await? {
-        let started = if state == "capturing" {
-            ctx.temporal_trigger.trigger_fork_capture(&fork_id).await
+        let kind = if state == "capturing" {
+            super::jobs::JobKind::ForkCapture
         } else {
-            ctx.temporal_trigger.trigger_fork_delete(&fork_id).await
+            super::jobs::JobKind::ForkDelete
         };
-        if let Err(error) = started {
+        let req = super::jobs::EnqueueJobRequest::new(kind, &fork_id);
+        if let Err(error) = super::jobs::store::enqueue_job(&ctx.pool, &req).await {
             tracing::warn!(
                 fork_id,
                 error = %error,
-                "hosted fork capture: restart failed"
+                "hosted fork capture: restart enqueue failed"
             );
         }
     }

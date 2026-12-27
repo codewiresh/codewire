@@ -1505,17 +1505,14 @@ pub async fn delete_snapshot(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
 /// is running changes nothing, so a slow capture is unaffected.
 pub async fn reconcile_snapshots(ctx: &WorkerContext) -> anyhow::Result<()> {
     for (snapshot_id, state) in unsettled_snapshots(&ctx.pool).await? {
-        let started = if state == "capturing" {
-            ctx.temporal_trigger
-                .trigger_snapshot_capture(&snapshot_id)
-                .await
+        let kind = if state == "capturing" {
+            super::jobs::JobKind::SnapshotCapture
         } else {
-            ctx.temporal_trigger
-                .trigger_snapshot_delete(&snapshot_id)
-                .await
+            super::jobs::JobKind::SnapshotDelete
         };
-        if let Err(error) = started {
-            tracing::warn!(snapshot_id, error = %error, "hosted snapshot: restart failed");
+        let req = super::jobs::EnqueueJobRequest::new(kind, &snapshot_id);
+        if let Err(error) = super::jobs::store::enqueue_job(&ctx.pool, &req).await {
+            tracing::warn!(snapshot_id, error = %error, "hosted snapshot: restart enqueue failed");
         }
     }
     Ok(())

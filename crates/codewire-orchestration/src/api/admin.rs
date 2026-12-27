@@ -40,6 +40,7 @@ mod credit_database_tests;
 mod dedicated_cpu_database_tests;
 #[cfg(test)]
 mod gvisor_database_tests;
+pub mod jobs;
 #[cfg(test)]
 mod mesh_inbox_database_tests;
 pub mod migrate;

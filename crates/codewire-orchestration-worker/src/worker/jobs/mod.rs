@@ -1,0 +1,322 @@
+//! NVMe Postgres transactional orchestration jobs queue & step state machines
+//! (D3B, #8840).
+//!
+//! Replaces Temporal Server workflow scheduling on migrated hot and background
+//! paths with:
+//! - Atomic transactional outbox (`INSERT` + `pg_notify('orchestration_jobs')`
+//!   in the same Postgres transaction as the domain mutation, eliminating
+//!   `dispatch_ambiguous`).
+//! - Single-flight active job enforcement via partial unique index on
+//!   `(kind, subject_id) WHERE state IN ('pending', 'running')`.
+//! - `SELECT ... FOR UPDATE SKIP LOCKED` lease claiming with background
+//!   heartbeat renewal and automatic crash reclaim.
+//! - Explicit persisted step state machines with OpenTelemetry `TraceContext`
+//!   propagation and `environment_lifecycle_journal` transition records.
+//! - Level-triggered reconciliation for stranded operations and expired leases.
+
+pub mod executor;
+pub mod reconciler;
+pub mod runner;
+pub mod store;
+#[cfg(test)]
+mod tests;
+
+use codewire_server_core::obs::TraceContext;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use time::OffsetDateTime;
+
+/// Postgres `LISTEN`/`NOTIFY` channel name for ~1–3 ms NVMe Postgres job wakeup.
+pub const ORCHESTRATION_JOBS_CHANNEL: &str = "orchestration_jobs";
+
+/// Default maximum attempts before a job transitions to terminal `failed`.
+pub const DEFAULT_MAX_ATTEMPTS: i32 = 10;
+
+/// Closed set of orchestration job kinds stored in `public.orchestration_jobs.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    SnapshotCapture,
+    SnapshotDelete,
+    CheckpointCapture,
+    CheckpointDelete,
+    ForkCapture,
+    ForkDelete,
+    CheckpointRestore,
+    LiveMigration,
+    R2Hibernate,
+    R2UffdWake,
+    ColdOciPull,
+    NodeDrain,
+    DestroyGc,
+    SevSnpBoot,
+}
+
+impl JobKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SnapshotCapture => "snapshot_capture",
+            Self::SnapshotDelete => "snapshot_delete",
+            Self::CheckpointCapture => "checkpoint_capture",
+            Self::CheckpointDelete => "checkpoint_delete",
+            Self::ForkCapture => "fork_capture",
+            Self::ForkDelete => "fork_delete",
+            Self::CheckpointRestore => "checkpoint_restore",
+            Self::LiveMigration => "live_migration",
+            Self::R2Hibernate => "r2_hibernate",
+            Self::R2UffdWake => "r2_uffd_wake",
+            Self::ColdOciPull => "cold_oci_pull",
+            Self::NodeDrain => "node_drain",
+            Self::DestroyGc => "destroy_gc",
+            Self::SevSnpBoot => "sev_snp_boot",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "snapshot_capture" => Some(Self::SnapshotCapture),
+            "snapshot_delete" => Some(Self::SnapshotDelete),
+            "checkpoint_capture" => Some(Self::CheckpointCapture),
+            "checkpoint_delete" => Some(Self::CheckpointDelete),
+            "fork_capture" => Some(Self::ForkCapture),
+            "fork_delete" => Some(Self::ForkDelete),
+            "checkpoint_restore" => Some(Self::CheckpointRestore),
+            "live_migration" => Some(Self::LiveMigration),
+            "r2_hibernate" => Some(Self::R2Hibernate),
+            "r2_uffd_wake" => Some(Self::R2UffdWake),
+            "cold_oci_pull" => Some(Self::ColdOciPull),
+            "node_drain" => Some(Self::NodeDrain),
+            "destroy_gc" => Some(Self::DestroyGc),
+            "sev_snp_boot" => Some(Self::SevSnpBoot),
+            _ => None,
+        }
+    }
+
+    /// Initial persisted step for a newly enqueued job of this kind.
+    pub const fn initial_step(self) -> JobStep {
+        match self {
+            Self::SnapshotCapture | Self::CheckpointCapture | Self::ForkCapture => {
+                JobStep::CaptureRaw
+            }
+            Self::SnapshotDelete | Self::CheckpointDelete | Self::ForkDelete => {
+                JobStep::DeleteObjects
+            }
+            Self::CheckpointRestore => JobStep::ExecuteRestore,
+            Self::LiveMigration
+            | Self::R2Hibernate
+            | Self::R2UffdWake
+            | Self::ColdOciPull
+            | Self::NodeDrain
+            | Self::DestroyGc
+            | Self::SevSnpBoot => JobStep::Execute,
+        }
+    }
+}
+
+/// Closed set of job lifecycle states stored in `public.orchestration_jobs.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit persisted step enum for `public.orchestration_jobs.step`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStep {
+    CaptureRaw,
+    Clear,
+    Keep,
+    Abandon,
+    TriggerTargetCreate,
+    DeleteObjects,
+    ExecuteRestore,
+    RollbackRestore,
+    Prepare,
+    Execute,
+    Verify,
+    Finalize,
+}
+
+impl JobStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CaptureRaw => "capture_raw",
+            Self::Clear => "clear",
+            Self::Keep => "keep",
+            Self::Abandon => "abandon",
+            Self::TriggerTargetCreate => "trigger_target_create",
+            Self::DeleteObjects => "delete_objects",
+            Self::ExecuteRestore => "execute_restore",
+            Self::RollbackRestore => "rollback_restore",
+            Self::Prepare => "prepare",
+            Self::Execute => "execute",
+            Self::Verify => "verify",
+            Self::Finalize => "finalize",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "capture_raw" => Some(Self::CaptureRaw),
+            "clear" => Some(Self::Clear),
+            "keep" => Some(Self::Keep),
+            "abandon" => Some(Self::Abandon),
+            "trigger_target_create" => Some(Self::TriggerTargetCreate),
+            "delete_objects" => Some(Self::DeleteObjects),
+            "execute_restore" => Some(Self::ExecuteRestore),
+            "rollback_restore" => Some(Self::RollbackRestore),
+            "prepare" => Some(Self::Prepare),
+            "execute" => Some(Self::Execute),
+            "verify" => Some(Self::Verify),
+            "finalize" => Some(Self::Finalize),
+            _ => None,
+        }
+    }
+}
+
+/// Typed database row for `public.orchestration_jobs`.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct OrchestrationJobRow {
+    pub id: String,
+    pub kind: String,
+    pub subject_id: String,
+    pub environment_id: Option<String>,
+    pub generation: i64,
+    pub state: String,
+    pub step: String,
+    pub payload_json: serde_json::Value,
+    pub checkpoint_json: serde_json::Value,
+    pub run_after: OffsetDateTime,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<OffsetDateTime>,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub last_error: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub completed_at: Option<OffsetDateTime>,
+}
+
+impl OrchestrationJobRow {
+    pub fn parsed_kind(&self) -> Option<JobKind> {
+        JobKind::parse(&self.kind)
+    }
+
+    pub fn parsed_state(&self) -> Option<JobState> {
+        JobState::parse(&self.state)
+    }
+
+    pub fn parsed_step(&self) -> Option<JobStep> {
+        JobStep::parse(&self.step)
+    }
+
+    /// Extract the W3C trace context propagated from the API/caller into
+    /// `payload_json["trace_context"]`, if present.
+    pub fn trace_context(&self) -> TraceContext {
+        self.payload_json
+            .get("trace_context")
+            .and_then(|v| serde_json::from_value::<TraceContext>(v.clone()).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Request to atomically enqueue a durable orchestration job.
+#[derive(Debug, Clone)]
+pub struct EnqueueJobRequest {
+    pub kind: JobKind,
+    pub subject_id: String,
+    pub environment_id: Option<String>,
+    pub generation: i64,
+    pub payload: serde_json::Value,
+    pub max_attempts: i32,
+}
+
+impl EnqueueJobRequest {
+    /// Construct a job request carrying the caller's current OpenTelemetry
+    /// W3C trace context inside `payload_json["trace_context"]`.
+    pub fn new(kind: JobKind, subject_id: impl Into<String>) -> Self {
+        let trace_context = TraceContext::current();
+        let payload = if trace_context.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "trace_context": trace_context })
+        };
+        Self {
+            kind,
+            subject_id: subject_id.into(),
+            environment_id: None,
+            generation: 0,
+            payload,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+        }
+    }
+
+    pub fn with_environment_id(mut self, environment_id: impl Into<String>) -> Self {
+        self.environment_id = Some(environment_id.into());
+        self
+    }
+
+    pub fn with_generation(mut self, generation: i64) -> Self {
+        self.generation = generation.max(0);
+        self
+    }
+
+    pub fn with_max_attempts(mut self, max_attempts: i32) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self
+    }
+
+    pub fn with_payload_field(mut self, key: &str, value: serde_json::Value) -> Self {
+        if let Some(map) = self.payload.as_object_mut() {
+            map.insert(key.to_owned(), value);
+        }
+        self
+    }
+}
+
+/// Outcome of an idempotent single-flight enqueue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    /// A new job row was inserted and `pg_notify` emitted in this transaction.
+    Enqueued { job_id: String },
+    /// An active (`pending` or `running`) job for `(kind, subject_id)` already exists.
+    AlreadyActive,
+}
+
+/// Query filter for admin inspection (`GET /admin/jobs`).
+#[derive(Debug, Clone, Default)]
+pub struct JobListFilter {
+    pub kind: Option<JobKind>,
+    pub state: Option<JobState>,
+    pub environment_id: Option<String>,
+    pub subject_id: Option<String>,
+    pub limit: i64,
+}

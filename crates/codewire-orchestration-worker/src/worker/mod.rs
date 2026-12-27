@@ -37,6 +37,7 @@ pub mod idle_stop;
 mod idle_stop_database_tests;
 pub(crate) mod idle_suspend;
 pub mod image_cache;
+pub mod jobs;
 pub mod lifecycle;
 pub mod loops;
 pub mod metal_inline_ops;

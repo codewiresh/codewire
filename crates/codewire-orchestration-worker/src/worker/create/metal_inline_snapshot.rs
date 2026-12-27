@@ -449,10 +449,9 @@ pub async fn try_metal_v2_inline_snapshot_restore(
     .await
     {
         // Delete ephemeral fork capture in the background; fall back to
-        // Temporal `ForkDeleteWorkflow` if immediate cleanup fails.
+        // Postgres `orchestration_jobs` (`fork_delete`) if immediate cleanup fails.
         let pool_bg = ctx.pool.clone();
         let runtime_bg = ctx.runtime.clone();
-        let trigger_bg = ctx.temporal_trigger.clone();
         tokio::spawn(async move {
             let deleted = match runtime_bg.as_deref() {
                 Some(rt) => {
@@ -465,12 +464,19 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 }
                 None => false,
             };
-            if !deleted && let Err(err) = trigger_bg.trigger_fork_delete(&fork_id).await {
-                tracing::warn!(
-                    fork_id = %fork_id,
-                    error = %err,
-                    "inline fork restore: failed to trigger fallback ForkDeleteWorkflow"
+            if !deleted {
+                let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                    crate::worker::jobs::JobKind::ForkDelete,
+                    &fork_id,
                 );
+                if let Err(err) = crate::worker::jobs::store::enqueue_job(&pool_bg, &job_req).await
+                {
+                    tracing::warn!(
+                        fork_id = %fork_id,
+                        error = %err,
+                        "inline fork restore: failed to enqueue fallback fork_delete job"
+                    );
+                }
             }
         });
     }

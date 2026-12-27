@@ -795,12 +795,19 @@ pub async fn fork_environment_core(
                     crate::worker::metal_inline_ops::InlineForkOutcome::FallbackToTemporal => {}
                 }
             }
-            if owned_state
-                .temporal_trigger
-                .trigger_fork_capture(&fork_capture_id)
-                .await
-                .is_err()
+            let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                crate::worker::jobs::JobKind::ForkCapture,
+                &fork_capture_id,
+            )
+            .with_environment_id(&environment.id);
+            if let Err(err) =
+                crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
             {
+                tracing::error!(
+                    fork_capture_id = %fork_capture_id,
+                    error = %err,
+                    "failed to enqueue orchestration_jobs fork_capture"
+                );
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,

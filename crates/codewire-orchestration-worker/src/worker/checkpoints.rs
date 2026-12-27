@@ -787,20 +787,17 @@ pub(super) async fn delete_checkpoint_with(
 /// restore operation), and restart any capture or delete that has gone quiet.
 pub async fn reconcile_checkpoints(ctx: &WorkerContext) -> anyhow::Result<()> {
     for (checkpoint_id, state) in unsettled_checkpoints(&ctx.pool).await? {
-        let started = if state == "capturing" {
-            ctx.temporal_trigger
-                .trigger_checkpoint_capture(&checkpoint_id)
-                .await
+        let kind = if state == "capturing" {
+            super::jobs::JobKind::CheckpointCapture
         } else {
-            ctx.temporal_trigger
-                .trigger_checkpoint_delete(&checkpoint_id)
-                .await
+            super::jobs::JobKind::CheckpointDelete
         };
-        if let Err(error) = started {
+        let req = super::jobs::EnqueueJobRequest::new(kind, &checkpoint_id);
+        if let Err(error) = super::jobs::store::enqueue_job(&ctx.pool, &req).await {
             tracing::warn!(
                 checkpoint_id,
                 error = %error,
-                "hosted checkpoint: restart failed"
+                "hosted checkpoint: restart enqueue failed"
             );
         }
     }

@@ -1940,6 +1940,12 @@ database_lane_orchestration_workers() {
     cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::migrate::tests::phase1_migration_fencing_blocks_active_ops_and_never_resurrects_destroyed_sandbox' \
       -- --ignored --nocapture --test-threads=1
+
+  counted_suite "orchestration_jobs atomic outbox and lease matrix" orchestration-jobs \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration-worker --lib \
+      'worker::jobs::tests::' \
+      -- --ignored --nocapture --test-threads=1
 }
 
 database_lane_broker_sessions() {

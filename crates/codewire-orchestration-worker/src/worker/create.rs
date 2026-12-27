@@ -1956,14 +1956,22 @@ async fn run_environment_create(
                         &probe.pod_name,
                     )
                     .await
-                        && let Err(error) = ctx.temporal_trigger.trigger_fork_delete(&fork_id).await
                     {
-                        tracing::warn!(
-                            env = env_id,
-                            fork_id,
-                            error = %error,
-                            "ephemeral fork delete dispatch failed; reconciler sweep will retry"
-                        );
+                        let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                            crate::worker::jobs::JobKind::ForkDelete,
+                            &fork_id,
+                        )
+                        .with_environment_id(env_id);
+                        if let Err(error) =
+                            crate::worker::jobs::store::enqueue_job(&ctx.pool, &job_req).await
+                        {
+                            tracing::warn!(
+                                env = env_id,
+                                fork_id,
+                                error = %error,
+                                "ephemeral fork delete enqueue failed; reconciler sweep will retry"
+                            );
+                        }
                     }
                     if let Some(reconciled) = reconciled_runtime.as_mut() {
                         reconciled.entered_running();

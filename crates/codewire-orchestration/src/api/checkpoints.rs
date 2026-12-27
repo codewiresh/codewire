@@ -397,12 +397,19 @@ pub async fn create_checkpoint_core(
                 .await
                 .or(Ok(row));
             }
-            if owned_state
-                .temporal_trigger
-                .trigger_checkpoint_capture(&row.id)
-                .await
-                .is_err()
+            let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                crate::worker::jobs::JobKind::CheckpointCapture,
+                &row.id,
+            )
+            .with_environment_id(&owned_environment_id);
+            if let Err(err) =
+                crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
             {
+                tracing::error!(
+                    checkpoint_id = %row.id,
+                    error = %err,
+                    "failed to enqueue orchestration_jobs checkpoint_capture"
+                );
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -512,6 +519,12 @@ pub(crate) async fn mark_deleting(
     .bind(checkpoint_id)
     .fetch_one(&mut *tx)
     .await?;
+    let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+        crate::worker::jobs::JobKind::CheckpointDelete,
+        &row.id,
+    )
+    .with_environment_id(&row.environment_id);
+    crate::worker::jobs::store::enqueue_job_in_tx(&mut tx, &job_req).await?;
     tx.commit().await?;
     Ok(row)
 }
@@ -566,45 +579,21 @@ pub async fn delete_checkpoint_core(
         ));
     }
 
-    let dispatch_ambiguous = AtomicBool::new(false);
     let owned_state = state.clone();
     let owned_user_id = user.user_id.clone();
     let owned_org_id = org_id.to_owned();
     let owned_environment_id = environment_id.to_owned();
     let owned_checkpoint_id = checkpoint_id.to_owned();
     run_organization_runtime_mutation(&state.pool, org_id, async move {
-        let result: AppResult<CheckpointRow> = async {
-            let row = mark_deleting(
-                &owned_state.pool,
-                &owned_user_id,
-                &owned_org_id,
-                &owned_environment_id,
-                &owned_checkpoint_id,
-            )
-            .await?;
-            if owned_state
-                .temporal_trigger
-                .trigger_checkpoint_delete(&row.id)
-                .await
-                .is_err()
-            {
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start the checkpoint's deletion",
-                ));
-            }
-            Ok(row)
-        }
-        .await;
-        match result {
-            Ok(row) => Ok(row),
-            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
-                Err(OrganizationRuntimeMutationError::ambiguous(error))
-            }
-            Err(error) => Err(error.into()),
-        }
+        mark_deleting(
+            &owned_state.pool,
+            &owned_user_id,
+            &owned_org_id,
+            &owned_environment_id,
+            &owned_checkpoint_id,
+        )
+        .await
+        .map_err(Into::into)
     })
     .await
 }
@@ -1009,6 +998,31 @@ pub async fn restore_checkpoint_core(
                 )
                 .await
                 .or(Ok(op));
+            }
+            if owned_runtime_profile == RUNTIME_PROFILE_METAL_V2
+                && owned_isolation_tier != "confidential"
+            {
+                let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                    crate::worker::jobs::JobKind::CheckpointRestore,
+                    &owned_environment_id,
+                )
+                .with_environment_id(&owned_environment_id);
+                if let Err(err) =
+                    crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
+                {
+                    tracing::error!(
+                        environment_id = %owned_environment_id,
+                        error = %err,
+                        "failed to enqueue orchestration_jobs checkpoint_restore"
+                    );
+                    dispatch_ambiguous.store(true, Ordering::Release);
+                    return Err(coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to start the checkpoint restore",
+                    ));
+                }
+                return Ok(op);
             }
             if owned_state
                 .temporal_trigger

@@ -314,8 +314,8 @@ pub async fn create_snapshot_core(
             )
             .await?;
             tracing::Span::current().record("snapshot_id", row.id.as_str());
-            // D3A inline-first local CoW capture on metal-v2; fall back to
-            // Temporal on timeout, saturation, cross-cell, or transient error.
+            // D3A/D3B inline-first local CoW capture on metal-v2; fall back to
+            // durable Postgres `orchestration_jobs` (zero Temporal).
             if row.cell_id == owned_state.local_cell_id.as_str()
                 && let Some(wctx) = owned_state.inline_worker.as_deref()
                 && crate::worker::metal_inline_ops::capture_local_snapshot_core(
@@ -338,13 +338,20 @@ pub async fn create_snapshot_core(
                 .await
                 .or(Ok(row));
             }
-            // The row is durable, so a lost start is recovered by the reconciler.
-            if owned_state
-                .temporal_trigger
-                .trigger_snapshot_capture(&row.id)
-                .await
-                .is_err()
+            // Enqueue durable `orchestration_jobs` capture (single-flight + pg_notify).
+            let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+                crate::worker::jobs::JobKind::SnapshotCapture,
+                &row.id,
+            )
+            .with_environment_id(&owned_environment_id);
+            if let Err(err) =
+                crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
             {
+                tracing::error!(
+                    snapshot_id = %row.id,
+                    error = %err,
+                    "failed to enqueue orchestration_jobs snapshot_capture"
+                );
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -449,6 +456,14 @@ async fn mark_deleting(
     .bind(snapshot_id)
     .fetch_one(&mut *transaction)
     .await?;
+    // Atomic transactional outbox (D3B): commit state='deleting' + durable job
+    // enqueue + pg_notify in 1 Postgres TX, eliminating dispatch_ambiguous.
+    let job_req = crate::worker::jobs::EnqueueJobRequest::new(
+        crate::worker::jobs::JobKind::SnapshotDelete,
+        &row.id,
+    )
+    .with_environment_id(&row.source_environment_id);
+    crate::worker::jobs::store::enqueue_job_in_tx(&mut transaction, &job_req).await?;
     transaction.commit().await?;
     Ok(row)
 }
@@ -559,43 +574,19 @@ pub async fn delete_snapshot_core(
 ) -> AppResult<SnapshotRow> {
     let _current = get_snapshot_core(state, user, org_id, snapshot_id).await?;
 
-    let dispatch_ambiguous = AtomicBool::new(false);
     let owned_state = state.clone();
     let owned_user_id = user.user_id.clone();
     let owned_org_id = org_id.to_owned();
     let owned_snapshot_id = snapshot_id.to_owned();
     run_organization_runtime_mutation(&state.pool, org_id, async move {
-        let result: AppResult<SnapshotRow> = async {
-            let row = mark_deleting(
-                &owned_state.pool,
-                &owned_user_id,
-                &owned_org_id,
-                &owned_snapshot_id,
-            )
-            .await?;
-            if owned_state
-                .temporal_trigger
-                .trigger_snapshot_delete(&row.id)
-                .await
-                .is_err()
-            {
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start the snapshot's deletion",
-                ));
-            }
-            Ok(row)
-        }
-        .await;
-        match result {
-            Ok(row) => Ok(row),
-            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
-                Err(OrganizationRuntimeMutationError::ambiguous(error))
-            }
-            Err(error) => Err(error.into()),
-        }
+        mark_deleting(
+            &owned_state.pool,
+            &owned_user_id,
+            &owned_org_id,
+            &owned_snapshot_id,
+        )
+        .await
+        .map_err(Into::into)
     })
     .await
 }
