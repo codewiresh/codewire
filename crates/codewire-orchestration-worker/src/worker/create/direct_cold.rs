@@ -48,7 +48,10 @@ use crate::runtime::{
     BoundPodHint, DirectPodAttestationExpectation, Isolation, Placement, RenderingIntent,
     RuntimeDriver,
 };
-use crate::sandbox::client::{ContainerStartFailed, NoCapacity, SandboxClient, WorkspacePvc};
+use crate::sandbox::client::{
+    ContainerStartFailed, DIRECT_NO_CAPACITY_GRACE, NoCapacity, SandboxClient,
+    SchedulingRefusalKind, WorkspacePvc, capacity_refusal,
+};
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
     is_confidential_opts, pod_is_ready, pod_terminally_failed, workspace_pool_revision_env_matches,
@@ -1391,10 +1394,11 @@ async fn attest_and_bind_direct_cold_pod(
 }
 
 /// Tracks live Kubernetes Pod condition transitions during a direct cold
-/// create so each real milestone is emitted once as a `wait_for_ready`
-/// `progress` row while the user is waiting.
+/// create so each newly entered wait stage or milestone is emitted as a
+/// `wait_for_ready` `progress` row while the user is waiting.
 struct ColdPodStageTracker {
     stage_started: std::time::Instant,
+    last_wait_stage: Option<&'static str>,
     scheduled_emitted: bool,
     booting_vm_emitted: bool,
 }
@@ -1403,14 +1407,22 @@ impl ColdPodStageTracker {
     fn new(now: std::time::Instant) -> Self {
         Self {
             stage_started: now,
+            last_wait_stage: None,
             scheduled_emitted: false,
             booting_vm_emitted: false,
         }
     }
 
-    /// Inspects the latest Pod status and returns any newly crossed stage
-    /// tokens together with the elapsed duration of the completed phase.
-    fn observe(&mut self, pod: &Pod, now: std::time::Instant) -> Vec<(&'static str, Duration)> {
+    /// Inspects the latest Pod status and returns any newly entered wait stage
+    /// or milestone token together with a user-facing summary and the elapsed
+    /// duration of the previous phase.
+    fn observe_with_context(
+        &mut self,
+        pod: &Pod,
+        cold_reason: Option<ColdStartReason>,
+        oci_cache_hit: bool,
+        now: std::time::Instant,
+    ) -> Vec<(&'static str, &'static str, Duration)> {
         let mut emitted = Vec::new();
         let conditions = pod
             .status
@@ -1423,11 +1435,21 @@ impl ColdPodStageTracker {
                 .any(|c| c.type_ == kind && c.status == "True")
         };
 
-        if !self.scheduled_emitted && cond_true("PodScheduled") {
-            let elapsed = now.saturating_duration_since(self.stage_started);
-            self.stage_started = now;
-            self.scheduled_emitted = true;
-            emitted.push(("pod_scheduled", elapsed));
+        if !self.scheduled_emitted {
+            if cond_true("PodScheduled") {
+                let elapsed = now.saturating_duration_since(self.stage_started);
+                self.stage_started = now;
+                self.scheduled_emitted = true;
+                self.last_wait_stage = Some("pod_scheduled");
+                emitted.push(("pod_scheduled", "Scheduled on runtime node", elapsed));
+            } else if let Some((stage, message)) = unscheduled_wait_stage(pod, cold_reason)
+                && self.last_wait_stage != Some(stage)
+            {
+                let elapsed = now.saturating_duration_since(self.stage_started);
+                self.stage_started = now;
+                self.last_wait_stage = Some(stage);
+                emitted.push((stage, message, elapsed));
+            }
         }
 
         if self.scheduled_emitted && !self.booting_vm_emitted {
@@ -1445,12 +1467,79 @@ impl ColdPodStageTracker {
                 let elapsed = now.saturating_duration_since(self.stage_started);
                 self.stage_started = now;
                 self.booting_vm_emitted = true;
-                emitted.push(("booting_vm", elapsed));
+                self.last_wait_stage = Some("booting_vm");
+                emitted.push(("booting_vm", "Booting VM", elapsed));
+            } else if is_pod_pulling_image(pod, oci_cache_hit)
+                && self.last_wait_stage != Some("pulling_image")
+            {
+                let elapsed = now.saturating_duration_since(self.stage_started);
+                self.stage_started = now;
+                self.last_wait_stage = Some("pulling_image");
+                emitted.push(("pulling_image", "Pulling workspace image", elapsed));
             }
         }
 
         emitted
     }
+
+    #[cfg(test)]
+    fn observe(&mut self, pod: &Pod, now: std::time::Instant) -> Vec<(&'static str, Duration)> {
+        self.observe_with_context(pod, None, false, now)
+            .into_iter()
+            .map(|(stage, _, elapsed)| (stage, elapsed))
+            .collect()
+    }
+}
+
+fn unscheduled_wait_stage(
+    pod: &Pod,
+    cold_reason: Option<ColdStartReason>,
+) -> Option<(&'static str, &'static str)> {
+    if let Some((kind, _)) = capacity_refusal(pod) {
+        return Some(match kind {
+            SchedulingRefusalKind::NoCapacity => {
+                ("waiting_for_capacity", "Waiting for compute capacity")
+            }
+            SchedulingRefusalKind::NodeMaintenance => {
+                ("node_maintenance", "Waiting for runtime node maintenance")
+            }
+        });
+    }
+    let has_status = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_deref())
+        .is_some_and(|c| !c.is_empty());
+    if !has_status {
+        return None;
+    }
+    if cold_reason == Some(ColdStartReason::SourceSnapshot) {
+        Some(("restoring_snapshot", "Restoring workspace from snapshot"))
+    } else {
+        Some(("waiting_for_scheduling", "Waiting for cluster scheduling"))
+    }
+}
+
+fn is_pod_pulling_image(pod: &Pod, oci_cache_hit: bool) -> bool {
+    if !oci_cache_hit && pod_awaits_oci_pull(pod) {
+        return true;
+    }
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    status
+        .init_container_statuses
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .chain(status.container_statuses.as_deref().into_iter().flatten())
+        .any(|cs| {
+            cs.state
+                .as_ref()
+                .and_then(|s| s.waiting.as_ref())
+                .and_then(|w| w.reason.as_deref())
+                .is_some_and(|r| matches!(r, "ContainerCreating" | "PodInitializing"))
+        })
 }
 
 /// Fresh `CODEWIRE_IMAGE_SOURCE=oci-pull` Pods (`CODEWIRE_VM_STATE=new`) run
@@ -1592,6 +1681,7 @@ async fn wait_direct_cold_pod_ready(
 ) -> anyhow::Result<Pod> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut tracker = ColdPodStageTracker::new(std::time::Instant::now());
+    let mut refusal_since: Option<(SchedulingRefusalKind, tokio::time::Instant)> = None;
     loop {
         if let Some(pod) = pods_api.get_opt(pod_name).await? {
             if pod.metadata.uid.as_deref() != Some(expected_uid) {
@@ -1603,14 +1693,19 @@ async fn wait_direct_cold_pod_ready(
             if pod_terminally_failed(&pod) {
                 anyhow::bail!("direct cold Pod {pod_name} failed to start");
             }
-            for (stage, elapsed) in tracker.observe(&pod, std::time::Instant::now()) {
+            for (stage, message, elapsed) in tracker.observe_with_context(
+                &pod,
+                cold_reason,
+                oci_cache_hit,
+                std::time::Instant::now(),
+            ) {
                 let meta = cold_progress_meta(stage, elapsed, cold_reason);
                 if let Err(err) = emit_authoritative_environment_log_for_states(
                     authority,
                     CREATE_MUTATION_STATES,
                     "wait_for_ready",
                     "progress",
-                    "",
+                    message,
                     Some(meta),
                 )
                 .await
@@ -1630,13 +1725,31 @@ async fn wait_direct_cold_pod_ready(
                 return Ok(pod);
             }
             let now = tokio::time::Instant::now();
+            let mut wait = POD_WATCH_FALLBACK.min(deadline.saturating_duration_since(now));
+            match capacity_refusal(&pod) {
+                Some((kind, message)) => {
+                    let since = match refusal_since {
+                        Some((seen, since)) if seen == kind => since,
+                        _ => now,
+                    };
+                    refusal_since = Some((kind, since));
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= DIRECT_NO_CAPACITY_GRACE {
+                        return Err(NoCapacity { kind, message }.into());
+                    }
+                    wait = wait.min(DIRECT_NO_CAPACITY_GRACE.saturating_sub(elapsed));
+                }
+                None => refusal_since = None,
+            }
             if now >= deadline {
+                if let Some((kind, message)) = capacity_refusal(&pod) {
+                    return Err(NoCapacity { kind, message }.into());
+                }
                 if let Some(no_capacity) = pod_unschedulable(&pod) {
                     return Err(no_capacity.into());
                 }
                 anyhow::bail!("timed out waiting for direct cold Pod {pod_name} to become ready");
             }
-            let wait = POD_WATCH_FALLBACK.min(deadline.saturating_duration_since(now));
             wait_for_pod_change(pods_api, pod_name, &pod, wait).await;
         } else {
             anyhow::bail!("direct cold Pod {pod_name} disappeared during startup");
@@ -2003,6 +2116,118 @@ mod tests {
             tracker
                 .observe(&booting, t2 + Duration::from_millis(250))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn cold_pod_stage_tracker_surfaces_snapshot_restore_capacity_and_image_pull_stages() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateWaiting, ContainerStatus, PodCondition, PodStatus,
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut tracker = ColdPodStageTracker::new(t0);
+
+        let binding_volume = Pod {
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".to_owned(),
+                    status: "False".to_owned(),
+                    reason: Some("Unschedulable".to_owned()),
+                    message: Some("0/8 nodes are available: waiting for volume binding".to_owned()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t1 = t0 + Duration::from_secs(2);
+        let snap = tracker.observe_with_context(
+            &binding_volume,
+            Some(ColdStartReason::SourceSnapshot),
+            false,
+            t1,
+        );
+        assert_eq!(
+            snap,
+            vec![(
+                "restoring_snapshot",
+                "Restoring workspace from snapshot",
+                Duration::from_secs(2),
+            )]
+        );
+
+        let no_cpu = Pod {
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".to_owned(),
+                    status: "False".to_owned(),
+                    reason: Some("Unschedulable".to_owned()),
+                    message: Some(
+                        "0/8 nodes are available: 1 Insufficient cpu, 3 node(s) had untolerated taint(s)"
+                            .to_owned(),
+                    ),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t2 = t1 + Duration::from_secs(3);
+        let cap =
+            tracker.observe_with_context(&no_cpu, Some(ColdStartReason::SourceSnapshot), false, t2);
+        assert_eq!(
+            cap,
+            vec![(
+                "waiting_for_capacity",
+                "Waiting for compute capacity",
+                Duration::from_secs(3),
+            )]
+        );
+
+        let pulling = Pod {
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".to_owned(),
+                    status: "True".to_owned(),
+                    ..Default::default()
+                }]),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "workspace".to_owned(),
+                    state: Some(ContainerState {
+                        waiting: Some(ContainerStateWaiting {
+                            reason: Some("ContainerCreating".to_owned()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t3 = t2 + Duration::from_secs(1);
+        let pull = tracker.observe_with_context(
+            &pulling,
+            Some(ColdStartReason::SourceSnapshot),
+            false,
+            t3,
+        );
+        assert_eq!(
+            pull,
+            vec![
+                (
+                    "pod_scheduled",
+                    "Scheduled on runtime node",
+                    Duration::from_secs(1),
+                ),
+                (
+                    "pulling_image",
+                    "Pulling workspace image",
+                    Duration::from_secs(0),
+                ),
+            ]
         );
     }
 

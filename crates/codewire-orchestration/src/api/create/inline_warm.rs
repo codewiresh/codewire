@@ -1091,6 +1091,8 @@ mod tests {
             name: Some("env-abcd".to_owned()),
             state: "creating".to_owned(),
             desired_state: "started".to_owned(),
+            wait_stage: None,
+            wait_reason: None,
             error_reason: Some("stale-reason".to_owned()),
             error_code: Some("stale-code".to_owned()),
             stop_reason: None,

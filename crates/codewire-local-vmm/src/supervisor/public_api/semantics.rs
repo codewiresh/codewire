@@ -139,6 +139,9 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(65, "cache_scope", ZERO),
     // Attached persistent volumes are hosted-only; local VMs report none.
     field(66, "volumes", ZERO),
+    // Live cluster provisioning wait stage/reason are hosted-only; local VMs report none.
+    field(67, "wait_stage", ZERO),
+    field(68, "wait_reason", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

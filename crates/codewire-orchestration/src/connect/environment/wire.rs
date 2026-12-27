@@ -111,6 +111,8 @@ pub(super) fn proto_environment(
         dedicated_cpu: environment.dedicated_cpu,
         desktop_wallpaper: environment.desktop_wallpaper.to_proto().into(),
         cache_scope: environment.cache_scope.unwrap_or_default(),
+        wait_stage: environment.wait_stage.unwrap_or_default(),
+        wait_reason: environment.wait_reason.unwrap_or_default(),
         volumes: environment
             .volumes
             .into_iter()
@@ -187,6 +189,8 @@ mod tests {
             name: Some("demo".into()),
             state: "stopped".into(),
             desired_state: "stopped".into(),
+            wait_stage: None,
+            wait_reason: None,
             error_reason: reason.map(str::to_owned),
             error_code: code.map(str::to_owned),
             stop_reason: None,

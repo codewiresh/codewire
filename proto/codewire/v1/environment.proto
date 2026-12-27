@@ -302,6 +302,14 @@ message Environment {
   string cache_scope = 65;
   // Persistent volumes attached to this Sandbox.
   repeated EnvironmentVolumeMount volumes = 66;
+  // Live provisioning stage while the environment is pending, creating, or
+  // starting (for example `waiting_for_capacity`, `restoring_snapshot`,
+  // `waiting_for_scheduling`, `pulling_image`, `configuring_network`,
+  // `booting_vm`, or `connecting`). Empty once running, stopped, or terminal.
+  string wait_stage = 67;
+  // Short user-facing explanation paired with `wait_stage`. Empty when
+  // `wait_stage` is empty.
+  string wait_reason = 68;
 }
 
 // Persistent volume mount specification attached to a Sandbox.

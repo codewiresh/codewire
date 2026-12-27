@@ -106,6 +106,8 @@ type EnvironmentData struct {
 	// ErrorCode names a failure a program can act on: no_capacity when no node had room.
 	ErrorCode     *string `json:"error_code,omitempty"`
 	ErrorReason   *string `json:"error_reason,omitempty"`
+	WaitStage     *string `json:"wait_stage,omitempty"`
+	WaitReason    *string `json:"wait_reason,omitempty"`
 	Id            string  `json:"id"`
 	IsolationTier string  `json:"isolation_tier"`
 	MemoryMb      int64   `json:"memory_mb"`

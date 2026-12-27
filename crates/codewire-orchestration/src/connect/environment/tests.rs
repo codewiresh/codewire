@@ -717,6 +717,8 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         name: None,
         state: state.into(),
         desired_state: "started".into(),
+        wait_stage: None,
+        wait_reason: None,
         isolation_tier: "standard".into(),
         dedicated_cpu: false,
         desktop_wallpaper: Default::default(),

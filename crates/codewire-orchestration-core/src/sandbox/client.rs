@@ -338,6 +338,12 @@ pub struct PodResizeInfeasible(pub String);
 /// sees by itself; a worker restart only restarts this clock.
 pub const NO_CAPACITY_GRACE: Duration = Duration::from_secs(60);
 
+/// Fail-fast grace for direct cold/start workspace Pods when the scheduler
+/// reports a capacity or node-maintenance refusal. Short enough to fail within
+/// seconds instead of holding `creating`/`starting` for the full ready timeout,
+/// while still riding out a brief transient scheduler tick.
+pub const DIRECT_NO_CAPACITY_GRACE: Duration = Duration::from_secs(15);
+
 /// How often [`SandboxClient::refused_for_no_capacity`] reads the Pod.
 const NO_CAPACITY_POLL: Duration = Duration::from_secs(5);
 
@@ -442,7 +448,9 @@ mod snapshots;
 mod standard_runtime_repin;
 #[path = "client/start_failure.rs"]
 mod start_failure;
-pub use start_failure::{ContainerStartFailed, NoCapacity, SchedulingRefusalKind};
+pub use start_failure::{
+    ContainerStartFailed, NoCapacity, SchedulingRefusalKind, capacity_refusal,
+};
 #[path = "client/workspace_binding.rs"]
 mod workspace_binding;
 pub use workspace_binding::sandbox_name_hash;

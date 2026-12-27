@@ -39,6 +39,8 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         name: empty_to_none(value.name),
         state: state.to_string(),
         desired_state: desired_state.to_string(),
+        wait_stage: empty_to_none(value.wait_stage),
+        wait_reason: empty_to_none(value.wait_reason),
         error_reason: empty_to_none(value.error_reason),
         error_code: empty_to_none(value.error_code),
         stop_reason: empty_to_none(value.stop_reason),

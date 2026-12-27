@@ -1997,6 +1997,9 @@ fn build_plain_inserted_environment_with_selection(
             std::io::Error::other("invalid stored environment source metadata").into(),
         )
     })?;
+    let state: String = row.try_get("state")?;
+    let (wait_stage, wait_reason) =
+        crate::api::environments::derive_wait_stage(&state, None, None, None, None);
     Ok(Environment {
         id: row.try_get("id")?,
         org_id: p.org_id.to_owned(),
@@ -2005,8 +2008,10 @@ fn build_plain_inserted_environment_with_selection(
         preset_id: preset_id.map(str::to_owned),
         env_type: p.env_type.to_owned(),
         name: Some(name),
-        state: row.try_get("state")?,
+        state,
         desired_state: row.try_get("desired_state")?,
+        wait_stage,
+        wait_reason,
         error_reason: None,
         error_code: None,
         stop_reason: None,

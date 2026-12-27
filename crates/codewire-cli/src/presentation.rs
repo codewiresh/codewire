@@ -32,6 +32,10 @@ pub struct Environment {
     pub name: Option<String>,
     pub state: String,
     pub desired_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
     pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,

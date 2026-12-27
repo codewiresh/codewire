@@ -49,6 +49,13 @@ pub struct Environment {
     pub name: Option<String>,
     pub state: String,
     pub desired_state: String,
+    /// Live provisioning stage while the environment is `pending`, `creating`,
+    /// or `starting`. Absent once running, stopped, or terminal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_stage: Option<String>,
+    /// Short user-facing explanation paired with `wait_stage`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
     pub error_code: Option<String>,
@@ -262,6 +269,10 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
           AND ma.status_pod_uid IS NOT DISTINCT FROM COALESCE(b.pod_uid, he.local_environment_id::text)
          THEN ma.failure END AS mesh_network_failure,
     ma.network_access AS mesh_network_access,
+    latest_log.phase AS wait_log_phase,
+    latest_log.status AS wait_log_status,
+    latest_log.message AS wait_log_message,
+    latest_log.metadata AS wait_log_metadata,
     "#,
     super::network_policies::environment_policy_cols!(),
     ",\n    ",
@@ -275,11 +286,99 @@ pub(crate) const ENV_SELECT_JOINS: &str = concat!(
     LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
     LEFT JOIN platform_environment_access_bindings ab ON ab.environment_id = e.id
     LEFT JOIN environment_mesh_attachments ma ON ma.environment_id = e.id
+    LEFT JOIN LATERAL (
+        SELECT l.phase, l.status, l.message, l.metadata
+        FROM environment_logs l
+        WHERE e.state IN ('pending', 'creating', 'starting')
+          AND l.environment_id = e.id
+        ORDER BY l.created_at DESC, l.id DESC
+        LIMIT 1
+    ) latest_log ON TRUE
     "#,
     super::network_policies::environment_policy_joins!(),
     "\n    ",
     super::tailscale_connections::environment_tailscale_joins!()
 );
+
+/// Derives a live `(wait_stage, wait_reason)` pair from the latest
+/// `environment_logs` row while an environment is `pending`, `creating`, or
+/// `starting`. Returns `(None, None)` for all other states.
+pub(crate) fn derive_wait_stage(
+    state: &str,
+    phase: Option<&str>,
+    status: Option<&str>,
+    message: Option<&str>,
+    metadata: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    if !matches!(state, "pending" | "creating" | "starting") {
+        return (None, None);
+    }
+
+    let meta_stage = metadata
+        .and_then(|m| m.get("stage"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cold_reason = metadata
+        .and_then(|m| m.get("cold_reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let msg = message.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(stage) = meta_stage {
+        let reason = msg.unwrap_or_else(|| default_wait_reason_for_stage(stage));
+        return (Some(stage.to_owned()), Some(reason.to_owned()));
+    }
+
+    let Some(phase) = phase.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            Some("queued".to_owned()),
+            Some("Queued for provisioning".to_owned()),
+        );
+    };
+
+    let (stage, default_reason) = match phase {
+        "ensure_namespace" => ("initializing", "Initializing environment"),
+        "network_policy" | "egress" => ("configuring_network", "Configuring network policy"),
+        "snapshot_restore" => ("restoring_snapshot", "Restoring workspace from snapshot"),
+        "create_claim" => {
+            if cold_reason == Some("source_snapshot") {
+                ("restoring_snapshot", "Restoring workspace from snapshot")
+            } else {
+                ("provisioning", "Provisioning workspace")
+            }
+        }
+        "wait_for_ready" => {
+            if cold_reason == Some("source_snapshot") {
+                ("restoring_snapshot", "Restoring workspace from snapshot")
+            } else if status == Some("completed") {
+                ("booting_vm", "Booting VM")
+            } else {
+                ("waiting_for_scheduling", "Waiting for cluster scheduling")
+            }
+        }
+        "access_ready" => ("connecting", "Waiting for sandbox access"),
+        other => (other, "Provisioning workspace"),
+    };
+
+    let reason = msg.unwrap_or(default_reason);
+    (Some(stage.to_owned()), Some(reason.to_owned()))
+}
+
+fn default_wait_reason_for_stage(stage: &str) -> &'static str {
+    match stage {
+        "waiting_for_capacity" => "Waiting for compute capacity",
+        "node_maintenance" => "Waiting for runtime node maintenance",
+        "restoring_snapshot" => "Restoring workspace from snapshot",
+        "waiting_for_scheduling" => "Waiting for cluster scheduling",
+        "pulling_image" => "Pulling workspace image",
+        "configuring_network" => "Configuring network policy",
+        "pod_scheduled" => "Scheduled on runtime node",
+        "booting_vm" => "Booting VM",
+        "connecting" => "Waiting for sandbox access",
+        _ => "Provisioning workspace",
+    }
+}
 
 pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> {
     let setup_error: String = row.try_get("setup_error")?;
@@ -307,6 +406,18 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
                 std::io::Error::other("invalid stored environment desktop_wallpaper").into(),
             )
         })?;
+    let state: String = row.try_get("state")?;
+    let wait_log_phase: Option<String> = row.try_get("wait_log_phase")?;
+    let wait_log_status: Option<String> = row.try_get("wait_log_status")?;
+    let wait_log_message: Option<String> = row.try_get("wait_log_message")?;
+    let wait_log_metadata: Option<serde_json::Value> = row.try_get("wait_log_metadata")?;
+    let (wait_stage, wait_reason) = derive_wait_stage(
+        &state,
+        wait_log_phase.as_deref(),
+        wait_log_status.as_deref(),
+        wait_log_message.as_deref(),
+        wait_log_metadata.as_ref(),
+    );
     Ok(Environment {
         id: row.try_get("id")?,
         org_id: row.try_get("org_id")?,
@@ -315,8 +426,10 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         preset_id: row.try_get("preset_id")?,
         env_type: row.try_get("type")?,
         name: row.try_get("name")?,
-        state: row.try_get("state")?,
+        state,
         desired_state: row.try_get("desired_state")?,
+        wait_stage,
+        wait_reason,
         error_reason: row.try_get("error_reason")?,
         error_code: row.try_get("error_code")?,
         stop_reason: row.try_get("stop_reason")?,
@@ -2191,6 +2304,8 @@ mod tests {
             name: Some("n".into()),
             state: "running".into(),
             desired_state: "started".into(),
+            wait_stage: None,
+            wait_reason: None,
             isolation_tier: "standard".into(),
             error_reason: None,
             error_code: None,
@@ -2345,6 +2460,95 @@ mod tests {
         assert_eq!(
             stop_state_refusal("archived"),
             Some("environment is archived")
+        );
+    }
+
+    #[test]
+    fn derive_wait_stage_only_populates_for_in_flight_states_and_maps_live_stages() {
+        assert_eq!(
+            derive_wait_stage(
+                "running",
+                Some("wait_for_ready"),
+                Some("progress"),
+                None,
+                None
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            derive_wait_stage(
+                "stopped",
+                Some("wait_for_ready"),
+                Some("progress"),
+                None,
+                None
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            derive_wait_stage("creating", None, None, None, None),
+            (
+                Some("queued".to_owned()),
+                Some("Queued for provisioning".to_owned()),
+            )
+        );
+        assert_eq!(
+            derive_wait_stage(
+                "creating",
+                Some("wait_for_ready"),
+                Some("progress"),
+                Some("Waiting for compute capacity"),
+                Some(&serde_json::json!({
+                    "stage": "waiting_for_capacity",
+                    "cold_reason": "source_snapshot",
+                })),
+            ),
+            (
+                Some("waiting_for_capacity".to_owned()),
+                Some("Waiting for compute capacity".to_owned()),
+            )
+        );
+        assert_eq!(
+            derive_wait_stage(
+                "creating",
+                Some("wait_for_ready"),
+                Some("started"),
+                Some(""),
+                Some(&serde_json::json!({
+                    "start_path": "cold",
+                    "cold_reason": "source_snapshot",
+                })),
+            ),
+            (
+                Some("restoring_snapshot".to_owned()),
+                Some("Restoring workspace from snapshot".to_owned()),
+            )
+        );
+        assert_eq!(
+            derive_wait_stage(
+                "starting",
+                Some("access_ready"),
+                Some("started"),
+                None,
+                None,
+            ),
+            (
+                Some("connecting".to_owned()),
+                Some("Waiting for sandbox access".to_owned()),
+            )
+        );
+        assert_eq!(
+            derive_wait_stage(
+                "creating",
+                Some("network_policy"),
+                Some("started"),
+                None,
+                None,
+            ),
+            (
+                Some("configuring_network".to_owned()),
+                Some("Configuring network policy".to_owned()),
+            )
         );
     }
 }

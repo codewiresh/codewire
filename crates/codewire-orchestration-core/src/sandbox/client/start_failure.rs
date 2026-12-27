@@ -185,7 +185,7 @@ impl SandboxClient {
 ///   (`Insufficient <resource>` or `Too many pods`).
 /// - `None` for any other refusal (generic taints, selectors, volume affinity
 ///   alone), which waits out the normal deadline.
-pub(super) fn capacity_refusal(pod: &Pod) -> Option<(SchedulingRefusalKind, String)> {
+pub fn capacity_refusal(pod: &Pod) -> Option<(SchedulingRefusalKind, String)> {
     let condition = pod
         .status
         .as_ref()?

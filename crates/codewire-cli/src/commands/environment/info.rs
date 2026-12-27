@@ -55,6 +55,12 @@ pub(crate) fn format_env_info_text_at(
         "State:",
         env_state_label(environment)
     ));
+    if let Some(wait_stage) = environment.wait_stage.as_deref().and_then(trimmed_str) {
+        output.push_str(&format!("{:<14} {wait_stage}\n", "WaitStage:"));
+    }
+    if let Some(wait_reason) = environment.wait_reason.as_deref().and_then(trimmed_str) {
+        output.push_str(&format!("{:<14} {wait_reason}\n", "WaitReason:"));
+    }
     output.push_str(&format!(
         "{:<14} {}\n",
         "DesiredState:",
@@ -419,4 +425,39 @@ pub(crate) fn print_env_info(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_env_info_text_shows_live_wait_stage_and_reason_when_present() {
+        let mut env = Environment {
+            id: "env_test".into(),
+            environment_type: "sandbox".into(),
+            state: "creating".into(),
+            desired_state: "started".into(),
+            wait_stage: Some("waiting_for_capacity".into()),
+            wait_reason: Some("Waiting for compute capacity".into()),
+            ..Default::default()
+        };
+        let text = format_env_info_text(&env);
+        assert!(text.contains("State:         creating\n"), "{text}");
+        assert!(
+            text.contains("WaitStage:     waiting_for_capacity\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("WaitReason:    Waiting for compute capacity\n"),
+            "{text}"
+        );
+
+        env.state = "running".into();
+        env.wait_stage = None;
+        env.wait_reason = None;
+        let running_text = format_env_info_text(&env);
+        assert!(!running_text.contains("WaitStage:"), "{running_text}");
+        assert!(!running_text.contains("WaitReason:"), "{running_text}");
+    }
 }

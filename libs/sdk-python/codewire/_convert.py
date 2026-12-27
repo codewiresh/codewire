@@ -45,6 +45,8 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     64: "desktop_wallpaper",
     65: "cache_scope",
     66: "volumes",
+    67: "wait_stage",
+    68: "wait_reason",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -222,6 +224,10 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         value.pop("region", None)
     if not value.get("cache_scope"):
         value.pop("cache_scope", None)
+    if not value.get("wait_stage"):
+        value.pop("wait_stage", None)
+    if not value.get("wait_reason"):
+        value.pop("wait_reason", None)
     # Absent when zero/empty (Phase 2 sandbox:spawn, #7192).
     for field in (
         "parent_environment_id",

@@ -115,6 +115,10 @@ export interface EnvironmentData {
   disk_gb: number;
   /** A failure a program can act on: `no_capacity` when no node had room. */
   error_code?: string | null;
+  /** Live provisioning stage while `pending`, `creating`, or `starting`. */
+  wait_stage?: string | null;
+  /** Short user-facing explanation paired with `wait_stage`. */
+  wait_reason?: string | null;
   /** Why a stopped environment stopped: `user`, `credit` or `idle` (#3384). */
   stop_reason?: string | null;
   error_reason?: string | null;

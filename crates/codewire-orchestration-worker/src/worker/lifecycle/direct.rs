@@ -50,7 +50,9 @@ use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::{
     BoundPodHint, Isolation, Placement, RuntimeDriver, RuntimeFacts, RuntimeProbe,
 };
-use crate::sandbox::client::WorkspacePvc;
+use crate::sandbox::client::{
+    DIRECT_NO_CAPACITY_GRACE, NoCapacity, SchedulingRefusalKind, WorkspacePvc, capacity_refusal,
+};
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
     is_confidential_opts, pod_is_ready, pod_is_started_with_images, pod_terminally_failed,
@@ -1467,6 +1469,7 @@ pub(crate) async fn wait_direct_pod_ready(
     timeout: Duration,
 ) -> anyhow::Result<Pod> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut refusal_since: Option<(SchedulingRefusalKind, tokio::time::Instant)> = None;
     loop {
         if let Some(pod) = pods_api.get_opt(pod_name).await? {
             if pod.metadata.uid.as_deref() != Some(expected_uid) {
@@ -1484,11 +1487,28 @@ pub(crate) async fn wait_direct_pod_ready(
             {
                 return Ok(pod);
             }
+            let now = tokio::time::Instant::now();
+            match capacity_refusal(&pod) {
+                Some((kind, message)) => {
+                    let since = match refusal_since {
+                        Some((seen, since)) if seen == kind => since,
+                        _ => now,
+                    };
+                    refusal_since = Some((kind, since));
+                    if now.saturating_duration_since(since) >= DIRECT_NO_CAPACITY_GRACE {
+                        return Err(NoCapacity { kind, message }.into());
+                    }
+                }
+                None => refusal_since = None,
+            }
+            if now >= deadline {
+                if let Some((kind, message)) = capacity_refusal(&pod) {
+                    return Err(NoCapacity { kind, message }.into());
+                }
+                anyhow::bail!("timed out waiting for direct start Pod {pod_name} to become ready");
+            }
         } else {
             anyhow::bail!("direct start Pod {pod_name} disappeared during startup");
-        }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for direct start Pod {pod_name} to become ready");
         }
         tokio::time::sleep(POD_POLL_INTERVAL).await;
     }
