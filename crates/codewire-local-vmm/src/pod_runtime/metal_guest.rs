@@ -36,6 +36,8 @@ use crate::{CloudHypervisorRunner, RunnerConfig};
 
 #[path = "metal_guest/confidential.rs"]
 mod confidential;
+#[path = "metal_guest/seal.rs"]
+mod seal;
 #[path = "metal_guest/sleep.rs"]
 mod sleep;
 
@@ -44,6 +46,10 @@ pub use confidential::{
     boot_metal_hosted_confidential_vm, build_confidential_hosted_settings,
     build_confidential_platform_peers, ensure_confidential_workspace_disk,
     extract_kbs_peer_from_init_data, validate_init_data_bytes,
+};
+pub use seal::{
+    SealedFileIdentity, SealedGoldenSnapshotHandle, verify_sealed_golden_snapshot_bundle,
+    verify_sealed_golden_snapshot_handle,
 };
 pub use sleep::{MetalRecordSink, compute_metal_runtime_digest, default_record_sink};
 
@@ -1394,49 +1400,6 @@ impl GoldenSnapshotManifest {
     }
 }
 
-/// Verify a golden snapshot bundle's `manifest.json`, `vmm/config.json`
-/// SHA-256, `vmm/state.json` SHA-256 + byte length, and `vmm/memory-ranges`
-/// byte length once at seal time (#8841).
-pub fn verify_sealed_golden_snapshot_bundle(
-    bundle_dir: &Path,
-) -> Result<GoldenSnapshotManifest, PodRuntimeError> {
-    let manifest_bytes = fs::read(bundle_dir.join(GOLDEN_MANIFEST_FILE))?;
-    let manifest: GoldenSnapshotManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| PodRuntimeError::Setting("decode golden snapshot manifest"))?;
-    if manifest.schema_version != GOLDEN_SNAPSHOT_SCHEMA_VERSION {
-        return Err(PodRuntimeError::Setting(
-            "unsupported golden snapshot schema version",
-        ));
-    }
-    let vmm_dir = bundle_dir.join("vmm");
-    let config_bytes = fs::read(vmm_dir.join("config.json"))?;
-    if format!("{:x}", Sha256::digest(&config_bytes)) != manifest.config_sha256 {
-        return Err(PodRuntimeError::Setting(
-            "golden snapshot config.json SHA-256 mismatch at seal time",
-        ));
-    }
-    let state_bytes = fs::read(vmm_dir.join("state.json"))?;
-    if format!("{:x}", Sha256::digest(&state_bytes)) != manifest.state_sha256 {
-        return Err(PodRuntimeError::Setting(
-            "golden snapshot state.json SHA-256 mismatch at seal time",
-        ));
-    }
-    if let Some(expected_state_bytes) = manifest.state_bytes
-        && u64::try_from(state_bytes.len()).ok() != Some(expected_state_bytes)
-    {
-        return Err(PodRuntimeError::Setting(
-            "golden snapshot state.json size mismatch at seal time",
-        ));
-    }
-    let mem_meta = fs::metadata(vmm_dir.join("memory-ranges"))?;
-    if mem_meta.len() != manifest.memory_bytes {
-        return Err(PodRuntimeError::Setting(
-            "golden snapshot memory-ranges size mismatch at seal time",
-        ));
-    }
-    Ok(manifest)
-}
-
 fn feed_hash_field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
@@ -1692,17 +1655,37 @@ pub fn stage_golden_snapshot_into_engine_root(
     golden_dir: &Path,
     engine_root: &Path,
 ) -> Result<(GoldenSnapshotManifest, &'static str, Vec<PathBuf>), PodRuntimeError> {
-    if metal_hosted_state_disk_exists(engine_root) {
-        return Err(PodRuntimeError::Setting(
-            "refusing to overwrite existing VM state.raw with golden snapshot",
-        ));
-    }
     let manifest_bytes = fs::read(golden_dir.join(GOLDEN_MANIFEST_FILE))?;
     let manifest: GoldenSnapshotManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|_| PodRuntimeError::Setting("decode golden snapshot manifest"))?;
     if manifest.schema_version != GOLDEN_SNAPSHOT_SCHEMA_VERSION {
         return Err(PodRuntimeError::Setting(
             "unsupported golden snapshot schema version",
+        ));
+    }
+    stage_golden_snapshot_with_manifest(golden_dir, engine_root, manifest)
+}
+
+/// Like [`stage_golden_snapshot_into_engine_root`], re-validating an immutable
+/// [`SealedGoldenSnapshotHandle`] in `O(1)` before staging and reusing its
+/// verified manifest without re-reading or re-hashing `state.json` (#8841).
+pub fn stage_golden_snapshot_with_sealed_handle(
+    golden_dir: &Path,
+    engine_root: &Path,
+    handle: &SealedGoldenSnapshotHandle,
+) -> Result<(GoldenSnapshotManifest, &'static str, Vec<PathBuf>), PodRuntimeError> {
+    handle.validate_unchanged(golden_dir)?;
+    stage_golden_snapshot_with_manifest(golden_dir, engine_root, handle.manifest().clone())
+}
+
+fn stage_golden_snapshot_with_manifest(
+    golden_dir: &Path,
+    engine_root: &Path,
+    manifest: GoldenSnapshotManifest,
+) -> Result<(GoldenSnapshotManifest, &'static str, Vec<PathBuf>), PodRuntimeError> {
+    if metal_hosted_state_disk_exists(engine_root) {
+        return Err(PodRuntimeError::Setting(
+            "refusing to overwrite existing VM state.raw with golden snapshot",
         ));
     }
 
@@ -1825,9 +1808,19 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             "golden snapshot storage backend (dm-thin vs file) does not match restore spec",
         ));
     }
-    if manifest.prebooted_claim_uid.is_none() {
-        let _ = build_hosted_settings(cfg, spec)?;
+    if let Some(expected_uid) = manifest.prebooted_claim_uid.as_deref()
+        && spec.inline_binding.is_none()
+        && spec.claim_uid != expected_uid
+    {
+        return Err(PodRuntimeError::Setting(
+            "prebooted standby claim_uid mismatch",
+        ));
     }
+    let restore_settings = if manifest.prebooted_claim_uid.is_none() {
+        Some(build_hosted_settings(cfg, spec)?)
+    } else {
+        None
+    };
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
@@ -1945,8 +1938,18 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         .await?;
     let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
-    let (running, restore_elapsed, network_worker_elapsed) = match runner
-        .start_with_overlapped_network_worker(prepared, &cfg.cw_binary, BOOT_TIMEOUT)
+    let handover = crate::runner::HostedRestoreHandover {
+        settings: restore_settings,
+        tokens: tokens.clone(),
+        pre_handover_settings: true,
+    };
+    let (mut running, restore_elapsed, network_worker_elapsed) = match runner
+        .start_with_overlapped_network_worker_and_hosted_restore(
+            prepared,
+            &cfg.cw_binary,
+            BOOT_TIMEOUT,
+            Some(handover),
+        )
         .await
     {
         Ok(res) => res,
@@ -1957,8 +1960,9 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
     let restore_ms = restore_elapsed.as_millis();
     let network_worker_ms = network_worker_elapsed.as_millis();
-    let (admit_ms, vmm_ms, resume_ms, thaw_ms) = running
-        .restore_report()
+    let report = running.restore_report();
+    let (admit_ms, vmm_ms, resume_ms, thaw_ms) = report
+        .as_ref()
         .map(|report| {
             (
                 report.admit.as_millis(),
@@ -1968,31 +1972,48 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             )
         })
         .unwrap_or((0, 0, 0, 0));
+    let tokens_ack = report.and_then(|r| r.tokens_ack).unwrap_or_default();
 
-    let vm = activate_metal_hosted_standby_with_records(
-        MetalHostedStandbyVm {
-            running,
-            log_forwarder,
-            prebooted_claim_uid: manifest.prebooted_claim_uid.clone(),
-            boot: sleep::MetalVmBootContext {
-                runner: Some(runner),
-                engine_root,
-                settings,
-                image,
-                runtime_root: cfg.runtime_root.clone(),
-            },
-        },
-        cfg,
-        spec,
+    let boot = sleep::MetalVmBootContext {
+        runner: Some(runner),
+        engine_root,
+        settings,
+        image,
+        runtime_root: cfg.runtime_root.clone(),
+    };
+    let sleep = match sleep::MetalSleepControl::attach(
+        &running,
+        tokens,
+        boot,
+        std::sync::Arc::new(hibernate::HibernateControl::normal()),
         record_sink,
-    )
-    .await?;
+    ) {
+        Ok(sleep) => sleep,
+        Err(error) => {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(error);
+        }
+    };
+    let refusals = Mutex::new(egress_signal::RefusalSignal::with_vm_id(
+        running.generation(),
+        spec.vm_id.clone(),
+        Instant::now(),
+    ));
+    let vm = MetalHostedVm {
+        running,
+        guest_log_task: Some(log_forwarder.into_task()),
+        sleep,
+        refusals,
+        tokens_ack,
+    };
 
     eprintln!(
-        "metal-hosted-timing: phase=golden-restore vm_id={} key={} post_systemd={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
+        "metal-hosted-timing: phase=golden-restore vm_id={} key={} post_systemd={} inline_bound={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
         spec.vm_id,
         &manifest.key[..12.min(manifest.key.len())],
         manifest.prebooted_claim_uid.is_some(),
+        vm.tokens_ack.inline_bound,
         runner_init_ms,
         prepare_ms,
         admit_ms,

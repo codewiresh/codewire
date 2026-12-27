@@ -110,22 +110,25 @@ impl PrestartedNetworkStack {
 #[cfg(target_os = "linux")]
 impl CloudHypervisorRunner {
     /// Start `prepared` while overlapping egress-broker + network-worker spawn
-    /// and confinement with Cloud Hypervisor `--restore`, then attach the
-    /// prestarted network worker once guest readiness is verified.
+    /// and confinement with Cloud Hypervisor `--restore`, optionally folding
+    /// `Resume + Settings + Tokens + Thaw` into a single atomic `ResumeAndBind`
+    /// vsock RPC during restore (#8841), then attach the prestarted network
+    /// worker once guest readiness is verified.
     ///
     /// Returns `(running, start_elapsed, network_attach_elapsed)`. On any
     /// error, both the VMM and any prestarted broker/worker are stopped before
     /// returning.
-    pub(crate) async fn start_with_overlapped_network_worker(
+    pub(crate) async fn start_with_overlapped_network_worker_and_hosted_restore(
         &self,
         prepared: PreparedVm,
         executable: &Path,
         timeout: Duration,
+        hosted_restore: Option<HostedRestoreHandover>,
     ) -> Result<(RunningVm, Duration, Duration), RunnerError> {
         let prestart_params = prepared.prestart_network_stack_params(executable, timeout)?;
         let t_start = std::time::Instant::now();
         let (start_res, prestart_res) = tokio::join!(
-            self.start(prepared),
+            self.start_inner(prepared, hosted_restore),
             PrestartedNetworkStack::start(prestart_params),
         );
         let mut running = match start_res {

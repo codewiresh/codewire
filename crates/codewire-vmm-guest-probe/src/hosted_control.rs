@@ -2468,5 +2468,16 @@ mod tests {
             decode_resume_and_bind_reply(&encoded, &key(1), &challenge),
             Err(HostedControlError::InvalidTag)
         );
+
+        // Post-systemd golden snapshot handover (`settings: None`) also round-trips cleanly.
+        let mut post_systemd = req;
+        post_systemd.settings = None;
+        let ps_frame = HostedMessage::ResumeAndBind(Box::new(post_systemd.clone()))
+            .encode(&key(2), &challenge)
+            .unwrap();
+        assert_eq!(
+            HostedMessage::decode(&ps_frame, &key(2), &challenge).unwrap(),
+            HostedMessage::ResumeAndBind(Box::new(post_systemd))
+        );
     }
 }

@@ -812,12 +812,25 @@ async fn post_vm_uffd_fault(
     ))
 }
 
+#[derive(serde::Deserialize, Default)]
+struct DestroyVmQuery {
+    #[serde(default, rename = "async")]
+    async_teardown: bool,
+}
+
 async fn destroy_vm(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(vm_id): Path<String>,
+    Query(query): Query<DestroyVmQuery>,
 ) -> Result<StatusCode, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
+    if query.async_teardown {
+        if state.manager.destroy_vm_async(&vm_id).await? {
+            return Ok(StatusCode::ACCEPTED);
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
     state.manager.destroy_vm(&vm_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -111,7 +111,7 @@ impl RunningVm {
 
     /// What the guest reported, when this boot resumed from a VM checkpoint.
     pub(crate) fn restore_report(&self) -> Option<RestoreReport> {
-        self.restored
+        self.restored.clone()
     }
 
     /// Capture a VM checkpoint into `checkpoints/out-<operation_id>`, with
@@ -775,7 +775,7 @@ pub enum RestoreImageDiskError {
 }
 
 /// What the guest reported when the restored VM resumed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RestoreReport {
     pub reseeded: bool,
     pub vmgenid_driver: bool,
@@ -791,6 +791,9 @@ pub struct RestoreReport {
     pub vmm: Duration,
     pub resume: Duration,
     pub thaw: Duration,
+    /// Inline-binding / daemon token acknowledgement returned when the restore
+    /// completed an atomic `ResumeAndBind` (or its fallback) handover (#8841).
+    pub tokens_ack: Option<codewire_vmm_guest_probe::hosted_control::TokensAck>,
 }
 
 const SETUP_PLACEHOLDER: &str = "setup.raw";
@@ -1121,6 +1124,7 @@ pub(super) async fn thaw_restored(
         vmm: Duration::ZERO,
         resume: frozen.resume_elapsed,
         thaw: started.elapsed(),
+        tokens_ack: None,
     })
 }
 

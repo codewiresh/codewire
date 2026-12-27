@@ -175,10 +175,13 @@ pub(crate) use readiness_failure::guest_readiness_failure;
 mod vz_launch;
 
 #[cfg(target_os = "linux")]
-type HostedRestoreHandover = (
-    codewire_vmm_guest_probe::hosted_control::HostedSettings,
-    codewire_vmm_guest_probe::hosted_control::HostedTokens,
-);
+pub(crate) struct HostedRestoreHandover {
+    pub(crate) settings: Option<codewire_vmm_guest_probe::hosted_control::HostedSettings>,
+    pub(crate) tokens: codewire_vmm_guest_probe::hosted_control::HostedTokens,
+    /// True for pre-handover golden snapshots (guest is in `RestorePhase::Idle`
+    /// and expects `Settings` rather than `RestoreSettings` on legacy fallback).
+    pub(crate) pre_handover_settings: bool,
+}
 #[cfg(not(target_os = "linux"))]
 type HostedRestoreHandover = ();
 
@@ -768,8 +771,15 @@ impl CloudHypervisorRunner {
                 "start_hosted_restored requires a checkpoint restore request",
             ));
         }
-        self.start_inner(prepared, Some((restore_settings, restore_tokens)))
-            .await
+        self.start_inner(
+            prepared,
+            Some(HostedRestoreHandover {
+                settings: Some(restore_settings),
+                tokens: restore_tokens,
+                pre_handover_settings: false,
+            }),
+        )
+        .await
     }
 
     async fn start_inner(
@@ -919,7 +929,7 @@ impl CloudHypervisorRunner {
                     let mut report = {
                         #[cfg(target_os = "linux")]
                         {
-                            if let Some((restore_settings, restore_tokens)) = hosted_restore {
+                            if let Some(handover) = hosted_restore {
                                 let atomic_started = std::time::Instant::now();
                                 let mut host_entropy =
                                     [0_u8; codewire_vmm_guest_probe::CHECKPOINT_HOST_ENTROPY_LEN];
@@ -944,8 +954,8 @@ impl CloudHypervisorRunner {
                                     generation: prepared.request.generation,
                                     host_entropy_hex: codewire_vmm_guest_probe::hosted_control::HostedResumeAndBind::encode_host_entropy(&host_entropy),
                                     host_time_ns,
-                                    settings: Some(restore_settings.clone()),
-                                    tokens: restore_tokens.clone(),
+                                    settings: handover.settings.clone(),
+                                    tokens: handover.tokens.clone(),
                                 };
                                 match hosted::send_resume_and_bind_target(
                                     &hybrid,
@@ -966,6 +976,7 @@ impl CloudHypervisorRunner {
                                         vmm: Duration::ZERO,
                                         resume: atomic_started.elapsed(),
                                         thaw: Duration::ZERO,
+                                        tokens_ack: Some(reply.tokens_ack),
                                     },
                                     Ok(_) => {
                                         return Err(RunnerError::Checkpoint(
@@ -988,26 +999,46 @@ impl CloudHypervisorRunner {
                                             abi,
                                         )
                                         .await?;
-                                        hosted::send_restore_settings_target(
-                                            &hybrid,
-                                            &prepared.token,
-                                            prepared.request.vm_id,
-                                            prepared.request.generation,
-                                            restore_settings,
-                                        )
-                                        .await
-                                        .map_err(|_| {
-                                            RunnerError::Checkpoint(
-                                                "could not deliver restored Pod settings before thaw",
-                                            )
-                                        })?;
-                                        hosted::send_hosted_target(
+                                        if let Some(restore_settings) = handover.settings {
+                                            if handover.pre_handover_settings {
+                                                hosted::send_hosted_target(
+                                                    &hybrid,
+                                                    &prepared.token,
+                                                    prepared.request.vm_id,
+                                                    prepared.request.generation,
+                                                    &codewire_vmm_guest_probe::hosted_control::HostedMessage::Settings(
+                                                        restore_settings,
+                                                    ),
+                                                )
+                                                .await
+                                                .map_err(|_| {
+                                                    RunnerError::Checkpoint(
+                                                        "could not deliver restored Pod settings before thaw",
+                                                    )
+                                                })?;
+                                            } else {
+                                                hosted::send_restore_settings_target(
+                                                    &hybrid,
+                                                    &prepared.token,
+                                                    prepared.request.vm_id,
+                                                    prepared.request.generation,
+                                                    restore_settings,
+                                                )
+                                                .await
+                                                .map_err(|_| {
+                                                    RunnerError::Checkpoint(
+                                                        "could not deliver restored Pod settings before thaw",
+                                                    )
+                                                })?;
+                                            }
+                                        }
+                                        let ack = hosted::send_hosted_target_with_ack(
                                             &hybrid,
                                             &prepared.token,
                                             prepared.request.vm_id,
                                             prepared.request.generation,
                                             &codewire_vmm_guest_probe::hosted_control::HostedMessage::Tokens(
-                                                restore_tokens,
+                                                handover.tokens,
                                             ),
                                         )
                                         .await
@@ -1016,7 +1047,7 @@ impl CloudHypervisorRunner {
                                                 "could not deliver restored Pod tokens before thaw",
                                             )
                                         })?;
-                                        checkpoint::thaw_restored(
+                                        let mut fallback_report = checkpoint::thaw_restored(
                                             frozen,
                                             &prepared.paths.vsock_socket,
                                             &prepared.token,
@@ -1024,7 +1055,9 @@ impl CloudHypervisorRunner {
                                             prepared.request.generation,
                                             abi,
                                         )
-                                        .await?
+                                        .await?;
+                                        fallback_report.tokens_ack = Some(ack);
+                                        fallback_report
                                     }
                                     Err(_) => {
                                         return Err(RunnerError::Checkpoint(

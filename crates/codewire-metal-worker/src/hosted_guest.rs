@@ -26,7 +26,7 @@ use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedConfidentialSpec,
     MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec,
-    MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime,
+    MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime, SealedGoldenSnapshotHandle,
     activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_vm_with_records, boot_metal_warm_oci_pull_vm,
@@ -35,7 +35,7 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
     prune_stale_golden_snapshots, pull_metal_oci_image, resolve_metal_oci_mirror_addr,
     seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
-    stage_golden_snapshot_into_engine_root, verify_sealed_golden_snapshot_bundle,
+    stage_golden_snapshot_with_sealed_handle, verify_sealed_golden_snapshot_handle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -49,7 +49,8 @@ use crate::hosted_guest_golden::{
     BoundedLruKeys, CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV,
     CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV, DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
     DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES,
-    MAX_OCI_IMAGE_CACHE_MAX_ENTRIES, parse_auto_golden_snapshot_enabled, parse_bounded_cache_max,
+    MAX_OCI_IMAGE_CACHE_MAX_ENTRIES, SealedGoldenHandleCache, parse_auto_golden_snapshot_enabled,
+    parse_bounded_cache_max,
 };
 use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
@@ -1057,7 +1058,7 @@ fn seal_oci_cache_dir_for_publish(
 fn seal_golden_snapshot_dir_for_publish(
     tmp_out: &Path,
     target_owner: Option<(u32, u32)>,
-) -> Result<(), WorkerError> {
+) -> Result<SealedGoldenSnapshotHandle, WorkerError> {
     let (_dir_fd, seen) = crate::fs_guard::seal_dir_tree_fd(
         tmp_out,
         target_owner,
@@ -1089,13 +1090,12 @@ fn seal_golden_snapshot_dir_for_publish(
     }
     // Verify `config.json` and `state.json` SHA-256 + `memory-ranges` length
     // once at seal time after ownership/mode sealing so every subsequent
-    // golden fork can skip re-hashing `state.json` (#8841).
-    verify_sealed_golden_snapshot_bundle(tmp_out).map_err(|err| {
+    // golden fork validates the immutable seal handle in O(1) (#8841).
+    verify_sealed_golden_snapshot_handle(tmp_out).map_err(|err| {
         WorkerError::Vmm(format!(
             "golden snapshot integrity verification failed at seal time: {err}"
         ))
-    })?;
-    Ok(())
+    })
 }
 
 fn stage_cached_oci_image_into_engine_root(
@@ -1129,6 +1129,7 @@ struct GoldenSnapshotState {
     queue: Mutex<VecDeque<GoldenCaptureJob>>,
     in_flight: Mutex<HashSet<String>>,
     lru: Mutex<BoundedLruKeys>,
+    sealed_handles: SealedGoldenHandleCache,
     capture_notify: Notify,
 }
 
@@ -1147,6 +1148,7 @@ impl GoldenSnapshotState {
             queue: Mutex::new(VecDeque::new()),
             in_flight: Mutex::new(HashSet::new()),
             lru: Mutex::new(BoundedLruKeys::new(max_dynamic_entries)),
+            sealed_handles: SealedGoldenHandleCache::default(),
             capture_notify: Notify::new(),
         }
     }
@@ -1175,6 +1177,9 @@ impl GoldenSnapshotState {
         let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
         let evicted = lru.evict_excess(&in_flight);
         let keep = lru.keep_set(&in_flight);
+        for key in &evicted {
+            self.sealed_handles.remove(key);
+        }
         (evicted, keep)
     }
 
@@ -2078,14 +2083,19 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Captured { key: captured_key } if captured_key == key => {
-                if let Err(err) = seal_golden_snapshot_dir_for_publish(&tmp_out, Some((0, 0))) {
-                    if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
-                        let _ = pool.remove_lv(lv);
-                    }
-                    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
-                    let _ = fs::remove_dir_all(&tmp_out);
-                    return Err(err);
-                }
+                let sealed_handle =
+                    match seal_golden_snapshot_dir_for_publish(&tmp_out, Some((0, 0))) {
+                        Ok(handle) => handle,
+                        Err(err) => {
+                            if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                                let _ = pool.remove_lv(lv);
+                            }
+                            let _ =
+                                fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o700));
+                            let _ = fs::remove_dir_all(&tmp_out);
+                            return Err(err);
+                        }
+                    };
                 if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name)
                     && let Err(err) = pool.publish_golden_volume(lv, key)
                 {
@@ -2107,6 +2117,7 @@ impl HostedGuestVmmBackend {
                             final_dir.display()
                         ))
                     })?;
+                    golden.sealed_handles.insert(key.to_owned(), sealed_handle);
                 }
                 tracing::info!(
                     ?shape,
@@ -2902,17 +2913,28 @@ impl HostedGuestVmmBackend {
         };
 
         let t_stage = Instant::now();
-        let (manifest, mem_mode, created_paths) =
-            match stage_golden_snapshot_into_engine_root(&golden_dir, &engine_root) {
-                Ok(staged) => staged,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return Some(Err(WorkerError::Vmm(format!(
-                        "stage golden snapshot {}: {err}",
-                        golden_dir.display()
-                    ))));
-                }
-            };
+        let sealed_handle = match golden.sealed_handles.get_or_verify(&key, &golden_dir) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&engine_root);
+                return Some(Err(err));
+            }
+        };
+        let (manifest, mem_mode, created_paths) = match stage_golden_snapshot_with_sealed_handle(
+            &golden_dir,
+            &engine_root,
+            &sealed_handle,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                golden.sealed_handles.remove(&key);
+                let _ = fs::remove_dir_all(&engine_root);
+                return Some(Err(WorkerError::Vmm(format!(
+                    "stage golden snapshot {}: {err}",
+                    golden_dir.display()
+                ))));
+            }
+        };
         for path in &created_paths {
             if let Err(err) =
                 crate::fs_guard::chown_no_follow_if_root(path, spec.uid_slot.uid, spec.uid_slot.gid)
@@ -4743,24 +4765,28 @@ impl VmmBackend for HostedGuestVmmBackend {
             active.live.finish_reader().await;
         }
         self.runtime_logs.remove(vm_id);
-        if let Some((engine_root, _owner_uid)) = tracked_root {
-            // Offload recursive directory cleanup off Tokio worker threads (#8841).
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = fs::remove_dir_all(&engine_root);
-            })
-            .await;
-        }
-        if let Some(pool) = self.dm_thin.clone() {
-            let vm_id_owned = vm_id.to_owned();
-            let remove_res =
-                tokio::task::spawn_blocking(move || pool.remove_vm_volume(&vm_id_owned)).await;
-            if let Ok(Err(err)) = remove_res {
-                tracing::warn!(
-                    vm_id = %vm_id,
-                    error = %err,
-                    "failed to remove dm-thin LV during destroy"
-                );
-            }
+        let dm_thin = self.dm_thin.clone();
+        let vm_id_owned = vm_id.to_owned();
+        if tracked_root.is_some() || dm_thin.is_some() {
+            // Offload recursive directory and dm-thin LV cleanup strictly off
+            // the caller path once the supervisor has already exited (#8841).
+            crate::vmm_teardown::spawn_background_teardown(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some((engine_root, _owner_uid)) = tracked_root {
+                        let _ = fs::remove_dir_all(&engine_root);
+                    }
+                    if let Some(pool) = dm_thin
+                        && let Err(err) = pool.remove_vm_volume(&vm_id_owned)
+                    {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            error = %err,
+                            "failed to remove dm-thin LV during destroy"
+                        );
+                    }
+                })
+                .await;
+            });
         }
         Ok(())
     }
@@ -5082,8 +5108,15 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
         let evicted_count = u32::try_from(victims.len()).unwrap_or(u32::MAX);
         for standby in victims {
-            stop_supervisor_child(standby.child).await;
-            let _ = fs::remove_dir_all(&standby.engine_root);
+            let engine_root = standby.engine_root;
+            let child = standby.child;
+            crate::vmm_teardown::spawn_background_teardown(async move {
+                stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_dir_all(&engine_root);
+                })
+                .await;
+            });
         }
         if evicted_count > 0 {
             if let Some(metrics) = self

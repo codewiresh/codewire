@@ -450,6 +450,9 @@ pub struct MetalVmManager {
     pub(crate) sandbox_api_proxy: Option<Arc<crate::api_proxy::MetalApiProxyConfig>>,
     /// True when this node is cordoned for maintenance/drain (#8109 M2).
     pub(crate) cordoned: std::sync::atomic::AtomicBool,
+    /// Bounded lock-free background teardown queue keeping netns/dir/LV and
+    /// async VM teardown off the create/claim critical path (#8841).
+    pub(crate) teardown_queue: Arc<crate::vmm_teardown::AsyncTeardownQueue>,
 }
 
 impl MetalVmManager {
@@ -557,6 +560,9 @@ impl MetalVmManager {
             capture_clearer: None,
             sandbox_api_proxy: None,
             cordoned: std::sync::atomic::AtomicBool::new(false),
+            teardown_queue: Arc::new(crate::vmm_teardown::AsyncTeardownQueue::new(
+                crate::vmm_teardown::DEFAULT_ASYNC_TEARDOWN_CAPACITY,
+            )),
         })
     }
 
@@ -2577,29 +2583,35 @@ impl MetalVmManager {
         Ok(())
     }
 
-    pub async fn destroy_vm(&self, vm_id: &str) -> Result<(), WorkerError> {
-        let managed = {
-            let mut shard = self
-                .shard_for(vm_id)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match shard.get(vm_id) {
-                Some(ShardSlot::Provisioning | ShardSlot::Launching(_)) => {
-                    return Err(WorkerError::InvalidStateTransition {
-                        from: "creating",
-                        action: "destroy",
-                    });
-                }
-                Some(ShardSlot::Ready(_)) => match shard.remove(vm_id) {
-                    Some(ShardSlot::Ready(vm)) => Some(*vm),
-                    _ => None,
-                },
-                None => None,
+    pub fn teardown_queue_stats(&self) -> (u64, u64) {
+        self.teardown_queue.stats()
+    }
+
+    pub async fn drain_teardown_queue(&self) {
+        self.teardown_queue.drain().await;
+    }
+
+    fn take_vm_for_destroy(&self, vm_id: &str) -> Result<Option<ManagedVm>, WorkerError> {
+        let mut shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match shard.get(vm_id) {
+            Some(ShardSlot::Provisioning | ShardSlot::Launching(_)) => {
+                Err(WorkerError::InvalidStateTransition {
+                    from: "creating",
+                    action: "destroy",
+                })
             }
-        };
-        let Some(mut managed) = managed else {
-            return Ok(());
-        };
+            Some(ShardSlot::Ready(_)) => match shard.remove(vm_id) {
+                Some(ShardSlot::Ready(vm)) => Ok(Some(*vm)),
+                _ => Ok(None),
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn disarm_vm_in_memory(&self, vm_id: &str, managed: &mut ManagedVm) {
         if let Some(proxy) = managed.api_proxy.take() {
             proxy.shutdown();
         }
@@ -2611,33 +2623,53 @@ impl MetalVmManager {
         {
             task.abort();
         }
-        if let Some(handle) = managed.vmm {
-            // Best-effort VMM termination during destroy.
-            let _ = self.vmm.destroy(vm_id, &handle).await;
-        }
         self.volumes.detach_all_for_vm(vm_id);
-        // Best-effort TAP eBPF, netns, credential, and directory teardown;
-        // verify cgroup teardown before releasing the per-VM UID/GID slot so a
-        // surviving VMM process can never collide with a future tenant's UID.
         self.tap_ebpf.detach_vm(vm_id);
         self.latest_telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+    }
+
+    fn release_destroyed_vm_accounting(
+        &self,
+        uid_slot: UidSlot,
+        phase: VmPhase,
+        resources: crate::types::VmResources,
+        cgroup_destroyed: bool,
+    ) {
+        if cgroup_destroyed {
+            self.uid_pool.release(uid_slot);
+        } else {
+            self.uid_pool.quarantine(uid_slot);
+        }
+        if phase == VmPhase::Stopped {
+            self.active_vms.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.release_capacity(resources.vcpus, resources.memory_mib);
+        }
+    }
+
+    pub async fn destroy_vm(&self, vm_id: &str) -> Result<(), WorkerError> {
+        let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
+            return Ok(());
+        };
+        let is_confidential = managed.confidential.is_some();
+        self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
-        // Offload blocking cgroup, netns, directory, and dm-thin teardown onto
-        // Tokio's blocking pool so concurrent create/burst handlers on async
-        // worker threads are never stalled (#8841).
+        if let Some(handle) = managed.vmm.take() {
+            // Best-effort VMM termination during destroy.
+            let _ = self.vmm.destroy(vm_id, &handle).await;
+        }
         let cgroups = Arc::clone(&self.cgroups);
         let netns = Arc::clone(&self.netns);
         let dm_thin = self.dm_thin.clone();
         let vm_id_owned = vm_id.to_owned();
         let uid = managed.uid_slot.uid;
-        let cgroup = managed.cgroup;
+        let cgroup = managed.cgroup.clone();
         let vm_netns = managed.netns;
-        let vm_state_dir = managed.vm_state_dir;
         let cgroup_destroyed = tokio::task::spawn_blocking(move || {
-            let cgroup_ok = match cgroups.destroy(&cgroup) {
+            let ok = match cgroups.destroy(&cgroup) {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::error!(
@@ -2650,9 +2682,7 @@ impl MetalVmManager {
                     false
                 }
             };
-            // Best-effort netns and state-directory cleanup after cgroup teardown.
             let _ = netns.destroy(&vm_netns);
-            let _ = fs::remove_dir_all(&vm_state_dir);
             if let Some(pool) = dm_thin
                 && let Err(err) = pool.remove_vm_volume(&vm_id_owned)
             {
@@ -2662,24 +2692,135 @@ impl MetalVmManager {
                     "failed to remove dm-thin LV during destroy_vm"
                 );
             }
-            cgroup_ok
+            ok
         })
         .await
         .unwrap_or(false);
-        if cgroup_destroyed {
-            self.uid_pool.release(managed.uid_slot);
+        self.release_destroyed_vm_accounting(
+            managed.uid_slot,
+            managed.record.phase,
+            managed.record.resources,
+            cgroup_destroyed,
+        );
+
+        let vm_state_dir = managed.vm_state_dir;
+        if is_confidential {
+            // Confidential SEV-SNP VMs synchronously wipe all staged init_data
+            // and per-VM directories before returning (#8399).
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&vm_state_dir);
+            })
+            .await;
         } else {
-            self.uid_pool.quarantine(managed.uid_slot);
-        }
-        if managed.record.phase == VmPhase::Stopped {
-            self.active_vms.fetch_sub(1, Ordering::AcqRel);
-        } else {
-            self.release_capacity(
-                managed.record.resources.vcpus,
-                managed.record.resources.memory_mib,
-            );
+            // Offload recursive state-directory removal onto the bounded async
+            // teardown queue so create/claim paths never stall (#8841).
+            self.teardown_queue.enqueue_dir_remove(vm_state_dir);
         }
         Ok(())
+    }
+
+    /// Asynchronously destroy a standard VM off the caller's critical path
+    /// (#8841): removes the VM from its shard and wipes credentials
+    /// synchronously, then offloads VMM termination (`close(vm_fd)`), cgroup
+    /// teardown, UID slot release/quarantine, capacity release, netns destroy,
+    /// state directory removal, and dm-thin LV removal onto `teardown_queue`.
+    /// Confidential SEV-SNP VMs always run synchronously for zero residue.
+    pub async fn destroy_vm_async(self: &Arc<Self>, vm_id: &str) -> Result<bool, WorkerError> {
+        let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
+            return Ok(false);
+        };
+        let is_confidential = managed.confidential.is_some();
+        self.disarm_vm_in_memory(vm_id, &mut managed);
+        managed.credentials.wipe();
+        let uid_slot = managed.uid_slot;
+        let phase = managed.record.phase;
+        let resources = managed.record.resources;
+        let vmm_handle = managed.vmm.take();
+        let cgroup = managed.cgroup;
+        let vm_netns = managed.netns;
+        let vm_state_dir = managed.vm_state_dir;
+        if is_confidential {
+            if let Some(handle) = vmm_handle {
+                let _ = self.vmm.destroy(vm_id, &handle).await;
+            }
+            let cgroups = Arc::clone(&self.cgroups);
+            let netns = Arc::clone(&self.netns);
+            let dm_thin = self.dm_thin.clone();
+            let vm_id_owned = vm_id.to_owned();
+            let uid = uid_slot.uid;
+            let cgroup_destroyed = tokio::task::spawn_blocking(move || {
+                let ok = match cgroups.destroy(&cgroup) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            vm_id = %vm_id_owned,
+                            uid,
+                            cgroup = %cgroup.path.display(),
+                            error = %err,
+                            "cgroup teardown failed during confidential destroy_vm; quarantining UID slot"
+                        );
+                        false
+                    }
+                };
+                let _ = netns.destroy(&vm_netns);
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                if let Some(pool) = dm_thin {
+                    let _ = pool.remove_vm_volume(&vm_id_owned);
+                }
+                ok
+            })
+            .await
+            .unwrap_or(false);
+            self.release_destroyed_vm_accounting(uid_slot, phase, resources, cgroup_destroyed);
+            return Ok(true);
+        }
+
+        let manager = Arc::clone(self);
+        let vm_id_owned = vm_id.to_owned();
+        self.teardown_queue.enqueue(async move {
+            if let Some(handle) = vmm_handle {
+                let _ = manager.vmm.destroy(&vm_id_owned, &handle).await;
+            }
+            let cgroups = Arc::clone(&manager.cgroups);
+            let netns = Arc::clone(&manager.netns);
+            let dm_thin = manager.dm_thin.clone();
+            let vm_id_bg = vm_id_owned.clone();
+            let uid = uid_slot.uid;
+            let cgroup_destroyed = tokio::task::spawn_blocking(move || {
+                let ok = match cgroups.destroy(&cgroup) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            vm_id = %vm_id_bg,
+                            uid,
+                            cgroup = %cgroup.path.display(),
+                            error = %err,
+                            "cgroup teardown failed during async destroy_vm; quarantining UID slot"
+                        );
+                        false
+                    }
+                };
+                let _ = netns.destroy(&vm_netns);
+                let _ = fs::remove_dir_all(&vm_state_dir);
+                if let Some(pool) = dm_thin
+                    && let Err(err) = pool.remove_vm_volume(&vm_id_bg)
+                {
+                    tracing::warn!(
+                        vm_id = %vm_id_bg,
+                        error = %err,
+                        "failed to remove dm-thin LV during async destroy_vm"
+                    );
+                }
+                ok
+            })
+            .await
+            .unwrap_or(false);
+            // Release/quarantine UID slot and compute capacity ONLY after
+            // cgroup teardown finishes so no surviving process can collide
+            // with a future tenant's UID and accounting stays exact.
+            manager.release_destroyed_vm_accounting(uid_slot, phase, resources, cgroup_destroyed);
+        });
+        Ok(true)
     }
 
     pub fn attest_vm(&self, req: &AttestRequest) -> Result<AttestResponse, WorkerError> {

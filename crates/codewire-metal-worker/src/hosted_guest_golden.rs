@@ -1,7 +1,15 @@
 //! Bounded LRU NVMe cache management for content-addressed golden snapshots
 //! and cached custom OCI image disks in [`crate::hosted_guest`].
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use codewire_local_vmm::pod_runtime::metal_guest::{
+    SealedGoldenSnapshotHandle, verify_sealed_golden_snapshot_handle,
+};
+
+use crate::error::WorkerError;
 
 /// Maximum number of non-pinned content-addressed golden snapshots retained on
 /// NVMe (default `16`, clamped `1..=64`).
@@ -108,6 +116,74 @@ impl BoundedLruKeys {
     }
 }
 
+/// Process-local cache of verified [`SealedGoldenSnapshotHandle`] entries
+/// keyed by golden snapshot key (#8841).
+///
+/// Newly sealed golden snapshots are inserted immediately after seal-time
+/// verification. Pre-existing golden snapshot directories loaded after a
+/// worker restart are verified once on first use and cached. Every warm create
+/// hot path validates the cached handle in `O(1)` via `lstat`, failing closed
+/// and evicting the cache entry if any file was replaced, truncated, or made
+/// writable.
+#[derive(Debug, Default)]
+pub(crate) struct SealedGoldenHandleCache {
+    entries: Mutex<HashMap<String, Arc<SealedGoldenSnapshotHandle>>>,
+}
+
+impl SealedGoldenHandleCache {
+    pub(crate) fn insert(&self, key: String, handle: SealedGoldenSnapshotHandle) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, Arc::new(handle));
+    }
+
+    pub(crate) fn remove(&self, key: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Return a validated immutable seal handle for `(key, golden_dir)`.
+    /// Hits validate in `O(1)` via `lstat`; misses verify SHA-256 + sizes once
+    /// at load time and cache the handle. Any tamper or mismatch fails closed.
+    pub(crate) fn get_or_verify(
+        &self,
+        key: &str,
+        golden_dir: &Path,
+    ) -> Result<Arc<SealedGoldenSnapshotHandle>, WorkerError> {
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(handle) = cached {
+            if let Err(err) = handle.validate_unchanged(golden_dir) {
+                self.remove(key);
+                return Err(WorkerError::Vmm(format!(
+                    "sealed golden snapshot {} failed hot-path integrity check: {err}",
+                    golden_dir.display()
+                )));
+            }
+            return Ok(handle);
+        }
+        let handle = verify_sealed_golden_snapshot_handle(golden_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "golden snapshot {} failed load-time seal verification: {err}",
+                golden_dir.display()
+            ))
+        })?;
+        let handle = Arc::new(handle);
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), Arc::clone(&handle));
+        Ok(handle)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +225,91 @@ mod tests {
         lru.touch("oci-d");
         let evicted2 = lru.evict_excess(&HashSet::new());
         assert_eq!(evicted2, vec!["oci-b".to_owned()]);
+    }
+
+    #[test]
+    fn sealed_golden_handle_cache_verifies_on_first_load_and_fails_closed_on_tamper() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use codewire_local_vmm::pod_runtime::metal_guest::{
+            GOLDEN_MANIFEST_FILE, GOLDEN_SNAPSHOT_SCHEMA_VERSION, GoldenSnapshotManifest,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("golden-key-1");
+        std::fs::create_dir_all(bundle.join("vmm")).unwrap();
+        std::fs::create_dir_all(bundle.join("disks")).unwrap();
+        let config_bytes = b"{\"cpus\":1}";
+        let state_bytes = b"{\"vcpus\":1,\"ok\":true}";
+        let memory_bytes = vec![0x3c_u8; 4096];
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: "b".repeat(64),
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: uuid::Uuid::new_v4(),
+            source_generation: 1,
+            config_sha256: format!("{:x}", Sha256::digest(config_bytes)),
+            state_sha256: format!("{:x}", Sha256::digest(state_bytes)),
+            memory_bytes: u64::try_from(memory_bytes.len()).unwrap(),
+            setup_disk_bytes: None,
+            vmm_sha256: "f".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            image_disk: None,
+            prebooted_claim_uid: None,
+            dm_thin_backed: false,
+            state_bytes: Some(u64::try_from(state_bytes.len()).unwrap()),
+        };
+        std::fs::write(
+            bundle.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(bundle.join("vmm/config.json"), config_bytes).unwrap();
+        std::fs::write(bundle.join("vmm/state.json"), state_bytes).unwrap();
+        std::fs::write(bundle.join("vmm/memory-ranges"), &memory_bytes).unwrap();
+        std::fs::set_permissions(
+            bundle.join(GOLDEN_MANIFEST_FILE),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bundle.join("vmm/config.json"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bundle.join("vmm/state.json"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bundle.join("vmm/memory-ranges"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        let cache = SealedGoldenHandleCache::default();
+        // Cold load (e.g. after worker restart) verifies full digests once and caches handle.
+        let h1 = cache.get_or_verify("key-1", &bundle).unwrap();
+        assert_eq!(h1.manifest().key, manifest.key);
+        // Subsequent warm call reuses cached immutable handle via O(1) lstat check.
+        let h2 = cache.get_or_verify("key-1", &bundle).unwrap();
+        assert!(Arc::ptr_eq(&h1, &h2));
+
+        // Tampering with state.json (same length, new inode) fails closed and evicts cache entry.
+        let fake = dir.path().join("fake-state.json");
+        std::fs::write(&fake, vec![b'Z'; state_bytes.len()]).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::rename(&fake, bundle.join("vmm/state.json")).unwrap();
+        assert!(cache.get_or_verify("key-1", &bundle).is_err());
+        // Next call must still fail closed (full digest mismatch after cache eviction).
+        assert!(cache.get_or_verify("key-1", &bundle).is_err());
     }
 }

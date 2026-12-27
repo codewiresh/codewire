@@ -12,11 +12,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Child;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::ch_api;
 use crate::error::WorkerError;
@@ -202,34 +202,50 @@ type TeardownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub const DEFAULT_ASYNC_TEARDOWN_CAPACITY: usize = 256;
 
 /// Bounded lock-free background reap queue for VM teardown work (`close(vm_fd)`,
-/// supervisor stop, directory removal) so teardown never stalls create/burst
-/// paths or warm-pool refill (#8841).
+/// supervisor stop, cgroup/netns/directory/LV removal) so teardown never stalls
+/// create/burst paths or warm-pool refill (#8841).
 pub struct AsyncTeardownQueue {
-    tx: mpsc::Sender<TeardownFuture>,
+    capacity: usize,
+    tx: Mutex<Option<mpsc::Sender<TeardownFuture>>>,
     enqueued: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
 }
 
 impl AsyncTeardownQueue {
     pub fn new(capacity: usize) -> Self {
-        let (tx, mut rx) = mpsc::channel::<TeardownFuture>(capacity.max(1));
-        let enqueued = Arc::new(AtomicU64::new(0));
-        let completed = Arc::new(AtomicU64::new(0));
-        let completed_worker = Arc::clone(&completed);
+        Self {
+            capacity: capacity.max(1),
+            tx: Mutex::new(None),
+            enqueued: Arc::new(AtomicU64::new(0)),
+            completed: Arc::new(AtomicU64::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn ensure_sender(&self) -> mpsc::Sender<TeardownFuture> {
+        let mut guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.as_ref()
+            && !tx.is_closed()
+        {
+            return tx.clone();
+        }
+        let (tx, mut rx) = mpsc::channel::<TeardownFuture>(self.capacity);
+        let completed_worker = Arc::clone(&self.completed);
+        let notify_worker = Arc::clone(&self.drain_notify);
         tokio::spawn(async move {
             while let Some(job) = rx.recv().await {
                 let done = Arc::clone(&completed_worker);
+                let notify = Arc::clone(&notify_worker);
                 tokio::spawn(async move {
                     job.await;
-                    done.fetch_add(1, Ordering::Release);
+                    done.fetch_add(1, Ordering::AcqRel);
+                    notify.notify_waiters();
                 });
             }
         });
-        Self {
-            tx,
-            enqueued,
-            completed,
-        }
+        *guard = Some(tx.clone());
+        tx
     }
 
     /// Enqueue an async teardown job without blocking the caller or holding any
@@ -239,14 +255,17 @@ impl AsyncTeardownQueue {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.enqueued.fetch_add(1, Ordering::Relaxed);
+        self.enqueued.fetch_add(1, Ordering::AcqRel);
         let boxed: TeardownFuture = Box::pin(job);
-        if let Err(err) = self.tx.try_send(boxed) {
+        let tx = self.ensure_sender();
+        if let Err(err) = tx.try_send(boxed) {
             let job = err.into_inner();
             let completed = Arc::clone(&self.completed);
+            let notify = Arc::clone(&self.drain_notify);
             tokio::spawn(async move {
                 job.await;
-                completed.fetch_add(1, Ordering::Release);
+                completed.fetch_add(1, Ordering::AcqRel);
+                notify.notify_waiters();
             });
         }
     }
@@ -268,6 +287,28 @@ impl AsyncTeardownQueue {
             self.enqueued.load(Ordering::Acquire),
             self.completed.load(Ordering::Acquire),
         )
+    }
+
+    pub fn in_flight(&self) -> u64 {
+        let (enq, done) = self.stats();
+        enq.saturating_sub(done)
+    }
+
+    /// Wait until all currently enqueued background teardown jobs have
+    /// completed (used for graceful shutdown and deterministic leak tests).
+    pub async fn drain(&self) {
+        let target = self.enqueued.load(Ordering::Acquire);
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            // Register this waiter BEFORE checking `completed` so a
+            // concurrent `notify_waiters()` can never be lost.
+            notified.as_mut().enable();
+            if self.completed.load(Ordering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -561,6 +602,24 @@ mod tests {
         assert!(!victim.exists(), "queued directory must be removed");
         assert_eq!(done_flag.load(Ordering::Acquire), 1);
         assert_eq!(queue.stats(), (2, 2));
+        assert_eq!(queue.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn async_teardown_queue_drains_all_jobs_even_when_channel_saturated() {
+        let queue = AsyncTeardownQueue::new(1);
+        let counter = Arc::new(AtomicU64::new(0));
+        for _ in 0..16 {
+            let c = Arc::clone(&counter);
+            queue.enqueue(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                c.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        queue.drain().await;
+        assert_eq!(counter.load(Ordering::Acquire), 16);
+        assert_eq!(queue.stats(), (16, 16));
+        assert_eq!(queue.in_flight(), 0);
     }
 
     #[cfg(feature = "hosted-guest")]
