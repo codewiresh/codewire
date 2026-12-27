@@ -2602,7 +2602,9 @@ pub(crate) async fn create_environment_with_withheld_core(
                     let is_local_cell = resolved_region.cell_id == state.local_cell_id.as_str();
                     let inline_runtime_profile = if is_local_cell
                         && validated_import_spec.is_none()
-                        && body.source_snapshot_id.is_none()
+                        && (body.source_snapshot_id.is_none()
+                            || runtime.profile
+                                == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
                     {
                         runtime.profile.clone()
                     } else {
@@ -2664,17 +2666,31 @@ pub(crate) async fn create_environment_with_withheld_core(
                     tracing::Span::current().record("environment_id", env.id.as_str());
 
                     if is_local_cell {
-                        let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
-                            prefetch,
-                            preset_template_config,
-                        );
+                        let is_snapshot_restore = body.source_snapshot_id.is_some();
+                        let prefetch = if is_snapshot_restore {
+                            Some(Box::new(
+                                inline_warm::InlineWarmPrefetch::MetalSnapshotRestore {
+                                    preset_template_config,
+                                },
+                            ))
+                        } else {
+                            inline_warm::InlineWarmPrefetch::with_preset_template_config(
+                                prefetch,
+                                preset_template_config,
+                            )
+                        };
+                        let pending_audit = if is_snapshot_restore {
+                            None
+                        } else {
+                            body.inline_created_audit.take()
+                        };
                         let inline = inline_warm::try_inline_warm_create(
                             state,
                             &env,
                             &inline_runtime_profile,
                             prefetch,
                             Some(org_mutation_lease.as_ref()),
-                            body.inline_created_audit.take(),
+                            pending_audit,
                         )
                         .await;
                         if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {

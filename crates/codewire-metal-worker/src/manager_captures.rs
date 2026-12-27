@@ -49,10 +49,25 @@ pub(crate) fn copy_regular_reflink_or_copy(src: &Path, dst: &Path, mode: u32) ->
     crate::disk_io::copy_regular_reflink_or_sparse(src, dst, mode, true).map(|(len, _)| len)
 }
 
+/// Like [`copy_regular_reflink_or_copy`], but skips per-file `sync_all()` for
+/// ephemeral per-VM restore staging and already-sealed checkpoint reflinks.
+pub(crate) fn copy_regular_reflink_or_copy_unsynced(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+) -> io::Result<u64> {
+    crate::disk_io::copy_regular_reflink_or_sparse(src, dst, mode, false).map(|(len, _)| len)
+}
+
 /// Recursively copy a regular directory tree (refusing symlinks and special
-/// files) using `copy_regular_reflink_or_copy`, setting `file_mode` on each
+/// files) using `copy_regular_reflink_or_sparse`, setting `file_mode` on each
 /// copied regular file and `0o700` on each created directory.
-fn copy_dir_tree_no_symlinks_with_mode(src: &Path, dst: &Path, file_mode: u32) -> io::Result<()> {
+fn copy_dir_tree_no_symlinks_with_mode_and_sync(
+    src: &Path,
+    dst: &Path,
+    file_mode: u32,
+    sync: bool,
+) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if !meta.file_type().is_dir() {
         return Err(io::Error::new(
@@ -68,9 +83,13 @@ fn copy_dir_tree_no_symlinks_with_mode(src: &Path, dst: &Path, file_mode: u32) -
         let entry_meta = fs::symlink_metadata(&path)?;
         let target = dst.join(entry.file_name());
         if entry_meta.file_type().is_dir() {
-            copy_dir_tree_no_symlinks_with_mode(&path, &target, file_mode)?;
+            copy_dir_tree_no_symlinks_with_mode_and_sync(&path, &target, file_mode, sync)?;
         } else if entry_meta.file_type().is_file() {
-            copy_regular_reflink_or_copy(&path, &target, file_mode)?;
+            if sync {
+                copy_regular_reflink_or_copy(&path, &target, file_mode)?;
+            } else {
+                copy_regular_reflink_or_copy_unsynced(&path, &target, file_mode)?;
+            }
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -84,7 +103,21 @@ fn copy_dir_tree_no_symlinks_with_mode(src: &Path, dst: &Path, file_mode: u32) -
 /// Recursively copy a regular directory tree (refusing symlinks and special
 /// files) using `copy_regular_reflink_or_copy`.
 fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_dir_tree_no_symlinks_with_mode(src, dst, 0o600)
+    copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, 0o600, true)
+}
+
+/// Recursively copy a regular directory tree without per-file `fsync()` for
+/// ephemeral staging and already-synced CoW reflinks.
+fn copy_dir_tree_no_symlinks_unsynced(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, 0o600, false)
+}
+
+fn copy_dir_tree_no_symlinks_unsynced_with_mode(
+    src: &Path,
+    dst: &Path,
+    file_mode: u32,
+) -> io::Result<()> {
+    copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, file_mode, false)
 }
 
 /// Create each directory component of `rel` beneath `base` with `0o700`
@@ -304,7 +337,9 @@ fn copy_vm_volume_into_capture(
             if let Some(parent_rel) = record_dst_rel.parent() {
                 create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
             }
-            copy_dir_tree_no_symlinks(&record_src, &staging_dir.join(&record_dst_rel))
+            // Source checkpoint metadata was already synced when written by
+            // `pod-runtime`; skip redundant per-file fsyncs during CoW staging.
+            copy_dir_tree_no_symlinks_unsynced(&record_src, &staging_dir.join(&record_dst_rel))
                 .map_err(WorkerError::Io)?;
         }
         let ckpt_src = [
@@ -318,7 +353,7 @@ fn copy_vm_volume_into_capture(
             if let Some(parent_rel) = ckpt_dst_rel.parent() {
                 create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
             }
-            copy_dir_tree_no_symlinks(&ckpt_src, &staging_dir.join(&ckpt_dst_rel))
+            copy_dir_tree_no_symlinks_unsynced(&ckpt_src, &staging_dir.join(&ckpt_dst_rel))
                 .map_err(WorkerError::Io)?;
         }
     }
@@ -329,28 +364,39 @@ fn copy_vm_volume_into_capture(
     Ok(size_bytes)
 }
 
-fn try_index_capture_memory(
-    manager: &MetalVmManager,
-    capture_dir: &Path,
-    organization_id: &str,
-    capture_name: &str,
-) -> Result<(), WorkerError> {
+/// Schedule background UFFD sparse-memory chunk indexing so same-node local CoW
+/// snapshot captures never block waiting for multi-GiB SHA-256 hashing. Cross-node
+/// UFFD and R2 consumers still succeed immediately via lazy on-demand indexing in
+/// `SparseSnapshotStore::resolve_entry` if they race this background task.
+fn spawn_index_capture_memory(
+    disk_snapshots: Arc<crate::uffd_snapshot::SparseSnapshotStore>,
+    capture_dir: PathBuf,
+    organization_id: String,
+    capture_name: String,
+) {
     let mem_path = capture_dir
         .join(snapshot_checkpoint_rel_dir())
         .join(MEMORY_RANGES_FILENAME);
-    if fs::symlink_metadata(&mem_path).is_ok_and(|meta| meta.file_type().is_file()) {
-        let manifest = index_sparse_memory_file(
-            &mem_path,
-            organization_id,
-            capture_name,
-            manager.disk_snapshots.chunk_size_bytes(),
-        )?;
-        write_sealed_manifest(capture_dir, &manifest)?;
-        manager
-            .disk_snapshots
-            .register_indexed(manifest, mem_path)?;
+    if !fs::symlink_metadata(&mem_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return;
     }
-    Ok(())
+    let run = move || {
+        if let Ok(manifest) = index_sparse_memory_file(
+            &mem_path,
+            &organization_id,
+            &capture_name,
+            disk_snapshots.chunk_size_bytes(),
+        ) {
+            // Best-effort seal + register; lazy on-demand indexing covers any race.
+            let _ = write_sealed_manifest(&capture_dir, &manifest);
+            let _ = disk_snapshots.register_indexed(manifest, mem_path);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(run));
+    } else {
+        run();
+    }
 }
 
 impl MetalVmManager {
@@ -500,8 +546,12 @@ impl MetalVmManager {
         }
 
         if req.stage == CaptureStageKind::Kept {
-            let _ =
-                try_index_capture_memory(self, &target_dir, &organization_id, &req.capture_name);
+            spawn_index_capture_memory(
+                Arc::clone(&self.disk_snapshots),
+                target_dir,
+                organization_id,
+                req.capture_name,
+            );
         }
 
         Ok(record)
@@ -701,7 +751,12 @@ impl MetalVmManager {
             }
             return Err(WorkerError::Io(err));
         }
-        let _ = try_index_capture_memory(self, &kept_dir, &clear_meta.organization_id, kept_name);
+        spawn_index_capture_memory(
+            Arc::clone(&self.disk_snapshots),
+            kept_dir,
+            clear_meta.organization_id.clone(),
+            kept_name.to_owned(),
+        );
         Ok(clear_meta)
     }
 
@@ -780,13 +835,15 @@ impl MetalVmManager {
         // with `0o700` private directories while still root-owned, then transfer
         // ownership of `dest_root/vms` once at the end so `create_private_dir_chain`
         // never calls `chmod(2)` on a per-VM-UID-owned directory without `CAP_FOWNER`.
+        // Skip per-file `sync_all()` because staged restore inputs are ephemeral
+        // one-boot artifacts discarded on crash or unlinked immediately after restore.
         let mut staged_vms_tree = false;
         if let Some(src_disk) = find_capture_state_disk(&capture_dir) {
             let dst_rel = engine_state_disk_rel_path();
             if let Some(parent_rel) = dst_rel.parent() {
                 create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
             }
-            copy_regular_reflink_or_copy(&src_disk, &dest_root.join(&dst_rel), 0o600)
+            copy_regular_reflink_or_copy_unsynced(&src_disk, &dest_root.join(&dst_rel), 0o600)
                 .map_err(WorkerError::Io)?;
             staged_vms_tree = true;
         }
@@ -800,7 +857,8 @@ impl MetalVmManager {
             .find(|candidate| candidate.is_dir());
             if let Some(record_src) = record_src {
                 let record_dst = dest_root.join(engine_snapshot_record_rel_dir());
-                copy_dir_tree_no_symlinks(&record_src, &record_dst).map_err(WorkerError::Io)?;
+                copy_dir_tree_no_symlinks_unsynced(&record_src, &record_dst)
+                    .map_err(WorkerError::Io)?;
                 chown_tree_if_root(&record_dst, uid, gid)?;
             }
             let ckpt_src = [
@@ -815,7 +873,7 @@ impl MetalVmManager {
                     create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
                 }
                 let ckpt_dst = dest_root.join(&ckpt_dst_rel);
-                copy_dir_tree_no_symlinks_with_mode(&ckpt_src, &ckpt_dst, 0o400)
+                copy_dir_tree_no_symlinks_unsynced_with_mode(&ckpt_src, &ckpt_dst, 0o400)
                     .map_err(WorkerError::Io)?;
                 staged_vms_tree = true;
             }
@@ -830,24 +888,35 @@ impl MetalVmManager {
 
     /// HTTP entrypoint for `POST /v1/vms`.
     ///
-    /// Live-checkpoint and live-fork restores (`LaunchMode::CaptureRestore`
-    /// with `restore_generation: Some(_)`) return immediately in
-    /// `VmPhase::Creating` and run `vmm.launch()` in the background so
-    /// orchestration's `wait_with_early_bind` can insert
-    /// `sandbox_workspace_bindings` before the restored guest's
-    /// `BindWorkspace` + `rebind-ok` handshake completes (#8549). All other
-    /// launches remain synchronous.
+    /// By default, live-checkpoint and live-fork restores
+    /// (`LaunchMode::CaptureRestore` with `restore_generation: Some(_)`) return
+    /// immediately in `VmPhase::Creating` and run `vmm.launch()` in the
+    /// background so orchestration's `wait_with_early_bind` can insert
+    /// `sandbox_workspace_bindings` before the restored guest's `BindWorkspace`
+    /// and `rebind-ok` handshake completes (#8549). When `sync_live_restore` is
+    /// true (the D3A inline fast path where `sandbox_workspace_bindings` was
+    /// pre-committed before `POST /v1/vms`), the restore runs synchronously and
+    /// returns `VmPhase::Running` with zero readiness-poll lag.
     pub async fn create_vm_for_http(
         self: &Arc<Self>,
         req: CreateVmRequest,
     ) -> Result<VmRecord, WorkerError> {
-        let async_live_restore = matches!(
-            req.launch_mode,
-            LaunchMode::CaptureRestore {
-                restore_generation: Some(_),
-                ..
-            }
-        );
+        self.create_vm_for_http_with_sync(req, false).await
+    }
+
+    pub async fn create_vm_for_http_with_sync(
+        self: &Arc<Self>,
+        req: CreateVmRequest,
+        sync_live_restore: bool,
+    ) -> Result<VmRecord, WorkerError> {
+        let async_live_restore = !sync_live_restore
+            && matches!(
+                req.launch_mode,
+                LaunchMode::CaptureRestore {
+                    restore_generation: Some(_),
+                    ..
+                }
+            );
         if !async_live_restore {
             return self.create_vm(req).await;
         }

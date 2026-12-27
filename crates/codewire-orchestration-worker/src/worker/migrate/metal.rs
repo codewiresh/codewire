@@ -588,6 +588,7 @@ mod tests {
                     inline_binding: None,
                     volumes: Vec::new(),
                     required_node: None,
+                    ..Default::default()
                 },
             )
             .await

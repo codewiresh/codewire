@@ -9,8 +9,11 @@ use super::*;
 use crate::api::environment_daemon::{
     DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
+#[cfg(test)]
 use crate::runtime::{DirectVmSleepOutcome, Placement, RuntimeDriver};
-use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, supports_vm_sleep};
+#[cfg(test)]
+use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+use crate::sandbox::template::supports_vm_sleep;
 #[cfg(test)]
 use crate::sleep_lock::EnvironmentSleepLocks;
 use crate::sleep_lock::lock_environment_sleep;
@@ -36,30 +39,35 @@ const SUSPEND_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 // Fast bounded backoff for authenticated daemon `GetHealth` probes immediately
 // after a direct host-side Metal V2 `/resume` (#8109 L4).
+#[cfg(test)]
 const DIRECT_RESUME_PROBE_BACKOFF: [Duration; 3] = [
     Duration::from_millis(25),
     Duration::from_millis(50),
     Duration::from_millis(100),
 ];
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectSuspendAttempt {
     Suspended,
     FallbackToDaemon,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectResumeAttempt {
     Resumed,
     FallbackToDaemon,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum DirectResumeProbeError {
     Failed(AppError),
     TimedOut,
 }
 
+#[cfg(test)]
 async fn try_direct_metal_v2_suspend(
     runtime: Option<&dyn RuntimeDriver>,
     runtime_profile: &str,
@@ -113,6 +121,7 @@ async fn try_direct_metal_v2_suspend(
     }
 }
 
+#[cfg(test)]
 async fn await_direct_resume_daemon_ready<F, Fut>(
     budget: Duration,
     mut probe_daemon: F,
@@ -154,6 +163,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn try_direct_metal_v2_resume<F, Fut>(
     runtime: Option<&dyn RuntimeDriver>,
     runtime_profile: &str,
@@ -429,31 +439,46 @@ pub(crate) async fn suspend_environment_core(
                 status: "already suspended",
             });
         }
-        if try_direct_metal_v2_suspend(
+        match crate::worker::metal_inline_ops::suspend_metal_core(
+            &state.pool,
             state.runtime.as_deref(),
-            &target.runtime_profile,
-            env_id,
+            crate::worker::metal_inline_ops::MetalSleepTarget {
+                runtime_profile: &target.runtime_profile,
+                isolation_tier: &target.isolation_tier,
+                environment_id: env_id,
+            },
         )
-        .await?
-            == DirectSuspendAttempt::Suspended
+        .await
+        .map_err(AppError::Internal)?
         {
-            crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
-            sqlx::query(
-                "WITH updated AS ( \
-                     UPDATE environments SET suspended_at = NOW() \
-                     WHERE id = $1 AND state = 'running' AND suspended_at IS NULL \
-                     RETURNING org_id, id \
-                 ) \
-                 SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || id), \
-                        pg_catalog.pg_notify('credential_relay_bindings', id) \
-                 FROM updated",
-            )
-            .bind(env_id)
-            .execute(&state.pool)
-            .await?;
-            return Ok(StatusResponse {
-                status: "suspended",
-            });
+            crate::worker::metal_inline_ops::MetalSuspendOutcome::Suspended => {
+                return Ok(StatusResponse {
+                    status: "suspended",
+                });
+            }
+            crate::worker::metal_inline_ops::MetalSuspendOutcome::FallbackToDaemon => {}
+            crate::worker::metal_inline_ops::MetalSuspendOutcome::Forbidden(reason) => {
+                return Err(coded_owned(
+                    StatusCode::PRECONDITION_FAILED,
+                    "suspend_unsupported",
+                    reason,
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalSuspendOutcome::Conflict
+            | crate::worker::metal_inline_ops::MetalSuspendOutcome::AuthorityLost => {
+                return Err(coded(
+                    StatusCode::CONFLICT,
+                    "suspend_refused",
+                    "the sandbox could not suspend right now; try again in a moment",
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalSuspendOutcome::Unreachable(_) => {
+                return Err(coded(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_unreachable",
+                    "could not reach the sandbox runtime to suspend it",
+                ));
+            }
         }
         let namespace = target.namespace.as_deref().ok_or_else(|| {
             coded(
@@ -570,10 +595,15 @@ pub(crate) async fn resume_environment_core(
                 "environment has no active runtime to resume",
             )
         })?;
-        if try_direct_metal_v2_resume(
+        match crate::worker::metal_inline_ops::resume_metal_core(
+            &state.pool,
             state.runtime.as_deref(),
-            &target.runtime_profile,
-            env_id,
+            crate::worker::metal_inline_ops::MetalSleepTarget {
+                runtime_profile: &target.runtime_profile,
+                isolation_tier: &target.isolation_tier,
+                environment_id: env_id,
+            },
+            marked_at,
             WAKE_CONNECT_TIMEOUT,
             || {
                 environment_daemon_wake_for_worker(
@@ -585,11 +615,58 @@ pub(crate) async fn resume_environment_core(
                 )
             },
         )
-        .await?
-            == DirectResumeAttempt::Resumed
+        .await
+        .map_err(AppError::Internal)?
         {
-            clear_suspended_mark(&state.pool, env_id, marked_at).await?;
-            return Ok(StatusResponse { status: "resumed" });
+            crate::worker::metal_inline_ops::MetalResumeOutcome::Resumed => {
+                return Ok(StatusResponse { status: "resumed" });
+            }
+            crate::worker::metal_inline_ops::MetalResumeOutcome::FallbackToDaemon => {}
+            crate::worker::metal_inline_ops::MetalResumeOutcome::Forbidden(reason) => {
+                return Err(coded_owned(
+                    StatusCode::PRECONDITION_FAILED,
+                    "suspend_unsupported",
+                    reason,
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalResumeOutcome::Conflict
+            | crate::worker::metal_inline_ops::MetalResumeOutcome::AuthorityLost => {
+                return Err(coded(
+                    StatusCode::CONFLICT,
+                    "resume_refused",
+                    "the sandbox could not resume right now; try again in a moment",
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalResumeOutcome::WorkerUnreachable(_) => {
+                return Err(coded(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_unreachable",
+                    "could not reach the sandbox runtime to resume it",
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalResumeOutcome::DaemonProbeFailed(error) => {
+                tracing::warn!(
+                    environment_id = env_id,
+                    error = %error,
+                    "direct metal-v2 resume daemon readiness probe failed"
+                );
+                return Err(coded(
+                    StatusCode::BAD_GATEWAY,
+                    "daemon_unreachable",
+                    "could not reach the sandbox daemon to resume it",
+                ));
+            }
+            crate::worker::metal_inline_ops::MetalResumeOutcome::DaemonProbeTimedOut => {
+                tracing::warn!(
+                    environment_id = env_id,
+                    "direct metal-v2 resume daemon readiness probe timed out"
+                );
+                return Err(coded(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "daemon_unreachable",
+                    "timed out waiting for the sandbox daemon to resume",
+                ));
+            }
         }
         // Waking via authenticated `GetHealth` on port 7777 both wakes the Pod's
         // Suspender and triggers `note_awake()` on updated daemons so an

@@ -553,3 +553,106 @@ async fn legacy_disk_only_file_backed_snapshot_restores_cleanly_on_dm_thin_worke
         .unwrap();
     assert_eq!(restore_gen, None);
 }
+
+#[tokio::test]
+async fn sync_live_restore_http_query_returns_running_immediately_and_lazy_uffd_manifest_works() {
+    use codewire_metal_worker::server::{ServerState, build_router};
+    use codewire_metal_worker::types::VmPhase;
+
+    let dir = TempDir::new().unwrap();
+    let (mgr, vmm, _exec) = build_dm_thin_manager(&dir);
+    let mgr = Arc::new(mgr);
+
+    // Boot source VM and seed a live memory+disk checkpoint.
+    mgr.create_vm(sample_req(
+        "sandbox-sync-src",
+        "org-alpha",
+        LaunchMode::ColdBoot,
+    ))
+    .await
+    .unwrap();
+    let src_root = vmm.vm_volume_root("sandbox-sync-src").unwrap();
+    seed_live_checkpoint_in_engine_root(&src_root, 19);
+
+    // Direct-kept CoW capture returns without blocking on UFFD hashing, while
+    // `get_snapshot_manifest` resolves lazily on demand and still enforces tenant isolation.
+    let kept = mgr
+        .create_capture(CreateCaptureRequest {
+            source_vm_id: "sandbox-sync-src".into(),
+            capture_name: "cw-snap-sync1".into(),
+            organization_id: "org-alpha".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVmLiveCheckpoint,
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept.stage, CaptureStageKind::Kept);
+
+    let manifest = mgr
+        .get_snapshot_manifest("org-alpha", "cw-snap-sync1")
+        .expect("lazy on-demand UFFD manifest must succeed even if background indexing raced");
+    assert_eq!(manifest.snapshot_id, "cw-snap-sync1");
+    assert_eq!(manifest.total_memory_bytes, 64 * 1024);
+    assert!(matches!(
+        mgr.get_snapshot_manifest("org-beta", "cw-snap-sync1"),
+        Err(WorkerError::EpochFencingViolation(_))
+    ));
+
+    // Serve the real HTTP router to verify `?sync_live_restore=true` vs default async mode.
+    let app = build_router(ServerState {
+        manager: Arc::clone(&mgr),
+        auth_token: Arc::new("test-sync-token".to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let sync_resp = client
+        .post(format!("http://{addr}/v1/vms?sync_live_restore=true"))
+        .bearer_auth("test-sync-token")
+        .json(&sample_req(
+            "sandbox-sync-restore",
+            "org-alpha",
+            LaunchMode::CaptureRestore {
+                capture_name: "cw-snap-sync1".into(),
+                restore_generation: Some(19),
+            },
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), reqwest::StatusCode::CREATED);
+    let sync_rec: codewire_metal_worker::types::VmRecord = sync_resp.json().await.unwrap();
+    assert_eq!(
+        sync_rec.phase,
+        VmPhase::Running,
+        "sync_live_restore=true must return Running synchronously without poll lag"
+    );
+
+    let async_resp = client
+        .post(format!("http://{addr}/v1/vms"))
+        .bearer_auth("test-sync-token")
+        .json(&sample_req(
+            "sandbox-async-restore",
+            "org-alpha",
+            LaunchMode::CaptureRestore {
+                capture_name: "cw-snap-sync1".into(),
+                restore_generation: Some(19),
+            },
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(async_resp.status(), reqwest::StatusCode::CREATED);
+    let async_rec: codewire_metal_worker::types::VmRecord = async_resp.json().await.unwrap();
+    assert_eq!(
+        async_rec.phase,
+        VmPhase::Creating,
+        "default live CaptureRestore without sync_live_restore must stay Creating for Temporal compatibility"
+    );
+
+    server.abort();
+}

@@ -229,10 +229,11 @@ impl MetalDriver {
         Ok(Some(rec))
     }
 
-    pub(super) async fn create_vm_on_endpoint(
+    pub(super) async fn create_vm_on_endpoint_with_sync(
         &self,
         idx: usize,
         req: &CreateVmRequest,
+        sync_live_restore: bool,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
         let ep = &self.config.endpoints[idx];
         let receipt = self.scheduler.reserve(
@@ -261,7 +262,14 @@ impl MetalDriver {
         } else {
             (std::borrow::Cow::Borrowed(req), false)
         };
-        let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
+        let url = if sync_live_restore {
+            format!(
+                "{}/v1/vms?sync_live_restore=true",
+                ep.base_url.trim_end_matches('/')
+            )
+        } else {
+            format!("{}/v1/vms", ep.base_url.trim_end_matches('/'))
+        };
         let create_timeout = super::confidential::create_vm_http_timeout(
             self.config.request_timeout,
             req.confidential.is_some(),
@@ -638,6 +646,7 @@ mod tests {
             inline_binding: None,
             volumes: Vec::new(),
             required_node: None,
+            ..Default::default()
         }
     }
 
@@ -1009,5 +1018,69 @@ mod tests {
             .scale_down_current(&placement, "env-ckpt-res")
             .await
             .expect("scale_down_current on restored incarnation");
+    }
+
+    #[tokio::test]
+    async fn claim_uid_override_and_sync_live_restore_converge_synchronously() {
+        let (_dir, base_url) = spawn_worker_with_clearer("sync-override-token").await;
+        let driver = make_driver(base_url, "sync-override-token");
+        let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+
+        let src_opts = claim_opts("env-sync-src", None);
+        let src_claim = driver
+            .claim_with_details(&placement, &src_opts)
+            .await
+            .expect("create source VM");
+        let volume = driver
+            .volume(
+                &placement,
+                &VolumeRef {
+                    claim_name: src_claim.claim.name.clone(),
+                    claim_uid: src_claim.claim.uid.clone(),
+                    recorded_pvc_name: None,
+                    recorded_pvc_uid: None,
+                },
+            )
+            .await
+            .expect("source volume");
+        driver
+            .keep_direct_volume_for(
+                &placement,
+                CaptureKind::Snapshot,
+                "snap-sync-1",
+                &volume,
+                "",
+            )
+            .await
+            .expect("direct keep capture");
+
+        let mut dst_opts = claim_opts("env-sync-dst", None);
+        dst_opts.claim_uid_override = Some("precommitted-uid-42".to_owned());
+        dst_opts.sync_live_restore = true;
+        let intent = restore_intent(
+            "env-sync-dst",
+            "snap-sync-1",
+            CaptureKind::Snapshot,
+            Some(7),
+        );
+
+        driver
+            .prepare_cold_claim(&placement, &intent, &dst_opts, None)
+            .await
+            .expect("prepare restore");
+        let created = driver
+            .claim_with_details(&placement, &dst_opts)
+            .await
+            .expect("synchronous live restore claim");
+        assert_eq!(created.claim.uid, "precommitted-uid-42");
+
+        let probe = driver
+            .probe(&placement, "env-sync-dst")
+            .await
+            .expect("probe restored VM");
+        assert!(
+            probe.claim_ready,
+            "sync_live_restore=true must return an already-Running VM on the first probe"
+        );
     }
 }

@@ -39,6 +39,7 @@ pub(crate) mod idle_suspend;
 pub mod image_cache;
 pub mod lifecycle;
 pub mod loops;
+pub mod metal_inline_ops;
 pub mod migrate;
 pub mod organization_deletion;
 pub mod port_dns;

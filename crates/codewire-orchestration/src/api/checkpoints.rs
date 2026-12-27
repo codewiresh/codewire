@@ -361,6 +361,8 @@ pub async fn create_checkpoint_core(
     let owned_org_id = org_id.to_owned();
     let owned_environment_id = environment_id.to_owned();
     let owned_name = name.to_owned();
+    let owned_runtime_profile = env.runtime_profile.clone();
+    let owned_isolation_tier = env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
         let result: AppResult<CheckpointRow> = async {
             let row = insert_checkpoint(
@@ -373,6 +375,28 @@ pub async fn create_checkpoint_core(
             )
             .await?;
             tracing::Span::current().record("checkpoint_id", row.id.as_str());
+            if let Some(wctx) = owned_state.inline_worker.as_deref()
+                && crate::worker::metal_inline_ops::capture_local_checkpoint_core(
+                    wctx,
+                    &owned_org_id,
+                    &owned_runtime_profile,
+                    &owned_isolation_tier,
+                    &row.id,
+                    crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                )
+                .await
+                    == crate::worker::metal_inline_ops::InlineCaptureOutcome::Completed
+            {
+                return creators_checkpoint(
+                    &owned_state.pool,
+                    &owned_user.user_id,
+                    &owned_org_id,
+                    &owned_environment_id,
+                    &row.id,
+                )
+                .await
+                .or(Ok(row));
+            }
             if owned_state
                 .temporal_trigger
                 .trigger_checkpoint_capture(&row.id)
@@ -947,6 +971,8 @@ pub async fn restore_checkpoint_core(
     let owned_org_id = org_id.to_owned();
     let owned_environment_id = environment_id.to_owned();
     let owned_checkpoint_id = checkpoint_id.to_owned();
+    let owned_runtime_profile = env.runtime_profile.clone();
+    let owned_isolation_tier = env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
         let result: AppResult<CheckpointRestoreOperationRow> = async {
             let op = admit_checkpoint_restore(
@@ -962,6 +988,28 @@ pub async fn restore_checkpoint_core(
             )
             .await?;
             tracing::Span::current().record("operation_id", op.id.as_str());
+            if let Some(wctx) = owned_state.inline_worker.as_deref()
+                && crate::worker::metal_inline_ops::restore_local_metal_checkpoint_core(
+                    wctx,
+                    &owned_org_id,
+                    &owned_runtime_profile,
+                    &owned_isolation_tier,
+                    &owned_environment_id,
+                    crate::worker::metal_inline_ops::INLINE_CHECKPOINT_RESTORE_TIMEOUT,
+                )
+                .await
+                    == crate::worker::metal_inline_ops::InlineRestoreOutcome::Completed
+            {
+                return creators_restore_operation(
+                    &owned_state.pool,
+                    &owned_user_id,
+                    &owned_org_id,
+                    &owned_environment_id,
+                    &op.id,
+                )
+                .await
+                .or(Ok(op));
+            }
             if owned_state
                 .temporal_trigger
                 .trigger_environment(&owned_environment_id, "restore")

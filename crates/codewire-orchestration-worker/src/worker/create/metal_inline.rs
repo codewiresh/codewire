@@ -1031,7 +1031,7 @@ async fn record_inline_host_key(
 /// verifies `EgressService::Admit` recorded `ca_given = true` and reported
 /// front-door hosts covering every provider, registry, and host-bound
 /// credential selected by the profile (#8109, #6290).
-async fn verify_inline_interception_and_front_door(
+pub(super) async fn verify_inline_interception_and_front_door(
     pool: &sqlx::PgPool,
     env_id: &str,
     pod_uid: &str,
@@ -1145,7 +1145,7 @@ fn inline_daemon_readiness_from_claim(
 /// Pod-scoped credential, waking immediately when `host_key_notifications`
 /// signals that `BindWorkspace` / `RecordHostKey` succeeded so we avoid both
 /// per-retry Postgres queries and pre-bind tunnel churn (#8109).
-async fn read_metal_daemon_readiness(
+pub(super) async fn read_metal_daemon_readiness(
     ctx: &WorkerContext,
     env_id: &str,
     claim_uid: &str,

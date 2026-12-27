@@ -91,6 +91,7 @@ fn claim_opts(env_id: &str) -> ClaimOpts {
         inline_binding: None,
         volumes: Vec::new(),
         required_node: None,
+        ..Default::default()
     }
 }
 

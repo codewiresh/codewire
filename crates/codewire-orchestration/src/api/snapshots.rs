@@ -300,6 +300,8 @@ pub async fn create_snapshot_core(
     let owned_org_id = org_id.to_owned();
     let owned_environment_id = environment_id.to_owned();
     let owned_name = name.to_owned();
+    let owned_runtime_profile = env.runtime_profile.clone();
+    let owned_isolation_tier = env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
         let result: AppResult<SnapshotRow> = async {
             let row = insert_snapshot(
@@ -312,6 +314,30 @@ pub async fn create_snapshot_core(
             )
             .await?;
             tracing::Span::current().record("snapshot_id", row.id.as_str());
+            // D3A inline-first local CoW capture on metal-v2; fall back to
+            // Temporal on timeout, saturation, cross-cell, or transient error.
+            if row.cell_id == owned_state.local_cell_id.as_str()
+                && let Some(wctx) = owned_state.inline_worker.as_deref()
+                && crate::worker::metal_inline_ops::capture_local_snapshot_core(
+                    wctx,
+                    &owned_org_id,
+                    &owned_runtime_profile,
+                    &owned_isolation_tier,
+                    &row.id,
+                    crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                )
+                .await
+                    == crate::worker::metal_inline_ops::InlineCaptureOutcome::Completed
+            {
+                return creators_snapshot(
+                    &owned_state.pool,
+                    &owned_user.user_id,
+                    &owned_org_id,
+                    &row.id,
+                )
+                .await
+                .or(Ok(row));
+            }
             // The row is durable, so a lost start is recovered by the reconciler.
             if owned_state
                 .temporal_trigger

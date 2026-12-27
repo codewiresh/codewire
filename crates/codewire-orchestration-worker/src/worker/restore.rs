@@ -122,6 +122,12 @@ fn terminal_failure(error: &anyhow::Error) -> Option<&TerminalRestoreFailure> {
     error.downcast_ref::<TerminalRestoreFailure>()
 }
 
+pub(super) fn terminal_restore_failure_parts(
+    error: &anyhow::Error,
+) -> Option<(&'static str, &str)> {
+    terminal_failure(error).map(|f| (f.code, f.message.as_str()))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RestoreOutcome {
     pub(super) restored_live: bool,

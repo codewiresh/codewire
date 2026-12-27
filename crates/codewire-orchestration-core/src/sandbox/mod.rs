@@ -210,6 +210,15 @@ pub struct ClaimOpts {
     /// checkpoint restore to stage `sandbox-<env_id>-r<gen>` alongside the
     /// untouched prior incarnation, #6819). Defaults to `claim_name(&environment_id)`.
     pub claim_name_override: Option<String>,
+    /// Optional pre-allocated `claim_uid` / `pod_uid` for `metal-v2` inline
+    /// snapshot/fork restores where `sandbox_workspace_bindings` is committed
+    /// before `POST /v1/vms` so the guest's `BindWorkspace` succeeds on attempt #1.
+    pub claim_uid_override: Option<String>,
+    /// When `true` on `metal-v2` live `CaptureRestore`, asks `cw-metal-worker`
+    /// to complete the restore synchronously (`?sync_live_restore=true`) rather
+    /// than returning early in `VmPhase::Creating`. Requires the caller to have
+    /// pre-committed `sandbox_workspace_bindings` before `POST /v1/vms`.
+    pub sync_live_restore: bool,
     /// Optional plain non-intercepted inline workspace binding spec for
     /// `metal-v2` warm claims (#8109).
     pub inline_binding: Option<InlineBindingSpec>,

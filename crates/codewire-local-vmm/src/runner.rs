@@ -159,6 +159,8 @@ use disk_admission::{
 use disk_growth::{StoppedDiskGrowthPlan, plan_stopped_disk_growth};
 use mesh_ingress_pass::take_mesh_ingress_receiver_exit;
 mod network_worker_spawn;
+#[cfg(target_os = "linux")]
+pub(crate) use network_worker_spawn::PrestartedNetworkStack;
 mod stage_times;
 mod udp_bridge;
 mod worker_descriptors;

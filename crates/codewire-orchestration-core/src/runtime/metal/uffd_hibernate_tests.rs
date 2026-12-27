@@ -169,6 +169,7 @@ fn sample_claim_opts(env_id: &str, org_id: &str) -> ClaimOpts {
         inline_binding: None,
         volumes: Vec::new(),
         required_node: None,
+        ..Default::default()
     }
 }
 

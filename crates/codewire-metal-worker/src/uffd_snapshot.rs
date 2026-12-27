@@ -441,12 +441,60 @@ impl SparseSnapshotStore {
         }
 
         // Lazy recovery from persisted sealed `uffd-manifest.json` after worker
-        // restart.
+        // restart, or on-demand indexing for a kept capture whose background
+        // UFFD indexing task has not yet finished writing the manifest.
         let snapshot_dir = self.snapshot_root.join(snapshot_id);
         let manifest_path = snapshot_dir.join(UFFD_MANIFEST_FILENAME);
-        let memory_path = snapshot_dir.join(MEMORY_RANGES_FILENAME);
-        if !manifest_path.is_file() || !memory_path.is_file() {
+        let direct_memory_path = snapshot_dir.join(MEMORY_RANGES_FILENAME);
+        let capture_memory_path = snapshot_dir
+            .join("runtime")
+            .join("vms")
+            .join("5ead0001-0000-4000-8000-000000000001")
+            .join("checkpoints")
+            .join("snapshot")
+            .join(MEMORY_RANGES_FILENAME);
+        let memory_path = if direct_memory_path.is_file() {
+            direct_memory_path
+        } else if capture_memory_path.is_file() {
+            capture_memory_path
+        } else {
             return Err(WorkerError::NotFound(snapshot_id.to_owned()));
+        };
+        if !manifest_path.is_file() {
+            let capture_meta_path = snapshot_dir.join("capture-meta.json");
+            if !capture_meta_path.is_file() {
+                return Err(WorkerError::NotFound(snapshot_id.to_owned()));
+            }
+            let raw_meta = fs::read(&capture_meta_path).map_err(WorkerError::Io)?;
+            let meta: crate::types::CaptureRecord =
+                serde_json::from_slice(&raw_meta).map_err(|err| {
+                    WorkerError::Uffd(format!(
+                        "parse capture metadata {}: {err}",
+                        capture_meta_path.display()
+                    ))
+                })?;
+            if meta.stage != crate::types::CaptureStageKind::Kept
+                || meta.capture_name != snapshot_id
+            {
+                return Err(WorkerError::NotFound(snapshot_id.to_owned()));
+            }
+            let manifest = index_sparse_memory_file(
+                &memory_path,
+                &meta.organization_id,
+                snapshot_id,
+                self.chunk_size_bytes,
+            )?;
+            // Best-effort seal for future restarts; serving succeeds either way.
+            let _ = write_sealed_manifest(&snapshot_dir, &manifest);
+            let entry = DiskSnapshotEntry {
+                manifest,
+                memory_path,
+            };
+            self.entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(snapshot_id.to_owned(), entry.clone());
+            return Ok(entry);
         }
         let raw = fs::read(&manifest_path).map_err(WorkerError::Io)?;
         let manifest: ChunkManifest = serde_json::from_slice(&raw).map_err(|err| {

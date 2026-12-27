@@ -377,13 +377,23 @@ async fn list_vms(
     Ok(Json(state.manager.list_vms()))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct CreateVmQuery {
+    #[serde(default)]
+    sync_live_restore: bool,
+}
+
 async fn create_vm(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Query(query): Query<CreateVmQuery>,
     Json(req): Json<CreateVmRequest>,
 ) -> Result<(StatusCode, Json<VmRecord>), WorkerError> {
     require_auth(&headers, &state.auth_token)?;
-    let record = state.manager.create_vm_for_http(req).await?;
+    let record = state
+        .manager
+        .create_vm_for_http_with_sync(req, query.sync_live_restore)
+        .await?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 

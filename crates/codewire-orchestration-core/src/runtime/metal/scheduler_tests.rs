@@ -137,6 +137,7 @@ fn claim_opts(env_id: &str, vcpus: i64, memory_mib: i64, image_ref: Option<&str>
         inline_binding: None,
         volumes: Vec::new(),
         required_node: None,
+        ..Default::default()
     }
 }
 

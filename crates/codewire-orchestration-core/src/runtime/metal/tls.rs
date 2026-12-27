@@ -18,8 +18,8 @@ pub const CW_METAL_TLS_CLIENT_CERT_PATH_ENV: &str = "CW_METAL_TLS_CLIENT_CERT_PA
 /// `cw-metal-worker`. Must be paired with `CW_METAL_TLS_CLIENT_CERT_PATH`.
 pub const CW_METAL_TLS_CLIENT_KEY_PATH_ENV: &str = "CW_METAL_TLS_CLIENT_KEY_PATH";
 
-const READY_POLL_INITIAL: Duration = Duration::from_millis(50);
-const READY_POLL_MAX: Duration = Duration::from_millis(250);
+const READY_POLL_INITIAL: Duration = Duration::from_millis(10);
+const READY_POLL_MAX: Duration = Duration::from_millis(100);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 // Match the 16 MiB / 32 MiB HTTP/2 receive windows configured on

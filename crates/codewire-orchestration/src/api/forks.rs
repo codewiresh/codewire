@@ -727,6 +727,8 @@ pub async fn fork_environment_core(
     let owned_user = user.clone();
     let owned_org_id = org_id.to_owned();
     let owned_source_id = input.source_environment_id.clone();
+    let owned_runtime_profile = source_env.runtime_profile.clone();
+    let owned_isolation_tier = source_env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, &owned_source_id, async move {
         let result: AppResult<ForkEnvironmentOutcome> = async {
             let (environment, fork_capture_id, source_name) = admit_fork_environment(
@@ -740,6 +742,59 @@ pub async fn fork_environment_core(
             tracing::Span::current()
                 .record("target_environment_id", environment.id.as_str())
                 .record("fork_capture_id", fork_capture_id.as_str());
+            // D3A inline-first same-node live fork on metal-v2; fall back to
+            // Temporal on timeout, saturation, cross-cell, or transient error.
+            if environment.cell_id == owned_state.local_cell_id.as_str()
+                && let Some(wctx) = owned_state.inline_worker.as_deref()
+            {
+                match crate::worker::metal_inline_ops::fork_local_metal_core(
+                    wctx,
+                    &owned_org_id,
+                    &owned_runtime_profile,
+                    &owned_isolation_tier,
+                    &fork_capture_id,
+                    &environment.id,
+                    crate::worker::metal_inline_ops::INLINE_FORK_TIMEOUT,
+                )
+                .await
+                {
+                    crate::worker::metal_inline_ops::InlineForkOutcome::Completed => {
+                        let environment =
+                            super::create::load_api_environment(&owned_state.pool, &environment.id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(environment);
+                        return Ok(ForkEnvironmentOutcome {
+                            environment,
+                            source_name: Some(source_name),
+                        });
+                    }
+                    crate::worker::metal_inline_ops::InlineForkOutcome::TriggerTargetCreate => {
+                        if super::environments::trigger_environment_for_cell(
+                            &owned_state,
+                            &environment.id,
+                            &environment.cell_id,
+                            "create",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            dispatch_ambiguous.store(true, Ordering::Release);
+                            return Err(coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                "failed to start the forked environment",
+                            ));
+                        }
+                        return Ok(ForkEnvironmentOutcome {
+                            environment,
+                            source_name: Some(source_name),
+                        });
+                    }
+                    crate::worker::metal_inline_ops::InlineForkOutcome::FallbackToTemporal => {}
+                }
+            }
             if owned_state
                 .temporal_trigger
                 .trigger_fork_capture(&fork_capture_id)

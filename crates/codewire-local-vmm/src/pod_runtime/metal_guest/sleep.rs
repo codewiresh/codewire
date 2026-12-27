@@ -302,8 +302,10 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         ..PodPaths::default()
     };
 
+    let t_runner_init = Instant::now();
     let (runner, catalog) =
         init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let runner_init_ms = t_runner_init.elapsed().as_millis();
     let state_disk_path =
         crate::state::state_disk_path(&engine_root, crate::pod_runtime::POD_VM_ID);
     let use_direct_io = spec.workspace_block_device.is_some()
@@ -367,6 +369,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         )?,
     };
     let storage_generation = storage_generation_for_image(&image)?;
+    let t_admit = Instant::now();
     let vmm_sha = runner.vmm_identity().1;
     let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
         &engine_root,
@@ -386,6 +389,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
             return Ok(None);
         }
     };
+    let admit_ms = t_admit.elapsed().as_millis();
 
     let hosted_settings = build_hosted_settings(cfg, spec)?;
     let tokens = HostedTokens {
@@ -408,6 +412,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         false,
     )?;
 
+    let t_prepare = Instant::now();
     let prepared = match runner
         .prepare_hosted(
             restore_request,
@@ -427,13 +432,35 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
             return Ok(None);
         }
     };
+    let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
-    let mut running = match runner
-        .start_hosted_restored(prepared, hosted_settings, tokens.clone())
-        .await
-    {
+    let prestart_params = prepared
+        .prestart_network_stack_params(&cfg.cw_binary, BOOT_TIMEOUT)
+        .map_err(PodRuntimeError::from);
+    let prestart_params = match prestart_params {
+        Ok(params) => params,
+        Err(error) => {
+            log_forwarder.abort();
+            eprintln!("metal-v2 runtime: live restore network prestart prep failed: {error}");
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            (record_sink)(&restore_kind.format_fallback_line(
+                expected_generation,
+                hibernate::FallbackReason::RestoreFailed,
+            ));
+            return Ok(None);
+        }
+    };
+    let t_start = Instant::now();
+    let (start_res, prestart_res) = tokio::join!(
+        runner.start_hosted_restored(prepared, hosted_settings, tokens.clone()),
+        crate::runner::PrestartedNetworkStack::start(prestart_params),
+    );
+    let mut running = match start_res {
         Ok(running) => running,
         Err(error) => {
+            if let Ok(prestarted) = prestart_res {
+                prestarted.stop().await;
+            }
             log_forwarder.abort();
             eprintln!("metal-v2 runtime: live restore start failed: {error}");
             snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
@@ -444,6 +471,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
             return Ok(None);
         }
     };
+    let restore_ms = t_start.elapsed().as_millis();
 
     let hibernate_control = Arc::new(hibernate::HibernateControl::awaiting_rebind());
     let sleep = match MetalSleepControl::attach(
@@ -461,6 +489,9 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     ) {
         Ok(sleep) => sleep,
         Err(error) => {
+            if let Ok(prestarted) = prestart_res {
+                prestarted.stop().await;
+            }
             log_forwarder.abort();
             let _ = running.stop_discarding_guest_state().await;
             snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
@@ -472,8 +503,24 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         }
     };
 
+    let t_net = Instant::now();
+    let prestarted = match prestart_res {
+        Ok(prestarted) => prestarted,
+        Err(error) => {
+            sleep.suspend_listener.abort();
+            log_forwarder.abort();
+            let _ = running.stop_discarding_guest_state().await;
+            snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
+            eprintln!("metal-v2 runtime: restored VM network prestart failed: {error}");
+            (record_sink)(&restore_kind.format_fallback_line(
+                expected_generation,
+                hibernate::FallbackReason::RestoreFailed,
+            ));
+            return Ok(None);
+        }
+    };
     if let Err(error) = running
-        .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
+        .attach_prestarted_network_worker(prestarted, &cfg.cw_binary, BOOT_TIMEOUT)
         .await
     {
         sleep.suspend_listener.abort();
@@ -487,7 +534,9 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         ));
         return Ok(None);
     }
+    let network_worker_ms = t_net.elapsed().as_millis();
 
+    let t_rebind = Instant::now();
     let rebind_deadline = tokio::time::Instant::now() + REBIND_TIMEOUT;
     let rebound = loop {
         tokio::select! {
@@ -524,6 +573,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         return Ok(None);
     }
 
+    let rebind_ms = t_rebind.elapsed().as_millis();
     snapshot_checkpoint::clear_restore_metadata(&engine_root);
     sleep
         .suspender
@@ -531,9 +581,15 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         .await;
     (record_sink)(&restore_kind.format_restored_line(expected_generation));
     eprintln!(
-        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} restore_total_ms={}",
+        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} runner_init_ms={} admit_ms={} prepare_ms={} restore_ms={} network_worker_ms={} rebind_ms={} restore_total_ms={}",
         spec.vm_id,
         expected_generation,
+        runner_init_ms,
+        admit_ms,
+        prepare_ms,
+        restore_ms,
+        network_worker_ms,
+        rebind_ms,
         t_restore.elapsed().as_millis(),
     );
 

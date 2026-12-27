@@ -26,6 +26,12 @@ pub(crate) const INLINE_CREATE_ACTIVE_PREFIX: &str = "inline-create-active:";
 /// Claim-row prefix once an inline warm create has finished and handed off
 /// cleanly so Temporal can take over the same generation without bumping it.
 pub(crate) const INLINE_CREATE_DONE_PREFIX: &str = "inline-create-done:";
+/// Claim-row prefix while an inline D3A lifecycle operation (e.g. checkpoint
+/// restore) owns a generation.
+pub(crate) const INLINE_OP_ACTIVE_PREFIX: &str = "inline-op-active:";
+/// Claim-row prefix once an inline D3A lifecycle operation has finished so
+/// Temporal can take over the same generation without bumping it.
+pub(crate) const INLINE_OP_DONE_PREFIX: &str = "inline-op-done:";
 
 pub fn inline_create_active_run_id(environment_id: &str) -> String {
     format!("{INLINE_CREATE_ACTIVE_PREFIX}{environment_id}")
@@ -35,12 +41,41 @@ pub(crate) fn inline_create_done_run_id(environment_id: &str) -> String {
     format!("{INLINE_CREATE_DONE_PREFIX}{environment_id}")
 }
 
+pub fn inline_op_active_run_id(op_kind: &str, environment_id: &str) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    format!(
+        "{INLINE_OP_ACTIVE_PREFIX}{op_kind}:{environment_id}:{}",
+        &nonce[..12]
+    )
+}
+
+pub(crate) fn inline_op_done_run_id(op_kind: &str, environment_id: &str) -> String {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    format!(
+        "{INLINE_OP_DONE_PREFIX}{op_kind}:{environment_id}:{}",
+        &nonce[..12]
+    )
+}
+
 pub(crate) fn is_inline_create_active(workflow_run_id: &str) -> bool {
     workflow_run_id.starts_with(INLINE_CREATE_ACTIVE_PREFIX)
 }
 
 pub(crate) fn is_inline_create_done(workflow_run_id: &str) -> bool {
     workflow_run_id.starts_with(INLINE_CREATE_DONE_PREFIX)
+}
+
+/// Whether `workflow_run_id` names any in-flight inline API operation
+/// (`inline-create-active:*` or `inline-op-active:*`).
+pub(crate) fn is_inline_active_claim(workflow_run_id: &str) -> bool {
+    is_inline_create_active(workflow_run_id) || workflow_run_id.starts_with(INLINE_OP_ACTIVE_PREFIX)
+}
+
+/// Whether `workflow_run_id` names any completed inline API operation
+/// (`inline-create-done:*` or `inline-op-done:*`) whose generation Temporal
+/// may take over cleanly without bumping generation.
+pub(crate) fn is_inline_done_claim(workflow_run_id: &str) -> bool {
+    is_inline_create_done(workflow_run_id) || workflow_run_id.starts_with(INLINE_OP_DONE_PREFIX)
 }
 
 #[derive(Debug)]
@@ -291,6 +326,165 @@ impl ActivityAuthority {
         )
         .bind(&self.environment_id)
         .bind(generation)
+        .bind(active)
+        .bind(&done)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Captures the environment's current generation and claim row when its
+    /// `desired_state` and `state` match, without bumping generation. Used by
+    /// inline D3A pause/resume and capture cores to fence DB commits against
+    /// concurrent lifecycle transitions (stop, destroy, resize, restore).
+    pub async fn capture_current_for_states(
+        pool: &PgPool,
+        environment_id: &str,
+        expected_desired_state: &str,
+        expected_states: &[&str],
+    ) -> anyhow::Result<Option<Self>> {
+        let current = match read_current(pool, environment_id).await {
+            Ok(current) => current,
+            Err(err) if is_authority_lost(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if current.desired_state != expected_desired_state
+            || !expected_states.contains(&current.state.as_str())
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            pool: pool.clone(),
+            environment_id: environment_id.to_owned(),
+            desired_state: current.desired_state,
+            operation_generation: current.generation,
+            claim_run: current.claim_run,
+        }))
+    }
+
+    /// Claims an inline generation fence for an in-place checkpoint restore
+    /// (`state = 'restoring'`, `desired_state = 'started'`).
+    ///
+    /// Takes over an already-finished inline claim (`is_inline_done_claim`)
+    /// without bumping `environment_operation_generation`, or allocates
+    /// generation 1 if generation is 0. Returns `Ok(None)` without mutating
+    /// anything if a live Temporal workflow run (or another active inline op)
+    /// currently holds the generation so the caller falls back cleanly to
+    /// Temporal without racing an active workflow.
+    pub async fn claim_inline_restoring(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        let active_run_id = inline_op_active_run_id("restore", environment_id);
+        let mut tx = pool.begin().await?;
+        let env_row: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT desired_state, state, environment_operation_generation
+               FROM environments
+              WHERE id = $1
+              FOR UPDATE",
+        )
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((desired_state, state, current_generation)) = env_row else {
+            return Ok(None);
+        };
+        if desired_state != "started" || state != "restoring" {
+            return Ok(None);
+        }
+        let holder: Option<String> = sqlx::query_scalar(
+            "SELECT workflow_run_id
+               FROM environment_operation_generation_claims
+              WHERE environment_id = $1 AND generation = $2
+              FOR UPDATE",
+        )
+        .bind(environment_id)
+        .bind(current_generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let claimed_generation = match holder.as_deref() {
+            Some(holder_run) if is_inline_done_claim(holder_run) => {
+                // Take over the completed inline claim in place with
+                // `scheduled_at_unix_nanos = 1` so any subsequent Temporal
+                // run can take over after `mark_inline_op_done` cleanly.
+                let updated = sqlx::query(
+                    "UPDATE environment_operation_generation_claims
+                        SET workflow_run_id = $3, scheduled_at_unix_nanos = 1
+                      WHERE environment_id = $1
+                        AND generation = $2
+                        AND workflow_run_id = $4",
+                )
+                .bind(environment_id)
+                .bind(current_generation)
+                .bind(&active_run_id)
+                .bind(holder_run)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if updated != 1 {
+                    return Ok(None);
+                }
+                release_claimed_setup_owner(&mut tx, environment_id, current_generation).await?;
+                current_generation
+            }
+            None if current_generation == 0 => {
+                let next_gen = 1_i64;
+                sqlx::query(
+                    "UPDATE environments
+                        SET environment_operation_generation = $2
+                      WHERE id = $1",
+                )
+                .bind(environment_id)
+                .bind(next_gen)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO environment_operation_generation_claims
+                         (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+                     VALUES ($1, $2, $3, 1)",
+                )
+                .bind(environment_id)
+                .bind(&active_run_id)
+                .bind(next_gen)
+                .execute(&mut *tx)
+                .await?;
+                next_gen
+            }
+            // A live Temporal workflow run (or another active inline op) holds
+            // the current generation; decline inline takeover and defer to Temporal.
+            _ => return Ok(None),
+        };
+        tx.commit().await?;
+        Ok(Some(Self {
+            pool: pool.clone(),
+            environment_id: environment_id.to_owned(),
+            desired_state,
+            operation_generation: claimed_generation,
+            claim_run: Some(active_run_id),
+        }))
+    }
+
+    /// Marks an active inline D3A operation claim (`inline-op-active:*`) done
+    /// so Temporal can take over the same generation on any later lifecycle
+    /// command or fallback handoff without bumping generation.
+    pub async fn mark_inline_op_done(&self, op_kind: &str) -> anyhow::Result<()> {
+        let Some(active) = self.claim_run.as_deref() else {
+            return Ok(());
+        };
+        if !active.starts_with(INLINE_OP_ACTIVE_PREFIX) {
+            return Ok(());
+        }
+        let done = inline_op_done_run_id(op_kind, &self.environment_id);
+        sqlx::query(
+            "UPDATE environment_operation_generation_claims
+                SET workflow_run_id = $4
+              WHERE environment_id = $1
+                AND generation = $2
+                AND workflow_run_id = $3",
+        )
+        .bind(&self.environment_id)
+        .bind(self.operation_generation)
         .bind(active)
         .bind(&done)
         .execute(&self.pool)

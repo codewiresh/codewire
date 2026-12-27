@@ -764,7 +764,7 @@ pub async fn delete_fork_capture(ctx: &WorkerContext, fork_id: &str) -> anyhow::
     delete_fork_capture_with(&ctx.pool, runtime, &placement, fork_id).await
 }
 
-pub(super) async fn delete_fork_capture_with(
+pub(crate) async fn delete_fork_capture_with(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
     placement: &Placement,

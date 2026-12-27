@@ -327,7 +327,7 @@ impl EnvironmentActivities {
                     &workflow_run_id,
                     scheduled_at_unix_nanos,
                     |holder| async move {
-                        Ok(crate::worker::activity_authority::is_inline_create_done(&holder)
+                        Ok(crate::worker::activity_authority::is_inline_done_claim(&holder)
                             .then_some(temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus::Completed))
                     },
                 ),

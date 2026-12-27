@@ -254,7 +254,8 @@ fn stage_snapshot_into_input(engine_root: &Path) -> io::Result<()> {
             Path::new(CHECKPOINT_IN),
         )
         .map_err(io::Error::other)?;
-    sync_dir(&checkpoints_path)?;
+    // Skip `sync_dir` on ephemeral one-boot restore staging: the directory is
+    // unlinked immediately after restore and discarded on crash recovery.
     Ok(())
 }
 

@@ -39,6 +39,9 @@ use crate::worker::create::direct_warm::{
 use crate::worker::create::metal_inline::{
     MetalInlineCreateContext, PrecommittedMetalBinding, try_metal_v2_inline_create,
 };
+use crate::worker::create::metal_inline_snapshot::{
+    MetalInlineSnapshotRestoreContext, try_metal_v2_inline_snapshot_restore,
+};
 use crate::worker::create::{
     CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
     load_environment_template_config_for_runtime, pool_route,
@@ -60,6 +63,9 @@ const DIRECT_INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(10);
 /// durably to Temporal. Covers warm-standby hits (~0.4 s) and golden-snapshot
 /// restores (~1.5 s) while letting cold boots hand off cleanly to Temporal.
 const METAL_INLINE_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for the inline `metal-v2` local CoW snapshot restore fast path
+/// before handing off cleanly to Temporal.
+const METAL_INLINE_SNAPSHOT_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of attempting the inline warm-create fast path after
 /// `insert_environment`.
@@ -245,6 +251,11 @@ pub(crate) enum InlineWarmPrefetch {
         preset_template_config: Option<(String, String)>,
         precommitted_binding: Option<PrecommittedMetalBinding>,
     },
+    /// Metal V2 local CoW snapshot restore (`source_snapshot_id.is_some()`)
+    /// routed into `try_metal_v2_inline_snapshot_restore` (#8839).
+    MetalSnapshotRestore {
+        preset_template_config: Option<(String, String)>,
+    },
     /// Non-preleased prefetch carrying the in-memory candidate row and preset
     /// template config.
     Standard {
@@ -287,6 +298,9 @@ impl InlineWarmPrefetch {
                 run_id,
                 preset_template_config,
                 precommitted_binding,
+            })),
+            Some(Self::MetalSnapshotRestore { .. }) => Some(Box::new(Self::MetalSnapshotRestore {
+                preset_template_config,
             })),
             Some(Self::Standard { row, .. }) => Self::standard(row, preset_template_config),
             None => Self::standard(None, preset_template_config),
@@ -530,6 +544,18 @@ fn start_metal_inline_create<'a>(
     Box::pin(try_metal_v2_inline_create(wctx, payload, authority, inline))
 }
 
+#[inline(never)]
+fn start_metal_inline_snapshot_restore<'a>(
+    wctx: &'a WorkerContext,
+    payload: &'a JobPayload,
+    authority: &'a ActivityAuthority,
+    inline: MetalInlineSnapshotRestoreContext<'a>,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<CreateHandover>>> + Send + 'a>> {
+    Box::pin(try_metal_v2_inline_snapshot_restore(
+        wctx, payload, authority, inline,
+    ))
+}
+
 async fn try_inline_metal_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
@@ -538,26 +564,45 @@ async fn try_inline_metal_create_inner(
     pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
     let accepted_at = std::time::Instant::now();
-    let (prefetched_row, prefetched_template_config, preclaimed_run_id, precommitted_binding) =
-        match prefetch.map(|b| *b) {
-            Some(InlineWarmPrefetch::PreClaimedMetal {
-                row,
-                run_id,
-                preset_template_config,
-                precommitted_binding,
-            }) => (
-                Some(*row),
-                preset_template_config,
-                Some(run_id),
-                precommitted_binding,
-            ),
-            Some(InlineWarmPrefetch::Standard {
-                row,
-                preset_template_config,
-            }) => (row.map(|r| *r), preset_template_config, None, None),
-            _ => (None, None, None, None),
-        };
+    let (
+        prefetched_row,
+        prefetched_template_config,
+        preclaimed_run_id,
+        precommitted_binding,
+        is_snapshot_restore,
+    ) = match prefetch.map(|b| *b) {
+        Some(InlineWarmPrefetch::PreClaimedMetal {
+            row,
+            run_id,
+            preset_template_config,
+            precommitted_binding,
+        }) => (
+            Some(*row),
+            preset_template_config,
+            Some(run_id),
+            precommitted_binding,
+            false,
+        ),
+        Some(InlineWarmPrefetch::MetalSnapshotRestore {
+            preset_template_config,
+        }) => (None, preset_template_config, None, None, true),
+        Some(InlineWarmPrefetch::Standard {
+            row,
+            preset_template_config,
+        }) => (row.map(|r| *r), preset_template_config, None, None, false),
+        _ => (None, None, None, None, false),
+    };
     let created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
+
+    let _capture_permit = if is_snapshot_restore {
+        match crate::worker::metal_inline_ops::default_inline_metal_limiter().try_acquire_capture()
+        {
+            Some(permit) => Some(permit),
+            None => return InlineWarmOutcome::FallbackToTemporal,
+        }
+    } else {
+        None
+    };
 
     let authority = match preclaimed_run_id {
         Some(run_id) => ActivityAuthority::from_inline_claimed(&wctx.pool, &env.id, &run_id, 1),
@@ -590,20 +635,34 @@ async fn try_inline_metal_create_inner(
         ..Default::default()
     };
 
-    let inline = MetalInlineCreateContext {
-        prefetched_row,
-        prefetched_template_config,
-        precommitted_binding,
-        org_mutation_lease,
-        created_audit,
-        accepted_at,
+    let result = if is_snapshot_restore {
+        let inline = MetalInlineSnapshotRestoreContext {
+            prefetched_row,
+            prefetched_template_config,
+            org_mutation_lease,
+            created_audit,
+            accepted_at,
+        };
+        tokio::time::timeout(
+            METAL_INLINE_SNAPSHOT_RESTORE_TIMEOUT,
+            start_metal_inline_snapshot_restore(wctx, &create_payload, &authority, inline),
+        )
+        .await
+    } else {
+        let inline = MetalInlineCreateContext {
+            prefetched_row,
+            prefetched_template_config,
+            precommitted_binding,
+            org_mutation_lease,
+            created_audit,
+            accepted_at,
+        };
+        tokio::time::timeout(
+            METAL_INLINE_CREATE_TIMEOUT,
+            start_metal_inline_create(wctx, &create_payload, &authority, inline),
+        )
+        .await
     };
-
-    let result = tokio::time::timeout(
-        METAL_INLINE_CREATE_TIMEOUT,
-        start_metal_inline_create(wctx, &create_payload, &authority, inline),
-    )
-    .await;
 
     finalize_inline_create_outcome(wctx, env, &authority, result, create_payload).await
 }
@@ -692,7 +751,8 @@ async fn try_inline_warm_create_inner(
             tracing::debug!(env = %env.id, "inline direct warm create skipped: no ready parked slot in insert tx");
             return InlineWarmOutcome::NotCandidate;
         }
-        Some(InlineWarmPrefetch::PreClaimedMetal { .. }) => {
+        Some(InlineWarmPrefetch::PreClaimedMetal { .. })
+        | Some(InlineWarmPrefetch::MetalSnapshotRestore { .. }) => {
             return InlineWarmOutcome::NotCandidate;
         }
         Some(InlineWarmPrefetch::Standard {

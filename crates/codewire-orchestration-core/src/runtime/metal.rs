@@ -795,6 +795,7 @@ impl RuntimeClaims for MetalDriver {
             .inline_binding
             .as_ref()
             .map(|spec| spec.pod_uid.clone())
+            .or_else(|| claim.claim_uid_override.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let vcpus = u32::try_from((claim.cpu_millicores.max(1_000) + 999) / 1_000).unwrap_or(1);
         let memory_mib = u32::try_from(claim.memory_mib.max(512)).unwrap_or(512);
@@ -965,7 +966,10 @@ impl RuntimeClaims for MetalDriver {
         };
 
         let attempt = match pinned_restore_endpoint {
-            Some(idx) => self.create_vm_on_endpoint(idx, &req).await?,
+            Some(idx) => {
+                self.create_vm_on_endpoint_with_sync(idx, &req, claim.sync_live_restore)
+                    .await?
+            }
             None => self.create_vm_with_failover(&req).await?,
         };
         let (idx, record, inline_binding_skipped_for_capability) = match attempt {

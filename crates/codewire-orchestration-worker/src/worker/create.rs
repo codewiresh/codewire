@@ -59,6 +59,7 @@ pub(super) mod direct_cold;
 pub mod direct_warm;
 pub(super) mod front_door_hosts;
 pub mod metal_inline;
+pub mod metal_inline_snapshot;
 pub mod pool_route;
 mod readiness;
 pub(crate) use readiness::ReadinessWaitFailed;

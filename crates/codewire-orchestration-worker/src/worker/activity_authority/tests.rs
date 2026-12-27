@@ -1292,3 +1292,126 @@ async fn claim_recovers_missing_generation_claim_only_for_terminal_destroy() {
         .unwrap();
     assert_eq!(recovered, 3);
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn claim_inline_restoring_takes_over_done_inline_claim_and_defers_to_live_temporal_run() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    let env_id = seed_environment(&pool).await;
+
+    // 1. Seed a completed inline-create claim at generation 1, then move to `restoring`.
+    let create_run = inline_create_active_run_id(&env_id);
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'restoring',
+                desired_state = 'started',
+                environment_operation_generation = 1
+          WHERE id = $1",
+    )
+    .bind(&env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO environment_operation_generation_claims
+             (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+         VALUES ($1, $2, 1, 1)",
+    )
+    .bind(&env_id)
+    .bind(&create_run)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Active inline-create claim blocks concurrent inline restore takeover.
+    assert!(
+        ActivityAuthority::claim_inline_restoring(&pool, &env_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "active inline claim must block concurrent inline restore"
+    );
+
+    // Mark inline create done -> `claim_inline_restoring` takes over gen 1 in place.
+    let done_create = inline_create_done_run_id(&env_id);
+    sqlx::query(
+        "UPDATE environment_operation_generation_claims
+            SET workflow_run_id = $2
+          WHERE environment_id = $1 AND generation = 1",
+    )
+    .bind(&env_id)
+    .bind(&done_create)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let restore_auth = ActivityAuthority::claim_inline_restoring(&pool, &env_id)
+        .await
+        .unwrap()
+        .expect("done inline claim must allow inline restoring takeover");
+    assert_eq!(restore_auth.operation_generation(), 1);
+    assert!(is_inline_active_claim(restore_auth.claim_run().unwrap()));
+
+    // Marking inline op done lets a subsequent Temporal run take over gen 1 cleanly.
+    restore_auth.mark_inline_op_done("restore").await.unwrap();
+    let taken_gen = ActivityAuthority::claim_after_holder(
+        &pool,
+        &env_id,
+        "temporal-run-after-inline",
+        50,
+        |holder| async move {
+            Ok(is_inline_done_claim(&holder).then_some(WorkflowExecutionStatus::Completed))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        taken_gen, 1,
+        "Temporal must take over a completed inline-op claim without bumping generation"
+    );
+
+    // While a live Temporal run holds generation 1, inline restore MUST decline.
+    assert!(
+        ActivityAuthority::claim_inline_restoring(&pool, &env_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "inline restore must defer to a live Temporal workflow run"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn capture_current_for_states_fences_stale_inline_mutation_after_generation_bump() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    let env_id = seed_environment(&pool).await;
+
+    let gen1 = ActivityAuthority::claim(&pool, &env_id, "run-1", 10)
+        .await
+        .unwrap();
+    assert_eq!(gen1, 1);
+
+    let fence =
+        ActivityAuthority::capture_current_for_states(&pool, &env_id, "started", &["running"])
+            .await
+            .unwrap()
+            .expect("running environment should yield a generation fence");
+
+    // A concurrent lifecycle command bumps generation to 2.
+    let gen2 = ActivityAuthority::claim(&pool, &env_id, "run-2", 20)
+        .await
+        .unwrap();
+    assert_eq!(gen2, 2);
+
+    // Attempting to lock a transaction under the stale gen-1 fence MUST fail closed.
+    let mut tx = pool.begin().await.unwrap();
+    let err = fence
+        .lock_transaction_for_states(&mut tx, &["running"])
+        .await
+        .unwrap_err();
+    assert!(is_authority_lost(&err));
+}
