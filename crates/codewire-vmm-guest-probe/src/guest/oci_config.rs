@@ -216,7 +216,7 @@ fn workspace_oci_config_with_options(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn workspace_oci_config_with_all_options(
+pub(super) fn workspace_oci_config_with_all_options(
     plan: &WorkspacePlan,
     cw_asset: bool,
     workload_may_become_root: bool,

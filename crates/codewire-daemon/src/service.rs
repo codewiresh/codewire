@@ -33,6 +33,10 @@ const ATTACH_SESSION_FINAL_SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PENDING_ATTACH_INPUT_BYTES: usize = 1024 * 1024;
 /// Largest input write that consecutive Input frames are joined into.
 const MAX_COALESCED_ATTACH_INPUT: usize = 32 * 1024;
+/// Minimum payload size (64 KiB) for offloading guest file reads and writes
+/// onto Tokio's blocking pool so pipelined bulk transfers never starve the
+/// Tokio I/O threads driving tonic/h2 over vsock.
+const BULK_FILE_IO_OFFLOAD_BYTES: usize = 64 * 1024;
 /// What a held message other than input counts against the bound.
 const ATTACH_CONTROL_COST: usize = 64;
 
@@ -1054,10 +1058,9 @@ impl DaemonService for DaemonServiceImpl {
         self.require_guest()?;
         self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
-        // Offload bulk reads (unbounded or >= 64 KiB) to the blocking pool so
-        // concurrent 1 MiB download read-aheads never starve the Tokio I/O
-        // threads flushing tonic/h2 DATA frames over vsock.
-        let data = if request.length == 0 || request.length >= 64 * 1024 {
+        let data = if request.length == 0
+            || usize::try_from(request.length).is_ok_and(|len| len >= BULK_FILE_IO_OFFLOAD_BYTES)
+        {
             let config = self.config.clone();
             tokio::task::spawn_blocking(move || {
                 files::as_workload_user(&config, || {
@@ -1084,10 +1087,22 @@ impl DaemonService for DaemonServiceImpl {
         self.require_guest()?;
         self.require_non_confidential_control_plane(&request)?;
         let request = request.into_inner();
-        let bytes_written = files::as_workload_user(&self.config, || {
-            files::write(&self.config, &request.path, request.offset, &request.data)
-        })
-        .map_err(status_from_file_error)?;
+        let bytes_written = if request.data.len() >= BULK_FILE_IO_OFFLOAD_BYTES {
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                files::as_workload_user(&config, || {
+                    files::write(&config, &request.path, request.offset, &request.data)
+                })
+            })
+            .await
+            .map_err(|error| Status::internal(format!("file write task failed: {error}")))?
+            .map_err(status_from_file_error)?
+        } else {
+            files::as_workload_user(&self.config, || {
+                files::write(&self.config, &request.path, request.offset, &request.data)
+            })
+            .map_err(status_from_file_error)?
+        };
         Ok(Response::new(v1::WriteResponse { bytes_written }))
     }
 

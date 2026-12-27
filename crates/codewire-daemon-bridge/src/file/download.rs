@@ -15,13 +15,13 @@ use super::FileBackend;
 use super::window::StreamWindowBudget;
 use crate::client::{DaemonClient, DaemonClientError, v1};
 
-pub(super) const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
-// Initial read size matches one public chunk so the first chunk streams to the
-// HTTP client immediately without waiting for a full 1 MiB read-ahead batch or
-// contending with 15 later reads on the shared guest vsock HTTP/2 tunnel.
-pub(super) const DOWNLOAD_FIRST_READ_BYTES: i64 = DOWNLOAD_CHUNK_BYTES as i64;
+// Match steady-state daemon read size (1 MiB) so every daemon read moves
+// zero-copy into the Connect-RPC response frame without 4x chunk copies or
+// extra framing overhead, while the first read stays 256 KiB for fast TTFB.
+pub(super) const DOWNLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+pub(super) const DOWNLOAD_FIRST_READ_BYTES: i64 = 256 * 1024;
 // One daemon read is one round trip to the sandbox, which may be in another
-// site, so steady-state reads carry multiple public chunks.
+// site, so steady-state reads carry a full public chunk.
 pub(super) const DOWNLOAD_READ_BYTES: i64 = 1024 * 1024;
 // Bound in-flight read-ahead memory to 16 MiB per active download stream
 // (further bounded replica-wide by `StreamWindowBudget`) to saturate high-BDP

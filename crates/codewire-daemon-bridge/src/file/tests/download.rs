@@ -59,7 +59,13 @@ async fn download_streams_the_whole_file_uncompressed() {
             _ => panic!("only chunks follow the file information"),
         }
     }
-    assert_eq!(chunks, payload.len().div_ceil(DOWNLOAD_CHUNK_BYTES));
+    let first_read = usize::try_from(crate::file::download::DOWNLOAD_FIRST_READ_BYTES).unwrap();
+    let expected_chunks = if payload.len() <= first_read {
+        1
+    } else {
+        1 + (payload.len() - first_read).div_ceil(DOWNLOAD_CHUNK_BYTES)
+    };
+    assert_eq!(chunks, expected_chunks);
     assert_eq!(received, payload);
 
     // Small file (<= DOWNLOAD_CHUNK_BYTES) takes the single-chunk zero-copy path.
@@ -248,9 +254,10 @@ fn download_read_ahead_slow_start_ramps_smoothly_to_full_window() {
         next_read_ahead_target,
     };
 
+    assert_eq!(DOWNLOAD_FIRST_READ_BYTES, 256 * 1024);
     assert_eq!(
-        DOWNLOAD_FIRST_READ_BYTES,
-        i64::try_from(DOWNLOAD_CHUNK_BYTES).unwrap()
+        i64::try_from(DOWNLOAD_CHUNK_BYTES).unwrap(),
+        crate::file::download::DOWNLOAD_READ_BYTES
     );
     let mut target = 1_usize;
     let mut sequence = vec![target];

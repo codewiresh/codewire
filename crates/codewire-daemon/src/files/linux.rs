@@ -1,9 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use codewire_daemon_proto::daemon::v1;
@@ -976,7 +976,6 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
         open_confined_target(config, path, OFlags::RDONLY, Mode::empty(), true, false)?;
     let size = file.metadata()?.len();
     let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
-    file.seek(SeekFrom::Start(offset_u64))?;
     let available = size.saturating_sub(offset_u64);
     let to_read = if length > 0 {
         let len_u64 = u64::try_from(length).map_err(|_| FileError::InvalidLength)?;
@@ -984,6 +983,32 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
     } else {
         available
     };
+    if to_read == 0 {
+        return Ok(Vec::new());
+    }
+    // Use `pread` directly into an exact-sized buffer for bounded reads up to
+    // `READ_PREALLOC_CAP_BYTES` to avoid `lseek` and `read_to_end` growth probes.
+    if length > 0
+        && let Ok(exact_len) = usize::try_from(to_read)
+        && exact_len <= READ_PREALLOC_CAP_BYTES
+    {
+        let mut data = vec![0_u8; exact_len];
+        let mut filled = 0_usize;
+        while filled < exact_len {
+            let read_offset = offset_u64
+                .checked_add(u64::try_from(filled).map_err(|_| FileError::InvalidOffset)?)
+                .ok_or(FileError::InvalidOffset)?;
+            match file.read_at(&mut data[filled..], read_offset) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        data.truncate(filled);
+        return Ok(data);
+    }
+    file.seek(SeekFrom::Start(offset_u64))?;
     let mut data = Vec::with_capacity(
         usize::try_from(to_read)
             .unwrap_or(usize::MAX)
@@ -1001,10 +1026,10 @@ pub fn write(config: &Config, path: &str, offset: i64, data: &[u8]) -> Result<i6
     if offset < 0 {
         return Err(FileError::InvalidOffset);
     }
-    let (_target, mut file) =
+    let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
+    let (_target, file) =
         open_confined_target(config, path, OFlags::WRONLY, Mode::empty(), true, false)?;
-    file.seek(SeekFrom::Start(offset as u64))?;
-    file.write_all(data)?;
+    file.write_all_at(data, offset_u64)?;
     Ok(i64::try_from(data.len()).unwrap_or(i64::MAX))
 }
 

@@ -403,5 +403,33 @@ mod tests {
                 "guest dockerd cgroup v1 hierarchy must bind {required}; got {controllers:?}"
             );
         }
+        // Standard non-confidential VMs must simultaneously enable delegated
+        // writable cgroup v2 (`memory`, `io`, `cpuset` unbound in v1) and
+        // allow `/dev/fuse` (`c 10:229`) for `fuse-overlayfs` without breaking
+        // guest `docker run --cpus`.
+        for cgroup2_free in ["memory", "io", "cpuset"] {
+            assert!(
+                !controllers.contains(&cgroup2_free),
+                "{cgroup2_free} must stay unbound in v1 for delegated cgroup v2"
+            );
+        }
+        assert!(crate::guest::systemd_init::delegated_cgroup2_active(
+            true, false, true, false
+        ));
+        let plan = crate::guest::tests::test_workspace_plan();
+        let oci: serde_json::Value = serde_json::from_slice(
+            &crate::guest::oci_config::workspace_oci_config_with_all_options(
+                &plan, true, true, true, false, false, false,
+            )
+            .expect("standard hosted OCI config"),
+        )
+        .expect("parse OCI config");
+        let devices = oci["linux"]["devices"].as_array().expect("devices array");
+        assert!(
+            devices
+                .iter()
+                .any(|d| d["path"] == "/dev/fuse" && d["major"] == 10 && d["minor"] == 229),
+            "standard hosted workspace must expose /dev/fuse (c 10:229) for fuse-overlayfs"
+        );
     }
 }
