@@ -2297,6 +2297,13 @@ fn top_level_help_groups_every_visible_command_once() {
     }
     let everyday = crate::cli_command().render_help().to_string();
     assert!(everyday.contains("`cw help --all` lists every command"));
+    let everyday_rows = help_rows(&everyday);
+    for name in ["identity", "tailscale"] {
+        assert!(
+            everyday_rows.iter().any(|(_, row)| row == name),
+            "{name} should appear in everyday `cw --help`"
+        );
+    }
 }
 
 #[test]

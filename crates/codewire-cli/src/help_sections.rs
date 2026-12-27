@@ -48,8 +48,10 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "artifacts",
             "credentials",
             "secrets",
+            "identity",
             "policy",
             "proxy",
+            "tailscale",
         ],
     ),
     HelpSection::everyday(
@@ -59,7 +61,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
     HelpSection::full(
         "Account and organization",
         &[
-            "server", "logout", "whoami", "auth", "org", "identity", "cache", "api-keys", "cost",
+            "server", "logout", "whoami", "auth", "org", "cache", "api-keys", "cost",
         ],
     ),
     HelpSection::full("Session controls", &["send", "wait", "interrupt", "steer"]),
@@ -80,7 +82,6 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "nuke",
             "refresh-skills",
             "checkpoint",
-            "tailscale",
             "local-https",
         ],
     ),
