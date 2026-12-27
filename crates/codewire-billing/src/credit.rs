@@ -254,6 +254,12 @@ const BYTES_PER_GIB: i128 = 1_073_741_824;
 const DENOMINATOR: i128 = 1_000 * 1_024 * HOUR_MICROSECONDS * (BASIS_POINTS_FULL as i128);
 const SNAPSHOT_DENOMINATOR: i128 = BYTES_PER_GIB * HOUR_MICROSECONDS;
 
+/// Free stored snapshot storage allowance per organization (`10 GiB`),
+/// matching Fly.io volume snapshot pricing (`$0.08/GiB-month`, first 10 GiB
+/// free per organization).
+pub const SNAPSHOT_STORAGE_FREE_GIB: i64 = 10;
+pub const SNAPSHOT_STORAGE_FREE_BYTES: i64 = SNAPSHOT_STORAGE_FREE_GIB * (1_i64 << 30);
+
 /// One ready stored snapshot's billed size and the time to draw for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotWindow {
@@ -263,8 +269,17 @@ pub struct SnapshotWindow {
     pub microseconds: i64,
 }
 
+/// One ready stored snapshot's billed size over a relative interval
+/// `[from_micros, to_micros]` for concurrent free-allowance metering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotInterval {
+    pub size_bytes: i64,
+    pub from_micros: i64,
+    pub to_micros: i64,
+}
+
 /// What stored snapshots cost at `rate_nano_eur_per_gib_hour`, in nano-euros,
-/// rounded down once across all windows.
+/// rounded down once across all windows (without applying a free allowance).
 pub fn snapshot_storage_usage_nano_eur(
     rate_nano_eur_per_gib_hour: i64,
     windows: &[SnapshotWindow],
@@ -281,6 +296,55 @@ pub fn snapshot_storage_usage_nano_eur(
             bytes.saturating_mul(rate).saturating_mul(time)
         })
         .sum();
+    i64::try_from(numerator / SNAPSHOT_DENOMINATOR).unwrap_or(i64::MAX)
+}
+
+/// What an organization's stored snapshots cost at `rate_nano_eur_per_gib_hour`
+/// after subtracting the concurrent `free_bytes` allowance (default 10 GiB per
+/// organization), rounded down once across all intervals.
+pub fn snapshot_storage_usage_with_free_allowance_nano_eur(
+    rate_nano_eur_per_gib_hour: i64,
+    free_bytes: i64,
+    intervals: &[SnapshotInterval],
+) -> i64 {
+    let rate = i128::from(rate_nano_eur_per_gib_hour.max(0));
+    if rate == 0 || intervals.is_empty() {
+        return 0;
+    }
+    let free = i128::from(free_bytes.max(0));
+    let mut events: Vec<(i64, i128)> = Vec::with_capacity(intervals.len() * 2);
+    for iv in intervals {
+        if iv.size_bytes <= 0 || iv.to_micros <= iv.from_micros {
+            continue;
+        }
+        let bytes = i128::from(iv.size_bytes);
+        events.push((iv.from_micros, bytes));
+        events.push((iv.to_micros, -bytes));
+    }
+    if events.is_empty() {
+        return 0;
+    }
+    events.sort_unstable_by_key(|(t, _)| *t);
+
+    let mut active_bytes: i128 = 0;
+    let mut numerator: i128 = 0;
+    let mut idx = 0;
+    while idx < events.len() {
+        let t = events[idx].0;
+        while idx < events.len() && events[idx].0 == t {
+            active_bytes += events[idx].1;
+            idx += 1;
+        }
+        if idx < events.len() {
+            let next_t = events[idx].0;
+            let dt = i128::from(next_t) - i128::from(t);
+            let billable = active_bytes - free;
+            if dt > 0 && billable > 0 {
+                numerator =
+                    numerator.saturating_add(billable.saturating_mul(rate).saturating_mul(dt));
+            }
+        }
+    }
     i64::try_from(numerator / SNAPSHOT_DENOMINATOR).unwrap_or(i64::MAX)
 }
 
@@ -469,11 +533,14 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
             },
         )
         .collect();
-    let snapshot_windows: Vec<SnapshotWindow> = due_snapshots
+    let snapshot_base = due_snapshots.iter().map(|row| row.2).min().unwrap_or(now);
+    let snapshot_intervals: Vec<SnapshotInterval> = due_snapshots
         .iter()
-        .map(|(_, size_bytes, from, to)| SnapshotWindow {
+        .map(|(_, size_bytes, from, to)| SnapshotInterval {
             size_bytes: *size_bytes,
-            microseconds: i64::try_from((*to - *from).whole_microseconds()).unwrap_or(i64::MAX),
+            from_micros: i64::try_from((*from - snapshot_base).whole_microseconds()).unwrap_or(0),
+            to_micros: i64::try_from((*to - snapshot_base).whole_microseconds())
+                .unwrap_or(i64::MAX),
         })
         .collect();
     let rates = Rates {
@@ -491,10 +558,13 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     let amount = if rate_card == UNLIMITED_RATE_CARD {
         0
     } else {
-        usage_nano_eur(rates, &windows).saturating_add(snapshot_storage_usage_nano_eur(
-            rates.snapshot_storage_per_gib_hour,
-            &snapshot_windows,
-        ))
+        usage_nano_eur(rates, &windows).saturating_add(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rates.snapshot_storage_per_gib_hour,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &snapshot_intervals,
+            ),
+        )
     };
     if amount > 0 {
         let started = due
@@ -2575,8 +2645,8 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        // ~20 GiB * 1h * 150_000 = 3_000_000 nano-EUR (allow small clock drift between INSERT and draw).
-        let expected_first = 20 * rate_a;
+        // 20 GiB total minus 10 GiB free allowance = 10 GiB billable * 1h * 150_000 = 1_500_000.
+        let expected_first = (20 - SNAPSHOT_STORAGE_FREE_GIB) * rate_a;
         assert!(
             (-balance_after_first - expected_first).abs() < 20_000,
             "expected ~{expected_first}, got {}",
@@ -2628,7 +2698,7 @@ mod tests {
         let second = draw_organization(&pool, &fixture.organization_id)
             .await
             .unwrap();
-        let expected_second = 20 * rate_b;
+        let expected_second = (20 - SNAPSHOT_STORAGE_FREE_GIB) * rate_b;
         assert!(
             (second - expected_second).abs() < 20_000,
             "expected ~{expected_second} at updated rate, got {second}"
@@ -4043,6 +4113,97 @@ mod tests {
         }
         .with_discount_bps(3_000);
         assert_eq!(discounted.snapshot_storage_per_gib_hour, 140_000);
+    }
+
+    #[test]
+    fn snapshot_storage_free_allowance_waives_first_10_gib_and_bills_overage() {
+        let gib = 1_i64 << 30;
+        // $0.08/GiB-month at 730 hours/month.
+        let rate = 109_589;
+
+        // 10 GiB single snapshot or two 5 GiB snapshots are completely free.
+        assert_eq!(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rate,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &[SnapshotInterval {
+                    size_bytes: 10 * gib,
+                    from_micros: 0,
+                    to_micros: HOUR,
+                }]
+            ),
+            0
+        );
+        assert_eq!(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rate,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &[
+                    SnapshotInterval {
+                        size_bytes: 5 * gib,
+                        from_micros: 0,
+                        to_micros: HOUR,
+                    },
+                    SnapshotInterval {
+                        size_bytes: 5 * gib,
+                        from_micros: 0,
+                        to_micros: HOUR,
+                    },
+                ]
+            ),
+            0
+        );
+
+        // 20 GiB for 1 hour bills only the 10 GiB above the free allowance.
+        assert_eq!(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rate,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &[SnapshotInterval {
+                    size_bytes: 20 * gib,
+                    from_micros: 0,
+                    to_micros: HOUR,
+                }]
+            ),
+            10 * rate
+        );
+
+        // Staggered overlap: 8 GiB for [0, 1h] + 6 GiB added at 30m -> [0, 30m] is 8 GiB (free),
+        // [30m, 1h] is 14 GiB (4 GiB billable for 0.5h = 2 GiB-hours).
+        let half_hour = HOUR / 2;
+        assert_eq!(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rate,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &[
+                    SnapshotInterval {
+                        size_bytes: 8 * gib,
+                        from_micros: 0,
+                        to_micros: HOUR,
+                    },
+                    SnapshotInterval {
+                        size_bytes: 6 * gib,
+                        from_micros: half_hour,
+                        to_micros: HOUR,
+                    },
+                ]
+            ),
+            2 * rate
+        );
+
+        // 11 GiB for a full 730-hour month bills 1 GiB-month = ~$0.08 ($0.07999997).
+        assert_eq!(
+            snapshot_storage_usage_with_free_allowance_nano_eur(
+                rate,
+                SNAPSHOT_STORAGE_FREE_BYTES,
+                &[SnapshotInterval {
+                    size_bytes: 11 * gib,
+                    from_micros: 0,
+                    to_micros: 730 * HOUR,
+                }]
+            ),
+            79_999_970
+        );
     }
 
     #[test]

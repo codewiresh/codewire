@@ -466,8 +466,11 @@ Issue: #4370 (hosted snapshots on Production; forks landed in #3754).
   and `cw ls` lists the fork as its own sandbox.
 - **Gotchas:**
   - Limits accepted for launch (#4370, 2026-11-12): a snapshot stays on one
-    storage node and is not backed up, so it is lost with that node;
-    snapshots are not billed; an organization can hold 32.
+    storage node and is not backed up, so it is lost with that node; an
+    organization can hold 32.
+  - Snapshot storage billing (2026-12-27): stored ready snapshots are billed
+    at $0.08/GiB-month on the Regular rate card with the first 10 GiB/month
+    free per organization (not yet observed on Dev).
   - A fork starts on the snapshot's node. While that node is unavailable, a
     fork waits (#4371).
   - Codewire's delivered sign-ins are cleared from a snapshot. Anything

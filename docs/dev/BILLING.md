@@ -215,9 +215,13 @@ Every ready hosted snapshot (`hosted_snapshots.state = 'ready'` with
 `size_bytes > 0`) is metered per GiB-hour on the same 60-second credit draw
 loop as `sandbox_running_sessions`, using the snapshot's recorded billed size
 (`hosted_snapshots.size_bytes`, which excludes internal PVC headroom) at
-`billing_rate_cards.snapshot_storage_nano_eur_per_gib_hour` (scaled by
-`organizations.usage_discount_bps`; `0` on `unlimited`). Each snapshot tracks
-its own `hosted_snapshots.credit_drawn_through` watermark inside the same
+`billing_rate_cards.snapshot_storage_nano_eur_per_gib_hour` (default `$0.08/GiB-month`
+on `regular` at 730 hours/month, scaled by `organizations.usage_discount_bps`;
+`0` on `unlimited`).
+
+The first **10 GiB** of concurrent ready snapshot storage per organization is
+free; only stored bytes above 10 GiB accrue charges. Each snapshot tracks its
+own `hosted_snapshots.credit_drawn_through` watermark inside the same
 transaction as the `usage` ledger draw so restarts and concurrent ticks never
 double-charge. Snapshots in `capturing`, `failed`, or `deleting` state—and
 deleted snapshots—accrue nothing.

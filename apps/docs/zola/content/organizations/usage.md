@@ -1,7 +1,7 @@
 ---
 title: Usage and costs
 description: Per-second billing for cloud sandboxes, checking balance with cw cost, what happens when credit runs out, and the Billing page.
-updated: 2026-12-21
+updated: 2026-12-27
 weight: 4
 aliases: ["/reference/subscription-plans"]
 ---
@@ -18,6 +18,7 @@ cw cost --output json      # machine-readable output
 
 - **No seats or minimums:** you only pay for active cloud sandbox compute (vCPU, memory, and disk, metered per second).
 - **Stopped sandboxes are free:** stopping a sandbox keeps its disk and stops billing immediately.
+- **Snapshot storage:** the first **10 GiB/month** of stored cloud snapshots per organization is free; additional stored snapshot capacity is billed at **$0.08/GiB-month** and stops immediately when you delete a snapshot.
 - **Rates:** standard rates are on the [pricing page](https://codewire.sh/pricing); your org's exact rates appear in `cw cost` and the dashboard's **Billing** page.
 
 See [Resources and limits](@/environments/resources.md) for active sandbox quotas.

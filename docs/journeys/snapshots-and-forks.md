@@ -112,8 +112,12 @@ Issues: #4370 (hosted snapshots on Production; forks landed in #3754), #4379
   "credit_exhausted"`.
 - **Gotchas:**
   - Limits accepted for launch (#4370, 2026-11-12): a snapshot stays on one
-    storage node and is not backed up, so it is lost with that node;
-    snapshots are not billed; an organization can hold 32.
+    storage node and is not backed up, so it is lost with that node; an
+    organization can hold 32.
+  - Snapshot storage billing (2026-12-27): stored ready snapshots are billed
+    at $0.08/GiB-month on the Regular rate card with the first 10 GiB/month
+    free per organization; deleting a snapshot stops accrual immediately (not
+    yet observed on Dev).
   - Codewire's delivered sign-ins are cleared from a snapshot. Anything
     else on the disk, such as a `.env` file, is kept.
   - Snapshot creates share the rate limit that sandbox creates and starts use

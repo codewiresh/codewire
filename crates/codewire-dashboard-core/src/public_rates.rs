@@ -349,6 +349,9 @@ pub struct PricingRatesView {
     pub disk: String,
     pub parked_storage: String,
     pub snapshot_storage: String,
+    /// Stored snapshot storage price per GiB-month in normal dollars (e.g.
+    /// "$0.08"), derived from the hourly rate card using a 730-hour month.
+    pub snapshot_storage_monthly: String,
     /// The default size's hourly cost of each resource and their total, as
     /// the calculator writes them ("$0.072").
     pub cpu_cost: String,
@@ -383,6 +386,7 @@ impl PricingRatesView {
             disk: rate_euros(rates.disk),
             parked_storage: rate_euros(rates.parked_storage),
             snapshot_storage: rate_euros(rates.snapshot_storage),
+            snapshot_storage_monthly: monthly_storage_cost_text(rates.snapshot_storage),
             cpu_cost: cost_text(cpu_cost),
             memory_cost: cost_text(memory_cost),
             disk_cost: cost_text(disk_cost),
@@ -443,6 +447,21 @@ fn cost_text(nano_eur: u64) -> String {
     format!("$0.{}", digits.trim_end_matches('0'))
 }
 
+/// Formats an hourly GiB rate as a monthly dollar price (730 hours/month),
+/// rounded to the nearest cent when >= $0.01 (e.g. 109,589 -> "$0.08").
+fn monthly_storage_cost_text(nano_per_gib_hour: u64) -> String {
+    const HOURS_PER_MONTH: u128 = 730;
+    if nano_per_gib_hour == 0 {
+        return "$0".into();
+    }
+    let monthly_nano = u128::from(nano_per_gib_hour) * HOURS_PER_MONTH;
+    let cents = (monthly_nano + u128::from(NANO_EUR_PER_CENT) / 2) / u128::from(NANO_EUR_PER_CENT);
+    if cents > 0 {
+        return format!("${}.{:02}", cents / 100, cents % 100);
+    }
+    cost_text(u64::try_from(monthly_nano).unwrap_or(u64::MAX))
+}
+
 /// The rates the `pricing.html` design fixture shows, as an example.
 pub fn fixture_rates() -> PricingRatesView {
     PricingRatesView::of(Rates {
@@ -453,7 +472,7 @@ pub fn fixture_rates() -> PricingRatesView {
         memory: 5_000_000,
         disk: 100_000,
         parked_storage: 0,
-        snapshot_storage: 0,
+        snapshot_storage: 109_589,
         gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
         plans: Vec::new(),
     })
@@ -533,6 +552,9 @@ mod tests {
             [view.cpu_cost, view.memory_cost, view.disk_cost, view.total],
             ["$0.02", "$0.04", "$0.012", "$0.072"]
         );
+        assert_eq!(view.snapshot_storage_monthly, "$0.08");
+        assert_eq!(monthly_storage_cost_text(0), "$0");
+        assert_eq!(monthly_storage_cost_text(109_589), "$0.08");
     }
 
     /// A read that answers `answer` and counts its calls.

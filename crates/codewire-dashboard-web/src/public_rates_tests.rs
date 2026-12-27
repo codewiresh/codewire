@@ -53,6 +53,7 @@ async fn the_pricing_page_shows_billings_rates_or_none() {
         cpu_nano_eur_per_vcpu_hour: 50_000_000,
         memory_nano_eur_per_gib_hour: 14_100_000,
         disk_nano_eur_per_gib_hour: 87_000,
+        snapshot_storage_nano_eur_per_gib_hour: 109_589,
         gvisor_compute_multiplier_bps: 6_000,
         plans: vec![
             PublicPlanDefinition {
@@ -88,6 +89,10 @@ async fn the_pricing_page_shows_billings_rates_or_none() {
     assert!(html.contains(r#"data-rate-memory="0.0141""#));
     assert!(html.contains(r#"data-rate-disk="0.000087""#));
     assert!(html.contains("$0.05 per vCPU-hour"));
+    assert!(html.contains("$0.08 / GiB-mo"));
+    assert!(html.contains("First 10 GiB/month free per organization"));
+    assert!(!html.to_ascii_lowercase().contains("nano-dollar"));
+    assert!(!html.to_ascii_lowercase().contains("nano-usd"));
     assert!(html.contains(r#"data-pricing-cost="total">$0.2232</output>"#));
     assert!(html.contains("Up to 75 concurrent sandboxes"));
     assert!(html.contains("Up to 180 creates/min · 1,800/hr"));

@@ -333,8 +333,8 @@
             <thead>
               <tr>
                 <th scope="col">Resource</th>
-                <th scope="col">gVisor<span>Budget agent execution</span></th>
-                <th scope="col" class="is-featured">Shared VM<span>Default, full Linux VM with Docker</span></th>
+                <th scope="col" class="is-featured">Shared VM<span>Default · full Linux VM with Docker</span></th>
+                <th scope="col">gVisor<span>gVisor only · budget agent execution</span></th>
                 <th scope="col">Reserved VM<span>1:1 CPU reservation</span></th>
                 <th scope="col">Confidential VM<span>1:1 CPU with AMD SEV-SNP</span></th>
               </tr>
@@ -342,36 +342,43 @@
             <tbody>
               <tr>
                 <th scope="row">vCPU / hour</th>
-                <td class="m">${{ rates.gvisor_cpu }}</td>
                 <td class="m is-featured">${{ rates.cpu }}</td>
+                <td class="m">${{ rates.gvisor_cpu }}</td>
                 <td class="m">${{ rates.reserved_cpu }}</td>
                 <td class="m">${{ rates.confidential_cpu }}</td>
               </tr>
               <tr>
                 <th scope="row">RAM GB / hour</th>
-                <td class="m">${{ rates.memory }}</td>
                 <td class="m is-featured">${{ rates.memory }}</td>
+                <td class="m">${{ rates.memory }}</td>
                 <td class="m">${{ rates.memory }}</td>
                 <td class="m">${{ rates.memory }}</td>
               </tr>
               <tr>
                 <th scope="row">Disk GB / hour</th>
-                <td class="m">${{ rates.disk }}</td>
                 <td class="m is-featured">${{ rates.disk }}</td>
+                <td class="m">${{ rates.disk }}</td>
                 <td class="m">${{ rates.disk }}</td>
                 <td class="m">${{ rates.disk }}</td>
               </tr>
               <tr>
+                <th scope="row">Snapshots / GiB-month<small>First 10 GiB/month free per org</small></th>
+                <td class="m is-featured">{{ rates.snapshot_storage_monthly }}</td>
+                <td class="m">{{ rates.snapshot_storage_monthly }}</td>
+                <td class="m">{{ rates.snapshot_storage_monthly }}</td>
+                <td class="m">{{ rates.snapshot_storage_monthly }}</td>
+              </tr>
+              <tr>
                 <th scope="row">2 CPU / 8 GB / 120 GB</th>
-                <td class="m">{{ rates.gvisor_2_8_120 }}/hr</td>
                 <td class="m is-featured">{{ rates.shared_2_8_120 }}/hr</td>
+                <td class="m">{{ rates.gvisor_2_8_120 }}/hr</td>
                 <td class="m">{{ rates.reserved_2_8_120 }}/hr</td>
                 <td class="m">{{ rates.confidential_2_8_120 }}/hr</td>
               </tr>
               <tr>
                 <th scope="row">4 CPU / 8 GB / 120 GB</th>
-                <td class="m">{{ rates.gvisor_4_8_120 }}/hr</td>
                 <td class="m is-featured">{{ rates.shared_4_8_120 }}/hr</td>
+                <td class="m">{{ rates.gvisor_4_8_120 }}/hr</td>
                 <td class="m">{{ rates.reserved_4_8_120 }}/hr</td>
                 <td class="m">{{ rates.confidential_4_8_120 }}/hr</td>
               </tr>
@@ -390,8 +397,8 @@
           <div class="ca-pr-calc-group" hidden data-pricing-controls>
             <p class="ca-pr-calc-label">Compute tier</p>
             <div class="seg-pills" role="group" aria-label="Compute tier">
-              <button type="button" class="cw-site-segment" data-tier="gvisor" aria-pressed="false">gVisor</button>
               <button type="button" class="cw-site-segment" data-tier="standard" aria-pressed="true">Shared VM</button>
+              <button type="button" class="cw-site-segment" data-tier="gvisor" aria-pressed="false">gVisor</button>
               <button type="button" class="cw-site-segment" data-tier="reserved" aria-pressed="false">Reserved VM</button>
               <button type="button" class="cw-site-segment" data-tier="confidential" aria-pressed="false">Confidential VM</button>
             </div>
@@ -570,6 +577,15 @@
               <td class="is-featured"><span class="ca-pr-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
               <td><span class="ca-pr-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
               <td><span class="ca-pr-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            </tr>
+            <tr>
+              <th scope="row">Snapshot storage<small>First 10 GiB/month free per organization</small></th>
+              <td>Your machine</td>
+              <td>{% if let Some(rates) = rates %}{{ rates.snapshot_storage_monthly }} / GiB-mo{% else %}Per GiB-month{% endif %}</td>
+              <td>{% if let Some(rates) = rates %}{{ rates.snapshot_storage_monthly }} / GiB-mo{% else %}Per GiB-month{% endif %}</td>
+              <td class="is-featured">{% if let Some(rates) = rates %}{{ rates.snapshot_storage_monthly }} / GiB-mo{% else %}Per GiB-month{% endif %}</td>
+              <td>{% if let Some(rates) = rates %}{{ rates.snapshot_storage_monthly }} / GiB-mo{% else %}Per GiB-month{% endif %}</td>
+              <td>Volume pricing</td>
             </tr>
             <tr>
               <th scope="row">Concurrent sandboxes</th>
