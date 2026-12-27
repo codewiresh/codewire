@@ -628,10 +628,24 @@ impl EgressBroker for IpcEgressBroker {
     }
 
     fn supports_outbound_udp(&self) -> bool {
-        true
+        // The hosted Pod's own broker (`HOSTED_BROKER`) carries only platform
+        // TCP peers plus the narrow tailnet `:31000` UDP bridge; it never
+        // carries opt-in workload UDP (#6844). Keeping `UdpSessionRuntime`
+        // disabled here routes non-bridge guest UDP (including the guest
+        // daemon's startup DNS lockdown self-check to the cluster's RFC1918
+        // DNS service IP) through `refuse_udp`, recording `udp_not_carried`
+        // instead of `protected_address` and replying immediately with ICMP
+        // Admin Prohibited.
+        self.addresses != SessionAddresses::HOSTED_BROKER
     }
 
     async fn authorize_udp(&self, flow: UdpFlow) -> io::Result<()> {
+        if !self.supports_outbound_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outbound workload UDP is disabled on the hosted Pod broker",
+            ));
+        }
         let destination = crate::session::udp_runtime::admit_guest_udp_flow(self.addresses, flow)?;
         self.client
             .authorize_udp(destination)
@@ -640,6 +654,12 @@ impl EgressBroker for IpcEgressBroker {
     }
 
     async fn connect_udp(&self, flow: UdpFlow) -> io::Result<BoxedUdpFlow> {
+        if !self.supports_outbound_udp() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outbound workload UDP is disabled on the hosted Pod broker",
+            ));
+        }
         let destination = crate::session::udp_runtime::admit_guest_udp_flow(self.addresses, flow)?;
         let descriptor = self
             .client
@@ -3331,6 +3351,192 @@ mod tests {
         );
 
         drop(flow);
+        drop(ipc_broker);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("broker IPC server must exit after client drop");
+    }
+
+    #[tokio::test]
+    async fn ipc_egress_broker_hosted_broker_disables_outbound_udp_and_refuses_cluster_dns_as_udp_not_carried()
+     {
+        use codewire_egress_broker::ipc::{BROKER_IPC_SESSIONS, serve_broker_ipc};
+        use codewire_egress_broker::refusals::RefusalFold;
+        use codewire_egress_broker::{
+            BrokerAdapterFailure, DnsResolver, DnsResolverOutcome, DnsResolverRequest,
+            PolicyEgressBroker, SystemBrokerClock, TcpConnector,
+        };
+        use codewire_egress_policy::lease::RefusalReason;
+        use codewire_egress_policy::record::Transport;
+        use codewire_egress_policy::{CompiledPolicy, RouteClass};
+        use tokio::net::UnixStream;
+
+        const CLUSTER_DNS: Ipv4Addr = Ipv4Addr::new(10, 96, 0, 10);
+
+        struct NoopResolver;
+
+        #[async_trait]
+        impl DnsResolver for NoopResolver {
+            async fn resolve(
+                &self,
+                _request: DnsResolverRequest,
+            ) -> Result<DnsResolverOutcome, BrokerAdapterFailure> {
+                Ok(DnsResolverOutcome::NameError)
+            }
+        }
+
+        struct NoopConnector;
+
+        #[async_trait]
+        impl TcpConnector for NoopConnector {
+            type Stream = UnixStream;
+
+            async fn connect(
+                &self,
+                _destination: SocketAddr,
+            ) -> Result<Self::Stream, BrokerAdapterFailure> {
+                Err(BrokerAdapterFailure::Unavailable)
+            }
+        }
+
+        let policy = CompiledPolicy::locked();
+        let digest = policy.digest();
+        let refusals = Arc::new(RefusalFold::new());
+        let policy_broker = Arc::new(
+            PolicyEgressBroker::new(
+                policy,
+                RouteClass::General,
+                Arc::new(NoopResolver),
+                Arc::new(NoopConnector),
+                Arc::new(SystemBrokerClock::new()),
+            )
+            .with_refusal_fold(Arc::clone(&refusals)),
+        );
+
+        let mut client_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        let mut server_streams = Vec::with_capacity(BROKER_IPC_SESSIONS);
+        for _ in 0..BROKER_IPC_SESSIONS {
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            client_streams.push(client_stream);
+            server_streams.push(server_stream);
+        }
+
+        let (vm_id, generation) = identity();
+        let binding = BrokerIpcBinding::new(vm_id, generation, digest).unwrap();
+        let raw_key = [0x6c_u8; codewire_egress_broker::ipc::BROKER_IPC_KEY_LEN];
+        let server_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+        let client_key = BrokerIpcKey::from_bytes(raw_key).unwrap();
+
+        let server = tokio::spawn(serve_broker_ipc(
+            server_streams,
+            binding,
+            server_key,
+            Arc::clone(&policy_broker),
+        ));
+        let broker_addrs = SessionAddresses::HOSTED_BROKER;
+        let ipc_broker = Arc::new(
+            IpcEgressBroker::new(client_streams, binding, client_key, broker_addrs).unwrap(),
+        );
+        assert!(
+            !ipc_broker.supports_outbound_udp(),
+            "HOSTED_BROKER must not enable opt-in workload UDP runtime"
+        );
+
+        let probe_flow = UdpFlow {
+            source: SocketAddr::new(IpAddr::V4(broker_addrs.guest), 41_053),
+            destination: SocketAddr::new(IpAddr::V4(CLUSTER_DNS), 53),
+        };
+        assert_eq!(
+            ipc_broker
+                .authorize_udp(probe_flow)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            ipc_broker
+                .connect_udp(probe_flow)
+                .await
+                .err()
+                .expect("connect_udp must fail closed on HOSTED_BROKER")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let (host_endpoint, mut guest) = tokio::io::duplex(128 * 1024);
+        let host_key = NetworkKey::derive(TOKEN, vm_id, generation).unwrap();
+        let session_task = tokio::spawn(crate::session::run_network_session_with_ingress(
+            host_endpoint,
+            host_key,
+            (vm_id, generation),
+            (codewire_network_session::SessionLimits::LOCAL, broker_addrs),
+            Arc::clone(&ipc_broker),
+            None,
+            || Ok(()),
+        ));
+        let guest_key = NetworkKey::derive(TOKEN, vm_id, generation).unwrap();
+        let mut guest_session =
+            authenticate_guest_endpoint(&mut guest, &guest_key, vm_id, generation)
+                .await
+                .unwrap();
+
+        // Simulate the guest daemon's startup DNS lockdown self-check probe to
+        // the cluster's RFC1918 DNS Service IP on port 53.
+        let probe_pkt = udp_packet(
+            broker_addrs.guest,
+            CLUSTER_DNS,
+            41_053,
+            53,
+            b"\xc0\xde\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00",
+        );
+        write_guest_packet(&mut guest, &mut guest_session, &probe_pkt)
+            .await
+            .unwrap();
+
+        let icmp_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_guest_packet(&mut guest, &mut guest_session),
+        )
+        .await
+        .expect("HOSTED_BROKER must reply promptly with ICMP Admin Prohibited")
+        .unwrap();
+        assert_eq!(icmp_reply[9], 1, "expected IPv4 ICMP protocol");
+        assert_eq!(icmp_reply[20], 3, "expected ICMP Destination Unreachable");
+        assert_eq!(icmp_reply[21], 13, "expected ICMP Admin Prohibited");
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let taken = refusals.take();
+                if !taken.rows.is_empty() {
+                    break taken;
+                }
+                refusals.changed().await;
+            }
+        })
+        .await
+        .expect("UDP self-check refusal must reach the broker refusal fold");
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(batch.rows[0].reason, RefusalReason::UdpNotCarried);
+        assert_eq!(batch.rows[0].transport, Transport::Udp { port: 53 });
+        assert_eq!(
+            policy_broker
+                .refusal_counts()
+                .await
+                .get(RefusalReason::ProtectedAddress),
+            0,
+            "HOSTED_BROKER self-check UDP probe must not be counted as protected_address"
+        );
+        assert_eq!(
+            policy_broker
+                .refusal_counts()
+                .await
+                .get(RefusalReason::UdpNotCarried),
+            1
+        );
+
+        drop(guest);
+        let _ = tokio::time::timeout(Duration::from_secs(2), session_task).await;
         drop(ipc_broker);
         let _ = tokio::time::timeout(Duration::from_secs(2), server)
             .await
