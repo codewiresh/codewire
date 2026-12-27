@@ -35,6 +35,35 @@ struct WorkerErrorBody {
     error: String,
 }
 
+#[derive(Debug)]
+struct UnsupportedExecTunnelTargetError {
+    detail: String,
+}
+
+impl std::fmt::Display for UnsupportedExecTunnelTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for UnsupportedExecTunnelTargetError {}
+
+fn is_unsupported_exec_tunnel_target(status: StatusCode, target: &str, body: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST || target != "exec" {
+        return false;
+    }
+    // `cw-metal-worker` wraps `WorkerError::InvalidRequest` in `axum::Json`,
+    // which JSON-escapes the quotes around `"exec"` (`\"exec\"`), so decode the
+    // JSON envelope before matching the error message.
+    let message = serde_json::from_str::<WorkerErrorBody>(body)
+        .map(|parsed| parsed.error)
+        .unwrap_or_else(|_| body.to_owned());
+    if message.to_ascii_lowercase().contains("confidential") {
+        return false;
+    }
+    message.contains("unsupported tunnel target \"exec\"")
+}
+
 fn classify_h2_tunnel_not_found(content_type: Option<&str>, body: &str) -> H2TunnelOutcome {
     // `cw-metal-worker` serializes `WorkerError::NotFound` as `axum::Json`
     // (`application/json`, `{"error":"VM ... not found"}`). An older worker
@@ -74,21 +103,23 @@ impl MetalDriver {
     ) -> anyhow::Result<RuntimeStream> {
         match self.open_env_tunnel(environment_id, "exec").await {
             Ok(stream) => Ok(stream),
-            Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("unsupported tunnel target \"exec\"") {
-                    let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-                    let Some((_, rec)) = self.find_vm(&vm_id).await? else {
-                        bail!("metal VM {vm_id} not found");
-                    };
-                    anyhow::ensure!(
-                        !rec.confidential,
-                        "direct host exec tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
-                    );
-                    return self.open_vm_tunnel(&vm_id, "daemon").await;
-                }
-                Err(err)
+            Err(err) if err.is::<UnsupportedExecTunnelTargetError>() => {
+                let vm_id = self.resolve_vm_id_for_env(environment_id).await;
+                let Some((_, rec)) = self.find_vm(&vm_id).await? else {
+                    bail!("metal VM {vm_id} not found");
+                };
+                anyhow::ensure!(
+                    !rec.confidential,
+                    "direct host exec tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"
+                );
+                tracing::debug!(
+                    environment_id,
+                    vm_id = %vm_id,
+                    "metal worker does not support /tunnel/exec yet; falling back to /tunnel/daemon"
+                );
+                self.open_vm_tunnel(&vm_id, "daemon").await
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -292,7 +323,13 @@ impl MetalDriver {
                 return Ok(H2TunnelOutcome::UnsupportedRoute);
             }
             let body_text = resp.text().await.unwrap_or_default();
-            bail!("metal VM H2 tunnel POST {url} returned {status}: {body_text}");
+            let detail = format!("metal VM H2 tunnel POST {url} returned {status}: {body_text}");
+            if is_unsupported_exec_tunnel_target(status, target, &body_text) {
+                return Err(anyhow::Error::new(UnsupportedExecTunnelTargetError {
+                    detail,
+                }));
+            }
+            bail!("{detail}");
         }
 
         bail!("metal VM H2 tunnel POST {url} failed after reconnect retry")
@@ -323,7 +360,13 @@ impl MetalDriver {
         if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            bail!("metal VM tunnel GET {url} returned {status}: {body}");
+            let detail = format!("metal VM tunnel GET {url} returned {status}: {body}");
+            if is_unsupported_exec_tunnel_target(status, target, &body) {
+                return Err(anyhow::Error::new(UnsupportedExecTunnelTargetError {
+                    detail,
+                }));
+            }
+            bail!("{detail}");
         }
         let upgraded = resp
             .upgrade()

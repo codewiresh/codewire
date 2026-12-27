@@ -1098,3 +1098,244 @@ async fn exec_daemon_stream_uses_pooled_h2_exec_tunnel_for_standard_and_refuses_
 
     server.abort();
 }
+
+#[test]
+fn classify_unsupported_exec_tunnel_target_handles_json_and_refuses_403_or_confidential() {
+    use super::is_unsupported_exec_tunnel_target;
+
+    let older_worker_json = r#"{"error":"invalid request: unsupported tunnel target \"exec\"; expected \"daemon\" or \"ssh\""}"#;
+    assert!(is_unsupported_exec_tunnel_target(
+        reqwest::StatusCode::BAD_REQUEST,
+        "exec",
+        older_worker_json
+    ));
+    assert!(is_unsupported_exec_tunnel_target(
+        reqwest::StatusCode::BAD_REQUEST,
+        "exec",
+        r#"invalid request: unsupported tunnel target "exec"; expected "daemon" or "ssh""#
+    ));
+    // Never fall back on 403 Forbidden, even if body mentions unsupported target.
+    assert!(!is_unsupported_exec_tunnel_target(
+        reqwest::StatusCode::FORBIDDEN,
+        "exec",
+        older_worker_json
+    ));
+    // Never fall back on confidential refusal.
+    assert!(!is_unsupported_exec_tunnel_target(
+        reqwest::StatusCode::BAD_REQUEST,
+        "exec",
+        r#"{"error":"invalid request: direct host exec tunnel is disabled for confidential SEV-SNP VMs; use guest-terminated WireGuard tailnet"}"#
+    ));
+    assert!(!is_unsupported_exec_tunnel_target(
+        reqwest::StatusCode::BAD_REQUEST,
+        "daemon",
+        older_worker_json
+    ));
+}
+
+#[tokio::test]
+async fn exec_daemon_stream_falls_back_on_400_unsupported_exec_and_fails_closed_on_403_or_confidential()
+ {
+    use axum::response::IntoResponse as _;
+    use codewire_metal_worker::confidential::ConfidentialLaunchSpec;
+    use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let cfg = WorkerConfig {
+        node_name: "metal-d2-fallback-0".to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 225_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .expect("MetalVmManager")
+        .with_igvm_path(std::path::PathBuf::from(
+            "/opt/codewire/runtime/artifacts/stage0.igvm",
+        )),
+    );
+
+    // Pre-create a confidential SEV-SNP VM on the simulated older worker.
+    let conf = ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned(),
+        None,
+    )
+    .expect("valid ConfidentialLaunchSpec");
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-env-conf-older".to_owned(),
+            environment_id: "env-conf-older".to_owned(),
+            organization_id: "org-fb".to_owned(),
+            claim_uid: "claim-conf-older".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "cwmv2.daemon.conf.tok".to_owned(),
+            egress_token: "cwmv2.egress.conf.tok".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: Some(conf),
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create confidential VM");
+
+    // Pre-create a second standard VM whose /tunnel/exec endpoint returns 403.
+    let exec_tunnel_hits = Arc::new(AtomicUsize::new(0));
+    let daemon_tunnel_hits = Arc::new(AtomicUsize::new(0));
+    let return_403_for_exec = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exec_hits_mw = Arc::clone(&exec_tunnel_hits);
+    let daemon_hits_mw = Arc::clone(&daemon_tunnel_hits);
+    let return_403_mw = Arc::clone(&return_403_for_exec);
+
+    let router = build_router(ServerState {
+        manager,
+        auth_token: Arc::new("fb-tok".into()),
+    })
+    .layer(middleware::from_fn(move |req: Request, next: Next| {
+        let exec_hits_mw = Arc::clone(&exec_hits_mw);
+        let daemon_hits_mw = Arc::clone(&daemon_hits_mw);
+        let return_403_mw = Arc::clone(&return_403_mw);
+        async move {
+            let p = req.uri().path().to_owned();
+            if p.ends_with("/tunnel/exec") {
+                exec_hits_mw.fetch_add(1, Ordering::SeqCst);
+                if return_403_mw.load(Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": "forbidden: direct host exec tunnel is disabled for confidential SEV-SNP VMs"
+                        })),
+                    )
+                        .into_response();
+                }
+                // Exact wire response from pre-#8849 cw-metal-worker.
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": "invalid request: unsupported tunnel target \"exec\"; expected \"daemon\" or \"ssh\""
+                    })),
+                )
+                    .into_response();
+            }
+            if p.ends_with("/tunnel/daemon") {
+                daemon_hits_mw.fetch_add(1, Ordering::SeqCst);
+            }
+            next.run(req).await
+        }
+    }));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, router).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-d2-fallback-0".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: "fb-tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-fb").expect("gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("MetalDriver");
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-fb", "env-std-older"))
+        .await
+        .expect("claim standard VM");
+    let vsock_path = dir
+        .path()
+        .join("vms")
+        .join(&created.claim.name)
+        .join("vsock.sock");
+    let vsock_server = spawn_mock_vsock(vsock_path, 1);
+
+    // 1. Older worker returns 400 JSON unsupported tunnel target "exec":
+    //    standard VM cleanly falls back to /tunnel/daemon and streams bytes.
+    let mut stream = driver
+        .exec_daemon_stream(&placement, "env-std-older")
+        .await
+        .expect("standard VM should fall back to /tunnel/daemon on 400 unsupported exec");
+    stream.write_all(b"fallback-ping").await.expect("write");
+    let mut reply = [0_u8; 32];
+    let n = stream.read(&mut reply).await.expect("read");
+    assert_eq!(&reply[..n], b"daemon:fallback-ping");
+    drop(stream);
+    vsock_server.await.expect("vsock server");
+
+    assert_eq!(exec_tunnel_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(daemon_tunnel_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Confidential SEV-SNP VM on that same older worker (400 unsupported
+    //    exec) MUST still fail closed after checking !rec.confidential and
+    //    NEVER touch /tunnel/daemon.
+    let err = match driver
+        .exec_daemon_stream(&placement, "env-conf-older")
+        .await
+    {
+        Ok(_) => panic!("confidential SEV-SNP VM must be refused even on older worker"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .to_ascii_lowercase()
+            .contains("confidential"),
+        "expected confidential refusal error, got: {err}"
+    );
+    assert_eq!(
+        daemon_tunnel_hits.load(Ordering::SeqCst),
+        1,
+        "confidential VM must NEVER fall back to /tunnel/daemon"
+    );
+
+    // 3. 403 Forbidden on /tunnel/exec MUST fail closed immediately and NEVER
+    //    fall back to /tunnel/daemon (even for a standard VM).
+    return_403_for_exec.store(true, Ordering::SeqCst);
+    let err = match driver.exec_daemon_stream(&placement, "env-std-older").await {
+        Ok(_) => panic!("403 Forbidden on /tunnel/exec must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("403"),
+        "expected 403 error to propagate, got: {err}"
+    );
+    assert_eq!(
+        daemon_tunnel_hits.load(Ordering::SeqCst),
+        1,
+        "403 refusal must NEVER fall back to /tunnel/daemon"
+    );
+
+    server.abort();
+}
