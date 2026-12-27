@@ -12,6 +12,18 @@ pub async fn handle_post_start_configuration(
     setup_identity: SetupActivityIdentity,
     activity_ctx: ActivityContext,
 ) -> anyhow::Result<()> {
+    handle_post_start_configuration_opt(ctx, payload, authority, setup_identity, Some(activity_ctx))
+        .await
+}
+
+/// Native and Temporal-shared post-start configuration runner.
+pub async fn handle_post_start_configuration_opt(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: SetupActivityIdentity,
+    activity_ctx: Option<ActivityContext>,
+) -> anyhow::Result<()> {
     let env = load_environment(&ctx.pool, &payload.environment_id).await?;
     let backend = load_backend_row(&ctx.pool, &payload.environment_id).await?;
     let input = to_setup_inputs(&env, &backend);
@@ -23,7 +35,7 @@ pub async fn handle_post_start_configuration(
         claim_name: backend.claim_name.clone(),
         authority,
         phase_authority: phase_authority.clone(),
-        activity_ctx: Some(activity_ctx),
+        activity_ctx,
         active_phase: phase,
         recovery_lock: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
         launch_group_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

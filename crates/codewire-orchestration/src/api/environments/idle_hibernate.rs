@@ -171,16 +171,23 @@ pub(crate) async fn hibernate_environment_core(
 
     run_organization_database_mutation(&state.pool, org_id, async {
         let lifecycle = crate::lifecycle::Service::for_pool(state.pool.clone());
-        let transitioned = lifecycle
-            .request_hibernate(env_id, org_id, "hibernate_user")
-            .await
-            .map_err(|_| {
-                coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to request hibernate",
-                )
-            })?;
+        let use_r2_hibernate_jobs = crate::worker::jobs::r2_hibernate_jobs_enabled();
+        let transitioned = if use_r2_hibernate_jobs {
+            lifecycle
+                .request_hibernate_with_outbox(env_id, org_id, "hibernate_user")
+                .await
+        } else {
+            lifecycle
+                .request_hibernate(env_id, org_id, "hibernate_user")
+                .await
+        }
+        .map_err(|_| {
+            coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to request hibernate",
+            )
+        })?;
         if !transitioned {
             return Err(coded(
                 StatusCode::CONFLICT,
@@ -188,7 +195,9 @@ pub(crate) async fn hibernate_environment_core(
                 "environment state changed while requesting hibernate",
             ));
         }
-        if let Err(error) = trigger_environment(state, env_id, "stop").await {
+        if !use_r2_hibernate_jobs
+            && let Err(error) = trigger_environment(state, env_id, "stop").await
+        {
             tracing::error!(
                 environment_id = env_id,
                 error = %error,

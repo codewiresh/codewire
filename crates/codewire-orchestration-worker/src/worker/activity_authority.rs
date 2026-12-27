@@ -402,6 +402,65 @@ impl ActivityAuthority {
         .await
     }
 
+    /// Claims an inline generation fence for an `r2_hibernate` job
+    /// (`desired_state = 'stopped'`, `state IN ('running', 'stopping')`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_stopping(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            "hibernate",
+            "stopped",
+            &["running", "stopping"],
+        )
+        .await
+    }
+
+    /// Claims an inline generation fence for an `r2_uffd_wake` job
+    /// (`desired_state = 'started'`, `state IN ('stopped', 'starting', 'error')`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_starting(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            "wake",
+            "started",
+            &["stopped", "starting", "error"],
+        )
+        .await
+    }
+
+    /// Claims an inline generation fence for a native boot/setup job
+    /// (`cold_oci_pull` or `sev_snp_boot`, `desired_state = 'started'`,
+    /// `state IN ('pending', 'creating', 'running')`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_booting(
+        pool: &PgPool,
+        environment_id: &str,
+        op_kind: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            op_kind,
+            "started",
+            &["pending", "creating", "running"],
+        )
+        .await
+    }
+
     async fn claim_inline_for_intent(
         pool: &PgPool,
         environment_id: &str,

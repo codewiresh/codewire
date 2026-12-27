@@ -2723,7 +2723,36 @@ pub(crate) async fn create_environment_with_withheld_core(
                             });
                         }
                     }
-                    if trigger_environment_for_cell(state, &env.id, &env.cell_id, "create")
+                    let local_boot_job_kind = if is_local_cell {
+                        if env.isolation_tier == "confidential"
+                            && crate::worker::jobs::sev_snp_boot_jobs_enabled()
+                        {
+                            Some(crate::worker::jobs::JobKind::SevSnpBoot)
+                        } else if env.isolation_tier != "confidential"
+                            && crate::worker::jobs::cold_oci_pull_jobs_enabled()
+                        {
+                            Some(crate::worker::jobs::JobKind::ColdOciPull)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = local_boot_job_kind {
+                        let req = crate::worker::jobs::EnqueueJobRequest::new(kind, &env.id)
+                            .with_environment_id(&env.id);
+                        if crate::worker::jobs::store::enqueue_job(&state.pool, &req)
+                            .await
+                            .is_err()
+                        {
+                            dispatch_ambiguous.store(true, Ordering::Release);
+                            return Err(coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                "failed to start environment lifecycle",
+                            ));
+                        }
+                    } else if trigger_environment_for_cell(state, &env.id, &env.cell_id, "create")
                         .await
                         .is_err()
                     {

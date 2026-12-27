@@ -84,7 +84,7 @@ use host_checkout::{
     NESTED_CHECKOUT_TRACKED_EXIT, SSH_FALLBACK_WARNING, WORKSPACE_ROOT_NOT_EMPTY_EXIT,
     checkout_preparation, clone_plan, nested_checkout_guard, plain_clone_command,
 };
-pub use post_start::handle_post_start_configuration;
+pub use post_start::{handle_post_start_configuration, handle_post_start_configuration_opt};
 
 /// Runs the clone chains depth by depth: every repository before the
 /// repositories inside it (#4024), each depth through
@@ -2258,6 +2258,20 @@ pub async fn handle_environment_setup(
     )
     .await
     .map(|_| ())
+}
+
+/// Runs full environment setup without a Temporal `ActivityContext` for
+/// native `orchestration_jobs` (`cold_oci_pull` / `sev_snp_boot` finalize step).
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %payload.environment_id))]
+pub async fn handle_environment_setup_native(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: SetupActivityIdentity,
+) -> anyhow::Result<()> {
+    run_setup(ctx, payload, authority, setup_identity, None, None)
+        .await
+        .map(|_| ())
 }
 
 /// What [`handle_environment_setup_after_create`] did.

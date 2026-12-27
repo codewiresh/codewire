@@ -21,6 +21,9 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 /// Maximum exponential retry backoff between failed attempts.
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+/// Hard cap on inline `StepOutcome::Advance` transitions within a single lease
+/// invocation so no step state machine can ever hot-spin without backoff.
+pub(super) const MAX_STEP_TRANSITIONS_PER_RUN: usize = 16;
 
 /// Deterministic bounded exponential backoff for retryable step failures.
 pub fn retry_backoff(attempts: i32) -> Duration {
@@ -36,7 +39,7 @@ pub fn retry_backoff(attempts: i32) -> Duration {
 
 /// Outcome of running one persisted step of a job.
 #[derive(Debug)]
-enum StepOutcome {
+pub(super) enum StepOutcome {
     /// Advance to `next_step` with updated checkpoint state and continue.
     Advance {
         next_step: JobStep,
@@ -44,8 +47,13 @@ enum StepOutcome {
     },
     /// Job completed cleanly.
     Complete { checkpoint: serde_json::Value },
-    /// Retryable error — release lease and reschedule with backoff.
+    /// Retryable error — release lease and reschedule with backoff at the
+    /// current step.
     Retry(String),
+    /// Retryable error — release lease and reschedule with backoff at
+    /// `next_step` (breaking out of the inline loop so `attempts` and
+    /// `run_after` bound retries).
+    RetryAt { next_step: JobStep, error: String },
     /// Non-retryable terminal error.
     FailTerminal(String),
 }
@@ -97,6 +105,7 @@ pub async fn execute_job(
             heartbeat_cancel.clone(),
         );
 
+        let mut step_transitions = 0usize;
         loop {
             let lease = store::JobLeaseRef {
                 job_id: &job.id,
@@ -129,6 +138,29 @@ pub async fn execute_job(
                     next_step,
                     checkpoint,
                 } => {
+                    if step_transitions >= MAX_STEP_TRANSITIONS_PER_RUN {
+                        let backoff = retry_backoff(job.attempts);
+                        tracing::warn!(
+                            job_id = %job.id,
+                            kind = %kind.as_str(),
+                            step = %step.as_str(),
+                            next_step = %next_step.as_str(),
+                            step_transitions,
+                            backoff_secs = backoff.as_secs(),
+                            "orchestration_jobs: step transition cap reached; rescheduling with backoff"
+                        );
+                        let _ = store::retry_or_fail_job_at_step(
+                            &ctx.pool,
+                            lease,
+                            step,
+                            next_step,
+                            "exceeded max step transitions in a single lease",
+                            backoff,
+                        )
+                        .await;
+                        break;
+                    }
+                    step_transitions += 1;
                     match store::advance_step(&ctx.pool, lease, step, next_step, &checkpoint).await
                     {
                         Ok(true) => {
@@ -176,6 +208,27 @@ pub async fn execute_job(
                     );
                     let _ =
                         store::retry_or_fail_job(&ctx.pool, lease, step, &err_msg, backoff).await;
+                    break;
+                }
+                StepOutcome::RetryAt {
+                    next_step,
+                    error: err_msg,
+                } => {
+                    let backoff = retry_backoff(job.attempts);
+                    tracing::warn!(
+                        job_id = %job.id,
+                        kind = %kind.as_str(),
+                        step = %step.as_str(),
+                        next_step = %next_step.as_str(),
+                        attempt = job.attempts,
+                        backoff_secs = backoff.as_secs(),
+                        error = %err_msg,
+                        "orchestration_jobs: step did not settle; rescheduling at next step with backoff"
+                    );
+                    let _ = store::retry_or_fail_job_at_step(
+                        &ctx.pool, lease, step, next_step, &err_msg, backoff,
+                    )
+                    .await;
                     break;
                 }
                 StepOutcome::FailTerminal(err_msg) => {
@@ -246,8 +299,10 @@ async fn run_step(
         JobKind::CheckpointRestore => run_checkpoint_restore_step(ctx, step, job).await,
         JobKind::DestroyGc => run_destroy_gc_step(ctx, step, job).await,
         JobKind::LiveMigration | JobKind::NodeDrain => run_migration_step(ctx, kind, job).await,
-        JobKind::R2Hibernate | JobKind::R2UffdWake | JobKind::ColdOciPull | JobKind::SevSnpBoot => {
-            run_deferred_workflow_step(ctx, kind, job).await
+        JobKind::R2Hibernate => super::lifecycle_steps::run_r2_hibernate_step(ctx, step, job).await,
+        JobKind::R2UffdWake => super::lifecycle_steps::run_r2_uffd_wake_step(ctx, step, job).await,
+        JobKind::ColdOciPull | JobKind::SevSnpBoot => {
+            super::lifecycle_steps::run_boot_step(ctx, kind, step, job).await
         }
     }
 }
@@ -825,36 +880,6 @@ async fn run_migration_step(
                 }),
             },
             Err(err) => StepOutcome::FailTerminal(format!("{err:#}")),
-        }
-    }
-}
-
-/// Bridge for remaining deferred workflow kinds (`r2_hibernate`,
-/// `r2_uffd_wake`, `cold_oci_pull`, `sev_snp_boot`) during staged D3B
-/// cutover. Preserves SEV-SNP and cross-node fencing.
-async fn run_deferred_workflow_step(
-    ctx: &WorkerContext,
-    kind: JobKind,
-    job: &OrchestrationJobRow,
-) -> StepOutcome {
-    let subject_id = job.subject_id.as_str();
-    match kind {
-        JobKind::R2Hibernate => match ctx.trigger_environment(subject_id, "stop").await {
-            Ok(()) => StepOutcome::Complete {
-                checkpoint: serde_json::json!({ "dispatched": "stop" }),
-            },
-            Err(err) => StepOutcome::Retry(format!("{err:#}")),
-        },
-        JobKind::R2UffdWake | JobKind::SevSnpBoot | JobKind::ColdOciPull => {
-            match ctx.trigger_environment(subject_id, "create").await {
-                Ok(()) => StepOutcome::Complete {
-                    checkpoint: serde_json::json!({ "dispatched": "create" }),
-                },
-                Err(err) => StepOutcome::Retry(format!("{err:#}")),
-            }
-        }
-        _ => {
-            StepOutcome::FailTerminal(format!("unsupported deferred job kind '{}'", kind.as_str()))
         }
     }
 }

@@ -25,8 +25,7 @@ use super::env_data::{hint_backend_node, load_backend_row, load_environment};
 use super::env_log::emit_authoritative_environment_log_for_states;
 use super::port_dns;
 use super::setup::{
-    handle_post_start_configuration, is_setup_activity_cancelled, is_setup_recovery_failed,
-    jittered_duration, wait_for_sidecar,
+    is_setup_activity_cancelled, is_setup_recovery_failed, jittered_duration, wait_for_sidecar,
 };
 use super::setup_lease::release_stale_claimed_owner;
 use super::start_timing::{duration_ms, start_profile};
@@ -74,9 +73,22 @@ async fn await_reconcile_or_cancel<T, F>(
 where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
-    tokio::select! {
-        result = future => result,
-        _ = activity_ctx.cancelled() => Err(super::setup::SetupActivityCancelled.into()),
+    await_reconcile_or_cancel_opt(Some(activity_ctx), future).await
+}
+
+pub(super) async fn await_reconcile_or_cancel_opt<T, F>(
+    activity_ctx: Option<&ActivityContext>,
+    future: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match activity_ctx {
+        Some(ctx) => tokio::select! {
+            result = future => result,
+            _ = ctx.cancelled() => Err(super::setup::SetupActivityCancelled.into()),
+        },
+        None => future.await,
     }
 }
 
@@ -841,6 +853,27 @@ pub async fn handle_environment_start(
     setup_identity: super::setup_lease::SetupActivityIdentity,
     activity_ctx: ActivityContext,
 ) -> anyhow::Result<()> {
+    handle_environment_start_opt(ctx, payload, authority, setup_identity, Some(activity_ctx)).await
+}
+
+/// Runs `handle_environment_start` without a Temporal `ActivityContext` for
+/// native `orchestration_jobs` (`r2_uffd_wake`).
+pub async fn handle_environment_start_native(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: super::setup_lease::SetupActivityIdentity,
+) -> anyhow::Result<()> {
+    handle_environment_start_opt(ctx, payload, authority, setup_identity, None).await
+}
+
+async fn handle_environment_start_opt(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: super::setup_lease::SetupActivityIdentity,
+    activity_ctx: Option<ActivityContext>,
+) -> anyhow::Result<()> {
     let env_id = &payload.environment_id;
     tracing::info!(environment_id = env_id, "environment.start received");
     let svc = Service::for_activity(ctx.pool.clone(), authority.clone());
@@ -933,8 +966,8 @@ pub async fn handle_environment_start(
             return Err(error);
         };
         // #4281: starting activates the volume again; wait for a slot.
-        if let Err(error) = await_reconcile_or_cancel(
-            &activity_ctx,
+        if let Err(error) = await_reconcile_or_cancel_opt(
+            activity_ctx.as_ref(),
             super::confidential_slots::acquire(ctx, &ns, authority, START_MUTATION_STATES, env_id),
         )
         .await
@@ -951,8 +984,8 @@ pub async fn handle_environment_start(
             .await?;
             return Err(error);
         }
-        match await_reconcile_or_cancel(
-            &activity_ctx,
+        match await_reconcile_or_cancel_opt(
+            activity_ctx.as_ref(),
             authority.run_external_mutation(
                 START_MUTATION_STATES,
                 storage.ensure_ready(env_id, env.disk_gb),
@@ -984,8 +1017,8 @@ pub async fn handle_environment_start(
         load_environment_rendering_intent(ctx, &env, authority.operation_generation()).await?;
     intent.identity.confidential_storage_manifest_uri =
         confidential_storage_manifest_uri.unwrap_or_default();
-    if let Err(error) = await_reconcile_or_cancel(
-        &activity_ctx,
+    if let Err(error) = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         Box::pin(restart_workspace_bootstrap_with_restore(
             ctx,
             &env,
@@ -1015,8 +1048,8 @@ pub async fn handle_environment_start(
     // Stop removed them; made again only at the access wait, the daemon
     // Service would not yet route when the environment turns running, and
     // the credential relay's first epoch would not reach the daemon.
-    if let Err(error) = await_reconcile_or_cancel(
-        &activity_ctx,
+    if let Err(error) = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         super::create::run_template_mutation(
             authority,
             &intent,
@@ -1057,8 +1090,8 @@ pub async fn handle_environment_start(
                 START_MUTATION_STATES,
             )
         });
-    let ready_result = await_reconcile_or_cancel(
-        &activity_ctx,
+    let ready_result = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         super::create::wait_with_early_bind(
             ctx,
             &env,
@@ -1115,8 +1148,8 @@ pub async fn handle_environment_start(
     // Poll for pod IP — after scaling 0→1 the claim may still show
     // "Ready" (stale status) before the new pod exists.
     let deadline = tokio::time::Instant::now() + POD_IP_POLL_TIMEOUT;
-    let (pod_ip, pod) = await_reconcile_or_cancel(
-        &activity_ctx,
+    let (pod_ip, pod) = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority.run_while_authoritative_for_states(START_MUTATION_STATES, async {
             loop {
                 match runtime.probe(&placement, env_id).await {
@@ -1263,8 +1296,8 @@ pub async fn handle_environment_start(
     let sidecar_result = if env.isolation_tier == "confidential" {
         Ok(())
     } else {
-        await_reconcile_or_cancel(
-            &activity_ctx,
+        await_reconcile_or_cancel_opt(
+            activity_ctx.as_ref(),
             authority.run_while_authoritative_for_states(
                 &["running"],
                 wait_for_sidecar(ctx, &ns, env_id),
@@ -1296,7 +1329,7 @@ pub async fn handle_environment_start(
                 "environment sidecar ready"
             );
 
-            if let Err(error) = handle_post_start_configuration(
+            if let Err(error) = super::setup::handle_post_start_configuration_opt(
                 ctx,
                 payload,
                 authority,

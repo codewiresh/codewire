@@ -66,18 +66,96 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
         .fetch_all(&ctx.pool)
         .await?;
 
-        for env_id in stranded_destroys {
-            let req =
-                EnqueueJobRequest::new(JobKind::DestroyGc, &env_id).with_environment_id(&env_id);
-            if let Err(err) = store::enqueue_job(&ctx.pool, &req).await {
-                tracing::warn!(
-                    environment_id = %env_id,
-                    error = %err,
-                    "orchestration_jobs reconciler failed to enqueue stranded destroy_gc"
-                );
-            }
-        }
+        enqueue_stranded(&ctx.pool, JobKind::DestroyGc, stranded_destroys).await;
+    }
+
+    // When D3B r2_hibernate jobs are enabled, sweep stranded hibernate stops.
+    if super::r2_hibernate_jobs_enabled() {
+        let stranded_hibernates: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'stopped'
+                AND e.state IN ('running', 'stopping')
+                AND e.stop_reason IN ('hibernate_user', 'hibernate_idle')
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::R2Hibernate, stranded_hibernates).await;
+    }
+
+    // When D3B r2_uffd_wake jobs are enabled, sweep stranded stopped/starting
+    // environments whose desired_state is already 'started'.
+    if super::r2_uffd_wake_jobs_enabled() {
+        let stranded_wakes: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'started'
+                AND e.state IN ('stopped', 'starting')
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::R2UffdWake, stranded_wakes).await;
+    }
+
+    // When D3B cold_oci_pull jobs are enabled, sweep stranded non-confidential
+    // creates waiting in pending/creating.
+    if super::cold_oci_pull_jobs_enabled() {
+        let stranded_cold: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'started'
+                AND e.state IN ('pending', 'creating')
+                AND e.isolation_tier <> 'confidential'
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::ColdOciPull, stranded_cold).await;
+    }
+
+    // When D3B sev_snp_boot jobs are enabled, sweep stranded confidential
+    // creates waiting in pending/creating.
+    if super::sev_snp_boot_jobs_enabled() {
+        let stranded_sev: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'started'
+                AND e.state IN ('pending', 'creating')
+                AND e.isolation_tier = 'confidential'
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::SevSnpBoot, stranded_sev).await;
     }
 
     Ok(())
+}
+
+async fn enqueue_stranded(pool: &sqlx::PgPool, kind: JobKind, env_ids: Vec<String>) {
+    for env_id in env_ids {
+        let req = EnqueueJobRequest::new(kind, &env_id).with_environment_id(&env_id);
+        if let Err(err) = store::enqueue_job(pool, &req).await {
+            tracing::warn!(
+                environment_id = %env_id,
+                job_kind = %kind.as_str(),
+                error = %err,
+                "orchestration_jobs reconciler failed to enqueue stranded job"
+            );
+        }
+    }
 }

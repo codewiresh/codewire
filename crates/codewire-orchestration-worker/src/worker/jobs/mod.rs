@@ -15,6 +15,7 @@
 //! - Level-triggered reconciliation for stranded operations and expired leases.
 
 pub mod executor;
+pub mod lifecycle_steps;
 pub mod reconciler;
 pub mod runner;
 pub mod store;
@@ -40,6 +41,22 @@ pub const DESTROY_GC_JOBS_ENV: &str = "CODEWIRE_D3B_DESTROY_GC_JOBS";
 /// environment migration (instead of Temporal workflow).
 pub const MIGRATION_JOBS_ENV: &str = "CODEWIRE_D3B_MIGRATION_JOBS";
 
+/// Feature flag enabling atomic transactional outbox dispatch of
+/// `JobKind::R2Hibernate` on manual and idle hibernate (instead of Temporal stop).
+pub const R2_HIBERNATE_JOBS_ENV: &str = "CODEWIRE_D3B_R2_HIBERNATE_JOBS";
+
+/// Feature flag enabling atomic transactional outbox dispatch of
+/// `JobKind::R2UffdWake` on stopped/hibernated environment start (instead of Temporal start).
+pub const R2_UFFD_WAKE_JOBS_ENV: &str = "CODEWIRE_D3B_R2_UFFD_WAKE_JOBS";
+
+/// Feature flag enabling `JobKind::ColdOciPull` dispatch on non-confidential
+/// cold environment creates and retries (instead of Temporal create).
+pub const COLD_OCI_PULL_JOBS_ENV: &str = "CODEWIRE_D3B_COLD_OCI_PULL_JOBS";
+
+/// Feature flag enabling `JobKind::SevSnpBoot` dispatch on confidential
+/// SEV-SNP environment creates and retries (instead of Temporal create).
+pub const SEV_SNP_BOOT_JOBS_ENV: &str = "CODEWIRE_D3B_SEV_SNP_BOOT_JOBS";
+
 /// Parse a standard boolean feature-flag environment value (`1`, `true`, `yes`).
 pub fn parse_bool_flag(raw: Option<&str>) -> bool {
     raw.map(str::trim).is_some_and(|v| {
@@ -58,6 +75,34 @@ pub fn destroy_gc_jobs_enabled() -> bool {
 /// into `orchestration_jobs` rather than starting a Temporal workflow.
 pub fn migration_jobs_enabled() -> bool {
     parse_bool_flag(std::env::var(MIGRATION_JOBS_ENV).ok().as_deref())
+}
+
+/// Whether manual and idle hibernate should enqueue `JobKind::R2Hibernate`
+/// atomically inside the Postgres hibernate transaction rather than triggering
+/// a Temporal `"stop"` workflow.
+pub fn r2_hibernate_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(R2_HIBERNATE_JOBS_ENV).ok().as_deref())
+}
+
+/// Whether starting a stopped/hibernated environment should enqueue
+/// `JobKind::R2UffdWake` atomically inside `admit_start` rather than
+/// triggering a Temporal `"start"` workflow.
+pub fn r2_uffd_wake_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(R2_UFFD_WAKE_JOBS_ENV).ok().as_deref())
+}
+
+/// Whether non-confidential cold environment creates and retries should enqueue
+/// `JobKind::ColdOciPull` into `orchestration_jobs` rather than triggering a
+/// Temporal `"create"` workflow.
+pub fn cold_oci_pull_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(COLD_OCI_PULL_JOBS_ENV).ok().as_deref())
+}
+
+/// Whether confidential SEV-SNP environment creates and retries should enqueue
+/// `JobKind::SevSnpBoot` into `orchestration_jobs` rather than triggering a
+/// Temporal `"create"` workflow.
+pub fn sev_snp_boot_jobs_enabled() -> bool {
+    parse_bool_flag(std::env::var(SEV_SNP_BOOT_JOBS_ENV).ok().as_deref())
 }
 
 /// Closed set of orchestration job kinds stored in `public.orchestration_jobs.kind`.

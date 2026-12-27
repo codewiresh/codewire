@@ -3,10 +3,14 @@ use std::time::Duration;
 
 use sqlx::postgres::PgListener;
 
-use super::executor::retry_backoff;
+use super::executor::{StepOutcome, retry_backoff};
+use super::lifecycle_steps::{
+    EnvStateRow, classify_r2_hibernate_verify, classify_r2_uffd_wake_verify,
+};
 use super::{
-    EnqueueJobRequest, EnqueueOutcome, JobKind, JobListFilter, JobState, JobStep,
-    ORCHESTRATION_JOBS_CHANNEL, parse_bool_flag, store,
+    COLD_OCI_PULL_JOBS_ENV, DESTROY_GC_JOBS_ENV, EnqueueJobRequest, EnqueueOutcome, JobKind,
+    JobListFilter, JobState, JobStep, MIGRATION_JOBS_ENV, ORCHESTRATION_JOBS_CHANNEL,
+    R2_HIBERNATE_JOBS_ENV, R2_UFFD_WAKE_JOBS_ENV, SEV_SNP_BOOT_JOBS_ENV, parse_bool_flag, store,
 };
 use crate::worker::activity_authority::ActivityAuthority;
 
@@ -57,6 +61,103 @@ fn parse_bool_flag_accepts_truthy_and_rejects_falsy() {
     assert!(!parse_bool_flag(Some("0")));
     assert!(!parse_bool_flag(Some("false")));
     assert!(!parse_bool_flag(Some("no")));
+}
+
+#[test]
+fn phase2_job_flags_follow_d3b_naming_and_initial_steps() {
+    let flags = [
+        DESTROY_GC_JOBS_ENV,
+        MIGRATION_JOBS_ENV,
+        R2_HIBERNATE_JOBS_ENV,
+        R2_UFFD_WAKE_JOBS_ENV,
+        COLD_OCI_PULL_JOBS_ENV,
+        SEV_SNP_BOOT_JOBS_ENV,
+    ];
+    for flag in flags {
+        assert!(
+            flag.starts_with("CODEWIRE_D3B_") && flag.ends_with("_JOBS"),
+            "unexpected D3B flag naming: {flag}"
+        );
+    }
+    for kind in [
+        JobKind::R2Hibernate,
+        JobKind::R2UffdWake,
+        JobKind::ColdOciPull,
+        JobKind::SevSnpBoot,
+    ] {
+        assert_eq!(kind.initial_step(), JobStep::Execute);
+    }
+    for step in [
+        JobStep::CaptureRaw,
+        JobStep::Clear,
+        JobStep::Keep,
+        JobStep::Abandon,
+        JobStep::TriggerTargetCreate,
+        JobStep::DeleteObjects,
+        JobStep::ExecuteRestore,
+        JobStep::RollbackRestore,
+        JobStep::Prepare,
+        JobStep::Execute,
+        JobStep::Verify,
+        JobStep::Finalize,
+    ] {
+        assert_eq!(JobStep::parse(step.as_str()), Some(step));
+    }
+}
+
+#[test]
+fn verify_steps_reschedule_with_backoff_instead_of_hot_spinning_to_execute() {
+    let unsettled_hibernate = EnvStateRow {
+        state: "running".to_owned(),
+        desired_state: "stopped".to_owned(),
+        hibernated: false,
+    };
+    assert!(
+        matches!(
+            classify_r2_hibernate_verify("env-spin-1", Some(&unsettled_hibernate)),
+            StepOutcome::RetryAt {
+                next_step: JobStep::Execute,
+                ..
+            }
+        ),
+        "unsettled hibernate verify must return RetryAt(Execute), never Advance(Execute)"
+    );
+
+    let settled_hibernate = EnvStateRow {
+        state: "stopped".to_owned(),
+        desired_state: "stopped".to_owned(),
+        hibernated: true,
+    };
+    assert!(matches!(
+        classify_r2_hibernate_verify("env-spin-1", Some(&settled_hibernate)),
+        StepOutcome::Complete { .. }
+    ));
+
+    let unsettled_wake = EnvStateRow {
+        state: "starting".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+    };
+    assert!(
+        matches!(
+            classify_r2_uffd_wake_verify("env-spin-2", Some(&unsettled_wake)),
+            StepOutcome::RetryAt {
+                next_step: JobStep::Execute,
+                ..
+            }
+        ),
+        "unsettled wake verify must return RetryAt(Execute), never Advance(Execute)"
+    );
+
+    let errored_wake = EnvStateRow {
+        state: "error".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+    };
+    assert!(matches!(
+        classify_r2_uffd_wake_verify("env-spin-2", Some(&errored_wake)),
+        StepOutcome::FailTerminal(_)
+    ));
 }
 
 #[tokio::test]
@@ -617,6 +718,439 @@ async fn request_destroy_with_outbox_and_claim_inline_destroying_fence() -> anyh
             "live Temporal workflow claim must prevent inline destroy takeover"
         );
 
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+async fn insert_test_environment(
+    pool: &sqlx::PgPool,
+    suffix: &str,
+    state: &str,
+    desired_state: &str,
+    isolation_tier: &str,
+) -> anyhow::Result<(String, String)> {
+    let user_id = format!("usr_p2_{suffix}");
+    let org_id = format!("org_p2_{suffix}");
+    let preset_id = format!("pre_p2_{suffix}");
+    let env_id = format!("env_p2_{suffix}");
+
+    sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+        .bind(&user_id)
+        .bind(format!("{suffix}@jobs-p2.invalid"))
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO organizations (id, name, slug, created_by) VALUES ($1, $2, $3, $4)")
+        .bind(&org_id)
+        .bind("Jobs Phase 2 test")
+        .bind(format!("jobs-p2-{suffix}"))
+        .bind(&user_id)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+         VALUES ($1, $2, $3, $4, '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+    )
+    .bind(&preset_id)
+    .bind(&org_id)
+    .bind("Jobs Phase 2 test")
+    .bind(format!("jobs-p2-{suffix}"))
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO environments
+                (id, org_id, created_by, type, state, desired_state, isolation_tier,
+                 preset_id, project_spec)
+         VALUES ($1, $2, $3, 'sandbox', $4, $5, $6, $7,
+                 '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+    )
+    .bind(&env_id)
+    .bind(&org_id)
+    .bind(&user_id)
+    .bind(state)
+    .bind(desired_state)
+    .bind(isolation_tier)
+    .bind(&preset_id)
+    .execute(pool)
+    .await?;
+
+    Ok((org_id, env_id))
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn phase2_transactional_outbox_hibernate_wake_and_boot_retry_are_atomic() -> anyhow::Result<()>
+{
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (org_id, env_id) =
+            insert_test_environment(&pool, &suffix, "running", "started", "standard").await?;
+
+        let mut listener = PgListener::connect_with(&pool).await?;
+        listener.listen(ORCHESTRATION_JOBS_CHANNEL).await?;
+        let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
+
+        // 1. Atomic outbox hibernate commits desired_state='stopped', stop_reason,
+        //    and enqueues JobKind::R2Hibernate + pg_notify in one transaction.
+        assert!(
+            lifecycle
+                .request_hibernate_with_outbox(&env_id, &org_id, "hibernate_user")
+                .await?
+        );
+        let notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
+        assert_eq!(notif.payload(), JobKind::R2Hibernate.as_str());
+
+        let (desired, stop_reason): (String, Option<String>) = sqlx::query_as(
+            "SELECT desired_state, stop_reason FROM public.environments WHERE id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(desired, "stopped");
+        assert_eq!(stop_reason.as_deref(), Some("hibernate_user"));
+
+        // Second hibernate call when desired_state is already 'stopped' is a clean no-op.
+        assert!(
+            !lifecycle
+                .request_hibernate_with_outbox(&env_id, &org_id, "hibernate_user")
+                .await?
+        );
+
+        // 2. Move environment to stopped and verify admit_start_with_outbox atomically
+        //    sets desired_state='started' and enqueues JobKind::R2UffdWake + pg_notify.
+        sqlx::query("UPDATE public.environments SET state = 'stopped' WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await?;
+        lifecycle
+            .admit_start_with_outbox(
+                &env_id,
+                &org_id,
+                "standard",
+                crate::lifecycle::StartQuota {
+                    credit_enforcement:
+                        codewire_server_core::credit_enforcement::CreditEnforcement::Off,
+                    quota: crate::quota::OrgQuota {
+                        max_concurrent_environments: 100,
+                        max_concurrent_sandbox: 100,
+                        max_cpu_millicores: 64_000,
+                        max_memory_mb: 131_072,
+                    },
+                    env_type: "sandbox",
+                    cpu_millicores: 2000,
+                    memory_mb: 4096,
+                },
+                JobKind::R2UffdWake,
+            )
+            .await?;
+        let wake_notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
+        assert_eq!(wake_notif.payload(), JobKind::R2UffdWake.as_str());
+
+        // 3. Verify reset_for_retry_with_outbox (ColdOciPull) and
+        //    retry_confidential_start_with_outbox (SevSnpBoot) commit atomically.
+        sqlx::query("UPDATE public.environments SET state = 'error' WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await?;
+        lifecycle
+            .reset_for_retry_with_outbox(&env_id, JobKind::ColdOciPull)
+            .await?;
+        let cold_notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
+        assert_eq!(cold_notif.payload(), JobKind::ColdOciPull.as_str());
+
+        let sev_suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (sev_org, sev_env) =
+            insert_test_environment(&pool, &sev_suffix, "error", "started", "confidential").await?;
+        lifecycle
+            .retry_confidential_start_with_outbox(&sev_env, &sev_org)
+            .await?;
+        let sev_notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
+        assert_eq!(sev_notif.payload(), JobKind::SevSnpBoot.as_str());
+
+        let sev_state: String =
+            sqlx::query_scalar("SELECT state FROM public.environments WHERE id = $1")
+                .bind(&sev_env)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(sev_state, "pending");
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn phase2_inline_authority_fencing_and_temporal_handoff_guards() -> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        // 1. Stopping / hibernate fence
+        let s1 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_stop) =
+            insert_test_environment(&pool, &s1, "running", "stopped", "standard").await?;
+        let auth = ActivityAuthority::claim_inline_stopping(&pool, &env_stop)
+            .await?
+            .expect("should claim generation 1 for hibernate");
+        assert!(
+            ActivityAuthority::claim_inline_stopping(&pool, &env_stop)
+                .await?
+                .is_none(),
+            "active inline hibernate claim must block concurrent worker"
+        );
+        auth.mark_inline_op_done("hibernate").await?;
+
+        // 2. Starting / wake fence takes over completed inline claim in place
+        sqlx::query(
+            "UPDATE public.environments SET state = 'stopped', desired_state = 'started' WHERE id = $1",
+        )
+        .bind(&env_stop)
+        .execute(&pool)
+        .await?;
+        let wake_auth = ActivityAuthority::claim_inline_starting(&pool, &env_stop)
+            .await?
+            .expect("wake should take over completed inline claim in place");
+        assert_eq!(wake_auth.operation_generation(), 1);
+        wake_auth.mark_inline_op_done("wake").await?;
+
+        // Live Temporal workflow blocks inline wake so executor hands off cleanly.
+        sqlx::query(
+            "UPDATE environment_operation_generation_claims
+                SET workflow_run_id = 'temporal-live-wake-run'
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&env_stop)
+        .execute(&pool)
+        .await?;
+        assert!(
+            ActivityAuthority::claim_inline_starting(&pool, &env_stop)
+                .await?
+                .is_none(),
+            "live Temporal workflow claim must prevent inline wake takeover"
+        );
+
+        // 3. Booting fence (ColdOciPull / SevSnpBoot)
+        let s2 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_boot) =
+            insert_test_environment(&pool, &s2, "pending", "started", "confidential").await?;
+        let boot_auth = ActivityAuthority::claim_inline_booting(&pool, &env_boot, "sev_snp_boot")
+            .await?
+            .expect("should claim generation 1 for sev_snp_boot");
+        assert!(
+            ActivityAuthority::claim_inline_booting(&pool, &env_boot, "sev_snp_boot")
+                .await?
+                .is_none()
+        );
+        boot_auth.mark_inline_op_done("sev_snp_boot").await?;
+
+        sqlx::query(
+            "UPDATE environment_operation_generation_claims
+                SET workflow_run_id = 'temporal-live-boot-run'
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&env_boot)
+        .execute(&pool)
+        .await?;
+        assert!(
+            ActivityAuthority::claim_inline_booting(&pool, &env_boot, "sev_snp_boot")
+                .await?
+                .is_none(),
+            "live Temporal workflow claim must prevent inline boot takeover"
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn phase2_step_transitions_and_crash_lease_reclaim_resume_at_finalize() -> anyhow::Result<()>
+{
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_id) =
+            insert_test_environment(&pool, &suffix, "pending", "started", "confidential").await?;
+
+        let req = EnqueueJobRequest::new(JobKind::SevSnpBoot, &env_id).with_environment_id(&env_id);
+        let EnqueueOutcome::Enqueued { job_id } = store::enqueue_job(&pool, &req).await? else {
+            anyhow::bail!("expected sev_snp_boot enqueue");
+        };
+
+        // Worker 1 claims Execute, advances to Finalize, then crashes (lease expires).
+        let claimed = store::claim_next_job(&pool, "worker-1", Duration::from_secs(30))
+            .await?
+            .expect("worker-1 claim");
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.parsed_step(), Some(JobStep::Execute));
+
+        let lease1 = store::JobLeaseRef {
+            job_id: &job_id,
+            lease_owner: "worker-1",
+            kind: JobKind::SevSnpBoot.as_str(),
+            environment_id: Some(&env_id),
+        };
+        assert!(
+            store::advance_step(
+                &pool,
+                lease1,
+                JobStep::Execute,
+                JobStep::Finalize,
+                &serde_json::json!({ "booted_native": true, "setup_deferred": true }),
+            )
+            .await?
+        );
+
+        sqlx::query(
+            "UPDATE public.orchestration_jobs
+                SET lease_expires_at = now() - interval '5 seconds'
+              WHERE id = $1",
+        )
+        .bind(&job_id)
+        .execute(&pool)
+        .await?;
+
+        let reclaimed = store::reclaim_expired_leases(&pool).await?;
+        assert_eq!(reclaimed, 1);
+
+        // Worker 2 reclaims and resumes directly at Finalize (not Execute).
+        let resumed = store::claim_next_job(&pool, "worker-2", Duration::from_secs(30))
+            .await?
+            .expect("worker-2 reclaim");
+        assert_eq!(resumed.id, job_id);
+        assert_eq!(resumed.attempts, 2);
+        assert_eq!(resumed.parsed_step(), Some(JobStep::Finalize));
+        assert_eq!(resumed.checkpoint_json["booted_native"], true);
+
+        let lease2 = store::JobLeaseRef {
+            job_id: &job_id,
+            lease_owner: "worker-2",
+            kind: JobKind::SevSnpBoot.as_str(),
+            environment_id: Some(&env_id),
+        };
+        assert!(
+            store::complete_job(
+                &pool,
+                lease2,
+                JobStep::Finalize,
+                &serde_json::json!({ "setup_finalized_native": true }),
+            )
+            .await?
+        );
+
+        let journal_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+               FROM public.environment_lifecycle_journal
+              WHERE environment_id = $1
+                AND actor = 'orchestration_jobs'",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            journal_count >= 2,
+            "expected step_transition and completed journal entries, got {journal_count}"
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn verify_retry_at_execute_bounds_attempts_and_cannot_spin_infinitely() -> anyhow::Result<()>
+{
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let req = EnqueueJobRequest::new(JobKind::R2Hibernate, "env-bounded-verify")
+            .with_max_attempts(2);
+        let EnqueueOutcome::Enqueued { job_id } = store::enqueue_job(&pool, &req).await? else {
+            anyhow::bail!("expected enqueue");
+        };
+
+        // Attempt 1: Execute -> Verify -> RetryAt(Execute) backs off and resets step to Execute.
+        let first = store::claim_next_job(&pool, "worker-1", Duration::from_secs(30))
+            .await?
+            .expect("attempt 1 claim");
+        assert_eq!(first.attempts, 1);
+        let lease1 = store::JobLeaseRef {
+            job_id: &job_id,
+            lease_owner: "worker-1",
+            kind: JobKind::R2Hibernate.as_str(),
+            environment_id: None,
+        };
+        assert!(
+            store::advance_step(
+                &pool,
+                lease1,
+                JobStep::Execute,
+                JobStep::Verify,
+                &serde_json::json!({ "stopped_native": true }),
+            )
+            .await?
+        );
+        let state1 = store::retry_or_fail_job_at_step(
+            &pool,
+            lease1,
+            JobStep::Verify,
+            JobStep::Execute,
+            "not yet stopped",
+            Duration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(state1, Some(JobState::Pending));
+
+        // Backoff prevents immediate hot-spin reclaim.
+        assert!(
+            store::claim_next_job(&pool, "worker-2", Duration::from_secs(30))
+                .await?
+                .is_none(),
+            "backoff must prevent immediate reclaim"
+        );
+
+        // Once backoff elapses, attempt 2 resumes at Execute and dead-letters at max_attempts.
+        sqlx::query(
+            "UPDATE public.orchestration_jobs SET run_after = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(&job_id)
+        .execute(&pool)
+        .await?;
+        let second = store::claim_next_job(&pool, "worker-2", Duration::from_secs(30))
+            .await?
+            .expect("attempt 2 claim");
+        assert_eq!(second.attempts, 2);
+        assert_eq!(second.parsed_step(), Some(JobStep::Execute));
+
+        let lease2 = store::JobLeaseRef {
+            job_id: &job_id,
+            lease_owner: "worker-2",
+            kind: JobKind::R2Hibernate.as_str(),
+            environment_id: None,
+        };
+        let state2 = store::retry_or_fail_job_at_step(
+            &pool,
+            lease2,
+            JobStep::Verify,
+            JobStep::Execute,
+            "still not stopped",
+            Duration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(
+            state2,
+            Some(JobState::Failed),
+            "job must terminate in Failed once attempts reach max_attempts"
+        );
         Ok(())
     }
     .await;

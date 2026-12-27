@@ -5,6 +5,8 @@
 //! `environment_lifecycle_journal` entry in the same transaction —
 //! so the journal stays a faithful recovery record for every transition.
 
+mod outbox;
+
 use sqlx::PgPool;
 
 use crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL;

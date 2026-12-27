@@ -250,12 +250,26 @@ pub async fn complete_job(
     Ok(true)
 }
 
-/// Reschedule a leased running job for retry with backoff, or transition it to
-/// terminal `failed` if `attempts >= max_attempts`.
+/// Reschedule a leased running job for retry with backoff at the current step,
+/// or transition it to terminal `failed` if `attempts >= max_attempts`.
 pub async fn retry_or_fail_job(
     pool: &PgPool,
     lease: JobLeaseRef<'_>,
     step: JobStep,
+    error_message: &str,
+    backoff: Duration,
+) -> Result<Option<JobState>, sqlx::Error> {
+    retry_or_fail_job_at_step(pool, lease, step, step, error_message, backoff).await
+}
+
+/// Reschedule a leased running job for retry with backoff at `next_step` (e.g.
+/// returning from `Verify` back to `Execute` with exponential backoff), or
+/// transition it to terminal `failed` if `attempts >= max_attempts`.
+pub async fn retry_or_fail_job_at_step(
+    pool: &PgPool,
+    lease: JobLeaseRef<'_>,
+    from_step: JobStep,
+    next_step: JobStep,
     error_message: &str,
     backoff: Duration,
 ) -> Result<Option<JobState>, sqlx::Error> {
@@ -265,6 +279,7 @@ pub async fn retry_or_fail_job(
     let new_state: Option<String> = sqlx::query_scalar(
         "UPDATE public.orchestration_jobs
             SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+                step = CASE WHEN attempts >= max_attempts THEN step ELSE $5 END,
                 run_after = CASE
                     WHEN attempts >= max_attempts THEN run_after
                     ELSE now() + make_interval(secs => $4)
@@ -283,6 +298,7 @@ pub async fn retry_or_fail_job(
     .bind(lease.lease_owner)
     .bind(&truncated_error)
     .bind(backoff_secs)
+    .bind(next_step.as_str())
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -298,9 +314,9 @@ pub async fn retry_or_fail_job(
             env_id,
             lease.job_id,
             lease.kind,
-            step.as_str(),
+            from_step.as_str(),
             status,
-            Some(step.as_str()),
+            Some(from_step.as_str()),
             Some(state.as_str()),
             Some(&truncated_error),
         )

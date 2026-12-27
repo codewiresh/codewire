@@ -41,10 +41,26 @@ pub(crate) async fn start_environment_core(
                 "stopped" => {} // normal start flow below
                 "error" | "pending" => {
                     // Reset for immediate re-creation.
-                    let retry = if env.state == "error" && env.isolation_tier == "confidential" {
-                        lifecycle.retry_confidential_start(&env.id, org_id).await
+                    let boot_job_kind = if env.isolation_tier == "confidential" {
+                        crate::worker::jobs::sev_snp_boot_jobs_enabled()
+                            .then_some(crate::worker::jobs::JobKind::SevSnpBoot)
                     } else {
-                        lifecycle.reset_for_retry(&env.id).await
+                        crate::worker::jobs::cold_oci_pull_jobs_enabled()
+                            .then_some(crate::worker::jobs::JobKind::ColdOciPull)
+                    };
+                    let retry = match boot_job_kind {
+                        Some(crate::worker::jobs::JobKind::SevSnpBoot)
+                            if env.state == "error" =>
+                        {
+                            lifecycle
+                                .retry_confidential_start_with_outbox(&env.id, org_id)
+                                .await
+                        }
+                        Some(kind) => lifecycle.reset_for_retry_with_outbox(&env.id, kind).await,
+                        None if env.state == "error" && env.isolation_tier == "confidential" => {
+                            lifecycle.retry_confidential_start(&env.id, org_id).await
+                        }
+                        None => lifecycle.reset_for_retry(&env.id).await,
                     };
                     if retry.is_err() {
                         return Err(coded(
@@ -53,7 +69,9 @@ pub(crate) async fn start_environment_core(
                             "failed to reset environment",
                         ));
                     }
-                    if trigger_environment(state, &env.id, "create").await.is_err() {
+                    if boot_job_kind.is_none()
+                        && trigger_environment(state, &env.id, "create").await.is_err()
+                    {
                         dispatch_ambiguous.store(true, Ordering::Release);
                         return Err(coded(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -80,21 +98,30 @@ pub(crate) async fn start_environment_core(
             // Starting resumes compute allocation: the quota is checked and
             // the start intent recorded under the organization row lock.
             let quota = admission_quota(&state.pool, org_id).await?;
-            if let Err(error) = lifecycle
-                .admit_start(
-                    &env.id,
-                    org_id,
-                    &env.isolation_tier,
-                    crate::lifecycle::StartQuota {
-                        credit_enforcement: state.credit_enforcement,
-                        quota,
-                        env_type: &env.env_type,
-                        cpu_millicores: env.cpu_millicores,
-                        memory_mb: env.memory_mb,
-                    },
-                )
-                .await
-            {
+            let use_r2_uffd_wake_jobs = crate::worker::jobs::r2_uffd_wake_jobs_enabled();
+            let start_quota = crate::lifecycle::StartQuota {
+                credit_enforcement: state.credit_enforcement,
+                quota,
+                env_type: &env.env_type,
+                cpu_millicores: env.cpu_millicores,
+                memory_mb: env.memory_mb,
+            };
+            let admit_res = if use_r2_uffd_wake_jobs {
+                lifecycle
+                    .admit_start_with_outbox(
+                        &env.id,
+                        org_id,
+                        &env.isolation_tier,
+                        start_quota,
+                        crate::worker::jobs::JobKind::R2UffdWake,
+                    )
+                    .await
+            } else {
+                lifecycle
+                    .admit_start(&env.id, org_id, &env.isolation_tier, start_quota)
+                    .await
+            };
+            if let Err(error) = admit_res {
                 let error = match error.downcast::<AppError>() {
                     Ok(refused) => return Err(refused),
                     Err(error) => error,
@@ -106,7 +133,9 @@ pub(crate) async fn start_environment_core(
                     "failed to start environment",
                 ));
             }
-            if trigger_environment(state, &env.id, "start").await.is_err() {
+            if !use_r2_uffd_wake_jobs
+                && trigger_environment(state, &env.id, "start").await.is_err()
+            {
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,

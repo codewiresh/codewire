@@ -31,7 +31,7 @@ use super::super::env_log::emit_authoritative_environment_log_for_states;
 use super::super::environment_auth::WorkspaceCredentialScope;
 use super::super::loops::{CRASH_RECOVERY_MIN_RUNNING, enqueue_environment_reconcile};
 use super::super::port_dns;
-use super::super::setup::{handle_post_start_configuration, wait_for_sidecar};
+use super::super::setup::wait_for_sidecar;
 use super::super::setup_lease::SetupActivityIdentity;
 use super::super::start_timing::{duration_ms, start_profile};
 use super::super::workspace_binding::{
@@ -41,8 +41,9 @@ use super::super::{JobPayload, WorkerContext};
 use super::{
     DELETED_TIMEOUT, RUNNING_MUTATION_STATES, RUNNING_RUNTIME_RECOVERY_POLL,
     RUNNING_RUNTIME_RECOVERY_TIMEOUT, START_MUTATION_STATES, STOP_MUTATION_STATES,
-    await_reconcile_or_cancel, hibernate, is_lifecycle_control_loss, is_post_start_control_loss,
-    observe_resume_stage, record_environment_error, stage_meta, start_runtime_is_ready,
+    await_reconcile_or_cancel, await_reconcile_or_cancel_opt, hibernate, is_lifecycle_control_loss,
+    is_post_start_control_loss, observe_resume_stage, record_environment_error, stage_meta,
+    start_runtime_is_ready,
 };
 use crate::lifecycle::{PgLifecycleStore, RestartCause, Service, replacement_fuse_active};
 use crate::runtime::kubernetes::observation::member_facts;
@@ -1206,7 +1207,7 @@ pub(super) async fn start_direct_environment(
     svc: &Service<PgLifecycleStore>,
     payload: &JobPayload,
     setup_identity: SetupActivityIdentity,
-    activity_ctx: ActivityContext,
+    activity_ctx: Option<ActivityContext>,
     restore_plan: &hibernate::StartRestorePlan,
 ) -> anyhow::Result<()> {
     let env_id = env.id.as_str();
@@ -1222,7 +1223,7 @@ pub(super) async fn start_direct_environment(
         backend,
         authority,
         START_MUTATION_STATES,
-        Some(&activity_ctx),
+        activity_ctx.as_ref(),
         true,
         vm_restore_generation,
         ram_blob_download.as_ref(),
@@ -1280,8 +1281,8 @@ pub(super) async fn start_direct_environment(
     }
 
     let sidecar_started = std::time::Instant::now();
-    let sidecar_result = await_reconcile_or_cancel(
-        &activity_ctx,
+    let sidecar_result = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority
             .run_while_authoritative_for_states(&["running"], wait_for_sidecar(ctx, ns, env_id)),
     )
@@ -1303,7 +1304,7 @@ pub(super) async fn start_direct_environment(
             )
             .await?;
             observe_resume_stage(StartStage::AccessReady, profile, sidecar_elapsed);
-            if let Err(error) = handle_post_start_configuration(
+            if let Err(error) = super::super::setup::handle_post_start_configuration_opt(
                 ctx,
                 payload,
                 authority,

@@ -139,23 +139,33 @@ pub(crate) async fn hibernate_idle_environments(ctx: &WorkerContext) {
                         }
                     }
                 }
-                match svc
-                    .request_hibernate(&candidate.id, &candidate.org_id, "hibernate_idle")
+                let use_r2_hibernate_jobs = crate::worker::jobs::r2_hibernate_jobs_enabled();
+                let transition = if use_r2_hibernate_jobs {
+                    svc.request_hibernate_with_outbox(
+                        &candidate.id,
+                        &candidate.org_id,
+                        "hibernate_idle",
+                    )
                     .await
-                {
+                } else {
+                    svc.request_hibernate(&candidate.id, &candidate.org_id, "hibernate_idle")
+                        .await
+                };
+                match transition {
                     Ok(true) => {
                         tracing::info!(
                             environment_id = candidate.id,
                             idle_hibernate_seconds = candidate.idle_hibernate_seconds,
                             "reconciler: hibernating an idle standard sandbox"
                         );
-                        if let Err(error) = super::loops::enqueue_environment_reconcile(
-                            ctx,
-                            &candidate.id,
-                            false,
-                            "stop",
-                        )
-                        .await
+                        if !use_r2_hibernate_jobs
+                            && let Err(error) = super::loops::enqueue_environment_reconcile(
+                                ctx,
+                                &candidate.id,
+                                false,
+                                "stop",
+                            )
+                            .await
                         {
                             tracing::error!(
                                 environment_id = candidate.id,
