@@ -256,6 +256,49 @@ impl PrivateRoot {
         })
     }
 
+    /// Open a read-only regular file that may either be a private `0400`
+    /// single-link file or a root-owned immutable `0444` file hardlinked across
+    /// concurrent VM restores (e.g. shared golden-snapshot `memory-ranges`).
+    pub fn open_shared_ro_regular(
+        &self,
+        relative: &Path,
+        expected_size: Option<u64>,
+    ) -> Result<ConfinedFile, PathError> {
+        validate_relative(relative)?;
+        let owned = openat2(
+            self.directory.as_fd(),
+            relative,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+            RESOLVE_PRIVATE,
+        )
+        .map_err(|source| PathError::Openat2 {
+            path: relative.to_owned(),
+            source,
+        })?;
+        let file = File::from(owned);
+        let metadata = file.metadata().map_err(|source| PathError::Io {
+            path: self.path.join(relative),
+            source,
+        })?;
+        if !shared_ro_regular_file_admitted(
+            metadata.file_type().is_file(),
+            metadata.uid(),
+            metadata.mode(),
+            metadata.nlink(),
+            metadata.len(),
+            current_uid(),
+            overflow_uid(),
+            expected_size,
+        ) {
+            return Err(PathError::UnsafeFile(self.path.join(relative)));
+        }
+        Ok(ConfinedFile {
+            identity: FileIdentity::of_open_file(&file, &metadata, &self.path.join(relative))?,
+            file,
+        })
+    }
+
     pub fn create_regular(
         &self,
         relative: &Path,
@@ -793,6 +836,41 @@ fn regular_file_mode_and_uid_admitted(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
+fn shared_ro_regular_file_admitted(
+    is_file: bool,
+    uid: u32,
+    mode: u32,
+    nlink: u64,
+    len: u64,
+    current: u32,
+    overflow: u32,
+    expected_size: Option<u64>,
+) -> bool {
+    if regular_file_mode_and_uid_admitted(
+        is_file,
+        uid,
+        mode,
+        nlink,
+        len,
+        current,
+        overflow,
+        false,
+        expected_size,
+        false,
+        Some(0o400),
+    ) {
+        return true;
+    }
+    let root_owned = uid == 0 || (current != 0 && uid == overflow);
+    is_file
+        && nlink >= 1
+        && expected_size.is_none_or(|size| len == size)
+        && root_owned
+        && mode & 0o222 == 0
+        && mode & 0o777 == 0o444
+}
+
 fn validate_private_directory(path: &Path, metadata: &Metadata) -> Result<(), PathError> {
     if !directory_metadata_admitted(metadata, 0o700) {
         return Err(unsafe_directory(path, metadata, 0o700));
@@ -1305,6 +1383,71 @@ mod tests {
             Some(16),
             false,
             Some(0o400)
+        ));
+        // Sealed root-owned 0444 files hardlinked across concurrent VM
+        // golden-snapshot restores (nlink > 1) are admitted via
+        // `shared_ro_regular_file_admitted` for both unprivileged and root
+        // callers, while hardlinked user-owned, writable, or 0400 private files
+        // remain refused.
+        assert!(shared_ro_regular_file_admitted(
+            true,
+            0,
+            0o100444,
+            4,
+            16,
+            200010,
+            65534,
+            Some(16),
+        ));
+        assert!(shared_ro_regular_file_admitted(
+            true,
+            0,
+            0o100444,
+            4,
+            16,
+            0,
+            65534,
+            Some(16),
+        ));
+        assert!(shared_ro_regular_file_admitted(
+            true,
+            200010,
+            0o100400,
+            1,
+            16,
+            200010,
+            65534,
+            Some(16),
+        ));
+        assert!(!shared_ro_regular_file_admitted(
+            true,
+            0,
+            0o100644,
+            4,
+            16,
+            200010,
+            65534,
+            Some(16),
+        ));
+        assert!(!shared_ro_regular_file_admitted(
+            true,
+            200010,
+            0o100444,
+            2,
+            16,
+            200010,
+            65534,
+            Some(16),
+        ));
+        assert!(!shared_ro_regular_file_admitted(
+            true,
+            0,
+            0o100400,
+            2,
+            16,
+            0,
+            65534,
+            Some(16),
         ));
     }
 

@@ -2446,10 +2446,19 @@ impl HostedGuestVmmBackend {
     ) {
         let creds = self.oci_preseed.config.resolve_credentials();
         if creds.is_none() {
-            tracing::debug!(
-                token_path = %self.oci_preseed.config.egress_token_path.display(),
-                "skipping OCI pre-seed pass: pre-seed pod_uid or egress token not configured on this node"
-            );
+            if check_digest_refresh {
+                tracing::debug!(
+                    pod_uid_configured = self.oci_preseed.config.pod_uid.is_some(),
+                    token_path = %self.oci_preseed.config.egress_token_path.display(),
+                    "skipping OCI pre-seed refresh: pre-seed pod_uid or egress token not configured on this node"
+                );
+            } else {
+                tracing::warn!(
+                    pod_uid_configured = self.oci_preseed.config.pod_uid.is_some(),
+                    token_path = %self.oci_preseed.config.egress_token_path.display(),
+                    "skipping startup OCI base-image pre-seed: pre-seed pod_uid or egress token not configured on this node"
+                );
+            }
             return;
         }
         let Some((pod_uid, egress_token)) = creds else {
@@ -5361,16 +5370,43 @@ where
         return (Some((shape, None, false)), had_unadmittable_deficit);
     }
     if oci_lru_max > 0 {
+        // Default-image `nested_kvm = true` targets inherit their configured
+        // shape count from `targets` so burst workloads on `nested_kvm`-enabled
+        // organizations get the same warm-pool depth as `nested_kvm = false`
+        // (still bounded by `can_admit`), while custom OCI targets stay at 1.
+        let mut best_dyn: Option<(usize, usize, &OciWarmTarget)> = None;
         for target in oci_targets.iter().rev() {
+            let desired = if target.image.is_none() && target.nested_kvm {
+                targets
+                    .iter()
+                    .find(|t| t.shape == target.shape)
+                    .map(|t| t.count)
+                    .unwrap_or(1)
+                    .max(1)
+            } else {
+                1
+            };
             let key = target.key();
             let current = ready_counts.get(&key).copied().unwrap_or(0);
-            if current >= 1 {
+            if current >= desired {
                 continue;
             }
             if !can_admit(target.shape.memory_mib) {
                 had_unadmittable_deficit = true;
                 continue;
             }
+            let is_better = match best_dyn {
+                None => true,
+                Some((best_cur, best_desired, _)) => {
+                    (current as u128).saturating_mul(best_desired as u128)
+                        < (best_cur as u128).saturating_mul(desired as u128)
+                }
+            };
+            if is_better {
+                best_dyn = Some((current, desired, target));
+            }
+        }
+        if let Some((_, _, target)) = best_dyn {
             return (
                 Some((target.shape, target.image.clone(), target.nested_kvm)),
                 had_unadmittable_deficit,
@@ -6148,17 +6184,39 @@ mod tests {
         assert!(targets.is_empty());
 
         // nested_kvm = true default-image targets are tracked and refilled under
-        // a strictly disjoint key from nested_kvm = false default-image targets.
+        // a strictly disjoint key from nested_kvm = false default-image targets,
+        // and inherit the configured shape count for burst concurrency while
+        // custom OCI targets remain capped at 1.
         assert!(upsert_oci_warm_target(&mut targets, shape, None, true, t0, 2).is_empty());
+        assert!(
+            upsert_oci_warm_target(&mut targets, shape, Some(img("ubuntu")), true, t0, 2)
+                .is_empty()
+        );
         let mut ready: HashMap<WarmPoolKey, usize> = HashMap::new();
-        ready.insert(WarmPoolKey::default_image(shape), 1);
-        let static_targets = vec![WarmPoolTarget { count: 1, shape }];
-        let (next, _) =
+        ready.insert(WarmPoolKey::default_image(shape), 5);
+        let static_targets = vec![WarmPoolTarget { count: 5, shape }];
+
+        // Once 1 custom OCI standby and 1 nested_kvm default standby exist,
+        // the custom OCI target is satisfied (cap 1) while the nested_kvm
+        // default-image target continues refilling up to configured count 5.
+        ready.insert(
+            WarmPoolKey::for_launch(shape, Some("ubuntu".to_owned()), true),
+            1,
+        );
+        for ready_count in 0..5 {
+            ready.insert(WarmPoolKey::for_launch(shape, None, true), ready_count);
+            let (next, _) =
+                select_next_warm_pool_refill(&static_targets, &targets, 2, &ready, |_| true);
+            let (picked_shape, picked_oci, picked_nested) =
+                next.expect("nested_kvm default target should refill up to configured count");
+            assert_eq!(picked_shape, shape);
+            assert!(picked_oci.is_none());
+            assert!(picked_nested);
+        }
+        ready.insert(WarmPoolKey::for_launch(shape, None, true), 5);
+        let (done, _) =
             select_next_warm_pool_refill(&static_targets, &targets, 2, &ready, |_| true);
-        let (picked_shape, picked_oci, picked_nested) = next.expect("nested_kvm target selected");
-        assert_eq!(picked_shape, shape);
-        assert!(picked_oci.is_none());
-        assert!(picked_nested);
+        assert!(done.is_none());
     }
 
     #[tokio::test]

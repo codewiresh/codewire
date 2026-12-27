@@ -383,3 +383,51 @@ fn published_disk_validates_optional_dm_verity_fields_all_or_none() {
         ));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_sealed_ro_disk_revalidates_across_sibling_hardlink_changes_and_rejects_replacement() {
+    let (engine, _store) = store();
+    let engine_root = PrivateRoot::open(engine.path()).unwrap();
+    let custom_dir = tempfile::tempdir().unwrap();
+    let sibling_dir = tempfile::tempdir().unwrap();
+    let build = new_build_id();
+    let disk_path = custom_dir.path().join(DISK_NAME);
+    fs::write(&disk_path, vec![0_u8; 4096]).unwrap();
+    fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let record = CustomImageDiskRecord {
+        format_version: IMAGE_DISK_FORMAT_VERSION,
+        image_reference: "docker.io/library/ubuntu:24.04".to_owned(),
+        build_id: build.clone(),
+        disk_bytes: 4096,
+        erofs_layers: Vec::new(),
+    };
+    let record_path = custom_dir.path().join(RECORD_NAME);
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::set_permissions(&record_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let attachment = ImageDiskAttachment::Custom {
+        directory: custom_dir.path().to_path_buf(),
+        build_id: build,
+    };
+    let admitted = attachment.admit(&engine_root).unwrap();
+
+    // Concurrent sibling VM hardlinking and unlinking the same sealed 0444
+    // inode changes st_nlink without altering the underlying sealed disk.
+    let sibling_link = sibling_dir.path().join(DISK_NAME);
+    fs::hard_link(&disk_path, &sibling_link).unwrap();
+    attachment.revalidate(&engine_root, &admitted).unwrap();
+    fs::remove_file(&sibling_link).unwrap();
+    attachment.revalidate(&engine_root, &admitted).unwrap();
+
+    // Replacing the file with a distinct inode still fails closed.
+    let replacement = custom_dir.path().join("replacement.raw");
+    fs::write(&replacement, vec![0_u8; 4096]).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::rename(&replacement, &disk_path).unwrap();
+    assert!(matches!(
+        attachment.revalidate(&engine_root, &admitted),
+        Err(ImageDiskError::DiskChanged(_))
+    ));
+}

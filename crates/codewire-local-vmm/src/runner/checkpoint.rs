@@ -906,13 +906,7 @@ impl CloudHypervisorRunner {
                 ));
             }
         }
-        input.open_regular(
-            Path::new("memory-ranges"),
-            false,
-            Some(restore.memory_bytes),
-            false,
-            Some(0o400),
-        )?;
+        input.open_shared_ro_regular(Path::new("memory-ranges"), Some(restore.memory_bytes))?;
         let mut target = RestoreTarget {
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,

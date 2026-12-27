@@ -284,7 +284,24 @@ impl ImageDiskAttachment {
         engine_root: &PrivateRoot,
         admitted: &AdmittedImageDisk,
     ) -> Result<(), ImageDiskError> {
-        if self.admit(engine_root)?.identity != admitted.identity {
+        let current = self.admit(engine_root)?.identity;
+        // Sealed read-only (`0444`) custom OCI image disks are hardlinked from
+        // the shared node cache across concurrent VMs, so `st_nlink` changes
+        // as sibling VMs stage or tear down hardlinks to the same immutable
+        // inode. Device, inode, size, uid, and mode must still match exactly.
+        let same = if matches!(self, Self::Custom { .. })
+            && admitted.identity.mode & 0o222 == 0
+            && admitted.identity.mode & 0o777 == 0o444
+        {
+            current.device == admitted.identity.device
+                && current.inode == admitted.identity.inode
+                && current.size == admitted.identity.size
+                && current.uid == admitted.identity.uid
+                && current.mode == admitted.identity.mode
+        } else {
+            current == admitted.identity
+        };
+        if !same {
             return Err(ImageDiskError::DiskChanged(
                 admitted.record.image_disk_id.clone(),
             ));
