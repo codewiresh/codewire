@@ -29,11 +29,19 @@ source_sha="$7"
 remote_object_sha="$8"
 remote_peeled_sha="$9"
 canonical_main_sha="${10}"
-# A release tag is trusted when Forgejo verifies its signature against a GPG
-# key registered on the release tagger's Forgejo account, named by
-# CODEWIRE_RELEASE_TAGGER. The account is pinned, never a key list, so keys
-# rotate on the account (owner, 2026-09-25 and 2026-10-23, #2892). Only the
-# synthetic test harness may substitute the HTTP client.
+# A release tag is trusted when Forgejo verifies its signature against a key
+# registered on the release tagger's Forgejo account, named by
+# CODEWIRE_RELEASE_TAGGER (#2892). SSH-signed tags (OpenBao Transit Ed25519,
+# #3013) are also cryptographically verified locally against
+# scripts/ci/trust/allowed_signers. Historical OpenPGP tags remain accepted
+# through Forgejo's verification. Only the synthetic test harness may
+# substitute the HTTP client or allowed_signers file.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+allowed_signers="${CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS:-${script_dir}/../trust/allowed_signers}"
+if [[ -n "${CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS:-}" ]]; then
+  [[ "${CODEWIRE_RELEASE_TAG_TEST_MODE:-0}" == 1 ]] ||
+    fail "release tag allowed_signers override is accepted only by the synthetic test harness"
+fi
 curl_bin="${CODEWIRE_RELEASE_TAG_CURL:-curl}"
 if [[ "$curl_bin" != curl ]]; then
   [[ "${CODEWIRE_RELEASE_TAG_TEST_MODE:-0}" == 1 ]] ||
@@ -140,24 +148,41 @@ fi
 # login; it never fills signer.username for a tag (services/convert).
 IFS=$'\t' read -r verified signer <<<"$verified_record"
 [[ "$verified" == true ]] ||
-  fail "release tag '$tag' is not signed by a GPG key verified by Forgejo"
+  fail "release tag '$tag' is not signed by a key verified by Forgejo"
 [[ "$signer" == "$release_tagger" ]] ||
   fail "release tag '$tag' is signed by '${signer:-unknown}', not the release tagger '$release_tagger'"
 # For a tag without a signature of its own, Forgejo reports the tagged
 # commit's verification instead (services/convert ToAnnotatedTag), so a
 # verified record alone does not prove the tag was signed. The tag object
-# must carry an OpenPGP signature, and Forgejo's verdict must be about exactly
-# that signature: Forgejo keeps its last block, BEGIN through END lines.
-tag_signature="$(git cat-file tag "$tag_ref" | awk '
-    /^-----BEGIN PGP SIGNATURE-----$/ { block = ""; inside = 1 }
-    inside { block = block $0 "\n" }
-    /^-----END PGP SIGNATURE-----$/ { inside = 0; last = block }
-    END { printf "%s", last }')"
-[[ -n "$tag_signature" ]] ||
-  fail "release tag '$tag' carries no OpenPGP signature of its own"
+# must carry an SSH or OpenPGP signature, and Forgejo's verdict must be about
+# exactly that signature: Forgejo keeps its last block, BEGIN through END lines.
+tag_sig_info="$(git cat-file tag "$tag_ref" | awk '
+    /^-----BEGIN SSH SIGNATURE-----$/ { block = ""; inside = "ssh" }
+    /^-----BEGIN PGP SIGNATURE-----$/ { block = ""; inside = "pgp" }
+    inside != "" { block = block $0 "\n" }
+    inside == "ssh" && /^-----END SSH SIGNATURE-----$/ { last_type = "ssh"; last = block; inside = "" }
+    inside == "pgp" && /^-----END PGP SIGNATURE-----$/ { last_type = "pgp"; last = block; inside = "" }
+    END { if (last_type != "") { printf "%s\n%s", last_type, last } }')"
+sig_type="${tag_sig_info%%$'\n'*}"
+if [[ -z "$tag_sig_info" || ( "$sig_type" != ssh && "$sig_type" != pgp ) ]]; then
+  fail "release tag '$tag' carries no SSH or OpenPGP signature of its own"
+fi
+tag_signature="${tag_sig_info#*$'\n'}"
 reported_signature="$(jq -r '.verification.signature // ""' "$tag_record")"
 [[ "$reported_signature" == "$tag_signature" ]] ||
   fail "Forgejo's verification of release tag '$tag' is not of the tag's own signature"
 
+if [[ "$sig_type" == ssh ]]; then
+  [[ -f "$allowed_signers" && -s "$allowed_signers" ]] ||
+    fail "allowed_signers file is missing or empty: $allowed_signers"
+  if ! git -c gpg.format=ssh \
+      -c gpg.ssh.program=ssh-keygen \
+      -c "gpg.ssh.allowedSignersFile=$allowed_signers" \
+      verify-tag "$tag_ref" >/dev/null 2>&1; then
+    fail "release tag '$tag' SSH signature failed allowed_signers verification"
+  fi
+fi
+
 printf 'release tag verified: tag=%s object=%s commit=%s forgejo_signer=%s\n' \
   "$tag" "$remote_object_sha" "$source_sha" "$signer"
+printf 'release tag signature type: %s\n' "$sig_type"

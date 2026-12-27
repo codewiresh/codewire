@@ -114,9 +114,11 @@ object="${BASH_REMATCH[2]}"
 name="$(git cat-file tag "$object" | awk '$1 == "tag" { print $2; exit }')"
 commit="$(git cat-file tag "$object" | awk '$1 == "object" { print $2; exit }')"
 signature="$(git cat-file tag "$object" | awk '
-    /^-----BEGIN PGP SIGNATURE-----$/ { block = ""; inside = 1 }
-    inside { block = block $0 "\n" }
-    /^-----END PGP SIGNATURE-----$/ { inside = 0; last = block }
+    /^-----BEGIN SSH SIGNATURE-----$/ { block = ""; inside = "ssh" }
+    /^-----BEGIN PGP SIGNATURE-----$/ { block = ""; inside = "pgp" }
+    inside != "" { block = block $0 "\n" }
+    inside == "ssh" && /^-----END SSH SIGNATURE-----$/ { last = block; inside = "" }
+    inside == "pgp" && /^-----END PGP SIGNATURE-----$/ { last = block; inside = "" }
     END { printf "%s", last }')"
 if [[ "${FAKE_TAG_API_MODE:-}" == commit-signature || -z "$signature" ]]; then
   signature=$'-----BEGIN PGP SIGNATURE-----\n\ncommit-signature\n-----END PGP SIGNATURE-----'
@@ -396,7 +398,75 @@ unsigned_output="$(run_verify \
   workflow_dispatch refs/heads/main main v0.3.361 \
   https://git.example.invalid codewire/codewire \
   "$source_sha" "$unsigned_tag_object" "$source_sha" "$canonical_main_sha" 2>&1)" && exit 1
-grep -Fq "release tag 'v0.3.361' carries no OpenPGP signature of its own" <<<"$unsigned_output"
+grep -Fq "release tag 'v0.3.361' carries no SSH or OpenPGP signature of its own" <<<"$unsigned_output"
+
+# OpenBao Transit SSH release tag verification against allowed_signers (#3013).
+checked_in_allowed_signers="$ROOT/scripts/ci/trust/allowed_signers"
+[[ -s "$checked_in_allowed_signers" ]] || {
+  echo 'release tag guard test failed: scripts/ci/trust/allowed_signers is missing or empty' >&2
+  exit 1
+}
+checked_in_pub="$fixture/checked-in.pub"
+awk 'NF >= 3 && $1 !~ /^#/ { print $2, $3, $4; exit }' "$checked_in_allowed_signers" >"$checked_in_pub"
+ssh-keygen -lf "$checked_in_pub" | grep -Fq 'SHA256:CXXHCbWVVYAlPKTcm9NAKdxiQ2wWe6d0O7OW4+q3qo0' || {
+  echo 'release tag guard test failed: scripts/ci/trust/allowed_signers does not pin SHA256:CXXHCbWVVYAlPKTcm9NAKdxiQ2wWe6d0O7OW4+q3qo0' >&2
+  exit 1
+}
+
+ssh-keygen -q -t ed25519 -N '' -C 'trusted-release-key' -f "$fixture/trusted_ed25519"
+ssh-keygen -q -t ed25519 -N '' -C 'untrusted-release-key' -f "$fixture/untrusted_ed25519"
+ssh_allowed="$fixture/allowed_signers"
+printf 'n@noeljackson.com %s\n' "$(cat "$fixture/trusted_ed25519.pub")" >"$ssh_allowed"
+
+git -C "$fixture" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+  -c "user.signingkey=$fixture/trusted_ed25519" \
+  tag -s -m 'release v0.3.370' v0.3.370 "$source_sha"
+ssh_trusted_tag_object="$(git -C "$fixture" rev-parse v0.3.370)"
+
+git -C "$fixture" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+  -c "user.signingkey=$fixture/untrusted_ed25519" \
+  tag -s -m 'release v0.3.371' v0.3.371 "$source_sha"
+ssh_untrusted_tag_object="$(git -C "$fixture" rev-parse v0.3.371)"
+
+ssh_verified_output="$(CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS="$ssh_allowed" run_verify \
+  workflow_dispatch refs/heads/main main v0.3.370 \
+  https://git.example.invalid/ codewire/codewire \
+  "$source_sha" "$ssh_trusted_tag_object" "$source_sha" "$canonical_main_sha" 2>&1)"
+grep -Fq "release tag verified: tag=v0.3.370 object=$ssh_trusted_tag_object commit=$source_sha forgejo_signer=release-guard" \
+  <<<"$ssh_verified_output"
+grep -Fq "release tag signature type: ssh" <<<"$ssh_verified_output"
+
+# An SSH tag signed by an untrusted key is refused even when Forgejo claims verified.
+if ssh_untrusted_output="$(CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS="$ssh_allowed" run_verify \
+    workflow_dispatch refs/heads/main main v0.3.371 \
+    https://git.example.invalid/ codewire/codewire \
+    "$source_sha" "$ssh_untrusted_tag_object" "$source_sha" "$canonical_main_sha" 2>&1)"; then
+  echo 'release tag guard test failed: untrusted SSH tag was accepted' >&2
+  exit 1
+fi
+grep -Fq "release tag 'v0.3.371' SSH signature failed allowed_signers verification" <<<"$ssh_untrusted_output"
+
+# A tampered SSH tag object fails allowed_signers verification.
+ssh_tampered_object="$(git -C "$fixture" cat-file tag v0.3.370 |
+  sed 's/^tag v0.3.370$/tag v0.3.372/; s/^release v0.3.370$/release v0.3.372 tampered/' |
+  git -C "$fixture" hash-object -t tag -w --stdin)"
+git -C "$fixture" update-ref refs/tags/v0.3.372 "$ssh_tampered_object"
+if CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS="$ssh_allowed" run_verify \
+    workflow_dispatch refs/heads/main main v0.3.372 \
+    https://git.example.invalid/ codewire/codewire \
+    "$source_sha" "$ssh_tampered_object" "$source_sha" "$canonical_main_sha" >/dev/null 2>&1; then
+  echo 'release tag guard test failed: tampered SSH tag was accepted' >&2
+  exit 1
+fi
+
+# allowed_signers override is refused outside synthetic test mode.
+if CODEWIRE_RELEASE_TAG_TEST_MODE=0 CODEWIRE_RELEASE_TAG_ALLOWED_SIGNERS="$ssh_allowed" run_verify \
+    workflow_dispatch refs/heads/main main v0.3.370 \
+    https://git.example.invalid/ codewire/codewire \
+    "$source_sha" "$ssh_trusted_tag_object" "$source_sha" "$canonical_main_sha" >/dev/null 2>&1; then
+  echo 'release tag guard test failed: allowed_signers override accepted outside test mode' >&2
+  exit 1
+fi
 expect_failure mismatched-signed-tag-name \
   workflow_dispatch refs/heads/main main v0.3.363 \
   https://git.example.invalid codewire/codewire \

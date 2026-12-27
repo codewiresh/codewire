@@ -401,7 +401,8 @@ release_key="$(signing_key "$gpg_root/release")"
 other_key="$(signing_key "$gpg_root/other")"
 export GNUPGHOME="$gpg_root/release"
 signed_tag() { # TAG COMMIT [KEY_HOME KEY]
-  GNUPGHOME="${3:-$GNUPGHOME}" git -C "$repo" -c user.signingkey="${4:-$release_key}" \
+  GNUPGHOME="${3:-$GNUPGHOME}" git -C "$repo" -c gpg.format=openpgp \
+    -c user.signingkey="${4:-$release_key}" \
     tag -s -m "release $1" "$1" "$2"
 }
 assert_tag_push_passes() { # NAME TAG
@@ -448,6 +449,20 @@ git -C "$repo" cat-file tag v9.9.3-signed | sed 's/^tag v9.9.3-signed$/tag v9.9.
   > "$TMP/altered-tag"
 git -C "$repo" update-ref refs/tags/v9.9.3 "$(git -C "$repo" mktag < "$TMP/altered-tag")"
 assert_tag_push_refused altered_tag v9.9.3 'release tag signature does not verify'
+
+# An SSH-signed release tag verifies against scripts/ci/trust/allowed_signers (#3013).
+mkdir -p "$repo/scripts/ci/trust"
+ssh-keygen -q -t ed25519 -N '' -C 'pre-push-trusted' -f "$TMP/ssh_trusted"
+ssh-keygen -q -t ed25519 -N '' -C 'pre-push-untrusted' -f "$TMP/ssh_untrusted"
+printf 'n@noeljackson.com %s\n' "$(cat "$TMP/ssh_trusted.pub")" >"$repo/scripts/ci/trust/allowed_signers"
+git -C "$repo" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+  -c "user.signingkey=$TMP/ssh_trusted" tag -s -m 'release v9.9.11' v9.9.11 HEAD
+(unset GITEA_TOKEN GITHUB_SERVER_URL; assert_tag_push_passes ssh_signed_tag v9.9.11)
+git -C "$repo" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+  -c "user.signingkey=$TMP/ssh_untrusted" tag -s -m 'release v9.9.12' v9.9.12 HEAD
+assert_tag_push_refused ssh_untrusted_tag v9.9.12 \
+  'release tag signature does not verify against scripts/ci/trust/allowed_signers'
+rm -f "$repo/scripts/ci/trust/allowed_signers"
 
 # A Go module version tag under libs/ (#3512) needs only to be annotated and
 # on the remote's main: no signature, no release checks, no push check.

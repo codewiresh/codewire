@@ -262,8 +262,23 @@ if [ -n "${PREFLIGHT_RELEASE_TAG_REF:-}" ]; then
   release_tag_object="${PREFLIGHT_RELEASE_TAG_OBJECT_SHA:-}"
   [ "$(git -C "$REPO_ROOT" cat-file -t "$release_tag_object" 2>/dev/null)" = tag ] ||
     fail 'release tag is not an annotated tag; create it with git tag -s'
-  git -C "$REPO_ROOT" verify-tag "$release_tag_object" ||
-    fail 'release tag signature does not verify; sign it with git tag -s and your release key'
+  if git -C "$REPO_ROOT" cat-file tag "$release_tag_object" 2>/dev/null |
+      grep -Fqx -- '-----BEGIN SSH SIGNATURE-----'; then
+    release_allowed_signers="${CODEWIRE_ALLOWED_SIGNERS_FILE:-$REPO_ROOT/scripts/ci/trust/allowed_signers}"
+    if [ -s "$release_allowed_signers" ]; then
+      git -C "$REPO_ROOT" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+        -c "gpg.ssh.allowedSignersFile=$release_allowed_signers" \
+        verify-tag "$release_tag_object" ||
+        fail 'release tag signature does not verify against scripts/ci/trust/allowed_signers'
+    else
+      git -C "$REPO_ROOT" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+        verify-tag "$release_tag_object" ||
+        fail 'release tag signature does not verify; sign it with git tag -s and your release key'
+    fi
+  else
+    git -C "$REPO_ROOT" verify-tag "$release_tag_object" ||
+      fail 'release tag signature does not verify; sign it with git tag -s and your release key'
+  fi
   release_commit="$(git -C "$REPO_ROOT" rev-parse --verify --quiet \
     "${release_tag_object}^{commit}")" ||
     fail 'release tag does not name a commit'

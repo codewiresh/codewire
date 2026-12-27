@@ -108,8 +108,23 @@ resolved_object="$(git rev-parse --verify "$tag_ref" 2>/dev/null)" \
 [ "$(git cat-file -t "$tag_object" 2>/dev/null)" = tag ] \
   || fallback 'release-tag-not-annotated'
 if [ "$scope" = full ]; then
-  git verify-tag "$tag_object" >/dev/null 2>&1 \
-    || fallback 'release-tag-signature-invalid'
+  if git cat-file tag "$tag_object" 2>/dev/null |
+      grep -Fqx -- '-----BEGIN SSH SIGNATURE-----'; then
+    receipt_allowed_signers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../trust/allowed_signers"
+    if [ -s "$receipt_allowed_signers" ]; then
+      git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+        -c "gpg.ssh.allowedSignersFile=$receipt_allowed_signers" \
+        verify-tag "$tag_object" >/dev/null 2>&1 \
+        || fallback 'release-tag-signature-invalid'
+    else
+      git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen \
+        verify-tag "$tag_object" >/dev/null 2>&1 \
+        || fallback 'release-tag-signature-invalid'
+    fi
+  else
+    git verify-tag "$tag_object" >/dev/null 2>&1 \
+      || fallback 'release-tag-signature-invalid'
+  fi
 fi
 tag_commit="$(git rev-parse --verify "${tag_object}^{commit}" 2>/dev/null)" \
   || fallback 'release-tag-commit-unavailable'
