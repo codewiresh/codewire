@@ -174,7 +174,7 @@ git init -q -b main "$repo"
 git -C "$repo" config user.name 'Preflight Fixture'
 git -C "$repo" config user.email preflight-fixture@codewire.invalid
 git -C "$repo" config tag.gpgSign false
-mkdir -p "$repo"/{.githooks,docs,scripts/dev,scripts/ci/select,scripts/ci/verify} \
+mkdir -p "$repo"/{.githooks,docs,scripts/dev/kind,scripts/ci/select,scripts/ci/verify,scripts/ci/tests} \
   "$repo"/{scripts/ci/release,scripts/ci/images,scripts/checks/contracts,crates/codewire-cli/src,crates/codewire-cli-bin/src,crates/codewire-oidc/src,crates/codewire-orchestration-worker/src} "$TMP/bin"
 for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh \
     scripts/dev/preflight-push.sh scripts/dev/install-hooks.sh scripts/dev/cpu-slice.sh \
@@ -185,6 +185,20 @@ for path in .githooks/pre-push scripts/dev/pre-push.sh scripts/dev/preflight.sh 
 done
 install -m 755 "$ROOT/scripts/checks/repo_checks.py" "$repo/scripts/checks/repo_checks.py"
 printf 'import sys; sys.exit(0)\n' >"$repo/scripts/ci/verify/database-test-coverage.py"
+cat > "$repo/scripts/dev/kind/test-selected.sh" <<'EOF'
+#!/usr/bin/env bash
+map_token() {
+  case "$token" in
+    rust_pkg_codewire_cli | rust_pkg_codewire_cli_bin | rust_pkg_codewire_orchestration_worker) want fixture ;;
+    rust_pkg_* | transport_pkg_*) ;;
+  esac
+}
+EOF
+chmod 755 "$repo/scripts/dev/kind/test-selected.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/ci/verify/check-workspace-hack.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/ci/tests/test-select-verification.sh"
+chmod 755 "$repo/scripts/ci/verify/check-workspace-hack.sh" \
+  "$repo/scripts/ci/tests/test-select-verification.sh"
 cp -R "$ROOT/scripts/checks/repo_policy" "$repo/scripts/checks/"
 rm -rf "$repo/scripts/checks/repo_policy/__pycache__"
 cat > "$repo/scripts/checks/repo_policy/os-splits.toml" <<'EOF'

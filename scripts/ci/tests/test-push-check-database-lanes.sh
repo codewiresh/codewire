@@ -21,7 +21,7 @@ git init -q -b main "$repo"
 git -C "$repo" config user.name 'Preflight Fixture'
 git -C "$repo" config user.email preflight-fixture@codewire.invalid
 
-mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/select" "$repo/scripts/ci/verify" \
+mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/select" "$repo/scripts/ci/verify" "$repo/scripts/ci/tests" \
   "$repo/scripts/checks" "$repo/crates/demo/src/api/admin" "$repo/docs" "$work/bin"
 
 for path in scripts/dev/preflight.sh scripts/dev/preflight-push.sh \
@@ -36,12 +36,16 @@ export CODEWIRE_CPU_SLOT=fixture
 printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/repo_checks.py"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/dev/preflight-environment.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/ci/verify/check-shell-scripts.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/ci/verify/check-workspace-hack.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/ci/tests/test-select-verification.sh"
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$CARGO_TARGET_DIR"\n' \
   >"$repo/scripts/ci/verify/resolve-cargo-target-dir.sh"
 printf '#!/usr/bin/env bash\nprintf "selection=|valid:v3|policy|complete|\\nclassification=changed\\nrequired_local_mode=default\\n"\n' \
   >"$repo/scripts/ci/select/select-verification.sh"
 chmod 755 "$repo/scripts/dev/preflight-environment.sh" \
   "$repo/scripts/ci/verify/check-shell-scripts.sh" \
+  "$repo/scripts/ci/verify/check-workspace-hack.sh" \
+  "$repo/scripts/ci/tests/test-select-verification.sh" \
   "$repo/scripts/ci/verify/resolve-cargo-target-dir.sh" \
   "$repo/scripts/ci/select/select-verification.sh"
 printf '# shellcheck shell=bash\nselect_local_rust_cache() { return 0; }\n' \

@@ -1110,6 +1110,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-push-check-desktop-lock.sh|\
       scripts/ci/tests/test-push-check-sdk-ts.sh|\
       scripts/ci/tests/test-push-check-database-lanes.sh|\
+      scripts/ci/tests/test-push-check-policy-guards.sh|\
       scripts/ci/tests/test-go-source-ownership.sh|\
       scripts/ci/tests/test-dev-deployment-smoke-receipt.sh|\
       scripts/ci/tests/test-agent-sandbox-pin.sh|\

@@ -661,6 +661,7 @@ run_verification_shell_syntax() {
       scripts/ci/tests/test-select-verification.sh \
       scripts/ci/tests/test-verify-release-tag-receipt.sh \
       scripts/ci/tests/test-pre-push-worktree.sh \
+      scripts/ci/tests/test-push-check-policy-guards.sh \
       scripts/ci/verify/integration-postgres.sh \
       scripts/ci/verify/run-product-verification.sh \
       scripts/ci/verify/check-darwin-cross.sh \

@@ -90,6 +90,9 @@ fixture_sidebar_changed=false
 os_splits_changed=false
 permanent_raw_surface_changed=false
 database_lanes_changed=false
+kind_suite_rows_changed=false
+workspace_hack_changed=false
+select_verification_changed=false
 darwin_cfg_paths=()
 
 while IFS= read -r path; do
@@ -149,6 +152,21 @@ while IFS= read -r path; do
       ;;
   esac
   case "$path" in
+    Cargo.toml | crates/* | scripts/dev/kind/test-selected.sh | scripts/checks/repo_policy/kind_suite_rows.py)
+      kind_suite_rows_changed=true
+      ;;
+  esac
+  case "$path" in
+    Cargo.toml | */Cargo.toml | .config/hakari.toml | scripts/ci/verify/check-workspace-hack.sh)
+      workspace_hack_changed=true
+      ;;
+  esac
+  case "$path" in
+    crates/* | scripts/ci/select/* | scripts/ci/tests/test-select-verification.sh)
+      select_verification_changed=true
+      ;;
+  esac
+  case "$path" in
     crates/codewire-cli/src/*.rs | crates/codewire-local-vmm/src/*.rs)
       [ -f "$path" ] && grep -q 'target_os' "$path" && darwin_cfg_paths+=("$path") || true
       ;;
@@ -168,7 +186,7 @@ if [ "${#crate_dirs[@]}" -gt 0 ] || [ "$rust_workspace" = true ] || [ "$detached
 fi
 
 environment_args=()
-[ "$rust_needed" = false ] || environment_args+=(--rust)
+[ "$rust_needed" = false ] && [ "$workspace_hack_changed" = false ] || environment_args+=(--rust)
 [ "$dashboard_changed" = false ] || environment_args+=(--node-modules)
 step environment "$ROOT/scripts/dev/preflight-environment.sh" "${environment_args[@]}"
 
@@ -342,8 +360,17 @@ fi
 if [ "$database_lanes_changed" = true ]; then
   step database-test-coverage python3 -B scripts/ci/verify/database-test-coverage.py --root "$ROOT" --static
 fi
+if [ "$kind_suite_rows_changed" = true ]; then
+  step kind-suite-rows python3 scripts/checks/repo_checks.py kind-suite-rows
+fi
+if [ "$workspace_hack_changed" = true ]; then
+  step workspace-hack scripts/ci/verify/check-workspace-hack.sh
+fi
 if [ "${#existing_files[@]}" -gt 0 ]; then
   step public-address-literals python3 scripts/checks/repo_checks.py public-address-literals --files "${existing_files[@]}"
+fi
+if [ "$select_verification_changed" = true ]; then
+  step select-verification scripts/ci/tests/test-select-verification.sh
 fi
 if [ "${#darwin_cfg_paths[@]}" -gt 0 ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
