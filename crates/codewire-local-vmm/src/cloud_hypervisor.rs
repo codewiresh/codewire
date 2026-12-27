@@ -262,6 +262,10 @@ pub struct CloudHypervisorConfig {
     /// Optional persistent volumes attached as extra `virtio-blk` devices
     /// (`CWVOL0..CWVOL3`).
     pub extra_volumes: Vec<ExtraVolumeDisk>,
+    /// Optional read-only per-layer `.erofs` disks (`CWLAYER0..CWLAYER7`,
+    /// capped at `<= 8`) shared zero-copy via the host page cache
+    /// (`readonly=on,direct=off`) for guest overlayfs mounting (`For #8109`).
+    pub erofs_layer_disks: Vec<PathBuf>,
 }
 
 pub use crate::runner::ExtraVolumeDisk;
@@ -313,6 +317,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("verbose_kernel_boot", &self.verbose_kernel_boot)
             .field("nested_kvm", &self.nested_kvm)
             .field("extra_volumes_count", &self.extra_volumes.len())
+            .field("erofs_layer_disks_count", &self.erofs_layer_disks.len())
             .finish()
     }
 }
@@ -475,6 +480,7 @@ impl CloudHypervisorConfig {
             verbose_kernel_boot: false,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            erofs_layer_disks: Vec::new(),
         };
         config.validate()?;
         Ok(config)
@@ -679,6 +685,15 @@ impl CloudHypervisorConfig {
         Ok(self)
     }
 
+    pub fn with_erofs_layer_disks(
+        mut self,
+        disks: Vec<PathBuf>,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.erofs_layer_disks = disks;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<(), CloudHypervisorConfigError> {
         if self.vsock_cid < 3 || self.vsock_cid == u32::MAX {
             return Err(CloudHypervisorConfigError::InvalidVsockCid);
@@ -706,6 +721,11 @@ impl CloudHypervisorConfig {
         }
         if self.virtiofs.len() > MAX_DIRECT_SHARES {
             return Err(CloudHypervisorConfigError::InvalidVirtioFsCount);
+        }
+        if self.erofs_layer_disks.len()
+            > codewire_vmm_guest_probe::erofs_layer::MAX_EROFS_LAYER_DISKS
+        {
+            return Err(CloudHypervisorConfigError::InvalidDiskLayout);
         }
         for path in self.paths() {
             if !is_normal_absolute_path(path) {
@@ -743,6 +763,9 @@ impl CloudHypervisorConfig {
         }
         if let Some(image) = &self.image_disk {
             disks.push(image);
+        }
+        for layer in &self.erofs_layer_disks {
+            disks.push(layer);
         }
         disks.sort();
         if disks.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -953,6 +976,7 @@ impl CloudHypervisorConfig {
                 + usize::from(self.setup_disk.is_some())
                 + usize::from(self.cw_runtime_disk.is_some())
                 + usize::from(self.image_disk.is_some())
+                + self.erofs_layer_disks.len()
                 + self.extra_volumes.len(),
             expected_fs_count: self.virtiofs.len(),
             expected_balloon: self.uses_free_page_reporting(),
@@ -986,6 +1010,20 @@ impl CloudHypervisorConfig {
                 );
             }
         }
+        for (index, layer_disk) in self.erofs_layer_disks.iter().enumerate() {
+            let id = codewire_vmm_guest_probe::erofs_layer::erofs_layer_disk_id(index)
+                .ok_or(CloudHypervisorConfigError::InvalidDiskLayout)?;
+            let serial = codewire_vmm_guest_probe::erofs_layer::erofs_layer_disk_serial(index)
+                .ok_or(CloudHypervisorConfigError::InvalidDiskLayout)?;
+            push_option(
+                arguments,
+                "--disk",
+                format!(
+                    "path={},readonly=on,direct=off,id={id},serial={serial},image_type=raw,backing_files=off,sparse=off,lock_granularity=full",
+                    display(layer_disk)?,
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -1017,6 +1055,7 @@ impl CloudHypervisorConfig {
         if let Some(image) = &self.image_disk {
             paths.push(image.as_path());
         }
+        paths.extend(self.erofs_layer_disks.iter().map(PathBuf::as_path));
         paths.extend(self.extra_volumes.iter().map(|vol| vol.path.as_path()));
         paths.extend(self.virtiofs.iter().map(|share| share.socket.as_path()));
         if let Some(directory) = &self.checkpoint_dir {
@@ -2463,5 +2502,53 @@ mod tests {
                 }])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn erofs_layer_disks_attach_readonly_page_cache_and_enforce_8_layer_cap() {
+        let layers: Vec<PathBuf> = (0..8)
+            .map(|i| PathBuf::from(format!("/var/lib/cw/erofs/{i:064x}.erofs")))
+            .collect();
+        let cmd = config()
+            .with_image_disk(Some("/var/lib/cw/image.raw".into()))
+            .unwrap()
+            .with_erofs_layer_disks(layers)
+            .unwrap()
+            .command()
+            .unwrap();
+        let disks: Vec<&str> = cmd
+            .arguments
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--disk").then(|| pair[1].to_str()).flatten())
+            .collect();
+        for i in 0..8 {
+            let id = format!("id=cw-layer-{i}");
+            let serial = format!("serial=CWLAYER{i}");
+            assert!(
+                disks.iter().any(|d| {
+                    d.contains(&id)
+                        && d.contains(&serial)
+                        && d.contains("readonly=on")
+                        && d.contains("direct=off")
+                }),
+                "missing read-only page-cached EROFS layer disk {i}"
+            );
+        }
+
+        let nine_layers: Vec<PathBuf> = (0..9)
+            .map(|i| PathBuf::from(format!("/var/lib/cw/erofs/{i:064x}.erofs")))
+            .collect();
+        assert!(matches!(
+            config().with_erofs_layer_disks(nine_layers),
+            Err(CloudHypervisorConfigError::InvalidDiskLayout)
+        ));
+
+        assert!(matches!(
+            config().with_erofs_layer_disks(vec![
+                PathBuf::from("/var/lib/cw/erofs/dup.erofs"),
+                PathBuf::from("/var/lib/cw/erofs/dup.erofs"),
+            ]),
+            Err(CloudHypervisorConfigError::AliasedDiskPaths)
+        ));
     }
 }

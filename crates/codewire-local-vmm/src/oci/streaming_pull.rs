@@ -15,8 +15,12 @@ use std::net::SocketAddrV4;
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "streaming_pull/erofs.rs"]
+mod erofs;
 #[path = "streaming_pull/pipeline.rs"]
 mod pipeline;
+
+pub use erofs::{ErofsPullOptions, ErofsUploadTarget};
 
 use codewire_vmm_guest_probe::image_disk::BuildId;
 use codewire_vmm_guest_probe::oci_unpack::{
@@ -334,11 +338,23 @@ impl PullClient {
         }))
     }
 
+    #[cfg(test)]
     async fn pull_and_unpack(
         &self,
         image_ref: &str,
         image_dir: &Path,
         build_id: BuildId,
+    ) -> Result<StreamingPullOutcome, StreamingPullError> {
+        self.pull_and_unpack_with_erofs(image_ref, image_dir, build_id, None)
+            .await
+    }
+
+    async fn pull_and_unpack_with_erofs(
+        &self,
+        image_ref: &str,
+        image_dir: &Path,
+        build_id: BuildId,
+        erofs_options: Option<&ErofsPullOptions>,
     ) -> Result<StreamingPullOutcome, StreamingPullError> {
         let parsed = RegistryReference::parse_normalized(image_ref)?;
         let upstream = self.upstream_endpoint(&parsed)?;
@@ -359,6 +375,21 @@ impl PullClient {
             self.resolve_plan(&parsed, self.upstream_endpoint(&parsed)?)
                 .await?
         };
+        if let Some(erofs_opts) = erofs_options {
+            match erofs::pull_and_convert_erofs_layers(
+                self, &parsed, &plan, &upstream, image_dir, build_id, erofs_opts,
+            )
+            .await?
+            {
+                erofs::ErofsPullResult::Completed(outcome) => return Ok(outcome),
+                erofs::ErofsPullResult::FallbackExt4 => {
+                    eprintln!(
+                        "guest-oci-pull: falling back to ext4 rootfs unpack for {}",
+                        parsed.canonical()
+                    );
+                }
+            }
+        }
         self.unpack_plan(&parsed, plan, &upstream, image_dir, build_id)
             .await
     }
@@ -1016,10 +1047,33 @@ pub async fn pull_and_unpack_image_disk_with_options(
     auth: Option<OciPullAuth>,
     oci_mirror_addr: Option<SocketAddrV4>,
 ) -> Result<StreamingPullOutcome, StreamingPullError> {
+    pull_and_unpack_image_disk_with_erofs(
+        image_ref,
+        image_dir,
+        build_id,
+        limits,
+        auth,
+        oci_mirror_addr,
+        None,
+    )
+    .await
+}
+
+/// [`pull_and_unpack_image_disk_with_options`] with optional in-KVM per-layer
+/// EROFS conversion and authenticated host upload (`For #8109`, Wave 1B 3b).
+pub async fn pull_and_unpack_image_disk_with_erofs(
+    image_ref: &str,
+    image_dir: &Path,
+    build_id: BuildId,
+    limits: StreamingPullLimits,
+    auth: Option<OciPullAuth>,
+    oci_mirror_addr: Option<SocketAddrV4>,
+    erofs_options: Option<ErofsPullOptions>,
+) -> Result<StreamingPullOutcome, StreamingPullError> {
     let client = PullClient::new(limits, auth, oci_mirror_addr)?;
     tokio::time::timeout(
         limits.pull_timeout,
-        client.pull_and_unpack(image_ref, image_dir, build_id),
+        client.pull_and_unpack_with_erofs(image_ref, image_dir, build_id, erofs_options.as_ref()),
     )
     .await
     .map_err(|_| StreamingPullError::Timeout)?
@@ -1594,5 +1648,163 @@ mod tests {
             fs::read(image_dir.path().join("lower/etc/layer4.txt")).unwrap(),
             b"4"
         );
+    }
+
+    #[tokio::test]
+    async fn erofs_pull_flattens_deep_10_layer_image_to_8_blobs_and_hits_cache_on_repull() {
+        use std::collections::BTreeSet;
+
+        use codewire_vmm_guest_probe::erofs_layer::ErofsUploadKey;
+
+        use crate::erofs_cache::{ErofsUploadReceiver, admit_erofs_layer_file};
+
+        let server = MockServer::start().await;
+        let base = Url::parse(&server.uri()).unwrap();
+
+        let mut diff_ids = Vec::new();
+        let mut layer_descs = Vec::new();
+        for idx in 0..10 {
+            let fname = format!("etc/layer{idx}.txt");
+            let body = format!("layer-{idx}");
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, &fname, body.as_bytes())
+                .unwrap();
+            builder.finish().unwrap();
+            let raw = builder.into_inner().unwrap();
+            let diff_sha = format!("sha256:{}", Sha256Value::calculate(&raw));
+            let gz = gzip(&raw);
+            let comp_sha = format!("sha256:{}", Sha256Value::calculate(&gz));
+            diff_ids.push(diff_sha);
+            let blob_path = format!("/v2/library/deep/blobs/{comp_sha}");
+            Mock::given(method("GET"))
+                .and(path(blob_path))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-length", gz.len().to_string())
+                        .set_body_bytes(gz.clone()),
+                )
+                .mount(&server)
+                .await;
+            layer_descs.push(json!({
+                "mediaType": OCI_LAYER_GZIP,
+                "digest": comp_sha,
+                "size": gz.len(),
+            }));
+        }
+
+        let config_bytes = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids },
+            "config": { "Cmd": ["/bin/sh"] },
+        }))
+        .unwrap();
+        let config_sha = format!("sha256:{}", Sha256Value::calculate(&config_bytes));
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/library/deep/blobs/{config_sha}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", config_bytes.len().to_string())
+                    .set_body_bytes(config_bytes.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": config_sha,
+                "size": config_bytes.len(),
+            },
+            "layers": layer_descs,
+        }))
+        .unwrap();
+        let manifest_sha = format!("sha256:{}", Sha256Value::calculate(&manifest_bytes));
+        Mock::given(method("GET"))
+            .and(path("/v2/library/deep/manifests/latest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_MANIFEST)
+                    .insert_header("docker-content-digest", manifest_sha)
+                    .set_body_bytes(manifest_bytes),
+            )
+            .mount(&server)
+            .await;
+
+        let work = tempfile::tempdir().unwrap();
+        let sock = work.path().join("vsock.sock_7787");
+        let staging = work.path().join("erofs-staging");
+        let key = ErofsUploadKey::derive("pull-key-1234567890", uuid::Uuid::new_v4(), 1).unwrap();
+        let receiver = ErofsUploadReceiver::bind(
+            sock.clone(),
+            key.clone(),
+            staging.clone(),
+            BTreeSet::new(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let image_dir = tempfile::tempdir().unwrap();
+        let client = PullClient::for_test(
+            base.clone(),
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+        )
+        .unwrap();
+        let opts = ErofsPullOptions {
+            upload_key: key.clone(),
+            cached_layers: BTreeSet::new(),
+            target: ErofsUploadTarget::UnixSocket(sock.clone()),
+        };
+        let outcome = client
+            .pull_and_unpack_with_erofs("deep:latest", image_dir.path(), [0x88; 16], Some(&opts))
+            .await
+            .unwrap();
+        assert_eq!(outcome.layer_count, 10);
+
+        // Host received 8 sealed opaque `.erofs` blobs (7 base + 1 flattened upper group).
+        let manifest_keys = receiver.finish().await.unwrap().unwrap();
+        assert_eq!(manifest_keys.len(), 8);
+        for digest in &manifest_keys {
+            let blob = staging.join(format!("{digest}.erofs"));
+            assert!(admit_erofs_layer_file(&blob).is_ok());
+        }
+
+        // Second pull advertising all 8 cached keys produces 0 new uploads.
+        let sock2 = work.path().join("vsock2.sock_7787");
+        let staging2 = work.path().join("erofs-staging-2");
+        let cached_set: BTreeSet<String> = manifest_keys.iter().cloned().collect();
+        let receiver2 = ErofsUploadReceiver::bind(
+            sock2.clone(),
+            key.clone(),
+            staging2.clone(),
+            cached_set.clone(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let image_dir2 = tempfile::tempdir().unwrap();
+        let opts2 = ErofsPullOptions {
+            upload_key: key,
+            cached_layers: cached_set,
+            target: ErofsUploadTarget::UnixSocket(sock2),
+        };
+        let outcome2 = client
+            .pull_and_unpack_with_erofs("deep:latest", image_dir2.path(), [0x99; 16], Some(&opts2))
+            .await
+            .unwrap();
+        assert_eq!(outcome2.total_uncompressed_bytes, 0);
+        let manifest_keys2 = receiver2.finish().await.unwrap().unwrap();
+        assert_eq!(manifest_keys2, manifest_keys);
+        assert_eq!(fs::read_dir(&staging2).unwrap().count(), 0);
     }
 }

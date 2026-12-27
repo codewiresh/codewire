@@ -127,6 +127,13 @@ pub struct OciPullRequest {
     /// Optional explicit `cw` binary path for spawning the host network worker
     /// and egress broker; defaults to `std::env::current_exe()`.
     pub network_worker_executable: Option<PathBuf>,
+    /// When `true`, Phase-1 converts layers into opaque per-layer `.erofs`
+    /// blobs inside KVM and uploads cache-miss blobs to the host over vsock
+    /// (`For #8109`, Wave 1B 3b).
+    pub erofs_enabled: bool,
+    /// 64-hex EROFS layer keys already sealed in the host layer cache; Phase-1
+    /// skips downloading and converting these layers.
+    pub erofs_cached_layers: Vec<String>,
 }
 
 /// RAII temporary workspace under `state_root/oci-pulls/<uuid>`, removed on drop.
@@ -285,6 +292,34 @@ impl CloudHypervisorRunner {
     ) -> Result<AdmittedCustomImageDisk, OciPullError> {
         let build_id = new_build_id();
         let mut worker: Option<NetworkWorkerProcess> = None;
+        let erofs_staging_dir = vm
+            .work
+            .path
+            .join(crate::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+        let erofs_receiver = if request.erofs_enabled {
+            let upload_key = codewire_vmm_guest_probe::erofs_layer::ErofsUploadKey::derive(
+                vm.auth_token.as_str(),
+                vm.pull_vm_id,
+                1,
+            )
+            .map_err(|_| RunnerError::InvalidNetworkWorker)?;
+            let mut upload_sock = vm.work.vsock_socket.as_os_str().to_os_string();
+            upload_sock.push(format!(
+                "_{}",
+                codewire_vmm_guest_probe::erofs_layer::GUEST_EROFS_UPLOAD_VSOCK_PORT
+            ));
+            let pre_cached: std::collections::BTreeSet<String> =
+                request.erofs_cached_layers.iter().cloned().collect();
+            Some(crate::erofs_cache::ErofsUploadReceiver::bind(
+                PathBuf::from(upload_sock),
+                upload_key,
+                erofs_staging_dir.clone(),
+                pre_cached,
+                CUSTOM_IMAGE_DISK_BYTES,
+            )?)
+        } else {
+            None
+        };
         let outcome = run_pull_session(
             &mut vm.child,
             &mut worker,
@@ -304,16 +339,26 @@ impl CloudHypervisorRunner {
             }
         }
         if let Err(error) = outcome {
+            drop(erofs_receiver);
             let _ = vm.child.start_kill();
             let _ = vm.child.wait().await;
             return Err(error);
         }
+
+        let erofs_layers = match erofs_receiver {
+            Some(receiver) => receiver.finish().await?.unwrap_or_default(),
+            None => Vec::new(),
+        };
 
         seal_and_promote_custom_disk(
             &vm.work.image_disk,
             &request.target_directory,
             &build_id,
             &request.image_reference,
+            erofs_layers,
+            erofs_staging_dir
+                .exists()
+                .then_some(erofs_staging_dir.as_path()),
         )
     }
 
@@ -470,6 +515,8 @@ async fn run_pull_session(
         cluster_dns_ip: request.cluster_dns_ip.map(|ip| ip.to_string()),
         egress_token: request.egress_token.as_str().to_owned(),
         oci_mirror_addr: request.oci_mirror_addr.map(|addr| addr.to_string()),
+        erofs_enabled: request.erofs_enabled,
+        cached_erofs_layers: request.erofs_cached_layers.clone(),
     });
     deliver_oci_pull_message(
         child,
@@ -628,6 +675,8 @@ fn seal_and_promote_custom_disk(
     target_directory: &Path,
     build_id: &str,
     image_reference: &str,
+    erofs_layers: Vec<String>,
+    staged_erofs_dir: Option<&Path>,
 ) -> Result<AdmittedCustomImageDisk, OciPullError> {
     let metadata = fs::symlink_metadata(staged_disk)?;
     let record = CustomImageDiskRecord {
@@ -635,6 +684,7 @@ fn seal_and_promote_custom_disk(
         build_id: build_id.to_owned(),
         image_reference: image_reference.to_owned(),
         disk_bytes: metadata.len(),
+        erofs_layers,
     };
     record.validate()?;
 
@@ -652,6 +702,32 @@ fn seal_and_promote_custom_disk(
     let final_disk = staged_dir.join(DISK_NAME);
     fs::rename(staged_disk, &final_disk)?;
     fs::set_permissions(&final_disk, fs::Permissions::from_mode(0o400))?;
+
+    if !record.erofs_layers.is_empty()
+        && let Some(src_erofs_dir) = staged_erofs_dir
+    {
+        let dst_erofs_dir = staged_dir.join(crate::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+        fs::create_dir(&dst_erofs_dir)?;
+        fs::set_permissions(&dst_erofs_dir, fs::Permissions::from_mode(0o700))?;
+        let mut moved_digests = std::collections::BTreeSet::new();
+        for digest in &record.erofs_layers {
+            if !moved_digests.insert(digest.as_str()) {
+                continue;
+            }
+            let filename = format!("{digest}.erofs");
+            let src = src_erofs_dir.join(&filename);
+            let dst = dst_erofs_dir.join(&filename);
+            match fs::rename(&src, &dst) {
+                Ok(()) => {
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Layer was already present in the host's pre-cached layer store.
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
 
     let record_bytes = serde_json::to_vec(&record)
         .map_err(|_| ImageDiskError::InvalidRecord(build_id.to_owned()))?;
@@ -686,4 +762,54 @@ fn generate_pull_token() -> Zeroizing<String> {
 fn pull_cid(pull_vm_id: Uuid) -> u32 {
     let bytes = pull_vm_id.as_bytes();
     3 + u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % (u32::MAX - 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_and_promote_moves_only_manifest_referenced_erofs_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged_disk = dir.path().join("image.raw");
+        fs::write(&staged_disk, vec![0_u8; 4096]).unwrap();
+
+        let src_erofs_dir = dir.path().join("staged-erofs");
+        fs::create_dir(&src_erofs_dir).unwrap();
+        let referenced = "a".repeat(64);
+        let pre_cached = "b".repeat(64);
+        let unreferenced = "c".repeat(64);
+        fs::write(
+            src_erofs_dir.join(format!("{referenced}.erofs")),
+            vec![1_u8; 4096],
+        )
+        .unwrap();
+        fs::write(
+            src_erofs_dir.join(format!("{unreferenced}.erofs")),
+            vec![2_u8; 4096],
+        )
+        .unwrap();
+
+        let target_dir = dir.path().join("out");
+        let build_id = "0123456789abcdef0123456789abcdef";
+        let admitted = seal_and_promote_custom_disk(
+            &staged_disk,
+            &target_dir,
+            build_id,
+            "docker.io/library/alpine:3.21",
+            vec![pre_cached, referenced.clone()],
+            Some(&src_erofs_dir),
+        )
+        .unwrap();
+        assert_eq!(admitted.record.erofs_layers.len(), 2);
+
+        let dst_erofs_dir = target_dir.join(crate::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+        assert!(dst_erofs_dir.join(format!("{referenced}.erofs")).is_file());
+        assert!(!dst_erofs_dir.join(format!("{unreferenced}.erofs")).exists());
+        assert!(
+            src_erofs_dir
+                .join(format!("{unreferenced}.erofs"))
+                .is_file()
+        );
+    }
 }

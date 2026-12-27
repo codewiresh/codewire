@@ -243,6 +243,10 @@ pub struct MetalCustomOciImage {
     pub image_ref: String,
     /// Per-VM directory holding sealed `0400` `image.raw` and host-owned `record.json`.
     pub image_disk_dir: PathBuf,
+    /// Optional ordered (`<= 8`) sealed read-only `.erofs` layer disks in the
+    /// host content-addressed layer cache (`CWLAYER0..CWLAYER7`, Wave 1B 3b).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erofs_layer_disks: Vec<PathBuf>,
 }
 
 /// Inputs for running an isolated Phase 1 arbitrary-OCI pull+unpack VM on a
@@ -257,6 +261,13 @@ pub struct MetalOciPullSpec {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub target_directory: PathBuf,
+    /// When `true`, Phase-1 converts OCI layers into per-layer `.erofs` blobs
+    /// inside KVM and streams cache-miss blobs to the host (`For #8109`).
+    #[serde(default)]
+    pub erofs_enabled: bool,
+    /// 64-hex EROFS layer keys already sealed in the host layer cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erofs_cached_layers: Vec<String>,
 }
 
 /// Inputs for pre-booting a zero-secret, single-use Phase 1 OCI pull VM parked
@@ -684,6 +695,9 @@ async fn boot_standby_with_runner(
     )?;
     request.nested_kvm = spec.nested_kvm;
     request.extra_volumes = spec.extra_volumes.clone();
+    if let Some(custom) = &spec.custom_image {
+        request.erofs_layer_disks = custom.erofs_layer_disks.clone();
+    }
 
     let t_prepare = Instant::now();
     let prepared = runner
@@ -996,6 +1010,8 @@ fn build_metal_oci_pull_request(
         memory_mib: spec.memory_mib.max(1024),
         target_directory: spec.target_directory.clone(),
         network_worker_executable: Some(cfg.cw_binary.clone()),
+        erofs_enabled: spec.erofs_enabled,
+        erofs_cached_layers: spec.erofs_cached_layers.clone(),
     })
 }
 
@@ -1880,7 +1896,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
 
     let restore = manifest.to_sealed_restore_boot();
-    let request = boot_request(
+    let mut request = boot_request(
         &settings,
         &paths,
         &engine_root,
@@ -1889,6 +1905,9 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         Some(restore),
         false,
     )?;
+    if let Some(custom) = &spec.custom_image {
+        request.erofs_layer_disks = custom.erofs_layer_disks.clone();
+    }
 
     let t_prepare = Instant::now();
     let prepared = runner

@@ -271,6 +271,42 @@ impl StreamingImageDiskUnpacker {
     }
 }
 
+/// Publish `config.json`, `meta.json` (recording ordered `erofs_layers`),
+/// `syncfs`, and `rootfs.complete` onto the staging image disk when Phase-1
+/// converted layers into per-layer `.erofs` blobs instead of unpacking into
+/// `<image_dir>/lower`.
+pub fn publish_erofs_image_metadata(
+    image_dir: &Path,
+    config_json: &[u8],
+    manifest_sha256: Sha256Value,
+    architecture: SetupArchitecture,
+    build_id: BuildId,
+    erofs_layers: Vec<String>,
+) -> Result<Sha256Value, OciUnpackError> {
+    if config_json.is_empty() || (config_json.len() as u64) > MAX_SETUP_CONFIG_BYTES {
+        return Err(OciUnpackError::InvalidConfig);
+    }
+    if erofs_layers.is_empty()
+        || erofs_layers.len() > crate::erofs_layer::MAX_EROFS_LAYER_DISKS
+        || erofs_layers
+            .iter()
+            .any(|key| !crate::erofs_layer::is_valid_layer_digest(key))
+    {
+        return Err(OciUnpackError::InvalidConfig);
+    }
+    ImageConfiguration::from_reader(config_json).map_err(|_| OciUnpackError::InvalidConfig)?;
+
+    let writer = ConfinedLowerWriter::begin(image_dir)?;
+    write_readonly_file(&image_dir.join(IMAGE_CONFIG_FILE), config_json)?;
+    let meta = DiskOciMeta::for_erofs_build(manifest_sha256, architecture, build_id, erofs_layers);
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|_| OciUnpackError::InvalidConfig)?;
+    write_readonly_file(&image_dir.join(IMAGE_META_FILE), &meta_bytes)?;
+
+    let disk_id = image_disk_id(manifest_sha256, architecture);
+    writer.sync_and_publish_completion(disk_id, build_id)?;
+    Ok(disk_id)
+}
+
 struct CompressedHashingReader<R> {
     inner: io::Take<R>,
     digest: Sha256,

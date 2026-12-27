@@ -1094,6 +1094,7 @@ mod linux {
             unified_disk: false,
             state_disk_block_device: None,
             extra_volumes: Vec::new(),
+            erofs_layer_disks: Vec::new(),
             vcpus: resources.vcpus,
             memory_mib: resources.memory_mib,
             setup: None,

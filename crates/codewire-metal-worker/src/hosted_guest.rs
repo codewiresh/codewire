@@ -59,8 +59,9 @@ use crate::hosted_guest_oci_preseed::{
     OciPreseedConfig, OciPreseedState, head_zot_manifest_digest, swap_oci_cache_dir,
 };
 use crate::hosted_guest_oci_pull::{
-    CW_METAL_WARM_PULL_VM_ENABLED_ENV, ParkedPullVm, WARM_PULL_VM_MEMORY_MIB,
-    WARM_PULL_VM_RETRY_BACKOFF, WARM_PULL_VM_VCPUS, WarmPullVmState, parse_warm_pull_vm_enabled,
+    CW_METAL_EROFS_LAYERS_ENABLED_ENV, CW_METAL_WARM_PULL_VM_ENABLED_ENV, ParkedPullVm,
+    WARM_PULL_VM_MEMORY_MIB, WARM_PULL_VM_RETRY_BACKOFF, WARM_PULL_VM_VCPUS, WarmPullVmState,
+    parse_erofs_layers_enabled, parse_warm_pull_vm_enabled, promote_staged_erofs_layers,
 };
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
@@ -843,6 +844,7 @@ struct CachedOciImage {
     cache_dir: PathBuf,
     image_ref: String,
     build_id: String,
+    erofs_layer_disks: Vec<PathBuf>,
 }
 
 struct InFlightOciPullGuard<'a> {
@@ -911,6 +913,13 @@ impl OciImageCacheState {
         format!("{:x}", hasher.finalize())
     }
 
+    fn erofs_layer_cache_dir(&self) -> PathBuf {
+        self.cache_root
+            .parent()
+            .unwrap_or(&self.cache_root)
+            .join("erofs-layer-cache")
+    }
+
     fn dir_for_key(&self, key: &str) -> PathBuf {
         self.cache_root.join(key)
     }
@@ -932,6 +941,15 @@ impl OciImageCacheState {
         if parsed_rec != parsed_req {
             return None;
         }
+        let erofs_layer_disks = if record.erofs_layers.is_empty() {
+            Vec::new()
+        } else {
+            codewire_local_vmm::erofs_cache::admit_erofs_layer_disks(
+                &self.erofs_layer_cache_dir(),
+                &record.erofs_layers,
+            )
+            .ok()?
+        };
         self.lru
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -940,6 +958,7 @@ impl OciImageCacheState {
             cache_dir: dir,
             image_ref: record.image_reference,
             build_id: record.build_id,
+            erofs_layer_disks,
         })
     }
 
@@ -1904,6 +1923,7 @@ impl HostedGuestVmmBackend {
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
+                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
                 })
             }
             None => None,
@@ -2620,6 +2640,20 @@ impl HostedGuestVmmBackend {
         // `staging_parent` (never directly under root-owned `staging_root`).
         let target_dir = staging_parent.join("out");
 
+        let erofs_enabled = parse_erofs_layers_enabled(
+            std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        );
+        let erofs_cache_dir = self.oci_image_cache.erofs_layer_cache_dir();
+        let erofs_cached_layers = if erofs_enabled {
+            codewire_local_vmm::erofs_cache::list_cached_erofs_layers(
+                &erofs_cache_dir,
+                codewire_vmm_guest_probe::erofs_layer::MAX_CACHED_EROFS_LAYERS_HINT,
+            )
+        } else {
+            Vec::new()
+        };
         let pull_spec = MetalOciPullSpec {
             engine_root: engine_root.clone(),
             image_reference: normalized_ref.to_owned(),
@@ -2628,6 +2662,8 @@ impl HostedGuestVmmBackend {
             vcpus: vcpus.max(2),
             memory_mib: memory_mib.max(1024),
             target_directory: target_dir.clone(),
+            erofs_enabled,
+            erofs_cached_layers,
         };
         let mut req_line = if reader.is_some() {
             serde_json::to_string(&HostedSupervisorPullActivate { spec: pull_spec })
@@ -2694,11 +2730,30 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Pulled { .. } => {
+                // Promote any newly converted opaque `.erofs` layer blobs into
+                // the shared root-owned `0444` layer cache BEFORE sealing the
+                // image metadata directory (`image.raw` + `record.json`).
+                let promoted_erofs_layers =
+                    promote_staged_erofs_layers(&target_dir, &erofs_cache_dir, Some((0, 0)))?;
                 // Verify non-symlink regular files, chown target_dir + files back
                 // to root (0:0), chmod 0500/0400, and validate record.json
                 // strictly BEFORE publishing into the shared cache.
                 let sealed_record =
                     seal_oci_cache_dir_for_publish(&target_dir, normalized_ref, Some((0, 0)))?;
+                let erofs_layer_disks = if sealed_record.erofs_layers.is_empty() {
+                    Vec::new()
+                } else {
+                    codewire_local_vmm::erofs_cache::admit_erofs_layer_disks(
+                        &erofs_cache_dir,
+                        &sealed_record.erofs_layers,
+                    )
+                    .map_err(|err| {
+                        WorkerError::Vmm(format!(
+                            "admit EROFS layer disks for {}: {err}",
+                            sealed_record.image_reference
+                        ))
+                    })?
+                };
                 let final_dir = self.oci_image_cache.dir_for_key(key);
                 if final_dir.exists() && !replace_existing {
                     if let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref) {
@@ -2716,6 +2771,8 @@ impl HostedGuestVmmBackend {
                 tracing::info!(
                     image = %sealed_record.image_reference,
                     build_id = %sealed_record.build_id,
+                    erofs_layers = erofs_layer_disks.len(),
+                    promoted_erofs_layers,
                     key = %&key[..12.min(key.len())],
                     "cached sealed root-owned custom OCI image disk on metal node"
                 );
@@ -2724,6 +2781,7 @@ impl HostedGuestVmmBackend {
                     cache_dir: final_dir,
                     image_ref: sealed_record.image_reference,
                     build_id: sealed_record.build_id,
+                    erofs_layer_disks,
                 })
             }
             HostedSupervisorReply::Error { message } => Err(WorkerError::Vmm(format!(
@@ -2815,6 +2873,7 @@ impl HostedGuestVmmBackend {
                 Ok(staged_dir) => Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
+                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
                 }),
                 Err(err) => {
                     let _ = fs::remove_dir_all(&engine_root);
@@ -3479,6 +3538,7 @@ impl HostedGuestVmmBackend {
                 Ok(staged_dir) => Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
+                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
                 }),
                 Err(err) => {
                     let _ = fs::remove_dir_all(&engine_root);
@@ -4375,6 +4435,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
+                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
                 })
             }
             None => None,
@@ -5953,6 +6014,7 @@ mod tests {
             cache_dir: PathBuf::from(format!("/tmp/oci/{id}")),
             image_ref: format!("docker.io/library/{id}:latest"),
             build_id: id.to_owned(),
+            erofs_layer_disks: Vec::new(),
         };
         let mut targets = VecDeque::new();
         let t0 = Instant::now();
@@ -6391,6 +6453,8 @@ mod tests {
             cluster_dns_ip: Some("10.44.0.10".to_owned()),
             egress_token: "cwmv2_egress_test_token_0123456789".to_owned(),
             oci_mirror_addr: Some(resolved.to_string()),
+            erofs_enabled: true,
+            cached_erofs_layers: Vec::new(),
         };
         pull_msg
             .validate()

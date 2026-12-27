@@ -28,8 +28,9 @@ use crate::{MAX_SETUP_CONFIG_BYTES, SetupArchitecture, Sha256Value};
 const MAX_META_BYTES: u64 = 4096;
 const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Verified metadata written beside `lower/` and `config.json` on a custom
-/// per-sandbox image disk by the disposable Phase 1 pull+unpack VM.
+/// Verified metadata written beside `lower/` (or EROFS layer keys) and
+/// `config.json` on a custom per-sandbox image disk by the disposable Phase 1
+/// pull+unpack VM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DiskOciMeta {
@@ -38,6 +39,18 @@ pub(crate) struct DiskOciMeta {
     pub architecture: String,
     pub image_disk_id: String,
     pub build_id: String,
+    /// Ordered bottom-to-top EROFS layer cache keys (`<= 8`) attached as
+    /// `CWLAYER0..CWLAYER{n-1}` when the image uses per-layer EROFS + guest
+    /// overlayfs; empty for legacy single-ext4 `/image/lower` images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erofs_layers: Vec<String>,
+}
+
+/// Verified disk metadata returned by [`read_and_verify_disk_meta_with_layers`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VerifiedDiskMeta {
+    pub disk_id: Sha256Value,
+    pub erofs_layers: Vec<String>,
 }
 
 impl DiskOciMeta {
@@ -46,6 +59,15 @@ impl DiskOciMeta {
         architecture: SetupArchitecture,
         build_id: BuildId,
     ) -> Self {
+        Self::for_erofs_build(manifest_sha256, architecture, build_id, Vec::new())
+    }
+
+    pub(crate) fn for_erofs_build(
+        manifest_sha256: Sha256Value,
+        architecture: SetupArchitecture,
+        build_id: BuildId,
+        erofs_layers: Vec<String>,
+    ) -> Self {
         let disk_id = image_disk_id(manifest_sha256, architecture);
         Self {
             schema_version: 1,
@@ -53,18 +75,19 @@ impl DiskOciMeta {
             architecture: architecture_name(architecture).to_owned(),
             image_disk_id: disk_id.to_string(),
             build_id: format_build_id(build_id),
+            erofs_layers,
         }
     }
 }
 
 /// Read and verify `/image/meta.json` inside KVM against the host-bound
 /// `expected_arch` and `expected_build_id`, returning the verified
-/// `image_disk_id` used to check `/image/rootfs.complete`.
-pub(super) fn read_and_verify_disk_meta(
+/// `image_disk_id` and any ordered EROFS layer keys.
+pub(super) fn read_and_verify_disk_meta_with_layers(
     image_dir: &Path,
     expected_arch: SetupArchitecture,
     expected_build_id: BuildId,
-) -> Result<Sha256Value> {
+) -> Result<VerifiedDiskMeta> {
     let bytes = read_regular_nofollow(&image_dir.join(IMAGE_META_FILE), MAX_META_BYTES)
         .context("read custom image disk metadata")?;
     let meta: DiskOciMeta =
@@ -81,6 +104,17 @@ pub(super) fn read_and_verify_disk_meta(
         meta.build_id == format_build_id(expected_build_id),
         "custom image disk build id does not match setup pack"
     );
+    ensure!(
+        meta.erofs_layers.len() <= crate::erofs_layer::MAX_EROFS_LAYER_DISKS,
+        "custom image disk declares more than {} EROFS layers",
+        crate::erofs_layer::MAX_EROFS_LAYER_DISKS
+    );
+    ensure!(
+        meta.erofs_layers
+            .iter()
+            .all(|key| crate::erofs_layer::is_valid_layer_digest(key)),
+        "custom image disk contains an invalid EROFS layer digest"
+    );
     let manifest = Sha256Value::parse_hex(&meta.manifest_sha256)
         .context("custom image disk manifest digest is invalid")?;
     let expected_disk_id = image_disk_id(manifest, expected_arch);
@@ -90,7 +124,22 @@ pub(super) fn read_and_verify_disk_meta(
         recorded_disk_id == expected_disk_id,
         "custom image disk id disagrees with manifest digest and architecture"
     );
-    Ok(expected_disk_id)
+    Ok(VerifiedDiskMeta {
+        disk_id: expected_disk_id,
+        erofs_layers: meta.erofs_layers,
+    })
+}
+
+/// Read and verify `/image/meta.json` inside KVM against the host-bound
+/// `expected_arch` and `expected_build_id`, returning the verified
+/// `image_disk_id` used to check `/image/rootfs.complete`.
+#[cfg(test)]
+pub(super) fn read_and_verify_disk_meta(
+    image_dir: &Path,
+    expected_arch: SetupArchitecture,
+    expected_build_id: BuildId,
+) -> Result<Sha256Value> {
+    Ok(read_and_verify_disk_meta_with_layers(image_dir, expected_arch, expected_build_id)?.disk_id)
 }
 
 /// Read `/image/config.json` from the read-only image disk inside KVM.

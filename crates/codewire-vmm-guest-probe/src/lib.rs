@@ -23,6 +23,9 @@ pub mod cw_runtime_live;
 #[cfg(target_os = "linux")]
 pub mod cw_runtime_publisher;
 mod egress_ca;
+pub mod erofs_layer;
+#[cfg(target_os = "linux")]
+pub mod erofs_writer;
 pub mod export_capture;
 pub mod image_disk;
 mod newc;

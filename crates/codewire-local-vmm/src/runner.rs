@@ -266,6 +266,9 @@ pub struct CreateVmRequest {
     /// Optional persistent volume disks attached as extra `virtio-blk` devices
     /// (`CWVOL0..CWVOL3`).
     pub extra_volumes: Vec<ExtraVolumeDisk>,
+    /// Optional read-only per-layer `.erofs` disks (`CWLAYER0..CWLAYER7`)
+    /// attached via host page cache (`readonly=on,direct=off`, `For #8109`).
+    pub erofs_layer_disks: Vec<PathBuf>,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub setup: Option<SetupBinding>,
@@ -631,6 +634,7 @@ impl CloudHypervisorRunner {
             .with_state_disk_direct(self.state_disk_direct)?
             .with_state_disk_io_uring(self.state_disk_io_uring)?
             .with_disk_rate_limiter(self.disk_rate_limiter)?
+            .with_erofs_layer_disks(request.erofs_layer_disks.clone())?
             .with_extra_volumes(request.extra_volumes.clone())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let config = if let Some(pvh_path) = self.resolve_direct_boot_pvh_kernel() {
@@ -5070,6 +5074,7 @@ mod tests {
             unified_disk: false,
             state_disk_block_device: None,
             extra_volumes: Vec::new(),
+            erofs_layer_disks: Vec::new(),
             vcpus,
             memory_mib,
             setup: None,

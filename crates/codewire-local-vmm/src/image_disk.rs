@@ -145,6 +145,11 @@ pub struct CustomImageDiskRecord {
     pub build_id: String,
     pub image_reference: String,
     pub disk_bytes: u64,
+    /// Ordered bottom-to-top EROFS layer cache keys (`<= 8`) attached as
+    /// `CWLAYER0..CWLAYER{n-1}` when the image uses per-layer EROFS + guest
+    /// overlayfs; empty for legacy single-ext4 `/image/lower` images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erofs_layers: Vec<String>,
 }
 
 impl CustomImageDiskRecord {
@@ -157,6 +162,12 @@ impl CustomImageDiskRecord {
             || self.disk_bytes == 0
             || self.disk_bytes > CUSTOM_IMAGE_DISK_BYTES
             || !self.disk_bytes.is_multiple_of(4096)
+            || self.erofs_layers.len()
+                > codewire_vmm_guest_probe::erofs_layer::MAX_EROFS_LAYER_DISKS
+            || self
+                .erofs_layers
+                .iter()
+                .any(|key| !codewire_vmm_guest_probe::erofs_layer::is_valid_layer_digest(key))
         {
             return Err(invalid());
         }

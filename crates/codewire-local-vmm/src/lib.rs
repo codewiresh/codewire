@@ -43,6 +43,8 @@ pub mod egress_broker;
 mod engine_root;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use engine_root::ENGINE_DIRECTORY;
+#[cfg(target_os = "linux")]
+pub mod erofs_cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod export_archive;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -534,6 +534,7 @@ fn custom_image_disk_admits_only_sealed_readonly_disk_and_matching_record() {
         build_id: build_id.to_owned(),
         image_reference: "docker.io/library/alpine:3.21".to_owned(),
         disk_bytes: 4096,
+        erofs_layers: Vec::new(),
     };
     fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
 

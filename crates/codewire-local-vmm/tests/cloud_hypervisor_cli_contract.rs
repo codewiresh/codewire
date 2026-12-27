@@ -52,6 +52,7 @@ fn base_standard_config() -> CloudHypervisorConfig {
         verbose_kernel_boot: false,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        erofs_layer_disks: Vec::new(),
     }
 }
 

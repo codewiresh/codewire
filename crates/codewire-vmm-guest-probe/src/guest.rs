@@ -4720,8 +4720,10 @@ fn prepare_workspace_generation(
         verify_completed_setup_generation(Path::new(ROOT_MOUNT_PATH), generation)
             .context("validate completed OCI root generation")?;
     }
+    let topmost_lower = image_attach::topmost_lower_path(ROOT_LOWER_PATH);
+    let lowerdir_option = image_attach::overlay_lowerdir(ROOT_LOWER_PATH);
     let metadata =
-        fs::symlink_metadata(root_lower_path()).context("inspect completed OCI lower directory")?;
+        fs::symlink_metadata(&topmost_lower).context("inspect completed OCI lower directory")?;
     ensure!(
         metadata.file_type().is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
@@ -4730,17 +4732,14 @@ fn prepare_workspace_generation(
         "completed OCI lower directory is invalid"
     );
 
-    inherit_root_directory_metadata(Path::new(root_lower_path()), Path::new(ROOT_UPPER_PATH))?;
+    inherit_root_directory_metadata(Path::new(&topmost_lower), Path::new(ROOT_UPPER_PATH))?;
 
     mount_fs(
         "overlay",
         ROOT_MERGED_PATH,
         "overlay",
         root_overlay_flags(workload_may_become_root),
-        &format!(
-            "lowerdir={},upperdir={ROOT_UPPER_PATH},workdir={ROOT_WORK_PATH}",
-            root_lower_path()
-        ),
+        &format!("lowerdir={lowerdir_option},upperdir={ROOT_UPPER_PATH},workdir={ROOT_WORK_PATH}"),
     )
     .context("mount workspace root overlay")?;
     Ok(())

@@ -1142,6 +1142,7 @@ fn boot_request(
         unified_disk: disk_layout.is_unified(),
         state_disk_block_device: settings.workspace_block_device.clone(),
         extra_volumes: Vec::new(),
+        erofs_layer_disks: Vec::new(),
         vcpus: settings.vcpus,
         memory_mib: settings.memory_mib,
         setup,

@@ -138,6 +138,8 @@ pub(super) fn build_pull_request(
         memory_mib: settings.memory_mib,
         target_directory,
         network_worker_executable: None,
+        erofs_enabled: false,
+        erofs_cached_layers: Vec::new(),
     })
 }
 
@@ -240,6 +242,7 @@ mod tests {
                 build_id: "a".repeat(32),
                 image_reference: image_reference.to_owned(),
                 disk_bytes: 4096,
+                erofs_layers: Vec::new(),
             },
         }
     }

@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::Args;
 use codewire_local_vmm::oci::streaming_pull::{
-    OciPullAuth, StreamingPullLimits, pull_and_unpack_image_disk_with_options,
+    ErofsPullOptions, ErofsUploadTarget, OciPullAuth, StreamingPullLimits,
+    pull_and_unpack_image_disk_with_erofs,
 };
+use codewire_vmm_guest_probe::erofs_layer::{ErofsUploadKey, is_valid_layer_digest};
 use codewire_vmm_guest_probe::image_disk::parse_build_id_hex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -57,6 +59,14 @@ pub(crate) struct GuestOciPullArgs {
     /// Optional path to the DER-encoded interception CA certificate for private registry pull (#5967).
     #[arg(long)]
     registry_ca_der_file: Option<PathBuf>,
+    /// Optional path to the session-scoped 64-hex HMAC key for uploading
+    /// per-layer `.erofs` blobs to the host over vsock (`For #8109`, Wave 1B 3b).
+    #[arg(long)]
+    erofs_upload_key_file: Option<PathBuf>,
+    /// Optional path to a newline-delimited list of 64-hex EROFS layer keys
+    /// already cached on the host (skipped during pull).
+    #[arg(long)]
+    cached_erofs_layers_file: Option<PathBuf>,
 }
 
 pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
@@ -89,6 +99,29 @@ pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
         }
     };
 
+    let erofs_options = if let Some(key_file) = args.erofs_upload_key_file.as_ref() {
+        let key_hex = std::fs::read_to_string(key_file).context("read EROFS upload key file")?;
+        let upload_key =
+            ErofsUploadKey::from_hex(key_hex.trim()).context("validate EROFS upload key")?;
+        let mut cached_layers = std::collections::BTreeSet::new();
+        if let Some(cached_file) = args.cached_erofs_layers_file.as_ref()
+            && let Ok(raw) = std::fs::read_to_string(cached_file)
+        {
+            for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                if is_valid_layer_digest(line) {
+                    cached_layers.insert(line.to_owned());
+                }
+            }
+        }
+        Some(ErofsPullOptions {
+            upload_key,
+            cached_layers,
+            target: ErofsUploadTarget::default(),
+        })
+    } else {
+        None
+    };
+
     let egress = crate::hosted_egress::start_image_pull(
         args.egress_stream_addr,
         args.egress_token_file,
@@ -98,13 +131,14 @@ pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
     .await
     .context("establish image-pull egress tunnel")?;
 
-    let result = pull_and_unpack_image_disk_with_options(
+    let result = pull_and_unpack_image_disk_with_erofs(
         &args.image,
         &args.image_dir,
         build_id,
         StreamingPullLimits::HOSTED_DEFAULT,
         pull_auth,
         args.oci_mirror_addr,
+        erofs_options,
     )
     .await;
 

@@ -52,6 +52,8 @@ pub(crate) enum RestoreDisk {
     CwRuntime,
     /// The shared image disk (#4646); a checkpoint made before it has none.
     Image,
+    /// Read-only per-layer EROFS disk (`CWLAYER0..CWLAYER7`, `For #8109`).
+    ErofsLayer(u8),
 }
 
 impl RestoreDisk {
@@ -64,6 +66,10 @@ impl RestoreDisk {
             Self::Setup => "cw-setup",
             Self::CwRuntime => "cw-runtime",
             Self::Image => "cw-image",
+            Self::ErofsLayer(idx) => {
+                codewire_vmm_guest_probe::erofs_layer::erofs_layer_disk_id(usize::from(idx))
+                    .unwrap_or("cw-layer-0")
+            }
         }
     }
 
@@ -76,17 +82,27 @@ impl RestoreDisk {
             Self::Setup => SETUP_DISK_SERIAL,
             Self::CwRuntime => CW_RUNTIME_DISK_SERIAL,
             Self::Image => IMAGE_DISK_SERIAL,
+            Self::ErofsLayer(idx) => {
+                codewire_vmm_guest_probe::erofs_layer::erofs_layer_disk_serial(usize::from(idx))
+                    .unwrap_or("CWLAYER0")
+            }
         }
     }
 
     fn readonly(self) -> bool {
         matches!(
             self,
-            Self::Seed | Self::Setup | Self::CwRuntime | Self::Image
+            Self::Seed | Self::Setup | Self::CwRuntime | Self::Image | Self::ErofsLayer(_)
         )
     }
 
     fn from_id(id: &str) -> Option<Self> {
+        if let Some(pos) = codewire_vmm_guest_probe::erofs_layer::EROFS_LAYER_DISK_IDS
+            .iter()
+            .position(|candidate| *candidate == id)
+        {
+            return u8::try_from(pos).ok().map(Self::ErofsLayer);
+        }
         [
             Self::State,
             Self::Docker,

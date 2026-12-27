@@ -632,6 +632,7 @@ mod tests {
             unified_disk: false,
             state_disk_block_device: None,
             extra_volumes: Vec::new(),
+            erofs_layer_disks: Vec::new(),
             vcpus: 2,
             memory_mib: 512,
             setup: None,
@@ -941,6 +942,11 @@ impl CloudHypervisorRunner {
         }
         if let Some(image) = &config.image_disk {
             target = target.with_disk(RestoreDisk::Image, image.clone());
+        }
+        for (idx, layer_disk) in config.erofs_layer_disks.iter().enumerate() {
+            let slot = u8::try_from(idx)
+                .map_err(|_| RunnerError::Checkpoint("too many EROFS layer disks"))?;
+            target = target.with_disk(RestoreDisk::ErofsLayer(slot), layer_disk.clone());
         }
         if let Some(bytes) = restore.setup_disk_bytes {
             // The guest read its setup disk only while it booted; the device

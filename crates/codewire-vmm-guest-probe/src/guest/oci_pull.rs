@@ -41,6 +41,8 @@ use crate::{GuestBootStage, Seed};
 const OCI_PULL_PARENT_DIR: &str = "/run/codewire";
 const OCI_PULL_RUNTIME_DIR: &str = "/run/codewire/oci-pull";
 const OCI_PULL_TOKEN_PATH: &str = "/run/codewire/oci-pull/egress-token";
+const OCI_PULL_EROFS_KEY_PATH: &str = "/run/codewire/oci-pull/erofs-upload-key";
+const OCI_PULL_EROFS_CACHED_PATH: &str = "/run/codewire/oci-pull/cached-erofs-layers";
 const OCI_PULL_GUEST_DIRS: [&str; 4] = [
     CONTROL_PATH,
     OCI_PULL_PARENT_DIR,
@@ -127,10 +129,36 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         0o600,
     )
     .context("write OCI pull egress token")?;
+    let erofs_files = if pull.erofs_enabled {
+        let upload_key = crate::erofs_layer::ErofsUploadKey::derive(
+            seed.auth_token(),
+            seed.vm_id(),
+            seed.generation(),
+        )
+        .context("derive EROFS upload key")?;
+        write_durable(
+            Path::new(OCI_PULL_EROFS_KEY_PATH),
+            upload_key.to_hex().as_bytes(),
+            0o600,
+        )
+        .context("write EROFS upload key")?;
+        let cached_body = pull.cached_erofs_layers.join("\n");
+        write_durable(
+            Path::new(OCI_PULL_EROFS_CACHED_PATH),
+            cached_body.as_bytes(),
+            0o600,
+        )
+        .context("write cached EROFS layer hints")?;
+        true
+    } else {
+        false
+    };
     record_boot_stage("setup-header-ready")?;
 
-    let status = run_pull_helper(&cw_binary, &pull)?;
+    let status = run_pull_helper(&cw_binary, &pull, erofs_files)?;
     let _ = std::fs::remove_file(OCI_PULL_TOKEN_PATH);
+    let _ = std::fs::remove_file(OCI_PULL_EROFS_KEY_PATH);
+    let _ = std::fs::remove_file(OCI_PULL_EROFS_CACHED_PATH);
     if !status.success() {
         let _ = record_boot_stage("setup-apply-failed");
         anyhow::bail!("OCI pull helper exited with status {status}");
@@ -218,7 +246,11 @@ async fn handle_control_connection(
     Ok(pull)
 }
 
-fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::process::ExitStatus> {
+fn run_pull_helper(
+    cw_binary: &Path,
+    pull: &HostedOciPull,
+    erofs_enabled: bool,
+) -> Result<std::process::ExitStatus> {
     let netns = std::fs::File::open(NETWORK_NAMESPACE_PATH)
         .context("open workspace network namespace for OCI pull helper")?;
     let netns_fd = netns.as_raw_fd();
@@ -242,6 +274,12 @@ fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::proces
     }
     if let Some(mirror) = pull.oci_mirror_addr.as_deref() {
         cmd.arg("--oci-mirror-addr").arg(mirror);
+    }
+    if erofs_enabled {
+        cmd.arg("--erofs-upload-key-file")
+            .arg(OCI_PULL_EROFS_KEY_PATH)
+            .arg("--cached-erofs-layers-file")
+            .arg(OCI_PULL_EROFS_CACHED_PATH);
     }
     cmd.env_clear()
         .current_dir("/")

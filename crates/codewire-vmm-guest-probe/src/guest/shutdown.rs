@@ -357,7 +357,7 @@ pub(super) fn release_order(mounts: &[Mount]) -> Vec<Mount> {
     mounts
         .iter()
         .rev()
-        .filter(|mount| matches!(mount.fstype.as_str(), "ext4" | "overlay"))
+        .filter(|mount| matches!(mount.fstype.as_str(), "ext4" | "erofs" | "overlay"))
         .cloned()
         .collect()
 }

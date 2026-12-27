@@ -830,6 +830,15 @@ pub struct HostedOciPull {
     pub egress_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_mirror_addr: Option<String>,
+    /// When true, Phase-1 converts each OCI layer (or flattened upper-layer
+    /// group, capped at <= 8 layers) into an opaque `.erofs` blob inside KVM
+    /// and uploads cache-miss blobs to the host over `GUEST_EROFS_UPLOAD_VSOCK_PORT`.
+    #[serde(default)]
+    pub erofs_enabled: bool,
+    /// Opaque 64-hex EROFS layer cache keys already sealed on the host; Phase-1
+    /// skips downloading and converting any layer group whose key is present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_erofs_layers: Vec<String>,
 }
 
 impl Drop for HostedOciPull {
@@ -888,6 +897,14 @@ impl HostedOciPull {
                 .egress_token
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(bad());
+        }
+        if self.cached_erofs_layers.len() > crate::erofs_layer::MAX_CACHED_EROFS_LAYERS_HINT
+            || self
+                .cached_erofs_layers
+                .iter()
+                .any(|key| !crate::erofs_layer::is_valid_layer_digest(key))
         {
             return Err(bad());
         }
@@ -2009,6 +2026,8 @@ mod tests {
             cluster_dns_ip: Some("10.96.0.10".to_owned()),
             egress_token: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_owned(),
             oci_mirror_addr: Some("10.44.0.50:5000".to_owned()),
+            erofs_enabled: true,
+            cached_erofs_layers: vec!["a".repeat(64)],
         };
         let frame = HostedMessage::OciPull(pull.clone())
             .encode(&key(1), &challenge)
