@@ -466,3 +466,275 @@ async fn valkey_create_limits_enforce_burst_hourly_isolation_and_unlimited_bypas
 
     server.abort();
 }
+
+async fn spawn_kv_valkey_mock() -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        String,
+    >::new()));
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let store = std::sync::Arc::clone(&store);
+            tokio::spawn(async move {
+                let (read_half, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut header = String::new();
+                    let Ok(n) = reader.read_line(&mut header).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let Some(argc) = header
+                        .trim()
+                        .strip_prefix('*')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    else {
+                        return;
+                    };
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.is_err() {
+                            return;
+                        }
+                        let Some(len) = len_line
+                            .trim()
+                            .strip_prefix('$')
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            return;
+                        };
+                        let mut buf = vec![0u8; len + 2];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        buf.truncate(len);
+                        args.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    let cmd = args.first().map(|s| s.to_ascii_uppercase());
+                    match cmd.as_deref() {
+                        Some("SET") => {
+                            if let (Some(k), Some(v)) = (args.get(1), args.get(2)) {
+                                store.lock().await.insert(k.clone(), v.clone());
+                            }
+                            if writer.write_all(b"+OK\r\n").await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("GET") => {
+                            let val = args.get(1).and_then(|k| {
+                                store.try_lock().ok().and_then(|g| g.get(k).cloned())
+                            });
+                            let reply = match val {
+                                Some(v) => format!("${}\r\n{v}\r\n", v.len()).into_bytes(),
+                                None => b"$-1\r\n".to_vec(),
+                            };
+                            if writer.write_all(&reply).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("MGET") => {
+                            let guard = store.lock().await;
+                            let mut out =
+                                format!("*{}\r\n", args.len().saturating_sub(1)).into_bytes();
+                            for k in args.iter().skip(1) {
+                                match guard.get(k) {
+                                    Some(v) => out.extend_from_slice(
+                                        format!("${}\r\n{v}\r\n", v.len()).as_bytes(),
+                                    ),
+                                    None => out.extend_from_slice(b"$-1\r\n"),
+                                }
+                            }
+                            drop(guard);
+                            if writer.write_all(&out).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("DEL") => {
+                            let mut guard = store.lock().await;
+                            let mut removed = 0usize;
+                            for k in args.iter().skip(1) {
+                                if guard.remove(k).is_some() {
+                                    removed += 1;
+                                }
+                            }
+                            drop(guard);
+                            if writer
+                                .write_all(format!(":{removed}\r\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        _ => {
+                            let _ = writer.write_all(b"-ERR unsupported\r\n").await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open() {
+    let (port, server) = spawn_kv_valkey_mock().await;
+    let ep =
+        rate_limit::ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let cache = codewire_server_core::hot_cache::ValkeyHotCache::with_options(
+        ep,
+        2,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
+    );
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy("postgres://127.0.0.1:1/codewire_closed_test")
+        .expect("lazy pool");
+    closed_pool.close().await;
+
+    let org_id = "org-hot-1";
+    let user_id = "user-hot-1";
+    let user = AuthUser {
+        user_id: user_id.into(),
+        org_id: Some(org_id.into()),
+        is_admin: false,
+        via_api_key: true,
+    };
+
+    let entitlements = CachedOrgEntitlements {
+        org_active: true,
+        gvisor_environments_enabled: true,
+        sub_plan: Some("pro".into()),
+        sub_status: Some("active".into()),
+        billing_plan: "pro".into(),
+        billing_status: "active".into(),
+        billing_exempt: false,
+        has_payment_method: true,
+        rate_card: "regular".into(),
+        quota_row: crate::quota::OrgQuotaRow {
+            rate_card: "regular".into(),
+            max_concurrent_environments: Some(50),
+            max_concurrent_sandbox: Some(50),
+            max_cpu_millicores: Some(200_000),
+            max_memory_mb: Some(409_600),
+            plan_key: Some("pro".into()),
+            plan_max_concurrent_sandboxes: Some(50),
+            plan_max_vcpu: Some(8),
+            plan_max_memory_gib: Some(16),
+        },
+        plan_creates_per_minute: Some(60),
+        plan_creates_per_hour: Some(600),
+        plan_starts_per_minute: Some(60),
+        org_override_creates_per_minute: Some(120),
+        org_override_creates_per_hour: None,
+        org_override_starts_per_minute: None,
+    };
+    let user_ov = CachedTripleOverrides {
+        creates_per_minute: Some(150),
+        creates_per_hour: None,
+        starts_per_minute: None,
+    };
+    let global_ov = CachedTripleOverrides::default();
+
+    let ent_key = codewire_server_core::hot_cache::org_entitlements_key(org_id);
+    let member_key = codewire_server_core::hot_cache::org_member_key(org_id, user_id);
+    let user_rl_key = codewire_server_core::hot_cache::user_rate_limit_overrides_key(user_id);
+    let global_rl_key = codewire_server_core::hot_cache::global_rate_limit_overrides_key();
+
+    cache.set_json(&ent_key, &entitlements, 15).await;
+    cache.set_raw(&member_key, "owner", 15).await;
+    cache.set_json(&user_rl_key, &user_ov, 15).await;
+    cache.set_json(global_rl_key, &global_ov, 15).await;
+
+    // 1. Warm Valkey MGET hit resolves full admission context with zero Postgres queries.
+    let ctx =
+        load_create_org_admission_context_with_cache(&closed_pool, &user, org_id, Some(&cache))
+            .await
+            .expect("Valkey hit must resolve admission context without Postgres");
+    assert!(ctx.org_active);
+    assert!(ctx.gvisor_environments_enabled);
+    assert!(ctx.dedicated_cpu_allowed);
+    assert_eq!(ctx.quota_row.max_concurrent_environments, Some(50));
+    match ctx.rate_limits {
+        SandboxRatePolicy::Bounded { user, org, .. } => {
+            assert_eq!(user.creates_per_minute, 150);
+            assert_eq!(org.creates_per_minute, 120);
+            assert_eq!(org.creates_per_hour, 600);
+        }
+        SandboxRatePolicy::Unlimited => panic!("expected bounded policy"),
+    }
+
+    // 2. Cross-org API key is refused BEFORE touching Valkey.
+    let other_org_user = AuthUser {
+        user_id: user_id.into(),
+        org_id: Some("org-other".into()),
+        is_admin: false,
+        via_api_key: true,
+    };
+    let err = load_create_org_admission_context_with_cache(
+        &closed_pool,
+        &other_org_user,
+        org_id,
+        Some(&cache),
+    )
+    .await
+    .err()
+    .expect("cross-org API key must be refused");
+    assert!(matches!(
+        err,
+        codewire_server_core::AppError::Coded {
+            status: StatusCode::NOT_FOUND,
+            code: "org_not_found",
+            ..
+        }
+    ));
+
+    // 3. Explicit invalidation of org entitlements forces immediate DB fallback.
+    cache
+        .del(
+            codewire_server_core::hot_cache::NS_ORG_ENTITLEMENTS,
+            &ent_key,
+        )
+        .await;
+    assert!(
+        load_create_org_admission_context_with_cache(&closed_pool, &user, org_id, Some(&cache))
+            .await
+            .is_err(),
+        "invalidated org entitlements must fall back to Postgres"
+    );
+
+    // 4. Unreachable Valkey fails open cleanly to Postgres.
+    let down_ep = rate_limit::ValkeyEndpoint::parse("valkey://127.0.0.1:1", None).unwrap();
+    let down_cache = codewire_server_core::hot_cache::ValkeyHotCache::with_options(
+        down_ep,
+        1,
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(
+        load_create_org_admission_context_with_cache(
+            &closed_pool,
+            &user,
+            org_id,
+            Some(&down_cache)
+        )
+        .await
+        .is_err(),
+        "unreachable Valkey must fail open to Postgres"
+    );
+
+    server.abort();
+}

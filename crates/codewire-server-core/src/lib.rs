@@ -45,6 +45,7 @@ pub mod db;
 pub mod environment_wake;
 pub mod error;
 pub mod health;
+pub mod hot_cache;
 pub mod http;
 pub mod internal_hmac;
 pub mod kek;

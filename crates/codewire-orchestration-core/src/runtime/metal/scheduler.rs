@@ -3,12 +3,16 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use codewire_metal_worker::memory_budget::{PER_VM_MEMORY_OVERHEAD_MIB, vm_memory_footprint_mib};
 use codewire_metal_worker::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
+use codewire_server_core::hot_cache::{
+    METAL_CAPACITY_TTL_SECS, NS_METAL_CAPACITY, ValkeyHotCache, global_hot_cache,
+    metal_capacity_key,
+};
 use futures_util::future::join_all;
 use reqwest::StatusCode;
 
@@ -73,10 +77,19 @@ pub(super) struct MetalScheduler {
     capacity_ttl: Duration,
     refresh_lock: tokio::sync::Mutex<()>,
     state: Mutex<SchedulerState>,
+    valkey: Option<Arc<ValkeyHotCache>>,
 }
 
 impl MetalScheduler {
     pub(super) fn new(endpoint_count: usize, capacity_ttl: Duration) -> Self {
+        Self::with_valkey(endpoint_count, capacity_ttl, global_hot_cache().cloned())
+    }
+
+    pub(super) fn with_valkey(
+        endpoint_count: usize,
+        capacity_ttl: Duration,
+        valkey: Option<Arc<ValkeyHotCache>>,
+    ) -> Self {
         Self {
             capacity_ttl,
             refresh_lock: tokio::sync::Mutex::new(()),
@@ -84,6 +97,7 @@ impl MetalScheduler {
                 last_refresh: None,
                 nodes: vec![NodeSnapshot::default(); endpoint_count],
             }),
+            valkey,
         }
     }
 
@@ -180,6 +194,7 @@ impl MetalScheduler {
     /// warm slot.
     pub(super) fn apply_pushed_capacity(&self, idx: usize, cap: NodeCapacity) {
         let now = Instant::now();
+        let mut publish_to_valkey = None;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = state.nodes.get_mut(idx) {
             let in_flight_create = slot.reserved_vms > 0;
@@ -190,6 +205,9 @@ impl MetalScheduler {
                     cap.cordoned == prev.cordoned && cap.active_vms < prev.active_vms
                 });
             if !in_flight_create && !stale_after_commit {
+                if self.valkey.is_some() && !cap.node_name.is_empty() {
+                    publish_to_valkey = Some(cap.clone());
+                }
                 slot.capacity = Some(cap);
             }
             slot.last_updated = Some(now);
@@ -203,6 +221,14 @@ impl MetalScheduler {
                 .is_some_and(|at| now.duration_since(at) < self.capacity_ttl)
         }) {
             state.last_refresh = Some(now);
+        }
+        drop(state);
+        if let (Some(valkey), Some(cap)) = (self.valkey.as_ref(), publish_to_valkey) {
+            valkey.spawn_set_json(
+                metal_capacity_key(&cap.node_name),
+                &cap,
+                METAL_CAPACITY_TTL_SECS,
+            );
         }
     }
 
@@ -251,22 +277,56 @@ impl MetalScheduler {
             return false;
         }
 
+        let mut cached_by_idx: Vec<Option<NodeCapacity>> = vec![None; config.endpoints.len()];
+        if !force && let Some(valkey) = self.valkey.as_ref() {
+            let keys: Vec<String> = config
+                .endpoints
+                .iter()
+                .map(|ep| metal_capacity_key(&ep.node_name))
+                .collect();
+            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+            if let Some(raw_values) = valkey.mget_raw(NS_METAL_CAPACITY, &refs).await {
+                for (idx, raw) in raw_values.into_iter().enumerate() {
+                    if let Some(json) = raw
+                        && let Ok(cap) = serde_json::from_str::<NodeCapacity>(&json)
+                    {
+                        cached_by_idx[idx] = Some(cap);
+                    }
+                }
+            }
+        }
+
         let probe_timeout = config.request_timeout.min(CAPACITY_PROBE_TIMEOUT);
         let auth_token = config.auth_token.as_str();
         let fetches = config
             .endpoints
             .iter()
             .enumerate()
+            .filter(|(idx, _)| cached_by_idx[*idx].is_none())
             .map(|(idx, ep)| async move {
                 let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
                 let result = fetch_node_capacity(client, &url, auth_token, probe_timeout).await;
                 (idx, result)
             });
-        let results = join_all(fetches).await;
+        let probe_results = join_all(fetches).await;
 
         let now = Instant::now();
+        let mut to_publish: Vec<(String, NodeCapacity)> = Vec::new();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for (idx, result) in results {
+        for (idx, cached_cap) in cached_by_idx.into_iter().enumerate() {
+            if let Some(cap) = cached_cap
+                && let Some(slot) = state.nodes.get_mut(idx)
+            {
+                slot.reserved_vcpus = 0;
+                slot.reserved_memory_mib = 0;
+                slot.reserved_vms = 0;
+                slot.reserved_vms_by_org.clear();
+                slot.capacity = Some(cap);
+                slot.last_updated = Some(now);
+                slot.unhealthy_until = None;
+            }
+        }
+        for (idx, result) in probe_results {
             let Some(slot) = state.nodes.get_mut(idx) else {
                 continue;
             };
@@ -276,6 +336,9 @@ impl MetalScheduler {
             slot.reserved_vms_by_org.clear();
             match result {
                 Ok(cap) => {
+                    if self.valkey.is_some() {
+                        to_publish.push((config.endpoints[idx].node_name.clone(), cap.clone()));
+                    }
                     slot.capacity = Some(cap);
                     slot.last_updated = Some(now);
                     slot.unhealthy_until = None;
@@ -292,6 +355,18 @@ impl MetalScheduler {
             }
         }
         state.last_refresh = Some(now);
+        drop(state);
+        if let Some(valkey) = self.valkey.as_ref() {
+            for (node_name, cap) in to_publish {
+                if !node_name.is_empty() {
+                    valkey.spawn_set_json(
+                        metal_capacity_key(&node_name),
+                        &cap,
+                        METAL_CAPACITY_TTL_SECS,
+                    );
+                }
+            }
+        }
         true
     }
 
@@ -509,10 +584,19 @@ impl MetalScheduler {
     }
 
     pub(super) fn mark_node_degraded(&self, idx: usize) {
+        let mut evicted_node = None;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = state.nodes.get_mut(idx) {
-            slot.capacity = None;
+            if let Some(cap) = slot.capacity.take()
+                && !cap.node_name.is_empty()
+            {
+                evicted_node = Some(cap.node_name);
+            }
             slot.unhealthy_until = Some(Instant::now() + UNHEALTHY_NODE_COOLDOWN);
+        }
+        drop(state);
+        if let (Some(valkey), Some(node_name)) = (self.valkey.as_ref(), evicted_node) {
+            valkey.spawn_del(NS_METAL_CAPACITY, metal_capacity_key(&node_name));
         }
     }
 }

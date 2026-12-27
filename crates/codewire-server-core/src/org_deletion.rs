@@ -1073,13 +1073,17 @@ pub(super) async fn begin_locked_organization_deletion(
     .await
     .map_err(AppError::from)?;
 
-    sqlx::query(
-        r#"UPDATE api_keys SET disabled_at = COALESCE(disabled_at, NOW()) WHERE org_id = $1"#,
+    let disabled_key_hashes: Vec<String> = sqlx::query_scalar(
+        r#"UPDATE api_keys SET disabled_at = COALESCE(disabled_at, NOW())
+            WHERE org_id = $1
+        RETURNING key_hash"#,
     )
     .bind(org_id)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(AppError::from)?;
+    crate::hot_cache::invalidate_api_key_hashes(&disabled_key_hashes).await;
+    crate::hot_cache::invalidate_org_entitlements(org_id).await;
 
     let metadata = serde_json::to_value(DeletionAuditMetadata {
         organization_id: org_id,

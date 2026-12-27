@@ -1098,6 +1098,7 @@ pub async fn set_global_rate_limit_core(
         .commit()
         .await
         .map_err(db_failure("commit global rate limit update"))?;
+    codewire_server_core::hot_cache::invalidate_global_rate_limit_overrides().await;
 
     Ok(AdminGlobalRateLimit {
         name: limit.name.to_owned(),
@@ -1155,6 +1156,7 @@ pub async fn clear_global_rate_limit_core(
         .commit()
         .await
         .map_err(db_failure("commit global rate limit clear"))?;
+    codewire_server_core::hot_cache::invalidate_global_rate_limit_overrides().await;
 
     Ok(true)
 }
@@ -1237,6 +1239,7 @@ pub async fn set_user_rate_limit_override_core(
         .commit()
         .await
         .map_err(db_failure("commit user rate limit override update"))?;
+    codewire_server_core::hot_cache::invalidate_user_rate_limit_overrides(user_id).await;
 
     Ok(AdminUserRateLimitOverride {
         user_id: target.user_id,
@@ -1300,6 +1303,7 @@ pub async fn clear_user_rate_limit_override_core(
         .commit()
         .await
         .map_err(db_failure("commit user rate limit override clear"))?;
+    codewire_server_core::hot_cache::invalidate_user_rate_limit_overrides(user_id).await;
 
     Ok(true)
 }
@@ -1383,6 +1387,7 @@ pub async fn set_org_rate_limit_override_core(
         .commit()
         .await
         .map_err(db_failure("commit org rate limit override update"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(org_id).await;
 
     Ok(AdminOrgRateLimitOverride {
         org_id: target.org_id,
@@ -1446,6 +1451,7 @@ pub async fn clear_org_rate_limit_override_core(
         .commit()
         .await
         .map_err(db_failure("commit org rate limit override clear"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(org_id).await;
 
     Ok(true)
 }

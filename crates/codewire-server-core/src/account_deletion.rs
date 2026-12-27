@@ -844,8 +844,13 @@ pub async fn finalize_account_deletion_database(
     // The user's own data. The user row's delete cascades to the rest:
     // password, sessions, OIDC grants, two-factor, memberships, invitations
     // they sent, environment access, platform credentials and profiles.
+    let deleted_key_hashes: Vec<String> =
+        sqlx::query_scalar("DELETE FROM api_keys WHERE user_id = $1 RETURNING key_hash")
+            .bind(&user_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::from)?;
     for statement in [
-        "DELETE FROM api_keys WHERE user_id = $1",
         "DELETE FROM data_deletion_requests WHERE user_id = $1",
         "DELETE FROM oidc_access_tokens WHERE user_id = $1",
         "DELETE FROM oidc_user_tokens WHERE user_id = $1",
@@ -899,6 +904,7 @@ pub async fn finalize_account_deletion_database(
     .await
     .map_err(AppError::from)?;
     tx.commit().await.map_err(AppError::from)?;
+    crate::hot_cache::invalidate_api_key_hashes(&deleted_key_hashes).await;
     Ok(operation)
 }
 

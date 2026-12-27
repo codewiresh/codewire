@@ -621,6 +621,7 @@ fn create_isolation_tier(
 /// `gvisor` environments. Requires hosted egress and the organization's
 /// `gvisor_environments_enabled` flag, refusing with `failed_precondition`
 /// (`412 Precondition Failed`) when either is off.
+#[cfg(test)]
 pub(crate) async fn require_gvisor_access<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     sandbox_cfg: &SandboxWorkerCfg,
@@ -2374,7 +2375,23 @@ pub(crate) async fn create_environment_with_withheld_core(
         isolation_tier,
     )
     .await?;
-    require_gvisor_access(pool, &state.sandbox_cfg, user, org_id, isolation_tier).await?;
+    if isolation_tier == "gvisor" {
+        if state.sandbox_cfg.hosted_egress.create().is_none() {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                codewire_server_core::connect_error::RefusalReason::GvisorRequiresHostedEgress
+                    .as_coded_str(),
+                "gvisor environments require hosted egress on this deployment",
+            ));
+        }
+        if !(org_admission.org_active && org_admission.gvisor_environments_enabled) {
+            return Err(coded(
+                StatusCode::PRECONDITION_FAILED,
+                codewire_server_core::connect_error::RefusalReason::GvisorNotEnabled.as_coded_str(),
+                "gvisor environments are not enabled for this organization",
+            ));
+        }
+    }
     validate_dedicated_cpu(
         body.dedicated_cpu,
         body.placement_host.is_some(),

@@ -225,6 +225,7 @@ pub(crate) async fn set_organization_rate_card_core(
         .commit()
         .await
         .map_err(failure("commit rate card change"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(AdminRateCardChange {
         previous,
         rate_card: rate_card.to_owned(),
@@ -421,6 +422,7 @@ pub(crate) async fn set_organization_billing_plan_core(
         .commit()
         .await
         .map_err(failure("commit billing plan change"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(AdminBillingPlanChange {
         previous: previous_plan,
         plan: plan.to_owned(),
@@ -620,6 +622,7 @@ pub(crate) async fn adjust_organization_credit_core(
         .commit()
         .await
         .map_err(failure("commit credit adjustment"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(AdminCreditAdjustment {
         balance_nano_eur,
         applied,

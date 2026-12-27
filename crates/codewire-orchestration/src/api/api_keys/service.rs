@@ -349,7 +349,7 @@ pub(crate) async fn update(
         let row = sqlx::query(
             r#"UPDATE api_keys SET disabled_at = $1
                 WHERE id = $2 AND org_id = $3
-            RETURNING id, user_id, org_id, name, key_prefix, scopes, permissions,
+            RETURNING id, user_id, org_id, name, key_prefix, key_hash, scopes, permissions,
                       last_used_at, expires_at, disabled_at, created_at,
                       '' AS created_by_name, '' AS created_by_email"#,
         )
@@ -367,6 +367,10 @@ pub(crate) async fn update(
                 return Err(error);
             }
         };
+        let key_hash: String = row.try_get("key_hash").map_err(|e| {
+            tracing::error!(error = %e, "read api key hash failed");
+            AppError::InternalMsg("failed to scan api key".into())
+        })?;
         let record = scan_api_key(&row).map_err(|e| {
             tracing::error!(error = %e, "scan api key failed");
             AppError::InternalMsg("failed to scan api key".into())
@@ -388,6 +392,7 @@ pub(crate) async fn update(
         .await
         .map_err(AppError::from)?;
         tx.commit().await.map_err(AppError::from)?;
+        codewire_server_core::hot_cache::invalidate_api_key_hash(&key_hash).await;
 
         Ok(record)
     })
@@ -408,9 +413,14 @@ pub(crate) async fn delete(
         return Err(forbidden("only owner or admin can revoke api keys"));
     }
     run_organization_database_mutation(pool, org_id, async {
+        #[derive(sqlx::FromRow)]
+        struct DeletedApiKeyRow {
+            user_id: String,
+            key_hash: String,
+        }
         let mut tx = pool.begin().await.map_err(AppError::from)?;
-        let owner_user_id: Option<String> = sqlx::query_scalar(
-            "DELETE FROM api_keys WHERE id = $1 AND org_id = $2 RETURNING user_id",
+        let deleted: Option<DeletedApiKeyRow> = sqlx::query_as(
+            "DELETE FROM api_keys WHERE id = $1 AND org_id = $2 RETURNING user_id, key_hash",
         )
         .bind(key_id)
         .bind(org_id)
@@ -420,7 +430,7 @@ pub(crate) async fn delete(
             tracing::error!(error = %e, "delete api key failed");
             AppError::InternalMsg("failed to delete api key".into())
         })?;
-        let Some(owner_user_id) = owner_user_id else {
+        let Some(deleted) = deleted else {
             tx.rollback().await.map_err(AppError::from)?;
             return Err(AppError::NotFound("api key not found".into()));
         };
@@ -428,7 +438,7 @@ pub(crate) async fn delete(
             &mut tx,
             KeyLifecycleEvent::Deleted,
             &user.user_id,
-            &owner_user_id,
+            &deleted.user_id,
             key_id,
             org_id,
             None,
@@ -439,6 +449,7 @@ pub(crate) async fn delete(
             AppError::InternalMsg("failed to delete api key".into())
         })?;
         tx.commit().await.map_err(AppError::from)?;
+        codewire_server_core::hot_cache::invalidate_api_key_hash(&deleted.key_hash).await;
 
         Ok(())
     })

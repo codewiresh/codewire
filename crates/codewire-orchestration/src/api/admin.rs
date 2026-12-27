@@ -1135,6 +1135,7 @@ pub(crate) async fn set_organization_gvisor_environments_core(
         .commit()
         .await
         .map_err(failure("commit the update"))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(previous)
 }
 
@@ -1444,6 +1445,7 @@ pub(crate) async fn set_organization_environment_quota_core(
         .commit()
         .await
         .map_err(|error| quota_failure("commit environment quota update", error))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(quota)
 }
 
@@ -1494,6 +1496,7 @@ pub(crate) async fn clear_organization_environment_quota_core(
         .commit()
         .await
         .map_err(|error| quota_failure("commit environment quota clear", error))?;
+    codewire_server_core::hot_cache::invalidate_org_entitlements(organization_id).await;
     Ok(true)
 }
 

@@ -1133,3 +1133,316 @@ async fn inline_binding_failover_re_evaluates_capability_per_candidate_node() {
     assert_eq!(*seen_a.lock().unwrap(), vec![false]);
     assert_eq!(*seen_b.lock().unwrap(), vec![true]);
 }
+
+#[tokio::test]
+async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_fails_open() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Minimal RESP2 mock Valkey server supporting SET / MGET / DEL.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = Arc::new(tokio::sync::Mutex::new(HashMap::<String, String>::new()));
+    let store_bg = Arc::clone(&store);
+    let valkey_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let store = Arc::clone(&store_bg);
+            tokio::spawn(async move {
+                let (read_half, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut header = String::new();
+                    let Ok(n) = reader.read_line(&mut header).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let Some(argc) = header
+                        .trim()
+                        .strip_prefix('*')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    else {
+                        return;
+                    };
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.is_err() {
+                            return;
+                        }
+                        let Some(len) = len_line
+                            .trim()
+                            .strip_prefix('$')
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            return;
+                        };
+                        let mut buf = vec![0u8; len + 2];
+                        if reader.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        buf.truncate(len);
+                        args.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    let cmd = args.first().map(|s| s.to_ascii_uppercase());
+                    match cmd.as_deref() {
+                        Some("SET") => {
+                            if let (Some(k), Some(v)) = (args.get(1), args.get(2)) {
+                                store.lock().await.insert(k.clone(), v.clone());
+                            }
+                            if writer.write_all(b"+OK\r\n").await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("MGET") => {
+                            let guard = store.lock().await;
+                            let mut out =
+                                format!("*{}\r\n", args.len().saturating_sub(1)).into_bytes();
+                            for k in args.iter().skip(1) {
+                                match guard.get(k) {
+                                    Some(v) => out.extend_from_slice(
+                                        format!("${}\r\n{v}\r\n", v.len()).as_bytes(),
+                                    ),
+                                    None => out.extend_from_slice(b"$-1\r\n"),
+                                }
+                            }
+                            drop(guard);
+                            if writer.write_all(&out).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("DEL") => {
+                            let mut guard = store.lock().await;
+                            let mut removed = 0usize;
+                            for k in args.iter().skip(1) {
+                                if guard.remove(k).is_some() {
+                                    removed += 1;
+                                }
+                            }
+                            drop(guard);
+                            if writer
+                                .write_all(format!(":{removed}\r\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        _ => {
+                            let _ = writer.write_all(b"-ERR unsupported\r\n").await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let ep = codewire_server_core::rate_limit::ValkeyEndpoint::parse(
+        &format!("valkey://127.0.0.1:{port}"),
+        None,
+    )
+    .unwrap();
+    let valkey = Arc::new(
+        codewire_server_core::hot_cache::ValkeyHotCache::with_options(
+            ep,
+            2,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        ),
+    );
+
+    // Minimal HTTP /v1/capacity mock worker that counts exact HTTP probes.
+    async fn spawn_counting_capacity_worker(
+        cap: codewire_metal_worker::types::NodeCapacity,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let app = Router::new().fallback(move |req: Request| {
+            let hits = Arc::clone(&hits_bg);
+            let cap = cap.clone();
+            async move {
+                if req.uri().path() == "/v1/capacity" {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (StatusCode::OK, Json(cap)).into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits, task)
+    }
+
+    let (url_a, hits_a, task_a) =
+        spawn_counting_capacity_worker(codewire_metal_worker::types::NodeCapacity {
+            node_name: "metal-vk-a".into(),
+            total_vcpus: 32,
+            used_vcpus: 16,
+            total_memory_mib: 65_536,
+            used_memory_mib: 32_768,
+            max_vms: 64,
+            active_vms: 8,
+            pagemap_verified: true,
+            uffd_available: false,
+            sev_snp_capable: false,
+            inline_async_access: true,
+            cordoned: false,
+            active_vms_by_org: BTreeMap::new(),
+            warm_pool: Vec::new(),
+            cached_oci_images: Vec::new(),
+            warm_pool_memory_mib: None,
+            warm_pool_slot_memory_mib: None,
+            custom_kernel_modules: false,
+            shared_memory_disabled: false,
+        })
+        .await;
+    let (url_b, hits_b, task_b) =
+        spawn_counting_capacity_worker(codewire_metal_worker::types::NodeCapacity {
+            node_name: "metal-vk-b".into(),
+            total_vcpus: 32,
+            used_vcpus: 2,
+            total_memory_mib: 65_536,
+            used_memory_mib: 4_096,
+            max_vms: 64,
+            active_vms: 1,
+            pagemap_verified: true,
+            uffd_available: false,
+            sev_snp_capable: false,
+            inline_async_access: true,
+            cordoned: false,
+            active_vms_by_org: BTreeMap::new(),
+            warm_pool: Vec::new(),
+            cached_oci_images: Vec::new(),
+            warm_pool_memory_mib: None,
+            warm_pool_slot_memory_mib: None,
+            custom_kernel_modules: false,
+            shared_memory_disabled: false,
+        })
+        .await;
+
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "metal-vk-a".into(),
+                base_url: url_a,
+            },
+            MetalWorkerEndpoint {
+                node_name: "metal-vk-b".into(),
+                base_url: url_b,
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+    let client = reqwest::Client::new();
+    let resources = VmResources {
+        vcpus: 2,
+        memory_mib: 2_048,
+        disk_gib: 10,
+    };
+
+    // 1. Replica 1 polls workers and populates Valkey asynchronously.
+    let replica1 = scheduler::MetalScheduler::with_valkey(
+        2,
+        Duration::from_secs(10),
+        Some(Arc::clone(&valkey)),
+    );
+    let ranked1 = replica1
+        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .await;
+    assert_eq!(ranked1, vec![1, 0], "node-b has more headroom");
+    assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Wait briefly for replica1's background Valkey SETs to land.
+    for _ in 0..40 {
+        if store.lock().await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.lock().await.len(), 2);
+
+    // 2. Cold Replica 2 serves directly from Valkey MGET with ZERO HTTP /v1/capacity hits.
+    let replica2 = scheduler::MetalScheduler::with_valkey(
+        2,
+        Duration::from_secs(10),
+        Some(Arc::clone(&valkey)),
+    );
+    let ranked2 = replica2
+        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .await;
+    assert_eq!(ranked2, vec![1, 0]);
+    assert_eq!(
+        hits_a.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replica2 must not HTTP-probe node-a on Valkey hit"
+    );
+    assert_eq!(
+        hits_b.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "replica2 must not HTTP-probe node-b on Valkey hit"
+    );
+
+    // 3. Marking node-b degraded invalidates its Valkey capacity snapshot.
+    replica1.mark_node_degraded(1);
+    for _ in 0..40 {
+        if !store
+            .lock()
+            .await
+            .contains_key(&codewire_server_core::hot_cache::metal_capacity_key(
+                "metal-vk-b",
+            ))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!store.lock().await.contains_key(
+        &codewire_server_core::hot_cache::metal_capacity_key("metal-vk-b")
+    ));
+
+    // 4. Unreachable Valkey fails open cleanly to direct HTTP /v1/capacity probing.
+    let down_ep =
+        codewire_server_core::rate_limit::ValkeyEndpoint::parse("valkey://127.0.0.1:1", None)
+            .unwrap();
+    let down_valkey = Arc::new(
+        codewire_server_core::hot_cache::ValkeyHotCache::with_options(
+            down_ep,
+            1,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        ),
+    );
+    let replica3 =
+        scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(10), Some(down_valkey));
+    let ranked3 = replica3
+        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .await;
+    assert_eq!(ranked3, vec![1, 0]);
+    assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    task_a.abort();
+    task_b.abort();
+    valkey_task.abort();
+}

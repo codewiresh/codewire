@@ -25,12 +25,42 @@ pub fn organization_deleting_error() -> AppError {
 /// would otherwise be admitted learns why. The organization's own pages keep
 /// working while it is deleted, so [`user_org_role`] does not ask this.
 pub async fn org_admits_streams(pool: &PgPool, org_id: &str) -> Result<bool, sqlx::Error> {
+    org_admits_streams_with_cache(
+        pool,
+        org_id,
+        crate::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
+    )
+    .await
+}
+
+/// Read-through cached version of [`org_admits_streams`] with explicit cache
+/// injection for tests. Only caches positive `active` state with a short TTL
+/// (and invalidates on org deletion start) so a deleting org always reflects
+/// Postgres.
+pub async fn org_admits_streams_with_cache(
+    pool: &PgPool,
+    org_id: &str,
+    cache: Option<&crate::hot_cache::ValkeyHotCache>,
+) -> Result<bool, sqlx::Error> {
+    let key = crate::hot_cache::org_active_key(org_id);
+    if let Some(cache) = cache
+        && let Some(raw) = cache.get_raw(crate::hot_cache::NS_ORG_ACTIVE, &key).await
+        && raw == "1"
+    {
+        return Ok(true);
+    }
     let active: Option<bool> =
         sqlx::query_scalar("SELECT deletion_state = 'active' FROM organizations WHERE id = $1")
             .bind(org_id)
             .fetch_optional(pool)
             .await?;
-    Ok(active == Some(true))
+    let admits = active == Some(true);
+    if admits && let Some(cache) = cache {
+        cache
+            .set_raw(&key, "1", crate::hot_cache::ORG_ACTIVE_TTL_SECS)
+            .await;
+    }
+    Ok(admits)
 }
 
 /// Returns the caller's role in `org_id`:
@@ -46,8 +76,34 @@ pub async fn user_org_role(
     user: &AuthUser,
     org_id: &str,
 ) -> Result<Option<String>, AppError> {
+    user_org_role_with_cache(
+        pool,
+        user,
+        org_id,
+        crate::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
+    )
+    .await
+}
+
+/// Read-through cached version of [`user_org_role`] with explicit cache
+/// injection for tests. Enforces org-scoped API-key isolation before touching
+/// Valkey and never caches negative (`None`) membership results.
+pub async fn user_org_role_with_cache(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    cache: Option<&crate::hot_cache::ValkeyHotCache>,
+) -> Result<Option<String>, AppError> {
     if !user.permits_organization(org_id) {
         return Ok(None);
+    }
+
+    let key = crate::hot_cache::org_member_key(org_id, &user.user_id);
+    if let Some(cache) = cache
+        && let Some(role) = cache.get_raw(crate::hot_cache::NS_ORG_MEMBER, &key).await
+        && !role.is_empty()
+    {
+        return Ok(Some(role));
     }
 
     let role: Option<String> =
@@ -57,6 +113,12 @@ pub async fn user_org_role(
             .fetch_optional(pool)
             .await
             .map_err(AppError::from)?;
+
+    if let (Some(cache), Some(role_val)) = (cache, role.as_deref()) {
+        cache
+            .set_raw(&key, role_val, crate::hot_cache::ORG_MEMBER_TTL_SECS)
+            .await;
+    }
 
     Ok(role)
 }

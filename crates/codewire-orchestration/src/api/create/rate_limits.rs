@@ -240,11 +240,136 @@ pub(crate) fn apply_limit_overrides(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedOrgEntitlements {
+    org_active: bool,
+    gvisor_environments_enabled: bool,
+    sub_plan: Option<String>,
+    sub_status: Option<String>,
+    billing_plan: String,
+    billing_status: String,
+    billing_exempt: bool,
+    has_payment_method: bool,
+    rate_card: String,
+    quota_row: crate::quota::OrgQuotaRow,
+    plan_creates_per_minute: Option<i32>,
+    plan_creates_per_hour: Option<i32>,
+    plan_starts_per_minute: Option<i32>,
+    org_override_creates_per_minute: Option<i32>,
+    org_override_creates_per_hour: Option<i32>,
+    org_override_starts_per_minute: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedTripleOverrides {
+    creates_per_minute: Option<i32>,
+    creates_per_hour: Option<i32>,
+    starts_per_minute: Option<i32>,
+}
+
+impl CachedOrgEntitlements {
+    fn resolve_rate_policy(
+        &self,
+        user_overrides: CachedTripleOverrides,
+        global_overrides: CachedTripleOverrides,
+    ) -> SandboxRatePolicy {
+        if !self.org_active {
+            return SandboxRatePolicy::FREE;
+        }
+        let base = classify_sandbox_rate_policy(OrgRateLimitFacts {
+            sub_plan: self.sub_plan.as_deref(),
+            sub_status: self.sub_status.as_deref(),
+            billing_plan: &self.billing_plan,
+            billing_status: &self.billing_status,
+            billing_exempt: self.billing_exempt,
+            has_payment_method: self.has_payment_method,
+            rate_card: &self.rate_card,
+            plan_limits: SandboxRateLimits::from_columns(
+                self.plan_creates_per_minute,
+                self.plan_creates_per_hour,
+                self.plan_starts_per_minute,
+            ),
+        });
+        apply_limit_overrides(
+            base,
+            RateLimitOverrides {
+                user_cpm: user_overrides.creates_per_minute,
+                user_cph: user_overrides.creates_per_hour,
+                user_spm: user_overrides.starts_per_minute,
+                org_cpm: self.org_override_creates_per_minute,
+                org_cph: self.org_override_creates_per_hour,
+                org_spm: self.org_override_starts_per_minute,
+                global_cpm: global_overrides.creates_per_minute,
+                global_cph: global_overrides.creates_per_hour,
+                global_spm: global_overrides.starts_per_minute,
+            },
+        )
+    }
+
+    fn into_admission_context(
+        self,
+        user_overrides: CachedTripleOverrides,
+        global_overrides: CachedTripleOverrides,
+    ) -> CreateOrgAdmissionContext {
+        let rate_limits = self.resolve_rate_policy(user_overrides, global_overrides);
+        let dedicated_cpu_allowed = dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
+            sub_plan: self.sub_plan.as_deref(),
+            sub_status: self.sub_status.as_deref(),
+            billing_plan: &self.billing_plan,
+            billing_status: &self.billing_status,
+            billing_exempt: self.billing_exempt,
+            rate_card: &self.rate_card,
+        });
+        CreateOrgAdmissionContext {
+            org_active: self.org_active,
+            gvisor_environments_enabled: self.gvisor_environments_enabled,
+            rate_limits,
+            dedicated_cpu_allowed,
+            quota_row: self.quota_row,
+        }
+    }
+}
+
 async fn resolve_sandbox_rate_policy(
     pool: &PgPool,
     org_id: &str,
     user_id: &str,
 ) -> AppResult<SandboxRatePolicy> {
+    resolve_sandbox_rate_policy_with_cache(
+        pool,
+        org_id,
+        user_id,
+        codewire_server_core::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
+    )
+    .await
+}
+
+async fn resolve_sandbox_rate_policy_with_cache(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+    cache: Option<&codewire_server_core::hot_cache::ValkeyHotCache>,
+) -> AppResult<SandboxRatePolicy> {
+    if let Some(cache) = cache {
+        let ent_key = codewire_server_core::hot_cache::org_entitlements_key(org_id);
+        let user_rl_key = codewire_server_core::hot_cache::user_rate_limit_overrides_key(user_id);
+        let global_rl_key = codewire_server_core::hot_cache::global_rate_limit_overrides_key();
+        if let Some(values) = cache
+            .mget_raw(
+                codewire_server_core::hot_cache::NS_ORG_ENTITLEMENTS,
+                &[&ent_key, &user_rl_key, global_rl_key],
+            )
+            .await
+            && let [Some(ent_raw), Some(user_raw), Some(global_raw)] = values.as_slice()
+            && let (Ok(ent), Ok(user_ov), Ok(global_ov)) = (
+                serde_json::from_str::<CachedOrgEntitlements>(ent_raw),
+                serde_json::from_str::<CachedTripleOverrides>(user_raw),
+                serde_json::from_str::<CachedTripleOverrides>(global_raw),
+            )
+        {
+            return Ok(ent.resolve_rate_policy(user_ov, global_ov));
+        }
+    }
     let row: Option<OrgRateLimitRow> = sqlx::query_as(concat!(
         r#"SELECT os.plan AS sub_plan, os.status AS sub_status,
                   o.billing_plan, o.billing_status, o.billing_exempt,
@@ -334,7 +459,9 @@ async fn resolve_sandbox_rate_policy(
 
 #[derive(sqlx::FromRow)]
 struct CreateOrgAdmissionRow {
+    member_role: String,
     org_active: bool,
+    gvisor_environments_enabled: bool,
     sub_plan: Option<String>,
     sub_status: Option<String>,
     billing_plan: String,
@@ -366,6 +493,7 @@ struct CreateOrgAdmissionRow {
 
 pub(super) struct CreateOrgAdmissionContext {
     pub(super) org_active: bool,
+    pub(super) gvisor_environments_enabled: bool,
     pub(super) rate_limits: SandboxRatePolicy,
     pub(super) dedicated_cpu_allowed: bool,
     pub(super) quota_row: crate::quota::OrgQuotaRow,
@@ -398,7 +526,8 @@ pub(super) fn dedicated_cpu_allowed_for_plan(facts: DedicatedCpuPlanFacts<'_>) -
 }
 
 /// Loads live organization membership, plan rate-limit policy, and quota rows
-/// in one Postgres round-trip before `insert_environment` (#7140, #7536).
+/// in one Postgres round-trip before `insert_environment` (#7140, #7536),
+/// fronted by a bounded TTL-scoped fail-open Valkey read-through cache (#8109).
 /// Preserves exact `org_not_found` and fail-closed [`SandboxRatePolicy::FREE`]
 /// semantics; `insert_environment_attempt` still re-locks `organizations` and
 /// `org_members` atomically at write time.
@@ -407,6 +536,21 @@ pub(super) async fn load_create_org_admission_context(
     user: &AuthUser,
     org_id: &str,
 ) -> AppResult<CreateOrgAdmissionContext> {
+    load_create_org_admission_context_with_cache(
+        pool,
+        user,
+        org_id,
+        codewire_server_core::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
+    )
+    .await
+}
+
+pub(super) async fn load_create_org_admission_context_with_cache(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    cache: Option<&codewire_server_core::hot_cache::ValkeyHotCache>,
+) -> AppResult<CreateOrgAdmissionContext> {
     if !user.permits_organization(org_id) {
         return Err(coded(
             StatusCode::NOT_FOUND,
@@ -414,8 +558,36 @@ pub(super) async fn load_create_org_admission_context(
             "organization not found",
         ));
     }
+    let ent_key = codewire_server_core::hot_cache::org_entitlements_key(org_id);
+    let member_key = codewire_server_core::hot_cache::org_member_key(org_id, &user.user_id);
+    let user_rl_key = codewire_server_core::hot_cache::user_rate_limit_overrides_key(&user.user_id);
+    let global_rl_key = codewire_server_core::hot_cache::global_rate_limit_overrides_key();
+    if let Some(cache) = cache
+        && let Some(values) = cache
+            .mget_raw(
+                codewire_server_core::hot_cache::NS_ORG_ENTITLEMENTS,
+                &[&ent_key, &member_key, &user_rl_key, global_rl_key],
+            )
+            .await
+        && let [
+            Some(ent_raw),
+            Some(member_role),
+            Some(user_raw),
+            Some(global_raw),
+        ] = values.as_slice()
+        && !member_role.is_empty()
+        && let (Ok(ent), Ok(user_ov), Ok(global_ov)) = (
+            serde_json::from_str::<CachedOrgEntitlements>(ent_raw),
+            serde_json::from_str::<CachedTripleOverrides>(user_raw),
+            serde_json::from_str::<CachedTripleOverrides>(global_raw),
+        )
+    {
+        return Ok(ent.into_admission_context(user_ov, global_ov));
+    }
     let row: Option<CreateOrgAdmissionRow> = sqlx::query_as(concat!(
-        r#"SELECT (o.deletion_state = 'active') AS org_active,
+        r#"SELECT m.role AS member_role,
+                  (o.deletion_state = 'active') AS org_active,
+                  o.gvisor_environments_enabled,
                   os.plan AS sub_plan,
                   os.status AS sub_status,
                   o.billing_plan,
@@ -489,50 +661,16 @@ pub(super) async fn load_create_org_admission_context(
             "organization not found",
         ));
     };
-    let rate_limits = if row.org_active {
-        let base = classify_sandbox_rate_policy(OrgRateLimitFacts {
-            sub_plan: row.sub_plan.as_deref(),
-            sub_status: row.sub_status.as_deref(),
-            billing_plan: &row.billing_plan,
-            billing_status: &row.billing_status,
-            billing_exempt: row.billing_exempt,
-            has_payment_method: row.has_payment_method,
-            rate_card: &row.rate_card,
-            plan_limits: SandboxRateLimits::from_columns(
-                row.plan_creates_per_minute,
-                row.plan_creates_per_hour,
-                row.plan_starts_per_minute,
-            ),
-        });
-        apply_limit_overrides(
-            base,
-            RateLimitOverrides {
-                user_cpm: row.user_override_creates_per_minute,
-                user_cph: row.user_override_creates_per_hour,
-                user_spm: row.user_override_starts_per_minute,
-                org_cpm: row.org_override_creates_per_minute,
-                org_cph: row.org_override_creates_per_hour,
-                org_spm: row.org_override_starts_per_minute,
-                global_cpm: row.global_creates_per_minute,
-                global_cph: row.global_creates_per_hour,
-                global_spm: row.global_starts_per_minute,
-            },
-        )
-    } else {
-        SandboxRatePolicy::FREE
-    };
-    let dedicated_cpu_allowed = dedicated_cpu_allowed_for_plan(DedicatedCpuPlanFacts {
-        sub_plan: row.sub_plan.as_deref(),
-        sub_status: row.sub_status.as_deref(),
-        billing_plan: &row.billing_plan,
-        billing_status: &row.billing_status,
-        billing_exempt: row.billing_exempt,
-        rate_card: &row.rate_card,
-    });
-    Ok(CreateOrgAdmissionContext {
+    let entitlements = CachedOrgEntitlements {
         org_active: row.org_active,
-        rate_limits,
-        dedicated_cpu_allowed,
+        gvisor_environments_enabled: row.gvisor_environments_enabled,
+        sub_plan: row.sub_plan,
+        sub_status: row.sub_status,
+        billing_plan: row.billing_plan,
+        billing_status: row.billing_status,
+        billing_exempt: row.billing_exempt,
+        has_payment_method: row.has_payment_method,
+        rate_card: row.rate_card.clone(),
         quota_row: crate::quota::OrgQuotaRow {
             rate_card: row.rate_card,
             max_concurrent_environments: row.max_concurrent_environments,
@@ -544,7 +682,58 @@ pub(super) async fn load_create_org_admission_context(
             plan_max_vcpu: row.plan_max_vcpu,
             plan_max_memory_gib: row.plan_max_memory_gib,
         },
-    })
+        plan_creates_per_minute: row.plan_creates_per_minute,
+        plan_creates_per_hour: row.plan_creates_per_hour,
+        plan_starts_per_minute: row.plan_starts_per_minute,
+        org_override_creates_per_minute: row.org_override_creates_per_minute,
+        org_override_creates_per_hour: row.org_override_creates_per_hour,
+        org_override_starts_per_minute: row.org_override_starts_per_minute,
+    };
+    let user_overrides = CachedTripleOverrides {
+        creates_per_minute: row.user_override_creates_per_minute,
+        creates_per_hour: row.user_override_creates_per_hour,
+        starts_per_minute: row.user_override_starts_per_minute,
+    };
+    let global_overrides = CachedTripleOverrides {
+        creates_per_minute: row.global_creates_per_minute,
+        creates_per_hour: row.global_creates_per_hour,
+        starts_per_minute: row.global_starts_per_minute,
+    };
+    // Only cache active organizations so deletion-in-progress state always reads
+    // fresh from Postgres.
+    if entitlements.org_active
+        && let Some(cache) = cache
+    {
+        cache
+            .set_json(
+                &ent_key,
+                &entitlements,
+                codewire_server_core::hot_cache::ORG_ENTITLEMENTS_TTL_SECS,
+            )
+            .await;
+        cache
+            .set_raw(
+                &member_key,
+                &row.member_role,
+                codewire_server_core::hot_cache::ORG_MEMBER_TTL_SECS,
+            )
+            .await;
+        cache
+            .set_json(
+                &user_rl_key,
+                &user_overrides,
+                codewire_server_core::hot_cache::RATE_LIMIT_OVERRIDES_TTL_SECS,
+            )
+            .await;
+        cache
+            .set_json(
+                global_rl_key,
+                &global_overrides,
+                codewire_server_core::hot_cache::RATE_LIMIT_OVERRIDES_TTL_SECS,
+            )
+            .await;
+    }
+    Ok(entitlements.into_admission_context(user_overrides, global_overrides))
 }
 
 /// Counts one Sandbox create against both per-user and per-org limits (#3297,

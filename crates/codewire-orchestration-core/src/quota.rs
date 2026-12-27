@@ -122,7 +122,7 @@ pub const NO_QUOTA: OrgQuota = OrgQuota {
     max_memory_mb: -1,
 };
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct OrgQuotaRow {
     pub rate_card: String,
     pub max_concurrent_environments: Option<i32>,

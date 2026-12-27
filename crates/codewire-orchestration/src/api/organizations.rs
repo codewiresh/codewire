@@ -432,27 +432,36 @@ async fn delete_membership_in(
     codewire_server_core::org::clear_departed_creator_startup_scripts(conn, org_id, user_id)
         .await?;
     codewire_server_core::org::delete_departed_member_grants(conn, org_id, user_id, actor).await?;
-    let disabled_key_ids: Vec<String> = sqlx::query_scalar(
+    #[derive(sqlx::FromRow)]
+    struct DisabledApiKeyRow {
+        id: String,
+        key_hash: String,
+    }
+    let disabled_keys: Vec<DisabledApiKeyRow> = sqlx::query_as(
         r#"UPDATE api_keys SET disabled_at = NOW()
            WHERE org_id = $1 AND user_id = $2 AND disabled_at IS NULL
-           RETURNING id"#,
+           RETURNING id, key_hash"#,
     )
     .bind(org_id)
     .bind(user_id)
     .fetch_all(&mut *conn)
     .await?;
-    for key_id in disabled_key_ids {
+    let mut disabled_key_hashes = Vec::with_capacity(disabled_keys.len());
+    for key in disabled_keys {
+        disabled_key_hashes.push(key.key_hash);
         crate::api::api_keys::audit::record_lifecycle(
             conn,
             crate::api::api_keys::audit::KeyLifecycleEvent::Disabled,
             actor,
             user_id,
-            &key_id,
+            &key.id,
             org_id,
             Some("membership_ended"),
         )
         .await?;
     }
+    codewire_server_core::hot_cache::invalidate_api_key_hashes(&disabled_key_hashes).await;
+    codewire_server_core::hot_cache::invalidate_org_member(org_id, user_id).await;
     Ok(())
 }
 
@@ -522,6 +531,7 @@ async fn set_member_role(
         AppError::InternalMsg("failed to update role".into())
     })?;
     tx.commit().await?;
+    codewire_server_core::hot_cache::invalidate_org_member(org_id, user_id).await;
     Ok(())
 }
 

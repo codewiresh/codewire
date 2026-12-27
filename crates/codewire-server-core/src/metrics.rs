@@ -16,6 +16,8 @@ static RATE_LIMIT_REFUSALS: OnceLock<IntCounterVec> = OnceLock::new();
 static RATE_LIMIT_UNAVAILABLE: OnceLock<IntCounterVec> = OnceLock::new();
 static RATE_LIMIT_VALKEY_TOTAL: OnceLock<IntCounterVec> = OnceLock::new();
 static RATE_LIMIT_VALKEY_ERRORS: OnceLock<IntCounterVec> = OnceLock::new();
+static HOT_CACHE_VALKEY_TOTAL: OnceLock<IntCounterVec> = OnceLock::new();
+static HOT_CACHE_VALKEY_INVALIDATIONS: OnceLock<IntCounterVec> = OnceLock::new();
 
 /// The counter types a service registers through [`counter`] and
 /// [`counter_vec`], so a crate needs no Prometheus dependency of its own.
@@ -92,6 +94,30 @@ pub fn rate_limit_valkey_errors() -> &'static IntCounterVec {
             "codewire_rate_limit_valkey_errors_total",
             "Valkey rate-limit errors before falling back to Postgres.",
             &["limit", "kind"],
+        )
+    })
+}
+
+/// Hot-path Valkey read-through cache outcomes (`hit`, `miss`, `error`,
+/// `bypass`), labeled by finite namespace and outcome.
+pub fn hot_cache_valkey_total() -> &'static IntCounterVec {
+    HOT_CACHE_VALKEY_TOTAL.get_or_init(|| {
+        counter_vec(
+            "codewire_hot_cache_valkey_total",
+            "Hot-path Valkey read-through cache lookups by namespace and outcome.",
+            &["namespace", "outcome"],
+        )
+    })
+}
+
+/// Explicit Valkey hot-path cache invalidations triggered on state mutations,
+/// labeled by finite namespace.
+pub fn hot_cache_valkey_invalidations() -> &'static IntCounterVec {
+    HOT_CACHE_VALKEY_INVALIDATIONS.get_or_init(|| {
+        counter_vec(
+            "codewire_hot_cache_valkey_invalidations_total",
+            "Explicit Valkey hot-path cache invalidations by namespace.",
+            &["namespace"],
         )
     })
 }

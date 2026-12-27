@@ -767,13 +767,107 @@ struct ApiKeyAuthRow {
     org_id: String,
     scopes: Vec<String>,
     permissions: Option<Vec<String>>,
+    expires_at_unix: Option<i64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CachedApiKeyAuth {
+    id: String,
+    name: String,
+    user_id: String,
+    org_id: String,
+    scopes: Vec<String>,
+    permissions: Option<Vec<String>>,
+    expires_at_unix: Option<i64>,
+}
+
+impl CachedApiKeyAuth {
+    fn from_row(row: &ApiKeyAuthRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            user_id: row.user_id.clone(),
+            org_id: row.org_id.clone(),
+            scopes: row.scopes.clone(),
+            permissions: row.permissions.clone(),
+            expires_at_unix: row.expires_at_unix,
+        }
+    }
+
+    fn is_expired(&self, now_unix: i64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| exp <= now_unix)
+    }
+
+    fn cache_ttl_secs(&self, now_unix: i64) -> u64 {
+        match self.expires_at_unix {
+            Some(exp) if exp > now_unix => {
+                let remaining = u64::try_from(exp - now_unix).unwrap_or(0);
+                remaining.min(crate::hot_cache::AUTH_API_KEY_TTL_SECS)
+            }
+            Some(_) => 0,
+            None => crate::hot_cache::AUTH_API_KEY_TTL_SECS,
+        }
+    }
+
+    fn into_authentication(self) -> Result<Authentication, AppError> {
+        // Migration 0057's CHECK admits only known names, so an unknown one is a
+        // schema the code does not match; refuse rather than guess.
+        let permissions = ApiKeyPermissions::from_stored(self.permissions)
+            .map_err(|unknown| AppError::Internal(unknown.into()))?;
+
+        Ok(Authentication {
+            user: AuthUser {
+                user_id: self.user_id,
+                org_id: Some(self.org_id),
+                // An org-scoped API key never inherits the owning user's global
+                // administrator authority.
+                is_admin: false,
+                via_api_key: true,
+            },
+            credential: CredentialContext::ApiKey {
+                key_id: self.id,
+                key_name: Some(self.name),
+                scopes: self.scopes,
+                permissions,
+            },
+            oauth_bearer_authority: None,
+        })
+    }
 }
 
 async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authentication, AppError> {
+    authenticate_api_key_with_cache(
+        pool,
+        full_token,
+        crate::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
+    )
+    .await
+}
+
+/// Authenticate a `cw_` API key using an optional Valkey hot-path read-through
+/// cache. Falls back cleanly to Postgres on miss, expiry, decode failure, or
+/// Valkey error; never caches invalid or revoked keys.
+pub async fn authenticate_api_key_with_cache(
+    pool: &PgPool,
+    full_token: &str,
+    cache: Option<&crate::hot_cache::ValkeyHotCache>,
+) -> Result<Authentication, AppError> {
     // Hash the raw token with SHA-256 and store its hexadecimal digest.
     let mut hasher = Sha256::new();
     hasher.update(full_token.as_bytes());
     let hex = hex_lower(&hasher.finalize());
+    let cache_key = crate::hot_cache::auth_api_key_key(&hex);
+    let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    if let Some(cache) = cache
+        && let Some(cached) = cache
+            .get_json::<CachedApiKeyAuth>(crate::hot_cache::NS_AUTH_API_KEY, &cache_key)
+            .await
+        && !cached.is_expired(now_unix)
+    {
+        touch_api_key_last_used_best_effort(pool, &cached.id);
+        return cached.into_authentication();
+    }
 
     // Use the indexed prefix plus full hash. `disabled_at` is a timestamp,
     // not a boolean, and only null values authenticate. A key acts only for
@@ -788,7 +882,8 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
                a.user_id,
                a.org_id,
                a.scopes,
-               a.permissions
+               a.permissions,
+               EXTRACT(EPOCH FROM a.expires_at)::bigint AS expires_at_unix
           FROM api_keys a
           JOIN users u ON u.id = a.user_id
           JOIN org_members m ON m.org_id = a.org_id AND m.user_id = a.user_id
@@ -806,30 +901,16 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
     .map_err(AppError::from)?;
 
     let row = row.ok_or(AppError::Unauthorized)?;
-    // Migration 0057's CHECK admits only known names, so an unknown one is a
-    // schema the code does not match; refuse rather than guess.
-    let permissions = ApiKeyPermissions::from_stored(row.permissions)
-        .map_err(|unknown| AppError::Internal(unknown.into()))?;
+    let cached = CachedApiKeyAuth::from_row(&row);
+    let ttl = cached.cache_ttl_secs(now_unix);
+    if let Some(cache) = cache
+        && ttl > 0
+    {
+        cache.set_json(&cache_key, &cached, ttl).await;
+    }
 
     touch_api_key_last_used_best_effort(pool, &row.id);
-
-    Ok(Authentication {
-        user: AuthUser {
-            user_id: row.user_id,
-            org_id: Some(row.org_id),
-            // An org-scoped API key never inherits the owning user's global
-            // administrator authority.
-            is_admin: false,
-            via_api_key: true,
-        },
-        credential: CredentialContext::ApiKey {
-            key_id: row.id,
-            key_name: Some(row.name),
-            scopes: row.scopes,
-            permissions,
-        },
-        oauth_bearer_authority: None,
-    })
+    cached.into_authentication()
 }
 
 /// Schedule approximate API-key usage bookkeeping outside authentication.
