@@ -308,6 +308,22 @@ message GetBillingOverviewResponse {
   // Per-organization metered usage discount in basis points (0..=10000;
   // 3000 = 30% off). Zero when no custom discount applies or unmetered.
   int32 usage_discount_bps = 40;
+  // Running sandbox disk usage this month, in GiB-hours (excludes paused/hibernated stretches).
+  double running_disk_gb_hours = 41;
+  // Running sandbox disk cost this month at the organization's effective disk rate, in nano-USD.
+  int64 running_disk_cost_nano_usd = 42;
+  // Stopped/paused/hibernated sandbox disk usage this month, in GiB-hours.
+  double parked_disk_gb_hours = 43;
+  // Stopped/paused/hibernated sandbox disk cost this month, in nano-USD (0 at the free parked rate).
+  int64 parked_disk_cost_nano_usd = 44;
+  // Stored cloud snapshot usage this month across ready snapshots, in GiB-hours.
+  double snapshot_storage_gb_hours = 45;
+  // Concurrent free snapshot storage allowance per organization, in GiB.
+  int64 snapshot_free_tier_gib = 46;
+  // Billable snapshot storage cost this month after the free allowance, in nano-USD.
+  int64 snapshot_storage_cost_nano_usd = 47;
+  // Effective snapshot storage rate above the free allowance, in nano-USD per GiB-hour.
+  int64 snapshot_storage_rate_nano_usd_per_gib_hour = 48;
 }
 
 // What a receipt shows of a card: never its number or fingerprint.

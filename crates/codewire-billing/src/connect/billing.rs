@@ -754,6 +754,15 @@ fn proto_billing_overview(value: BillingOverviewResponse) -> AppResult<GetBillin
         cloud_activation_pending: value.cloud_activation_pending,
         card_added_credit_eligible: value.card_added_credit_eligible,
         usage_discount_bps: value.credit.usage_discount_bps,
+        running_disk_gb_hours: value.running_disk_gb_hours,
+        running_disk_cost_nano_usd: value.running_disk_cost_nano_usd,
+        parked_disk_gb_hours: value.parked_disk_gb_hours,
+        parked_disk_cost_nano_usd: value.parked_disk_cost_nano_usd,
+        snapshot_storage_gb_hours: value.snapshot_storage_gb_hours,
+        snapshot_free_tier_gib: value.snapshot_free_tier_gib,
+        snapshot_storage_cost_nano_usd: value.snapshot_storage_cost_nano_usd,
+        snapshot_storage_rate_nano_usd_per_gib_hour: value
+            .snapshot_storage_rate_nano_usd_per_gib_hour,
         ..Default::default()
     })
 }

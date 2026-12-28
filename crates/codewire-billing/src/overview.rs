@@ -139,6 +139,22 @@ pub struct BillingOverviewResponse {
     /// Whether adding a payment card to this organization is eligible for the
     /// one-time card-added bonus credit.
     pub card_added_credit_eligible: bool,
+    /// Running sandbox disk usage this month, in GiB-hours.
+    pub running_disk_gb_hours: f64,
+    /// Running sandbox disk cost this month, in nano-USD.
+    pub running_disk_cost_nano_usd: i64,
+    /// Stopped/paused/hibernated sandbox disk usage this month, in GiB-hours.
+    pub parked_disk_gb_hours: f64,
+    /// Stopped/paused/hibernated sandbox disk cost this month, in nano-USD (0 when parked storage is free).
+    pub parked_disk_cost_nano_usd: i64,
+    /// Stored cloud snapshot usage this month, in GiB-hours.
+    pub snapshot_storage_gb_hours: f64,
+    /// Concurrent free snapshot storage allowance per organization, in GiB.
+    pub snapshot_free_tier_gib: i64,
+    /// Billable snapshot storage cost this month after the free allowance, in nano-USD.
+    pub snapshot_storage_cost_nano_usd: i64,
+    /// Effective snapshot storage rate above the free allowance, in nano-USD per GiB-hour.
+    pub snapshot_storage_rate_nano_usd_per_gib_hour: i64,
 }
 
 // ── Catalog lookups (DB-backed, see module docs) ───────────────────
@@ -645,7 +661,8 @@ pub async fn billing_overview(
 
     let now = OffsetDateTime::now_utc();
     let month_start = crate::time_util::month_start_utc(now);
-    let usage = usage_sums(pool, org_id, month_start).await?;
+    let usage = usage_sums(pool, org_id, month_start, now).await?;
+    let snapshot_intervals = snapshot_storage_intervals(pool, org_id, month_start, now).await?;
     let awaiting_plan_allowance = matches!(effective.plan.as_str(), "pro" | "max" | "ultra")
         && allowance.granted_nano_usd == 0;
     let settlement_deferred = effective.cloud_activation_pending
@@ -718,6 +735,9 @@ pub async fn billing_overview(
             false
         };
 
+    let storage =
+        compute_storage_breakdown(usage, &snapshot_intervals, credit.rates, credit.unmetered);
+
     Ok(BillingOverviewResponse {
         credit,
         billing_enabled,
@@ -763,7 +783,7 @@ pub async fn billing_overview(
         current_month_usage: UsageSummary {
             cpu_hours: usage.cpu_hours,
             memory_gb_hours: usage.mem_gb_hours,
-            storage_gb_hours: usage.disk_gb_hours,
+            storage_gb_hours: storage.running_disk_gb_hours,
         },
         plan_price_cents: if is_active_plan { plan_price_cents } else { 0 },
         allowance_granted_nano_usd: allowance.granted_nano_usd,
@@ -780,14 +800,94 @@ pub async fn billing_overview(
         pending_plan: effective.pending_plan,
         cloud_activation_pending: effective.cloud_activation_pending,
         card_added_credit_eligible,
+        running_disk_gb_hours: storage.running_disk_gb_hours,
+        running_disk_cost_nano_usd: storage.running_disk_cost_nano_usd,
+        parked_disk_gb_hours: storage.parked_disk_gb_hours,
+        parked_disk_cost_nano_usd: storage.parked_disk_cost_nano_usd,
+        snapshot_storage_gb_hours: storage.snapshot_storage_gb_hours,
+        snapshot_free_tier_gib: storage.snapshot_free_tier_gib,
+        snapshot_storage_cost_nano_usd: storage.snapshot_storage_cost_nano_usd,
+        snapshot_storage_rate_nano_usd_per_gib_hour: storage
+            .snapshot_storage_rate_nano_usd_per_gib_hour,
     })
 }
+
+const HOUR_MICROSECONDS: i128 = 3_600_000_000;
+const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct UsageSums {
     cpu_hours: f64,
     mem_gb_hours: f64,
-    disk_gb_hours: f64,
+    running_disk_gb_hours: f64,
+    running_disk_gib_micros: i128,
+    parked_disk_gb_hours: f64,
+    parked_disk_gib_micros: i128,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct StorageBreakdown {
+    running_disk_gb_hours: f64,
+    running_disk_cost_nano_usd: i64,
+    parked_disk_gb_hours: f64,
+    parked_disk_cost_nano_usd: i64,
+    snapshot_storage_gb_hours: f64,
+    snapshot_free_tier_gib: i64,
+    snapshot_storage_cost_nano_usd: i64,
+    snapshot_storage_rate_nano_usd_per_gib_hour: i64,
+}
+
+fn disk_cost_nano_usd(gib_micros: i128, rate_per_gib_hour: i64) -> i64 {
+    let rate = i128::from(rate_per_gib_hour.max(0));
+    if rate == 0 || gib_micros <= 0 {
+        return 0;
+    }
+    i64::try_from(gib_micros.saturating_mul(rate) / HOUR_MICROSECONDS).unwrap_or(i64::MAX)
+}
+
+fn compute_storage_breakdown(
+    usage: UsageSums,
+    snapshot_intervals: &[crate::credit::SnapshotInterval],
+    rates: CreditRates,
+    unmetered: bool,
+) -> StorageBreakdown {
+    let snapshot_storage_gb_hours: f64 = snapshot_intervals
+        .iter()
+        .filter(|iv| iv.size_bytes > 0 && iv.to_micros > iv.from_micros)
+        .map(|iv| {
+            let gib = iv.size_bytes as f64 / BYTES_PER_GIB;
+            let hours = (iv.to_micros - iv.from_micros) as f64 / (HOUR_MICROSECONDS as f64);
+            gib * hours
+        })
+        .sum();
+    let (running_disk_cost_nano_usd, parked_disk_cost_nano_usd, snapshot_rate, snapshot_cost) =
+        if unmetered {
+            (0, 0, 0, 0)
+        } else {
+            (
+                disk_cost_nano_usd(usage.running_disk_gib_micros, rates.disk_per_gib_hour),
+                disk_cost_nano_usd(
+                    usage.parked_disk_gib_micros,
+                    rates.parked_storage_per_gib_hour,
+                ),
+                rates.snapshot_storage_per_gib_hour,
+                crate::credit::snapshot_storage_usage_with_free_allowance_nano_eur(
+                    rates.snapshot_storage_per_gib_hour,
+                    crate::credit::SNAPSHOT_STORAGE_FREE_BYTES,
+                    snapshot_intervals,
+                ),
+            )
+        };
+    StorageBreakdown {
+        running_disk_gb_hours: usage.running_disk_gb_hours,
+        running_disk_cost_nano_usd,
+        parked_disk_gb_hours: usage.parked_disk_gb_hours,
+        parked_disk_cost_nano_usd,
+        snapshot_storage_gb_hours,
+        snapshot_free_tier_gib: crate::credit::SNAPSHOT_STORAGE_FREE_GIB,
+        snapshot_storage_cost_nano_usd: snapshot_cost,
+        snapshot_storage_rate_nano_usd_per_gib_hour: snapshot_rate,
+    }
 }
 
 fn session_ledger_canonical() -> bool {
@@ -800,9 +900,14 @@ fn session_ledger_canonical() -> bool {
     )
 }
 
-async fn usage_sums(pool: &PgPool, org_id: &str, since: OffsetDateTime) -> AppResult<UsageSums> {
+async fn usage_sums(
+    pool: &PgPool,
+    org_id: &str,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+) -> AppResult<UsageSums> {
     if session_ledger_canonical() {
-        return session_usage_sums(pool, org_id, since).await;
+        return session_usage_sums(pool, org_id, since, now).await;
     }
     legacy_event_usage_sums(pool, org_id, since).await
 }
@@ -826,55 +931,133 @@ async fn legacy_event_usage_sums(
     .bind(org_id)
     .fetch_one(pool)
     .await?;
+    let running_disk_gib_micros = if disk_gb_hours.is_finite() && disk_gb_hours > 0.0 {
+        (disk_gb_hours * (HOUR_MICROSECONDS as f64)).round() as i128
+    } else {
+        0
+    };
     Ok(UsageSums {
         cpu_hours,
         mem_gb_hours,
-        disk_gb_hours,
+        running_disk_gb_hours: disk_gb_hours,
+        running_disk_gib_micros,
+        parked_disk_gb_hours: 0.0,
+        parked_disk_gib_micros: 0,
     })
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SessionUsageSumsRow {
+    cpu_hours: f64,
+    mem_gb_hours: f64,
+    running_disk_gb_hours: f64,
+    running_disk_gib_micros: i64,
+    parked_disk_gb_hours: f64,
+    parked_disk_gib_micros: i64,
 }
 
 async fn session_usage_sums(
     pool: &PgPool,
     org_id: &str,
     month_start: OffsetDateTime,
+    now: OffsetDateTime,
 ) -> AppResult<UsageSums> {
-    let (cpu_hours, mem_gb_hours, disk_gb_hours): (f64, f64, f64) = sqlx::query_as(
+    let row: SessionUsageSumsRow = sqlx::query_as(
         r#"WITH period AS (
                SELECT $1::timestamptz AS start_at,
                       ($1::timestamptz + interval '1 month') AS end_at
            ),
            bounded AS (
-               -- A paused or hibernated stretch keeps its disk and uses no vCPU
-               -- or memory (#5529, #6647).
-               SELECT CASE WHEN s.rate_kind IN ('paused', 'hibernated') THEN 0 ELSE s.cpu_millicores END
+               -- A paused or hibernated stretch keeps its disk (billed at the
+               -- parked storage rate, $0) and uses no vCPU or memory (#5529, #6647).
+               SELECT s.rate_kind IN ('paused', 'hibernated') AS parked,
+                      CASE WHEN s.rate_kind IN ('paused', 'hibernated') THEN 0 ELSE s.cpu_millicores END
                           AS cpu_millicores,
                       CASE WHEN s.rate_kind IN ('paused', 'hibernated') THEN 0 ELSE s.memory_mib END
                           AS memory_mib,
                       s.disk_gib,
                       GREATEST(s.started_at, p.start_at) AS bill_start,
-                      LEAST(COALESCE(s.ended_at, NOW()), p.end_at) AS bill_end
+                      LEAST(COALESCE(s.ended_at, $3), p.end_at) AS bill_end
                FROM sandbox_running_sessions s
                CROSS JOIN period p
                WHERE s.organization_id = $2
                  AND s.started_at < p.end_at
-                 AND COALESCE(s.ended_at, NOW()) > p.start_at
+                 AND COALESCE(s.ended_at, $3) > p.start_at
            )
            SELECT
-              COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * cpu_millicores / 1000.0), 0)::float8,
-              COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * memory_mib / 1024.0), 0)::float8,
-              COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * disk_gib), 0)::float8
+              COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * cpu_millicores / 1000.0), 0)::float8 AS cpu_hours,
+              COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * memory_mib / 1024.0), 0)::float8 AS mem_gb_hours,
+              COALESCE(SUM(CASE WHEN NOT parked THEN EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * disk_gib ELSE 0 END), 0)::float8 AS running_disk_gb_hours,
+              COALESCE(SUM(CASE WHEN NOT parked THEN (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8 * disk_gib ELSE 0 END), 0)::int8 AS running_disk_gib_micros,
+              COALESCE(SUM(CASE WHEN parked THEN EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * disk_gib ELSE 0 END), 0)::float8 AS parked_disk_gb_hours,
+              COALESCE(SUM(CASE WHEN parked THEN (EXTRACT(EPOCH FROM (bill_end - bill_start)) * 1000000)::int8 * disk_gib ELSE 0 END), 0)::int8 AS parked_disk_gib_micros
            FROM bounded
            WHERE bill_end > bill_start"#,
     )
     .bind(month_start)
     .bind(org_id)
+    .bind(now)
     .fetch_one(pool)
     .await?;
     Ok(UsageSums {
-        cpu_hours,
-        mem_gb_hours,
-        disk_gb_hours,
+        cpu_hours: row.cpu_hours,
+        mem_gb_hours: row.mem_gb_hours,
+        running_disk_gb_hours: row.running_disk_gb_hours,
+        running_disk_gib_micros: i128::from(row.running_disk_gib_micros.max(0)),
+        parked_disk_gb_hours: row.parked_disk_gb_hours,
+        parked_disk_gib_micros: i128::from(row.parked_disk_gib_micros.max(0)),
     })
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SnapshotIntervalRow {
+    size_bytes: i64,
+    bill_start: OffsetDateTime,
+    bill_end: OffsetDateTime,
+}
+
+async fn snapshot_storage_intervals(
+    pool: &PgPool,
+    org_id: &str,
+    month_start: OffsetDateTime,
+    now: OffsetDateTime,
+) -> AppResult<Vec<crate::credit::SnapshotInterval>> {
+    let rows: Vec<SnapshotIntervalRow> = sqlx::query_as(
+        r#"WITH period AS (
+               SELECT $1::timestamptz AS start_at,
+                      LEAST($3::timestamptz, $1::timestamptz + interval '1 month') AS end_at
+           ),
+           bounded AS (
+               SELECT s.size_bytes,
+                      GREATEST(s.created_at, p.start_at) AS bill_start,
+                      p.end_at AS bill_end
+               FROM hosted_snapshots s
+               CROSS JOIN period p
+               WHERE s.org_id = $2
+                 AND s.state = 'ready'
+                 AND s.size_bytes > 0
+                 AND s.created_at < p.end_at
+           )
+           SELECT size_bytes, bill_start, bill_end
+           FROM bounded
+           WHERE bill_end > bill_start"#,
+    )
+    .bind(month_start)
+    .bind(org_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| crate::credit::SnapshotInterval {
+            size_bytes: row.size_bytes,
+            from_micros: i64::try_from((row.bill_start - month_start).whole_microseconds())
+                .unwrap_or(0),
+            to_micros: i64::try_from((row.bill_end - month_start).whole_microseconds())
+                .unwrap_or(i64::MAX),
+        })
+        .collect())
 }
 
 // ── Environment usage ───────────────────────────────────────────────
@@ -929,7 +1112,7 @@ pub async fn environment_usage(
 
     let now = OffsetDateTime::now_utc();
     let month_start = crate::time_util::month_start_utc(now);
-    let usage = usage_sums(pool, org_id, month_start).await?;
+    let usage = usage_sums(pool, org_id, month_start, now).await?;
 
     let plan_name = load_effective_org_billing(pool, org_id).await?.plan;
     let (included_cpu, included_mem) =
@@ -978,7 +1161,7 @@ pub async fn environment_usage(
         current_month: EnvironmentUsageMonth {
             cpu_hours: usage.cpu_hours,
             mem_gb_hours: usage.mem_gb_hours,
-            disk_gb_hours: usage.disk_gb_hours,
+            disk_gb_hours: usage.running_disk_gb_hours,
             cost_nano_eur: month_cost,
             included_cpu_hours: included_cpu,
             included_mem_gb_hours: included_mem,
@@ -1067,68 +1250,4 @@ async fn legacy_per_environment_usage(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn display_name_coalesces_like_go() {
-        assert_eq!(
-            coalesce_plan_display_name(&["", "none", "Starter"]),
-            "Starter"
-        );
-        assert_eq!(coalesce_plan_display_name(&["", "none", ""]), "No plan");
-        assert_eq!(
-            coalesce_plan_display_name(&["Custom", "Starter", "x"]),
-            "Custom"
-        );
-    }
-
-    #[test]
-    fn out_of_credit_follows_the_live_balance_not_the_minute_mark() {
-        use codewire_server_core::credit_enforcement::CreditEnforcement::{Off, On};
-        let now = OffsetDateTime::parse(
-            "2026-11-14T20:17:30Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap();
-        let marked = now - Duration::seconds(40);
-        // Credit came back, the mark not yet cleared (Dev, 2026-11-14:
-        // +€2 at 20:17:25, cleared at 20:17:58): not out of credit.
-        assert_eq!(
-            out_of_credit_since(On, false, 2_000_000_000, Some(marked), now),
-            None
-        );
-        // Ran out, the mark not yet set: out of credit from now.
-        assert_eq!(
-            out_of_credit_since(On, false, -1_090_000_000, None, now),
-            Some(now)
-        );
-        assert_eq!(out_of_credit_since(On, false, 0, None, now), Some(now));
-        // Marked: the time it ran out, for "running ones stop at".
-        assert_eq!(
-            out_of_credit_since(On, false, 0, Some(marked), now),
-            Some(marked)
-        );
-        // Never while credit isn't enforced, or on the Unlimited card.
-        assert_eq!(out_of_credit_since(Off, false, -1, Some(marked), now), None);
-        assert_eq!(out_of_credit_since(On, true, -1, Some(marked), now), None);
-    }
-
-    #[test]
-    fn top_up_is_charging_only_until_settlement_marks_the_organization() {
-        use codewire_server_core::credit_enforcement::CreditEnforcement::{Off, On};
-        let marked = Some(OffsetDateTime::now_utc());
-        assert!(top_up_charging(On, false, 0, true, true, None));
-        assert!(top_up_charging(On, false, -1_140_000_000, true, true, None));
-        // A declined charge, or no card, marks it: no longer charging.
-        assert!(!top_up_charging(On, false, -1, true, true, marked));
-        // An organization that never saved a card has nothing to charge, even
-        // before settlement marks it.
-        assert!(!top_up_charging(On, false, 0, true, false, None));
-        // Funded, top-up off, Unlimited, or credit not enforced.
-        assert!(!top_up_charging(On, false, 1, true, true, None));
-        assert!(!top_up_charging(On, false, -1, false, true, None));
-        assert!(!top_up_charging(On, true, -1, true, true, None));
-        assert!(!top_up_charging(Off, false, -1, true, true, None));
-    }
-}
+mod tests;

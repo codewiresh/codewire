@@ -8,6 +8,8 @@ fn test_billing_overview() -> BillingOverview {
             cpu_per_vcpu_hour: 43_800_000,
             memory_per_gib_hour: 14_100_000,
             disk_per_gib_hour: 87_000,
+            parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 109_589,
         },
         auto_top_up_enabled: true,
         auto_top_up_cents: 2000,
@@ -16,6 +18,14 @@ fn test_billing_overview() -> BillingOverview {
             memory_gb_hours: 32.0,
             storage_gb_hours: 90.25,
         },
+        running_disk_gb_hours: 90.25,
+        running_disk_cost_nano_usd: 7_851_750,
+        parked_disk_gb_hours: 240.0,
+        parked_disk_cost_nano_usd: 0,
+        snapshot_storage_gb_hours: 36.0,
+        snapshot_free_tier_gib: 10,
+        snapshot_storage_cost_nano_usd: 1_095_890,
+        snapshot_storage_rate_nano_usd_per_gib_hour: 109_589,
         ..BillingOverview::default()
     }
 }
@@ -100,15 +110,48 @@ fn format_cost_text_shows_credit_rates_and_top_up() {
         concat!(
             "# codewire\n",
             "\n",
-            "  Balance      This month   CPU hrs Mem GB·hrs Storage GB·hrs\n",
-            "  $42.50       $3.10        12.5    32.0       90.2\n",
+            "  Balance      This month   CPU hrs Mem GB·hrs\n",
+            "  $42.50       $3.10        12.5    32.0\n",
             "\n",
-            "  Rates: $0.0438 per vCPU-hour, $0.0141 per GiB-hour of memory, $0.000087 per GiB-hour of disk\n",
+            "  Storage (this month):\n",
+            "    Running disk:           90.2 GB·hrs  ($0.007851)\n",
+            "    Stopped/paused disk:   240.0 GB·hrs  ($0.00 — free)\n",
+            "    Snapshot storage:       36.0 GB·hrs  ($0.001095; first 10 GiB free, $0.000109/GiB-hr)\n",
+            "\n",
+            "  Rates: $0.0438 per vCPU-hour, $0.0141 per GiB-hour of memory, $0.000087 per GiB-hour of disk, $0.000109 per GiB-hour of snapshot storage\n",
             "  Automatic top-up: $20.00\n",
             "\n",
             "# missing (billing unavailable)\n",
             "\n",
         )
+    );
+}
+
+#[test]
+fn cost_json_includes_separate_running_parked_and_snapshot_storage_breakdown() {
+    let reports = vec![OrgCostReport {
+        org: OrgWithRole {
+            id: "org_123".to_string(),
+            slug: "codewire".to_string(),
+            ..OrgWithRole::default()
+        },
+        billing: Some(test_billing_overview()),
+    }];
+
+    let value = serde_json::to_value(reports).unwrap();
+    let billing = &value[0]["billing"];
+
+    assert_eq!(billing["current_month_usage"]["storage_gb_hours"], 90.25);
+    assert_eq!(billing["running_disk_gb_hours"], 90.25);
+    assert_eq!(billing["running_disk_cost_nano_usd"], 7_851_750);
+    assert_eq!(billing["parked_disk_gb_hours"], 240.0);
+    assert_eq!(billing["parked_disk_cost_nano_usd"], 0);
+    assert_eq!(billing["snapshot_storage_gb_hours"], 36.0);
+    assert_eq!(billing["snapshot_free_tier_gib"], 10);
+    assert_eq!(billing["snapshot_storage_cost_nano_usd"], 1_095_890);
+    assert_eq!(
+        billing["snapshot_storage_rate_nano_usd_per_gib_hour"],
+        109_589
     );
 }
 

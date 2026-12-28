@@ -1,7 +1,7 @@
 ---
 title: Usage and costs
 description: Per-second billing for cloud sandboxes, checking balance with cw cost, what happens when credit runs out, and the Billing page.
-updated: 2026-12-27
+updated: 2026-12-28
 weight: 4
 aliases: ["/reference/subscription-plans"]
 ---
@@ -12,6 +12,50 @@ Cloud sandboxes are billed per second while **running** against your organizatio
 cw cost                    # balance, month-to-date usage, and rates
 cw cost --org SLUG         # pick an organization
 cw cost --output json      # machine-readable output
+```
+
+### Example `cw cost --output json` payload
+
+`cw cost --output json` returns an array of organization reports with separate fields for billable running disk, free stopped/paused disk (`$0`), and stored snapshot storage (including the 10 GiB concurrent free tier and hourly rate):
+
+```json
+[
+  {
+    "org": {
+      "id": "org_01example",
+      "name": "Example Org",
+      "slug": "example",
+      "role": "owner"
+    },
+    "billing": {
+      "plan": "payg",
+      "plan_display_name": "Pay as you go",
+      "status": "active",
+      "credit_balance_nano_eur": 42500000000,
+      "month_usage_nano_eur": 3100000000,
+      "current_month_usage": {
+        "cpu_hours": 12.5,
+        "memory_gb_hours": 32.0,
+        "storage_gb_hours": 90.25
+      },
+      "running_disk_gb_hours": 90.25,
+      "running_disk_cost_nano_usd": 7851750,
+      "parked_disk_gb_hours": 240.0,
+      "parked_disk_cost_nano_usd": 0,
+      "snapshot_storage_gb_hours": 36.0,
+      "snapshot_free_tier_gib": 10,
+      "snapshot_storage_cost_nano_usd": 1095890,
+      "snapshot_storage_rate_nano_usd_per_gib_hour": 109589,
+      "rates": {
+        "cpu_per_vcpu_hour": 43800000,
+        "memory_per_gib_hour": 14100000,
+        "disk_per_gib_hour": 87000,
+        "parked_storage_per_gib_hour": 0,
+        "snapshot_storage_per_gib_hour": 109589
+      }
+    }
+  }
+]
 ```
 
 ## How billing works

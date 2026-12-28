@@ -42,6 +42,14 @@ pub struct BillingOverview {
     pub allowance_drawn_nano_usd: i64,
     pub allowance_period_end: Option<String>,
     pub cancel_at_period_end: bool,
+    pub running_disk_gb_hours: f64,
+    pub running_disk_cost_nano_usd: i64,
+    pub parked_disk_gb_hours: f64,
+    pub parked_disk_cost_nano_usd: i64,
+    pub snapshot_storage_gb_hours: f64,
+    pub snapshot_free_tier_gib: i64,
+    pub snapshot_storage_cost_nano_usd: i64,
+    pub snapshot_storage_rate_nano_usd_per_gib_hour: i64,
 }
 
 /// What a running sandbox costs per unit-hour, in nano-euros.
@@ -51,6 +59,8 @@ pub struct CreditRates {
     pub cpu_per_vcpu_hour: i64,
     pub memory_per_gib_hour: i64,
     pub disk_per_gib_hour: i64,
+    pub parked_storage_per_gib_hour: i64,
+    pub snapshot_storage_per_gib_hour: i64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -117,6 +127,13 @@ impl ConsoleClient {
 
 fn legacy_billing_overview(value: rpc::GetBillingOverviewResponse) -> BillingOverview {
     let rates = value.rates.into_option().unwrap_or_default();
+    let snapshot_storage_rate = if value.snapshot_storage_rate_nano_usd_per_gib_hour > 0 {
+        value.snapshot_storage_rate_nano_usd_per_gib_hour
+    } else if value.unmetered {
+        0
+    } else {
+        rates.snapshot_storage_nano_eur_per_gib_hour
+    };
     BillingOverview {
         credit_balance_nano_eur: value.credit_balance_nano_eur,
         month_usage_nano_eur: value.month_usage_nano_eur,
@@ -124,6 +141,8 @@ fn legacy_billing_overview(value: rpc::GetBillingOverviewResponse) -> BillingOve
             cpu_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
             memory_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
+            parked_storage_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
+            snapshot_storage_per_gib_hour: rates.snapshot_storage_nano_eur_per_gib_hour,
         },
         unmetered: value.unmetered,
         auto_top_up_enabled: value.auto_top_up_enabled,
@@ -167,6 +186,14 @@ fn legacy_billing_overview(value: rpc::GetBillingOverviewResponse) -> BillingOve
             .into_option()
             .map(legacy_usage_summary)
             .unwrap_or_default(),
+        running_disk_gb_hours: value.running_disk_gb_hours,
+        running_disk_cost_nano_usd: value.running_disk_cost_nano_usd,
+        parked_disk_gb_hours: value.parked_disk_gb_hours,
+        parked_disk_cost_nano_usd: value.parked_disk_cost_nano_usd,
+        snapshot_storage_gb_hours: value.snapshot_storage_gb_hours,
+        snapshot_free_tier_gib: value.snapshot_free_tier_gib,
+        snapshot_storage_cost_nano_usd: value.snapshot_storage_cost_nano_usd,
+        snapshot_storage_rate_nano_usd_per_gib_hour: snapshot_storage_rate,
     }
 }
 
@@ -229,6 +256,14 @@ mod tests {
                 ..Default::default()
             })
             .into(),
+            running_disk_gb_hours: 90.0,
+            running_disk_cost_nano_usd: 7_830_000,
+            parked_disk_gb_hours: 240.0,
+            parked_disk_cost_nano_usd: 0,
+            snapshot_storage_gb_hours: 36.0,
+            snapshot_free_tier_gib: 10,
+            snapshot_storage_cost_nano_usd: 1_095_890,
+            snapshot_storage_rate_nano_usd_per_gib_hour: 109_589,
             ..Default::default()
         });
 
@@ -237,5 +272,16 @@ mod tests {
         assert_eq!(value["limits"]["team_members"]["max"], 10);
         assert_eq!(value["subscriptions"], serde_json::Value::Null);
         assert_eq!(value["current_month_usage"]["memory_gb_hours"], 32.25);
+        assert_eq!(value["running_disk_gb_hours"], 90.0);
+        assert_eq!(value["running_disk_cost_nano_usd"], 7_830_000);
+        assert_eq!(value["parked_disk_gb_hours"], 240.0);
+        assert_eq!(value["parked_disk_cost_nano_usd"], 0);
+        assert_eq!(value["snapshot_storage_gb_hours"], 36.0);
+        assert_eq!(value["snapshot_free_tier_gib"], 10);
+        assert_eq!(value["snapshot_storage_cost_nano_usd"], 1_095_890);
+        assert_eq!(
+            value["snapshot_storage_rate_nano_usd_per_gib_hour"],
+            109_589
+        );
     }
 }

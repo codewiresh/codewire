@@ -266,28 +266,87 @@ pub(crate) fn format_cost_text(reports: &[OrgCostReport]) -> String {
             ));
         }
         output.push_str(&format!(
-            "  {:<12} {:<12} {:<7} {:<10} {}\n",
-            "Balance", "This month", "CPU hrs", "Mem GB·hrs", "Storage GB·hrs"
+            "  {:<12} {:<12} {:<7} {}\n",
+            "Balance", "This month", "CPU hrs", "Mem GB·hrs"
         ));
         output.push_str(&format!(
-            "  {:<12} {:<12} {:<7.1} {:<10.1} {:.1}\n",
+            "  {:<12} {:<12} {:<7.1} {:.1}\n",
             format_euros(overview.credit_balance_nano_eur),
             format_euros(overview.month_usage_nano_eur),
             overview.current_month_usage.cpu_hours,
             overview.current_month_usage.memory_gb_hours,
-            overview.current_month_usage.storage_gb_hours,
+        ));
+        output.push('\n');
+        let running_disk_gb_hours =
+            if overview.running_disk_gb_hours > 0.0 || overview.parked_disk_gb_hours > 0.0 {
+                overview.running_disk_gb_hours
+            } else {
+                overview.current_month_usage.storage_gb_hours
+            };
+        let snapshot_rate = if overview.snapshot_storage_rate_nano_usd_per_gib_hour > 0 {
+            overview.snapshot_storage_rate_nano_usd_per_gib_hour
+        } else {
+            overview.rates.snapshot_storage_per_gib_hour
+        };
+        let parked_cost_label = if overview.parked_disk_cost_nano_usd == 0 {
+            format!("{} — free", format_euros(0))
+        } else {
+            format_euros(overview.parked_disk_cost_nano_usd)
+        };
+        let snapshot_cost_label = if overview.unmetered {
+            format_euros(0)
+        } else if overview.snapshot_free_tier_gib > 0 && snapshot_rate > 0 {
+            format!(
+                "{}; first {} GiB free, {}/GiB-hr",
+                format_euros(overview.snapshot_storage_cost_nano_usd),
+                overview.snapshot_free_tier_gib,
+                format_euros(snapshot_rate),
+            )
+        } else if overview.snapshot_free_tier_gib > 0 {
+            format!(
+                "{}; first {} GiB free",
+                format_euros(overview.snapshot_storage_cost_nano_usd),
+                overview.snapshot_free_tier_gib,
+            )
+        } else {
+            format_euros(overview.snapshot_storage_cost_nano_usd)
+        };
+        output.push_str("  Storage (this month):\n");
+        output.push_str(&format!(
+            "    {:<20} {:>7.1} GB·hrs  ({})\n",
+            "Running disk:",
+            running_disk_gb_hours,
+            format_euros(overview.running_disk_cost_nano_usd),
+        ));
+        output.push_str(&format!(
+            "    {:<20} {:>7.1} GB·hrs  ({})\n",
+            "Stopped/paused disk:", overview.parked_disk_gb_hours, parked_cost_label,
+        ));
+        output.push_str(&format!(
+            "    {:<20} {:>7.1} GB·hrs  ({})\n",
+            "Snapshot storage:", overview.snapshot_storage_gb_hours, snapshot_cost_label,
         ));
         output.push('\n');
         if overview.unmetered {
             output.push_str("  Not charged for compute.\n\n");
             continue;
         }
-        output.push_str(&format!(
-            "  Rates: {} per vCPU-hour, {} per GiB-hour of memory, {} per GiB-hour of disk\n",
-            format_euros(overview.rates.cpu_per_vcpu_hour),
-            format_euros(overview.rates.memory_per_gib_hour),
-            format_euros(overview.rates.disk_per_gib_hour),
-        ));
+        if snapshot_rate > 0 {
+            output.push_str(&format!(
+                "  Rates: {} per vCPU-hour, {} per GiB-hour of memory, {} per GiB-hour of disk, {} per GiB-hour of snapshot storage\n",
+                format_euros(overview.rates.cpu_per_vcpu_hour),
+                format_euros(overview.rates.memory_per_gib_hour),
+                format_euros(overview.rates.disk_per_gib_hour),
+                format_euros(snapshot_rate),
+            ));
+        } else {
+            output.push_str(&format!(
+                "  Rates: {} per vCPU-hour, {} per GiB-hour of memory, {} per GiB-hour of disk\n",
+                format_euros(overview.rates.cpu_per_vcpu_hour),
+                format_euros(overview.rates.memory_per_gib_hour),
+                format_euros(overview.rates.disk_per_gib_hour),
+            ));
+        }
         output.push_str(&format!(
             "  Automatic top-up: {}\n",
             if overview.auto_top_up_enabled {
