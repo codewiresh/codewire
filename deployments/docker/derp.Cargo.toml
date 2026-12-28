@@ -57,6 +57,7 @@ strip = true
 # image builds; scripts/ci/tests/test-runtime-profile.py keeps the two equal.
 [profile.runtime]
 inherits = "release"
-lto = false
+opt-level = 2
+lto = "off"
 codegen-units = 16
 strip = true

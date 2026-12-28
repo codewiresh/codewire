@@ -363,15 +363,17 @@ strip = true
 
 # The one profile every image builds, for Kind, Dev and Production alike:
 # dashboard, services, mesh, derp, the daemon's static cw and the workspace
-# image's cw. No LTO and parallel codegen, so delivery links fast. It is
-# written out in full and inherits only release defaults, so a change to
-# [profile.ci] or [profile.release] never ships in an image by accident.
-# deployments/docker/derp.Cargo.toml carries the same table, and
-# scripts/ci/tests/test-runtime-profile.py keeps the two equal. The cw CLI
-# release assets keep [profile.release].
+# image's cw. `lto = "off"` (not `false`, which still runs thin-local LTO across
+# codegen units), `opt-level = 2` and parallel codegen keep delivery builds fast
+# without losing production optimization. It is written out in full and inherits
+# only release defaults, so a change to [profile.ci] or [profile.release] never
+# ships in an image by accident. deployments/docker/derp.Cargo.toml carries the
+# same table, and scripts/ci/tests/test-runtime-profile.py keeps the two equal.
+# The cw CLI release assets keep [profile.release].
 [profile.runtime]
 inherits = "release"
-lto = false
+opt-level = 2
+lto = "off"
 codegen-units = 16
 strip = true
 
