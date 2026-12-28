@@ -581,3 +581,62 @@ fn admit_pending_restore_with_state_bytes_returns_verified_length_and_fails_clos
         Err((RestoreKind::Snapshot, FallbackReason::DamagedMemoryFile))
     ));
 }
+
+#[test]
+fn verify_and_clean_skip_vmm_rehash_enforces_mode_len_and_falls_back_without_state_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let state_disk = crate::state::state_disk_path(&engine, POD_VM_ID);
+    fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+    fs::write(&state_disk, b"state-disk").unwrap();
+
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+    let record = write_fake_snapshot(&engine, &settings, 8, &vmm_sha, DIGEST_A);
+    let state_path = vm_checkpoints_dir(&engine)
+        .join(CHECKPOINT_SNAPSHOT)
+        .join("state.json");
+    let expected_state_len = fs::metadata(&state_path).unwrap().len();
+
+    // Valid sealed 0400 checkpoint with matching state_bytes admits cleanly.
+    verify_and_clean_for_direct_keep_with_options(
+        &engine,
+        &record,
+        None,
+        false,
+        Some(expected_state_len),
+    )
+    .expect("valid sealed snapshot must pass verified_state_bytes check");
+
+    // Wrong state_bytes length fails closed.
+    assert_eq!(
+        verify_and_clean_for_direct_keep_with_options(
+            &engine,
+            &record,
+            None,
+            false,
+            Some(expected_state_len + 1),
+        ),
+        Err("vmm_metadata_digest_mismatch")
+    );
+
+    // Non-0400 mode on state.json fails closed.
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        verify_and_clean_for_direct_keep_with_options(
+            &engine,
+            &record,
+            None,
+            false,
+            Some(expected_state_len),
+        ),
+        Err("vmm_metadata_digest_mismatch")
+    );
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // Missing `verified_state_bytes` (`None`) runs full SHA-256 verification and succeeds.
+    verify_and_clean_for_direct_keep_with_options(&engine, &record, None, false, None)
+        .expect("None verified_state_bytes falls back to full SHA-256 verification");
+}

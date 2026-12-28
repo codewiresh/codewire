@@ -304,6 +304,8 @@ pub async fn create_snapshot_core(
     let owned_isolation_tier = env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
         let result: AppResult<SnapshotRow> = async {
+            let t_total = std::time::Instant::now();
+            let t_insert = std::time::Instant::now();
             let row = insert_snapshot(
                 &owned_state.pool,
                 owned_state.credit_enforcement,
@@ -313,12 +315,15 @@ pub async fn create_snapshot_core(
                 &owned_name,
             )
             .await?;
+            let insert_ms = u64::try_from(t_insert.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::Span::current().record("snapshot_id", row.id.as_str());
             // D3A/D3B inline-first local CoW capture on metal-v2; fall back to
             // durable Postgres `orchestration_jobs` (zero Temporal).
             if row.cell_id == owned_state.local_cell_id.as_str()
                 && let Some(wctx) = owned_state.inline_worker.as_deref()
-                && crate::worker::metal_inline_ops::capture_local_snapshot_core(
+            {
+                let t_inline = std::time::Instant::now();
+                let outcome = crate::worker::metal_inline_ops::capture_local_snapshot_core(
                     wctx,
                     &owned_org_id,
                     &owned_runtime_profile,
@@ -326,17 +331,31 @@ pub async fn create_snapshot_core(
                     &row.id,
                     crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
                 )
-                .await
-                    == crate::worker::metal_inline_ops::InlineCaptureOutcome::Completed
-            {
-                return creators_snapshot(
-                    &owned_state.pool,
-                    &owned_user.user_id,
-                    &owned_org_id,
-                    &row.id,
-                )
-                .await
-                .or(Ok(row));
+                .await;
+                let inline_capture_ms =
+                    u64::try_from(t_inline.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if outcome == crate::worker::metal_inline_ops::InlineCaptureOutcome::Completed {
+                    let t_readback = std::time::Instant::now();
+                    let final_row = creators_snapshot(
+                        &owned_state.pool,
+                        &owned_user.user_id,
+                        &owned_org_id,
+                        &row.id,
+                    )
+                    .await
+                    .or(Ok(row));
+                    let readback_ms =
+                        u64::try_from(t_readback.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracing::info!(
+                        environment_id = %owned_environment_id,
+                        insert_ms,
+                        inline_capture_ms,
+                        readback_ms,
+                        total_ms = u64::try_from(t_total.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "create_snapshot_core: inline metal-v2 capture settled"
+                    );
+                    return final_row;
+                }
             }
             // Enqueue durable `orchestration_jobs` capture (single-flight + pg_notify).
             let job_req = crate::worker::jobs::EnqueueJobRequest::new(

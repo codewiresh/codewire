@@ -192,22 +192,55 @@ pub struct SuspendControl {
     vmm_sha256: String,
 }
 
+/// Per-phase timings for [`SuspendControl::freeze_and_pause_timed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FreezePauseTimings {
+    pub guest_freeze_ms: u64,
+    pub vm_pause_ms: u64,
+}
+
+/// Sealed snapshot output and per-phase timings from
+/// [`SuspendControl::capture_snapshot_while_paused_with_timings`].
+#[derive(Debug, Clone)]
+pub struct SnapshotCaptureOutcome {
+    pub restore: RestoreBoot,
+    pub ch_snapshot_ms: u64,
+    pub seal_hash_ms: u64,
+    pub move_ms: u64,
+}
+
 impl SuspendControl {
     /// Freezes the workload through PID 1's checkpoint hook, then pauses
     /// every vCPU. A refused freeze leaves the VM running and thawed; a
     /// failed pause thaws it again.
     pub async fn freeze_and_pause(&self, operation: Uuid) -> Result<(), RunnerError> {
+        self.freeze_and_pause_timed(operation).await.map(|_| ())
+    }
+
+    /// Like [`Self::freeze_and_pause`], returning per-phase `guest_freeze_ms`
+    /// and `vm_pause_ms` timings.
+    pub async fn freeze_and_pause_timed(
+        &self,
+        operation: Uuid,
+    ) -> Result<FreezePauseTimings, RunnerError> {
+        let t_freeze = Instant::now();
         let freeze = self.hook(CheckpointAction::Freeze, operation).await?;
+        let guest_freeze_ms = u64::try_from(t_freeze.elapsed().as_millis()).unwrap_or(u64::MAX);
         if freeze.status != CheckpointStatus::Done {
             return Err(RunnerError::Checkpoint(
                 "the guest could not freeze its workload for a suspend",
             ));
         }
+        let t_pause = Instant::now();
         if let Err(error) = self.api.pause().await {
             let _ = self.hook(CheckpointAction::Thaw, operation).await;
             return Err(error.into());
         }
-        Ok(())
+        let vm_pause_ms = u64::try_from(t_pause.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(FreezePauseTimings {
+            guest_freeze_ms,
+            vm_pause_ms,
+        })
     }
 
     /// Captures a sealed Cloud Hypervisor `vm.snapshot` into
@@ -230,6 +263,20 @@ impl SuspendControl {
         operation: Uuid,
         sync_files: bool,
     ) -> Result<RestoreBoot, RunnerError> {
+        self.capture_snapshot_while_paused_with_timings(operation, sync_files)
+            .await
+            .map(|outcome| outcome.restore)
+    }
+
+    /// Like [`Self::capture_snapshot_while_paused_with_sync`], sealing and
+    /// SHA-256 hashing `config.json` and `state.json` in a single blocking pass
+    /// and returning per-phase timings (`ch_snapshot_ms`, `seal_hash_ms`,
+    /// `move_ms`).
+    pub async fn capture_snapshot_while_paused_with_timings(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> Result<SnapshotCaptureOutcome, RunnerError> {
         let checkpoints = PrivateRoot::open(&self.checkpoints_dir)?;
         for name in checkpoint_tree_names(&checkpoints)? {
             if name == CHECKPOINT_SNAPSHOT || name.starts_with(CHECKPOINT_OUT_PREFIX) {
@@ -246,19 +293,24 @@ impl SuspendControl {
             let _ = remove_checkpoint_tree(&checkpoints, &out_name);
             return Err(error.into());
         }
-        let snapshot_ms = snapshot_started.elapsed().as_millis();
+        let ch_snapshot_ms =
+            u64::try_from(snapshot_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let seal_started = Instant::now();
         let vmm_for_seal = vmm.clone();
         let memory_mib = self.request.memory_mib;
-        // Offload sealing (and multi-GiB `fsync` when `sync_files = true`) to
-        // the blocking pool so it never starves async timeouts or inbound
-        // reject loops.
-        let memory_bytes = match tokio::task::spawn_blocking(move || {
-            super::checkpoint::seal_vmm_files_with_sync(&vmm_for_seal, memory_mib, sync_files)
+        // Offload sealing, SHA-256 hashing of `config.json`/`state.json`, and
+        // optional `fsync` into one blocking pass so it never starves async
+        // tasks or opens/hashes `state.json` twice.
+        let sealed = match tokio::task::spawn_blocking(move || {
+            super::checkpoint::seal_and_digest_vmm_files_with_sync(
+                &vmm_for_seal,
+                memory_mib,
+                sync_files,
+            )
         })
         .await
         {
-            Ok(Ok(bytes)) => bytes,
+            Ok(Ok(sealed)) => sealed,
             Ok(Err(error)) => {
                 // Best effort cleanup of incomplete snapshot staging files.
                 let _ = remove_checkpoint_tree(&checkpoints, &out_name);
@@ -272,13 +324,15 @@ impl SuspendControl {
                 ));
             }
         };
-        let seal_ms = seal_started.elapsed().as_millis();
+        let seal_hash_ms = u64::try_from(seal_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let memory_bytes = sealed.memory_bytes;
         let allocated_bytes = std::fs::metadata(vmm.join("memory-ranges"))
             .map(|meta| meta.blocks().saturating_mul(512))
             .unwrap_or(memory_bytes);
         eprintln!(
-            "standard runtime: captured vm.snapshot in {snapshot_ms} ms (seal {seal_ms} ms, sync {sync_files}, logical {memory_bytes} bytes, allocated {allocated_bytes} bytes)"
+            "standard runtime: captured vm.snapshot in {ch_snapshot_ms} ms (seal_hash {seal_hash_ms} ms, sync {sync_files}, logical {memory_bytes} bytes, allocated {allocated_bytes} bytes)"
         );
+        let move_started = Instant::now();
         if let Err(error) = PrivateRoot::open(&out).and_then(|out_root| {
             out_root.move_private_directory_to(
                 Path::new("vmm"),
@@ -296,23 +350,21 @@ impl SuspendControl {
             let _ = remove_checkpoint_tree(&checkpoints, CHECKPOINT_SNAPSHOT);
             return Err(error.into());
         }
-        let snapshot_dir = checkpoints.path().join(CHECKPOINT_SNAPSHOT);
-        match super::checkpoint::build_hibernate_restore(
-            &snapshot_dir,
+        let move_ms = u64::try_from(move_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let restore = super::checkpoint::build_hibernate_restore_from_sealed(
+            sealed,
             &self.request,
             operation,
-            memory_bytes,
             self.setup_disk_bytes,
             self.docker,
             self.vmm_sha256.clone(),
-        ) {
-            Ok(restore) => Ok(restore),
-            Err(error) => {
-                // Best effort cleanup if building metadata failed.
-                let _ = remove_checkpoint_tree(&checkpoints, CHECKPOINT_SNAPSHOT);
-                Err(error)
-            }
-        }
+        );
+        Ok(SnapshotCaptureOutcome {
+            restore,
+            ch_snapshot_ms,
+            seal_hash_ms,
+            move_ms,
+        })
     }
 
     /// Removes `checkpoints/snapshot` and any staging `checkpoints/out-*`

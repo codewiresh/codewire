@@ -314,3 +314,99 @@ async fn armed_repark_guard_spawns_fallback_plain_suspend_when_dropped_without_d
     assert_eq!(*quiescer.suspend_calls.lock().unwrap(), vec![false]);
     assert_eq!(quiescer.wake_calls.load(Ordering::SeqCst), 0);
 }
+
+struct DirectResumeTestQuiescer {
+    direct_result: Mutex<anyhow::Result<bool>>,
+    direct_calls: AtomicUsize,
+    wake_calls: AtomicUsize,
+    wake_delay: Duration,
+}
+
+#[async_trait]
+impl LiveQuiescer for DirectResumeTestQuiescer {
+    async fn resolve_pod_name(&self, _: &str, _: &str, known: &str) -> anyhow::Result<String> {
+        Ok(known.to_owned())
+    }
+
+    async fn read_runtime_log_records(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<RuntimeLogRecords> {
+        Ok(RuntimeLogRecords::default())
+    }
+
+    async fn ask_suspend(&self, _: &str, _: &str, _: bool) -> anyhow::Result<DaemonSuspend> {
+        Ok(DaemonSuspend::Accepted)
+    }
+
+    async fn wake_vm(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        if !self.wake_delay.is_zero() {
+            tokio::time::sleep(self.wake_delay).await;
+        }
+        self.wake_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn direct_resume_vm(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+        self.direct_calls.fetch_add(1, Ordering::SeqCst);
+        match &*self.direct_result.lock().unwrap() {
+            Ok(applied) => Ok(*applied),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
+    }
+
+    async fn notify_credential_relay(&self, _: &str) {}
+}
+
+#[tokio::test]
+async fn resume_guard_uses_direct_resume_fast_path_with_background_daemon_poke() {
+    let quiescer = Arc::new(DirectResumeTestQuiescer {
+        direct_result: Mutex::new(Ok(true)),
+        direct_calls: AtomicUsize::new(0),
+        wake_calls: AtomicUsize::new(0),
+        wake_delay: Duration::from_millis(60),
+    });
+    let cfg = QuiesceConfig::for_metal_v2();
+    let mut guard =
+        ResumeGuard::disarmed(quiescer.clone(), "snap-fast".into(), "env-fast".into(), cfg);
+    guard.arm("metal-v2".into());
+
+    let started = Instant::now();
+    let used_direct = guard.resume_now_with_mode().await.unwrap();
+    assert!(used_direct);
+    assert_eq!(quiescer.direct_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "direct resume must not block on background daemon GetHealth poke"
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while quiescer.wake_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background daemon GetHealth poke must complete after direct resume");
+}
+
+#[tokio::test]
+async fn resume_guard_falls_back_to_daemon_wake_when_direct_resume_declines_or_errors() {
+    for result in [Ok(false), Err(anyhow::anyhow!("transient direct error"))] {
+        let quiescer = Arc::new(DirectResumeTestQuiescer {
+            direct_result: Mutex::new(result),
+            direct_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            wake_delay: Duration::ZERO,
+        });
+        let cfg = QuiesceConfig::for_metal_v2();
+        let mut guard =
+            ResumeGuard::disarmed(quiescer.clone(), "snap-fb".into(), "env-fb".into(), cfg);
+        guard.arm("metal-v2".into());
+
+        let used_direct = guard.resume_now_with_mode().await.unwrap();
+        assert!(!used_direct);
+        assert_eq!(quiescer.direct_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(quiescer.wake_calls.load(Ordering::SeqCst), 1);
+    }
+}

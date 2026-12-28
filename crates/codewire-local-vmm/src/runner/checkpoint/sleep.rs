@@ -191,6 +191,39 @@ impl CloudHypervisorRunner {
     }
 }
 
+pub(in crate::runner) fn build_hibernate_restore_from_sealed(
+    sealed: SealedVmmFiles,
+    request: &CreateVmRequest,
+    operation_id: Uuid,
+    setup_disk_bytes: Option<u64>,
+    docker: bool,
+    vmm_sha256: String,
+) -> RestoreBoot {
+    RestoreBoot {
+        checkpoint_id: operation_id,
+        source_environment_id: request.vm_id,
+        config_sha256: sealed.config_sha256,
+        state_sha256: sealed.state_sha256,
+        memory_bytes: sealed.memory_bytes,
+        setup_disk_bytes,
+        vmm_sha256,
+        source_generation: request.generation,
+        skill_snapshot_sha256: request.skill_snapshot_sha256,
+        environment_projection_sha256: request.environment_projection_sha256,
+        managed_credential_clients: request.managed_credential_clients,
+        docker,
+        unified_disk: request.unified_disk,
+        cw_runtime_catalog_generation: request.cw_runtime_catalog_generation.clone(),
+        daemon_vsock_port: request.daemon_vsock_port,
+        intercept: !request.intercepts.is_empty(),
+        image_disk: request.image_disk.as_ref().map(CheckpointImageDisk::from),
+        bound_secrets: request.bound_secrets.clone(),
+        state_identity: None,
+        state_bytes: Some(sealed.state_bytes),
+        sealed_verified: true,
+    }
+}
+
 pub(in crate::runner) fn build_hibernate_restore(
     input: &Path,
     request: &CreateVmRequest,
@@ -359,5 +392,40 @@ mod tests {
             })
         );
         assert!(restore.state_identity.is_none());
+    }
+
+    #[test]
+    fn seal_and_digest_vmm_files_seals_readonly_and_hashes_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let vmm = dir.path().join("vmm");
+        std::fs::create_dir(&vmm).unwrap();
+        std::fs::write(vmm.join("config.json"), b"{\"vcpus\":2}").unwrap();
+        std::fs::write(vmm.join("state.json"), b"{\"devices\":[1,2,3]}").unwrap();
+        std::fs::write(vmm.join("memory-ranges"), vec![0x42_u8; 8192]).unwrap();
+
+        let sealed = seal_and_digest_vmm_files_with_sync(&vmm, 512, false).unwrap();
+        assert_eq!(sealed.memory_bytes, 8192);
+        assert_eq!(sealed.state_bytes, b"{\"devices\":[1,2,3]}".len() as u64);
+        assert_eq!(
+            sealed.config_sha256,
+            format!("{:x}", Sha256::digest(b"{\"vcpus\":2}"))
+        );
+        assert_eq!(
+            sealed.state_sha256,
+            format!("{:x}", Sha256::digest(b"{\"devices\":[1,2,3]}"))
+        );
+        for name in CHECKPOINT_VMM_FILES {
+            let mode = std::fs::metadata(vmm.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o400, "{name} mode was {mode:o}");
+        }
+
+        let missing = dir.path().join("missing");
+        std::fs::create_dir(&missing).unwrap();
+        std::fs::write(missing.join("config.json"), b"{}").unwrap();
+        assert!(seal_and_digest_vmm_files_with_sync(&missing, 512, false).is_err());
     }
 }

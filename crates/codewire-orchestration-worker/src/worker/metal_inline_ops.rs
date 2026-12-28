@@ -438,8 +438,10 @@ pub async fn capture_local_snapshot_core(
     let started = Instant::now();
     let deadline = started + timeout;
 
+    let t_raw = Instant::now();
     let raw_outcome =
         tokio::time::timeout_at(deadline, snapshots::capture_raw(wctx, snapshot_id)).await;
+    let capture_raw_ms = u64::try_from(t_raw.elapsed().as_millis()).unwrap_or(u64::MAX);
     match raw_outcome {
         Ok(Ok(Some(failure_code))) => {
             if snapshots::abandon_capture(wctx, snapshot_id, &failure_code)
@@ -454,6 +456,7 @@ pub async fn capture_local_snapshot_core(
         Ok(Err(err)) => {
             tracing::warn!(
                 snapshot_id,
+                capture_raw_ms,
                 error = %format!("{err:#}"),
                 "inline metal-v2 snapshot capture_raw failed; falling back to Temporal"
             );
@@ -462,6 +465,7 @@ pub async fn capture_local_snapshot_core(
         Err(_) => {
             tracing::warn!(
                 snapshot_id,
+                capture_raw_ms,
                 "inline metal-v2 snapshot capture_raw timed out; falling back to Temporal"
             );
             return InlineCaptureOutcome::FallbackToTemporal;
@@ -469,12 +473,14 @@ pub async fn capture_local_snapshot_core(
     }
 
     // Fast path: direct-kept host-verified live CoW snapshot already committed `state = 'ready'`.
-    if matches!(
-        snapshot_state(&wctx.pool, snapshot_id).await.as_deref(),
-        Some("ready" | "failed")
-    ) {
+    let t_state = Instant::now();
+    let settled_state = snapshot_state(&wctx.pool, snapshot_id).await;
+    let state_check_ms = u64::try_from(t_state.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if matches!(settled_state.as_deref(), Some("ready" | "failed")) {
         tracing::info!(
             snapshot_id,
+            capture_raw_ms,
+            state_check_ms,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "inline metal-v2 local CoW snapshot completed without Temporal"
         );
@@ -483,6 +489,7 @@ pub async fn capture_local_snapshot_core(
 
     // Non-direct-kept path (e.g. stopped VM): finish clearing + keep inline
     // within the remaining budget so callers never pay Temporal scheduling lag.
+    let t_clearing = Instant::now();
     match tokio::time::timeout_at(deadline, snapshots::run_clearing(wctx, snapshot_id)).await {
         Ok(Ok(Some(failure_code))) => {
             if snapshots::abandon_capture(wctx, snapshot_id, &failure_code)
@@ -504,11 +511,18 @@ pub async fn capture_local_snapshot_core(
         }
         Err(_) => return InlineCaptureOutcome::FallbackToTemporal,
     }
+    let clearing_ms = u64::try_from(t_clearing.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let t_keep = Instant::now();
     match tokio::time::timeout_at(deadline, snapshots::keep_and_finish(wctx, snapshot_id)).await {
         Ok(Ok(())) => {
+            let keep_ms = u64::try_from(t_keep.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::info!(
                 snapshot_id,
+                capture_raw_ms,
+                state_check_ms,
+                clearing_ms,
+                keep_ms,
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "inline metal-v2 cleared snapshot completed without Temporal"
             );

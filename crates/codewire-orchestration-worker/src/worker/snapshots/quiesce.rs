@@ -24,7 +24,7 @@ use crate::daemon_rpc::{
     environment_daemon_wake_for_worker,
 };
 use crate::pause_records::{self, PauseEvent, Record, VmState};
-use crate::runtime::{Placement, RuntimeDriver};
+use crate::runtime::{DirectVmSleepOutcome, Placement, RuntimeDriver};
 use crate::sandbox::template::{RUNTIME_PROFILE_METAL_V2, RUNTIME_PROFILE_STANDARD};
 use crate::snapshot_records::{self, CapturedRecord, SnapshotRecord};
 use crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL;
@@ -105,14 +105,28 @@ pub(in crate::worker) struct QuiesceConfig {
 }
 
 impl QuiesceConfig {
-    /// Tighter pause-log poll interval for Metal V2 workers whose runtime log
-    /// is served from an in-memory ring buffer rather than K8s Pod logs.
+    /// Tighter pause-log poll interval and busy-retry cadence for Metal V2
+    /// workers whose runtime log is served from an in-memory ring buffer rather
+    /// than K8s Pod logs.
     pub(in crate::worker) fn for_metal_v2() -> Self {
         Self {
+            suspend_busy_retry_interval: Duration::from_millis(15),
             pause_poll_interval: Duration::from_millis(5),
             ..Self::default()
         }
     }
+}
+
+/// Per-phase timings recorded while quiescing a live running source VM for
+/// snapshot/checkpoint/fork capture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct QuiescePhaseTimings {
+    pub(super) relay_notify_ms: u64,
+    pub(super) resolve_pod_ms: u64,
+    pub(super) baseline_log_ms: u64,
+    pub(super) ask_suspend_ms: u64,
+    pub(super) wait_pause_ms: u64,
+    pub(super) pause_polls: u32,
 }
 
 impl Default for QuiesceConfig {
@@ -280,6 +294,18 @@ pub(in crate::worker) trait LiveQuiescer: Send + Sync {
 
     async fn wake_vm(&self, namespace: &str, environment_id: &str) -> anyhow::Result<()>;
 
+    /// Fast host-side resume for Metal V2 VMs (`POST /v1/vms/{vm_id}/resume`),
+    /// which wakes the paused VMM and thaws `/workload` synchronously without
+    /// opening a fresh daemon tunnel + gRPC `GetHealth` round-trip. Returns
+    /// `Ok(true)` when applied, or `Ok(false)` to fall back to [`Self::wake_vm`].
+    async fn direct_resume_vm(
+        &self,
+        _namespace: &str,
+        _environment_id: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn notify_credential_relay(&self, environment_id: &str);
 }
 
@@ -388,6 +414,27 @@ impl LiveQuiescer for RuntimeLiveQuiescer {
         .map_err(|error| anyhow::anyhow!("daemon wake after live snapshot: {error}"))
     }
 
+    async fn direct_resume_vm(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+    ) -> anyhow::Result<bool> {
+        if namespace != RUNTIME_PROFILE_METAL_V2 {
+            return Ok(false);
+        }
+        match self
+            .runtime
+            .direct_resume_vm(&Placement::new(namespace), environment_id)
+            .await?
+        {
+            DirectVmSleepOutcome::Applied => Ok(true),
+            DirectVmSleepOutcome::Unsupported
+            | DirectVmSleepOutcome::Forbidden { .. }
+            | DirectVmSleepOutcome::Conflict { .. }
+            | DirectVmSleepOutcome::NotFound => Ok(false),
+        }
+    }
+
     async fn notify_credential_relay(&self, environment_id: &str) {
         if let Err(error) = sqlx::query("SELECT pg_notify($1, $2)")
             .bind(CREDENTIAL_RELAY_BINDINGS_CHANNEL)
@@ -446,13 +493,37 @@ pub(super) async fn wait_for_fresh_pause(
     capture_memory: bool,
     cfg: QuiesceConfig,
 ) -> anyhow::Result<Option<CapturedRecord>> {
+    wait_for_fresh_pause_counted(
+        quiescer,
+        namespace,
+        pod_name,
+        baseline,
+        snapshot_baseline,
+        capture_memory,
+        cfg,
+    )
+    .await
+    .map(|(captured, _)| captured)
+}
+
+pub(super) async fn wait_for_fresh_pause_counted(
+    quiescer: &dyn LiveQuiescer,
+    namespace: &str,
+    pod_name: &str,
+    baseline: Option<ObservedPauseState>,
+    snapshot_baseline: Option<&SnapshotLogBaseline>,
+    capture_memory: bool,
+    cfg: QuiesceConfig,
+) -> anyhow::Result<(Option<CapturedRecord>, u32)> {
     let wait_budget = if capture_memory {
         cfg.snapshot_pause_wait_timeout
     } else {
         cfg.pause_wait_timeout
     };
     let deadline = Instant::now() + wait_budget;
+    let mut polls = 0u32;
     loop {
+        polls = polls.saturating_add(1);
         if let Ok(logs) = quiescer.read_runtime_log_records(namespace, pod_name).await
             && observed_fresh_pause(&logs.pause, baseline)
         {
@@ -468,7 +539,7 @@ pub(super) async fn wait_for_fresh_pause(
                 }
                 _ => None,
             };
-            return Ok(captured);
+            return Ok((captured, polls));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -641,15 +712,83 @@ impl ResumeGuard {
     /// Disarms the drop fallback and runs the armed recovery action inline
     /// (waking an active VM or re-parking a woken suspended VM).
     pub(in crate::worker) async fn resume_now(&mut self) -> anyhow::Result<()> {
+        self.resume_now_with_mode().await.map(|_| ())
+    }
+
+    /// Like [`Self::resume_now`], returning `true` when the fast host-side
+    /// Metal V2 direct resume path succeeded (with a background daemon
+    /// `GetHealth` poke spawned to release `wait_for_wake`).
+    pub(in crate::worker) async fn resume_now_with_mode(&mut self) -> anyhow::Result<bool> {
         match std::mem::replace(&mut self.action, GuardAction::Disarmed) {
-            GuardAction::Disarmed => Ok(()),
+            GuardAction::Disarmed => Ok(false),
             GuardAction::Resume(namespace) => {
+                match tokio::time::timeout(
+                    self.cfg.wake_attempt_timeout,
+                    self.quiescer
+                        .direct_resume_vm(&namespace, &self.environment_id),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => {
+                        // The VM is already resumed and thawed on the host; poke
+                        // the daemon off-path so `wait_for_wake` releases
+                        // `PlatformQuiet` and `CredentialBridge` promptly.
+                        let quiescer = Arc::clone(&self.quiescer);
+                        let env_id = self.environment_id.clone();
+                        let snap_id = self.snapshot_id.clone();
+                        let poke_timeout = self.cfg.wake_attempt_timeout;
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                poke_timeout,
+                                quiescer.wake_vm(&namespace, &env_id),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    tracing::debug!(
+                                        snapshot_id = %snap_id,
+                                        environment_id = %env_id,
+                                        error = %err,
+                                        "hosted snapshot: post-direct-resume daemon poke failed"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        snapshot_id = %snap_id,
+                                        environment_id = %env_id,
+                                        "hosted snapshot: post-direct-resume daemon poke timed out"
+                                    );
+                                }
+                            }
+                        });
+                        return Ok(true);
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            snapshot_id = %self.snapshot_id,
+                            environment_id = %self.environment_id,
+                            error = %err,
+                            "hosted snapshot: direct host resume failed; falling back to daemon wake"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            snapshot_id = %self.snapshot_id,
+                            environment_id = %self.environment_id,
+                            "hosted snapshot: direct host resume timed out; falling back to daemon wake"
+                        );
+                    }
+                }
                 resume_with_retries(&*self.quiescer, &namespace, &self.environment_id, self.cfg)
-                    .await
+                    .await?;
+                Ok(false)
             }
             GuardAction::Repark(namespace) => {
                 repark_with_retries(&*self.quiescer, &namespace, &self.environment_id, self.cfg)
-                    .await
+                    .await?;
+                Ok(false)
             }
         }
     }

@@ -26,10 +26,10 @@ impl MetalDriver {
         environment_id: &str,
         action: &str,
     ) -> anyhow::Result<DirectVmSleepOutcome> {
-        let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let Some((idx, record)) = self.find_vm(&vm_id).await? else {
+        let Some((idx, record)) = self.resolve_vm_for_env(environment_id).await else {
             return Ok(DirectVmSleepOutcome::NotFound);
         };
+        let vm_id = record.vm_id;
         // Defense-in-depth fail-closed rejection for confidential SEV-SNP VMs
         // before even dispatching `/suspend` or `/resume` to `cw-metal-worker`.
         if record.confidential {
@@ -184,13 +184,46 @@ impl MetalDriver {
         since: Duration,
         limit_bytes: i64,
     ) -> anyhow::Result<Vec<u8>> {
+        let since_secs = since.as_secs().max(1);
+        let limit = usize::try_from(limit_bytes.max(0)).unwrap_or(8 * 1024 * 1024);
+
+        // Fast path: hit the cached worker endpoint directly so 5ms snapshot
+        // pause-log polling does not pay an extra `GET /v1/vms/{vm_id}` round-
+        // trip on every single poll. Fall back to `find_vm` on cache miss, 404,
+        // or transport error.
+        let cached_idx = match self.endpoint_for_vm(vm_id) {
+            Some(idx) => Some(idx),
+            None => self.lookup_cached_endpoint_for_vm(vm_id).await,
+        };
+        if let Some(idx) = cached_idx
+            && let Some(ep) = self.config.endpoints.get(idx)
+        {
+            let url = format!(
+                "{}/v1/vms/{vm_id}/runtime-logs?since_secs={since_secs}&limit_bytes={limit}",
+                ep.base_url.trim_end_matches('/')
+            );
+            if let Ok(resp) = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.config.auth_token)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    let bytes = resp.bytes().await.with_context(|| format!("read {url}"))?;
+                    return Ok(bytes.to_vec());
+                }
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    self.route_cache.invalidate_vm(vm_id);
+                }
+            }
+        }
+
         let (idx, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
         let ep = &self.config.endpoints[idx];
-        let since_secs = since.as_secs().max(1);
-        let limit = usize::try_from(limit_bytes.max(0)).unwrap_or(8 * 1024 * 1024);
         let url = format!(
             "{}/v1/vms/{vm_id}/runtime-logs?since_secs={since_secs}&limit_bytes={limit}",
             ep.base_url.trim_end_matches('/')
@@ -773,6 +806,120 @@ mod tests {
         ));
         // Fail-closed at MetalDriver before even posting to /suspend or /resume.
         assert_eq!(*post_hits.lock().unwrap(), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_log_since_http_uses_cached_endpoint_without_redundant_find_vm() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let get_vm_hits = Arc::new(Mutex::new(0usize));
+        let get_log_hits = Arc::new(Mutex::new(0usize));
+        let vm_hits_h = Arc::clone(&get_vm_hits);
+        let log_hits_h = Arc::clone(&get_log_hits);
+
+        let vm_record = VmRecord {
+            vm_id: "sandbox-env-log-fast".into(),
+            environment_id: "env-log-fast".into(),
+            organization_id: "org-metal".into(),
+            claim_uid: "claim-log-fast".into(),
+            incarnation_uid: None,
+            operation_generation: 1,
+            node_name: "metal-log-node".into(),
+            phase: codewire_metal_worker::types::VmPhase::Running,
+            resources: codewire_metal_worker::types::VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            burst_vcpus: None,
+            uid: 200_001,
+            gid: 200_001,
+            cgroup_path: "/sys/fs/cgroup/sandbox-env-log-fast".into(),
+            netns_name: "ns-log-fast".into(),
+            guest_ip: "10.99.0.3".into(),
+            virtual_ip: std::net::Ipv4Addr::new(10, 99, 0, 3),
+            worker_ip: None,
+            tenant_vni: 100,
+            migration_epoch: 1,
+            daemon_addr: "10.99.0.3:7777".into(),
+            ssh_addr: "10.99.0.3:2222".into(),
+            shared_memory_disabled: true,
+            pagemap_verified: true,
+            image_digest: None,
+            image_ref: None,
+            created_at: time::OffsetDateTime::now_utc(),
+            stopped_at: None,
+            inline_bound: false,
+            inline_interception: None,
+            host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: true,
+            restore_generation: None,
+            confidential: false,
+            nested_kvm: false,
+            desired_resources: None,
+        };
+        let app = Router::new()
+            .route(
+                "/v1/vms/{vm_id}",
+                get(move || {
+                    *vm_hits_h.lock().unwrap() += 1;
+                    let rec = vm_record.clone();
+                    async move { Json(rec) }
+                }),
+            )
+            .route(
+                "/v1/vms/{vm_id}/runtime-logs",
+                get(move || {
+                    *log_hits_h.lock().unwrap() += 1;
+                    async move { "2026-12-28T00:00:00Z standard runtime: vm-pause-record {\"event\":\"paused\",\"generation\":1,\"sequence\":1,\"at_unix_ms\":1}\n" }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let driver = MetalDriver::new(super::super::MetalDriverConfig {
+            endpoints: vec![super::super::MetalWorkerEndpoint {
+                node_name: "metal-log-node".into(),
+                base_url: format!("http://{addr}"),
+            }],
+            auth_token: "test-token".into(),
+            org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
+            default_golden_snapshot_id: None,
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        })
+        .unwrap();
+
+        // First call populates endpoint cache via `find_vm` (1 GET /v1/vms/{vm_id}).
+        let first = driver
+            .runtime_log_since_http("sandbox-env-log-fast", Duration::from_secs(60), 8192)
+            .await
+            .unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(*get_vm_hits.lock().unwrap(), 1);
+        assert_eq!(*get_log_hits.lock().unwrap(), 1);
+
+        // Subsequent polls hit `/runtime-logs` directly with ZERO extra `GET /v1/vms/{vm_id}`.
+        for _ in 0..5 {
+            let bytes = driver
+                .runtime_log_since_http("sandbox-env-log-fast", Duration::from_secs(60), 8192)
+                .await
+                .unwrap();
+            assert!(!bytes.is_empty());
+        }
+        assert_eq!(*get_vm_hits.lock().unwrap(), 1);
+        assert_eq!(*get_log_hits.lock().unwrap(), 6);
 
         server.abort();
     }

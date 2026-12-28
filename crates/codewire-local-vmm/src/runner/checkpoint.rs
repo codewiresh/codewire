@@ -14,7 +14,7 @@ mod sleep;
 #[cfg(target_os = "linux")]
 pub use sleep::Hibernation;
 #[cfg(target_os = "linux")]
-pub(super) use sleep::build_hibernate_restore;
+pub(super) use sleep::build_hibernate_restore_from_sealed;
 #[cfg(target_os = "macos")]
 mod vz;
 #[cfg(target_os = "macos")]
@@ -418,6 +418,137 @@ pub(super) fn vmm_exit_wait(discard_guest_state: bool) -> Duration {
     } else {
         GRACEFUL_STOP_TIMEOUT
     }
+}
+
+/// Sealed VMM checkpoint file metadata computed in a single pass over
+/// `config.json`, `state.json`, and `memory-ranges`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SealedVmmFiles {
+    pub memory_bytes: u64,
+    pub config_sha256: String,
+    pub state_sha256: String,
+    pub state_bytes: u64,
+}
+
+fn sha256_open_file(file: &mut File, path: &Path) -> Result<(String, u64), RunnerError> {
+    use std::io::Read as _;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|source| PathError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
+/// Seal the VMM's checkpoint files (`0400`) and compute `config.json` and
+/// `state.json` SHA-256 digests in the same open/read pass so callers avoid
+/// opening and hashing multi-megabyte `state.json` twice on the freeze path.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn seal_and_digest_vmm_files_with_sync(
+    vmm: &Path,
+    memory_mib: u32,
+    sync: bool,
+) -> Result<SealedVmmFiles, RunnerError> {
+    #[cfg(target_os = "linux")]
+    let _ = memory_mib;
+    let mut config_sha256: Option<String> = None;
+    let mut state_sha256: Option<String> = None;
+    let mut state_bytes: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut memory_bytes: Option<u64> = None;
+
+    for name in CHECKPOINT_VMM_FILES {
+        let path = vmm.join(name);
+        let io_error = |source| PathError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut file = File::open(&path).map_err(io_error)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
+            .map_err(io_error)?;
+        match name {
+            "config.json" => {
+                let (digest, _) = sha256_open_file(&mut file, &path)?;
+                config_sha256 = Some(digest);
+            }
+            "state.json" => {
+                let (digest, len) = sha256_open_file(&mut file, &path)?;
+                state_sha256 = Some(digest);
+                state_bytes = Some(len);
+            }
+            #[cfg(target_os = "linux")]
+            "memory-ranges" => {
+                memory_bytes = Some(file.metadata().map_err(io_error)?.len());
+            }
+            _ => {}
+        }
+        if sync {
+            file.sync_all().map_err(io_error)?;
+        }
+    }
+    for name in CHECKPOINT_VMM_OPTIONAL_FILES {
+        let path = vmm.join(name);
+        match File::open(&path) {
+            Ok(file) => {
+                let io_error = |source| PathError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                file.set_permissions(std::fs::Permissions::from_mode(0o400))
+                    .map_err(io_error)?;
+                if sync {
+                    file.sync_all().map_err(io_error)?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(PathError::Io { path, source }.into());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let memory_bytes = match memory_bytes {
+        Some(bytes) => bytes,
+        None => std::fs::metadata(vmm.join("memory-ranges"))
+            .map_err(|source| PathError::Io {
+                path: vmm.join("memory-ranges"),
+                source,
+            })?
+            .len(),
+    };
+    #[cfg(target_os = "macos")]
+    let memory_bytes = u64::from(memory_mib) << 20;
+    if sync {
+        File::open(vmm)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| PathError::Io {
+                path: vmm.to_owned(),
+                source,
+            })?;
+    }
+    Ok(SealedVmmFiles {
+        memory_bytes,
+        config_sha256: config_sha256.ok_or(RunnerError::Checkpoint(
+            "checkpoint missing config.json after sealing",
+        ))?,
+        state_sha256: state_sha256.ok_or(RunnerError::Checkpoint(
+            "checkpoint missing state.json after sealing",
+        ))?,
+        state_bytes: state_bytes.ok_or(RunnerError::Checkpoint(
+            "checkpoint missing state.json length after sealing",
+        ))?,
+    })
 }
 
 /// Sync the VMM's checkpoint files and their directory, make the files

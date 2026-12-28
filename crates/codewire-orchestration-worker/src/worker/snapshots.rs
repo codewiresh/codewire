@@ -37,8 +37,8 @@ pub(super) use quiesce::{
     classify_capture_source,
 };
 use quiesce::{
-    SnapshotLogBaseline, ask_suspend_with_retry, latest_pause_state, wait_for_existing_pause,
-    wait_for_fresh_pause,
+    QuiescePhaseTimings, SnapshotLogBaseline, ask_suspend_with_retry, latest_pause_state,
+    wait_for_existing_pause, wait_for_fresh_pause, wait_for_fresh_pause_counted,
 };
 
 use super::WorkerContext;
@@ -544,9 +544,31 @@ pub(super) async fn quiesce_source(
     resume_guard: &mut ResumeGuard,
     relay_notified: &mut bool,
 ) -> anyhow::Result<QuiesceOutcome> {
+    quiesce_source_timed(
+        quiescer,
+        mode,
+        target,
+        quiesce_cfg,
+        resume_guard,
+        relay_notified,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+async fn quiesce_source_timed(
+    quiescer: &dyn LiveQuiescer,
+    mode: CaptureMode,
+    target: QuiesceTarget<'_>,
+    quiesce_cfg: QuiesceConfig,
+    resume_guard: &mut ResumeGuard,
+    relay_notified: &mut bool,
+) -> anyhow::Result<(QuiesceOutcome, QuiescePhaseTimings)> {
+    let mut timings = QuiescePhaseTimings::default();
     match mode {
-        CaptureMode::Stopped => Ok(QuiesceOutcome::Proceed { captured: None }),
+        CaptureMode::Stopped => Ok((QuiesceOutcome::Proceed { captured: None }, timings)),
         CaptureMode::RunningAlreadyPaused { suspended_at } => {
+            let t_resolve = tokio::time::Instant::now();
             let pod_name = quiescer
                 .resolve_pod_name(
                     target.namespace,
@@ -554,6 +576,8 @@ pub(super) async fn quiesce_source(
                     target.known_pod_name,
                 )
                 .await?;
+            timings.resolve_pod_ms = t_resolve.elapsed().as_millis() as u64;
+            let t_wait = tokio::time::Instant::now();
             wait_for_existing_pause(
                 quiescer,
                 target.namespace,
@@ -562,10 +586,11 @@ pub(super) async fn quiesce_source(
                 quiesce_cfg,
             )
             .await?;
+            timings.wait_pause_ms = t_wait.elapsed().as_millis() as u64;
             if !target.source_interception {
-                return Ok(QuiesceOutcome::Proceed { captured: None });
+                return Ok((QuiesceOutcome::Proceed { captured: None }, timings));
             }
-            quiesce_suspended_for_live_checkpoint(
+            let outcome = quiesce_suspended_for_live_checkpoint(
                 quiescer,
                 target,
                 &pod_name,
@@ -573,15 +598,19 @@ pub(super) async fn quiesce_source(
                 resume_guard,
                 relay_notified,
             )
-            .await
+            .await?;
+            Ok((outcome, timings))
         }
         CaptureMode::RunningActive => {
             // Notify credential_relay immediately so it observes the held
             // sleep/quiesce lock and does not dial port 7777 during capture.
+            let t_relay = tokio::time::Instant::now();
             quiescer
                 .notify_credential_relay(target.environment_id)
                 .await;
+            timings.relay_notify_ms = t_relay.elapsed().as_millis() as u64;
             *relay_notified = true;
+            let t_resolve = tokio::time::Instant::now();
             let pod_name = quiescer
                 .resolve_pod_name(
                     target.namespace,
@@ -589,6 +618,8 @@ pub(super) async fn quiesce_source(
                     target.known_pod_name,
                 )
                 .await?;
+            timings.resolve_pod_ms = t_resolve.elapsed().as_millis() as u64;
+            let t_baseline = tokio::time::Instant::now();
             let (baseline, snapshot_baseline) = match quiescer
                 .read_runtime_log_records(target.namespace, &pod_name)
                 .await
@@ -607,7 +638,9 @@ pub(super) async fn quiesce_source(
                     (None, None)
                 }
             };
+            timings.baseline_log_ms = t_baseline.elapsed().as_millis() as u64;
             let capture_memory = target.source_interception && snapshot_baseline.is_some();
+            let t_suspend = tokio::time::Instant::now();
             match ask_suspend_with_retry(
                 quiescer,
                 target.namespace,
@@ -624,8 +657,9 @@ pub(super) async fn quiesce_source(
                     resume_guard.arm(target.namespace.to_owned());
                 }
                 DaemonSuspend::CantSuspend => {
-                    return Ok(QuiesceOutcome::TerminalFailure(
-                        FAILURE_NOT_STOPPED.to_owned(),
+                    return Ok((
+                        QuiesceOutcome::TerminalFailure(FAILURE_NOT_STOPPED.to_owned()),
+                        timings,
                     ));
                 }
                 DaemonSuspend::NotAccepted => {
@@ -634,7 +668,9 @@ pub(super) async fn quiesce_source(
                     );
                 }
             }
-            let captured = wait_for_fresh_pause(
+            timings.ask_suspend_ms = t_suspend.elapsed().as_millis() as u64;
+            let t_wait = tokio::time::Instant::now();
+            let (captured, pause_polls) = wait_for_fresh_pause_counted(
                 quiescer,
                 target.namespace,
                 &pod_name,
@@ -644,13 +680,15 @@ pub(super) async fn quiesce_source(
                 quiesce_cfg,
             )
             .await?;
+            timings.wait_pause_ms = t_wait.elapsed().as_millis() as u64;
+            timings.pause_polls = pause_polls;
             if capture_memory && captured.is_none() {
                 tracing::info!(
                     environment_id = target.environment_id,
                     "hosted snapshot: live standard VM paused without host-verified vm-snapshot-record captured; falling back to offline --standard-vm clearing"
                 );
             }
-            Ok(QuiesceOutcome::Proceed { captured })
+            Ok((QuiesceOutcome::Proceed { captured }, timings))
         }
     }
 }
@@ -723,7 +761,7 @@ async fn capture_raw_locked(
         backend.namespace.clone()
     };
     let t_quiesce = tokio::time::Instant::now();
-    let captured = match quiesce_source(
+    let (captured, quiesce_timings) = match quiesce_source_timed(
         quiescer,
         mode,
         QuiesceTarget {
@@ -738,8 +776,8 @@ async fn capture_raw_locked(
     )
     .await?
     {
-        QuiesceOutcome::Proceed { captured } => captured,
-        QuiesceOutcome::TerminalFailure(failure_code) => return Ok(Some(failure_code)),
+        (QuiesceOutcome::Proceed { captured }, timings) => (captured, timings),
+        (QuiesceOutcome::TerminalFailure(failure_code), _) => return Ok(Some(failure_code)),
     };
     let quiesce_ms = t_quiesce.elapsed().as_millis() as u64;
     let live_metadata = if source_interception
@@ -871,6 +909,12 @@ async fn capture_raw_locked(
             environment_id,
             storage_node = ?storage_node,
             quiesce_ms,
+            quiesce_relay_notify_ms = quiesce_timings.relay_notify_ms,
+            quiesce_resolve_pod_ms = quiesce_timings.resolve_pod_ms,
+            quiesce_baseline_log_ms = quiesce_timings.baseline_log_ms,
+            quiesce_ask_suspend_ms = quiesce_timings.ask_suspend_ms,
+            quiesce_wait_pause_ms = quiesce_timings.wait_pause_ms,
+            quiesce_pause_polls = quiesce_timings.pause_polls,
             create_capture_ms,
             wait_snapshot_ms,
             storage_node_ms,
@@ -1050,6 +1094,7 @@ async fn capture_raw_inner(
     opts: RawCaptureOpts<'_>,
     standby_ctx: Option<(kube::Client, SandboxWorkerCfg)>,
 ) -> anyhow::Result<Option<String>> {
+    let inner_started = tokio::time::Instant::now();
     let snapshot_id = opts.snapshot_id;
     let capture_timeout = opts.capture_timeout;
     let quiesce_cfg = opts.quiesce_cfg;
@@ -1059,9 +1104,11 @@ async fn capture_raw_inner(
     // Lock ordering: `sleep_lock` -> `hosted_snapshots` -> `environments`,
     // matching `api::environments::suspend` and `worker::idle_suspend` so
     // concurrent manual/idle suspend or resume can never deadlock with capture.
+    let t_sleep_lock = tokio::time::Instant::now();
     let sleep_lock = crate::sleep_lock::lock_environment_sleep(pool, &environment_id)
         .await
         .map_err(|error| anyhow::anyhow!("acquire environment sleep lock: {error}"))?;
+    let sleep_lock_ms = t_sleep_lock.elapsed().as_millis() as u64;
     let mut resume_guard = ResumeGuard::disarmed(
         Arc::clone(&quiescer),
         snapshot_id.to_owned(),
@@ -1070,6 +1117,7 @@ async fn capture_raw_inner(
     );
     let mut relay_notified = false;
 
+    let t_capture_locked = tokio::time::Instant::now();
     let capture_result = tokio::time::timeout(
         capture_timeout,
         capture_raw_locked(
@@ -1084,23 +1132,30 @@ async fn capture_raw_inner(
         ),
     )
     .await;
+    let capture_locked_ms = t_capture_locked.elapsed().as_millis() as u64;
 
     // Guaranteed VM state recovery (resume active VM or re-park woken suspended
     // VM) runs outside `capture_timeout` and after `tx` has rolled back (or
     // dropped), so the source Sandbox is never left stuck paused or stranded
     // awake on error or timeout.
     let t_resume = tokio::time::Instant::now();
-    let resume_result = resume_guard.resume_now().await;
+    let resume_outcome = resume_guard.resume_now_with_mode().await;
     let resume_ms = t_resume.elapsed().as_millis() as u64;
+    let direct_resume = matches!(resume_outcome, Ok(true));
+    let resume_result = resume_outcome.map(|_| ());
     sleep_lock.release().await;
     if relay_notified {
         quiescer.notify_credential_relay(&environment_id).await;
     }
-    tracing::debug!(
+    tracing::info!(
         snapshot_id,
         environment_id,
+        sleep_lock_ms,
+        capture_locked_ms,
         resume_ms,
-        "hosted snapshot: post-capture resume finished"
+        direct_resume,
+        total_ms = inner_started.elapsed().as_millis() as u64,
+        "hosted snapshot: capture_raw completed"
     );
 
     match capture_result {

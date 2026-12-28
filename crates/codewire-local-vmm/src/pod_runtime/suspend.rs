@@ -32,7 +32,7 @@ use uuid::Uuid;
 use super::hibernate::{self, HibernateControl};
 use super::snapshot_checkpoint;
 use super::{PodRuntimeError, PodSettings};
-use crate::runner::RestoreBoot;
+use crate::runner::{FreezePauseTimings, RestoreBoot, SnapshotCaptureOutcome};
 
 /// What starts this runtime's record of a pause or resume. Guest output
 /// reaches the Pod log only escaped and prefixed with
@@ -62,6 +62,15 @@ pub(super) trait PausableVm: Send + Sync + 'static {
         &self,
         operation: Uuid,
     ) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
+    fn freeze_and_pause_timed(
+        &self,
+        operation: Uuid,
+    ) -> impl Future<Output = Result<FreezePauseTimings, PodRuntimeError>> + Send {
+        async move {
+            self.freeze_and_pause(operation).await?;
+            Ok(FreezePauseTimings::default())
+        }
+    }
     fn capture_snapshot_while_paused(
         &self,
         _operation: Uuid,
@@ -77,6 +86,23 @@ pub(super) trait PausableVm: Send + Sync + 'static {
     ) -> impl Future<Output = Result<RestoreBoot, PodRuntimeError>> + Send {
         self.capture_snapshot_while_paused(operation)
     }
+    fn capture_snapshot_while_paused_with_timings(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> impl Future<Output = Result<SnapshotCaptureOutcome, PodRuntimeError>> + Send {
+        async move {
+            let restore = self
+                .capture_snapshot_while_paused_with_sync(operation, sync_files)
+                .await?;
+            Ok(SnapshotCaptureOutcome {
+                restore,
+                ch_snapshot_ms: 0,
+                seal_hash_ms: 0,
+                move_ms: 0,
+            })
+        }
+    }
     fn clear_snapshot_files(&self) {}
     fn resume(&self) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn thaw(&self, operation: Uuid) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
@@ -89,6 +115,13 @@ pub(super) trait PausableVm: Send + Sync + 'static {
 impl PausableVm for crate::runner::SuspendControl {
     async fn freeze_and_pause(&self, operation: Uuid) -> Result<(), PodRuntimeError> {
         Ok(Self::freeze_and_pause(self, operation).await?)
+    }
+
+    async fn freeze_and_pause_timed(
+        &self,
+        operation: Uuid,
+    ) -> Result<FreezePauseTimings, PodRuntimeError> {
+        Ok(Self::freeze_and_pause_timed(self, operation).await?)
     }
 
     async fn capture_snapshot_while_paused(
@@ -104,6 +137,14 @@ impl PausableVm for crate::runner::SuspendControl {
         sync_files: bool,
     ) -> Result<RestoreBoot, PodRuntimeError> {
         Ok(Self::capture_snapshot_while_paused_with_sync(self, operation, sync_files).await?)
+    }
+
+    async fn capture_snapshot_while_paused_with_timings(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> Result<SnapshotCaptureOutcome, PodRuntimeError> {
+        Ok(Self::capture_snapshot_while_paused_with_timings(self, operation, sync_files).await?)
     }
 
     fn clear_snapshot_files(&self) {
@@ -531,7 +572,7 @@ impl<V: PausableVm> Suspender<V> {
         let cleanup_wait_ms = t_cleanup.elapsed().as_millis();
         let operation = Uuid::new_v4();
         let t_freeze_pause = std::time::Instant::now();
-        self.vm.freeze_and_pause(operation).await?;
+        let freeze_pause_timings = self.vm.freeze_and_pause_timed(operation).await?;
         let freeze_pause_ms = t_freeze_pause.elapsed().as_millis();
         state.paused = Some(ActivePause {
             operation,
@@ -551,16 +592,31 @@ impl<V: PausableVm> Suspender<V> {
         let sync_staging = !ctx.local_persistent_checkpoint_store;
         let timeout = hibernate::hibernate_timeout(ctx.settings.memory_mib);
         let t_snapshot_capture = std::time::Instant::now();
+        let mut ch_snapshot_ms = 0u64;
+        let mut seal_hash_ms = 0u64;
+        let mut move_ms = 0u64;
         let mut record_write_ms = 0u128;
         let mut verify_clean_ms = 0u128;
+        let mut skip_vmm_rehash = false;
         match tokio::time::timeout(
             timeout,
             self.vm
-                .capture_snapshot_while_paused_with_sync(operation, sync_staging),
+                .capture_snapshot_while_paused_with_timings(operation, sync_staging),
         )
         .await
         {
-            Ok(Ok(restore_boot)) => {
+            Ok(Ok(capture_outcome)) => {
+                ch_snapshot_ms = capture_outcome.ch_snapshot_ms;
+                seal_hash_ms = capture_outcome.seal_hash_ms;
+                move_ms = capture_outcome.move_ms;
+                let restore_boot = capture_outcome.restore;
+                let verified_state_bytes =
+                    if ctx.local_persistent_checkpoint_store && restore_boot.sealed_verified {
+                        restore_boot.state_bytes
+                    } else {
+                        None
+                    };
+                skip_vmm_rehash = verified_state_bytes.is_some();
                 let record = hibernate::build_record(
                     &ctx.settings,
                     &ctx.image_disk_id,
@@ -581,11 +637,12 @@ impl<V: PausableVm> Suspender<V> {
                     Ok(()) => {
                         let t_verify = std::time::Instant::now();
                         let verified_clean =
-                            match snapshot_checkpoint::verify_and_clean_for_direct_keep_with_sync(
+                            match snapshot_checkpoint::verify_and_clean_for_direct_keep_with_options(
                                 &ctx.engine_root,
                                 &record,
                                 ctx.settings.workspace_block_device.as_deref(),
                                 sync_staging,
+                                verified_state_bytes,
                             ) {
                                 Ok(()) => true,
                                 Err(reason) => {
@@ -701,11 +758,17 @@ impl<V: PausableVm> Suspender<V> {
         phase_guard.disarm();
         let total_freeze_ms = freeze_started.elapsed().as_millis();
         eprintln!(
-            "standard runtime: snapshot-freeze-timing local_store={} sync_staging={} cleanup_wait_ms={} freeze_pause_ms={} snapshot_capture_ms={} record_write_ms={} verify_clean_ms={} total_freeze_ms={}",
+            "standard runtime: snapshot-freeze-timing local_store={} sync_staging={} skip_vmm_rehash={} cleanup_wait_ms={} guest_freeze_ms={} vm_pause_ms={} freeze_pause_ms={} ch_snapshot_ms={} seal_hash_ms={} move_ms={} snapshot_capture_ms={} record_write_ms={} verify_clean_ms={} total_freeze_ms={}",
             ctx.local_persistent_checkpoint_store,
             sync_staging,
+            skip_vmm_rehash,
             cleanup_wait_ms,
+            freeze_pause_timings.guest_freeze_ms,
+            freeze_pause_timings.vm_pause_ms,
             freeze_pause_ms,
+            ch_snapshot_ms,
+            seal_hash_ms,
+            move_ms,
             snapshot_capture_ms,
             record_write_ms,
             verify_clean_ms,

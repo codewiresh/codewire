@@ -100,7 +100,13 @@ impl MetalDriver {
     /// the cached `env_vm_index`, then the default `sandbox-<env_id>`, and
     /// falls back to scanning worker VM listings for a non-terminated VM with
     /// matching `environment_id` (preferring active phases over `Stopped`).
-    pub(super) async fn resolve_vm_id_for_env(&self, environment_id: &str) -> String {
+    /// Resolve the active `(endpoint_idx, VmRecord)` for `environment_id` in
+    /// one pass so callers like `direct_sleep_vm_http` do not issue a second
+    /// `GET /v1/vms/{vm_id}` right after resolving `vm_id`.
+    pub(super) async fn resolve_vm_for_env(
+        &self,
+        environment_id: &str,
+    ) -> Option<(usize, VmRecord)> {
         let cached = self
             .env_vm_index
             .lock()
@@ -108,24 +114,24 @@ impl MetalDriver {
             .get(environment_id)
             .cloned();
         if let Some(vm_id) = cached {
-            if let Ok(Some((_, rec))) = self.find_vm(&vm_id).await
+            if let Ok(Some((idx, rec))) = self.find_vm(&vm_id).await
                 && rec.phase != VmPhase::Terminated
             {
-                return rec.vm_id;
+                return Some((idx, rec));
             }
             self.forget_env_vm(&vm_id);
         }
 
         let default_vm_id = Self::vm_id_for_env(environment_id);
-        let mut stopped_default: Option<String> = None;
-        if let Ok(Some((_, rec))) = self.find_vm(&default_vm_id).await
+        let mut stopped_default: Option<(usize, VmRecord)> = None;
+        if let Ok(Some((idx, rec))) = self.find_vm(&default_vm_id).await
             && rec.phase != VmPhase::Terminated
         {
             if rec.phase != VmPhase::Stopped {
                 self.record_env_vm(environment_id, &rec.vm_id);
-                return rec.vm_id;
+                return Some((idx, rec));
             }
-            stopped_default = Some(rec.vm_id);
+            stopped_default = Some((idx, rec));
         }
 
         // Scan workers for a restored incarnation (`sandbox-<env_id>-r<n>`).
@@ -168,13 +174,20 @@ impl MetalDriver {
         if let Some((idx, rec)) = best {
             self.record_vm_endpoint(&rec.vm_id, idx);
             self.record_env_vm(environment_id, &rec.vm_id);
-            return rec.vm_id;
+            return Some((idx, rec));
         }
-        if let Some(vm_id) = stopped_default {
-            self.record_env_vm(environment_id, &vm_id);
-            return vm_id;
+        if let Some((idx, rec)) = stopped_default {
+            self.record_env_vm(environment_id, &rec.vm_id);
+            return Some((idx, rec));
         }
-        default_vm_id
+        None
+    }
+
+    pub(super) async fn resolve_vm_id_for_env(&self, environment_id: &str) -> String {
+        self.resolve_vm_for_env(environment_id)
+            .await
+            .map(|(_, rec)| rec.vm_id)
+            .unwrap_or_else(|| Self::vm_id_for_env(environment_id))
     }
 
     pub(super) fn record_capture_endpoint(&self, capture_name: &str, idx: usize) {
@@ -426,10 +439,13 @@ impl MetalDriver {
         stage: CaptureStageKind,
         source_mode: VolumeMode,
     ) -> anyhow::Result<SnapshotCreateOutcome> {
+        let t_total = std::time::Instant::now();
+        let t_find_vm = std::time::Instant::now();
         let (idx, vm) = self
             .find_vm(&source.pvc_name)
             .await?
             .ok_or_else(|| anyhow!("metal VM {} not found for capture", source.pvc_name))?;
+        let find_vm_ms = u64::try_from(t_find_vm.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.require_org_allowed(&vm.organization_id)?;
         let capture_name = match stage {
             CaptureStageKind::Raw => raw_capture_name(kind, capture_id),
@@ -445,6 +461,7 @@ impl MetalDriver {
             stage,
             volume_mode: to_worker_volume_mode(source_mode)?,
         };
+        let t_post = std::time::Instant::now();
         let resp = self
             .client
             .post(&url)
@@ -456,9 +473,20 @@ impl MetalDriver {
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
         let record: CaptureRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+        let post_capture_ms = u64::try_from(t_post.elapsed().as_millis()).unwrap_or(u64::MAX);
         let already_exists = record.already_exists;
         self.record_capture_endpoint(&capture_name, idx);
         self.cache_capture_record(&capture_name, record);
+        tracing::info!(
+            capture_name = %capture_name,
+            node = %ep.node_name,
+            stage = ?stage,
+            already_exists,
+            find_vm_ms,
+            post_capture_ms,
+            total_ms = u64::try_from(t_total.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "metal-v2 capture HTTP request completed"
+        );
         if already_exists {
             Ok(SnapshotCreateOutcome::AlreadyExists)
         } else {

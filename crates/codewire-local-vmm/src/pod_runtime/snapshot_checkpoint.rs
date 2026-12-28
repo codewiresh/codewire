@@ -317,11 +317,33 @@ pub(super) fn verify_and_clean_for_direct_keep(
     verify_and_clean_for_direct_keep_with_sync(engine_root, record, workspace_block_device, true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_and_clean_for_direct_keep_with_sync(
     engine_root: &Path,
     record: &HibernateRecord,
     workspace_block_device: Option<&Path>,
     sync_dirs: bool,
+) -> Result<(), &'static str> {
+    verify_and_clean_for_direct_keep_with_options(
+        engine_root,
+        record,
+        workspace_block_device,
+        sync_dirs,
+        None,
+    )
+}
+
+/// Like [`verify_and_clean_for_direct_keep_with_sync`], allowing callers that
+/// just sealed (`0400`) and SHA-256 hashed `config.json` and `state.json`
+/// inside the same `Suspender` pause lock hold (`verified_state_bytes = Some(len)`)
+/// to verify regular-file `O_NOFOLLOW`, `0400` mode, and exact byte lengths
+/// without re-hashing megabytes of `state.json` a second time.
+pub(super) fn verify_and_clean_for_direct_keep_with_options(
+    engine_root: &Path,
+    record: &HibernateRecord,
+    workspace_block_device: Option<&Path>,
+    sync_dirs: bool,
+    verified_state_bytes: Option<u64>,
 ) -> Result<(), &'static str> {
     const MAX_RECORD_BYTES: u64 = 128 * 1024;
     const EXPECTED_RECORD_FILES: [&str; 2] = [GENERATION_FILE_NAME, RECORD_FILE_NAME];
@@ -405,12 +427,35 @@ pub(super) fn verify_and_clean_for_direct_keep_with_sync(
         &CHECKPOINT_VMM_FILES,
         &CHECKPOINT_VMM_OPTIONAL_FILES,
     )?;
-    let config_sha = sha256_regular_file(&ckpt_root.path().join("config.json"))
-        .map_err(|_| "config_sha_failed")?;
-    let state_sha = sha256_regular_file(&ckpt_root.path().join("state.json"))
-        .map_err(|_| "state_sha_failed")?;
-    if config_sha != record.config_sha256 || state_sha != record.state_sha256 {
-        return Err("vmm_metadata_digest_mismatch");
+    if let Some(expected_state_bytes) = verified_state_bytes {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let config_file = open_regular_nofollow(&ckpt_root.path().join("config.json"))
+            .map_err(|_| "config_sha_failed")?;
+        let config_meta = config_file.metadata().map_err(|_| "config_sha_failed")?;
+        if !config_meta.file_type().is_file()
+            || config_meta.len() == 0
+            || (config_meta.permissions().mode() & 0o777) != 0o400
+        {
+            return Err("vmm_metadata_digest_mismatch");
+        }
+        let state_file = open_regular_nofollow(&ckpt_root.path().join("state.json"))
+            .map_err(|_| "state_sha_failed")?;
+        let state_meta = state_file.metadata().map_err(|_| "state_sha_failed")?;
+        if !state_meta.file_type().is_file()
+            || state_meta.len() != expected_state_bytes
+            || (state_meta.permissions().mode() & 0o777) != 0o400
+        {
+            return Err("vmm_metadata_digest_mismatch");
+        }
+    } else {
+        let config_sha = sha256_regular_file(&ckpt_root.path().join("config.json"))
+            .map_err(|_| "config_sha_failed")?;
+        let state_sha = sha256_regular_file(&ckpt_root.path().join("state.json"))
+            .map_err(|_| "state_sha_failed")?;
+        if config_sha != record.config_sha256 || state_sha != record.state_sha256 {
+            return Err("vmm_metadata_digest_mismatch");
+        }
     }
     let memory_file = open_regular_nofollow(&ckpt_root.path().join("memory-ranges"))
         .map_err(|_| "memory_ranges_unverified")?;
