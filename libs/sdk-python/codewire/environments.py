@@ -230,7 +230,7 @@ class Environments:
         if not response.HasField("environment"):
             raise RuntimeError("environment response omitted environment")
         environment = self._wrap(environment_to_dict(response.environment))
-        if wait:
+        if wait and environment.state != "running":
             environment.wait_ready(timeout=wait_timeout)
         return environment
 

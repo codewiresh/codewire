@@ -373,6 +373,38 @@ func TestSandboxTypedErrors(t *testing.T) {
 	}
 }
 
+func TestSandboxCreateSkipsWaitWhenAlreadyRunning(t *testing.T) {
+	var getCalls atomic.Int32
+	client, _ := newSandboxTestServer(t, func(mux *http.ServeMux) {
+		mux.Handle(codewirev1connect.NewEnvironmentServiceHandler(sandboxEnvHandler{
+			create: func(_ context.Context, req *connect.Request[codewirev1.CreateEnvironmentRequest]) (*connect.Response[codewirev1.CreateEnvironmentResponse], error) {
+				return connect.NewResponse(&codewirev1.CreateEnvironmentResponse{
+					Environment: protoEnv("sb_instant", codewirev1.EnvironmentState_ENVIRONMENT_STATE_RUNNING, req.Msg.GetLabels()),
+				}), nil
+			},
+			get: func(_ context.Context, req *connect.Request[codewirev1.GetEnvironmentRequest]) (*connect.Response[codewirev1.GetEnvironmentResponse], error) {
+				getCalls.Add(1)
+				return connect.NewResponse(&codewirev1.GetEnvironmentResponse{
+					Environment: protoEnv(req.Msg.GetEnvironmentId(), codewirev1.EnvironmentState_ENVIRONMENT_STATE_RUNNING, nil),
+				}), nil
+			},
+		}))
+	})
+
+	sb, err := client.Sandboxes.Create(context.Background(), codewire.SandboxCreateOptions{
+		Image: "workspace",
+	})
+	if err != nil {
+		t.Fatalf("Sandboxes.Create: %v", err)
+	}
+	if sb.State() != "running" {
+		t.Fatalf("state = %q, want running", sb.State())
+	}
+	if got := getCalls.Load(); got != 0 {
+		t.Fatalf("GetEnvironment called %d times for already-running create, want 0", got)
+	}
+}
+
 func TestSandboxCreateLifecycleAndSnapshot(t *testing.T) {
 	var createdReq *codewirev1.CreateEnvironmentRequest
 	var getCalls atomic.Int32

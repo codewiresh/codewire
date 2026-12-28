@@ -153,11 +153,12 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         )
         .await
         .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let now = time::OffsetDateTime::now_utc();
         let poll_interval = environments
             .iter()
-            .filter_map(poll_interval_seconds)
+            .filter_map(|environment| environment_poll_interval(environment, now))
             .min()
-            .map(Duration::from_secs);
+            .map(Duration::from);
         let environments = environments
             .into_iter()
             .map(|environment| {
@@ -420,7 +421,9 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         let environment = get_environment_core(&self.state, &user, &org_id, &environment_id)
             .await
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
-        let poll_interval = poll_interval_seconds(&environment).map(Duration::from_secs);
+        let poll_interval =
+            environment_poll_interval(&environment, time::OffsetDateTime::now_utc())
+                .map(Duration::from);
 
         connectrpc::Response::ok(proto::GetEnvironmentResponse {
             environment: Some(
@@ -1707,15 +1710,6 @@ fn proto_start_outcome(outcome: StartOutcomeCore) -> proto::StartOutcome {
     }
 }
 
-fn poll_interval_seconds(environment: &Environment) -> Option<i64> {
-    match environment.state.as_str() {
-        "pending" => Some(5),
-        "creating" => Some(3),
-        "running" if !environment.setup_complete => Some(2),
-        _ => None,
-    }
-}
-
 fn proto_network_state(state: Option<&str>) -> AppResult<proto::NetworkAttachmentState> {
     Ok(match state {
         None => proto::NetworkAttachmentState::Unspecified,
@@ -2014,6 +2008,8 @@ fn render_environment_connect_error(
     }
 }
 
+mod poll_interval;
+use poll_interval::environment_poll_interval;
 mod state;
 use state::{api_environment_state, proto_environment_state};
 mod wire;

@@ -152,7 +152,9 @@ export class Environments {
         );
       }
       const environment = this.wrap(data);
-      if (opts?.wait) await environment.waitReady({ timeout: opts.waitTimeout });
+      if (opts?.wait && environment.state !== "running") {
+        await environment.waitReady({ timeout: opts.waitTimeout });
+      }
       return environment;
     } catch (error) {
       throw mapConnectError(error);

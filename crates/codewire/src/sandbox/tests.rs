@@ -1382,3 +1382,35 @@ async fn wait_zero_timeout_max_duration_cursor_guard_and_error_source() {
         "cursor must never rewind on next_offset=0 page: {seen:?}"
     );
 }
+
+#[tokio::test]
+async fn sandbox_create_skips_get_environment_when_already_running() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CREATE_ENV_PATH))
+        .respond_with(unary(&CreateEnvironmentResponse {
+            environment: Some(env_msg("sb_instant", EnvironmentState::Running, &[])).into(),
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(GET_ENV_PATH))
+        .respond_with(unary(&get_env_resp(
+            "sb_instant",
+            EnvironmentState::Running,
+        )))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let cw = test_codewire(&server);
+    let sb = cw
+        .sandboxes()
+        .create(SandboxCreateOptions::new().image("workspace"))
+        .await
+        .expect("create already-running sandbox");
+    assert_eq!(sb.id(), "sb_instant");
+    assert_eq!(sb.state(), Some(EnvironmentState::Running));
+}

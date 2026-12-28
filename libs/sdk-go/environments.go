@@ -108,7 +108,7 @@ func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentB
 		return nil, err
 	}
 	env := s.wrap(orgID, data, defaultEnvironmentPollInterval)
-	if len(opts) > 0 && opts[0].Wait {
+	if len(opts) > 0 && opts[0].Wait && env.State != "running" {
 		if err := env.WaitReady(ctx); err != nil {
 			return env, err
 		}

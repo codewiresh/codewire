@@ -800,7 +800,7 @@ impl Sandboxes {
             self.codewire.create_environment(request).await?
         };
         let mut sandbox = Sandbox::from_handle(handle, self.codewire.clone());
-        if opts.wait {
+        if opts.wait && sandbox.environment().state.as_known() != Some(EnvironmentState::Running) {
             let wait_timeout = if opts.wait_timeout.is_zero() {
                 DEFAULT_WAIT_TIMEOUT
             } else {

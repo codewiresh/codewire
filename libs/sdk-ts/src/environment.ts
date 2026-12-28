@@ -405,7 +405,9 @@ export class Environment implements EnvironmentData {
       } catch (error) {
         throw mapConnectError(error);
       }
-      await new Promise((resolve) => setTimeout(resolve, interval));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(interval, remaining)));
     }
     throw new TimeoutError(`environment not ready after ${timeout}ms`);
   }

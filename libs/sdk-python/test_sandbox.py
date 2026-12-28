@@ -110,11 +110,16 @@ class _SandboxServiceHarness:
     def create_environment(self, request, ctx):
         self.create_request = request
         self.get_polls = 0
+        state = (
+            env_pb.ENVIRONMENT_STATE_RUNNING
+            if request.name == "already-running"
+            else env_pb.ENVIRONMENT_STATE_STARTING
+        )
         return env_pb.CreateEnvironmentResponse(
             environment=self._env(
                 "sb_1",
                 name=request.name or "my-sandbox",
-                state=env_pb.ENVIRONMENT_STATE_STARTING,
+                state=state,
                 labels=dict(request.labels),
             )
         )
@@ -730,6 +735,11 @@ class SandboxTestCase(unittest.TestCase):
             stuck.ports.url(0)
         with self.assertRaises(ValueError):
             stuck.set_timeout(-10)
+
+    def test_create_skips_wait_when_already_running(self) -> None:
+        sb = Sandbox.create(client=self.cw, name="already-running", image="workspace")
+        self.assertEqual(sb.state, "running")
+        self.assertEqual(self.harness.get_polls, 0)
 
     def test_sandbox_create_secrets_selection(self) -> None:
         Sandbox.create(

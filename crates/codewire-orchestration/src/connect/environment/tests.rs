@@ -205,14 +205,70 @@ fn schema_desired_states_map_one_to_one() {
 
 #[test]
 fn poll_interval_table_is_bounded_and_terminal_states_are_absent() {
+    let changed_at = time::OffsetDateTime::parse(
+        "2026-07-18T12:34:56Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
     let mut environment = test_environment("pending", false);
-    assert_eq!(poll_interval_seconds(&environment), Some(5));
+
+    // Fresh pending/creating environments get fast sub-second poll hints and
+    // back off progressively to their steady-state ceilings.
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at),
+        Some(StdDuration::from_millis(100))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(5)),
+        Some(StdDuration::from_millis(250))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(15)),
+        Some(StdDuration::from_secs(1))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(45)),
+        Some(StdDuration::from_secs(5))
+    );
+
     environment.state = "creating".into();
-    assert_eq!(poll_interval_seconds(&environment), Some(3));
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(1)),
+        Some(StdDuration::from_millis(100))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(45)),
+        Some(StdDuration::from_secs(3))
+    );
+
+    // Unparseable or future timestamps fall back to the fast initial hint.
+    environment.state_changed_at = "not-a-timestamp".into();
+    environment.created_at = "not-a-timestamp".into();
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at),
+        Some(StdDuration::from_millis(100))
+    );
+    environment.state_changed_at = "2026-07-18T12:34:56Z".into();
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at - time::Duration::seconds(5)),
+        Some(StdDuration::from_millis(100))
+    );
+
     environment.state = "running".into();
-    assert_eq!(poll_interval_seconds(&environment), Some(2));
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(1)),
+        Some(StdDuration::from_millis(250))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(15)),
+        Some(StdDuration::from_secs(1))
+    );
+    assert_eq!(
+        environment_poll_interval(&environment, changed_at + time::Duration::seconds(45)),
+        Some(StdDuration::from_secs(2))
+    );
     environment.setup_complete = true;
-    assert_eq!(poll_interval_seconds(&environment), None);
+    assert_eq!(environment_poll_interval(&environment, changed_at), None);
 
     for state in [
         "pending_build",
@@ -232,7 +288,11 @@ fn poll_interval_table_is_bounded_and_terminal_states_are_absent() {
         "unknown",
     ] {
         environment.state = state.into();
-        assert_eq!(poll_interval_seconds(&environment), None, "{state}");
+        assert_eq!(
+            environment_poll_interval(&environment, changed_at),
+            None,
+            "{state}"
+        );
     }
 }
 

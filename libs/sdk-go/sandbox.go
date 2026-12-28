@@ -228,7 +228,7 @@ func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) 
 	sb := newSandbox(env, s.client)
 
 	shouldWait := opts.Wait == nil || *opts.Wait
-	if shouldWait {
+	if shouldWait && sb.State() != "running" {
 		waitCtx := ctx
 		var cancel context.CancelFunc
 		waitTimeout := opts.WaitTimeout

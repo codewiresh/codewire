@@ -156,7 +156,10 @@ export async function runSandboxTests(): Promise<void> {
           environment: makeEnv({
             id: "sb_1",
             name: req.name || "my-sandbox",
-            state: EnvironmentState.STARTING,
+            state:
+              req.name === "already-running"
+                ? EnvironmentState.RUNNING
+                : EnvironmentState.STARTING,
             labels: { ...req.labels },
             sourceSelection,
           }),
@@ -908,7 +911,27 @@ export async function runSandboxTests(): Promise<void> {
       /secrets\.project/,
     );
 
-    console.log("sandbox: ok (13 groups passed)");
+    // 14. Fast-path create skips redundant GetEnvironment when already running,
+    // and waitReady clamps sleep to the remaining timeout deadline.
+    const instant = await Sandbox.create({
+      client: cw,
+      name: "already-running",
+      image: "workspace",
+    });
+    assert.equal(instant.state, "running");
+    assert.equal(getEnvPolls, 0, "already-running create should not issue GetEnvironment");
+
+    const waitStart = Date.now();
+    await assert.rejects(
+      stuck.waitReady({ timeout: 30, interval: 5_000 }),
+      (error: unknown) => error instanceof TimeoutError && error instanceof CodewireError,
+    );
+    assert.ok(
+      Date.now() - waitStart < 1_000,
+      "waitReady must clamp sleep to remaining timeout instead of sleeping full interval",
+    );
+
+    console.log("sandbox: ok (14 groups passed)");
   } finally {
     cw.close();
     for (const session of http2Sessions) {
