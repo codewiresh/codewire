@@ -70,6 +70,7 @@ mod public_fetch;
 mod reworded;
 mod sandbox_api_client;
 mod secret_client;
+mod session_precondition;
 #[cfg(target_os = "linux")]
 mod snapshot_clear;
 mod tailnet_ssh;

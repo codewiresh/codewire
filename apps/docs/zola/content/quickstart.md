@@ -141,6 +141,20 @@ cw rm --local hello      # deletes VM and disk (your project folder stays)
 ```
 {% end %}
 
+## Reliable CI & long-running jobs
+
+`cw exec` runs an ephemeral command over a single stream. If the connection drops mid-command, it cannot reconnect, and automatic replay is unsafe if the command may have mutated state.
+
+For CI jobs, test suites, and long-running builds that must survive disconnects, run a durable session instead:
+
+```sh
+cw run --in hello --name ci --no-tty --detach -- npm test
+cw wait hello --session ci --timeout 15m
+cw logs hello --session ci
+```
+
+See [Terminal sessions](@/access/sessions.md#reliable-ci) for retry and recovery guidance.
+
 ## Start with your agent
 
 Copy one of these prompts into Claude Code, Codex, or another agent to let it run this walkthrough for you.

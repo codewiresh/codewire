@@ -764,6 +764,28 @@ fn local_run_error(
     }
 }
 
+const EXEC_DISCONNECT_MESSAGE: &str = "the connection to the environment ended before the command did; its outcome is unknown; ephemeral `cw exec` streams cannot reconnect, and automatic replay is unsafe if the command may have mutated state";
+const EXEC_DISCONNECT_NEXT_STEP: &str = "for CI jobs and long-running commands that must survive disconnects, use durable sessions: `cw run --in <ENV> --detach -- <CMD>`, wait with `cw wait <ENV> --session <SESSION>`, and inspect output with `cw logs <ENV> --session <SESSION>`";
+
+/// Error returned when an ephemeral `cw exec` stream drops before reporting an
+/// exit status, carrying actionable durable-session guidance as its next step.
+fn exec_disconnect_error() -> anyhow::Error {
+    crate::error_report::with_next_step(
+        anyhow::anyhow!(EXEC_DISCONNECT_MESSAGE),
+        EXEC_DISCONNECT_NEXT_STEP,
+    )
+}
+
+/// Attaches the durable-session next step to a mid-command transport error
+/// unless the error already carries a more specific recovery step (such as
+/// sign-in or egress policy refusal).
+fn attach_exec_disconnect_guidance(error: anyhow::Error) -> anyhow::Error {
+    if crate::error_report::next_step(&error).is_some() {
+        return error;
+    }
+    crate::error_report::with_next_step(error, EXEC_DISCONNECT_NEXT_STEP)
+}
+
 fn request(input: run_request::Input) -> RunRequest {
     RunRequest {
         input: Some(input),
@@ -926,9 +948,7 @@ async fn drive_with_io(
                 }) => return Ok(code),
                 // Empty keepalive frame emitted every 30 s for silent commands.
                 Some(RunResponse { event: None, .. }) => continue,
-                None => anyhow::bail!(
-                    "the connection to the environment ended before the command did; its outcome is unknown"
-                ),
+                None => return Err(exec_disconnect_error()),
             },
         }
     }
@@ -1337,6 +1357,62 @@ mod tests {
             run(false, true).await.as_slice(),
             [run_request::Input::CloseStdin(_)]
         ));
+    }
+
+    #[tokio::test]
+    async fn exec_disconnect_explains_non_reconnectable_stream_and_durable_session_next_step() {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = RecordingStream {
+            sent,
+            outputs: std::collections::VecDeque::from([RunResponse {
+                event: Some(run_response::Event::Stdout(b"partial output\n".to_vec())),
+                ..Default::default()
+            }]),
+        };
+        let mut stdin = SliceInput(b"");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let error = drive_with_io(
+            stream,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect_err("EOF before exit code must fail");
+
+        assert_eq!(stdout, b"partial output\n");
+        let plain = crate::error_report::render(
+            &error,
+            crate::output::Style::new(false, crate::output::Charset::Unicode),
+        );
+        assert!(
+            !plain.contains("\u{1b}["),
+            "piped error output must contain no ANSI escapes: {plain:?}"
+        );
+        assert_eq!(
+            plain,
+            "✗ The connection to the environment ended before the command did; its outcome is unknown; ephemeral `cw exec` streams cannot reconnect, and automatic replay is unsafe if the command may have mutated state\n\
+             → for CI jobs and long-running commands that must survive disconnects, use durable sessions: `cw run --in <ENV> --detach -- <CMD>`, wait with `cw wait <ENV> --session <SESSION>`, and inspect output with `cw logs <ENV> --session <SESSION>`\n"
+        );
+        let ascii = crate::error_report::render(
+            &error,
+            crate::output::Style::new(false, crate::output::Charset::Ascii),
+        );
+        assert!(ascii.starts_with("x The connection to the environment ended"));
+        assert!(ascii.contains("\n-> for CI jobs and long-running commands"));
+
+        let preserved = attach_exec_disconnect_guidance(crate::error_report::with_next_step(
+            anyhow::anyhow!("not signed in"),
+            "cw login",
+        ));
+        assert_eq!(
+            crate::error_report::next_step(&preserved).as_deref(),
+            Some("cw login")
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

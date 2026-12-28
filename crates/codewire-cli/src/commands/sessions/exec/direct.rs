@@ -245,7 +245,9 @@ async fn drive_cloud_run_with_io(
                     {
                         if wrote_output || replay_overflow {
                             return DirectExecOutcome::StreamBroken(
-                                crate::commands::platform_commands::display_client_error(error),
+                                super::attach_exec_disconnect_guidance(
+                                    crate::commands::platform_commands::display_client_error(error),
+                                ),
                             );
                         }
                         return classify_pre_output_error(error, replay_stdin, stdin_touched);
@@ -272,7 +274,9 @@ async fn drive_cloud_run_with_io(
                     {
                         if wrote_output || replay_overflow {
                             return DirectExecOutcome::StreamBroken(
-                                crate::commands::platform_commands::display_client_error(error),
+                                super::attach_exec_disconnect_guidance(
+                                    crate::commands::platform_commands::display_client_error(error),
+                                ),
                             );
                         }
                         return classify_pre_output_error(error, replay_stdin, stdin_touched);
@@ -328,13 +332,13 @@ async fn drive_cloud_run_with_io(
                 // Empty keepalive frame emitted every 30 s for silent commands.
                 Ok(Some(RunResponse { event: None, .. })) => continue,
                 Ok(None) => {
-                    return DirectExecOutcome::StreamBroken(anyhow::anyhow!(
-                        "the connection to the environment ended before the command did; its outcome is unknown"
-                    ));
+                    return DirectExecOutcome::StreamBroken(super::exec_disconnect_error());
                 }
                 Err(error) if wrote_output || replay_overflow => {
                     return DirectExecOutcome::StreamBroken(
-                        crate::commands::platform_commands::display_client_error(error),
+                        super::attach_exec_disconnect_guidance(
+                            crate::commands::platform_commands::display_client_error(error),
+                        ),
                     );
                 }
                 Err(error) => return classify_pre_output_error(error, replay_stdin, stdin_touched),
@@ -424,13 +428,13 @@ async fn try_stream_exec_with_io(
     match result {
         Ok(()) => match exit_code {
             Some(code) => DirectExecOutcome::Executed(code),
-            None => DirectExecOutcome::StreamBroken(anyhow::anyhow!(
-                "the connection to the environment ended before the command did; its outcome is unknown"
-            )),
+            None => DirectExecOutcome::StreamBroken(super::exec_disconnect_error()),
         },
-        Err(error) if wrote_output => DirectExecOutcome::StreamBroken(
-            crate::commands::platform_commands::display_client_error(error),
-        ),
+        Err(error) if wrote_output => {
+            DirectExecOutcome::StreamBroken(super::attach_exec_disconnect_guidance(
+                crate::commands::platform_commands::display_client_error(error),
+            ))
+        }
         Err(error) => classify_pre_output_error(error, Vec::new(), false),
     }
 }
@@ -923,6 +927,108 @@ mod tests {
         .await;
 
         assert_eq!(stdout, b"partial\n");
-        assert!(matches!(outcome, DirectExecOutcome::StreamBroken(_)));
+        let DirectExecOutcome::StreamBroken(error) = outcome else {
+            panic!("expected StreamBroken after partial output");
+        };
+        assert_eq!(
+            crate::error_report::next_step(&error).as_deref(),
+            Some(super::super::EXEC_DISCONNECT_NEXT_STEP)
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_run_and_stream_exec_eof_without_exit_carry_durable_session_guidance() {
+        // Direct ExecService.Run EOF before exit code.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = FakeCloudRun {
+            sent,
+            outputs: VecDeque::from([
+                Ok(Some(RunResponse {
+                    event: Some(run_response::Event::Stdout(b"started\n".to_vec())),
+                    ..Default::default()
+                })),
+                Ok(None),
+            ]),
+            delay_output_until_sent: 0,
+        };
+        let mut stdin = FakeInput {
+            chunks: VecDeque::new(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let run_outcome = drive_cloud_run_with_io(
+            transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            false,
+            false,
+            false,
+            std::future::pending(),
+        )
+        .await;
+        let DirectExecOutcome::StreamBroken(run_err) = run_outcome else {
+            panic!("expected StreamBroken on EOF without exit code");
+        };
+        assert!(
+            crate::error_report::sentence(&run_err).contains("cannot reconnect"),
+            "{run_err:#}"
+        );
+        assert_eq!(
+            crate::error_report::next_step(&run_err).as_deref(),
+            Some(super::super::EXEC_DISCONNECT_NEXT_STEP)
+        );
+
+        // Direct ExecService.StreamExec clean EOF without exit code.
+        let server = MockServer::start().await;
+        let mut body = Vec::new();
+        body.extend_from_slice(&connect_frame(
+            &StreamExecResponse {
+                event: Some(stream_exec_response::Event::Stdout(b"halfway\n".to_vec())),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ));
+        body.extend_from_slice(&connect_end_stream());
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.ExecService/StreamExec"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/connect+proto")
+                    .set_body_bytes(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = test_client(server.uri());
+        let request = StreamExecRequest {
+            org_id: "org_test".into(),
+            environment_id: "11111111-2222-3333-4444-555555555555".into(),
+            command: vec!["echo".into(), "halfway".into()],
+            ..Default::default()
+        };
+        let mut stream_out = Vec::new();
+        let mut stream_err = Vec::new();
+        let stream_outcome = try_stream_exec_with_io(
+            &client,
+            request,
+            &mut stream_out,
+            &mut stream_err,
+            std::future::pending(),
+        )
+        .await;
+        let DirectExecOutcome::StreamBroken(err) = stream_outcome else {
+            panic!("expected StreamBroken on StreamExec EOF without exit code");
+        };
+        assert_eq!(stream_out, b"halfway\n");
+        assert!(
+            crate::error_report::sentence(&err).contains("automatic replay is unsafe"),
+            "{err:#}"
+        );
+        assert_eq!(
+            crate::error_report::next_step(&err).as_deref(),
+            Some(super::super::EXEC_DISCONNECT_NEXT_STEP)
+        );
     }
 }

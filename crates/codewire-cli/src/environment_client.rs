@@ -1410,6 +1410,9 @@ pub(crate) fn display_client_error(error: ClientError) -> anyhow::Error {
         let trace_id = error.trace_id().map(str::to_owned);
         return PlanRequired::unnamed(plan_state, trace_id).into();
     }
+    if let Some(precondition) = crate::session_precondition::from_client_error(&error) {
+        return precondition.into();
+    }
     crate::commands::refusal::typed(error)
 }
 

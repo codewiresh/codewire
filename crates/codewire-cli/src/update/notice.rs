@@ -40,8 +40,11 @@ pub(crate) fn report(
     json: bool,
 ) -> anyhow::Result<()> {
     finish(start(command, matches, json), &result);
-    crate::plan_refusal::report(
-        crate::activation_refusal::report(crate::credit_refusal::report(result, json), json),
+    crate::session_precondition::report(
+        crate::plan_refusal::report(
+            crate::activation_refusal::report(crate::credit_refusal::report(result, json), json),
+            json,
+        ),
         json,
     )
 }

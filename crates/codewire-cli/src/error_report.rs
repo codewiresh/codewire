@@ -225,6 +225,14 @@ pub(crate) fn next_step(error: &anyhow::Error) -> Option<String> {
                 .downcast_ref::<SandboxEgressRefused>()
                 .map(SandboxEgressRefused::step)
         })
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<crate::session_precondition::SessionPreconditionError>()
+                })
+                .map(|precondition| precondition.step().to_owned())
+        })
         .or_else(|| error.chain().find_map(signed_out_step).map(str::to_owned))
 }
 
@@ -252,6 +260,11 @@ pub(crate) fn trace_id(error: &anyhow::Error) -> Option<&str> {
         if let Some(plan) = cause.downcast_ref::<crate::plan_refusal::PlanRequired>() {
             return plan.trace_id();
         }
+        if let Some(precondition) =
+            cause.downcast_ref::<crate::session_precondition::SessionPreconditionError>()
+        {
+            return precondition.trace_id();
+        }
         cause
             .downcast_ref::<codewire_client::ClientError>()
             .and_then(codewire_client::ClientError::trace_id)
@@ -267,6 +280,11 @@ pub(crate) fn sentence(error: &anyhow::Error) -> String {
     }
     if let Some(refused) = error.downcast_ref::<SandboxEgressRefused>() {
         return refused.to_string();
+    }
+    if let Some(precondition) = error.chain().find_map(|cause| {
+        cause.downcast_ref::<crate::session_precondition::SessionPreconditionError>()
+    }) {
+        return precondition.to_string();
     }
     // A context shows in the chain as its own Display, so the step is found
     // through the error (which reaches every context) and its one layer is

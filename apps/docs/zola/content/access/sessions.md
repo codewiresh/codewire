@@ -1,7 +1,7 @@
 ---
 title: Terminal sessions
 description: Run commands that outlive your terminal, attach and detach, stream logs, send input, and wait for exit in scripts.
-updated: 2026-12-16
+updated: 2026-12-28
 weight: 1
 aliases: ["/guides/sessions"]
 ---
@@ -76,6 +76,23 @@ cw wait app --session tests --timeout 10m
 ```
 
 `cw wait` succeeds only on exit code `0` after cleanup and output drain; timeouts or non-zero exits fail.
+
+## Reliable CI & long-running jobs {#reliable-ci}
+
+Use `cw exec` only for short, one-off commands. An ephemeral `cw exec` stream cannot reconnect after a network drop, and automatically replaying it is unsafe if the command may have mutated state.
+
+For CI pipelines and long-running jobs that must survive disconnects, launch a detached durable session, wait for its exit status, and read its saved output:
+
+```sh
+cw run --in app --name ci --no-tty --detach -- npm test
+cw wait app --session ci --timeout 15m
+cw logs app --session ci
+```
+
+When scripting session mutations with `--output json`, distinguish transient startup preconditions from uncertain dispatch outcomes:
+
+- `setup_not_ready` (`retryable: true`): environment setup is still finishing; check progress with `cw info app` and retry once ready.
+- `session_outcome_uncertain` (`retryable: false`): contact was lost after dispatch; inspect existing sessions with `cw ls app` (and `cw logs app --session NAME`) before retrying so you do not start duplicate jobs.
 
 ## Process cleanup and background servers
 
