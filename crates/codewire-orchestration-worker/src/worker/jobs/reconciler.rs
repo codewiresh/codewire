@@ -69,20 +69,35 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
         enqueue_stranded(&ctx.pool, JobKind::DestroyGc, stranded_destroys).await;
     }
 
-    // When D3B r2_hibernate jobs are enabled, sweep stranded hibernate stops.
+    // When D3B r2_hibernate jobs are enabled, sweep stranded hibernate stops
+    // (and any stranded stop when Temporal is disabled).
     if super::r2_hibernate_jobs_enabled() {
-        let stranded_hibernates: Vec<String> = sqlx::query_scalar(
-            "SELECT e.id
-               FROM public.environments e
-              WHERE e.desired_state = 'stopped'
-                AND e.state IN ('running', 'stopping')
-                AND e.stop_reason IN ('hibernate_user', 'hibernate_idle')
-                AND e.state_changed_at <= now() - make_interval(mins => $1)
-              LIMIT 100",
-        )
-        .bind(STRANDED_RESTORE_AFTER_MINUTES)
-        .fetch_all(&ctx.pool)
-        .await?;
+        let stranded_hibernates: Vec<String> = if super::temporal_disabled() {
+            sqlx::query_scalar(
+                "SELECT e.id
+                   FROM public.environments e
+                  WHERE e.desired_state = 'stopped'
+                    AND e.state IN ('running', 'stopping')
+                    AND e.state_changed_at <= now() - make_interval(mins => $1)
+                  LIMIT 100",
+            )
+            .bind(STRANDED_RESTORE_AFTER_MINUTES)
+            .fetch_all(&ctx.pool)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT e.id
+                   FROM public.environments e
+                  WHERE e.desired_state = 'stopped'
+                    AND e.state IN ('running', 'stopping')
+                    AND e.stop_reason IN ('hibernate_user', 'hibernate_idle')
+                    AND e.state_changed_at <= now() - make_interval(mins => $1)
+                  LIMIT 100",
+            )
+            .bind(STRANDED_RESTORE_AFTER_MINUTES)
+            .fetch_all(&ctx.pool)
+            .await?
+        };
 
         enqueue_stranded(&ctx.pool, JobKind::R2Hibernate, stranded_hibernates).await;
     }

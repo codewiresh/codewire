@@ -1550,7 +1550,7 @@ mod enabled {
             secrets: Arc::new(worker::secrets::SecretStore::from_env(pool)?),
             sandbox_cfg: worker::create::SandboxWorkerCfg::from_env(),
             confidential_storage: None,
-            temporal_trigger: trigger,
+            temporal_trigger: Some(trigger),
             credit_enforcement: Default::default(),
             idle_stop: Default::default(),
             unverified_signup_purge: worker::unverified_purge::UnverifiedSignupPurge {

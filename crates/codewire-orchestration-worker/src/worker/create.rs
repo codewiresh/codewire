@@ -3126,9 +3126,7 @@ pub(super) async fn refuse_for_no_capacity(
         refusal = %refusal.message,
         "workspace Pod scheduling refused"
     );
-    ctx.temporal_trigger
-        .trigger_environment(env_id, "reconcile")
-        .await
+    ctx.trigger_environment(env_id, "reconcile").await
 }
 
 /// Returns `true` when `error` was caused by a `kube::Client`'s internal

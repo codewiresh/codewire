@@ -347,7 +347,7 @@ fn parse_execution_loops() -> Vec<String> {
 fn build_execution_public_app(
     pool_db: PgPool,
     ctx: &worker::WorkerContext,
-    temporal_trigger: Arc<TemporalTrigger>,
+    temporal_trigger: Option<Arc<TemporalTrigger>>,
     drain: &Drain,
     session_secret: String,
     frontend_url: String,
@@ -533,24 +533,31 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         .context("initialize EU CellControlService mTLS client")?,
     );
 
-    let temporal_host_port = std::env::var("TEMPORAL_HOST_PORT")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .context("execution-cell mode requires local TEMPORAL_HOST_PORT")?;
-    let temporal_namespace =
-        std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_owned());
-    let temporal_task_queue =
-        std::env::var("TEMPORAL_TASK_QUEUE").unwrap_or_else(|_| DEFAULT_TASK_QUEUE.to_owned());
-    let temporal_trigger = Arc::new(
-        TemporalTrigger::connect(
-            &temporal_host_port,
-            &temporal_namespace,
-            &temporal_task_queue,
-        )
-        .await
-        .context("connect local cell Temporal trigger")?,
-    );
+    let temporal_settings = if worker::jobs::temporal_disabled() {
+        tracing::info!(
+            "execution cell: Temporal disabled (CODEWIRE_TEMPORAL_DISABLED=1); running on NVMe Postgres orchestration_jobs + reconciler"
+        );
+        None
+    } else {
+        let host_port = std::env::var("TEMPORAL_HOST_PORT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .context("execution-cell mode requires local TEMPORAL_HOST_PORT unless CODEWIRE_TEMPORAL_DISABLED=1")?;
+        let namespace =
+            std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_owned());
+        let task_queue =
+            std::env::var("TEMPORAL_TASK_QUEUE").unwrap_or_else(|_| DEFAULT_TASK_QUEUE.to_owned());
+        Some((host_port, namespace, task_queue))
+    };
+    let temporal_trigger = match temporal_settings.as_ref() {
+        Some((host_port, namespace, task_queue)) => Some(Arc::new(
+            TemporalTrigger::connect(host_port, namespace, task_queue)
+                .await
+                .context("connect local cell Temporal trigger")?,
+        )),
+        None => None,
+    };
 
     let preferred_api_servers =
         codewire_server_core::kube_api_dial::PreferredApiServers::from_env()?;
@@ -642,12 +649,24 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
     )
     .map(|started| started.leader_handle);
 
-    let temporal_handle = spawn_temporal_worker_for_role(
+    let temporal_handle = temporal_settings.map(|(host_port, namespace, task_queue)| {
+        spawn_temporal_worker_for_role(
+            ctx.clone(),
+            host_port,
+            namespace,
+            task_queue,
+            CellRole::Execution,
+            drain.begun(),
+        )
+    });
+    let jobs_worker_owner = format!(
+        "cell-{}-jobs-{}",
+        cell_config.cell_id.as_str(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let jobs_worker_handle = worker::jobs::runner::spawn_orchestration_job_worker(
         ctx.clone(),
-        temporal_host_port,
-        temporal_namespace,
-        temporal_task_queue,
-        CellRole::Execution,
+        jobs_worker_owner,
         drain.begun(),
     );
 
@@ -732,13 +751,20 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
         _ => None,
     };
 
+    let dispatch_executor: Arc<dyn codewire_orchestration_core::cell_control::CellCommandExecutor> =
+        match temporal_trigger {
+            Some(trigger) => trigger,
+            None => Arc::new(worker::jobs::dispatch::NativeJobCommandExecutor::new(
+                ctx.pool.clone(),
+            )),
+        };
     let dispatch_listener = match cell_config.cell_dispatch_server.as_ref() {
         Some(cfg) => Some(
             BoundCellDispatchListener::bind(
                 listeners.public_addr,
                 cell_config.cell_id.clone(),
                 cfg,
-                temporal_trigger,
+                dispatch_executor,
             )
             .await?,
         ),
@@ -777,11 +803,19 @@ pub async fn serve_execution_cell(cell_config: CellConfig) -> anyhow::Result<()>
 
     drain.begin(DRAIN_WINDOW);
     worker::loops::drain_background_workers(
-        Some(temporal_handle),
+        temporal_handle,
         leader_handle,
         worker::loops::BACKGROUND_SHUTDOWN_GRACE,
     )
     .await;
+    if tokio::time::timeout(worker::loops::BACKGROUND_SHUTDOWN_GRACE, jobs_worker_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "execution cell: orchestration_jobs worker did not finish within shutdown grace"
+        );
+    }
     served?;
 
     Ok(())

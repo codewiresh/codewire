@@ -76,9 +76,7 @@ pub(in crate::worker) async fn fail_create_for_container_start(
         reason = %failure.reason,
         "create ended: a workspace container could not start"
     );
-    ctx.temporal_trigger
-        .trigger_environment(env_id, "reconcile")
-        .await
+    ctx.trigger_environment(env_id, "reconcile").await
 }
 
 /// End a create that never ran, when its readiness wait ended for a cause

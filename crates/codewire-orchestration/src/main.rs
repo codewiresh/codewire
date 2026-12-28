@@ -478,10 +478,11 @@ async fn database(
     Ok((pool, lease_owner))
 }
 
-/// Where the Temporal worker and the trigger client connect. The worker is
-/// mandatory: it is the only env lifecycle execution path. A missing
-/// TEMPORAL_HOST_PORT is fatal (mirroring Go's requiresTemporal handling)
-/// rather than silently degrading.
+/// Where the Temporal worker and the trigger client connect when Temporal is
+/// enabled. Unless `CODEWIRE_TEMPORAL_DISABLED=1` is set explicitly, a missing
+/// `TEMPORAL_HOST_PORT` is fatal so a deployment cannot silently lose Temporal
+/// orchestration without opting into native `orchestration_jobs`-only mode.
+#[derive(Debug, PartialEq, Eq)]
 struct TemporalSettings {
     host_port: String,
     namespace: String,
@@ -489,29 +490,49 @@ struct TemporalSettings {
 }
 
 impl TemporalSettings {
-    fn from_env() -> anyhow::Result<Self> {
-        let host_port = std::env::var("TEMPORAL_HOST_PORT")
-            .ok()
+    fn from_env() -> anyhow::Result<Option<Self>> {
+        Self::from_values(
+            codewire_orchestration::worker::jobs::temporal_disabled(),
+            std::env::var("TEMPORAL_HOST_PORT").ok(),
+            std::env::var("TEMPORAL_NAMESPACE").ok(),
+            std::env::var("TEMPORAL_TASK_QUEUE").ok(),
+        )
+    }
+
+    fn from_values(
+        disabled: bool,
+        host_port: Option<String>,
+        namespace: Option<String>,
+        task_queue: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        if disabled {
+            return Ok(None);
+        }
+        let host_port = host_port
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "codewire-orchestration requires TEMPORAL_HOST_PORT (NATS is retired)"
+                    "codewire-orchestration requires TEMPORAL_HOST_PORT unless CODEWIRE_TEMPORAL_DISABLED=1"
                 )
             })?;
-        let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".into());
-        let task_queue = std::env::var("TEMPORAL_TASK_QUEUE")
-            .unwrap_or_else(|_| codewire_orchestration::temporal::DEFAULT_TASK_QUEUE.into());
-        Ok(Self {
+        let namespace = namespace
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "default".into());
+        let task_queue = task_queue
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| codewire_orchestration::temporal::DEFAULT_TASK_QUEUE.into());
+        Ok(Some(Self {
             host_port,
             namespace,
             task_queue,
-        })
+        }))
     }
 
-    /// The trigger client (reconciler enqueues + the #38 API write
-    /// endpoints) SignalWithStarts the environment workflow. Connection
-    /// failure is fatal — there is no fallback path.
+    /// Connect the Temporal trigger client. Connection failure is fatal when
+    /// Temporal is enabled.
     async fn connect_trigger(
         &self,
     ) -> anyhow::Result<Arc<codewire_orchestration::temporal::TemporalTrigger>> {
@@ -715,12 +736,15 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     let loops = env_list("WORKER_LOOPS");
 
     let temporal = TemporalSettings::from_env()?;
-    let temporal_trigger = temporal.connect_trigger().await?;
-    let TemporalSettings {
-        host_port,
-        namespace,
-        task_queue,
-    } = temporal;
+    let temporal_trigger = match temporal.as_ref() {
+        Some(settings) => Some(settings.connect_trigger().await?),
+        None => {
+            tracing::info!(
+                "Temporal disabled (CODEWIRE_TEMPORAL_DISABLED=1); running on NVMe Postgres orchestration_jobs + reconciler"
+            );
+            None
+        }
+    };
 
     // Ambient kube client (in-cluster or KUBECONFIG). Unavailable
     // mirrors the Go worker with a nil sandbox backend: setup health
@@ -966,15 +990,16 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             }
         });
     }
-    // Temporal worker (#36): runs the EnvironmentWorkflow + PortDnsWorkflow
-    // and their activities on the shared handlers.
-    let temporal_handle = codewire_orchestration::temporal::spawn_temporal_worker(
-        ctx.clone(),
-        host_port,
-        namespace,
-        task_queue,
-        drain.begun(),
-    );
+    // Temporal worker (#36): runs legacy workflows when Temporal is enabled.
+    let temporal_handle = temporal.map(|settings| {
+        codewire_orchestration::temporal::spawn_temporal_worker(
+            ctx.clone(),
+            settings.host_port,
+            settings.namespace,
+            settings.task_queue,
+            drain.begun(),
+        )
+    });
     // Durable NVMe Postgres orchestration_jobs worker (D3B, #8840): claims
     // jobs via FOR UPDATE SKIP LOCKED + pg_notify and drains cleanly on SIGTERM.
     let jobs_worker_owner = match lease_owner.key() {
@@ -1569,7 +1594,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     // leader_loop within a bounded grace period before exiting.
     drain.begin(DRAIN_WINDOW);
     worker::loops::drain_background_workers(
-        Some(temporal_handle),
+        temporal_handle,
         leader_handle,
         worker::loops::BACKGROUND_SHUTDOWN_GRACE,
     )
@@ -1901,5 +1926,40 @@ mod tests {
         assert!(!is_orchestration_ready(true, false));
         assert!(!is_orchestration_ready(false, true));
         assert!(is_orchestration_ready(true, true));
+    }
+
+    #[test]
+    fn temporal_settings_honors_disabled_flag_and_requires_host_when_enabled() {
+        assert_eq!(
+            TemporalSettings::from_values(true, None, None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            TemporalSettings::from_values(
+                true,
+                Some("temporal:7233".into()),
+                Some("custom".into()),
+                Some("custom-q".into()),
+            )
+            .unwrap(),
+            None
+        );
+        assert!(TemporalSettings::from_values(false, None, None, None).is_err());
+        assert!(TemporalSettings::from_values(false, Some("   ".into()), None, None).is_err());
+
+        let enabled = TemporalSettings::from_values(
+            false,
+            Some(" temporal:7233 ".into()),
+            Some("  ".into()),
+            None,
+        )
+        .unwrap()
+        .expect("enabled temporal settings");
+        assert_eq!(enabled.host_port, "temporal:7233");
+        assert_eq!(enabled.namespace, "default");
+        assert_eq!(
+            enabled.task_queue,
+            codewire_orchestration::temporal::DEFAULT_TASK_QUEUE
+        );
     }
 }

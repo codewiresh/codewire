@@ -1136,16 +1136,21 @@ async fn reconcile_pending_organization_deletions(ctx: &WorkerContext) {
             continue;
         }
 
+        let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() else {
+            tracing::warn!(
+                operation_id = operation.id,
+                organization_id = operation.organization_id,
+                generation = operation.generation,
+                "reconciler: organization deletion workflow skipped because Temporal is disabled"
+            );
+            continue;
+        };
         let input = super::organization_deletion::OrganizationDeletionWorkflowInput {
             operation_id: operation.id.clone(),
             organization_id: operation.organization_id.clone(),
             generation: operation.generation,
         };
-        if let Err(error) = ctx
-            .temporal_trigger
-            .trigger_organization_deletion(input)
-            .await
-        {
+        if let Err(error) = temporal_trigger.trigger_organization_deletion(input).await {
             tracing::warn!(
                 operation_id = operation.id,
                 organization_id = operation.organization_id,
@@ -1202,10 +1207,17 @@ async fn reconcile_pending_account_deletions(ctx: &WorkerContext) {
             );
             continue;
         }
+        let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() else {
+            tracing::warn!(
+                operation_id = operation.id,
+                "reconciler: account deletion workflow skipped because Temporal is disabled"
+            );
+            continue;
+        };
         let input = AccountDeletionWorkflowInput {
             operation_id: operation.id.clone(),
         };
-        if let Err(error) = ctx.temporal_trigger.trigger_account_deletion(input).await {
+        if let Err(error) = temporal_trigger.trigger_account_deletion(input).await {
             tracing::warn!(
                 operation_id = operation.id,
                 error = %error,

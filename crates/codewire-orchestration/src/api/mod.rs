@@ -122,9 +122,10 @@ pub struct ApiState {
     /// The preview proxy's pooled way into sandboxes, through their daemons
     /// (#4357).
     pub preview_upstream: preview::PreviewUpstream,
-    /// The lifecycle trigger: Temporal is the only orchestrator, so this
-    /// is always present (the binary fails fast if it can't connect).
-    pub temporal_trigger: Arc<TemporalTrigger>,
+    /// Lifecycle trigger for Temporal workflows; `None` when Temporal is
+    /// disabled (`CODEWIRE_TEMPORAL_DISABLED=1`) and lifecycle commands
+    /// dispatch natively through `public.orchestration_jobs`.
+    pub temporal_trigger: Option<Arc<TemporalTrigger>>,
     /// Tenant workload-secret store.
     pub secrets: Arc<SecretStore>,
     /// Session/bearer authenticator for the retained browser terminal and SSH

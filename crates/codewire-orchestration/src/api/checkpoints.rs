@@ -1024,11 +1024,13 @@ pub async fn restore_checkpoint_core(
                 }
                 return Ok(op);
             }
-            if owned_state
-                .temporal_trigger
-                .trigger_environment(&owned_environment_id, "restore")
-                .await
-                .is_err()
+            if super::environments::trigger_environment(
+                &owned_state,
+                &owned_environment_id,
+                "restore",
+            )
+            .await
+            .is_err()
             {
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(

@@ -14,6 +14,7 @@
 //!   propagation and `environment_lifecycle_journal` transition records.
 //! - Level-triggered reconciliation for stranded operations and expired leases.
 
+pub mod dispatch;
 pub mod executor;
 pub mod lifecycle_steps;
 pub mod reconciler;
@@ -32,6 +33,11 @@ pub const ORCHESTRATION_JOBS_CHANNEL: &str = "orchestration_jobs";
 
 /// Default maximum attempts before a job transitions to terminal `failed`.
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 10;
+
+/// Master switch disabling Temporal Server client/worker startup and forcing
+/// all migrated lifecycle, migration, and drain paths onto NVMe Postgres
+/// `orchestration_jobs` + reconciler (D3B Phase 3, #8840).
+pub const TEMPORAL_DISABLED_ENV: &str = "CODEWIRE_TEMPORAL_DISABLED";
 
 /// Feature flag enabling atomic transactional outbox dispatch of
 /// `JobKind::DestroyGc` on environment deletion (instead of Temporal trigger).
@@ -64,45 +70,73 @@ pub fn parse_bool_flag(raw: Option<&str>) -> bool {
     })
 }
 
+/// Evaluate a D3B job flag with `CODEWIRE_TEMPORAL_DISABLED` taking precedence.
+pub fn flag_enabled_or_temporal_disabled(temporal_disabled: bool, raw: Option<&str>) -> bool {
+    temporal_disabled || parse_bool_flag(raw)
+}
+
+/// Whether Temporal Server integration is disabled for this process.
+pub fn temporal_disabled() -> bool {
+    parse_bool_flag(std::env::var(TEMPORAL_DISABLED_ENV).ok().as_deref())
+}
+
 /// Whether environment deletion should enqueue `JobKind::DestroyGc` atomically
 /// inside the Postgres destroy transaction rather than firing a detached
 /// Temporal `"destroy"` signal.
 pub fn destroy_gc_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(DESTROY_GC_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(DESTROY_GC_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Whether admin cross-node migrations should enqueue `JobKind::LiveMigration`
 /// into `orchestration_jobs` rather than starting a Temporal workflow.
 pub fn migration_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(MIGRATION_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(MIGRATION_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Whether manual and idle hibernate should enqueue `JobKind::R2Hibernate`
 /// atomically inside the Postgres hibernate transaction rather than triggering
 /// a Temporal `"stop"` workflow.
 pub fn r2_hibernate_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(R2_HIBERNATE_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(R2_HIBERNATE_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Whether starting a stopped/hibernated environment should enqueue
 /// `JobKind::R2UffdWake` atomically inside `admit_start` rather than
 /// triggering a Temporal `"start"` workflow.
 pub fn r2_uffd_wake_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(R2_UFFD_WAKE_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(R2_UFFD_WAKE_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Whether non-confidential cold environment creates and retries should enqueue
 /// `JobKind::ColdOciPull` into `orchestration_jobs` rather than triggering a
 /// Temporal `"create"` workflow.
 pub fn cold_oci_pull_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(COLD_OCI_PULL_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(COLD_OCI_PULL_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Whether confidential SEV-SNP environment creates and retries should enqueue
 /// `JobKind::SevSnpBoot` into `orchestration_jobs` rather than triggering a
 /// Temporal `"create"` workflow.
 pub fn sev_snp_boot_jobs_enabled() -> bool {
-    parse_bool_flag(std::env::var(SEV_SNP_BOOT_JOBS_ENV).ok().as_deref())
+    flag_enabled_or_temporal_disabled(
+        temporal_disabled(),
+        std::env::var(SEV_SNP_BOOT_JOBS_ENV).ok().as_deref(),
+    )
 }
 
 /// Closed set of orchestration job kinds stored in `public.orchestration_jobs.kind`.

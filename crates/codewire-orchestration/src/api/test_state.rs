@@ -31,7 +31,7 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
             session_secret.clone(),
             Default::default(),
         ),
-        temporal_trigger: Arc::new(crate::temporal::offline_trigger().await),
+        temporal_trigger: Some(Arc::new(crate::temporal::offline_trigger().await)),
         secrets: Arc::new(crate::worker::secrets::SecretStore::new_for_test(
             pool.clone(),
             Arc::new(TestKekProvider),

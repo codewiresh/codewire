@@ -216,9 +216,13 @@ pub async fn migrate_environment_core(
         };
     }
 
+    let Some(temporal_trigger) = state.temporal_trigger.as_deref() else {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "Temporal is disabled and migration jobs are not enabled"
+        )));
+    };
     let start_result = if use_live {
-        state
-            .temporal_trigger
+        temporal_trigger
             .trigger_live_migrate_environment(LiveMigrateEnvironmentCommand {
                 environment_id: row.id.clone(),
                 target_node: target_node.clone(),
@@ -229,8 +233,7 @@ pub async fn migrate_environment_core(
             })
             .await
     } else {
-        state
-            .temporal_trigger
+        temporal_trigger
             .trigger_migrate_environment(MigrateEnvironmentCommand {
                 environment_id: row.id.clone(),
                 target_node: target_node.clone(),

@@ -369,7 +369,9 @@ pub(super) async fn claim_for_run(
     environment_id: &str,
     claim: &ClaimRun,
 ) -> anyhow::Result<i64> {
-    let trigger = &wctx.temporal_trigger;
+    let trigger = wctx.temporal_trigger.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("temporal trigger unavailable while Temporal is disabled")
+    })?;
     ActivityAuthority::claim_after_holder(
         &wctx.pool,
         environment_id,

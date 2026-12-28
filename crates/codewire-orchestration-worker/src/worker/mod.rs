@@ -134,9 +134,10 @@ pub struct WorkerContext {
     /// secrets or PostgreSQL key storage.
     pub confidential_storage:
         Option<std::sync::Arc<crate::confidential_storage::ConfidentialStorageManager>>,
-    /// Lifecycle trigger: the reconciler SignalWithStarts the
-    /// environment workflow (D3 — Temporal is the only trigger path).
-    pub temporal_trigger: std::sync::Arc<crate::temporal::TemporalTrigger>,
+    /// Lifecycle trigger for Temporal workflows; `None` when Temporal is
+    /// disabled (`CODEWIRE_TEMPORAL_DISABLED=1`) and all lifecycle actions
+    /// dispatch natively through `public.orchestration_jobs`.
+    pub temporal_trigger: Option<std::sync::Arc<crate::temporal::TemporalTrigger>>,
     /// Whether this deployment stops sandboxes that ran out of credit.
     pub credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     /// Whether this deployment stops idle sandboxes (#3384).
@@ -201,6 +202,18 @@ impl WorkerContext {
             .ok_or_else(|| anyhow::anyhow!("sandbox backend is not configured"))
     }
 
+    /// Dispatch an environment lifecycle command locally via Temporal when
+    /// enabled, or natively via `public.orchestration_jobs` when Temporal is
+    /// disabled.
+    async fn trigger_environment_local(&self, env_id: &str, action: &str) -> anyhow::Result<()> {
+        if let Some(trigger) = self.temporal_trigger.as_deref() {
+            return trigger.trigger_environment(env_id, action).await;
+        }
+        jobs::dispatch::enqueue_environment_action_job(&self.pool, env_id, action)
+            .await
+            .map(|_| ())
+    }
+
     /// Triggers an environment lifecycle command (`create`, `reconcile`,
     /// `destroy`, etc.) for a known target `cell_id`, routing remote-cell
     /// environments over mTLS via [`Self::cell_dispatcher`] and failing closed
@@ -212,10 +225,7 @@ impl WorkerContext {
         action: &str,
     ) -> anyhow::Result<()> {
         if self.cell_role.is_execution() {
-            return self
-                .temporal_trigger
-                .trigger_environment(env_id, action)
-                .await;
+            return self.trigger_environment_local(env_id, action).await;
         }
         route_environment_command(
             &self.cell_id,
@@ -223,7 +233,7 @@ impl WorkerContext {
             env_id,
             cell_id,
             action,
-            || self.temporal_trigger.trigger_environment(env_id, action),
+            || self.trigger_environment_local(env_id, action),
         )
         .await
     }
@@ -233,10 +243,7 @@ impl WorkerContext {
     /// remote-cell environment into the primary cluster's local Temporal.
     pub async fn trigger_environment(&self, env_id: &str, action: &str) -> anyhow::Result<()> {
         if self.cell_role.is_execution() {
-            return self
-                .temporal_trigger
-                .trigger_environment(env_id, action)
-                .await;
+            return self.trigger_environment_local(env_id, action).await;
         }
         let cell_id: Option<String> =
             sqlx::query_scalar("SELECT cell_id FROM environments WHERE id = $1")

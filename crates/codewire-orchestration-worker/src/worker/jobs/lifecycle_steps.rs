@@ -89,6 +89,12 @@ async fn run_r2_hibernate_execute(ctx: &WorkerContext, environment_id: &str) -> 
                     checkpoint: serde_json::json!({ "already_settled": true }),
                 };
             }
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(
+                    "generation currently claimed by another operation; retrying r2_hibernate"
+                        .to_owned(),
+                );
+            }
             return match ctx.trigger_environment(environment_id, "stop").await {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
@@ -213,6 +219,12 @@ async fn run_r2_uffd_wake_execute(
                 return StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "already_settled": true }),
                 };
+            }
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(
+                    "generation currently claimed by another operation; retrying r2_uffd_wake"
+                        .to_owned(),
+                );
             }
             return match ctx.trigger_environment(environment_id, "start").await {
                 Ok(()) => StepOutcome::Complete {
@@ -356,6 +368,11 @@ async fn run_boot_execute(ctx: &WorkerContext, op_kind: &str, environment_id: &s
                         checkpoint: serde_json::json!({ "already_settled": true }),
                     };
                 }
+                if ctx.temporal_trigger.is_none() {
+                    return StepOutcome::Retry(format!(
+                        "generation currently claimed by another operation; retrying {op_kind}"
+                    ));
+                }
                 return match ctx.trigger_environment(environment_id, "create").await {
                     Ok(()) => StepOutcome::Complete {
                         checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
@@ -456,19 +473,29 @@ async fn run_boot_finalize(
         };
     }
 
-    let authority =
-        match ActivityAuthority::claim_inline_booting(&ctx.pool, environment_id, op_kind).await {
-            Ok(Some(authority)) => authority,
-            Ok(None) => {
-                return match ctx.trigger_environment(environment_id, "reconcile").await {
-                    Ok(()) => StepOutcome::Complete {
-                        checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
-                    },
-                    Err(err) => StepOutcome::Retry(format!("{err:#}")),
-                };
+    let authority = match ActivityAuthority::claim_inline_booting(
+        &ctx.pool,
+        environment_id,
+        op_kind,
+    )
+    .await
+    {
+        Ok(Some(authority)) => authority,
+        Ok(None) => {
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(format!(
+                    "generation currently claimed by another operation; retrying {op_kind} finalize"
+                ));
             }
-            Err(err) => return StepOutcome::Retry(format!("{err:#}")),
-        };
+            return match ctx.trigger_environment(environment_id, "reconcile").await {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            };
+        }
+        Err(err) => return StepOutcome::Retry(format!("{err:#}")),
+    };
 
     let setup_identity = match SetupActivityIdentity::new(
         authority.operation_generation(),

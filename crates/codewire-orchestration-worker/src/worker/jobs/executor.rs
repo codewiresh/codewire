@@ -766,6 +766,12 @@ async fn run_destroy_gc_step(
                         checkpoint: serde_json::json!({ "already_settled": true }),
                     };
                 }
+                if ctx.temporal_trigger.is_none() {
+                    return StepOutcome::Retry(
+                        "generation currently claimed by another operation; retrying destroy_gc"
+                            .to_owned(),
+                    );
+                }
                 return match ctx.trigger_environment(environment_id, "destroy").await {
                     Ok(()) => StepOutcome::Complete {
                         checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use sqlx::postgres::PgListener;
 
+use super::dispatch::resolve_native_job_kind;
 use super::executor::{StepOutcome, retry_backoff};
 use super::lifecycle_steps::{
     EnvStateRow, classify_r2_hibernate_verify, classify_r2_uffd_wake_verify,
@@ -10,7 +11,8 @@ use super::lifecycle_steps::{
 use super::{
     COLD_OCI_PULL_JOBS_ENV, DESTROY_GC_JOBS_ENV, EnqueueJobRequest, EnqueueOutcome, JobKind,
     JobListFilter, JobState, JobStep, MIGRATION_JOBS_ENV, ORCHESTRATION_JOBS_CHANNEL,
-    R2_HIBERNATE_JOBS_ENV, R2_UFFD_WAKE_JOBS_ENV, SEV_SNP_BOOT_JOBS_ENV, parse_bool_flag, store,
+    R2_HIBERNATE_JOBS_ENV, R2_UFFD_WAKE_JOBS_ENV, SEV_SNP_BOOT_JOBS_ENV, TEMPORAL_DISABLED_ENV,
+    flag_enabled_or_temporal_disabled, parse_bool_flag, store,
 };
 use crate::worker::activity_authority::ActivityAuthority;
 
@@ -102,6 +104,84 @@ fn phase2_job_flags_follow_d3b_naming_and_initial_steps() {
         JobStep::Finalize,
     ] {
         assert_eq!(JobStep::parse(step.as_str()), Some(step));
+    }
+}
+
+#[test]
+fn temporal_disabled_flag_implies_all_d3b_job_flags() {
+    assert_eq!(TEMPORAL_DISABLED_ENV, "CODEWIRE_TEMPORAL_DISABLED");
+    assert!(flag_enabled_or_temporal_disabled(true, None));
+    assert!(flag_enabled_or_temporal_disabled(true, Some("0")));
+    assert!(flag_enabled_or_temporal_disabled(true, Some("false")));
+    assert!(flag_enabled_or_temporal_disabled(false, Some("1")));
+    assert!(flag_enabled_or_temporal_disabled(false, Some("true")));
+    assert!(!flag_enabled_or_temporal_disabled(false, None));
+    assert!(!flag_enabled_or_temporal_disabled(false, Some("0")));
+}
+
+#[test]
+fn resolve_native_job_kind_maps_supported_actions_and_rejects_unmigrated() {
+    assert_eq!(
+        resolve_native_job_kind("destroy", "running", "destroyed", "standard").unwrap(),
+        Some(JobKind::DestroyGc)
+    );
+    assert_eq!(
+        resolve_native_job_kind("stop", "running", "stopped", "standard").unwrap(),
+        Some(JobKind::R2Hibernate)
+    );
+    assert_eq!(
+        resolve_native_job_kind("start", "stopped", "started", "standard").unwrap(),
+        Some(JobKind::R2UffdWake)
+    );
+    assert_eq!(
+        resolve_native_job_kind("restore", "running", "started", "standard").unwrap(),
+        Some(JobKind::CheckpointRestore)
+    );
+    assert_eq!(
+        resolve_native_job_kind("create", "pending", "started", "standard").unwrap(),
+        Some(JobKind::ColdOciPull)
+    );
+    assert_eq!(
+        resolve_native_job_kind("create", "pending", "started", "confidential").unwrap(),
+        Some(JobKind::SevSnpBoot)
+    );
+
+    // Reconcile resolves based on desired_state + state + isolation_tier.
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "destroying", "destroyed", "standard").unwrap(),
+        Some(JobKind::DestroyGc)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "running", "stopped", "standard").unwrap(),
+        Some(JobKind::R2Hibernate)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "stopped", "stopped", "standard").unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "pending", "started", "standard").unwrap(),
+        Some(JobKind::ColdOciPull)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "creating", "started", "confidential").unwrap(),
+        Some(JobKind::SevSnpBoot)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "stopped", "started", "standard").unwrap(),
+        Some(JobKind::R2UffdWake)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "running", "started", "standard").unwrap(),
+        None
+    );
+
+    // Unmigrated actions fail closed when Temporal is disabled.
+    for action in ["resize", "retry_setup", "restart_sources", "unknown"] {
+        assert!(
+            resolve_native_job_kind(action, "running", "started", "standard").is_err(),
+            "expected action '{action}' to fail closed without Temporal"
+        );
     }
 }
 

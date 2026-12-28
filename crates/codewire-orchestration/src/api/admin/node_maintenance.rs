@@ -690,9 +690,31 @@ async fn dispatch_maintenance_migration(
     runtime_profile: String,
     target_node: String,
 ) -> Result<(), String> {
+    if crate::worker::jobs::migration_jobs_enabled() {
+        let mode = if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
+            "live"
+        } else {
+            "phase1"
+        };
+        let req = crate::worker::jobs::EnqueueJobRequest::new(
+            crate::worker::jobs::JobKind::NodeDrain,
+            &environment_id,
+        )
+        .with_environment_id(&environment_id)
+        .with_payload_field("target_node", serde_json::json!(target_node))
+        .with_payload_field("actor_user_id", serde_json::json!(actor_user_id))
+        .with_payload_field("mode", serde_json::json!(mode));
+        return crate::worker::jobs::store::enqueue_job(&state.pool, &req)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}"));
+    }
+
+    let Some(temporal_trigger) = state.temporal_trigger.as_deref() else {
+        return Err("Temporal is disabled and migration jobs are not enabled".to_owned());
+    };
     if runtime_profile == RUNTIME_PROFILE_METAL_V2 {
-        return state
-            .temporal_trigger
+        return temporal_trigger
             .trigger_live_migrate_environment(LiveMigrateEnvironmentCommand {
                 environment_id,
                 target_node,
@@ -705,8 +727,7 @@ async fn dispatch_maintenance_migration(
             .map(|_| ())
             .map_err(|error| format!("{error:#}"));
     }
-    state
-        .temporal_trigger
+    temporal_trigger
         .trigger_migrate_environment(MigrateEnvironmentCommand {
             environment_id,
             target_node,

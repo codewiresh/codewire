@@ -312,9 +312,7 @@ pub(in crate::worker) async fn fail_create_for_bound_secrets(
         reason = refusal.end.code(),
         "create ended: the Pod's selected bound secrets were refused at its first bind"
     );
-    ctx.temporal_trigger
-        .trigger_environment(env_id, "reconcile")
-        .await
+    ctx.trigger_environment(env_id, "reconcile").await
 }
 
 /// The refusal, when a readiness wait ended for it.
@@ -357,9 +355,7 @@ pub(in crate::worker) async fn fail_create_for_front_door_hosts(
         reason = "front_door_hosts_unserved",
         "create ended: the Pod's front door does not serve every host its selection needs"
     );
-    ctx.temporal_trigger
-        .trigger_environment(env_id, "reconcile")
-        .await
+    ctx.trigger_environment(env_id, "reconcile").await
 }
 
 #[cfg(test)]

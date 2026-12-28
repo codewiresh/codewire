@@ -1120,9 +1120,22 @@ pub(crate) struct StartEnvironmentResult {
     pub(crate) outcome: StartOutcomeCore,
 }
 
-/// Lifecycle trigger via local Temporal SignalWithStart (when the environment
-/// belongs to `state.local_cell_id`) or mTLS remote-cell dispatch (when the
-/// environment belongs to a remote execution cell such as `us-1`, #7669).
+async fn trigger_environment_local(
+    state: &ApiState,
+    env_id: &str,
+    action: &str,
+) -> anyhow::Result<()> {
+    if let Some(trigger) = state.temporal_trigger.as_deref() {
+        return trigger.trigger_environment(env_id, action).await;
+    }
+    crate::worker::jobs::dispatch::enqueue_environment_action_job(&state.pool, env_id, action)
+        .await
+        .map(|_| ())
+}
+
+/// Lifecycle trigger via local Temporal SignalWithStart (or native
+/// `orchestration_jobs` when Temporal is disabled) for `state.local_cell_id`,
+/// or mTLS remote-cell dispatch for a remote execution cell such as `us-1` (#7669).
 pub(crate) async fn trigger_environment_for_cell(
     state: &ApiState,
     env_id: &str,
@@ -1131,10 +1144,7 @@ pub(crate) async fn trigger_environment_for_cell(
 ) -> anyhow::Result<()> {
     let trimmed_cell = cell_id.trim();
     if trimmed_cell.is_empty() || trimmed_cell == state.local_cell_id.as_str() {
-        return state
-            .temporal_trigger
-            .trigger_environment(env_id, action)
-            .await;
+        return trigger_environment_local(state, env_id, action).await;
     }
 
     let target_cell = codewire_orchestration_core::cell_control::CellId::parse(trimmed_cell)
@@ -1157,9 +1167,10 @@ pub(crate) async fn trigger_environment_for_cell(
         })
 }
 
-/// Lifecycle trigger via Temporal SignalWithStart of the
-/// `environment/{id}` workflow, automatically routing remote-cell environments
-/// over mTLS when multi-cell dispatch or multiple regions are configured.
+/// Lifecycle trigger via local Temporal SignalWithStart (or native
+/// `orchestration_jobs` when Temporal is disabled), automatically routing
+/// remote-cell environments over mTLS when multi-cell dispatch or multiple
+/// regions are configured.
 pub(crate) async fn trigger_environment(
     state: &ApiState,
     env_id: &str,
@@ -1175,10 +1186,7 @@ pub(crate) async fn trigger_environment(
             return trigger_environment_for_cell(state, env_id, &cell_id, action).await;
         }
     }
-    state
-        .temporal_trigger
-        .trigger_environment(env_id, action)
-        .await
+    trigger_environment_local(state, env_id, action).await
 }
 
 /// The slice of `getEnvironment` the write handlers consume.
@@ -1823,7 +1831,25 @@ pub(crate) async fn stop_environment_core(
                 runtime.invalidate_environment_attestation(None, &env.id);
             }
             crate::daemon_rpc::invalidate_daemon_channels_for_environment(&env.id);
-            if trigger_environment(state, &env.id, "stop").await.is_err() {
+            let trimmed_cell = env.cell_id.trim();
+            let is_local_cell =
+                trimmed_cell.is_empty() || trimmed_cell == state.local_cell_id.as_str();
+            let use_native_stop_jobs =
+                is_local_cell && crate::worker::jobs::r2_hibernate_jobs_enabled();
+            let stop_dispatched = if use_native_stop_jobs {
+                let req = crate::worker::jobs::EnqueueJobRequest::new(
+                    crate::worker::jobs::JobKind::R2Hibernate,
+                    &env.id,
+                )
+                .with_environment_id(&env.id)
+                .with_payload_field("stop_reason", serde_json::json!("user"));
+                crate::worker::jobs::store::enqueue_job(&state.pool, &req)
+                    .await
+                    .is_ok()
+            } else {
+                trigger_environment(state, &env.id, "stop").await.is_ok()
+            };
+            if !stop_dispatched {
                 dispatch_ambiguous.store(true, Ordering::Release);
                 return Err(coded(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1849,7 +1875,21 @@ pub(crate) async fn stop_environment_core(
                         runtime.invalidate_environment_attestation(None, &child_id);
                     }
                     crate::daemon_rpc::invalidate_daemon_channels_for_environment(&child_id);
-                    if let Err(error) = trigger_environment(state, &child_id, "stop").await {
+                    let child_err = if use_native_stop_jobs {
+                        let req = crate::worker::jobs::EnqueueJobRequest::new(
+                            crate::worker::jobs::JobKind::R2Hibernate,
+                            &child_id,
+                        )
+                        .with_environment_id(&child_id)
+                        .with_payload_field("stop_reason", serde_json::json!("user"));
+                        crate::worker::jobs::store::enqueue_job(&state.pool, &req)
+                            .await
+                            .err()
+                            .map(anyhow::Error::from)
+                    } else {
+                        trigger_environment(state, &child_id, "stop").await.err()
+                    };
+                    if let Some(error) = child_err {
                         tracing::warn!(
                             parent_id = %env.id,
                             child_id = %child_id,
