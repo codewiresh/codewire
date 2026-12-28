@@ -220,18 +220,50 @@ fi
 
 built_from_for() {
   local family="$1"
+  local reference="${2:-}"
   local value_var="CODEWIRE_BUILT_FROM_${family^^}" value
+  local fp_var="CODEWIRE_IMAGE_FINGERPRINT_${family^^}" fp
   # A family name may hold a hyphen (pod-runtime); a variable name may not.
   value_var="${value_var//-/_}"
+  fp_var="${fp_var//-/_}"
   value="${!value_var:-$GITHUB_SHA}"
+  fp="${!fp_var:-}"
   [[ "$value" =~ ^[0-9a-f]{40}$ \
     && "$value" != 0000000000000000000000000000000000000000 ]] || {
     echo "Runtime built-from source for $family is invalid" >&2
     return 1
   }
   if [ "$value" != "$GITHUB_SHA" ] && [ "$value" != "$deploy_baseline" ]; then
-    echo "Runtime built-from source for $family is neither the workflow source nor the certified deployed baseline" >&2
-    return 1
+    if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
+      if ! git -C "$ROOT" merge-base --is-ancestor "$value" "$GITHUB_SHA" 2>/dev/null; then
+        echo "Runtime built-from source for $family ($value) is not an ancestor of $GITHUB_SHA" >&2
+        return 1
+      fi
+      if [[ "$sign_target" == delivery && -n "$reference" ]]; then
+        if ! run_cosign false verify \
+            --key "$public_key" \
+            --insecure-ignore-tlog \
+            --new-bundle-format=true \
+            --annotations "dev.codewire.image-family=$family" \
+            --annotations "dev.codewire.verified=main-ci" \
+            --annotations "dev.codewire.built-from-sha=$value" \
+            "$reference" >/dev/null 2>&1 \
+          && ! run_cosign false verify \
+            --key "$public_key" \
+            --insecure-ignore-tlog \
+            --new-bundle-format=true \
+            --annotations "dev.codewire.image-family=$family" \
+            --annotations "dev.codewire.verified=main-ci" \
+            --annotations "dev.codewire.source-sha=$value" \
+            "$reference" >/dev/null 2>&1; then
+          echo "Runtime built-from source for $family ($value) lacks a prior verified main-ci Cosign signature on $reference" >&2
+          return 1
+        fi
+      fi
+    else
+      echo "Runtime built-from source for $family is neither the workflow source nor the certified deployed baseline" >&2
+      return 1
+    fi
   fi
   printf '%s\n' "$value"
 }
@@ -404,12 +436,12 @@ sign_family() {
   token_dir="$work/sign-$family"
   mkdir -m 0700 "$token_dir"
   digest="${harbor_ref##*@}"
-  built_from="$(built_from_for "$family")"
   if [[ "$sign_target" == delivery || "$sign_target" == single ]]; then
     reference="$harbor_ref"
   else
     reference="$GHCR_HOST/codewiresh/${family}@${digest}"
   fi
+  built_from="$(built_from_for "$family" "$reference")"
   verify_native_attestations "$family" "$reference" "$built_from"
   sign_reference "$family" "$reference" "$built_from"
 }

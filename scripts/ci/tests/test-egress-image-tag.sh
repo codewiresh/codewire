@@ -177,9 +177,17 @@ disk="registry.example.invalid/codewire/workspace-disk@sha256:$(printf 'e%.0s' {
 if "$DISK_SCRIPT" tag "$pod" "$fingerprint" >/dev/null 2>&1; then
   fail 'the workspace disk wrapper tagged a pod-runtime reference'
 fi
-if CODEWIRE_SIGNED_IMAGE_REPOSITORY=codewire/mesh "$SCRIPT" exists "$fingerprint" >/dev/null 2>&1; then
+if CODEWIRE_SIGNED_IMAGE_REPOSITORY=codewire/unknown-repo "$SCRIPT" exists "$fingerprint" >/dev/null 2>&1; then
   fail 'another repository was accepted'
 fi
 [[ ! -s "$FAKE_DOCKER_LOG" ]] || fail 'a refused repository or reference reached the registry'
+
+for runtime_family in dashboard derp daemon services mesh; do
+  runtime_ref="registry.example.invalid/codewire/${runtime_family}@sha256:6666666666666666666666666666666666666666666666666666666666666666"
+  CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/${runtime_family}" "$SCRIPT" tag "$runtime_ref" "$fingerprint" \
+    | grep -Fq "Tagged $runtime_ref" || fail "the ${runtime_family} runtime image was not tagged"
+  [[ "$(cat "$FAKE_REGISTRY/${runtime_family}_fp-$fingerprint")" == "${runtime_ref##*@}" ]] ||
+    fail "the ${runtime_family} fp tag does not name its image"
+done
 
 printf '[test-egress-image-tag] create-only fingerprint tags passed\n'

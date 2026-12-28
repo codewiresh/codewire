@@ -38,6 +38,8 @@ source "$ROOT/scripts/ci/setup/trusted-buildkit.sh"
 readonly BUILDKIT_IMAGE='docker.io/moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5'
 readonly PROVENANCE_BUILDER_ID="$PIPELINE_BUILDER_ID"
 readonly PUBLISH_REGISTRY_HOST="${CODEWIRE_IMAGE_REGISTRY:?set to the image registry host}"
+readonly COSIGN_IMAGE="$PUBLISH_REGISTRY_HOST/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
+readonly RUNTIME_PUBLIC_KEY="${CODEWIRE_RUNTIME_SIGNING_PUB:-$ROOT/scripts/ci/trust/codewire-runtime-signing.pub}"
 
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
@@ -108,8 +110,14 @@ builder="codewire-runtime-${runtime_group}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_
 # 50466, 50419, 50005). It is removed; the registry credentials, the Docker
 # config and the BuildKit keys are still shredded. The timings go to the log,
 # so the next delivery shows where the tail went.
+cosign_binary=''
+cosign_container=''
+
 cleanup() {
   local started=$SECONDS builder_seconds outputs_seconds
+  if [ -n "$cosign_container" ]; then
+    docker rm -f "$cosign_container" >/dev/null 2>&1 || true
+  fi
   DOCKER_CONFIG="$docker_config" docker buildx rm --force "$builder" \
     >/dev/null 2>&1 || true
   builder_seconds=$((SECONDS - started))
@@ -121,6 +129,31 @@ cleanup() {
     "$builder_seconds" "$outputs_seconds" "$((SECONDS - started - builder_seconds - outputs_seconds))" >&2
 }
 trap cleanup EXIT
+
+ensure_cosign_binary() {
+  if [ -n "$cosign_binary" ]; then
+    return 0
+  fi
+  if [ -n "${CODEWIRE_COSIGN_BIN:-}" ]; then
+    cosign_binary="$CODEWIRE_COSIGN_BIN"
+    return 0
+  fi
+  docker image inspect --format '{{.Id}}' "$COSIGN_IMAGE" >/dev/null 2>&1 || {
+    echo 'Approved Cosign image was not preloaded by protected infrastructure' >&2
+    return 1
+  }
+  cosign_container="$(docker create --pull=never "$COSIGN_IMAGE" version)" || return 1
+  [[ "$cosign_container" =~ ^[a-f0-9]{12,64}$ ]] || {
+    echo 'Approved Cosign extraction container has an invalid identity' >&2
+    return 1
+  }
+  docker cp "$cosign_container:/ko-app/cosign" "$work/cosign" >/dev/null || return 1
+  docker rm -f "$cosign_container" >/dev/null 2>&1 || true
+  cosign_container=''
+  [[ -f "$work/cosign" && ! -L "$work/cosign" && -s "$work/cosign" ]] || return 1
+  chmod 0500 "$work/cosign"
+  cosign_binary="$work/cosign"
+}
 
 builder_ready=0
 ensure_buildx_builder() {
@@ -272,6 +305,57 @@ remote_candidate_has_release_identity() {
   fi
 }
 
+# Resolve a previously published and verified :fp-<fingerprint> candidate for
+# one family, prove its Cosign main-ci signature, Git lineage, OS-scan pass
+# signature, and OCI release identity, and pin the new source tag to the same
+# immutable digest without rebuilding. Any failure fails closed so the caller
+# falls back to carry-forward or a full source build.
+fp_reuse_one() {
+  local image_name="$1"
+  local fingerprint="$2"
+  local repository="$PUBLISH_REGISTRY_HOST/codewire/$image_name"
+  local head_ref="$repository:$GITHUB_SHA"
+  local result_json="$work/fp-reuse-${image_name}.json"
+  local digest built_from_sha head_digest
+
+  runtime_registry_login || return 1
+  ensure_cosign_binary || return 1
+  if ! DOCKER_CONFIG="$docker_config" \
+      CODEWIRE_COSIGN_BIN="$cosign_binary" \
+      python3 -I -B "$ROOT/scripts/ci/images/verify-fp-reuse.py" check \
+        --family "$image_name" \
+        --fingerprint "$fingerprint" \
+        --head-sha "$GITHUB_SHA" \
+        --public-key "$RUNTIME_PUBLIC_KEY" \
+        --registry "$PUBLISH_REGISTRY_HOST" \
+        --repo "$ROOT" \
+        --strict >"$result_json"; then
+    return 1
+  fi
+  digest="$(jq -er '.digest | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$result_json")" || return 1
+  built_from_sha="$(jq -er '.builtFromSha | select(type == "string" and test("^[0-9a-f]{40}$"))' "$result_json")" || return 1
+
+  if ! remote_candidate_has_release_identity "$repository@$digest" "$built_from_sha"; then
+    echo "Content-hash candidate $image_name ($digest) did not preserve its release identity for $built_from_sha" >&2
+    return 1
+  fi
+
+  if head_digest="$(inspect_source_digest "$head_ref")"; then
+    if [ "$head_digest" != "$digest" ]; then
+      echo "Refusing to replace immutable image tag $head_ref: expected $digest, found $head_digest" >&2
+      return 1
+    fi
+  else
+    DOCKER_CONFIG="$docker_config" docker buildx imagetools create \
+      --tag "$head_ref" "$repository@$digest" >/dev/null || return 1
+  fi
+
+  printf '%s_candidate_ref=%s\n' "$image_name" "$repository@$digest" >>"$GITHUB_OUTPUT"
+  printf '%s_built_from=%s\n' "$image_name" "$built_from_sha" >>"$GITHUB_OUTPUT"
+  printf 'Reused verified fp-%s %s image: %s@%s (built from %s)\n' \
+    "$fingerprint" "$image_name" "$repository" "$digest" "$built_from_sha"
+}
+
 # Resolve the previous deploy's exact candidate for one certified-unaffected
 # family, prove its local release identity, and pin the new source tag to the
 # same immutable digest so the shared Bake transaction never rebuilds it. Any
@@ -380,10 +464,37 @@ build_one() {
   printf '%s_built_from=%s\n' "$image_name" "$GITHUB_SHA" >>"$GITHUB_OUTPUT"
 }
 
-# Carries resolve first so their new immutable source tags exist before the
+# First attempt fail-closed content-hash (:fp-<fingerprint>) reuse for any
+# family whose planner fingerprint was supplied. Families that reuse an exact
+# verified digest drop out of both carry-forward and the Bake build set.
+declare -a fp_reused_families=()
+declare -a remaining_carried=()
+declare -a remaining_build=()
+
+for family in "${image_families[@]}"; do
+  fp_var="CODEWIRE_IMAGE_FINGERPRINT_${family^^}"
+  fp_var="${fp_var//-/_}"
+  fp="${!fp_var:-}"
+  if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
+    if fp_reuse_one "$family" "$fp"; then
+      fp_reused_families+=("$family")
+      continue
+    fi
+    printf 'Content-hash reuse of %s (fp-%s) failed closed; falling back\n' "$family" "$fp" >&2
+  fi
+  if is_carried "$family"; then
+    remaining_carried+=("$family")
+  else
+    remaining_build+=("$family")
+  fi
+done
+carried_families=(${remaining_carried[@]+"${remaining_carried[@]}"})
+build_families=(${remaining_build[@]+"${remaining_build[@]}"})
+
+# Carries resolve next so their new immutable source tags exist before the
 # Bake transaction computes its missing set. A carry that fails closed joins
 # the source-build set instead of weakening the exact-image contract.
-resolved_carried=()
+resolved_carried=(${fp_reused_families[@]+"${fp_reused_families[@]}"})
 for family in ${carried_families[@]+"${carried_families[@]}"}; do
   if carry_one "$family"; then
     resolved_carried+=("$family")
@@ -444,9 +555,13 @@ else
   build_one pod-runtime images/pod-runtime/Dockerfile 0 "$pod_context"
 fi
 
-if [ "${#carried_families[@]}" -gt 0 ]; then
+if [ "${#fp_reused_families[@]}" -gt 0 ]; then
+  printf 'Reused %d exact content-hashed runtime image(s) via verified fp tags: %s\n' \
+    "${#fp_reused_families[@]}" "${fp_reused_families[*]}"
+fi
+if [ "${#carried_families[@]}" -gt "${#fp_reused_families[@]}" ]; then
   printf 'Carried forward %d exact runtime image(s) from deployed source %s: %s\n' \
-    "${#carried_families[@]}" "$baseline_sha" "${carried_families[*]}"
+    "$(( ${#carried_families[@]} - ${#fp_reused_families[@]} ))" "$baseline_sha" "${carried_families[*]}"
 fi
 printf 'Materialized the exact %s runtime candidates (%s) and verified every candidate locally\n' \
   "$runtime_group" "${image_families[*]}"

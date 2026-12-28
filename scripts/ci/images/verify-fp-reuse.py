@@ -37,6 +37,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -223,7 +224,9 @@ def verify_cosign_main_signature(
             continue
         if optional.get("dev.codewire.verified") != "main-ci":
             continue
-        sha = optional.get("dev.codewire.source-sha")
+        sha = optional.get("dev.codewire.built-from-sha")
+        if not (isinstance(sha, str) and HEX40_RE.fullmatch(sha) and sha != "0" * 40):
+            sha = optional.get("dev.codewire.source-sha")
         if isinstance(sha, str) and HEX40_RE.fullmatch(sha) and sha != "0" * 40:
             if sha not in source_shas:
                 source_shas.append(sha)
@@ -526,6 +529,260 @@ def write_github_output(result: dict[str, Any]) -> None:
         handle.writelines(lines)
 
 
+def _parse_rfc3339_utc(value: str) -> datetime | None:
+    if not RFC3339_UTC_RE.fullmatch(value):
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def check_os_scan_reuse(
+    *,
+    family: str,
+    ref: str,
+    public_key: Path,
+    expected_scanner: str = EXPECTED_OS_SCAN_SUPPLYCHAIN,
+    max_db_age_hours: int = 120,
+    now_utc: datetime | None = None,
+    cosign_bin: str = "cosign",
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed check whether an exact digest already has a fresh os-scan=pass signature."""
+    if family not in FAMILY_SPECS:
+        raise ValueError(f"unsupported family: {family}")
+    spec = FAMILY_SPECS[family]
+    if not spec.os_scan_required:
+        raise ValueError(f"family {family} does not use OS-package scans")
+    if "@" not in ref or not DIGEST_RE.fullmatch(ref.rsplit("@", 1)[1]):
+        raise ValueError(f"ref must be an exact digest reference, got {ref!r}")
+    if not HEX40_RE.fullmatch(expected_scanner):
+        raise ValueError(f"invalid expected_scanner revision: {expected_scanner!r}")
+    if not public_key.is_file() or public_key.is_symlink():
+        raise ValueError(f"public key is missing or a symlink: {public_key}")
+    if max_db_age_hours < 0:
+        raise ValueError(f"max_db_age_hours must be non-negative, got {max_db_age_hours}")
+
+    os_scan, scan_err = verify_cosign_os_scan(
+        ref,
+        spec,
+        public_key,
+        expected_scanner,
+        cosign_bin=cosign_bin,
+        env=env,
+    )
+    if os_scan is None:
+        return {
+            "reusable": False,
+            "family": spec.manifest_name,
+            "ref": ref,
+            "osScan": None,
+            "reason": "stale_os_scan",
+            "detail": scan_err or "OS-scan pass signature missing or stale",
+        }
+
+    db_built_str = os_scan.get("dbBuilt")
+    db_built_dt = _parse_rfc3339_utc(db_built_str) if isinstance(db_built_str, str) else None
+    if db_built_dt is None:
+        return {
+            "reusable": False,
+            "family": spec.manifest_name,
+            "ref": ref,
+            "osScan": None,
+            "reason": "invalid_os_scan_timestamp",
+            "detail": f"invalid os-scan db-built timestamp: {db_built_str!r}",
+        }
+
+    if max_db_age_hours > 0:
+        reference_now = now_utc or datetime.now(timezone.utc)
+        age = reference_now - db_built_dt
+        if age < timedelta(minutes=-5) or age > timedelta(hours=max_db_age_hours):
+            return {
+                "reusable": False,
+                "family": spec.manifest_name,
+                "ref": ref,
+                "osScan": os_scan,
+                "reason": "expired_os_scan_db",
+                "detail": (
+                    f"os-scan db-built {db_built_str} is outside allowed age "
+                    f"({max_db_age_hours}h) at {reference_now.isoformat()}"
+                ),
+            }
+
+    return {
+        "reusable": True,
+        "family": spec.manifest_name,
+        "ref": ref,
+        "osScan": os_scan,
+        "reason": "verified",
+        "detail": f"reused verified os-scan=pass on {ref} (dbBuilt={db_built_str})",
+    }
+
+
+def check_ghcr_mirror_reuse(
+    *,
+    bundle_path: Path,
+    public_key: Path,
+    built_from_by_family: dict[str, str],
+    skopeo_runner: str = "scripts/ci/images/run-skopeo-container.sh",
+    cosign_bin: str = "cosign",
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed check whether all 5 runtime bundle digests are already mirrored & signed in GHCR."""
+    if not bundle_path.is_file() or bundle_path.is_symlink():
+        raise ValueError(f"bundle is missing or a symlink: {bundle_path}")
+    if not public_key.is_file() or public_key.is_symlink():
+        raise ValueError(f"public key is missing or a symlink: {public_key}")
+
+    try:
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "reusable": False,
+            "reason": "invalid_bundle",
+            "detail": f"cannot parse runtime image bundle: {exc}",
+            "families": {},
+        }
+
+    images = bundle.get("images")
+    if not isinstance(images, list) or len(images) != 5:
+        return {
+            "reusable": False,
+            "reason": "invalid_bundle",
+            "detail": "runtime bundle must contain exactly 5 images",
+            "families": {},
+        }
+
+    run_env = os.environ.copy() if env is None else env.copy()
+    run_env.pop("BAO_ADDR", None)
+    run_env.pop("BAO_TOKEN", None)
+    run_env.setdefault("GOMAXPROCS", "2")
+
+    required_families = {"dashboard", "derp", "daemon", "services", "mesh"}
+    seen_families: set[str] = set()
+    family_results: dict[str, dict[str, Any]] = {}
+
+    for entry in images:
+        if not isinstance(entry, dict):
+            return {
+                "reusable": False,
+                "reason": "invalid_bundle",
+                "detail": "malformed runtime bundle entry",
+                "families": family_results,
+            }
+        family = entry.get("family")
+        harbor_ref = entry.get("ref")
+        if family not in required_families or not isinstance(harbor_ref, str) or "@" not in harbor_ref:
+            return {
+                "reusable": False,
+                "reason": "invalid_bundle",
+                "detail": f"unsupported bundle family or ref: {family!r} {harbor_ref!r}",
+                "families": family_results,
+            }
+        seen_families.add(family)
+        digest = harbor_ref.rsplit("@", 1)[1]
+        if not DIGEST_RE.fullmatch(digest):
+            return {
+                "reusable": False,
+                "reason": "invalid_digest",
+                "detail": f"invalid digest for {family}: {digest!r}",
+                "families": family_results,
+            }
+        built_from = built_from_by_family.get(family, "")
+        if not HEX40_RE.fullmatch(built_from) or built_from == "0" * 40:
+            return {
+                "reusable": False,
+                "reason": "missing_built_from",
+                "detail": f"missing or invalid built-from SHA for {family}: {built_from!r}",
+                "families": family_results,
+            }
+
+        ghcr_ref = f"ghcr.io/codewiresh/{family}@{digest}"
+        inspect_proc = subprocess.run(
+            [skopeo_runner, "inspect", "--no-creds", "--format", "{{.Digest}}", f"docker://{ghcr_ref}"],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            check=False,
+        )
+        if inspect_proc.returncode != 0 or inspect_proc.stdout.strip() != digest:
+            family_results[family] = {
+                "reusable": False,
+                "ghcrRef": ghcr_ref,
+                "reason": "ghcr_digest_absent",
+                "detail": (inspect_proc.stderr or inspect_proc.stdout).strip()[:200],
+            }
+            return {
+                "reusable": False,
+                "reason": "ghcr_digest_absent",
+                "detail": f"{family} not anonymously present in GHCR at {ghcr_ref}",
+                "families": family_results,
+            }
+
+        cosign_proc = subprocess.run(
+            [
+                cosign_bin,
+                "verify",
+                "--key",
+                str(public_key),
+                "--insecure-ignore-tlog",
+                "--new-bundle-format=true",
+                "--annotations",
+                f"dev.codewire.image-family={family}",
+                "--annotations",
+                "dev.codewire.verified=main-ci",
+                "--annotations",
+                f"dev.codewire.built-from-sha={built_from}",
+                "--output",
+                "json",
+                ghcr_ref,
+            ],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            check=False,
+        )
+        if cosign_proc.returncode != 0:
+            family_results[family] = {
+                "reusable": False,
+                "ghcrRef": ghcr_ref,
+                "reason": "ghcr_signature_absent",
+                "detail": (cosign_proc.stderr or cosign_proc.stdout).strip()[:200],
+            }
+            return {
+                "reusable": False,
+                "reason": "ghcr_signature_absent",
+                "detail": f"{family} lacks verified main-ci Cosign signature in GHCR at {ghcr_ref}",
+                "families": family_results,
+            }
+        family_results[family] = {
+            "reusable": True,
+            "ghcrRef": ghcr_ref,
+            "builtFromSha": built_from,
+            "reason": "verified",
+        }
+
+    if seen_families != required_families:
+        return {
+            "reusable": False,
+            "reason": "incomplete_bundle",
+            "detail": f"missing families in bundle: {sorted(required_families - seen_families)}",
+            "families": family_results,
+        }
+
+    return {
+        "reusable": True,
+        "reason": "verified",
+        "detail": "all 5 exact runtime digests are already mirrored and signed in GHCR",
+        "families": family_results,
+    }
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -552,26 +809,86 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Exit non-zero when the image is not reusable",
     )
+
+    os_scan_p = sub.add_parser(
+        "check-os-scan",
+        help="Check whether an exact Harbor digest already has a fresh verified os-scan=pass signature",
+    )
+    os_scan_p.add_argument("--family", required=True, choices=tuple(FAMILY_SPECS))
+    os_scan_p.add_argument("--ref", required=True)
+    os_scan_p.add_argument("--public-key", type=Path, required=True)
+    os_scan_p.add_argument("--expected-scanner", default=EXPECTED_OS_SCAN_SUPPLYCHAIN)
+    os_scan_p.add_argument("--max-db-age-hours", type=int, default=120)
+    os_scan_p.add_argument("--now", default=None, help="Optional RFC3339 UTC timestamp for testing")
+    os_scan_p.add_argument("--github-output", action="store_true")
+    os_scan_p.add_argument("--strict", action="store_true")
+
+    ghcr_p = sub.add_parser(
+        "check-ghcr-mirror",
+        help="Check whether all 5 runtime bundle digests are already mirrored and signed in GHCR",
+    )
+    ghcr_p.add_argument("--bundle", type=Path, required=True)
+    ghcr_p.add_argument("--public-key", type=Path, required=True)
+    ghcr_p.add_argument(
+        "--built-from",
+        action="append",
+        default=[],
+        help="Per-family built-from SHA in family=sha format (required for all 5 families)",
+    )
+    ghcr_p.add_argument("--github-output", action="store_true")
+    ghcr_p.add_argument("--strict", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     try:
-        result = check_fp_reuse(
-            family=args.family,
-            fingerprint=args.fingerprint,
-            head_sha=args.head_sha,
-            public_key=args.public_key,
-            registry=args.registry,
-            repo=args.repo,
-            expected_scanner=args.expected_scanner,
-            digest_override=args.digest,
-            docker_bin=os.environ.get("DOCKER_BIN", "docker"),
-            cosign_bin=os.environ.get("CODEWIRE_COSIGN_BIN", "cosign"),
-            git_bin=os.environ.get("GIT_BIN", "git"),
-            tag_resolver=os.environ.get("CODEWIRE_FP_TAG_RESOLVER") or None,
-        )
+        if args.command == "check":
+            result = check_fp_reuse(
+                family=args.family,
+                fingerprint=args.fingerprint,
+                head_sha=args.head_sha,
+                public_key=args.public_key,
+                registry=args.registry,
+                repo=args.repo,
+                expected_scanner=args.expected_scanner,
+                digest_override=args.digest,
+                docker_bin=os.environ.get("DOCKER_BIN", "docker"),
+                cosign_bin=os.environ.get("CODEWIRE_COSIGN_BIN", "cosign"),
+                git_bin=os.environ.get("GIT_BIN", "git"),
+                tag_resolver=os.environ.get("CODEWIRE_FP_TAG_RESOLVER") or None,
+            )
+        elif args.command == "check-os-scan":
+            now_utc = None
+            if args.now is not None:
+                now_utc = _parse_rfc3339_utc(args.now)
+                if now_utc is None:
+                    raise ValueError(f"invalid --now RFC3339 UTC timestamp: {args.now!r}")
+            result = check_os_scan_reuse(
+                family=args.family,
+                ref=args.ref,
+                public_key=args.public_key,
+                expected_scanner=args.expected_scanner,
+                max_db_age_hours=args.max_db_age_hours,
+                now_utc=now_utc,
+                cosign_bin=os.environ.get("CODEWIRE_COSIGN_BIN", "cosign"),
+            )
+        else:
+            built_from_map: dict[str, str] = {}
+            for item in args.built_from:
+                if "=" not in item:
+                    raise ValueError(f"invalid --built-from entry (expected family=sha): {item!r}")
+                fam, sha = item.split("=", 1)
+                built_from_map[fam] = sha
+            result = check_ghcr_mirror_reuse(
+                bundle_path=args.bundle,
+                public_key=args.public_key,
+                built_from_by_family=built_from_map,
+                skopeo_runner=os.environ.get(
+                    "SKOPEO_RUNNER", str(ROOT / "scripts/ci/images/run-skopeo-container.sh")
+                ),
+                cosign_bin=os.environ.get("CODEWIRE_COSIGN_BIN", "cosign"),
+            )
     except ValueError as exc:
         print(f"verify-fp-reuse: ERROR: {exc}", file=sys.stderr)
         return 2

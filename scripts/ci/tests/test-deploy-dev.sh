@@ -660,8 +660,12 @@ scan_steps="$(awk '
 scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
 [[ "$scan_best_effort" -eq 4 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
   fail "an image scan, pass-signing, or upload step does not continue so cleanup and artifact upload still run"
-grep -Fxq '    needs: [publish-runtime-images]' <<<"$scan_job" ||
-  fail "scan-runtime-images-os does not run strictly after publish-runtime-images"
+grep -Fxq '    needs: [deploy-selection, publish-runtime-images]' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not run strictly after deploy-selection and publish-runtime-images"
+grep -Fq 'verify-fp-reuse.py check-os-scan' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not check for existing verified os-scan=pass signatures"
+grep -Fq 'verify-fp-reuse.py check-ghcr-mirror' <<<"$mirror_job" ||
+  fail "mirror-runtime-images-ghcr does not check for existing mirrored and signed GHCR digests"
 [[ "$(grep -n "^      - name: Remove the image scan's Harbor pull login$" <<<"$scan_job" | cut -d: -f1)" -lt \
    "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$scan_job" | cut -d: -f1)" ]] ||
   fail "the runtime image scan findings upload runs before removing the Harbor pull login"
@@ -691,6 +695,9 @@ grep -Fq 'SIGN_SCANS_OUTCOME: ${{ steps.sign-scans.outcome }}' <<<"$runtime_gate
 [[ "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$scan_job" | cut -d: -f1)" -lt \
    "$(grep -n '^      - name: Enforce the runtime images OS-package vulnerability gate$' <<<"$scan_job" | cut -d: -f1)" ]] ||
   fail "scan-runtime-images-os blocking gate runs before uploading scan findings"
+[[ "$(grep -n '^      - name: Enforce the runtime images OS-package vulnerability gate$' <<<"$scan_job" | cut -d: -f1)" -lt \
+   "$(grep -n '^      - name: Publish the runtime image fingerprint tags$' <<<"$scan_job" | cut -d: -f1)" ]] ||
+  fail "scan-runtime-images-os publishes runtime fp- tags before the blocking OS-package vulnerability gate"
 if grep -q 'continue-on-error' <<<"$publish_job"; then
   fail "a delivery step in publish-runtime-images continues on error"
 fi
@@ -826,8 +833,8 @@ grep -Fxq '    needs: [deploy-selection, publish-runtime-images]' <<<"$egress_bu
   fail 'the cw-egress build does not wait for the publish job'
 grep -Fq '    if: ${{ always() && ' <<<"$egress_build_job" ||
   fail 'the cw-egress build does not run once publish has finished or been skipped'
-grep -Fq "scripts/ci/images/egress-image-tag.sh exists" <<<"$egress_build_job" ||
-  fail 'the cw-egress build does not look for a signed image of its inputs first'
+grep -Fq "scripts/ci/images/check-fp-reuse.sh egress" <<<"$egress_build_job" ||
+  fail 'the cw-egress build does not look for a verified signed image of its inputs first'
 if grep -Eq 'sign-runtime-image-set|cosign|egress-image-tag.sh tag|dispatch-deploy-dev' <<<"$egress_build_job"; then
   fail 'the cw-egress build signs, tags or dispatches'
 fi
@@ -887,8 +894,8 @@ grep -Fq 'run: python3 -I -B scripts/ci/deploy/pod-runtime-build-in-flight.py' <
   fail 'the in-flight step does not run the in-flight check'
 grep -Fq "if: \${{ steps.in-flight.outputs.in_flight == 'false' }}" <<<"$pod_build_job" ||
   fail 'the pod-runtime build does not wait on the in-flight check'
-grep -Fq "scripts/ci/images/pod-runtime-image-tag.sh exists" <<<"$pod_build_job" ||
-  fail 'the pod-runtime build does not look for a signed image of its inputs first'
+grep -Fq "scripts/ci/images/check-fp-reuse.sh pod-runtime" <<<"$pod_build_job" ||
+  fail 'the pod-runtime build does not look for a verified signed image of its inputs first'
 grep -Fq 'LOCAL_RUNTIME_NO_BUILD=1' <<<"$pod_build_job" ||
   fail 'the pod-runtime build may build a slow part instead of skipping on a cache miss'
 grep -Fq 'LOCAL_RUNTIME_MISSING_PARTS_FILE="$missing_file"' <<<"$pod_build_job" ||
@@ -928,8 +935,8 @@ grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-imag
   fail 'the device plugin build does not wait for the delivery turn and the publish job'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$plugin_build_job" ||
   fail 'the device plugin build runs on a commit that does not hold the delivery turn'
-grep -Fq "scripts/ci/images/kvm-device-plugin-image-tag.sh exists" <<<"$plugin_build_job" ||
-  fail 'the device plugin build does not look for a signed image of its inputs first'
+grep -Fq "scripts/ci/images/check-fp-reuse.sh kvm-device-plugin" <<<"$plugin_build_job" ||
+  fail 'the device plugin build does not look for a verified signed image of its inputs first'
 grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh kvm-device-plugin' <<<"$plugin_build_job" ||
   fail 'the device plugin build does not build its own family'
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$plugin_build_job"; then
@@ -960,8 +967,8 @@ grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-imag
   fail 'the metal-worker build does not wait for publish-runtime-images'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$metal_worker_build_job" ||
   fail 'the metal-worker build runs on a commit that does not hold the delivery turn'
-grep -Fq "scripts/ci/images/metal-worker-image-tag.sh exists" <<<"$metal_worker_build_job" ||
-  fail 'the metal-worker build does not look for a signed image of its inputs first'
+grep -Fq "scripts/ci/images/check-fp-reuse.sh metal-worker" <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not look for a verified signed image of its inputs first'
 grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh metal-worker' <<<"$metal_worker_build_job" ||
   fail 'the metal-worker build does not build its own family'
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$metal_worker_build_job"; then
@@ -990,8 +997,8 @@ grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-imag
   fail 'the trustee-custody build does not wait for the delivery turn and the publish job'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$trustee_custody_build_job" ||
   fail 'the trustee-custody build runs on a commit that does not hold the delivery turn'
-grep -Fq "scripts/ci/images/trustee-custody-image-tag.sh exists" <<<"$trustee_custody_build_job" ||
-  fail 'the trustee-custody build does not look for a signed image of its inputs first'
+grep -Fq "scripts/ci/images/check-fp-reuse.sh trustee-custody" <<<"$trustee_custody_build_job" ||
+  fail 'the trustee-custody build does not look for a verified signed image of its inputs first'
 grep -Fq 'run: scripts/ci/images/build-push-runtime-images.sh trustee-custody' <<<"$trustee_custody_build_job" ||
   fail 'the trustee-custody build does not build its own family'
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$trustee_custody_build_job"; then
@@ -1094,8 +1101,8 @@ grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-imag
   grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$disk_inputs_job" &&
   grep -Fq "needs.deploy-selection.outputs.workspace_disk_image_fingerprint != ''" <<<"$disk_inputs_job" ||
   fail 'the workspace disk inputs do not wait for the delivery turn, the publish job and a fingerprint'
-grep -Fq 'scripts/ci/images/workspace-disk-image-tag.sh exists' <<<"$disk_inputs_job" ||
-  fail 'the workspace disk inputs do not look for a signed disk of these inputs first'
+grep -Fq 'scripts/ci/images/check-fp-reuse.sh workspace-disk' <<<"$disk_inputs_job" ||
+  fail 'the workspace disk inputs do not look for a verified signed disk of these inputs first'
 verify_line="$(grep -n 'verify-runtime-image-signatures.sh --pod-runtime' <<<"$disk_inputs_job" | cut -d: -f1)"
 pull_line="$(grep -n 'docker pull "$ref"' <<<"$disk_inputs_job" | cut -d: -f1)"
 [[ -n "$verify_line" && -n "$pull_line" ]] && ((verify_line < pull_line)) ||

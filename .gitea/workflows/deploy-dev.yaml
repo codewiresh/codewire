@@ -197,6 +197,8 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       # The protected R2 compiler cache is best effort: when this job cannot
       # obtain its protected credential, the selector chooses the job-local
@@ -227,6 +229,10 @@ jobs:
           CODEWIRE_IMAGE_STATE_DERP: ${{ needs.deploy-selection.outputs.derp_image_state }}
           CODEWIRE_IMAGE_STATE_SERVICES: ${{ needs.deploy-selection.outputs.services_image_state }}
           CODEWIRE_IMAGE_STATE_MESH: ${{ needs.deploy-selection.outputs.mesh_image_state }}
+          CODEWIRE_IMAGE_FINGERPRINT_DASHBOARD: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_DERP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_SERVICES: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_MESH: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
           CODEWIRE_RUNTIME_PROTO_PRIMER: ${{ needs.deploy-selection.outputs.proto_primer_needed == 'false' && '0' || '1' }}
         run: scripts/ci/images/build-push-runtime-images.sh services
 
@@ -258,6 +264,8 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       # The protected R2 compiler cache is best effort: when this job cannot
       # obtain its protected credential, the selector chooses the job-local
@@ -280,6 +288,7 @@ jobs:
           CODEWIRE_RUNTIME_CARRY_FORWARD: '1'
           CODEWIRE_DEPLOY_BASELINE_SHA: ${{ needs.deploy-selection.outputs.baseline_sha }}
           CODEWIRE_IMAGE_STATE_DAEMON: ${{ needs.deploy-selection.outputs.daemon_image_state }}
+          CODEWIRE_IMAGE_FINGERPRINT_DAEMON: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
         run: scripts/ci/images/build-push-runtime-images.sh daemon
 
       - name: Remove the protected R2 compiler-cache credential
@@ -381,6 +390,11 @@ jobs:
           CODEWIRE_BUILT_FROM_DAEMON: ${{ needs.build-daemon-image.outputs.daemon_built_from }}
           CODEWIRE_BUILT_FROM_SERVICES: ${{ needs.build-service-images.outputs.services_built_from }}
           CODEWIRE_BUILT_FROM_MESH: ${{ needs.build-service-images.outputs.mesh_built_from }}
+          CODEWIRE_IMAGE_FINGERPRINT_DASHBOARD: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_DERP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_DAEMON: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_SERVICES: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_MESH: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
         run: |
           scripts/ci/images/sign-runtime-image-set.sh \
             "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
@@ -404,6 +418,8 @@ jobs:
       OPENBAO_GHCR_AUDIENCE: openbao-codewire-source-dev-publisher
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       - name: Reconstruct the exact runtime image bundle
         run: |
@@ -417,8 +433,52 @@ jobs:
             --candidate services "$GITHUB_SHA" "${{ needs.build-service-images.outputs.services_candidate_ref }}" \
             --candidate mesh "$GITHUB_SHA" "${{ needs.build-service-images.outputs.mesh_candidate_ref }}"
 
+      - name: Check if the exact runtime set is already mirrored and signed in GHCR
+        id: existing-mirror
+        continue-on-error: true
+        env:
+          CODEWIRE_BUILT_FROM_DASHBOARD: ${{ needs.build-service-images.outputs.dashboard_built_from }}
+          CODEWIRE_BUILT_FROM_DERP: ${{ needs.build-service-images.outputs.derp_built_from }}
+          CODEWIRE_BUILT_FROM_DAEMON: ${{ needs.build-daemon-image.outputs.daemon_built_from }}
+          CODEWIRE_BUILT_FROM_SERVICES: ${{ needs.build-service-images.outputs.services_built_from }}
+          CODEWIRE_BUILT_FROM_MESH: ${{ needs.build-service-images.outputs.mesh_built_from }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP:?}/ghcr-mirror-check.XXXXXX")"
+          cid=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          cosign_image="$CODEWIRE_IMAGE_REGISTRY/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
+          if docker image inspect --format '{{.Id}}' "$cosign_image" >/dev/null 2>&1 \
+              && cid="$(docker create --pull=never "$cosign_image" version 2>/dev/null)" \
+              && docker cp "$cid:/ko-app/cosign" "$work/cosign" >/dev/null 2>&1; then
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+            cid=""
+            chmod 0500 "$work/cosign"
+            if CODEWIRE_COSIGN_BIN="$work/cosign" \
+                python3 -I -B scripts/ci/images/verify-fp-reuse.py check-ghcr-mirror \
+                  --bundle "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
+                  --public-key scripts/ci/trust/codewire-runtime-signing.pub \
+                  --built-from "dashboard=${CODEWIRE_BUILT_FROM_DASHBOARD}" \
+                  --built-from "derp=${CODEWIRE_BUILT_FROM_DERP}" \
+                  --built-from "daemon=${CODEWIRE_BUILT_FROM_DAEMON}" \
+                  --built-from "services=${CODEWIRE_BUILT_FROM_SERVICES}" \
+                  --built-from "mesh=${CODEWIRE_BUILT_FROM_MESH}" \
+                  --github-output \
+                  --strict; then
+              exit 0
+            fi
+          fi
+          echo "reusable=false" >>"$GITHUB_OUTPUT"
+
       - name: Mirror the runtime set to GHCR without gating delivery
         id: ghcr-mirror
+        if: ${{ steps.existing-mirror.outputs.reusable != 'true' }}
         continue-on-error: true
         run: |
           scripts/ci/images/publish-image-to-ghcr.sh \
@@ -435,6 +495,11 @@ jobs:
           CODEWIRE_BUILT_FROM_DAEMON: ${{ needs.build-daemon-image.outputs.daemon_built_from }}
           CODEWIRE_BUILT_FROM_SERVICES: ${{ needs.build-service-images.outputs.services_built_from }}
           CODEWIRE_BUILT_FROM_MESH: ${{ needs.build-service-images.outputs.mesh_built_from }}
+          CODEWIRE_IMAGE_FINGERPRINT_DASHBOARD: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_DERP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_DAEMON: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_SERVICES: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          CODEWIRE_IMAGE_FINGERPRINT_MESH: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
         run: |
           scripts/ci/images/sign-runtime-image-set.sh --ghcr-mirror \
             "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
@@ -451,7 +516,7 @@ jobs:
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 25
-    needs: [publish-runtime-images]
+    needs: [deploy-selection, publish-runtime-images]
     if: ${{ needs.publish-runtime-images.outputs.signed == 'true' }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
@@ -480,8 +545,89 @@ jobs:
           MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
         run: |
           set -euo pipefail
-          # Bootstrap syft/grype once before fanning out so the five parallel
-          # scans never race on the shared tools directory (codewire#7424).
+          scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
+          prewarm_db="$scratch_root/os-scan-grype-db"
+          prewarm_tmp="$scratch_root/os-scan-prewarm-tmp"
+          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
+          supplychain_cache_root="${IMAGE_SCAN_SUPPLYCHAIN_CACHE_DIR:-/opt/supplychain/cache}"
+          supplychain_grype_db_link=""
+          cosign_cid=""
+          cleanup_scan() {
+            if [[ -n "$cosign_cid" ]]; then
+              docker rm -f "$cosign_cid" >/dev/null 2>&1 || true
+            fi
+            if [[ -n "$supplychain_grype_db_link" && -L "$supplychain_grype_db_link" ]]; then
+              rm -f -- "$supplychain_grype_db_link"
+            fi
+            rm -rf -- "$scan_work" "$prewarm_tmp" "$prewarm_db"
+          }
+          trap cleanup_scan EXIT
+
+          # Fail-closed check: if an exact immutable Harbor digest already
+          # carries a verified dev.codewire.os-scan=pass Cosign signature for
+          # the pinned scanner revision within the 120h DB freshness window,
+          # skip downloading the ~4 GB Grype DB and re-scanning that family.
+          cosign_bin=""
+          cosign_image="$CODEWIRE_IMAGE_REGISTRY/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
+          if docker image inspect --format '{{.Id}}' "$cosign_image" >/dev/null 2>&1 \
+              && cosign_cid="$(docker create --pull=never "$cosign_image" version 2>/dev/null)" \
+              && docker cp "$cosign_cid:/ko-app/cosign" "$scan_work/cosign" >/dev/null 2>&1; then
+            docker rm -f "$cosign_cid" >/dev/null 2>&1 || true
+            cosign_cid=""
+            chmod 0500 "$scan_work/cosign"
+            cosign_bin="$scan_work/cosign"
+          fi
+
+          declare -A family_refs=(
+            [dashboard]="$DASHBOARD_REF"
+            [derp]="$DERP_REF"
+            [daemon]="$DAEMON_REF"
+            [services]="$SERVICES_REF"
+            [mesh]="$MESH_REF"
+          )
+          families=(dashboard derp daemon services mesh)
+          scan_families=()
+          reused_families=()
+          check_pids=()
+          if [[ -n "$cosign_bin" ]]; then
+            for fam in "${families[@]}"; do
+              (
+                rc=0
+                CODEWIRE_COSIGN_BIN="$cosign_bin" \
+                  python3 -I -B scripts/ci/images/verify-fp-reuse.py check-os-scan \
+                    --family "$fam" \
+                    --ref "${family_refs[$fam]}" \
+                    --public-key scripts/ci/trust/codewire-runtime-signing.pub \
+                    --max-db-age-hours 120 \
+                    --strict >"$scan_work/$fam.check.json" 2>"$scan_work/$fam.check.err" || rc=$?
+                printf '%s\n' "$rc" >"$scan_work/$fam.check.rc"
+              ) &
+              check_pids+=("$!")
+            done
+            for pid in "${check_pids[@]}"; do
+              wait "$pid" || true
+            done
+          fi
+          for fam in "${families[@]}"; do
+            if [[ -n "$cosign_bin" && "$(cat "$scan_work/$fam.check.rc" 2>/dev/null || echo 1)" == 0 ]]; then
+              reused_families+=("$fam")
+              printf '=== OS-package scan: %s (reused verified os-scan=pass) ===\n' "$fam"
+              jq -r '.detail // "verified"' "$scan_work/$fam.check.json" || true
+              printf '%s_outcome=success\n' "$fam" >>"$GITHUB_OUTPUT"
+              printf '%s_reused=true\n' "$fam" >>"$GITHUB_OUTPUT"
+            else
+              scan_families+=("$fam")
+              printf '%s_reused=false\n' "$fam" >>"$GITHUB_OUTPUT"
+            fi
+          done
+
+          if [[ "${#scan_families[@]}" -eq 0 ]]; then
+            echo "All 5 exact runtime image digests already carry fresh verified os-scan=pass signatures; skipping Grype DB download and OS scan."
+            exit 0
+          fi
+
+          # Bootstrap syft/grype once before fanning out so the parallel scans
+          # never race on the shared tools directory (codewire#7424).
           if ! command -v syft >/dev/null 2>&1 || ! command -v grype >/dev/null 2>&1; then
             tools_dir="${RUNNER_TEMP:?}/os-scan-tools"
             scripts/ci/images/install-image-scan-tools.sh "$tools_dir"
@@ -493,20 +639,7 @@ jobs:
           # Also point the runner's fixed /opt/supplychain/cache/grype/db path
           # at the disk-backed pre-warmed DB because /usr/local/bin/supplychain
           # forces XDG_CACHE_HOME=/opt/supplychain/cache.
-          scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
-          prewarm_db="$scratch_root/os-scan-grype-db"
-          prewarm_tmp="$scratch_root/os-scan-prewarm-tmp"
           mkdir -p "$prewarm_db" "$prewarm_tmp"
-          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
-          supplychain_cache_root="${IMAGE_SCAN_SUPPLYCHAIN_CACHE_DIR:-/opt/supplychain/cache}"
-          supplychain_grype_db_link=""
-          cleanup_scan() {
-            if [[ -n "$supplychain_grype_db_link" && -L "$supplychain_grype_db_link" ]]; then
-              rm -f -- "$supplychain_grype_db_link"
-            fi
-            rm -rf -- "$scan_work" "$prewarm_tmp" "$prewarm_db"
-          }
-          trap cleanup_scan EXIT
           prewarmed=false
           if TMPDIR="$prewarm_tmp" \
             SQLITE_TMPDIR="$prewarm_tmp" \
@@ -539,58 +672,51 @@ jobs:
           fi
           rm -rf -- "$prewarm_tmp"
 
-          families=(dashboard derp daemon services mesh)
           pids=()
-          (
-            rc=0
-            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
-              GITHUB_STEP_SUMMARY="$scan_work/dashboard.summary.md" \
-              scripts/ci/images/scan-runtime-image-os.sh dashboard "$DASHBOARD_REF" \
-              >"$scan_work/dashboard.log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" >"$scan_work/dashboard.rc"
-          ) &
-          pids+=("$!")
-          (
-            rc=0
-            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
-              GITHUB_STEP_SUMMARY="$scan_work/derp.summary.md" \
-              scripts/ci/images/scan-runtime-image-os.sh derp "$DERP_REF" \
-              >"$scan_work/derp.log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" >"$scan_work/derp.rc"
-          ) &
-          pids+=("$!")
-          (
-            rc=0
-            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
-              GITHUB_STEP_SUMMARY="$scan_work/daemon.summary.md" \
-              scripts/ci/images/scan-runtime-image-os.sh daemon "$DAEMON_REF" \
-              >"$scan_work/daemon.log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" >"$scan_work/daemon.rc"
-          ) &
-          pids+=("$!")
-          (
-            rc=0
-            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
-              GITHUB_STEP_SUMMARY="$scan_work/services.summary.md" \
-              scripts/ci/images/scan-runtime-image-os.sh services "$SERVICES_REF" \
-              >"$scan_work/services.log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" >"$scan_work/services.rc"
-          ) &
-          pids+=("$!")
-          (
-            rc=0
-            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
-              GITHUB_STEP_SUMMARY="$scan_work/mesh.summary.md" \
-              scripts/ci/images/scan-runtime-image-os.sh mesh "$MESH_REF" \
-              >"$scan_work/mesh.log" 2>&1 || rc=$?
-            printf '%s\n' "$rc" >"$scan_work/mesh.rc"
-          ) &
-          pids+=("$!")
+          for fam in "${scan_families[@]}"; do
+            (
+              rc=0
+              case "$fam" in
+                dashboard)
+                  IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                    GITHUB_STEP_SUMMARY="$scan_work/dashboard.summary.md" \
+                    scripts/ci/images/scan-runtime-image-os.sh dashboard "$DASHBOARD_REF" \
+                    >"$scan_work/dashboard.log" 2>&1 || rc=$?
+                  ;;
+                derp)
+                  IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                    GITHUB_STEP_SUMMARY="$scan_work/derp.summary.md" \
+                    scripts/ci/images/scan-runtime-image-os.sh derp "$DERP_REF" \
+                    >"$scan_work/derp.log" 2>&1 || rc=$?
+                  ;;
+                daemon)
+                  IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                    GITHUB_STEP_SUMMARY="$scan_work/daemon.summary.md" \
+                    scripts/ci/images/scan-runtime-image-os.sh daemon "$DAEMON_REF" \
+                    >"$scan_work/daemon.log" 2>&1 || rc=$?
+                  ;;
+                services)
+                  IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                    GITHUB_STEP_SUMMARY="$scan_work/services.summary.md" \
+                    scripts/ci/images/scan-runtime-image-os.sh services "$SERVICES_REF" \
+                    >"$scan_work/services.log" 2>&1 || rc=$?
+                  ;;
+                mesh)
+                  IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+                    GITHUB_STEP_SUMMARY="$scan_work/mesh.summary.md" \
+                    scripts/ci/images/scan-runtime-image-os.sh mesh "$MESH_REF" \
+                    >"$scan_work/mesh.log" 2>&1 || rc=$?
+                  ;;
+              esac
+              printf '%s\n' "$rc" >"$scan_work/$fam.rc"
+            ) &
+            pids+=("$!")
+          done
           for pid in "${pids[@]}"; do
             wait "$pid" || true
           done
           overall_rc=0
-          for fam in "${families[@]}"; do
+          for fam in "${scan_families[@]}"; do
             echo "=== OS-package scan: $fam ==="
             cat "$scan_work/$fam.log" || true
             if [[ -s "$scan_work/$fam.summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -618,14 +744,19 @@ jobs:
         continue-on-error: true
         env:
           SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-images.outputs.dashboard_outcome }}
+          SCAN_DASHBOARD_REUSED: ${{ steps.scan-images.outputs.dashboard_reused }}
           DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
           SCAN_DERP_OUTCOME: ${{ steps.scan-images.outputs.derp_outcome }}
+          SCAN_DERP_REUSED: ${{ steps.scan-images.outputs.derp_reused }}
           DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
           SCAN_DAEMON_OUTCOME: ${{ steps.scan-images.outputs.daemon_outcome }}
+          SCAN_DAEMON_REUSED: ${{ steps.scan-images.outputs.daemon_reused }}
           DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
           SCAN_SERVICES_OUTCOME: ${{ steps.scan-images.outputs.services_outcome }}
+          SCAN_SERVICES_REUSED: ${{ steps.scan-images.outputs.services_reused }}
           SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
           SCAN_MESH_OUTCOME: ${{ steps.scan-images.outputs.mesh_outcome }}
+          SCAN_MESH_REUSED: ${{ steps.scan-images.outputs.mesh_reused }}
           MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
         run: |
           set -euo pipefail
@@ -636,17 +767,23 @@ jobs:
           sign_pids=()
           sign_families=()
           for entry in \
-            "dashboard:${SCAN_DASHBOARD_OUTCOME}:${DASHBOARD_REF}" \
-            "derp:${SCAN_DERP_OUTCOME}:${DERP_REF}" \
-            "daemon:${SCAN_DAEMON_OUTCOME}:${DAEMON_REF}" \
-            "services:${SCAN_SERVICES_OUTCOME}:${SERVICES_REF}" \
-            "mesh:${SCAN_MESH_OUTCOME}:${MESH_REF}"; do
+            "dashboard:${SCAN_DASHBOARD_OUTCOME}:${SCAN_DASHBOARD_REUSED}:${DASHBOARD_REF}" \
+            "derp:${SCAN_DERP_OUTCOME}:${SCAN_DERP_REUSED}:${DERP_REF}" \
+            "daemon:${SCAN_DAEMON_OUTCOME}:${SCAN_DAEMON_REUSED}:${DAEMON_REF}" \
+            "services:${SCAN_SERVICES_OUTCOME}:${SCAN_SERVICES_REUSED}:${SERVICES_REF}" \
+            "mesh:${SCAN_MESH_OUTCOME}:${SCAN_MESH_REUSED}:${MESH_REF}"; do
             family="${entry%%:*}"
             rest="${entry#*:}"
             outcome="${rest%%:*}"
+            rest="${rest#*:}"
+            reused="${rest%%:*}"
             ref="${rest#*:}"
             if [[ "$outcome" != success ]]; then
               failed_families+=("$family")
+              continue
+            fi
+            if [[ "$reused" == true ]]; then
+              printf 'OS-package scan pass signature already verified on %s (%s); skipping re-signing\n' "$family" "$ref"
               continue
             fi
             sign_families+=("$family")
@@ -688,6 +825,7 @@ jobs:
           retention-days: 14
 
       - name: Enforce the runtime images OS-package vulnerability gate
+        id: os-scan-gate
         if: ${{ always() }}
         env:
           SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
@@ -719,6 +857,37 @@ jobs:
             exit 1
           fi
 
+      - name: Publish the runtime image fingerprint tags
+        if: ${{ steps.os-scan-gate.outcome == 'success' }}
+        env:
+          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
+          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
+          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
+          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
+          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
+          DASHBOARD_FP: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          DERP_FP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          DAEMON_FP: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
+          SERVICES_FP: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          MESH_FP: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          for entry in \
+            "dashboard:${DASHBOARD_FP}:${DASHBOARD_REF}" \
+            "derp:${DERP_FP}:${DERP_REF}" \
+            "daemon:${DAEMON_FP}:${DAEMON_REF}" \
+            "services:${SERVICES_FP}:${SERVICES_REF}" \
+            "mesh:${MESH_FP}:${MESH_REF}"; do
+            family="${entry%%:*}"
+            rest="${entry#*:}"
+            fp="${rest%%:*}"
+            ref="${rest#*:}"
+            if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
+              CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/$family" \
+                scripts/ci/images/egress-image-tag.sh tag "$ref" "$fp"
+            fi
+          done
+
   # cw-egress is built and signed here but never delivered: only a merged pin
   # in deployments/k8s/egress decides what runs (private-docs
   # designs/hosted-egress.md, "The image and its deployment"). Its build starts
@@ -744,14 +913,17 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
-      # A fp- tag exists only once a build of these inputs was signed
-      # (egress-image-tag.sh), so a present one means there is nothing to build.
+      # Fail-closed reuse check: verify :fp-<fingerprint> exists, carries a
+      # valid main-CI Cosign signature, descends linearly from GITHUB_SHA, and
+      # carries a valid os-scan=pass signature for the pinned scanner.
       - name: Look for a signed image of these inputs
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/egress-image-tag.sh exists "$CODEWIRE_EGRESS_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh egress "$CODEWIRE_EGRESS_FINGERPRINT")"
           echo "cw-egress image for fingerprint $CODEWIRE_EGRESS_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
@@ -939,15 +1111,17 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
-      # A fp- tag exists only once a build of these inputs was signed
-      # (kvm-device-plugin-image-tag.sh), so a present one means there is
-      # nothing to build.
+      # Fail-closed reuse check: verify :fp-<fingerprint> exists, carries a
+      # valid main-CI Cosign signature, descends linearly from GITHUB_SHA, and
+      # carries a valid os-scan=pass signature for the pinned scanner.
       - name: Look for a signed image of these inputs
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/kvm-device-plugin-image-tag.sh exists "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh kvm-device-plugin "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT")"
           echo "kvm device plugin image for fingerprint $CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
@@ -1109,15 +1283,17 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
-      # A fp- tag exists only once a build of these inputs was signed
-      # (metal-worker-image-tag.sh), so a present one means there is
-      # nothing to build.
+      # Fail-closed reuse check: verify :fp-<fingerprint> exists, carries a
+      # valid main-CI Cosign signature, descends linearly from GITHUB_SHA, and
+      # carries a valid os-scan=pass signature for the pinned scanner.
       - name: Look for a signed image of these inputs
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/metal-worker-image-tag.sh exists "$CODEWIRE_METAL_WORKER_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh metal-worker "$CODEWIRE_METAL_WORKER_FINGERPRINT")"
           echo "metal-worker image for fingerprint $CODEWIRE_METAL_WORKER_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
@@ -1284,12 +1460,14 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       - name: Look for a signed image of these inputs
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/trustee-custody-image-tag.sh exists "$CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh trustee-custody "$CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT")"
           echo "trustee-custody image for fingerprint $CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
@@ -1446,6 +1624,8 @@ jobs:
       CODEWIRE_IN_JOB_BUILD: ${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       # One pod-runtime build at a time: while another Deploy Dev run's build
       # is running, this one builds nothing, and a later delivery builds the
@@ -1457,14 +1637,15 @@ jobs:
           GITEA_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci/deploy/pod-runtime-build-in-flight.py
 
-      # A fp- tag exists only once a build of these inputs was signed
-      # (pod-runtime-image-tag.sh), so a present one means there is nothing to build.
+      # Fail-closed reuse check: verify :fp-<fingerprint> exists, carries a
+      # valid main-CI Cosign signature, descends linearly from GITHUB_SHA, and
+      # carries a valid os-scan=pass signature for the pinned scanner.
       - name: Look for a signed image of these inputs
         id: existing
         if: ${{ steps.in-flight.outputs.in_flight == 'false' }}
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/pod-runtime-image-tag.sh exists "$CODEWIRE_POD_RUNTIME_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh pod-runtime "$CODEWIRE_POD_RUNTIME_FINGERPRINT")"
           echo "pod-runtime image for fingerprint $CODEWIRE_POD_RUNTIME_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 
@@ -1721,14 +1902,16 @@ jobs:
       CODEWIRE_WORKSPACE_DISK_FINGERPRINT: ${{ needs.deploy-selection.outputs.workspace_disk_image_fingerprint }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
-      # A fp- tag exists only once a disk of these inputs was signed
-      # (workspace-disk-image-tag.sh), so a present one means there is nothing to build.
+      # Fail-closed reuse check: verify :fp-<fingerprint> exists, carries a
+      # valid main-CI Cosign signature, and descends linearly from GITHUB_SHA.
       - name: Look for a signed disk of these inputs
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/workspace-disk-image-tag.sh exists "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT")"
+          state="$(scripts/ci/images/check-fp-reuse.sh workspace-disk "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT")"
           echo "workspace disk for fingerprint $CODEWIRE_WORKSPACE_DISK_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
 

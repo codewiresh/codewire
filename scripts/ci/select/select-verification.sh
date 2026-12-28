@@ -2865,6 +2865,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/trustee-custody-image-tag.sh|\
       scripts/ci/images/workspace-disk-image-tag.sh|\
       scripts/ci/images/component-fingerprint.py|\
+      scripts/ci/images/check-fp-reuse.sh|\
       scripts/ci/images/verify-fp-reuse.py|\
       scripts/ci/images/publish-release-manifest.py|\
       scripts/ci/tests/test-egress-image-tag.sh|\

@@ -24,8 +24,13 @@ fixture="$work/fixture"
 mkdir -p "$fixture/scripts/ci/images" "$fixture/bin" "$fixture/tmp"
 cp "$ROOT/scripts/ci/images/build-push-runtime-images.sh" \
   "$fixture/scripts/ci/images/build-push-runtime-images.sh"
+cp "$ROOT/scripts/ci/images/verify-fp-reuse.py" \
+  "$fixture/scripts/ci/images/verify-fp-reuse.py"
 cp "$ROOT/scripts/ci/images/pipeline-identity.sh" \
   "$fixture/scripts/ci/images/pipeline-identity.sh"
+mkdir -p "$fixture/scripts/ci/trust"
+cp "$ROOT/scripts/ci/trust/codewire-runtime-signing.pub" \
+  "$fixture/scripts/ci/trust/codewire-runtime-signing.pub"
 mkdir -p "$fixture/scripts/ci/setup"
 cp "$ROOT/scripts/ci/setup/trusted-buildkit.sh" \
   "$fixture/scripts/ci/setup/trusted-buildkit.sh"
@@ -62,6 +67,16 @@ if [ "${1:-} ${2:-} ${3:-}" = 'buildx imagetools inspect' ]; then
     verity_data_blocks="${FAKE_VERITY_DATA_BLOCKS:-524288}"
     printf '{"config":{"Labels":{"dev.codewire.build.profile":"%s","dev.codewire.promotable":"true","org.opencontainers.image.revision":"%s","sh.codewire.workspace-disk.verity-root-hash":"%s","sh.codewire.workspace-disk.verity-salt":"%s","sh.codewire.workspace-disk.verity-data-blocks":"%s"}}}\n' \
       "${FAKE_PROFILE:-runtime}" "$revision" "$verity_root_hash" "$verity_salt" "$verity_data_blocks"
+    exit 0
+  fi
+  if [ -n "${FAKE_FP_REUSE_SHA:-}" ] && [[ "$reference" == *":fp-"* ]]; then
+    family="$(basename "${reference%:*}")"
+    if [ "${FAKE_MISSING_FP_FAMILY:-}" = "$family" ]; then
+      printf 'manifest unknown\n' >&2
+      exit 1
+    fi
+    printf '{"digest":"sha256:%s"}\n' \
+      "$(printf '%s' "$reference" | sha256sum | cut -d' ' -f1)"
     exit 0
   fi
   if [ -n "${FAKE_BASELINE_SHA:-}" ] && [[ "$reference" == *":$FAKE_BASELINE_SHA" ]]; then
@@ -703,5 +718,109 @@ for context in '' "$outside" "$fixture/.missing-context"; do
   fi
   [[ ! -s "$work/disk-refused-build.log" ]] || fail "a refused workspace disk context reached the build: '$context'"
 done
+
+# Content-hash (:fp-<fingerprint>) reuse skips BuildKit entirely even when
+# planner state is unclassified (e.g. script-only commits), and fails closed
+# to a source build when any family's :fp-<hash> tag or signature is missing.
+fp_prior_sha="cccccccccccccccccccccccccccccccccccccccc"
+fp_hash="1111111111111111111111111111111111111111111111111111111111111111"
+fake_cosign="$work/fake-cosign.py"
+cat >"$fake_cosign" <<PY
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+annotations = {}
+for i, a in enumerate(args):
+    if a == "--annotations" and i + 1 < len(args):
+        k, v = args[i + 1].split("=", 1)
+        annotations[k] = v
+fam = annotations.get("dev.codewire.image-family", "")
+if os.environ.get("FAKE_BAD_COSIGN_FAMILY") == fam:
+    sys.exit(1)
+if annotations.get("dev.codewire.os-scan") == "pass":
+    print(json.dumps([{
+        "optional": {
+            "dev.codewire.image-family": fam,
+            "dev.codewire.os-scan": "pass",
+            "dev.codewire.os-scan-scanner": "47a53e3035dbbd040f3249bd2ac858617a7c8fd7",
+            "dev.codewire.os-scan-db-built": "2026-12-28T10:00:00Z",
+        }
+    }]))
+    sys.exit(0)
+if annotations.get("dev.codewire.verified") == "main-ci":
+    print(json.dumps([{
+        "optional": {
+            "dev.codewire.image-family": fam,
+            "dev.codewire.verified": "main-ci",
+            "dev.codewire.source-sha": "${fp_prior_sha}",
+            "dev.codewire.built-from-sha": "${fp_prior_sha}",
+        }
+    }]))
+    sys.exit(0)
+sys.exit(1)
+PY
+chmod 0755 "$fake_cosign"
+
+fake_git="$work/fake-git.sh"
+cat >"$fake_git" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+# Accept merge-base --is-ancestor for the synthetic prior commit.
+if [[ "$*" == *"merge-base --is-ancestor"* ]]; then
+  exit 0
+fi
+exec /usr/bin/git "$@"
+SH
+chmod 0755 "$fake_git"
+
+fp_services_output="$work/fp-services-output"
+fp_services_docker="$work/fp-services-docker.log"
+fp_services_build="$work/fp-services-build.log"
+: >"$fp_services_build"
+run_group services "$fp_services_output" "$fp_services_docker" "$fp_services_build" 60 \
+  FAKE_FP_REUSE_SHA="$fp_prior_sha" \
+  FAKE_REVISION="$fp_prior_sha" \
+  CODEWIRE_COSIGN_BIN="$fake_cosign" \
+  GIT_BIN="$fake_git" \
+  CODEWIRE_RUNTIME_CARRY_FORWARD=1 \
+  CODEWIRE_DEPLOY_BASELINE_SHA="$baseline_sha" \
+  CODEWIRE_IMAGE_STATE_DASHBOARD=unclassified \
+  CODEWIRE_IMAGE_STATE_DERP=unclassified \
+  CODEWIRE_IMAGE_STATE_SERVICES=unclassified \
+  CODEWIRE_IMAGE_STATE_MESH=unclassified \
+  CODEWIRE_IMAGE_FINGERPRINT_DASHBOARD="$fp_hash" \
+  CODEWIRE_IMAGE_FINGERPRINT_DERP="$fp_hash" \
+  CODEWIRE_IMAGE_FINGERPRINT_SERVICES="$fp_hash" \
+  CODEWIRE_IMAGE_FINGERPRINT_MESH="$fp_hash" >/dev/null 2>"$work/fp-services.stderr" ||
+  fail "fp-reuse services group failed: $(cat "$work/fp-services.stderr")"
+[[ ! -s "$fp_services_build" ]] ||
+  fail "fp-reuse services group unexpectedly ran a source build: $(cat "$fp_services_build")"
+if grep -Fq 'buildx create' "$fp_services_docker"; then
+  fail "fp-reuse services group attached BuildKit even though all 4 images were reused"
+fi
+for fam in services mesh dashboard derp; do
+  grep -qx "${fam}_built_from=${fp_prior_sha}" "$fp_services_output" ||
+    fail "fp-reuse did not emit ${fam}_built_from=${fp_prior_sha}"
+  grep -Eq "^${fam}_candidate_ref=registry\\.example\\.invalid/codewire/${fam}@sha256:[0-9a-f]{64}$" "$fp_services_output" ||
+    fail "fp-reuse did not emit ${fam}_candidate_ref"
+done
+
+# Fail closed: when daemon's Cosign verification fails, daemon rebuilds from source.
+fp_daemon_output="$work/fp-daemon-output"
+fp_daemon_docker="$work/fp-daemon-docker.log"
+fp_daemon_build="$work/fp-daemon-build.log"
+: >"$fp_daemon_build"
+run_group daemon "$fp_daemon_output" "$fp_daemon_docker" "$fp_daemon_build" 61 \
+  FAKE_FP_REUSE_SHA="$fp_prior_sha" \
+  FAKE_BAD_COSIGN_FAMILY=daemon \
+  CODEWIRE_COSIGN_BIN="$fake_cosign" \
+  GIT_BIN="$fake_git" \
+  CODEWIRE_RUNTIME_CARRY_FORWARD=0 \
+  CODEWIRE_IMAGE_FINGERPRINT_DAEMON="$fp_hash" >/dev/null 2>"$work/fp-daemon.stderr" ||
+  fail "fp-reuse fail-closed daemon rebuild failed: $(cat "$work/fp-daemon.stderr")"
+[[ "$(wc -l <"$fp_daemon_build" | tr -d ' ')" -eq 1 ]] ||
+  fail "unverified daemon fp tag did not fail closed to a source build"
+grep -qx "daemon_built_from=$head_sha" "$fp_daemon_output" ||
+  fail "fail-closed daemon rebuild did not emit head built_from"
 
 printf '[test-build-push-runtime-images] split protected runtime build contract passed\n'

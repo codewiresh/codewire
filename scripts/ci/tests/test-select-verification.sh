@@ -873,6 +873,7 @@ run_paths_case protected_runtime_signing pull_request refs/pull/2005/head false 
   scripts/ci/tests/test-sign-runtime-image-set.sh \
   scripts/ci/images/egress-image-tag.sh \
   scripts/ci/images/component-fingerprint.py \
+  scripts/ci/images/check-fp-reuse.sh \
   scripts/ci/images/verify-fp-reuse.py \
   scripts/ci/images/publish-release-manifest.py \
   scripts/ci/tests/test-egress-image-tag.sh \
