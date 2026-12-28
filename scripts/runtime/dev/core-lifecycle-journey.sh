@@ -123,7 +123,8 @@ core_lifecycle_isolation_tier_enum() {
 
 core_lifecycle_is_volumes_require_metal_v2() {
   local resp_file="$1" http_status="${2:-}"
-  if [[ -n "$http_status" && "$http_status" != 412 ]]; then
+  # Connect protocol maps failed_precondition to HTTP 400 (some proxies/REST paths use 412).
+  if [[ -n "$http_status" && "$http_status" != 400 && "$http_status" != 412 ]]; then
     return 1
   fi
   if core_lifecycle_has_fatal_error_signal "$resp_file" "$resp_file"; then
@@ -138,17 +139,53 @@ core_lifecycle_is_volumes_require_metal_v2() {
   ' "$resp_file" >/dev/null 2>&1
 }
 
+core_lifecycle_workspace_pinned_image() {
+  local repo_root="${ROOT:-}" pin_script pin_file pinned=""
+  if [[ -z "$repo_root" ]]; then
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+  fi
+  pin_script="$repo_root/scripts/ci/images/workspace-image-pin.py"
+  pin_file="$repo_root/crates/codewire-workspace-image/src/pin.rs"
+  if [[ -r "$pin_script" ]] && command -v python3 >/dev/null 2>&1; then
+    pinned="$(python3 "$pin_script" show 2>/dev/null | jq -er '."public-image" // empty' 2>/dev/null || true)"
+  fi
+  if [[ -z "$pinned" && -r "$pin_file" ]]; then
+    pinned="$(sed -n 's/^pub const PUBLIC_IMAGE: &str = "\([^"]*\)";$/\1/p' "$pin_file" | head -n 1)"
+  fi
+  [[ -n "$pinned" ]] || die "core-lifecycle: unable to resolve pinned workspace image from $pin_script or $pin_file"
+  printf '%s' "$pinned"
+}
+
+core_lifecycle_volume_env_image() {
+  local raw="${SMOKE_IMAGE:-workspace}"
+  case "$raw" in
+    "" | workspace)
+      core_lifecycle_workspace_pinned_image
+      ;;
+    workspace:*)
+      printf 'ghcr.io/codewiresh/%s' "$raw"
+      ;;
+    workspace@*)
+      printf 'ghcr.io/codewiresh/%s' "$raw"
+      ;;
+    *)
+      printf '%s' "$raw"
+      ;;
+  esac
+}
+
 core_lifecycle_create_volume_env() {
   local name="$1" mount_path="$2" out_var="$3" allow_metal_v2_gate="${4:-0}"
   local payload="$TMPDIR_SMOKE/core-lifecycle-vol-env-${name}.req.json"
   local resp="$TMPDIR_SMOKE/core-lifecycle-vol-env-${name}.resp.json"
-  local tier_enum created_id rpc_rc=0 rpc_status="" rpc_body=""
+  local tier_enum resolved_image created_id rpc_rc=0 rpc_status="" rpc_body=""
 
   tier_enum="$(core_lifecycle_isolation_tier_enum "$SMOKE_ISOLATION_TIER")"
+  resolved_image="$(core_lifecycle_volume_env_image)"
   jq -n \
     --arg org "$CORE_LIFECYCLE_ORG_ID" \
     --arg name "$name" \
-    --arg image "$SMOKE_IMAGE" \
+    --arg image "$resolved_image" \
     --arg tier "$tier_enum" \
     --arg vol "$CORE_LIFECYCLE_VOLUME_ID" \
     --arg mount "$mount_path" \
@@ -162,6 +199,7 @@ core_lifecycle_create_volume_env() {
       projectSpec: {
         schemaVersion: 1,
         image: $image,
+        workingDirectory: "/workspace",
         resources: {
           cpuMillicores: $cpu,
           memoryMib: $mem,

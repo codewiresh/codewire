@@ -254,12 +254,14 @@ run_journey_case() {
           printf '{}\n' >"$out_file"
           ;;
         codewire.v1.EnvironmentService/CreateEnvironment)
-          # Validate canonical CreateEnvironmentRequest proto shape (no removed top-level fields).
+          # Validate canonical CreateEnvironmentRequest proto shape (no removed top-level fields,
+          # valid OCI image ref rather than bare CLI alias "workspace", and required workingDirectory).
           jq -e '
             (.orgId == "org-test-123")
             and (.isolationTier == "ISOLATION_TIER_STANDARD")
             and (.projectSpec.schemaVersion == 1)
-            and (.projectSpec.image == "workspace")
+            and (.projectSpec.image | test("^ghcr\\.io/codewiresh/workspace@sha256:[0-9a-f]{64}$"))
+            and (.projectSpec.workingDirectory == "/workspace")
             and (.projectSpec.resources.cpuMillicores == 2000)
             and (.projectSpec.resources.memoryMib == 4096)
             and (.projectSpec.resources.diskGib == 10)
@@ -281,8 +283,8 @@ run_journey_case() {
           if [[ "$env_name" == *"-a-"* ]]; then
             case "$FAIL_AT" in
               vol_require_metal_v2)
-                CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="412"
-                printf '{"code":"failed_precondition","message":"volumes_require_metal_v2: persistent volumes require the metal-v2 runtime"}\n' >"$out_file"
+                CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="400"
+                printf '{"code":"failed_precondition","message":"persistent volumes require the metal-v2 runtime"}\n' >"$out_file"
                 return 1
                 ;;
               vol_500)
