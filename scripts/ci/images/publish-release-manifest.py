@@ -723,6 +723,7 @@ def verify_all_components(
 
     if repo is not None:
         fp_mod = _load_sibling_module("codewire_ci_component_fp", "component-fingerprint.py")
+        reuse_mod = _load_sibling_module("codewire_ci_verify_fp_reuse", "verify-fp-reuse.py")
         try:
             fp_mod.verify_manifest_fingerprints(repo, manifest, commit=source_sha)
         except fp_mod.FingerprintError as exc:
@@ -730,15 +731,18 @@ def verify_all_components(
 
         for component, entry in manifest["images"].items():
             built_from = entry["builtFromSha"]
-            proc = subprocess.run(
-                [git_bin, "-C", str(repo), "merge-base", "--is-ancestor", built_from, source_sha],
-                capture_output=True,
-                text=True,
-                check=False,
+            matched, _, err = reuse_mod.verify_ancestor(
+                repo,
+                [built_from],
+                source_sha,
+                family=component,
+                fingerprint=entry["inputFingerprint"],
+                git_bin=git_bin,
             )
-            if proc.returncode != 0:
+            if matched is None:
                 raise ManifestError(
-                    f"images.{component}.builtFromSha {built_from} is not an ancestor of {source_sha}"
+                    f"images.{component}.builtFromSha {built_from} failed lineage check for "
+                    f"{source_sha}: {err}"
                 )
 
     if verify_signatures:

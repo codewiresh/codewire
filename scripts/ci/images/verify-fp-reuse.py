@@ -10,8 +10,13 @@ provenance invariant on `<registry>/codewire/<repo>:fp-<fingerprint>`:
    pinned public key (`codewire-runtime-signing.pub`, or `codewire-support-signing.pub`
    for `workspace`) with `dev.codewire.image-family=<cosign_family>` and
    `dev.codewire.verified=main-ci` (`--new-bundle-format=true`).
-3. Git ancestry: `dev.codewire.source-sha` (`builtFromSha`) from the verified
-   signature is a valid 40-hex commit and an ancestor of `--head-sha`.
+3. Git lineage: `dev.codewire.source-sha` (`builtFromSha`) from the verified
+   signature is a valid 40-hex commit that is either an ancestor of `--head-sha`,
+   or a descendant of `--head-sha` on the same linear history whose recomputed
+   input fingerprint for this component matches `--head-sha` and `--fingerprint`
+   identically (handling the race where a newer `main` commit with identical
+   component inputs tags `:fp-<fingerprint>` first). Side-branch commits and
+   descendants with changed inputs fail closed.
 4. OS-package scan pass: for all OS-scanned families (everything except
    `workspace-disk`), `<repository>@<digest>` carries a valid Cosign signature
    with `dev.codewire.os-scan=pass`, the current pinned scanner revision
@@ -25,6 +30,7 @@ build from `GITHUB_SHA` (or exiting non-zero under `--strict`).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -218,14 +224,33 @@ def verify_cosign_main_signature(
     return source_shas, None
 
 
+def _load_component_fingerprint_module():
+    path = Path(__file__).resolve().parent / "component-fingerprint.py"
+    spec = importlib.util.spec_from_file_location("codewire_ci_component_fp", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load helper module {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def verify_ancestor(
     repo: Path,
     candidate_shas: list[str],
     head_sha: str,
     *,
+    family: str | None = None,
+    fingerprint: str | None = None,
     git_bin: str = "git",
-) -> tuple[str | None, str | None]:
-    """Return the first verified source SHA that is an ancestor of head_sha."""
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(matched_sha, fail_reason, fail_detail)` for verified source lineage.
+
+    Accepts a verified `source-sha` that is either:
+    1. An ancestor of `head_sha` (including `head_sha` itself), or
+    2. A descendant of `head_sha` (same linear history, never a side branch) whose
+       recomputed component input fingerprint matches `head_sha` and `fingerprint`.
+    """
     for sha in candidate_shas:
         proc = subprocess.run(
             [git_bin, "-C", str(repo), "merge-base", "--is-ancestor", sha, head_sha],
@@ -234,8 +259,54 @@ def verify_ancestor(
             check=False,
         )
         if proc.returncode == 0:
-            return sha, None
-    return None, f"source SHA(s) {candidate_shas} are not ancestors of {head_sha}"
+            return sha, None, None
+
+    descendants: list[str] = []
+    for sha in candidate_shas:
+        proc = subprocess.run(
+            [git_bin, "-C", str(repo), "merge-base", "--is-ancestor", head_sha, sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            descendants.append(sha)
+
+    if descendants and family is not None and fingerprint is not None:
+        manifest_name = FAMILY_SPECS[family].manifest_name if family in FAMILY_SPECS else family
+        try:
+            fp_mod = _load_component_fingerprint_module()
+            head_fp = fp_mod.compute_fingerprints(repo, head_sha, [manifest_name])[manifest_name]
+        except Exception as exc:
+            return (
+                None,
+                "fingerprint_mismatch",
+                f"descendant source SHA(s) {descendants} cannot be verified against {head_sha}: {exc}",
+            )
+        if head_fp != fingerprint:
+            return (
+                None,
+                "fingerprint_mismatch",
+                f"head {head_sha} input fingerprint {head_fp} != declared {fingerprint} for {manifest_name}",
+            )
+        mismatch_details: list[str] = []
+        for sha in descendants:
+            try:
+                cand_fp = fp_mod.compute_fingerprints(repo, sha, [manifest_name])[manifest_name]
+            except Exception as exc:
+                mismatch_details.append(f"{sha}: {exc}")
+                continue
+            if cand_fp == fingerprint:
+                return sha, None, None
+            mismatch_details.append(f"{sha} has fingerprint {cand_fp} != {fingerprint}")
+        return (
+            None,
+            "fingerprint_mismatch",
+            f"descendant source SHA(s) for {manifest_name} do not match input fingerprint: "
+            + "; ".join(mismatch_details),
+        )
+
+    return None, "not_ancestor", f"source SHA(s) {candidate_shas} are not ancestors of {head_sha}"
 
 
 def verify_cosign_os_scan(
@@ -373,13 +444,20 @@ def check_fp_reuse(
             digest=digest,
         )
 
-    built_from_sha, ancestor_err = verify_ancestor(repo, source_shas, head_sha, git_bin=git_bin)
+    built_from_sha, lineage_reason, ancestor_err = verify_ancestor(
+        repo,
+        source_shas,
+        head_sha,
+        family=spec.manifest_name,
+        fingerprint=fingerprint,
+        git_bin=git_bin,
+    )
     if built_from_sha is None:
         return _fail_result(
             spec,
             registry,
             fingerprint,
-            "not_ancestor",
+            lineage_reason or "not_ancestor",
             ancestor_err or "signed source SHA is not an ancestor of head",
             digest=digest,
         )

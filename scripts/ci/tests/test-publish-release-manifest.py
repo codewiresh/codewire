@@ -614,6 +614,83 @@ class ReleaseManifestTests(unittest.TestCase):
         finally:
             registry.stop()
 
+    def test_verify_accepts_identical_fp_descendant_and_rejects_changed_descendant(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cw-manifest-desc-", dir=TMP_BASE) as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _, head_sha, head_tree, fps = _init_git_repo(repo)
+
+            # Docs-only descendant on main: identical component inputs.
+            (repo / "README.md").write_text("unrelated\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "docs-only descendant")
+            descendant_same_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Input-changing descendant on main.
+            (repo / "src/app.txt").write_text("v3\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "changed inputs descendant")
+            descendant_changed_sha = _git(repo, "rev-parse", "HEAD")
+
+            registry = "registry.example.invalid"
+            pub_key = tmp / "runtime.pub"
+            pub_key.write_text("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+
+            def run_verify(egress_built_from: str) -> subprocess.CompletedProcess[str]:
+                comps = _sample_components(registry, head_sha, fps)
+                comps["cw-egress"]["builtFromSha"] = egress_built_from
+                comp_file = tmp / f"components-{egress_built_from[:8]}.json"
+                comp_file.write_text(json.dumps(comps), encoding="utf-8")
+                manifest_file = tmp / f"manifest-{egress_built_from[:8]}.json"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(MANIFEST_SCRIPT),
+                        "generate",
+                        "--source-sha",
+                        head_sha,
+                        "--source-tree",
+                        head_tree,
+                        "--main-ci-run",
+                        "777",
+                        "--registry",
+                        registry,
+                        "--components-json",
+                        str(comp_file),
+                        "--output",
+                        str(manifest_file),
+                    ],
+                    check=True,
+                )
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(MANIFEST_SCRIPT),
+                        "verify",
+                        "--manifest-file",
+                        str(manifest_file),
+                        "--registry",
+                        registry,
+                        "--expected-source-sha",
+                        head_sha,
+                        "--public-key",
+                        str(pub_key),
+                        "--skip-manifest-signature",
+                        "--repo",
+                        str(repo),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            ok = run_verify(descendant_same_sha)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            bad = run_verify(descendant_changed_sha)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("failed lineage check", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -689,6 +689,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, build-egress-image]
     if: ${{ always() && needs.build-egress-image.result == 'success' && needs.build-egress-image.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.publish-fp.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -791,6 +793,7 @@ jobs:
           fi
 
       - name: Publish the cw-egress fingerprint tag
+        id: publish-fp
         if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
         env:
           CODEWIRE_EGRESS_CANDIDATE: ${{ needs.build-egress-image.outputs.candidate_ref }}
@@ -798,6 +801,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_EGRESS_CANDIDATE" >>"$GITHUB_OUTPUT"
 
       # Trigger support-images.yaml's pin proposal immediately after the
       # verified fp- tag is published, keeping the bot token bound solely to
@@ -865,6 +869,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, build-kvm-device-plugin-image]
     if: ${{ always() && needs.build-kvm-device-plugin-image.result == 'success' && needs.build-kvm-device-plugin-image.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.publish-fp.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -962,6 +968,7 @@ jobs:
           fi
 
       - name: Publish the kvm-device-plugin fingerprint tag
+        id: publish-fp
         if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
         env:
           CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
@@ -969,6 +976,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" >>"$GITHUB_OUTPUT"
 
   # The parallel bare-metal Talos worker DaemonSet image (`cw-metal-worker`,
   # #8109) is built and signed here and never delivered, exactly as cw-egress
@@ -1029,6 +1037,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, build-metal-worker-image]
     if: ${{ always() && needs.build-metal-worker-image.result == 'success' && needs.build-metal-worker-image.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.publish-fp.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -1126,6 +1136,7 @@ jobs:
           fi
 
       - name: Publish the metal-worker fingerprint tag
+        id: publish-fp
         if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
         env:
           CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.outputs.candidate_ref }}
@@ -1133,6 +1144,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/metal-worker-image-tag.sh tag "$CODEWIRE_METAL_WORKER_CANDIDATE" "$CODEWIRE_METAL_WORKER_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_METAL_WORKER_CANDIDATE" >>"$GITHUB_OUTPUT"
 
       # Trigger support-images.yaml's pin proposal immediately after the
       # verified fp- tag is published, keeping the bot token bound solely to
@@ -1195,6 +1207,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, build-trustee-custody-image]
     if: ${{ always() && needs.build-trustee-custody-image.result == 'success' && needs.build-trustee-custody-image.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.publish-fp.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -1287,6 +1301,7 @@ jobs:
           fi
 
       - name: Publish the trustee-custody fingerprint tag
+        id: publish-fp
         if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
         env:
           CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE: ${{ needs.build-trustee-custody-image.outputs.candidate_ref }}
@@ -1294,6 +1309,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/trustee-custody-image-tag.sh tag "$CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE" "$CODEWIRE_TRUSTEE_CUSTODY_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE" >>"$GITHUB_OUTPUT"
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
@@ -1457,6 +1473,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, build-pod-runtime-image]
     if: ${{ always() && needs.build-pod-runtime-image.result == 'success' && needs.build-pod-runtime-image.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.publish-fp.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -1554,6 +1572,7 @@ jobs:
           fi
 
       - name: Publish the pod-runtime fingerprint tag
+        id: publish-fp
         if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
         env:
           CODEWIRE_POD_RUNTIME_CANDIDATE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
@@ -1561,6 +1580,7 @@ jobs:
         run: |
           set -euo pipefail
           scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_POD_RUNTIME_CANDIDATE" >>"$GITHUB_OUTPUT"
 
       # Trigger support-images.yaml's pin proposal immediately after the
       # verified fp- tag is published, keeping the bot token bound solely to
@@ -1852,6 +1872,8 @@ jobs:
     timeout-minutes: 30
     needs: [deploy-selection, publish-workspace-disk]
     if: ${{ always() && needs.publish-workspace-disk.result == 'success' && needs.publish-workspace-disk.outputs.candidate_ref != '' }}
+    outputs:
+      signed_ref: ${{ steps.sign.outputs.signed_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -1871,6 +1893,7 @@ jobs:
       # Signs nothing a tag points at: only the push's reported digest, and
       # only while this commit's source tag still names it.
       - name: Sign the exact workspace disk this run pushed
+        id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
@@ -1887,6 +1910,7 @@ jobs:
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/workspace-disk-image-tag.sh tag "$CODEWIRE_WORKSPACE_DISK_CANDIDATE" \
             "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT"
+          echo "signed_ref=$CODEWIRE_WORKSPACE_DISK_CANDIDATE" >>"$GITHUB_OUTPUT"
 
   # Signed OCI 1.1 release manifest publication and Dev promotion dispatch
   # (<registry>/codewire/release-manifest:<source_sha>, #8904). Runs after the
@@ -1952,6 +1976,11 @@ jobs:
           KVM_DEVICE_PLUGIN_FP: ${{ needs.deploy-selection.outputs.kvm_device_plugin_image_fingerprint }}
           WORKSPACE_FP: ${{ needs.deploy-selection.outputs.workspace_image_fingerprint }}
           WORKSPACE_DISK_FP: ${{ needs.deploy-selection.outputs.workspace_disk_image_fingerprint }}
+          POD_RUNTIME_SIGNED_REF: ${{ needs.sign-pod-runtime-image.outputs.signed_ref }}
+          METAL_WORKER_SIGNED_REF: ${{ needs.sign-metal-worker-image.outputs.signed_ref }}
+          EGRESS_SIGNED_REF: ${{ needs.sign-egress-image.outputs.signed_ref }}
+          KVM_DEVICE_PLUGIN_SIGNED_REF: ${{ needs.sign-kvm-device-plugin-image.outputs.signed_ref }}
+          WORKSPACE_DISK_SIGNED_REF: ${{ needs.sign-workspace-disk.outputs.signed_ref }}
         run: |
           set -euo pipefail
           umask 077
@@ -2027,13 +2056,27 @@ jobs:
                   "osScan": res["osScan"],
               }
 
-          for fam, fp_env, key in (
-              ("pod-runtime", "POD_RUNTIME_FP", runtime_pub),
-              ("cw-metal-worker", "METAL_WORKER_FP", runtime_pub),
-              ("cw-egress", "EGRESS_FP", runtime_pub),
-              ("kvm-device-plugin", "KVM_DEVICE_PLUGIN_FP", runtime_pub),
+          def parse_optional_digest(ref_env: str, family: str) -> str | None:
+              ref = os.environ.get(ref_env, "").strip()
+              if not ref:
+                  return None
+              if "@" not in ref:
+                  raise SystemExit(f"invalid signed ref for {family}: {ref!r}")
+              return ref.rsplit("@", 1)[1]
+
+          for fam, fp_env, signed_ref_env, key in (
+              ("pod-runtime", "POD_RUNTIME_FP", "POD_RUNTIME_SIGNED_REF", runtime_pub),
+              ("cw-metal-worker", "METAL_WORKER_FP", "METAL_WORKER_SIGNED_REF", runtime_pub),
+              ("cw-egress", "EGRESS_FP", "EGRESS_SIGNED_REF", runtime_pub),
+              ("kvm-device-plugin", "KVM_DEVICE_PLUGIN_FP", "KVM_DEVICE_PLUGIN_SIGNED_REF", runtime_pub),
           ):
-              res = verify_component(fam, os.environ[fp_env], key)
+              built_digest = parse_optional_digest(signed_ref_env, fam)
+              res = verify_component(fam, os.environ[fp_env], key, digest=built_digest)
+              if built_digest is not None and res["builtFromSha"] != head_sha:
+                  raise SystemExit(
+                      f"built-in-run {fam} signed digest {built_digest} has builtFromSha "
+                      f"{res['builtFromSha']} != {head_sha}"
+                  )
               components[fam] = {
                   "repository": res["repository"],
                   "digest": res["digest"],
@@ -2055,7 +2098,15 @@ jobs:
               "osScan": ws_res["osScan"],
           }
 
-          disk_res = verify_component("workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub)
+          disk_built_digest = parse_optional_digest("WORKSPACE_DISK_SIGNED_REF", "workspace-disk")
+          disk_res = verify_component(
+              "workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub, digest=disk_built_digest
+          )
+          if disk_built_digest is not None and disk_res["builtFromSha"] != head_sha:
+              raise SystemExit(
+                  f"built-in-run workspace-disk signed digest {disk_built_digest} has builtFromSha "
+                  f"{disk_res['builtFromSha']} != {head_sha}"
+              )
           # Extract record.json metadata from the verified workspace-disk image.
           cid = subprocess.run(["docker", "create", disk_res["ref"]], capture_output=True, text=True, check=True).stdout.strip()
           try:

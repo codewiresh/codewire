@@ -1054,4 +1054,31 @@ grep -Fxq "        if: \${{ steps.descent-before-dispatch.outputs.deliver == 'tr
   <<<"$(step_of_job "$manifest_publish_job" 'Dispatch only the canonical source SHA')" ||
   fail 'publish-release-manifest does not gate promote-dev dispatch on descent check'
 
+# Each auxiliary sign job emits its exact signed_ref output so
+# publish-release-manifest verifies built-in-run digests directly rather than
+# re-resolving the mutable Harbor :fp-* tag (#8904).
+for pair in \
+  "sign-egress-image:egress_sign_job:CODEWIRE_EGRESS_CANDIDATE" \
+  "sign-kvm-device-plugin-image:plugin_sign_job:CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" \
+  "sign-metal-worker-image:metal_worker_sign_job:CODEWIRE_METAL_WORKER_CANDIDATE" \
+  "sign-trustee-custody-image:trustee_custody_sign_job:CODEWIRE_TRUSTEE_CUSTODY_CANDIDATE" \
+  "sign-pod-runtime-image:pod_sign_job:CODEWIRE_POD_RUNTIME_CANDIDATE" \
+  "sign-workspace-disk:disk_sign_job:CODEWIRE_WORKSPACE_DISK_CANDIDATE"; do
+  IFS=: read -r job_name var_name cand_env <<<"$pair"
+  job_text="${!var_name}"
+  grep -Fq 'signed_ref: ${{ steps.' <<<"$job_text" ||
+    fail "$job_name does not expose signed_ref job output"
+  grep -Fq "echo \"signed_ref=\$${cand_env}\" >>\"\$GITHUB_OUTPUT\"" <<<"$job_text" ||
+    fail "$job_name does not write signed_ref to GITHUB_OUTPUT"
+done
+for env_expr in \
+  'POD_RUNTIME_SIGNED_REF: ${{ needs.sign-pod-runtime-image.outputs.signed_ref }}' \
+  'METAL_WORKER_SIGNED_REF: ${{ needs.sign-metal-worker-image.outputs.signed_ref }}' \
+  'EGRESS_SIGNED_REF: ${{ needs.sign-egress-image.outputs.signed_ref }}' \
+  'KVM_DEVICE_PLUGIN_SIGNED_REF: ${{ needs.sign-kvm-device-plugin-image.outputs.signed_ref }}' \
+  'WORKSPACE_DISK_SIGNED_REF: ${{ needs.sign-workspace-disk.outputs.signed_ref }}'; do
+  grep -Fq "$env_expr" <<<"$manifest_publish_job" ||
+    fail "publish-release-manifest is missing $env_expr"
+done
+
 printf '[test-deploy-dev] SHA-only dispatch contract passed\n'

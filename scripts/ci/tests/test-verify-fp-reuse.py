@@ -189,6 +189,8 @@ class VerifyFpReuseTests(unittest.TestCase):
         head_sha: str,
         tag_stdout: str | None,
         tag_rc: int = 0,
+        fingerprint: str = "a" * 64,
+        digest_override: str | None = None,
         main_sig_entries: list[dict] | None = None,
         main_sig_rc: int = 0,
         os_scan_entries: list[dict] | None = None,
@@ -237,7 +239,7 @@ class VerifyFpReuseTests(unittest.TestCase):
             "--family",
             family,
             "--fingerprint",
-            "a" * 64,
+            fingerprint,
             "--head-sha",
             head_sha,
             "--public-key",
@@ -245,6 +247,8 @@ class VerifyFpReuseTests(unittest.TestCase):
             "--repo",
             str(repo),
         ]
+        if digest_override is not None:
+            cmd.extend(["--digest", digest_override])
         if strict:
             cmd.append("--strict")
         return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
@@ -398,6 +402,171 @@ class VerifyFpReuseTests(unittest.TestCase):
             )
             self.assertEqual(stale_scan.returncode, 1)
             self.assertEqual(json.loads(stale_scan.stdout)["reason"], "stale_os_scan")
+
+    def test_fp_race_explicit_digest_and_descendant_lineage(self) -> None:
+        """Cover both halves of the concurrent main-commit fp-* race (#8904):
+        1. Explicit --digest bypasses a raced :fp-* tag completely.
+        2. Pure-reuse accepts a newer main descendant with identical inputs,
+           and fails closed on a descendant with changed inputs or a side branch
+           with identical inputs.
+        """
+        with tempfile.TemporaryDirectory(prefix="cw-reuse-race-", dir=TMP_BASE) as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _, head_sha, _ = _init_git_repo(repo)
+
+            # Unrelated change on main: descendant of head_sha with identical cw-egress inputs.
+            (repo / "README.md").write_text("docs only\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "docs-only descendant")
+            descendant_same_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Input-changing commit on main: descendant of head_sha with different cw-egress inputs.
+            (repo / "src/app.txt").write_text("v3\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "changed inputs descendant")
+            descendant_changed_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Side branch from head_sha's parent with identical src/app.txt ("v2\n"):
+            # neither ancestor nor descendant of head_sha.
+            _git(repo, "checkout", "-q", "-b", "side-identical", "HEAD~3")
+            (repo / "src/app.txt").write_text("v2\n", encoding="utf-8")
+            (repo / "OTHER.txt").write_text("side\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "side identical")
+            side_same_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-q", "main")
+
+            head_fp = subprocess.run(
+                [
+                    sys.executable,
+                    str(FP_SCRIPT),
+                    "compute",
+                    "--repo",
+                    str(repo),
+                    "--commit",
+                    head_sha,
+                    "--component",
+                    "cw-egress",
+                    "--raw",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            built_digest = "sha256:" + "3" * 64
+            raced_digest = "sha256:" + "4" * 64
+            os_scan_ok = [
+                {
+                    "optional": {
+                        "dev.codewire.image-family": "egress",
+                        "dev.codewire.os-scan": "pass",
+                        "dev.codewire.os-scan-scanner": EXPECTED_SCANNER,
+                        "dev.codewire.os-scan-db-built": "2026-12-28T01:00:00Z",
+                    }
+                }
+            ]
+
+            # 1. Explicit --digest succeeds even when :fp-* tag resolution would fail.
+            explicit = self._run_check(
+                tmp,
+                repo=repo,
+                family="cw-egress",
+                head_sha=head_sha,
+                fingerprint=head_fp,
+                digest_override=built_digest,
+                tag_stdout=None,
+                tag_rc=3,
+                main_sig_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "egress",
+                            "dev.codewire.verified": "main-ci",
+                            "dev.codewire.source-sha": head_sha,
+                        }
+                    }
+                ],
+                os_scan_entries=os_scan_ok,
+                strict=True,
+            )
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            explicit_out = json.loads(explicit.stdout)
+            self.assertTrue(explicit_out["reusable"])
+            self.assertEqual(explicit_out["digest"], built_digest)
+            self.assertEqual(explicit_out["builtFromSha"], head_sha)
+
+            # 2a. Pure reuse: newer main descendant with identical inputs succeeds.
+            desc_ok = self._run_check(
+                tmp,
+                repo=repo,
+                family="cw-egress",
+                head_sha=head_sha,
+                fingerprint=head_fp,
+                tag_stdout=raced_digest,
+                main_sig_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "egress",
+                            "dev.codewire.verified": "main-ci",
+                            "dev.codewire.source-sha": descendant_same_sha,
+                        }
+                    }
+                ],
+                os_scan_entries=os_scan_ok,
+                strict=True,
+            )
+            self.assertEqual(desc_ok.returncode, 0, desc_ok.stderr)
+            desc_out = json.loads(desc_ok.stdout)
+            self.assertTrue(desc_out["reusable"])
+            self.assertEqual(desc_out["digest"], raced_digest)
+            self.assertEqual(desc_out["builtFromSha"], descendant_same_sha)
+
+            # 2b. Fail closed: newer main descendant whose inputs changed.
+            desc_bad = self._run_check(
+                tmp,
+                repo=repo,
+                family="cw-egress",
+                head_sha=head_sha,
+                fingerprint=head_fp,
+                tag_stdout=raced_digest,
+                main_sig_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "egress",
+                            "dev.codewire.verified": "main-ci",
+                            "dev.codewire.source-sha": descendant_changed_sha,
+                        }
+                    }
+                ],
+                os_scan_entries=os_scan_ok,
+                strict=True,
+            )
+            self.assertEqual(desc_bad.returncode, 1)
+            self.assertEqual(json.loads(desc_bad.stdout)["reason"], "fingerprint_mismatch")
+
+            # 2c. Fail closed: side-branch commit even with identical inputs.
+            side_bad = self._run_check(
+                tmp,
+                repo=repo,
+                family="cw-egress",
+                head_sha=head_sha,
+                fingerprint=head_fp,
+                tag_stdout=raced_digest,
+                main_sig_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "egress",
+                            "dev.codewire.verified": "main-ci",
+                            "dev.codewire.source-sha": side_same_sha,
+                        }
+                    }
+                ],
+                os_scan_entries=os_scan_ok,
+                strict=True,
+            )
+            self.assertEqual(side_bad.returncode, 1)
+            self.assertEqual(json.loads(side_bad.stdout)["reason"], "not_ancestor")
 
 
 if __name__ == "__main__":
