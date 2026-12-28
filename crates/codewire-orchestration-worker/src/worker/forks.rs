@@ -182,6 +182,14 @@ async fn capture_raw_locked(
 ) -> anyhow::Result<Option<String>> {
     let capture_started = tokio::time::Instant::now();
     let mut tx = pool.begin().await?;
+    // Raise the transaction-local idle timeout to match `EnvironmentSleepGuard`
+    // (240s) so CSI VolumeSnapshot waits up to `LIVE_SNAPSHOT_CAPTURE_TIMEOUT`
+    // (180s) do not hit the 60s pool default.
+    crate::sleep_lock::set_local_idle_tx_timeout(
+        &mut tx,
+        crate::sleep_lock::SLEEP_GUARD_IDLE_TX_TIMEOUT,
+    )
+    .await?;
     let Some((_, existing_live_record)) = lock_capturing_for_update(&mut tx, opts.fork_id).await?
     else {
         return Ok(None);

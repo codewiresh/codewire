@@ -98,8 +98,8 @@ impl EnvironmentSleepGuard {
     }
 }
 
-async fn set_local_sleep_guard_idle_timeout(
-    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+pub async fn set_local_idle_tx_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     idle_tx_timeout: Duration,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -126,7 +126,7 @@ async fn lock_environment_sleep_with_idle_timeout(
 ) -> AppResult<EnvironmentSleepGuard> {
     let local = SLEEP_LOCKS.lock(environment_id).await;
     let mut tx = pool.begin().await?;
-    set_local_sleep_guard_idle_timeout(&mut tx, idle_tx_timeout).await?;
+    set_local_idle_tx_timeout(&mut tx, idle_tx_timeout).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{SLEEP_LOCK_TIMEOUT_MS}ms'"
     )))
@@ -158,7 +158,7 @@ pub async fn try_lock_environment_sleep(
         return Ok(None);
     };
     let mut tx = pool.begin().await?;
-    set_local_sleep_guard_idle_timeout(&mut tx, SLEEP_GUARD_IDLE_TX_TIMEOUT).await?;
+    set_local_idle_tx_timeout(&mut tx, SLEEP_GUARD_IDLE_TX_TIMEOUT).await?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
         .bind(sleep_lock_key(environment_id))
         .fetch_one(&mut *tx)
