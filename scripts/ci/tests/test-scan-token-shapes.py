@@ -3,8 +3,9 @@
 reads, passes placeholders, reports controls by name, and never prints a
 value (docs/journeys/network-and-egress.md, `no-token-at-rest`; #6194).
 
-Every value is random and made at run time; the prefixes are built from
-parts, so no committed literal reads as a credential."""
+Every value is generated at run time from a per-test seed and prefixes built
+from parts, so tests are deterministic and no committed literal reads as a
+credential."""
 
 import base64
 import gzip
@@ -14,7 +15,7 @@ import json
 import lzma
 import os
 from pathlib import Path
-import secrets
+import random as stdlib_random
 import select
 import shutil
 import string
@@ -28,10 +29,22 @@ ROOT = Path(__file__).resolve().parents[3]
 SCANNER = ROOT / "scripts/ci/verify/scan-token-shapes.py"
 ALNUM = string.ascii_letters + string.digits
 PAGE = 4096
+_RNG = stdlib_random.Random(0)
 
 
 def random(count, alphabet=ALNUM + "_-"):
-    return "".join(secrets.choice(alphabet) for _ in range(count))
+    return "".join(_RNG.choice(alphabet) for _ in range(count))
+
+
+def random_bytes(count):
+    return _RNG.randbytes(count)
+
+
+def refresh_token(count, prefix=""):
+    # REFRESH_VALUE requires at least one ASCII letter and one digit.
+    chars = list(random(count - 2)) + [random(1, string.ascii_letters), random(1, string.digits)]
+    _RNG.shuffle(chars)
+    return prefix + "".join(chars)
 
 
 def anthropic(kind="api03", body=None):
@@ -51,7 +64,7 @@ def b64url(data):
 
 
 def jwt(header, payload, signature=None):
-    third = b64url(os.urandom(64)) if signature is None else signature
+    third = b64url(random_bytes(64)) if signature is None else signature
     return ".".join([b64url(json.dumps(header).encode()), b64url(json.dumps(payload).encode()), third])
 
 
@@ -68,6 +81,7 @@ def tool(name):
 
 class Scanner(unittest.TestCase):
     def setUp(self):
+        _RNG.seed(self.id())
         self.temporary = Path(tempfile.mkdtemp(prefix="scan-token-shapes-"))
         self.root = self.temporary / "root"
         self.root.mkdir()
@@ -163,7 +177,7 @@ class Scanner(unittest.TestCase):
     def test_base64_at_every_alignment_in_both_alphabets_and_wrapped(self):
         for shift in range(3):
             leaked = self.secret(anthropic())
-            blob = os.urandom(shift) + leaked.encode() + os.urandom(5)
+            blob = random_bytes(shift) + leaked.encode() + random_bytes(5)
             self.write(f"std-{shift}", base64.b64encode(blob))
             self.write(f"url-{shift}", base64.urlsafe_b64encode(blob))
         wrapped = base64.encodebytes(b"header:" + self.secret(anthropic()).encode())
@@ -211,7 +225,7 @@ class Scanner(unittest.TestCase):
         no_issuer = jwt({"alg": "RS256"}, {"sub": "c"})
         unsigned = jwt({"alg": "none", "typ": "JWT"}, {"email": "a@example.com"}, "codewire-placeholder")
         empty = jwt({"alg": "none"}, {"email": "a@example.com"}, "")
-        none_signed = jwt({"alg": "none"}, {"email": "a@example.com"}, b64url(os.urandom(32)))
+        none_signed = jwt({"alg": "none"}, {"email": "a@example.com"}, b64url(random_bytes(32)))
         for name, token in [("provider", provider), ("google", google), ("other", other), ("no-issuer", no_issuer),
                             ("unsigned", unsigned), ("empty", empty), ("none-signed", none_signed)]:
             self.write(name, f"jwt={self.secret(token)}\n")
@@ -231,12 +245,12 @@ class Scanner(unittest.TestCase):
         )
 
     def test_refresh_token_fields_of_no_fixed_shape(self):
-        value = self.secret("rt_" + random(40))
+        value = self.secret(refresh_token(40, "rt_"))
         self.write("auth.json", json.dumps({"tokens": {"refresh_token": value}}))
-        self.write("config.toml", f'refresh_token = "{self.secret("rt_" + random(40))}"\n')
-        self.write("env", f"OPENAI_REFRESH_TOKEN={self.secret(random(48))}\n")
-        self.write("hosts.yml", f"github.com:\n  refresh_token: {self.secret(random(48))}\n")
-        inner = json.dumps({"refresh_token": self.secret("rt_" + random(40))})
+        self.write("config.toml", f'refresh_token = "{self.secret(refresh_token(40, "rt_"))}"\n')
+        self.write("env", f"OPENAI_REFRESH_TOKEN={self.secret(refresh_token(48))}\n")
+        self.write("hosts.yml", f"github.com:\n  refresh_token: {self.secret(refresh_token(48))}\n")
+        inner = json.dumps({"refresh_token": self.secret(refresh_token(40, "rt_"))})
         self.write("app.log", json.dumps({"msg": inner}) + "\n")
         self.write("placeholders.json", json.dumps({"a": {"refresh_token": "codewire-managed-no-refresh-token"},
                                                     "b": {"refresh_token": "codewire-managed-no-refresh-token-" + random(16)},
@@ -258,7 +272,7 @@ class Scanner(unittest.TestCase):
     IMAGE = "sha256:" + "ab" * 32
 
     def baseline_file(self, *lines, image=None):
-        path = self.temporary / f"baseline-{secrets.token_hex(4)}"
+        path = self.temporary / f"baseline-{random_bytes(4).hex()}"
         header = load_scanner().baseline_header(image or self.IMAGE)
         path.write_text("".join(f"{line}\n" for line in (header, *lines)))
         return path
@@ -298,7 +312,7 @@ class Scanner(unittest.TestCase):
         shipped_key = "glpat-" + random(24)
         shipped_token = github()
         (source / "lower/usr/bin/tool").write_bytes(
-            os.urandom(9000) + f" {self.secret(shipped_key)} {self.secret(shipped_token)} ".encode() + os.urandom(9000)
+            random_bytes(9000) + f" {self.secret(shipped_key)} {self.secret(shipped_token)} ".encode() + random_bytes(9000)
         )
         (source / "upper/etc/config").write_text(f"key {self.secret('glpat-' + random(24))}\n")
         disk = self.root / "root.raw"
@@ -327,7 +341,7 @@ class Scanner(unittest.TestCase):
         (source / "lower/usr/bin").mkdir(parents=True)
         (source / "upper").mkdir()
         (source / "lower/usr/bin/tool").write_bytes(
-            os.urandom(9000) + f" {self.secret(github())} {self.secret('glpat-' + random(24))} ".encode()
+            random_bytes(9000) + f" {self.secret(github())} {self.secret('glpat-' + random(24))} ".encode()
         )
         disk = self.root / "vm/root.raw"
         disk.parent.mkdir()
@@ -449,9 +463,9 @@ class Scanner(unittest.TestCase):
     def test_a_file_named_with_a_newline_is_never_image_content(self):
         source = self.temporary / "source"
         (source / "lower/usr/bin").mkdir(parents=True)
-        (source / "lower/usr/bin/gh").write_bytes(os.urandom(5000))
+        (source / "lower/usr/bin/gh").write_bytes(random_bytes(5000))
         forged = source / "lower/usr/bin" / "x\n12\tgh"
-        forged.write_bytes(os.urandom(5000) + f" {self.secret(github())} ".encode())
+        forged.write_bytes(random_bytes(5000) + f" {self.secret(github())} ".encode())
         disk = self.root / "root.raw"
         subprocess.run([tool("mkfs.ext4"), "-q", "-F", "-d", str(source), str(disk), "16M"], check=True, timeout=120)
         spill_parent = Path(tempfile.mkdtemp(prefix="scan-token-shapes-test-", dir="/dev/shm"))
@@ -500,7 +514,7 @@ class Scanner(unittest.TestCase):
     def test_a_value_cut_at_a_page_end(self):
         leaked = self.secret(anthropic())
         cut = leaked[: len("sk-ant-api03-") + 20].encode()
-        image = bytearray(os.urandom(3 * PAGE).replace(b"-", b"!"))
+        image = bytearray(random_bytes(3 * PAGE).replace(b"-", b"!"))
         image[PAGE - len(cut):PAGE] = cut
         image[PAGE] = 0
         cut_placeholder = anthropic("oat01", placeholder())[:len("sk-ant-oat01-") + 20].encode()
