@@ -1366,3 +1366,297 @@ fn metal_v2_default_exec_capabilities_advertises_ready_exec_and_pty() {
     );
     assert!(caps.capabilities.iter().any(|c| c == DAEMON_CAPABILITY_PTY));
 }
+
+#[tokio::test]
+async fn daemon_channel_pool_enforces_lru_bound_and_promotes_recently_used() {
+    let pool = DaemonChannelPool::default();
+    let base = Instant::now();
+    for idx in 0..MAX_DAEMON_CHANNELS {
+        let env_id = format!("env-lru-{idx}");
+        let claim = format!("claim-{idx}");
+        let endpoint =
+            metal_daemon_pool_endpoint(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2, &env_id);
+        let ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        pool.insert_for_claim_with_closed_at(
+            &env_id,
+            Some(&claim),
+            &endpoint,
+            DaemonRequestBudget::Control,
+            ch,
+            None,
+            base + Duration::from_micros(u64::try_from(idx).unwrap()),
+        );
+    }
+
+    // Touch env-lru-0 so env-lru-1 becomes the least-recently-used entry.
+    let ep0 = metal_daemon_pool_endpoint(
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "env-lru-0",
+    );
+    let touch_at = base + Duration::from_secs(1);
+    assert!(
+        pool.get_for_claim_at(
+            "env-lru-0",
+            Some("claim-0"),
+            &ep0,
+            DaemonRequestBudget::Control,
+            touch_at,
+        )
+        .is_some()
+    );
+
+    // Insert one more entry beyond MAX_DAEMON_CHANNELS.
+    let overflow_ep = metal_daemon_pool_endpoint(
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "env-lru-overflow",
+    );
+    let overflow_ch = Endpoint::from_static("http://127.0.0.1:2").connect_lazy();
+    let insert_at = base + Duration::from_secs(2);
+    pool.insert_for_claim_with_closed_at(
+        "env-lru-overflow",
+        Some("claim-overflow"),
+        &overflow_ep,
+        DaemonRequestBudget::Control,
+        overflow_ch,
+        None,
+        insert_at,
+    );
+
+    assert_eq!(
+        pool.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        MAX_DAEMON_CHANNELS,
+        "pool must remain strictly bounded to MAX_DAEMON_CHANNELS"
+    );
+    assert!(
+        pool.get_for_claim_at(
+            "env-lru-0",
+            Some("claim-0"),
+            &ep0,
+            DaemonRequestBudget::Control,
+            insert_at,
+        )
+        .is_some(),
+        "recently-touched entry must survive LRU eviction"
+    );
+    let ep1 = metal_daemon_pool_endpoint(
+        crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+        "env-lru-1",
+    );
+    assert!(
+        pool.get_for_claim_at(
+            "env-lru-1",
+            Some("claim-1"),
+            &ep1,
+            DaemonRequestBudget::Control,
+            insert_at,
+        )
+        .is_none(),
+        "least-recently-used entry must be evicted when bound is exceeded"
+    );
+}
+
+fn spawn_test_daemon_over_duplex(
+    token: &str,
+    stream: tokio::io::DuplexStream,
+) -> (tokio::task::JoinHandle<()>, tempfile::TempDir) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = codewire_daemon::Config {
+        interception: None,
+        listen_addr: "unused:0".into(),
+        workspace_root: temp.path().to_path_buf(),
+        home_root: temp.path().to_path_buf(),
+        mount_roots: Vec::new(),
+        file_roots: Vec::new(),
+        auth_token: codewire_daemon::DaemonAuthToken::new(token).expect("valid token"),
+        process_execution: codewire_daemon::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: None,
+        cache_env: Vec::new(),
+    };
+    let daemon = codewire_daemon::service::DaemonServiceImpl::new(config);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<tokio::io::DuplexStream, std::io::Error>>(1);
+    tx.try_send(Ok(stream)).expect("queue duplex stream");
+    let handle = tokio::spawn(async move {
+        let _keep_tx = tx;
+        let _ = tonic::transport::Server::builder()
+            .add_service(v1::daemon_service_server::DaemonServiceServer::new(daemon))
+            .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await;
+    });
+    (handle, temp)
+}
+
+#[tokio::test]
+async fn environment_daemon_status_for_metal_warms_claim_keyed_pool_and_bypasses_confidential() {
+    let ns = crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
+    let token = "test-metal-readiness-token";
+
+    // 1. Standard non-confidential sandbox: readiness probe warms the claim-keyed
+    //    channel, capabilities, and pod_uid for immediate reuse by the first RPC.
+    let env_id = "env-metal-readiness-handoff";
+    let claim_uid = "claim-readiness-1";
+    let pool_endpoint = metal_daemon_pool_endpoint(ns, env_id);
+    invalidate_daemon_channels_for_environment(env_id);
+
+    let (client_1, server_1) = tokio::io::duplex(64 * 1024);
+    let (h1, _t1) = spawn_test_daemon_over_duplex(token, server_1);
+    let driver = FakeRuntimeDriver::default();
+    driver
+        .daemon_streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(crate::runtime::RuntimeStream::from_stream(client_1));
+
+    let status = environment_daemon_status_for_metal_with_token(
+        &driver,
+        ns,
+        env_id,
+        Some(claim_uid),
+        DaemonPoolPolicy::Pooled,
+        token.to_owned(),
+    )
+    .await
+    .expect("standard metal readiness status");
+    assert_eq!(status.state, v1::DaemonState::Ready);
+    assert!(
+        has_cached_daemon_channel_for_claim(
+            env_id,
+            Some(claim_uid),
+            &pool_endpoint,
+            DaemonRequestBudget::Control,
+        ),
+        "readiness probe must populate claim-keyed channel pool"
+    );
+    assert!(
+        cached_daemon_capabilities_for_claim(
+            env_id,
+            Some(claim_uid),
+            &pool_endpoint,
+            DaemonRequestBudget::Control,
+        )
+        .is_some(),
+        "readiness probe must cache Ready capabilities under claim_uid"
+    );
+    assert!(
+        has_healthy_daemon_channel_for_pod(
+            env_id,
+            &pool_endpoint,
+            DaemonRequestBudget::Control,
+            claim_uid,
+        ),
+        "readiness probe must satisfy healthy pod-channel fast path"
+    );
+    // First post-create RPC with the same claim_uid reuses the warmed tunnel.
+    let _reused = connect_metal_daemon_channel_for_claim(
+        &driver,
+        ns,
+        env_id,
+        Some(claim_uid),
+        DaemonPoolPolicy::Pooled,
+        DaemonRequestBudget::Control,
+    )
+    .await
+    .expect("reuse warmed metal daemon channel");
+    assert_eq!(
+        driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1,
+        "first post-create RPC must reuse the channel warmed during readiness"
+    );
+    // A bumped claim_uid must miss capabilities and healthy-pod checks.
+    assert!(
+        cached_daemon_capabilities_for_claim(
+            env_id,
+            Some("claim-readiness-2"),
+            &pool_endpoint,
+            DaemonRequestBudget::Control,
+        )
+        .is_none()
+    );
+    assert!(!has_healthy_daemon_channel_for_pod(
+        env_id,
+        &pool_endpoint,
+        DaemonRequestBudget::Control,
+        "claim-readiness-2",
+    ));
+    invalidate_daemon_channels_for_environment(env_id);
+    h1.abort();
+
+    // 2. Confidential SEV-SNP sandbox (#8399): strictly bypasses pool and
+    //    never caches channels or capabilities.
+    let conf_env = "env-metal-readiness-confidential";
+    let conf_claim = "claim-conf-readiness-1";
+    let conf_endpoint = metal_daemon_pool_endpoint(ns, conf_env);
+    invalidate_daemon_channels_for_environment(conf_env);
+
+    let (c_client_1, c_server_1) = tokio::io::duplex(64 * 1024);
+    let (c_client_2, c_server_2) = tokio::io::duplex(64 * 1024);
+    let (ch1, _ct1) = spawn_test_daemon_over_duplex(token, c_server_1);
+    let (ch2, _ct2) = spawn_test_daemon_over_duplex(token, c_server_2);
+    let conf_driver = FakeRuntimeDriver::default();
+    {
+        let mut streams = conf_driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(c_client_1));
+        streams.push_back(crate::runtime::RuntimeStream::from_stream(c_client_2));
+    }
+
+    for _ in 0..2 {
+        let conf_status = environment_daemon_status_for_metal_with_token(
+            &conf_driver,
+            ns,
+            conf_env,
+            Some(conf_claim),
+            DaemonPoolPolicy::ConfidentialBypass,
+            token.to_owned(),
+        )
+        .await
+        .expect("confidential readiness status");
+        assert_eq!(conf_status.state, v1::DaemonState::Ready);
+    }
+    assert_eq!(
+        conf_driver
+            .daemon_stream_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        2,
+        "confidential SEV-SNP readiness probes must open a fresh stream every time"
+    );
+    assert!(!has_cached_daemon_channel_for_claim(
+        conf_env,
+        Some(conf_claim),
+        &conf_endpoint,
+        DaemonRequestBudget::Control,
+    ));
+    assert!(
+        cached_daemon_capabilities_for_claim(
+            conf_env,
+            Some(conf_claim),
+            &conf_endpoint,
+            DaemonRequestBudget::Control,
+        )
+        .is_none()
+    );
+    assert!(!has_healthy_daemon_channel_for_pod(
+        conf_env,
+        &conf_endpoint,
+        DaemonRequestBudget::Control,
+        conf_claim,
+    ));
+    invalidate_daemon_channels_for_environment(conf_env);
+    ch1.abort();
+    ch2.abort();
+}

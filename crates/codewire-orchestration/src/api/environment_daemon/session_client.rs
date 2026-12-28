@@ -253,9 +253,21 @@ pub(crate) async fn connect_running_environment_daemon_bridge_client(
     let target = super::super::proxy::resolve_running_target(state, user, org_id, environment_id)
         .await
         .map_err(|(status, message)| huma_error(status, message))?;
-    let (channel, token) = daemon_channel(state, &target, DaemonRequestBudget::Control).await?;
-    DaemonClient::from_channel(channel, token)
-        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+    match target {
+        super::super::proxy::RunningTarget::Sandbox(target) => {
+            connect_environment_daemon_bridge_client(state, &target).await
+        }
+        super::super::proxy::RunningTarget::Host(target) => {
+            let (channel, token) = super::host_daemon::host_daemon_channel(
+                state.host_tunnels.clone(),
+                target,
+                DaemonRequestBudget::Control,
+            )
+            .await?;
+            DaemonClient::from_channel(channel, token)
+                .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+        }
+    }
 }
 
 pub(crate) async fn session_client_for_target(
@@ -309,10 +321,114 @@ pub(super) fn daemon_channel_is_cached(
     match target {
         super::super::proxy::RunningTarget::Host(_) => false,
         super::super::proxy::RunningTarget::Sandbox(target) => {
+            if crate::daemon_rpc::DaemonPoolPolicy::from_isolation_tier(&target.isolation_tier)
+                == crate::daemon_rpc::DaemonPoolPolicy::ConfidentialBypass
+            {
+                return false;
+            }
             let endpoint = daemon_pool_endpoint_for_target(state, target);
-            crate::daemon_rpc::has_cached_daemon_channel(&target.environment_id, &endpoint, budget)
+            let pod_uid = target.daemon_binding.as_ref().map(|(uid, _)| uid.as_str());
+            crate::daemon_rpc::has_cached_daemon_channel_for_claim(
+                &target.environment_id,
+                pod_uid,
+                &endpoint,
+                budget,
+            )
         }
     }
+}
+
+/// Connects a daemon gRPC channel for a verified `SandboxTarget`, keying
+/// standard sandboxes by `(environment_id, pod_uid, endpoint, budget)` and
+/// strictly bypassing `DaemonChannelPool` for confidential SEV-SNP sandboxes
+/// (#8109, #8399).
+pub(super) async fn daemon_channel_for_sandbox_target(
+    state: &ApiState,
+    target: &super::super::proxy::SandboxTarget,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
+    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(&target.environment_id)
+            .is_none();
+    let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
+        &target.namespace,
+        &target.environment_id,
+        Some(&target.pod_ip),
+    );
+    let policy = crate::daemon_rpc::DaemonPoolPolicy::from_isolation_tier(&target.isolation_tier);
+    if let Some((pod_uid, scope)) = &target.daemon_binding {
+        let token = crate::worker::environment_auth::daemon_credential_for(
+            &state.session_secret,
+            &target.environment_id,
+            pod_uid,
+            *scope,
+        )
+        .map_err(|error| {
+            tracing::error!(
+                environment_id = %target.environment_id,
+                %error,
+                "issue environment daemon credential from resolved binding failed"
+            );
+            AppError::InternalMsg("failed to authorize environment daemon".into())
+        })?;
+        if is_metal_v2 {
+            let Some(runtime) = state.runtime.as_deref() else {
+                return Err(AppError::ServiceUnavailable(
+                    "sandbox client not configured".into(),
+                ));
+            };
+            let channel = crate::daemon_rpc::connect_metal_daemon_channel_for_claim(
+                runtime,
+                &target.namespace,
+                &target.environment_id,
+                Some(pod_uid.as_str()),
+                policy,
+                budget,
+            )
+            .await?;
+            return Ok((channel, token));
+        }
+        return crate::daemon_rpc::daemon_channel_for_endpoint_with_token_and_policy(
+            &target.environment_id,
+            Some(pod_uid.as_str()),
+            endpoint,
+            token,
+            policy,
+            budget,
+        )
+        .await;
+    }
+    if is_metal_v2 {
+        let Some(runtime) = state.runtime.as_deref() else {
+            return Err(AppError::ServiceUnavailable(
+                "sandbox client not configured".into(),
+            ));
+        };
+        return crate::daemon_rpc::daemon_channel_for_runtime_with_budget_and_policy(
+            &state.pool,
+            Some(runtime),
+            &state.session_secret,
+            Some(&state.environment_daemon_endpoints),
+            &target.namespace,
+            &target.environment_id,
+            policy,
+            budget,
+        )
+        .await;
+    }
+    crate::daemon_rpc::daemon_channel_for_endpoint(
+        &state.pool,
+        state.runtime.as_deref(),
+        &state.session_secret,
+        &target.environment_id,
+        None,
+        endpoint,
+        policy,
+        budget,
+    )
+    .await
 }
 
 /// A channel to a running environment's daemon, wherever it runs: in a
@@ -332,83 +448,10 @@ pub(super) async fn daemon_channel(
             .await?
         }
         super::super::proxy::RunningTarget::Sandbox(target) => {
-            let Some(runtime) = state.runtime.as_deref() else {
-                return Err(AppError::ServiceUnavailable(
-                    "sandbox client not configured".into(),
-                ));
-            };
-            let is_metal_v2 = target.namespace
-                == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
-                && state
-                    .environment_daemon_endpoints
-                    .override_for(&target.environment_id)
-                    .is_none();
-            let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
-                &target.namespace,
-                &target.environment_id,
-                Some(&target.pod_ip),
-            );
-            let policy =
-                crate::daemon_rpc::DaemonPoolPolicy::from_isolation_tier(&target.isolation_tier);
-            if let Some((pod_uid, scope)) = &target.daemon_binding {
-                let token = crate::worker::environment_auth::daemon_credential_for(
-                    &state.session_secret,
-                    &target.environment_id,
-                    pod_uid,
-                    *scope,
-                )
-                .map_err(|error| {
-                    tracing::error!(
-                        environment_id = %target.environment_id,
-                        %error,
-                        "issue environment daemon credential from resolved binding failed"
-                    );
-                    AppError::InternalMsg("failed to authorize environment daemon".into())
-                })?;
-                if is_metal_v2 {
-                    let channel = crate::daemon_rpc::connect_metal_daemon_channel_for_claim(
-                        runtime,
-                        &target.namespace,
-                        &target.environment_id,
-                        Some(pod_uid.as_str()),
-                        policy,
-                        budget,
-                    )
-                    .await?;
-                    return Ok((channel, token));
-                }
-                return crate::daemon_rpc::daemon_channel_for_endpoint_with_token_and_policy(
-                    &target.environment_id,
-                    Some(pod_uid.as_str()),
-                    endpoint,
-                    token,
-                    policy,
-                    budget,
-                )
-                .await;
-            }
-            if is_metal_v2 {
-                return crate::daemon_rpc::daemon_channel_for_runtime_with_budget_and_policy(
-                    &state.pool,
-                    Some(runtime),
-                    &state.session_secret,
-                    Some(&state.environment_daemon_endpoints),
-                    &target.namespace,
-                    &target.environment_id,
-                    policy,
-                    budget,
-                )
-                .await;
-            }
-            daemon_channel_for_endpoint(
-                &state.pool,
-                state.runtime.as_deref(),
-                &state.session_secret,
-                &target.environment_id,
-                endpoint,
-                budget,
-            )
-            .await?
+            daemon_channel_for_sandbox_target(state, target, budget).await?
         }
     })
 }
+
+#[cfg(test)]
+mod tests;

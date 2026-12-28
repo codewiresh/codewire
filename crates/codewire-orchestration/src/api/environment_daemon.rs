@@ -33,10 +33,10 @@ use super::proxy::{
 use crate::daemon_rpc::{DAEMON_CONNECT_TIMEOUT, SESSION_PRECONDITION_FAILED, send_app_ports};
 pub(crate) use crate::daemon_rpc::{
     DAEMON_CONTROL_TIMEOUT, DaemonRequestBudget, DaemonSuspend, SESSION_STORE_REFUSED, authorize,
-    daemon_channel_for_endpoint, daemon_channel_for_endpoint_with_token, daemon_connect_failure,
-    daemon_session_error, environment_daemon_suspend_for_worker,
-    environment_daemon_wake_for_worker, push_environment_access_refresh,
-    push_environment_app_ports, query_daemon, require_ready_daemon, streaming_daemon_client,
+    daemon_channel_for_endpoint, daemon_connect_failure, daemon_session_error,
+    environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
+    push_environment_access_refresh, push_environment_app_ports, query_daemon,
+    require_ready_daemon, streaming_daemon_client,
 };
 pub use crate::daemon_rpc::{
     EnvironmentDaemonDiagnostic, EnvironmentDaemonEndpointOverrides, EnvironmentDaemonStatus,
@@ -808,8 +808,10 @@ impl DaemonRepair {
             Some(self.runtime.as_ref()),
             &self.session_secret,
             &self.environment_id,
+            None,
             self.daemon_endpoints
                 .endpoint(&self.namespace, &self.environment_id),
+            crate::daemon_rpc::DaemonPoolPolicy::Pooled,
             DaemonRequestBudget::Control,
         )
         .await?;
@@ -910,70 +912,8 @@ async fn daemon_channel_for_target(
     state: &ApiState,
     target: &super::proxy::SandboxTarget,
 ) -> AppResult<(Channel, String)> {
-    let is_metal_v2 = target.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
-        && state
-            .environment_daemon_endpoints
-            .override_for(&target.environment_id)
-            .is_none();
-    let endpoint = state.environment_daemon_endpoints.endpoint_for_pod(
-        &target.namespace,
-        &target.environment_id,
-        Some(&target.pod_ip),
-    );
-    if let Some((pod_uid, scope)) = &target.daemon_binding {
-        let token = crate::worker::environment_auth::daemon_credential_for(
-            &state.session_secret,
-            &target.environment_id,
-            pod_uid,
-            *scope,
-        )
-        .map_err(|error| {
-            tracing::error!(
-                environment_id = %target.environment_id,
-                %error,
-                "issue environment daemon credential from resolved binding failed"
-            );
-            AppError::InternalMsg("failed to authorize environment daemon".into())
-        })?;
-        if is_metal_v2 && let Some(runtime) = state.runtime.as_deref() {
-            let channel = crate::daemon_rpc::connect_metal_daemon_channel(
-                runtime,
-                &target.namespace,
-                &target.environment_id,
-                DaemonRequestBudget::Control,
-            )
-            .await?;
-            return Ok((channel, token));
-        }
-        return daemon_channel_for_endpoint_with_token(
-            &target.environment_id,
-            endpoint,
-            token,
-            DaemonRequestBudget::Control,
-        )
-        .await;
-    }
-    if is_metal_v2 && let Some(runtime) = state.runtime.as_deref() {
-        return crate::daemon_rpc::daemon_channel_for_runtime_with_budget(
-            &state.pool,
-            Some(runtime),
-            &state.session_secret,
-            Some(&state.environment_daemon_endpoints),
-            &target.namespace,
-            &target.environment_id,
-            DaemonRequestBudget::Control,
-        )
-        .await;
-    }
-    daemon_channel_for_endpoint(
-        &state.pool,
-        state.runtime.as_deref(),
-        &state.session_secret,
-        &target.environment_id,
-        endpoint,
-        DaemonRequestBudget::Control,
-    )
-    .await
+    session_client::daemon_channel_for_sandbox_target(state, target, DaemonRequestBudget::Control)
+        .await
 }
 
 async fn resolve_pod_name(

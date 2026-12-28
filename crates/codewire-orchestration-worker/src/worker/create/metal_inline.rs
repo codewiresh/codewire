@@ -1185,6 +1185,8 @@ pub(super) async fn read_metal_daemon_readiness(
                 runtime,
                 RUNTIME_PROFILE_METAL_V2,
                 env_id,
+                Some(claim_uid),
+                crate::daemon_rpc::DaemonPoolPolicy::Pooled,
                 token.clone(),
             ),
         )

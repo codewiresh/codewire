@@ -11,7 +11,8 @@ use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 
 use super::super::proxy::{huma_error, resolve_running_sandbox_target_for_role};
-use super::{DaemonRequestBudget, daemon_channel_for_endpoint};
+use super::DaemonRequestBudget;
+use super::session_client::daemon_channel_for_sandbox_target;
 use crate::api::ApiState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,19 +42,7 @@ pub(crate) async fn environment_browser_daemon_core(
     let target = resolve_running_sandbox_target_for_role(state, user, org_id, environment_id, role)
         .await
         .map_err(|(status, message)| huma_error(status, message))?;
-    let (channel, token) = daemon_channel_for_endpoint(
-        &state.pool,
-        state.runtime.as_deref(),
-        &state.session_secret,
-        &target.environment_id,
-        state.environment_daemon_endpoints.endpoint_for_pod(
-            &target.namespace,
-            &target.environment_id,
-            Some(&target.pod_ip),
-        ),
-        budget,
-    )
-    .await?;
+    let (channel, token) = daemon_channel_for_sandbox_target(state, &target, budget).await?;
     DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }

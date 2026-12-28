@@ -9,7 +9,8 @@ use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::{AppError, AppResult};
 
-use super::{DaemonRequestBudget, daemon_channel_for_endpoint, resolve_target};
+use super::session_client::daemon_channel_for_sandbox_target;
+use super::{DaemonRequestBudget, resolve_target};
 use crate::api::ApiState;
 
 /// A start answers only once the desktop accepts a viewer, within the
@@ -26,19 +27,7 @@ pub(crate) async fn environment_desktop_daemon_core(
         DesktopCall::Read | DesktopCall::Stop => DaemonRequestBudget::Control,
     };
     let target = resolve_target(state, user, org_id, environment_id).await?;
-    let (channel, token) = daemon_channel_for_endpoint(
-        &state.pool,
-        state.runtime.as_deref(),
-        &state.session_secret,
-        &target.environment_id,
-        state.environment_daemon_endpoints.endpoint_for_pod(
-            &target.namespace,
-            &target.environment_id,
-            Some(&target.pod_ip),
-        ),
-        budget,
-    )
-    .await?;
+    let (channel, token) = daemon_channel_for_sandbox_target(state, &target, budget).await?;
     DaemonClient::from_channel(channel, token)
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }

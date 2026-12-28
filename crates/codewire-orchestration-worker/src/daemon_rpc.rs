@@ -283,7 +283,9 @@ pub async fn environment_daemon_status_for_worker_at_pod_ip(
             runtime,
             session_secret,
             environment_id,
+            None,
             endpoint,
+            DaemonPoolPolicy::Pooled,
             DaemonRequestBudget::Control,
         )
         .await?
@@ -295,41 +297,53 @@ pub async fn environment_daemon_status_for_worker_at_pod_ip(
 /// Queries `cw-daemon` status over the `metal-v2` daemon tunnel using an
 /// already-derived Pod-scoped daemon credential, avoiding a Postgres
 /// `sandbox_workspace_bindings` query on every readiness poll retry (#8109).
+///
+/// Keyed by `(environment_id, claim_uid)` so the channel and verified `Ready`
+/// capabilities warmed during create readiness are immediately reused by the
+/// first post-create daemon RPC. Confidential SEV-SNP sandboxes
+/// (`DaemonPoolPolicy::ConfidentialBypass`) strictly bypass the pool (#8399).
 pub async fn environment_daemon_status_for_metal_with_token(
     runtime: &dyn RuntimeDriver,
     namespace: &str,
     environment_id: &str,
+    claim_uid: Option<&str>,
+    policy: DaemonPoolPolicy,
     token: String,
 ) -> AppResult<EnvironmentDaemonStatus> {
     let pool_endpoint = metal_daemon_pool_endpoint(namespace, environment_id);
-    let channel = connect_metal_daemon_channel(
+    let channel = connect_metal_daemon_channel_for_claim(
         runtime,
         namespace,
         environment_id,
+        claim_uid,
+        policy,
         DaemonRequestBudget::Control,
     )
     .await?;
     let result = query_daemon(channel, token, "").await;
-    match &result {
-        Ok(status) if status.state == v1::DaemonState::Ready => {
-            daemon_channel_pool().record_capabilities_at(
-                environment_id,
-                &pool_endpoint,
-                DaemonRequestBudget::Control,
-                v1::GetCapabilitiesResponse {
-                    protocol_version: status.protocol_version,
-                    minimum_protocol_version: status.minimum_protocol_version,
-                    daemon_version: status.daemon_version.clone(),
-                    capabilities: status.capabilities.clone(),
-                    state: status.state as i32,
-                    message: status.message.clone(),
-                    ..Default::default()
-                },
-                Instant::now(),
-            );
+    if policy == DaemonPoolPolicy::Pooled {
+        match &result {
+            Ok(status) if status.state == v1::DaemonState::Ready => {
+                daemon_channel_pool().record_capabilities_for_claim_at(
+                    environment_id,
+                    claim_uid,
+                    &pool_endpoint,
+                    DaemonRequestBudget::Control,
+                    v1::GetCapabilitiesResponse {
+                        protocol_version: status.protocol_version,
+                        minimum_protocol_version: status.minimum_protocol_version,
+                        daemon_version: status.daemon_version.clone(),
+                        capabilities: status.capabilities.clone(),
+                        state: status.state as i32,
+                        message: status.message.clone(),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                );
+            }
+            Err(_) => invalidate_daemon_channels_for_environment(environment_id),
+            Ok(_) => {}
         }
-        Err(_) => invalidate_daemon_channels_for_environment(environment_id),
-        Ok(_) => {}
     }
     result
 }
@@ -1416,22 +1430,6 @@ pub fn metal_v2_default_exec_capabilities() -> v1::GetCapabilitiesResponse {
     }
 }
 
-async fn connect_daemon_endpoint(
-    environment_id: &str,
-    endpoint: String,
-    budget: DaemonRequestBudget,
-) -> AppResult<Channel> {
-    connect_daemon_endpoint_for_claim(
-        environment_id,
-        None,
-        endpoint,
-        DaemonPoolPolicy::Pooled,
-        budget,
-        DAEMON_CONNECT_TIMEOUT,
-    )
-    .await
-}
-
 async fn connect_daemon_endpoint_with_timeout(
     environment_id: &str,
     endpoint: String,
@@ -1728,18 +1726,28 @@ async fn connect_metal_stream_with_policy(
     Ok(channel)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
 pub async fn daemon_channel_for_endpoint(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
     environment_id: &str,
+    claim_uid: Option<&str>,
     endpoint: String,
+    policy: DaemonPoolPolicy,
     budget: DaemonRequestBudget,
 ) -> AppResult<(Channel, String)> {
     let (token, channel) = tokio::try_join!(
         resolve_daemon_credential(pool, runtime, session_secret, environment_id),
-        connect_daemon_endpoint(environment_id, endpoint, budget),
+        connect_daemon_endpoint_for_claim(
+            environment_id,
+            claim_uid,
+            endpoint,
+            policy,
+            budget,
+            DAEMON_CONNECT_TIMEOUT,
+        ),
     )?;
     Ok((channel, token))
 }
