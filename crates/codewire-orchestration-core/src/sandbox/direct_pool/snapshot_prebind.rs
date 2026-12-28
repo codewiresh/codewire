@@ -30,6 +30,7 @@ use super::blank_pvc::{SELECTED_NODE_ANNOTATION, node_eligible_for_blank_pvc};
 use crate::sandbox::template::RUNTIME_CLASS_STANDARD;
 
 const SNAPSHOT_PREBIND_WATCH_FALLBACK: Duration = Duration::from_secs(2);
+const SNAPSHOT_PREBIND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum time spent waiting for a snapshot-backed PVC to pre-bind before
 /// falling back to creating the Pod anyway so normal readiness diagnostics run.
@@ -297,6 +298,7 @@ pub async fn wait_for_snapshot_pvc_bound(
 ) -> anyhow::Result<bool> {
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout.min(SNAPSHOT_PREBIND_MAX_WAIT);
+    let mut watch_allowed = true;
     loop {
         let Some(pvc) = pvcs_api.get_opt(pvc_name).await? else {
             anyhow::bail!("direct snapshot PVC {pvc_name} disappeared while pre-binding");
@@ -325,28 +327,55 @@ pub async fn wait_for_snapshot_pvc_bound(
             );
             return Ok(false);
         };
+        if !watch_allowed {
+            tokio::time::sleep(SNAPSHOT_PREBIND_POLL_INTERVAL.min(remaining)).await;
+            continue;
+        }
         let wait_window = remaining.min(SNAPSHOT_PREBIND_WATCH_FALLBACK);
+        let poll_backoff = SNAPSHOT_PREBIND_POLL_INTERVAL.min(wait_window);
         let version = pvc.metadata.resource_version.as_deref().unwrap_or("");
+        let mut saw_change = false;
+        let mut forbidden = false;
         let changed = async {
             let params = WatchParams::default()
                 .fields(&format!("metadata.name={pvc_name}"))
                 .timeout(wait_window.as_secs().clamp(1, 290) as u32)
                 .disable_bookmarks();
-            let Ok(events) = pvcs_api.watch(&params, version).await else {
-                tokio::time::sleep(Duration::from_millis(100).min(wait_window)).await;
-                return;
+            let events = match pvcs_api.watch(&params, version).await {
+                Ok(events) => events,
+                Err(kube::Error::Api(error)) if error.code == 403 => {
+                    forbidden = true;
+                    return;
+                }
+                Err(_) => return,
             };
             let mut events = std::pin::pin!(events);
             while let Some(event) = events.next().await {
-                if matches!(
-                    event,
-                    Ok(WatchEvent::Added(_) | WatchEvent::Modified(_) | WatchEvent::Deleted(_))
-                ) {
-                    return;
+                match event {
+                    Ok(WatchEvent::Added(_) | WatchEvent::Modified(_) | WatchEvent::Deleted(_)) => {
+                        saw_change = true;
+                        return;
+                    }
+                    Ok(WatchEvent::Error(error)) if error.code == 403 => {
+                        forbidden = true;
+                        return;
+                    }
+                    Err(kube::Error::Api(error)) if error.code == 403 => {
+                        forbidden = true;
+                        return;
+                    }
+                    Ok(WatchEvent::Error(_)) | Err(_) => return,
+                    Ok(WatchEvent::Bookmark(_)) => {}
                 }
             }
         };
-        let _ = tokio::time::timeout(wait_window, changed).await;
+        let timed_out = tokio::time::timeout(wait_window, changed).await.is_err();
+        if forbidden {
+            watch_allowed = false;
+        }
+        if !saw_change && !timed_out {
+            tokio::time::sleep(poll_backoff).await;
+        }
     }
 }
 
@@ -659,6 +688,175 @@ mod tests {
         assert_eq!(
             extract_pv_storage_node(&pv_with_both),
             Some("actual-linstor-node".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_snapshot_pvc_bound_backs_off_when_watch_is_forbidden() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, Response, StatusCode};
+        use serde_json::json;
+
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let watch_count = Arc::new(AtomicUsize::new(0));
+        let gets = get_count.clone();
+        let watches = watch_count.clone();
+
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let gets = gets.clone();
+            let watches = watches.clone();
+            async move {
+                let query = request.uri().query().unwrap_or("");
+                if query.contains("watch=true") {
+                    watches.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": "persistentvolumeclaims is forbidden: watch not granted",
+                        "reason": "Forbidden",
+                        "code": 403,
+                    });
+                    return Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                }
+
+                let attempt = gets.fetch_add(1, Ordering::SeqCst) + 1;
+                let (phase, volume_name) = if attempt >= 3 {
+                    ("Bound", Some("pvc-vol-1"))
+                } else {
+                    ("Pending", None)
+                };
+                let body = json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "cw-dpool-snap-workspace",
+                        "namespace": "dev-sandboxes",
+                        "uid": "uid-1",
+                        "resourceVersion": attempt.to_string(),
+                    },
+                    "spec": {
+                        "volumeName": volume_name,
+                    },
+                    "status": {
+                        "phase": phase,
+                    },
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+
+        let client = kube::Client::new(service, "default");
+        let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client, "dev-sandboxes");
+        let started = std::time::Instant::now();
+        let bound = wait_for_snapshot_pvc_bound(
+            &pvcs_api,
+            "cw-dpool-snap-workspace",
+            "uid-1",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("PVC should bind via bounded polling after 403 watch");
+
+        assert!(bound);
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            watch_count.load(Ordering::SeqCst),
+            1,
+            "must latch watch_allowed=false after first 403 Forbidden"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(450),
+            "must back off between polls instead of spinning (elapsed={:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_snapshot_pvc_bound_backs_off_when_watch_stream_closes_empty() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, Response, StatusCode};
+        use serde_json::json;
+
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let gets = get_count.clone();
+
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let gets = gets.clone();
+            async move {
+                let query = request.uri().query().unwrap_or("");
+                if query.contains("watch=true") {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+
+                let attempt = gets.fetch_add(1, Ordering::SeqCst) + 1;
+                let (phase, volume_name) = if attempt >= 3 {
+                    ("Bound", Some("pvc-vol-2"))
+                } else {
+                    ("Pending", None)
+                };
+                let body = json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "cw-dpool-snap-eof-workspace",
+                        "namespace": "dev-sandboxes",
+                        "uid": "uid-2",
+                        "resourceVersion": attempt.to_string(),
+                    },
+                    "spec": {
+                        "volumeName": volume_name,
+                    },
+                    "status": {
+                        "phase": phase,
+                    },
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+
+        let client = kube::Client::new(service, "default");
+        let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client, "dev-sandboxes");
+        let started = std::time::Instant::now();
+        let bound = wait_for_snapshot_pvc_bound(
+            &pvcs_api,
+            "cw-dpool-snap-eof-workspace",
+            "uid-2",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("PVC should bind via bounded polling after empty watch stream");
+
+        assert!(bound);
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= Duration::from_millis(450),
+            "must sleep poll_backoff after empty watch EOF (elapsed={:?})",
+            started.elapsed()
         );
     }
 }

@@ -247,6 +247,8 @@ impl SandboxClient {
 
         let api = self.volume_snapshots();
         let wait = async {
+            let poll_interval = Duration::from_millis(250);
+            let mut watch_allowed = true;
             loop {
                 let object = api
                     .get(name)
@@ -259,30 +261,58 @@ impl SandboxClient {
                     }
                     VolumeSnapshotProgress::Pending => {}
                 }
+                if !watch_allowed {
+                    tokio::time::sleep(poll_interval).await;
+                    continue;
+                }
                 let version = object.metadata.resource_version.as_deref().unwrap_or("");
                 let fallback = Duration::from_secs(2);
+                let mut saw_change = false;
+                let mut forbidden = false;
                 let changed = async {
                     let params = WatchParams::default()
                         .fields(&format!("metadata.name={name}"))
                         .timeout(fallback.as_secs().clamp(1, 290) as u32)
                         .disable_bookmarks();
-                    let Ok(events) = api.watch(&params, version).await else {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        return;
+                    let events = match api.watch(&params, version).await {
+                        Ok(events) => events,
+                        Err(kube::Error::Api(error)) if error.code == 403 => {
+                            forbidden = true;
+                            return;
+                        }
+                        Err(_) => return,
                     };
                     let mut events = std::pin::pin!(events);
                     while let Some(event) = events.next().await {
-                        if matches!(
-                            event,
-                            Ok(WatchEvent::Added(_)
+                        match event {
+                            Ok(
+                                WatchEvent::Added(_)
                                 | WatchEvent::Modified(_)
-                                | WatchEvent::Deleted(_))
-                        ) {
-                            return;
+                                | WatchEvent::Deleted(_),
+                            ) => {
+                                saw_change = true;
+                                return;
+                            }
+                            Ok(WatchEvent::Error(error)) if error.code == 403 => {
+                                forbidden = true;
+                                return;
+                            }
+                            Err(kube::Error::Api(error)) if error.code == 403 => {
+                                forbidden = true;
+                                return;
+                            }
+                            Ok(WatchEvent::Error(_)) | Err(_) => return,
+                            Ok(WatchEvent::Bookmark(_)) => {}
                         }
                     }
                 };
-                let _ = tokio::time::timeout(fallback, changed).await;
+                let timed_out = tokio::time::timeout(fallback, changed).await.is_err();
+                if forbidden {
+                    watch_allowed = false;
+                }
+                if !saw_change && !timed_out {
+                    tokio::time::sleep(poll_interval).await;
+                }
             }
         };
         tokio::time::timeout(timeout, wait)
@@ -979,6 +1009,82 @@ mod tests {
         assert!(
             state.lock().unwrap().objects.contains(&volume_key()),
             "stop_clearing_pod must retain the clearing PVC for the kept VolumeSnapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_volume_snapshot_backs_off_when_watch_is_forbidden() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let watch_count = Arc::new(AtomicUsize::new(0));
+        let gets = get_count.clone();
+        let watches = watch_count.clone();
+
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let gets = gets.clone();
+            let watches = watches.clone();
+            async move {
+                let query = request.uri().query().unwrap_or("");
+                if query.contains("watch=true") {
+                    watches.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": "volumesnapshots is forbidden: watch not granted",
+                        "reason": "Forbidden",
+                        "code": 403,
+                    });
+                    return Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                }
+
+                let attempt = gets.fetch_add(1, Ordering::SeqCst) + 1;
+                let status = if attempt >= 3 {
+                    json!({ "readyToUse": true, "restoreSize": "20Gi" })
+                } else {
+                    json!({ "readyToUse": false })
+                };
+                let body = json!({
+                    "apiVersion": "snapshot.storage.k8s.io/v1",
+                    "kind": "VolumeSnapshot",
+                    "metadata": {
+                        "name": "cw-snap-test",
+                        "namespace": "dev-sandboxes",
+                        "resourceVersion": attempt.to_string(),
+                    },
+                    "status": status,
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+
+        let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+        let started = std::time::Instant::now();
+        let restore_size = client
+            .wait_for_volume_snapshot("cw-snap-test", Duration::from_secs(5))
+            .await
+            .expect("VolumeSnapshot should become ready via bounded polling after 403 watch");
+
+        assert_eq!(restore_size, "20Gi");
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            watch_count.load(Ordering::SeqCst),
+            1,
+            "must latch watch_allowed=false after first 403 Forbidden"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(450),
+            "must back off between polls instead of spinning (elapsed={:?})",
+            started.elapsed()
         );
     }
 }
