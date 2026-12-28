@@ -109,14 +109,22 @@ impl OpenBaoTransitHmac {
             .provider
             .endpoint(&["v1", &self.mount, operation, &self.key, "sha2-256"])
             .map_err(|_| TransitHmacError::Unavailable)?;
-        self.provider
+        let response = self
+            .provider
             .http
             .post(url)
             .header("X-Vault-Token", token.as_str())
             .json(body)
             .send()
             .await
-            .map_err(|_| TransitHmacError::Unavailable)
+            .map_err(|_| TransitHmacError::Unavailable)?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            self.provider.invalidate_token(token.as_str()).await;
+        }
+        Ok(response)
     }
 }
 

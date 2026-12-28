@@ -620,9 +620,54 @@ fn valid_authority_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
+const MAX_CACHED_TOKEN_TTL_SECS: u64 = 60 * 60;
+
 struct CachedBaoToken {
     value: Zeroizing<String>,
-    expires_at: Instant,
+    /// Earliest instant at which a proactive refresh should be attempted.
+    refresh_at: Instant,
+    /// Hard upper bound after which the token must not be reused even if
+    /// OpenBao login is transiently unavailable.
+    hard_expires_at: Instant,
+}
+
+/// Compute `(refresh_after, hard_ttl)` for an OpenBao token lease.
+///
+/// Leaves a small clock-skew safety margin before `hard_ttl`, schedules
+/// proactive refresh earlier so transient login blips can reuse the still-valid
+/// token within bounded grace, and applies bounded jitter (`jitter_unit` in
+/// `[0.0, 1.0]`) so replicas do not synchronize `/login` bursts.
+fn compute_token_lifetimes(lease_duration: u64, jitter_unit: f64) -> (Duration, Duration) {
+    let effective_lease = lease_duration.min(MAX_CACHED_TOKEN_TTL_SECS);
+    if effective_lease <= 1 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let hard_margin = (effective_lease / 10).clamp(1, 10);
+    let hard_ttl = effective_lease.saturating_sub(hard_margin);
+    let grace = (hard_ttl / 5).min(120);
+    let base_refresh = hard_ttl.saturating_sub(grace);
+    let jitter_window = grace / 4;
+    let jitter = ((jitter_window as f64) * jitter_unit.clamp(0.0, 1.0)) as u64;
+    let refresh_after = base_refresh.saturating_sub(jitter);
+    (
+        Duration::from_secs(refresh_after),
+        Duration::from_secs(hard_ttl),
+    )
+}
+
+fn random_unit_f64() -> f64 {
+    let mut bytes = [0_u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let raw = u64::from_le_bytes(bytes);
+    // Map top 53 bits uniformly into [0.0, 1.0).
+    ((raw >> 11) as f64) / ((1_u64 << 53) as f64)
+}
+
+fn is_transient_auth_error(error: &SecretEnvelopeError) -> bool {
+    matches!(
+        error.failure_class(),
+        "openbao-workload-identity-unavailable" | "openbao-auth-unavailable"
+    )
 }
 
 pub struct OpenBaoTransitProvider {
@@ -747,14 +792,18 @@ impl OpenBaoTransitProvider {
         Ok(url)
     }
 
-    async fn authenticate(&self) -> Result<Zeroizing<String>, SecretEnvelopeError> {
-        let provider = KekProviderKind::OpenBaoTransit;
+    async fn invalidate_token(&self, rejected: &str) {
         let mut cached = self.token.lock().await;
-        if let Some(token) = cached.as_ref()
-            && token.expires_at > Instant::now()
+        if cached
+            .as_ref()
+            .is_some_and(|token| token.value.as_str() == rejected)
         {
-            return Ok(Zeroizing::new(token.value.to_string()));
+            *cached = None;
         }
+    }
+
+    async fn login(&self) -> Result<(Zeroizing<String>, u64), SecretEnvelopeError> {
+        let provider = KekProviderKind::OpenBaoTransit;
         let jwt = self.identity.token().await.map_err(|error| {
             tracing::warn!(
                 failure_class = error.failure_class(),
@@ -810,14 +859,56 @@ impl OpenBaoTransitProvider {
                 None,
             ));
         }
-        let refresh_after = response.auth.lease_duration.saturating_sub(60).min(60 * 60);
-        let expires_at = Instant::now() + Duration::from_secs(refresh_after);
-        let result = Zeroizing::new(response.auth.client_token.to_string());
-        *cached = Some(CachedBaoToken {
-            value: response.auth.client_token,
-            expires_at,
-        });
-        Ok(result)
+        Ok((response.auth.client_token, response.auth.lease_duration))
+    }
+
+    async fn authenticate(&self) -> Result<Zeroizing<String>, SecretEnvelopeError> {
+        let mut cached = self.token.lock().await;
+        let now = Instant::now();
+        if let Some(token) = cached.as_ref()
+            && now < token.refresh_at
+        {
+            return Ok(Zeroizing::new(token.value.to_string()));
+        }
+        match self.login().await {
+            Ok((client_token, lease_duration)) => {
+                let (refresh_after, hard_ttl) =
+                    compute_token_lifetimes(lease_duration, random_unit_f64());
+                let result = Zeroizing::new(client_token.to_string());
+                if !hard_ttl.is_zero() {
+                    let issued_at = Instant::now();
+                    *cached = Some(CachedBaoToken {
+                        value: client_token,
+                        refresh_at: issued_at + refresh_after,
+                        hard_expires_at: issued_at + hard_ttl,
+                    });
+                } else {
+                    *cached = None;
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                if is_transient_auth_error(&error)
+                    && let Some(token) = cached.as_ref()
+                    && Instant::now() < token.hard_expires_at
+                {
+                    let remaining_secs = token
+                        .hard_expires_at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    tracing::warn!(
+                        failure_class = error.failure_class(),
+                        remaining_secs,
+                        "OpenBao token refresh failed; reusing cached token within lease grace"
+                    );
+                    return Ok(Zeroizing::new(token.value.to_string()));
+                }
+                // Non-transient rejection or expired lease must fail closed and
+                // drop any stale cached token.
+                *cached = None;
+                Err(error)
+            }
+        }
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
@@ -844,6 +935,12 @@ impl OpenBaoTransitProvider {
                 );
                 SecretEnvelopeError::provider(class, provider, None, None)
             })?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            self.invalidate_token(token.as_str()).await;
+        }
         if !response.status().is_success() {
             return Err(SecretEnvelopeError::provider(class, provider, None, None));
         }
@@ -1678,6 +1775,175 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.failure_class(), "openbao-auth-unavailable");
+
+        server.abort();
+    }
+
+    #[test]
+    fn openbao_token_lifetimes_bound_grace_and_jitter() {
+        assert_eq!(
+            compute_token_lifetimes(0, 0.5),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            compute_token_lifetimes(1, 0.5),
+            (Duration::ZERO, Duration::ZERO)
+        );
+
+        let (refresh_min_jitter, hard_ttl) = compute_token_lifetimes(600, 0.0);
+        let (refresh_max_jitter, hard_ttl_2) = compute_token_lifetimes(600, 1.0);
+        assert_eq!(hard_ttl, Duration::from_secs(590));
+        assert_eq!(hard_ttl, hard_ttl_2);
+        assert!(refresh_max_jitter <= refresh_min_jitter);
+        assert!(refresh_min_jitter < hard_ttl);
+        assert!(hard_ttl - refresh_min_jitter >= Duration::from_secs(60));
+
+        // Leases longer than one hour are capped at one hour.
+        let (capped_refresh, capped_hard) = compute_token_lifetimes(86_400, 0.0);
+        assert_eq!(capped_hard, Duration::from_secs(3590));
+        assert!(capped_refresh < capped_hard);
+    }
+
+    #[tokio::test]
+    async fn openbao_reuses_cached_token_on_transient_refresh_timeout_and_fails_closed_after_expiry()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        let login_mode = Arc::new(AtomicUsize::new(0)); // 0=ok, 1=hang, 2=reject
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let transit_forbidden = Arc::new(AtomicBool::new(false));
+
+        let app = Router::new()
+            .route(
+                "/v1/auth/kubernetes/login",
+                post({
+                    let login_mode = login_mode.clone();
+                    let login_calls = login_calls.clone();
+                    move || {
+                        let login_mode = login_mode.clone();
+                        let login_calls = login_calls.clone();
+                        async move {
+                            let call = login_calls.fetch_add(1, Ordering::SeqCst);
+                            match login_mode.load(Ordering::SeqCst) {
+                                0 => (
+                                    StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "auth": {
+                                            "client_token": format!("bao-token-{call}"),
+                                            "lease_duration": 600
+                                        }
+                                    })),
+                                ),
+                                1 => {
+                                    std::future::pending::<()>().await;
+                                    (StatusCode::OK, Json(serde_json::json!({})))
+                                }
+                                _ => (StatusCode::FORBIDDEN, Json(serde_json::json!({}))),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/transit/datakey/plaintext/tenant-dek",
+                post({
+                    let transit_forbidden = transit_forbidden.clone();
+                    move |headers: HeaderMap| {
+                        let transit_forbidden = transit_forbidden.clone();
+                        async move {
+                            if transit_forbidden.swap(false, Ordering::SeqCst) {
+                                return (StatusCode::FORBIDDEN, Json(serde_json::json!({})));
+                            }
+                            let valid = headers
+                                .get("x-vault-token")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.starts_with("bao-token-"));
+                            if !valid {
+                                return (StatusCode::FORBIDDEN, Json(serde_json::json!({})));
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "data": {
+                                        "plaintext": STANDARD.encode([0x5a; DEK_BYTES]),
+                                        "ciphertext": "vault:v3:generated"
+                                    }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = OpenBaoTransitConfig::new(
+            format!("http://{address}").parse().unwrap(),
+            "kubernetes".into(),
+            "tenant-role".into(),
+            "transit".into(),
+            "tenant-dek".into(),
+            "cluster-test-1".into(),
+        )
+        .unwrap();
+        let provider = OpenBaoTransitProvider::new_with_request_timeout(
+            config,
+            crate::openbao_workload_identity::static_workload_identity("projected-jwt"),
+            Duration::from_millis(80),
+        )
+        .unwrap();
+
+        // Initial login succeeds and caches a token.
+        let ctx = context("/users/user_1");
+        provider.generate(&ctx).await.unwrap();
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+
+        // Move refresh_at into the past while hard_expires_at is still in the future.
+        {
+            let mut guard = provider.token.lock().await;
+            let cached = guard.as_mut().unwrap();
+            cached.refresh_at = Instant::now() - Duration::from_secs(1);
+            cached.hard_expires_at = Instant::now() + Duration::from_secs(60);
+        }
+
+        // Transient login timeout falls back to the still-valid cached token.
+        login_mode.store(1, Ordering::SeqCst);
+        provider.generate(&ctx).await.unwrap();
+        assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+
+        // Explicit 403 rejection on login fails closed and drops the cached token.
+        login_mode.store(2, Ordering::SeqCst);
+        let rejected = provider.generate(&ctx).await.err().unwrap();
+        assert_eq!(rejected.failure_class(), "openbao-auth-rejected");
+        assert!(provider.token.lock().await.is_none());
+
+        // Re-authenticate cleanly, then expire hard_expires_at: transient login
+        // timeout must now fail closed.
+        login_mode.store(0, Ordering::SeqCst);
+        provider.generate(&ctx).await.unwrap();
+        {
+            let mut guard = provider.token.lock().await;
+            let cached = guard.as_mut().unwrap();
+            cached.refresh_at = Instant::now() - Duration::from_secs(2);
+            cached.hard_expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        login_mode.store(1, Ordering::SeqCst);
+        let expired = provider.generate(&ctx).await.err().unwrap();
+        assert_eq!(expired.failure_class(), "openbao-auth-unavailable");
+
+        // A 403 from Transit invalidates the cached token so the next call re-logins.
+        login_mode.store(0, Ordering::SeqCst);
+        provider.generate(&ctx).await.unwrap();
+        let calls_before_403 = login_calls.load(Ordering::SeqCst);
+        transit_forbidden.store(true, Ordering::SeqCst);
+        let err = provider.generate(&ctx).await.err().unwrap();
+        assert_eq!(err.failure_class(), "openbao-datakey-failed");
+        assert!(provider.token.lock().await.is_none());
+        provider.generate(&ctx).await.unwrap();
+        assert_eq!(login_calls.load(Ordering::SeqCst), calls_before_403 + 1);
 
         server.abort();
     }

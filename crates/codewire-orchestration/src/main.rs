@@ -1378,7 +1378,10 @@ async fn serve_orchestration() -> anyhow::Result<()> {
     )?;
 
     // The Transit canary costs OpenBao round trips, so a background loop
-    // verifies it and `/readyz` reads the latest fail-closed verdict (#2430).
+    // verifies it continuously. `/readyz` waits for the initial startup
+    // verification so misconfigured replicas never receive traffic, then stays
+    // up across transient OpenBao blips while tenant-secret operations remain
+    // fail-closed and Prometheus metrics/warnings alert immediately.
     let secret_readiness = worker::secret_readiness::SecretReadiness::spawn(
         worker::secret_readiness::SecretReadinessPolicy::default(),
         move || {
@@ -1408,7 +1411,7 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         )
         .with_health_and_db_probe(pool.clone(), move || {
             let ready = is_orchestration_ready(
-                secret_readiness.is_ready(),
+                secret_readiness.is_service_ready(),
                 policies_reapplied.is_finished(),
             );
             async move { ready }
@@ -1663,11 +1666,13 @@ fn node_maintenance_verifier_from_value(
     Ok(Some(Arc::new(verifier)))
 }
 
-/// Readiness requires both the OpenBao Transit canary and the startup
-/// egress NetworkPolicy re-apply sweep so a new replica does not receive
-/// `EgressService.Admit` traffic while lockdown decisions still fail 503.
-fn is_orchestration_ready(secret_ready: bool, policies_reapplied: bool) -> bool {
-    secret_ready && policies_reapplied
+/// Readiness requires both the initial OpenBao Transit canary verification
+/// and the startup egress NetworkPolicy re-apply sweep so a new or
+/// misconfigured replica does not receive traffic. After startup verification
+/// succeeds, transient OpenBao blips degrade tenant-secret operations (which
+/// remain strictly fail-closed) without withdrawing the Pod from `/readyz`.
+fn is_orchestration_ready(secret_service_ready: bool, policies_reapplied: bool) -> bool {
+    secret_service_ready && policies_reapplied
 }
 
 #[cfg(test)]
