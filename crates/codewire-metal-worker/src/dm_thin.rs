@@ -69,13 +69,15 @@ const RESERVED_LVM_SUBSTRINGS: &[&str] = &[
 /// Trusted absolute search directories for LVM2 binaries (never via shell or untrusted `PATH`).
 const TRUSTED_LVM_BIN_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
-/// Closed set of LVM2 executables invoked directly via `execve` (zero shell).
+/// Closed set of LVM2 / device-mapper executables invoked directly via `execve` (zero shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LvmBinary {
     LvCreate,
     LvRemove,
     LvResize,
     Lvs,
+    DmSetup,
+    ThinDelta,
 }
 
 impl LvmBinary {
@@ -85,6 +87,8 @@ impl LvmBinary {
             Self::LvRemove => "lvremove",
             Self::LvResize => "lvresize",
             Self::Lvs => "lvs",
+            Self::DmSetup => "dmsetup",
+            Self::ThinDelta => "thin_delta",
         }
     }
 }
@@ -659,6 +663,127 @@ impl DmThinPool {
         self.remove_lv(&lv_name)
     }
 
+    /// Query the numeric thin-pool device ID (`thin_id`) of `lv_name`.
+    pub fn lv_thin_id(&self, lv_name: &str) -> Result<u64, WorkerError> {
+        validate_lvm_name(lv_name, "logical volume")?;
+        let target = format!("{}/{}", self.config.vg_name, lv_name);
+        let output = self.executor.run(
+            LvmBinary::Lvs,
+            &[
+                "--noheadings".to_owned(),
+                "--nosuffix".to_owned(),
+                "-o".to_owned(),
+                "thin_id".to_owned(),
+                target,
+            ],
+        )?;
+        if !output.success() {
+            return Err(WorkerError::Vmm(format!(
+                "lvs thin_id for {}/{} failed (exit {}): {}",
+                self.config.vg_name,
+                lv_name,
+                output.status_code,
+                output.stderr.trim()
+            )));
+        }
+        output.stdout.trim().parse::<u64>().map_err(|err| {
+            WorkerError::Vmm(format!(
+                "parse thin_id for {}/{} ({:?}): {err}",
+                self.config.vg_name,
+                lv_name,
+                output.stdout.trim()
+            ))
+        })
+    }
+
+    /// Device-mapper name of the thin-pool (`<vg_esc>-<pool_esc>-tpool`).
+    pub fn pool_dm_name(&self) -> String {
+        format!(
+            "{}-{}-tpool",
+            escape_dm_name(&self.config.vg_name),
+            escape_dm_name(&self.config.pool_name)
+        )
+    }
+
+    /// Device-mapper path of the thin-pool metadata LV (`<dev_root>/mapper/<vg_esc>-<pool_esc>_tmeta`).
+    pub fn pool_metadata_device_path(&self) -> PathBuf {
+        self.config.dev_root.join("mapper").join(format!(
+            "{}-{}_tmeta",
+            escape_dm_name(&self.config.vg_name),
+            escape_dm_name(&self.config.pool_name)
+        ))
+    }
+
+    /// Run `thin_delta --metadata-snap` between two read-only thin snapshot LVs
+    /// (`left_lv` = Pass 1, `right_lv` = Pass 2), reserving and unconditionally
+    /// releasing the live pool metadata snapshot via `dmsetup message`.
+    pub fn thin_delta_xml(&self, left_lv: &str, right_lv: &str) -> Result<String, WorkerError> {
+        let left_id = self.lv_thin_id(left_lv)?;
+        let right_id = self.lv_thin_id(right_lv)?;
+        let pool_dm = self.pool_dm_name();
+        let tmeta_path = self.pool_metadata_device_path();
+
+        let reserve = self.executor.run(
+            LvmBinary::DmSetup,
+            &[
+                "message".to_owned(),
+                pool_dm.clone(),
+                "0".to_owned(),
+                "reserve_metadata_snap".to_owned(),
+            ],
+        )?;
+        if !reserve.success() {
+            return Err(WorkerError::Vmm(format!(
+                "dmsetup reserve_metadata_snap on {pool_dm} failed (exit {}): {}",
+                reserve.status_code,
+                reserve.stderr.trim()
+            )));
+        }
+
+        struct MetadataSnapReleaseGuard<'a> {
+            executor: &'a dyn LvmCommandExecutor,
+            pool_dm: String,
+        }
+        impl Drop for MetadataSnapReleaseGuard<'_> {
+            fn drop(&mut self) {
+                // Best-effort release so a reserved metadata snapshot is never leaked.
+                let _ = self.executor.run(
+                    LvmBinary::DmSetup,
+                    &[
+                        "message".to_owned(),
+                        self.pool_dm.clone(),
+                        "0".to_owned(),
+                        "release_metadata_snap".to_owned(),
+                    ],
+                );
+            }
+        }
+        let _release_guard = MetadataSnapReleaseGuard {
+            executor: self.executor.as_ref(),
+            pool_dm,
+        };
+
+        let delta = self.executor.run(
+            LvmBinary::ThinDelta,
+            &[
+                "--metadata-snap".to_owned(),
+                "--thin1".to_owned(),
+                left_id.to_string(),
+                "--thin2".to_owned(),
+                right_id.to_string(),
+                tmeta_path.display().to_string(),
+            ],
+        )?;
+        if !delta.success() {
+            return Err(WorkerError::Vmm(format!(
+                "thin_delta ({left_lv}={left_id} -> {right_lv}={right_id}) failed (exit {}): {}",
+                delta.status_code,
+                delta.stderr.trim()
+            )));
+        }
+        Ok(delta.stdout)
+    }
+
     /// Remove any validated logical volume in the configured VG (idempotent if absent).
     pub fn remove_lv(&self, lv_name: &str) -> Result<(), WorkerError> {
         validate_lvm_name(lv_name, "logical volume")?;
@@ -737,6 +862,10 @@ impl DmThinPool {
             .map_err(WorkerError::Io)?;
         Ok(())
     }
+}
+
+fn escape_dm_name(name: &str) -> String {
+    name.replace('-', "--")
 }
 
 /// Strictly validate an LVM2 volume group, thin-pool, or logical volume name.

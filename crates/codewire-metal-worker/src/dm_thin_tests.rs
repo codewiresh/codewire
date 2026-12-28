@@ -20,6 +20,8 @@ use crate::vmm::{
 struct MockLvmExecutor {
     calls: Mutex<Vec<(LvmBinary, Vec<String>)>>,
     existing_lvs: Mutex<HashSet<String>>,
+    thin_ids: Mutex<std::collections::HashMap<String, u64>>,
+    thin_delta_stdout: Mutex<String>,
     fail_next: Mutex<Option<(LvmBinary, i32, String)>>,
 }
 
@@ -47,9 +49,15 @@ impl MockLvmExecutor {
 impl LvmCommandExecutor for MockLvmExecutor {
     fn run(&self, binary: LvmBinary, args: &[String]) -> Result<LvmCommandOutput, WorkerError> {
         self.calls.lock().unwrap().push((binary, args.to_vec()));
-        if let Some((fail_bin, code, stderr)) = self.fail_next.lock().unwrap().take()
-            && fail_bin == binary
-        {
+        let fail_match = {
+            let mut guard = self.fail_next.lock().unwrap();
+            if guard.as_ref().is_some_and(|(b, _, _)| *b == binary) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, code, stderr)) = fail_match {
             return Ok(LvmCommandOutput {
                 status_code: code,
                 stdout: String::new(),
@@ -60,7 +68,22 @@ impl LvmCommandExecutor for MockLvmExecutor {
             LvmBinary::Lvs => {
                 let target = args.last().map(String::as_str).unwrap_or("");
                 let lv = target.split('/').nth(1).unwrap_or("");
-                if self.existing_lvs.lock().unwrap().contains(lv) {
+                let asking_thin_id = args.windows(2).any(|w| w == ["-o", "thin_id"]);
+                if asking_thin_id {
+                    if let Some(id) = self.thin_ids.lock().unwrap().get(lv).copied() {
+                        Ok(LvmCommandOutput {
+                            status_code: 0,
+                            stdout: format!("  {id}\n"),
+                            stderr: String::new(),
+                        })
+                    } else {
+                        Ok(LvmCommandOutput {
+                            status_code: 5,
+                            stdout: String::new(),
+                            stderr: format!("Failed to find thin_id for \"{target}\""),
+                        })
+                    }
+                } else if self.existing_lvs.lock().unwrap().contains(lv) {
                     Ok(LvmCommandOutput {
                         status_code: 0,
                         stdout: format!("  {lv}\n"),
@@ -104,9 +127,14 @@ impl LvmCommandExecutor for MockLvmExecutor {
                     })
                 }
             }
-            LvmBinary::LvResize => Ok(LvmCommandOutput {
+            LvmBinary::LvResize | LvmBinary::DmSetup => Ok(LvmCommandOutput {
                 status_code: 0,
                 stdout: String::new(),
+                stderr: String::new(),
+            }),
+            LvmBinary::ThinDelta => Ok(LvmCommandOutput {
+                status_code: 0,
+                stdout: self.thin_delta_stdout.lock().unwrap().clone(),
                 stderr: String::new(),
             }),
         }
@@ -665,4 +693,80 @@ fn dm_thin_golden_volume_lifecycle_captures_publishes_clones_and_evicts() {
     // 4. Evict golden LV cleanly.
     pool.remove_golden_volume(&digest).unwrap();
     assert!(!pool.golden_volume_exists(&digest).unwrap());
+}
+
+#[test]
+fn dm_thin_delta_xml_reserves_and_releases_metadata_snap_even_on_failure() {
+    let cfg = DmThinConfig::parse_pool_spec("cw-vg/thin-pool").unwrap();
+    let exec = Arc::new(MockLvmExecutor::default());
+    exec.thin_ids.lock().unwrap().insert("cw-mig-abc".into(), 7);
+    exec.thin_ids
+        .lock()
+        .unwrap()
+        .insert("cw-mig2-abc".into(), 11);
+    *exec.thin_delta_stdout.lock().unwrap() =
+        "<superblock data_block_size=\"128\"><diff left=\"7\" right=\"11\"><different begin=\"1\" length=\"2\"/></diff></superblock>"
+            .to_owned();
+
+    let pool = DmThinPool::with_executor(cfg, exec.clone()).without_host_device_permissions();
+    assert_eq!(pool.pool_dm_name(), "cw--vg-thin--pool-tpool");
+    assert_eq!(
+        pool.pool_metadata_device_path(),
+        PathBuf::from("/dev/mapper/cw--vg-thin--pool_tmeta")
+    );
+
+    let xml = pool
+        .thin_delta_xml("cw-mig-abc", "cw-mig2-abc")
+        .expect("thin_delta_xml");
+    assert!(xml.contains("<different begin=\"1\" length=\"2\"/>"));
+
+    let calls = exec.calls();
+    assert!(calls.iter().any(|(bin, args)| {
+        *bin == LvmBinary::DmSetup
+            && args
+                == &[
+                    "message",
+                    "cw--vg-thin--pool-tpool",
+                    "0",
+                    "reserve_metadata_snap",
+                ]
+    }));
+    assert!(calls.iter().any(|(bin, args)| {
+        *bin == LvmBinary::ThinDelta
+            && args
+                == &[
+                    "--metadata-snap",
+                    "--thin1",
+                    "7",
+                    "--thin2",
+                    "11",
+                    "/dev/mapper/cw--vg-thin--pool_tmeta",
+                ]
+    }));
+    assert!(calls.iter().any(|(bin, args)| {
+        *bin == LvmBinary::DmSetup
+            && args
+                == &[
+                    "message",
+                    "cw--vg-thin--pool-tpool",
+                    "0",
+                    "release_metadata_snap",
+                ]
+    }));
+
+    // Verify metadata snapshot is STILL released when thin_delta fails.
+    exec.calls.lock().unwrap().clear();
+    *exec.fail_next.lock().unwrap() = Some((LvmBinary::ThinDelta, 1, "boom".into()));
+    assert!(pool.thin_delta_xml("cw-mig-abc", "cw-mig2-abc").is_err());
+    let fail_calls = exec.calls();
+    assert!(fail_calls.iter().any(|(bin, args)| {
+        *bin == LvmBinary::DmSetup
+            && args
+                == &[
+                    "message",
+                    "cw--vg-thin--pool-tpool",
+                    "0",
+                    "release_metadata_snap",
+                ]
+    }));
 }

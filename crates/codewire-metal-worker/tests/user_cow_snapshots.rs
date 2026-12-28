@@ -110,11 +110,13 @@ impl LvmCommandExecutor for FakeLvmExecutor {
                     })
                 }
             }
-            LvmBinary::LvResize => Ok(LvmCommandOutput {
-                status_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            }),
+            LvmBinary::LvResize | LvmBinary::DmSetup | LvmBinary::ThinDelta => {
+                Ok(LvmCommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
         }
     }
 }

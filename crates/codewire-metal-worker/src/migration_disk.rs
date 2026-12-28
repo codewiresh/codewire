@@ -11,12 +11,15 @@
 //! - **Pass 1 (live pre-copy, VM running):** Snapshot the source writable disk
 //!   via O(1) XFS `FICLONE` (sparse-copy fallback) or LVM `dm-thin` read-only
 //!   snapshot, stream only non-zero allocated 64 KiB blocks over AES-256-GCM
-//!   to the target, record per-block SHA-256 digests in a manifest, and remove
-//!   the temporary Pass-1 snapshot.
-//! - **Pass 2 (pause-time dirty flush, source vCPUs paused):** Scan the paused
-//!   source disk, compare each 64 KiB block against the Pass-1 manifest,
-//!   stream only dirty blocks (`BLOCK_WRITE`) and newly zeroed/punched blocks
-//!   (`BLOCK_ZERO`), `fdatasync` on target, and wait for authenticated EOF.
+//!   to the target, record per-block SHA-256 digests in a manifest, and retain
+//!   the Pass-1 snapshot (reflink file or thin LV) until Pass 2 finishes.
+//! - **Pass 2 (pause-time dirty flush, source vCPUs paused):** Diff the retained
+//!   Pass-1 snapshot against the paused live disk via `ioctl(FS_IOC_FIEMAP)`
+//!   (XFS/btrfs reflink) or `thin_delta` (`dm-thin`), falling back to a full
+//!   allocated-range SHA-256 scan only when metadata diffing is unavailable.
+//!   Stream only dirty blocks (`BLOCK_WRITE`) and newly zeroed/punched blocks
+//!   (`BLOCK_ZERO`), `fdatasync` on target, remove the temporary snapshot(s),
+//!   and wait for authenticated EOF.
 
 use std::fs::{self, File, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
@@ -36,9 +39,11 @@ use zeroize::Zeroize as _;
 
 use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::credentials::chown_if_root;
-use crate::disk_io::copy_regular_reflink_or_sparse;
 use crate::dm_thin::DmThinPool;
 use crate::error::WorkerError;
+use crate::migration_disk_diff::{
+    DiskDiffKind, Pass2DiffStrategy, RetainedPass1Snapshot, create_pass1_snapshot,
+};
 use crate::migration_tunnel::{MigrationStreamContext, MigrationStreamKey};
 
 const DISK_PROTOCOL_MAGIC: &[u8; 8] = b"CWDSK01\0";
@@ -79,6 +84,8 @@ pub struct DiskSyncStats {
     pub pass2_dirty_blocks_sent: u64,
     pub pass2_dirty_bytes_sent: u64,
     pub pass2_zeroed_blocks: u64,
+    pub pass2_blocks_scanned: u64,
+    pub pass2_diff_strategy: Option<Pass2DiffStrategy>,
     pub duration_ms: u64,
 }
 
@@ -774,29 +781,6 @@ pub async fn start_target_disk_receive(
     ))
 }
 
-/// RAII guard ensuring temporary Pass-1 snapshots (XFS reflink file or LVM
-/// `dm-thin` snapshot) are unconditionally deleted on drop.
-enum Pass1SnapshotGuard {
-    File(PathBuf),
-    DmThin {
-        pool: Arc<DmThinPool>,
-        lv_name: String,
-    },
-}
-
-impl Drop for Pass1SnapshotGuard {
-    fn drop(&mut self) {
-        match self {
-            Self::File(path) => {
-                let _ = fs::remove_file(path);
-            }
-            Self::DmThin { pool, lv_name } => {
-                let _ = pool.remove_lv(lv_name);
-            }
-        }
-    }
-}
-
 /// Active source-side disk sync session after Pass 1 (live pre-copy) succeeded,
 /// ready for Pass 2 (pause-time dirty flush) once the source VM is paused.
 pub struct SourceDiskPass1Session {
@@ -808,6 +792,7 @@ pub struct SourceDiskPass1Session {
     logical_bytes: u64,
     /// Per-64-KiB-block SHA-256 digest observed during Pass 1 (`None` = all-zero/hole).
     manifest: Vec<Option<[u8; 32]>>,
+    pass1_snapshot: RetainedPass1Snapshot,
     stats: DiskSyncStats,
     started: Instant,
 }
@@ -846,9 +831,13 @@ impl SourceDiskPass1Session {
                     WorkerError::Migration("disk migration client handshake timed out".into())
                 })??;
 
-        let (snapshot_path, _guard) =
-            create_pass1_snapshot(source_disk_path, dm_thin, &ctx.migration_id)?;
-        let snap_file = open_readonly_disk(&snapshot_path)?;
+        let created = create_pass1_snapshot(
+            source_disk_path,
+            is_block_device_path(source_disk_path),
+            dm_thin,
+            &ctx.migration_id,
+        )?;
+        let snap_file = open_readonly_disk(&created.path)?;
         let logical_bytes = file_or_block_size(&snap_file)?;
         if logical_bytes > MAX_MIGRATION_DISK_BYTES {
             return Err(WorkerError::Migration(format!(
@@ -878,7 +867,7 @@ impl SourceDiskPass1Session {
             logical_bytes,
             ..DiskSyncStats::default()
         };
-        let is_regular = !is_block_device_path(&snapshot_path);
+        let is_regular = !is_block_device_path(&created.path);
         let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
         let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
 
@@ -942,6 +931,8 @@ impl SourceDiskPass1Session {
             .map_err(|err| WorkerError::Migration(format!("flush disk pass 1: {err}")))?;
         expect_pass_ack(&mut tcp, &ciphers.t2s, &mut rx_seq, &ctx, 1).await?;
 
+        let pass1_snapshot = RetainedPass1Snapshot::from_created(created, snap_file);
+
         Ok(Self {
             tcp,
             ciphers,
@@ -950,6 +941,7 @@ impl SourceDiskPass1Session {
             rx_seq,
             logical_bytes,
             manifest,
+            pass1_snapshot,
             stats,
             started,
         })
@@ -962,6 +954,7 @@ impl SourceDiskPass1Session {
         mut self,
         source_disk_path: &Path,
     ) -> Result<DiskSyncStats, WorkerError> {
+        let pass2_started = Instant::now();
         let live_file = open_readonly_disk(source_disk_path)?;
         let logical_bytes = file_or_block_size(&live_file)?;
         if logical_bytes != self.logical_bytes {
@@ -982,99 +975,22 @@ impl SourceDiskPass1Session {
         )
         .await?;
 
-        let is_regular = !is_block_device_path(source_disk_path);
-        let data_ranges = allocated_ranges(&live_file, logical_bytes, is_regular)?;
-        let block_count = self.manifest.len();
-        let mut visited_allocated = vec![false; block_count];
-        let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
-        let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
-
-        for (range_start, range_end) in data_ranges {
-            let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
-            let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
-            for block_idx in first_block..=last_block {
-                let idx = usize::try_from(block_idx).unwrap_or(0);
-                if idx >= block_count || visited_allocated[idx] {
-                    continue;
-                }
-                visited_allocated[idx] = true;
-                let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
-                let len = usize::try_from(
-                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
-                )
-                .unwrap_or(0);
-                if len == 0 {
-                    continue;
-                }
-                let slice = &mut buf[..len];
-                live_file
-                    .read_exact_at(slice, offset)
-                    .map_err(WorkerError::Io)?;
-                if is_all_zero(slice) {
-                    if self.manifest[idx].is_some() {
-                        send_block_zero(
-                            &mut self.tcp,
-                            &self.ciphers.s2t,
-                            &mut self.tx_seq,
-                            &self.ctx,
-                            offset,
-                            len,
-                        )
-                        .await?;
-                        self.stats.pass2_zeroed_blocks =
-                            self.stats.pass2_zeroed_blocks.saturating_add(1);
-                    }
-                    continue;
-                }
-                let digest = sha256_bytes(slice);
-                if self.manifest[idx] == Some(digest) {
-                    continue;
-                }
-                frame_buf.clear();
-                frame_buf.extend_from_slice(&offset.to_be_bytes());
-                frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
-                frame_buf.extend_from_slice(slice);
-                write_frame(
-                    &mut self.tcp,
-                    &self.ciphers.s2t,
-                    DIR_SOURCE_TO_TARGET,
-                    FRAME_BLOCK_WRITE,
-                    &mut self.tx_seq,
-                    &self.ctx,
-                    &frame_buf,
-                )
-                .await?;
-                self.stats.pass2_dirty_blocks_sent =
-                    self.stats.pass2_dirty_blocks_sent.saturating_add(1);
-                self.stats.pass2_dirty_bytes_sent = self
-                    .stats
-                    .pass2_dirty_bytes_sent
-                    .saturating_add(u64::try_from(len).unwrap_or(0));
-            }
-        }
-
-        // Any block that was non-zero in Pass 1 but became a sparse hole in Pass 2
-        // must be explicitly zeroed on target.
-        for (idx, had_data) in self.manifest.iter().enumerate() {
-            if had_data.is_some() && !visited_allocated[idx] {
-                let offset = u64::try_from(idx).unwrap_or(0) * (DISK_SYNC_BLOCK_BYTES as u64);
-                let len = usize::try_from(
-                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
-                )
-                .unwrap_or(0);
-                if len > 0 {
-                    send_block_zero(
-                        &mut self.tcp,
-                        &self.ciphers.s2t,
-                        &mut self.tx_seq,
-                        &self.ctx,
-                        offset,
-                        len,
-                    )
+        let (strategy, block_actions) = self.pass1_snapshot.resolve_pass2_block_actions(
+            &live_file,
+            logical_bytes,
+            DISK_SYNC_BLOCK_BYTES,
+            &self.ctx.migration_id,
+            &self.ctx.vm_id,
+        );
+        self.stats.pass2_diff_strategy = Some(strategy);
+        match block_actions {
+            Some(actions) => {
+                self.send_pass2_from_block_actions(&live_file, logical_bytes, &actions)
                     .await?;
-                    self.stats.pass2_zeroed_blocks =
-                        self.stats.pass2_zeroed_blocks.saturating_add(1);
-                }
+            }
+            None => {
+                self.send_pass2_full_scan(&live_file, source_disk_path, logical_bytes)
+                    .await?;
             }
         }
 
@@ -1119,7 +1035,181 @@ impl SourceDiskPass1Session {
 
         self.stats.duration_ms =
             u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            migration_id = %self.ctx.migration_id,
+            vm_id = %self.ctx.vm_id,
+            strategy = strategy.as_str(),
+            pass2_duration_ms = pass2_started.elapsed().as_millis(),
+            pass2_blocks_scanned = self.stats.pass2_blocks_scanned,
+            pass2_dirty_blocks_sent = self.stats.pass2_dirty_blocks_sent,
+            pass2_zeroed_blocks = self.stats.pass2_zeroed_blocks,
+            "completed live migration disk pass 2"
+        );
         Ok(self.stats)
+    }
+
+    async fn send_pass2_from_block_actions(
+        &mut self,
+        live_file: &File,
+        logical_bytes: u64,
+        actions: &[(u64, DiskDiffKind)],
+    ) -> Result<(), WorkerError> {
+        let block_count = self.manifest.len();
+        let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+        let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+
+        for &(block_idx, kind) in actions {
+            let idx = usize::try_from(block_idx).unwrap_or(usize::MAX);
+            if idx >= block_count {
+                continue;
+            }
+            let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+            let len = usize::try_from(
+                (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+            )
+            .unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+
+            if kind == DiskDiffKind::Zeroed {
+                if self.manifest[idx].is_some() {
+                    send_block_zero(
+                        &mut self.tcp,
+                        &self.ciphers.s2t,
+                        &mut self.tx_seq,
+                        &self.ctx,
+                        offset,
+                        len,
+                    )
+                    .await?;
+                    self.stats.pass2_zeroed_blocks =
+                        self.stats.pass2_zeroed_blocks.saturating_add(1);
+                }
+                continue;
+            }
+
+            self.send_pass2_live_block(live_file, idx, offset, len, &mut buf, &mut frame_buf)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_pass2_full_scan(
+        &mut self,
+        live_file: &File,
+        source_disk_path: &Path,
+        logical_bytes: u64,
+    ) -> Result<(), WorkerError> {
+        let is_regular = !is_block_device_path(source_disk_path);
+        let data_ranges = allocated_ranges(live_file, logical_bytes, is_regular)?;
+        let block_count = self.manifest.len();
+        let mut visited_allocated = vec![false; block_count];
+        let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+        let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+
+        for (range_start, range_end) in data_ranges {
+            let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
+            let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
+            for block_idx in first_block..=last_block {
+                let idx = usize::try_from(block_idx).unwrap_or(0);
+                if idx >= block_count || visited_allocated[idx] {
+                    continue;
+                }
+                visited_allocated[idx] = true;
+                let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+                let len = usize::try_from(
+                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if len == 0 {
+                    continue;
+                }
+                self.send_pass2_live_block(live_file, idx, offset, len, &mut buf, &mut frame_buf)
+                    .await?;
+            }
+        }
+
+        // Any block that was non-zero in Pass 1 but became a sparse hole in Pass 2
+        // must be explicitly zeroed on target.
+        for (idx, had_data) in self.manifest.iter().enumerate() {
+            if had_data.is_some() && !visited_allocated[idx] {
+                let offset = u64::try_from(idx).unwrap_or(0) * (DISK_SYNC_BLOCK_BYTES as u64);
+                let len = usize::try_from(
+                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                )
+                .unwrap_or(0);
+                if len > 0 {
+                    send_block_zero(
+                        &mut self.tcp,
+                        &self.ciphers.s2t,
+                        &mut self.tx_seq,
+                        &self.ctx,
+                        offset,
+                        len,
+                    )
+                    .await?;
+                    self.stats.pass2_zeroed_blocks =
+                        self.stats.pass2_zeroed_blocks.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_pass2_live_block(
+        &mut self,
+        live_file: &File,
+        idx: usize,
+        offset: u64,
+        len: usize,
+        buf: &mut [u8],
+        frame_buf: &mut Vec<u8>,
+    ) -> Result<(), WorkerError> {
+        self.stats.pass2_blocks_scanned = self.stats.pass2_blocks_scanned.saturating_add(1);
+        let slice = &mut buf[..len];
+        live_file
+            .read_exact_at(slice, offset)
+            .map_err(WorkerError::Io)?;
+        if is_all_zero(slice) {
+            if self.manifest[idx].is_some() {
+                send_block_zero(
+                    &mut self.tcp,
+                    &self.ciphers.s2t,
+                    &mut self.tx_seq,
+                    &self.ctx,
+                    offset,
+                    len,
+                )
+                .await?;
+                self.stats.pass2_zeroed_blocks = self.stats.pass2_zeroed_blocks.saturating_add(1);
+            }
+            return Ok(());
+        }
+        let digest = sha256_bytes(slice);
+        if self.manifest[idx] == Some(digest) {
+            return Ok(());
+        }
+        frame_buf.clear();
+        frame_buf.extend_from_slice(&offset.to_be_bytes());
+        frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
+        frame_buf.extend_from_slice(slice);
+        write_frame(
+            &mut self.tcp,
+            &self.ciphers.s2t,
+            DIR_SOURCE_TO_TARGET,
+            FRAME_BLOCK_WRITE,
+            &mut self.tx_seq,
+            &self.ctx,
+            frame_buf,
+        )
+        .await?;
+        self.stats.pass2_dirty_blocks_sent = self.stats.pass2_dirty_blocks_sent.saturating_add(1);
+        self.stats.pass2_dirty_bytes_sent = self
+            .stats
+            .pass2_dirty_bytes_sent
+            .saturating_add(u64::try_from(len).unwrap_or(0));
+        Ok(())
     }
 }
 
@@ -1210,53 +1300,6 @@ async fn expect_pass_ack(
         )));
     }
     Ok(())
-}
-
-fn create_pass1_snapshot(
-    source_disk_path: &Path,
-    dm_thin: Option<(&Arc<DmThinPool>, &str)>,
-    migration_id: &str,
-) -> Result<(PathBuf, Pass1SnapshotGuard), WorkerError> {
-    if let Some((pool, vm_id)) = dm_thin
-        && is_block_device_path(source_disk_path)
-    {
-        let digest = Sha256::digest(format!("{vm_id}:{migration_id}").as_bytes());
-        let mut suffix = String::with_capacity(12);
-        for b in &digest[..6] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut suffix, "{b:02x}");
-        }
-        let snap_lv = format!("cw-mig-{suffix}");
-        let src_lv = crate::dm_thin::vm_lv_name(vm_id)?;
-        let snap_path = pool.clone_thin_snapshot(&src_lv, &snap_lv, true)?;
-        return Ok((
-            snap_path,
-            Pass1SnapshotGuard::DmThin {
-                pool: Arc::clone(pool),
-                lv_name: snap_lv,
-            },
-        ));
-    }
-
-    let parent = source_disk_path.parent().ok_or_else(|| {
-        WorkerError::Migration(format!(
-            "source disk {} has no parent directory",
-            source_disk_path.display()
-        ))
-    })?;
-    let digest = Sha256::digest(migration_id.as_bytes());
-    let mut suffix = String::with_capacity(12);
-    for b in &digest[..6] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut suffix, "{b:02x}");
-    }
-    let snap_path = parent.join(format!(".mig-pass1-{suffix}.raw"));
-    if snap_path.exists() {
-        let _ = fs::remove_file(&snap_path);
-    }
-    copy_regular_reflink_or_sparse(source_disk_path, &snap_path, 0o600, false)
-        .map_err(WorkerError::Io)?;
-    Ok((snap_path.clone(), Pass1SnapshotGuard::File(snap_path)))
 }
 
 fn open_readonly_disk(path: &Path) -> Result<File, WorkerError> {
@@ -1642,5 +1685,144 @@ mod tests {
             .await
             .expect_err("truncated disk stream must fail closed");
         assert!(matches!(rx_err, WorkerError::Migration(_)));
+    }
+
+    #[tokio::test]
+    async fn pass2_diff_actions_scan_only_dirty_blocks_and_zero_holes_without_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src-diff.raw");
+        let dst_path = dir.path().join("dst-diff.raw");
+
+        // 2 MiB disk with 8 allocated 64 KiB blocks (blocks 0..8).
+        let logical_size: u64 = 2 * 1024 * 1024;
+        {
+            let f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&src_path)
+                .expect("create src");
+            f.set_len(logical_size).expect("set_len");
+            for blk in 0..8u64 {
+                let byte = u8::try_from(blk + 1).unwrap();
+                f.write_all_at(
+                    &vec![byte; DISK_SYNC_BLOCK_BYTES],
+                    blk * DISK_SYNC_BLOCK_BYTES as u64,
+                )
+                .expect("write initial block");
+            }
+        }
+
+        let key = MigrationStreamKey::generate();
+        let ctx = test_ctx();
+        let meta = fs::metadata(dir.path()).expect("stat dir");
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (url, rx_task) = start_target_disk_receive(
+            dst_path.clone(),
+            meta.uid(),
+            meta.gid(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (0, 0),
+            &key.to_hex(),
+            ctx.clone(),
+        )
+        .await
+        .expect("start receive");
+        let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+            panic!("expected cwmig://");
+        };
+
+        let mut session = SourceDiskPass1Session::run_pass1(addr, &src_path, None, key, ctx)
+            .await
+            .expect("pass 1");
+
+        // Mutate only block 2 (dirty) and block 5 (zeroed), leaving 6 other allocated blocks untouched.
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&src_path)
+                .expect("open src");
+            f.write_all_at(&[0xEE; 4096], 2 * DISK_SYNC_BLOCK_BYTES as u64)
+                .expect("dirty block 2");
+            f.write_all_at(
+                &[0x00; DISK_SYNC_BLOCK_BYTES],
+                5 * DISK_SYNC_BLOCK_BYTES as u64,
+            )
+            .expect("zero block 5");
+        }
+
+        // Exercise send_pass2_from_block_actions directly so the test proves
+        // O(dirty) scanning regardless of whether /tmp supports FICLONE.
+        let live_file = open_readonly_disk(&src_path).expect("open live");
+        send_pass_start(
+            &mut session.tcp,
+            &session.ciphers.s2t,
+            &mut session.tx_seq,
+            &session.ctx,
+            2,
+            logical_size,
+            DISK_SYNC_BLOCK_BYTES,
+        )
+        .await
+        .expect("pass 2 start");
+        session
+            .send_pass2_from_block_actions(
+                &live_file,
+                logical_size,
+                &[(2, DiskDiffKind::Dirty), (5, DiskDiffKind::Zeroed)],
+            )
+            .await
+            .expect("send actions");
+        send_pass_end(
+            &mut session.tcp,
+            &session.ciphers.s2t,
+            &mut session.tx_seq,
+            &session.ctx,
+            2,
+            session.stats.pass2_dirty_blocks_sent,
+            session.stats.pass2_dirty_bytes_sent,
+        )
+        .await
+        .expect("pass 2 end");
+        session.tcp.flush().await.expect("flush");
+        expect_pass_ack(
+            &mut session.tcp,
+            &session.ciphers.t2s,
+            &mut session.rx_seq,
+            &session.ctx,
+            2,
+        )
+        .await
+        .expect("pass 2 ack");
+        write_frame(
+            &mut session.tcp,
+            &session.ciphers.s2t,
+            DIR_SOURCE_TO_TARGET,
+            FRAME_EOF,
+            &mut session.tx_seq,
+            &session.ctx,
+            &[],
+        )
+        .await
+        .expect("eof");
+        session.tcp.flush().await.expect("flush eof");
+
+        let rx_stats = rx_task
+            .wait_ready(Duration::from_secs(10))
+            .await
+            .expect("rx ready");
+
+        // Only 1 block was read/hashed in Pass 2 (block 2); block 5 was zeroed
+        // without reading, and the 6 unchanged blocks were never touched.
+        assert_eq!(session.stats.pass2_blocks_scanned, 1);
+        assert_eq!(session.stats.pass2_dirty_blocks_sent, 1);
+        assert_eq!(session.stats.pass2_zeroed_blocks, 1);
+        assert_eq!(rx_stats.pass2_dirty_blocks_sent, 1);
+        assert_eq!(rx_stats.pass2_zeroed_blocks, 1);
+
+        let src_bytes = fs::read(&src_path).expect("read src");
+        let dst_bytes = fs::read(&dst_path).expect("read dst");
+        assert_eq!(src_bytes, dst_bytes);
     }
 }

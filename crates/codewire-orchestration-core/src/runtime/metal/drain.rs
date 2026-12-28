@@ -60,10 +60,16 @@ struct PeerHeadroom {
 
 impl PeerHeadroom {
     fn from_capacity(cap: &NodeCapacity) -> Self {
+        // Idle warm-pool standbys are evictable on demand, matching scheduler.rs
+        // so migratable VMs are not stranded when peers hold evictable standbys.
+        let free_memory_mib = cap
+            .total_memory_mib
+            .saturating_sub(cap.used_memory_mib)
+            .saturating_add(cap.warm_pool_memory_mib.unwrap_or(0));
         Self {
             node_name: cap.node_name.clone(),
             free_vcpus: cap.total_vcpus.saturating_sub(cap.used_vcpus),
-            free_memory_mib: cap.total_memory_mib.saturating_sub(cap.used_memory_mib),
+            free_memory_mib,
             free_vm_slots: cap.max_vms.saturating_sub(cap.active_vms),
         }
     }
@@ -426,5 +432,28 @@ mod tests {
         assert!(targets.contains(&"node-b"));
         assert!(targets.contains(&"node-c"));
         assert!(!targets.contains(&"node-cordoned"));
+    }
+
+    #[test]
+    fn planner_counts_evictable_warm_pool_memory_toward_peer_headroom() {
+        let vms = vec![sample_vm("vm-1", 2048, false)];
+
+        // Without warm_pool_memory_mib, 512 MiB free cannot fit a 2048 MiB VM.
+        let peers_without_credit = vec![sample_cap("node-b", 512, false)];
+        let (assignments, unmigratable, unplaced) =
+            plan_peer_assignments(&vms, &peers_without_credit, "node-a");
+        assert!(assignments.is_empty());
+        assert!(unmigratable.is_empty());
+        assert_eq!(unplaced, vec!["vm-1"]);
+
+        // With 4096 MiB of evictable warm-pool memory, effective free RAM is
+        // 512 + 4096 = 4608 MiB >= 2048 + PER_VM_MEMORY_OVERHEAD_MIB.
+        let mut peer_with_warm = sample_cap("node-b", 512, false);
+        peer_with_warm.warm_pool_memory_mib = Some(4096);
+        let (assignments, unmigratable, unplaced) =
+            plan_peer_assignments(&vms, &[peer_with_warm], "node-a");
+        assert_eq!(assignments, vec![("vm-1".to_owned(), "node-b".to_owned())]);
+        assert!(unmigratable.is_empty());
+        assert!(unplaced.is_empty());
     }
 }
