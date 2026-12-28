@@ -632,11 +632,26 @@ fn pool_candidate_isolates_browser_preload_pools_from_regular_sandboxes() {
     // A prewarmed browser create asking for 2000m/8192Mi MUST NOT match the regular pool.
     let mut regular_2vcpu = environment(2000, 8192, 120);
     regular_2vcpu.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
-    let mut wrong_browser_intent = opts(&cfg, &regular_2vcpu, &pooled_image);
+    let regular_2vcpu_intent = opts(&cfg, &regular_2vcpu, &pooled_image);
+    let mut wrong_browser_intent = regular_2vcpu_intent.clone();
     wrong_browser_intent.prewarm_browser = true;
     assert_eq!(
         pool_candidate(&cfg, &regular_2vcpu, &pooled_image, &wrong_browser_intent).unwrap_err(),
         ColdReason::Shape
+    );
+
+    // Default standard/2000m-8192mi-120gi renders with exact pool-revision parity
+    // (empty pool -> ColdReason::Unavailable), while rendering drift (e.g.
+    // vm_restore_generation) surfaces explicitly as ColdReason::Rendering.
+    assert_eq!(
+        route_cold_for_direct_pool(&cfg, &regular_2vcpu, &pooled_image, &regular_2vcpu_intent),
+        Route::Cold(ColdReason::Unavailable)
+    );
+    let mut drifted_2vcpu_intent = regular_2vcpu_intent;
+    drifted_2vcpu_intent.identity.vm_restore_generation = Some(1);
+    assert_eq!(
+        route_cold_for_direct_pool(&cfg, &regular_2vcpu, &pooled_image, &drifted_2vcpu_intent),
+        Route::Cold(ColdReason::Rendering)
     );
 }
 

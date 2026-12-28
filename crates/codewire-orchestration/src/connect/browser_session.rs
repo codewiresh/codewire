@@ -9,10 +9,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_daemon_proto::DAEMON_CAPABILITY_DESKTOP_VNC;
 use codewire_daemon_proto::daemon::v1 as daemon;
-use codewire_orchestration_worker::worker::create::direct_warm::configured_browser_prewarm_pool;
+use codewire_orchestration_worker::worker::create::direct_warm::{
+    DirectWarmPoolTarget, configured_browser_prewarm_pool, has_ready_direct_slot,
+};
+use codewire_orchestration_worker::worker::warm_pool::notify_direct_pool_refill;
 use codewire_proto::codewire::v1 as proto;
 use codewire_server_core::auth::{ApiKeyPermission, AuthUser, CredentialContext};
 use codewire_server_core::connect::{auth_context, auth_user, oauth_bearer_authority, wire_error};
@@ -42,6 +46,8 @@ use crate::connect::rendered_workspace_error;
 const BROWSER_SESSION_DEFAULT_TIMEOUT_SECONDS: i32 = 900;
 const BROWSER_SESSION_MIN_TIMEOUT_SECONDS: i32 = 60;
 const BROWSER_SESSION_MAX_TIMEOUT_SECONDS: i32 = 86_400;
+const BROWSER_POOL_EXHAUSTED_CODE: &str = "browser_pool_exhausted";
+const BROWSER_POOL_EXHAUSTED_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 fn browser_session_claims_counter() -> &'static IntCounterVec {
     static COUNTER: OnceLock<IntCounterVec> = OnceLock::new();
@@ -49,7 +55,7 @@ fn browser_session_claims_counter() -> &'static IntCounterVec {
         register_int_counter_vec!(
             Opts::new(
                 "codewire_browser_session_claims_total",
-                "Browser session provisioning outcomes by claim path (prewarmed_browser_hit, shared_warm_fallback, cold_create)."
+                "Browser session provisioning outcomes by claim path (prewarmed_browser_hit, shared_warm_fallback, cold_create, pool_exhausted_shed)."
             ),
             &["claim_path"]
         )
@@ -68,24 +74,57 @@ fn resolve_browser_prewarm_shape(
     configured
 }
 
-/// Select the configured `preload: "browser"` pool shape when eligible
-/// (`headless && proxy_server.is_empty()`).
+/// Select the configured `preload: "browser"` pool shape and direct warm-pool
+/// target when eligible (`headless && proxy_server.is_empty()`).
 ///
-/// Keeping the browser pool's shape even when that pool is temporarily empty
-/// isolates regular Sandbox warm pools from browser-session burst traffic:
-/// inline warm create leases a pre-warmed browser slot when available
-/// (`prewarmed_browser_hit`), and overflow cold-creates on the browser shape
-/// (`cold_create`) instead of draining the default Sandbox warm pool (#7979).
+/// Keeping the browser pool's shape isolates regular Sandbox warm pools from
+/// browser-session burst traffic (#7979). When the dedicated browser warm pool
+/// has no ready slots, callers fast-fail with `429 ResourceExhausted` and
+/// `RetryInfo` instead of launching cold Pod+PVC creates that block 50s to 503.
 /// When no browser pool is configured (or for headed / custom-proxy sessions),
 /// callers fall back to the default Sandbox shape (`shared_warm_fallback`).
-fn select_browser_prewarm_shape(
+fn select_browser_prewarm_pool(
     state: &ApiState,
     headless: bool,
     proxy_server: &str,
-) -> Option<crate::sandbox::warm_pool::WorkspaceShape> {
+) -> Option<(
+    crate::sandbox::warm_pool::WorkspaceShape,
+    DirectWarmPoolTarget,
+)> {
     let wctx = state.inline_worker.as_ref()?;
-    let (shape, _target) = configured_browser_prewarm_pool(&wctx.sandbox_cfg)?;
-    resolve_browser_prewarm_shape(Some(shape), headless, proxy_server)
+    let (shape, target) = configured_browser_prewarm_pool(&wctx.sandbox_cfg)?;
+    resolve_browser_prewarm_shape(Some(shape), headless, proxy_server).map(|s| (s, target))
+}
+
+fn should_shed_browser_cold_create(
+    has_prewarm_pool: bool,
+    is_idempotent_replay: bool,
+    has_ready_slot: bool,
+) -> bool {
+    has_prewarm_pool && !is_idempotent_replay && !has_ready_slot
+}
+
+fn browser_pool_exhausted_error() -> AppError {
+    AppError::Coded {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        code: BROWSER_POOL_EXHAUSTED_CODE,
+        detail: "browser session warm pool is temporarily exhausted; retry shortly".into(),
+    }
+}
+
+fn shed_exhausted_browser_pool(target: &DirectWarmPoolTarget, stage: &'static str) -> AppError {
+    browser_session_claims_counter()
+        .with_label_values(&["pool_exhausted_shed"])
+        .inc();
+    notify_direct_pool_refill();
+    tracing::warn!(
+        shape = %target.shape,
+        pool = %target.pool_name,
+        stage,
+        retry_after_s = BROWSER_POOL_EXHAUSTED_RETRY_AFTER.as_secs(),
+        "browser warm pool exhausted; shedding CreateBrowserSession"
+    );
+    browser_pool_exhausted_error()
 }
 
 /// Bound browser readiness below the 60s Connect/gateway deadline so
@@ -446,11 +485,20 @@ async fn create_browser_session_core(
     }
 
     let headless = launch.headless.unwrap_or(true);
-    let prewarm_shape = if is_idempotent_replay {
+    let prewarm_pool = if is_idempotent_replay {
         None
     } else {
-        select_browser_prewarm_shape(state, headless, &launch.proxy_server)
+        select_browser_prewarm_pool(state, headless, &launch.proxy_server)
     };
+    if let Some((_, ref target)) = prewarm_pool
+        && let Some(wctx) = state.inline_worker.as_ref()
+    {
+        let has_ready = has_ready_direct_slot(&wctx.pool, target).await;
+        if should_shed_browser_cold_create(true, is_idempotent_replay, has_ready) {
+            return Err(shed_exhausted_browser_pool(target, "precheck"));
+        }
+    }
+    let prewarm_shape = prewarm_pool.as_ref().map(|(shape, _)| *shape);
     let (pending_audit, audit_done) = super::audit::pending_created_audit(Some(credential)).unzip();
     let mut body = build_browser_session_environment_body(
         timeout_seconds,
@@ -467,6 +515,17 @@ async fn create_browser_session_core(
     } else {
         BrowserSessionRollbackGuard::new(state, user, &request.org_id, &environment.id)
     };
+    if let Some((_, ref target)) = prewarm_pool
+        && should_shed_browser_cold_create(
+            true,
+            is_idempotent_replay,
+            environment.state == "running",
+        )
+    {
+        rollback_guard.disarm();
+        rollback_failed_browser_session(state, user, &request.org_id, &environment.id).await;
+        return Err(shed_exhausted_browser_pool(target, "post_claim_race"));
+    }
     if !is_idempotent_replay {
         let claim_path = match (prewarm_shape.is_some(), environment.state == "running") {
             (true, true) => "prewarmed_browser_hit",
@@ -951,8 +1010,27 @@ fn build_browser_session_environment_body(
     }
 }
 
+fn render_browser_session_error(
+    error: &AppError,
+    request_id: Option<&str>,
+) -> codewire_server_core::connect_error::ConnectError {
+    let rendered = rendered_workspace_error(error, request_id);
+    if matches!(
+        error,
+        AppError::Coded {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: BROWSER_POOL_EXHAUSTED_CODE,
+            ..
+        }
+    ) {
+        rendered.with_retry_delay(BROWSER_POOL_EXHAUSTED_RETRY_AFTER)
+    } else {
+        rendered
+    }
+}
+
 fn render(error: &AppError, request_id: Option<&str>) -> connectrpc::ConnectError {
-    wire_error(&rendered_workspace_error(error, request_id))
+    wire_error(&render_browser_session_error(error, request_id))
 }
 
 fn request_id(ctx: &RequestContext) -> Option<&str> {
@@ -1116,5 +1194,35 @@ mod tests {
             session_id: "sess-1".into(),
         };
         assert!(require_write_environments_for_api_key(&session).is_ok());
+    }
+
+    #[test]
+    fn exhausted_browser_pool_sheds_only_non_replay_prewarm_requests_with_429_retry_info() {
+        assert!(should_shed_browser_cold_create(true, false, false));
+        assert!(!should_shed_browser_cold_create(true, false, true));
+        assert!(!should_shed_browser_cold_create(true, true, false));
+        assert!(!should_shed_browser_cold_create(false, false, false));
+
+        let err = browser_pool_exhausted_error();
+        let rendered = render_browser_session_error(&err, Some("req-browser-1"));
+        assert_eq!(
+            rendered.code,
+            codewire_server_core::connect_error::ConnectCode::ResourceExhausted
+        );
+        let has_retry_info = rendered.details.iter().any(|detail| {
+            matches!(
+                detail,
+                codewire_server_core::connect_error::ConnectErrorDetail::RetryInfo(info)
+                    if info.retry_delay == BROWSER_POOL_EXHAUSTED_RETRY_AFTER
+            )
+        });
+        assert!(
+            has_retry_info,
+            "expected RetryInfo({BROWSER_POOL_EXHAUSTED_RETRY_AFTER:?}), got {:?}",
+            rendered.details
+        );
+
+        let wire = render(&err, Some("req-browser-1"));
+        assert_eq!(wire.code, connectrpc::ErrorCode::ResourceExhausted);
     }
 }

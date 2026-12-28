@@ -41,6 +41,8 @@ class FakeConnectState:
         self.exec_stdout_b64 = GOOD_STDOUT_B64
         self.delete_failures_remaining = 0
         self.deleted_ids: list[str] = []
+        self.listed_environments: list[dict] = []
+        self.list_calls: list[dict] = []
 
 
 def start_fake_server(state: FakeConnectState) -> tuple[ThreadingHTTPServer, str]:
@@ -55,6 +57,13 @@ def start_fake_server(state: FakeConnectState) -> tuple[ThreadingHTTPServer, str
 
             if self.path.endswith("/ListOrganizations"):
                 self._reply(200, {"organizations": [{"organization": {"id": "org-smoke"}}]})
+                return
+
+            if self.path.endswith("/ListEnvironments"):
+                with state.lock:
+                    state.list_calls.append(payload)
+                    envs = list(state.listed_environments)
+                self._reply(200, {"environments": envs})
                 return
 
             if self.path.endswith("/CreateEnvironment"):
@@ -268,6 +277,106 @@ class ReliabilityCanaryTests(unittest.TestCase):
             canary.drain_late_cleanups()
             self.assertEqual(canary.pending_cleanup_count(), 0)
             self.assertEqual(state.deleted_ids, ["env-123"])
+
+    def test_leaked_sandbox_self_sweep_scopes_to_org_prefix_and_age(self) -> None:
+        state = FakeConnectState()
+        now_unix = 1_800_000_000.0
+        old_ts = "2027-01-15T07:50:00Z"  # 600s before now_unix (10m old)
+        recent_ts = "2027-01-15T07:58:00Z"  # 120s before now_unix (2m old)
+        state.listed_environments = [
+            {
+                "id": "env-leaked-old",
+                "orgId": "org-smoke",
+                "name": "reliability-canary-1799999400000-abcd",
+                "state": "ENVIRONMENT_STATE_CREATING",
+                "createdAt": old_ts,
+            },
+            {
+                "id": "env-leaked-recent",
+                "orgId": "org-smoke",
+                "name": "reliability-canary-1799999880000-ef01",
+                "state": "ENVIRONMENT_STATE_RUNNING",
+                "createdAt": recent_ts,
+            },
+            {
+                "id": "env-non-canary",
+                "orgId": "org-smoke",
+                "name": "user-sandbox-1234",
+                "state": "ENVIRONMENT_STATE_RUNNING",
+                "createdAt": old_ts,
+            },
+            {
+                "id": "env-other-org",
+                "orgId": "org-other",
+                "name": "reliability-canary-1799999400000-9999",
+                "state": "ENVIRONMENT_STATE_RUNNING",
+                "createdAt": old_ts,
+            },
+            {
+                "id": "env-already-destroying",
+                "orgId": "org-smoke",
+                "name": "reliability-canary-1799999400000-8888",
+                "state": "ENVIRONMENT_STATE_DESTROYING",
+                "createdAt": old_ts,
+            },
+            {
+                "id": "env-missing-ts",
+                "orgId": "org-smoke",
+                "name": "reliability-canary-1799999400000-7777",
+                "state": "ENVIRONMENT_STATE_RUNNING",
+            },
+        ]
+        srv, url = start_fake_server(state)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        mono_now = [100.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "api-key"
+            key_file.write_text("cw_test_key\n", encoding="utf-8")
+            metrics = rc.CanaryMetrics("prod")
+            canary = rc.ReliabilityCanary(
+                rc.ConnectClient(url, rc.ApiKeySource(str(key_file))),
+                metrics,
+                leak_sweep_min_age_s=300.0,
+                leak_sweep_interval_s=300.0,
+                clock=lambda: mono_now[0],
+                wall_clock=lambda: now_unix,
+            )
+
+            # Startup sweep runs on first tick and deletes ONLY env-leaked-old.
+            res1 = canary.run_tick()
+            self.assertEqual(res1.outcome, "ok")
+            self.assertEqual(len(state.list_calls), 1)
+            self.assertEqual(state.list_calls[0]["orgId"], "org-smoke")
+            self.assertEqual(state.deleted_ids, ["env-leaked-old", "env-123"])
+            self.assertEqual(metrics.leaked_swept_total, 1)
+            self.assertIn(
+                'codewire_reliability_canary_leaked_swept_total{target="prod"} 1',
+                metrics.render_prometheus(),
+            )
+
+            # Next tick within 5m does NOT re-sweep.
+            mono_now[0] += 60.0
+            canary.run_tick()
+            self.assertEqual(len(state.list_calls), 1)
+
+            # After 5m interval, periodic sweep runs again.
+            mono_now[0] += 300.0
+            state.listed_environments = [
+                {
+                    "id": "env-leaked-second",
+                    "orgId": "org-smoke",
+                    "name": "reliability-canary-1799999400000-cafe",
+                    "state": "ENVIRONMENT_STATE_RUNNING",
+                    "createdAt": old_ts,
+                }
+            ]
+            canary.run_tick()
+            self.assertEqual(len(state.list_calls), 2)
+            self.assertIn("env-leaked-second", state.deleted_ids)
+            self.assertEqual(metrics.leaked_swept_total, 2)
 
 
 if __name__ == "__main__":

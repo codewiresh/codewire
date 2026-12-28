@@ -58,7 +58,7 @@ fn epoch_millis_now() -> u64 {
 
 /// Wake the local leader's direct warm-pool reconciler right after a create
 /// leases a slot so refill begins once any active burst quiets down.
-pub(crate) fn notify_direct_pool_refill() {
+pub fn notify_direct_pool_refill() {
     DIRECT_POOL_LAST_LEASE_EPOCH_MS.store(epoch_millis_now(), std::sync::atomic::Ordering::Relaxed);
     direct_pool_refill_notify().notify_one();
 }

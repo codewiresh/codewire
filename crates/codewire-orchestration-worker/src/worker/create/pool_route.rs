@@ -194,7 +194,36 @@ pub(crate) fn route_cold_for_direct_pool(
 ) -> Route {
     let route = match pool_candidate(cfg, env, image_ref, intent) {
         Err(reason) => Route::Cold(reason),
-        Ok(_) => Route::Cold(ColdReason::Unavailable),
+        Ok(wanted) => {
+            let namespace = cfg.sandbox_namespace.trim();
+            let render_cfg = KubernetesRenderConfig::from(cfg);
+            if !namespace.is_empty()
+                && let Ok(desired) = crate::runtime::kubernetes::warm_pools::render_pool(
+                    &render_cfg,
+                    namespace,
+                    &wanted,
+                )
+                && let Ok(own_opts) = render_cfg.environment(intent)
+            {
+                let own_rev = crate::sandbox::warm_pool::pool_revision(
+                    &crate::sandbox::template::render_sandbox_template(namespace, &own_opts)["spec"],
+                );
+                if own_rev != desired.objects.revision {
+                    tracing::warn!(
+                        env = %env.id,
+                        own_rev = %&own_rev[..8],
+                        pool_rev = %&desired.objects.revision[..8],
+                        pool_name = %desired.objects.name,
+                        "direct warm pool candidate missed due to rendering revision mismatch"
+                    );
+                    Route::Cold(ColdReason::Rendering)
+                } else {
+                    Route::Cold(ColdReason::Unavailable)
+                }
+            } else {
+                Route::Cold(ColdReason::Unavailable)
+            }
+        }
     };
     record_route(&env.id, &route);
     route

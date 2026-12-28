@@ -10,8 +10,10 @@ runs both:
 
 Safety invariants:
   - Never prints, logs, or exposes API key material.
-  - Deletes ONLY the exact `environment_id` values it created (never lists or
-    sweeps other environments in the organization).
+  - Deletes exact `environment_id` values it created, plus a strictly scoped
+    startup and periodic self-sweep of leaked sandboxes in the canary org whose
+    name starts with `reliability-canary-` and whose age exceeds 5 minutes
+    (never touches other orgs, non-canary names, or in-flight sandboxes).
   - Sets `ttlSeconds: 600` (10m server-side backstop) on every sandbox it creates
     and retries failed/late cleanups by exact ID for up to 5 minutes, plus drains
     on SIGTERM/SIGINT before exiting.
@@ -23,6 +25,7 @@ import argparse
 import base64
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -55,6 +58,20 @@ PROBE_COMMAND = " && ".join(
 )
 
 RELIABILITY_OK_RE = re.compile(r"RELIABILITY_OK hash=[0-9a-f]{64}\b")
+CANARY_NAME_PREFIX = "reliability-canary-"
+DEFAULT_LEAK_SWEEP_MIN_AGE_S = 300.0
+DEFAULT_LEAK_SWEEP_INTERVAL_S = 300.0
+MAX_LEAK_SWEEP_PAGES = 5
+MAX_LEAK_SWEEP_DELETES_PER_PASS = 32
+
+DESTROYING_OR_DESTROYED_STATES = frozenset(
+    {
+        "ENVIRONMENT_STATE_DESTROYING",
+        "ENVIRONMENT_STATE_DESTROYED",
+        11,
+        12,
+    }
+)
 
 OUTCOMES = (
     "ok",
@@ -222,6 +239,7 @@ class CanaryMetrics:
         self.last_run_ts = 0.0
         self.last_success_ts = 0.0
         self.inline_fallbacks_total = 0
+        self.leaked_swept_total = 0
         self.pending_late_cleanups = 0
         self.checks_total: dict[str, int] = {o: 0 for o in OUTCOMES}
         self.hist_buckets: dict[str, list[int]] = {
@@ -267,6 +285,12 @@ class CanaryMetrics:
         with self._lock:
             self.pending_late_cleanups = count
 
+    def record_leaked_swept(self, count: int) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.leaked_swept_total += count
+
     def render_prometheus(self) -> str:
         t = self.target.replace("\\", "\\\\").replace('"', '\\"')
         with self._lock:
@@ -283,6 +307,9 @@ class CanaryMetrics:
                 "# HELP codewire_reliability_canary_inline_fallbacks_total Creates taking >10s (inline warm fallback to Temporal or cold).",
                 "# TYPE codewire_reliability_canary_inline_fallbacks_total counter",
                 f'codewire_reliability_canary_inline_fallbacks_total{{target="{t}"}} {self.inline_fallbacks_total}',
+                "# HELP codewire_reliability_canary_leaked_swept_total Leaked canary-prefixed sandboxes (>5m old) deleted by self-sweep.",
+                "# TYPE codewire_reliability_canary_leaked_swept_total counter",
+                f'codewire_reliability_canary_leaked_swept_total{{target="{t}"}} {self.leaked_swept_total}',
             ]
             if self.has_run:
                 lines.extend(
@@ -367,6 +394,9 @@ class ReliabilityCanary:
         poll_interval_s: float = 0.4,
         sandbox_ttl_s: int = 600,
         late_cleanup_ttl_s: float = 300.0,
+        leak_sweep_min_age_s: float = DEFAULT_LEAK_SWEEP_MIN_AGE_S,
+        leak_sweep_interval_s: float = DEFAULT_LEAK_SWEEP_INTERVAL_S,
+        name_prefix: str = CANARY_NAME_PREFIX,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
@@ -381,12 +411,16 @@ class ReliabilityCanary:
         self.poll_interval_s = poll_interval_s
         self.sandbox_ttl_s = sandbox_ttl_s
         self.late_cleanup_ttl_s = late_cleanup_ttl_s
+        self.leak_sweep_min_age_s = max(0.0, leak_sweep_min_age_s)
+        self.leak_sweep_interval_s = max(0.0, leak_sweep_interval_s)
+        self.name_prefix = name_prefix or CANARY_NAME_PREFIX
         self._clock = clock
         self._wall_clock = wall_clock
 
         self._cleanup_lock = threading.Lock()
         self._late_cleanups: deque[LateCleanupItem] = deque(maxlen=64)
         self._active_env: tuple[str, str] | None = None
+        self._last_leak_sweep_monotonic: float | None = None
 
     def pending_cleanup_count(self) -> int:
         with self._cleanup_lock:
@@ -462,6 +496,132 @@ class ReliabilityCanary:
             self.enqueue_late_cleanup(active[0], active[1])
         self.drain_late_cleanups(per_call_timeout_s=10.0)
 
+    @staticmethod
+    def _parse_created_at_unix(env: dict[str, Any]) -> float | None:
+        raw = env.get("createdAt") or env.get("created_at")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+
+    def sweep_leaked_sandboxes(
+        self,
+        org_id: str | None = None,
+        *,
+        per_call_timeout_s: float = 10.0,
+        reason: str = "periodic",
+    ) -> int:
+        """Delete leaked canary sandboxes strictly scoped to canary org,
+        synthetic prefix, and age > leak_sweep_min_age_s (default 5m)."""
+        target_org = (org_id or "").strip()
+        if not target_org:
+            try:
+                target_org = self._resolve_org_id(self._clock() + per_call_timeout_s)
+            except Exception as exc:
+                self._log(
+                    "WARN",
+                    "leaked sandbox sweep skipped: failed to resolve org",
+                    reason=reason,
+                    detail=str(exc)[:180],
+                )
+                return 0
+
+        now_unix = self._wall_clock()
+        with self._cleanup_lock:
+            active_env_id = self._active_env[1] if self._active_env is not None else ""
+
+        swept = 0
+        page_token = ""
+        for _ in range(MAX_LEAK_SWEEP_PAGES):
+            payload: dict[str, Any] = {"orgId": target_org, "pageSize": 100}
+            if page_token:
+                payload["pageToken"] = page_token
+            try:
+                resp, _ = self.client.call(
+                    "codewire.v1.EnvironmentService/ListEnvironments",
+                    payload,
+                    timeout_s=per_call_timeout_s,
+                )
+            except Exception as exc:
+                self._log(
+                    "WARN",
+                    "leaked sandbox sweep failed to list environments",
+                    reason=reason,
+                    detail=str(exc)[:180],
+                )
+                break
+
+            envs = resp.get("environments") or []
+            for env in envs:
+                if swept >= MAX_LEAK_SWEEP_DELETES_PER_PASS:
+                    break
+                if not isinstance(env, dict):
+                    continue
+                env_id = str(env.get("id") or "").strip()
+                env_name = str(env.get("name") or "")
+                env_org = str(env.get("orgId") or env.get("org_id") or "").strip()
+                env_state = env.get("state")
+                if not env_id or env_id == active_env_id:
+                    continue
+                if env_org and env_org != target_org:
+                    continue
+                if not env_name.startswith(self.name_prefix):
+                    continue
+                if env_state in DESTROYING_OR_DESTROYED_STATES:
+                    continue
+                created_unix = self._parse_created_at_unix(env)
+                if created_unix is None:
+                    continue
+                age_s = now_unix - created_unix
+                if age_s <= self.leak_sweep_min_age_s:
+                    continue
+                try:
+                    self._delete_exact_once(target_org, env_id, per_call_timeout_s)
+                    swept += 1
+                    self._log(
+                        "INFO",
+                        "leaked sandbox sweep deleted stale canary sandbox",
+                        reason=reason,
+                        environment_id=env_id,
+                        name=env_name,
+                        age_s=round(age_s, 1),
+                    )
+                except Exception as exc:
+                    self._log(
+                        "WARN",
+                        "leaked sandbox sweep delete failed",
+                        reason=reason,
+                        environment_id=env_id,
+                        detail=str(exc)[:180],
+                    )
+                    self.enqueue_late_cleanup(target_org, env_id)
+
+            if swept >= MAX_LEAK_SWEEP_DELETES_PER_PASS:
+                break
+            next_token = str(resp.get("nextPageToken") or resp.get("next_page_token") or "").strip()
+            if not next_token or next_token == page_token:
+                break
+            page_token = next_token
+
+        self._last_leak_sweep_monotonic = self._clock()
+        if swept > 0:
+            self.metrics.record_leaked_swept(swept)
+        return swept
+
+    def _maybe_sweep_leaked_sandboxes(self, org_id: str) -> None:
+        now = self._clock()
+        if (
+            self._last_leak_sweep_monotonic is None
+            or (now - self._last_leak_sweep_monotonic) >= self.leak_sweep_interval_s
+        ):
+            reason = "startup" if self._last_leak_sweep_monotonic is None else "periodic"
+            self.sweep_leaked_sandboxes(org_id=org_id, per_call_timeout_s=5.0, reason=reason)
+
     def _resolve_org_id(self, deadline: float) -> str:
         if self._cached_org_id:
             return self._cached_org_id
@@ -498,7 +658,7 @@ class ReliabilityCanary:
     def _create_and_wait_running(self, org_id: str) -> tuple[str, float, str]:
         t0 = self._clock()
         deadline = t0 + self.create_timeout_s
-        name = f"reliability-canary-{int(self._wall_clock() * 1000)}-{secrets.token_hex(2)}"
+        name = f"{self.name_prefix}{int(self._wall_clock() * 1000)}-{secrets.token_hex(2)}"
         payload = {
             "orgId": org_id,
             "name": name,
@@ -676,6 +836,7 @@ class ReliabilityCanary:
 
         try:
             org_id = self._resolve_org_id(tick_t0 + self.create_timeout_s)
+            self._maybe_sweep_leaked_sandboxes(org_id)
             env_id, create_s, trace_id = self._create_and_wait_running(org_id)
             inline_fallback = create_s > 10.0
             probe_s, trace_id = self._run_probe(org_id, env_id)
@@ -897,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
 
     any_failed = False
     try:
+        canary.sweep_leaked_sandboxes(per_call_timeout_s=10.0, reason="startup")
         if args.once:
             res = canary.run_tick()
             return 0 if res.outcome == "ok" else 1
