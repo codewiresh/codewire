@@ -39,6 +39,11 @@ if [[ -n "${STUB_REQUIRE_SEEDED_DB:-}" ]]; then
   printf 'mutated-by-%s\n' "${STUB_SCAN_TAG:-scan}" >"${XDG_CACHE_HOME}/grype/db/6/metadata.json"
   printf 'mutated-by-%s\n' "${STUB_SCAN_TAG:-scan}" >"${XDG_CACHE_HOME}/grype/db/6/worker.stamp"
 fi
+if [[ -n "${STUB_POPULATE_DB:-}" && -n "${XDG_CACHE_HOME:-}" ]]; then
+  mkdir -p "${XDG_CACHE_HOME}/grype/db/6"
+  printf '{"built":"2026-12-06T06:20:04Z"}\n' >"${XDG_CACHE_HOME}/grype/db/6/metadata.json"
+  printf 'fake-sqlite-db\n' >"${XDG_CACHE_HOME}/grype/db/6/vulnerability.db"
+fi
 if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" ]]; then
   printf 'simulated stereoscope layer unpack\n' >"$TMPDIR/stereoscope-layer.tar"
 fi
@@ -81,20 +86,42 @@ done
   echo "missing grype DB freshness env" >&2
   exit 15
 }
-if [[ "${STUB_PREWARMED:-false}" == "true" ]]; then
+if [[ "${STUB_PREWARMED:-false}" == "true" || "${STUB_EXPECT_REUSED_DB:-false}" == "true" ]]; then
   [[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "false" && "${GRYPE_DB_AUTO_UPDATE:-}" == "false" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
-    echo "missing prewarmed grype DB env" >&2
+    echo "missing reused/prewarmed grype DB env (auto_update=${GRYPE_DB_AUTO_UPDATE:-} require_check=${GRYPE_DB_REQUIRE_UPDATE_CHECK:-})" >&2
     exit 17
   }
 else
   [[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
-    echo "missing grype DB update-check/cache env" >&2
+    echo "missing grype DB update-check/cache env (auto_update=${GRYPE_DB_AUTO_UPDATE:-} require_check=${GRYPE_DB_REQUIRE_UPDATE_CHECK:-})" >&2
     exit 17
   }
 fi
 [[ -z "${GRYPE_INJECTED_OVERRIDE:-}" ]] || { echo "caller GRYPE_* env leaked" >&2; exit 16; }
 if [[ -n "${STUB_GRYPE_ENV:-}" ]]; then
-  env | grep -E '^(TMPDIR=|SQLITE_TMPDIR=|GRYPE_DB_CACHE_DIR=)' | sort >"$STUB_GRYPE_ENV"
+  env | grep -E '^(TMPDIR=|SQLITE_TMPDIR=|GRYPE_DB_CACHE_DIR=|GRYPE_DB_AUTO_UPDATE=|GRYPE_DB_REQUIRE_UPDATE_CHECK=|GRYPE_DB_VALIDATE_BY_HASH_ON_START=|GRYPE_DB_VALIDATE_AGE=|GRYPE_DB_MAX_ALLOWED_BUILT_AGE=)' | sort >"$STUB_GRYPE_ENV"
+fi
+if [[ -n "${STUB_GRYPE_CALLS:-}" ]]; then
+  printf 'mode=%s auto_update=%s require_check=%s hash=%s age=%s max_age=%s cache_dir=%s\n' \
+    "$mode" \
+    "${GRYPE_DB_AUTO_UPDATE:-}" \
+    "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" \
+    "${GRYPE_DB_VALIDATE_BY_HASH_ON_START:-}" \
+    "${GRYPE_DB_VALIDATE_AGE:-}" \
+    "${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-}" \
+    "${GRYPE_DB_CACHE_DIR:-}" >>"$STUB_GRYPE_CALLS"
+fi
+if [[ "${STUB_REQUIRE_PRESENT_DB:-false}" == "true" ]]; then
+  if ! find "${GRYPE_DB_CACHE_DIR:-}" -maxdepth 3 -type f -name 'vulnerability.db' -size +0c -print -quit 2>/dev/null | grep -q .; then
+    echo "failed to load vulnerability db: database does not exist" >&2
+    exit 1
+  fi
+fi
+if [[ -n "${STUB_SIMULATE_DB_ERROR:-}" ]]; then
+  if [[ -z "${STUB_SIMULATE_DB_ERROR_MODE:-}" || "${STUB_SIMULATE_DB_ERROR_MODE}" == "$mode" ]]; then
+    echo "failed to load vulnerability db: simulated ${STUB_SIMULATE_DB_ERROR} database error" >&2
+    exit 1
+  fi
 fi
 
 suppressed=false
@@ -547,4 +574,72 @@ services_xdg="$(sed -nE 's/^XDG_CACHE_HOME=(.+)$/\1/p' "$work/env-services")"
 [[ -z "$(ls -A "$work/shared-xdg")" ]] ||
   fail "parallel scan wrote into caller's shared XDG_CACHE_HOME"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, OpenVEX expiry, and parallel DB isolation passed'
+# 11. Non-prewarmed single-image scan where supplychain image populates
+# $XDG_CACHE_HOME/grype/db/6/vulnerability.db: follow-up grype JSON-report and
+# OS-only re-evaluation calls must reuse that exact validated DB with
+# GRYPE_DB_AUTO_UPDATE=false and GRYPE_DB_REQUIRE_UPDATE_CHECK=false (avoiding
+# a second DB download/hydration) while keeping hash and age checks enabled.
+grype_calls="$work/grype-reuse-calls.log"
+: >"$grype_calls"
+STUB_POPULATE_DB=1 STUB_EXPECT_REUSED_DB=true STUB_REQUIRE_PRESENT_DB=true \
+  STUB_GRYPE_CALLS="$grype_calls" STUB_SBOM_SOURCE="$work/mixed.spdx.json" \
+  STUB_HAS_FIXABLE=0 STUB_HAS_NON_OS=1 STUB_EXIT=3 IMAGE_SCAN_TODAY=2026-12-06 \
+  scan metal-worker "$digest" >"$work/reuse.out" 2>"$work/reuse.err" ||
+  fail "follow-up grype calls did not reuse the DB populated by supplychain image: $(<"$work/reuse.err")"
+grep -qx 'GRYPE_DB_AUTO_UPDATE=true' "$work/env" ||
+  fail "supplychain image did not run with auto-update enabled on a non-prewarmed scan"
+grep -qx 'GRYPE_DB_REQUIRE_UPDATE_CHECK=true' "$work/env" ||
+  fail "supplychain image did not run with update checks enabled on a non-prewarmed scan"
+reuse_xdg="$(sed -nE 's/^XDG_CACHE_HOME=(.+)$/\1/p' "$work/env")"
+[[ "$(wc -l <"$grype_calls")" -eq 2 ]] ||
+  fail "expected 2 follow-up grype calls (json + gate), got: $(<"$grype_calls")"
+grep -qx "mode=json auto_update=false require_check=false hash=true age=true max_age=120h cache_dir=$reuse_xdg/grype/db" "$grype_calls" ||
+  fail "JSON-report grype call did not reuse validated DB with auto-update disabled: $(<"$grype_calls")"
+grep -qx "mode=gate auto_update=false require_check=false hash=true age=true max_age=120h cache_dir=$reuse_xdg/grype/db" "$grype_calls" ||
+  fail "OS-only re-evaluation grype call did not reuse validated DB with auto-update disabled: $(<"$grype_calls")"
+[[ -f "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+  fail "pass receipt missing after DB-reusing scan"
+
+# 11b. Corrupt or stale DB in $scan_grype_db_cache must still fail closed on
+# both the JSON-report call and the OS-only re-evaluation call, leaving no pass receipt.
+for db_err in corrupt stale; do
+  if STUB_POPULATE_DB=1 STUB_EXPECT_REUSED_DB=true STUB_SIMULATE_DB_ERROR="$db_err" \
+      STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 STUB_EXIT=0 \
+      scan metal-worker "$digest" >/dev/null 2>&1; then
+    fail "scan unexpectedly passed when grype rejected a $db_err DB during JSON reporting"
+  fi
+  [[ ! -e "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+    fail "pass receipt remained after $db_err DB failure in JSON reporting"
+done
+if STUB_POPULATE_DB=1 STUB_EXPECT_REUSED_DB=true STUB_SIMULATE_DB_ERROR=stale \
+    STUB_SIMULATE_DB_ERROR_MODE=gate STUB_SBOM_SOURCE="$work/mixed.spdx.json" \
+    STUB_HAS_FIXABLE=0 STUB_HAS_NON_OS=1 STUB_EXIT=3 IMAGE_SCAN_TODAY=2026-12-06 \
+    scan metal-worker "$digest" >/dev/null 2>&1; then
+  fail "scan unexpectedly passed when grype rejected a stale DB during OS-only re-evaluation"
+fi
+[[ ! -e "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+  fail "pass receipt remained after stale DB failure in OS-only re-evaluation"
+
+# 11c. Missing DB in prewarmed mode (empty cache dir) must fail closed without
+# attempting auto-update and leave no pass receipt.
+rm -rf "$work/workspace/.tmp/os-scan-grype-db"
+mkdir -p "$work/workspace/.tmp/os-scan-grype-db"
+if IMAGE_SCAN_PREWARMED_GRYPE_DB=true STUB_PREWARMED=true STUB_REQUIRE_PRESENT_DB=true \
+    STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 STUB_EXIT=0 \
+    scan metal-worker "$digest" >/dev/null 2>&1; then
+  fail "prewarmed scan unexpectedly passed with a missing Grype DB"
+fi
+[[ ! -e "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+  fail "pass receipt remained after missing-DB failure in prewarmed mode"
+
+# 11d. Missing DB in non-prewarmed mode (supplychain did not populate cache)
+# still fails closed if grype cannot load/update a valid DB.
+if STUB_REQUIRE_PRESENT_DB=true STUB_SBOM_SOURCE="$work/sample.spdx.json" \
+    STUB_HAS_FIXABLE=0 STUB_EXIT=0 \
+    scan metal-worker "$digest" >/dev/null 2>&1; then
+  fail "non-prewarmed scan unexpectedly passed when Grype DB was missing"
+fi
+[[ ! -e "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+  fail "pass receipt remained after missing-DB failure in non-prewarmed mode"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, OpenVEX expiry, parallel DB isolation, and DB reuse passed'

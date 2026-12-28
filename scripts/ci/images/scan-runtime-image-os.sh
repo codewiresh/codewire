@@ -32,6 +32,16 @@ fail() {
   exit 1
 }
 
+has_grype_db() {
+  local db_dir="$1"
+  [[ -d "$db_dir" && ! -L "$db_dir" ]] || return 1
+  local db_file=""
+  while IFS= read -r -d '' db_file; do
+    [[ -f "$db_file" && ! -L "$db_file" && -s "$db_file" ]] && return 0
+  done < <(find "$db_dir" -maxdepth 3 -type f -name 'vulnerability.db' -print0 2>/dev/null)
+  return 1
+}
+
 [[ $# -eq 2 ]] || {
   echo 'usage: scan-runtime-image-os.sh NAME REGISTRY/REPOSITORY@sha256:<64 hex>' >&2
   exit 2
@@ -177,6 +187,17 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
     [[ "$env_key" == GRYPE_* ]] && unset_grype+=(-u "$env_key")
   done < <(env)
 
+  # Reuse the validated DB already present in $scan_grype_db_cache (populated by
+  # supplychain image or pre-warm seeding) without triggering a redundant update
+  # check or second SQLite hydration in the same scan, while keeping hash and
+  # age validation fail-closed.
+  followup_grype_auto_update="$grype_auto_update"
+  followup_grype_require_update_check="$grype_require_update_check"
+  if has_grype_db "$scan_grype_db_cache"; then
+    followup_grype_auto_update=false
+    followup_grype_require_update_check=false
+  fi
+
   # Collect the complete findings breakdown (OS fixable High/Critical, excepted,
   # unfixed, and informational non-OS findings) from the exact SBOM with an
   # isolated empty Grype config and fresh hash-verified vulnerability DB.
@@ -185,8 +206,8 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   if env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
       GRYPE_DB_CACHE_DIR="$scan_grype_db_cache" \
-      GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
-      GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
+      GRYPE_DB_AUTO_UPDATE="$followup_grype_auto_update" \
+      GRYPE_DB_REQUIRE_UPDATE_CHECK="$followup_grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
@@ -212,15 +233,20 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
 
   # Re-evaluate the fixable-High/Critical OS-package gate against the
   # OS-package-only SBOM (with active unexpired OpenVEX statements when any
-  # apply), preserving full database freshness and update-check requirements so
-  # an operational DB failure can never be masked.
+  # apply), reusing the already-validated DB in $scan_grype_db_cache while
+  # preserving hash and age validation so an operational DB failure can never
+  # be masked.
   if [[ "$scan_rc" -ne 0 && ( "$statements" -gt 0 || "$non_os_packages" -gt 0 ) ]]; then
+    if has_grype_db "$scan_grype_db_cache"; then
+      followup_grype_auto_update=false
+      followup_grype_require_update_check=false
+    fi
     os_gate_rc=0
     env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
       GRYPE_DB_CACHE_DIR="$scan_grype_db_cache" \
-      GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
-      GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
+      GRYPE_DB_AUTO_UPDATE="$followup_grype_auto_update" \
+      GRYPE_DB_REQUIRE_UPDATE_CHECK="$followup_grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
