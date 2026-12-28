@@ -5,14 +5,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly SCRIPT="$ROOT/scripts/ci/release/check-release-readiness.sh"
 readonly CANARY_SCRIPT="$ROOT/scripts/ci/release/check-reliability-canary-health.py"
+readonly SWEEP_RECEIPT_SCRIPT="$ROOT/scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
 repo="$tmp/repo"
-mkdir -p "$repo/scripts/ci/release" "$repo/crates/codewire-server-core/migrations"
+mkdir -p "$repo/scripts/ci/release" "$repo/scripts/ci/receipts" "$repo/crates/codewire-server-core/migrations"
 install -m 0755 "$SCRIPT" "$repo/scripts/ci/release/check-release-readiness.sh"
 install -m 0755 "$CANARY_SCRIPT" "$repo/scripts/ci/release/check-reliability-canary-health.py"
+install -m 0755 "$SWEEP_RECEIPT_SCRIPT" "$repo/scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py"
 printf 'SELECT 1;\n' >"$repo/crates/codewire-server-core/migrations/0001_init.sql"
 mig1_sha="$(sha384sum "$repo/crates/codewire-server-core/migrations/0001_init.sql" | awk '{print $1}')"
 
@@ -54,6 +56,31 @@ printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 0\n' "$pair_called"
 printf '#!/usr/bin/env bash\nprintf "called\\n" >>"%s"\nexit 1\n' "$pair_called" >"$pair_fail"
 chmod 0755 "$pin_ok" "$pin_fail" "$runtime_pins_ok" "$runtime_pins_stale" "$pair_ok" "$pair_fail"
 export CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_ok"
+
+sweep_pass="$tmp/dev-sweep-pass.json"
+python3 - "$sweep_pass" "$main_sha" <<'PY'
+import json, sys
+from pathlib import Path
+out_path, sha = Path(sys.argv[1]), sys.argv[2]
+out_path.write_text(
+    json.dumps(
+        {
+            "schema_version": 1,
+            "target": "dev",
+            "source_sha": sha,
+            "status": "pass",
+            "suites_total": 19,
+            "suites_passed": 19,
+            "suites_failed": 0,
+            "suites_skipped": 0,
+            "recorded_at": "2099-01-01T00:00:00Z",
+            "suites": [{"name": f"suite-{i:02d}", "status": "pass"} for i in range(1, 20)],
+        }
+    ) + "\n",
+    encoding="utf-8",
+)
+PY
+export CHECK_RELEASE_DEV_SWEEP_RECEIPT="$sweep_pass"
 
 infra="$tmp/infra"
 mkdir -p "$infra/scripts/sql"
@@ -509,4 +536,57 @@ if [[ "$out" != *'runtime-pin-stale'* ]]; then
   fail_test "stale runtime pin in full mode failed without 'runtime-pin-stale': $out"
 fi
 
-echo 'test-check-release-readiness: OK (46 cases)'
+# 47-55. Fail-closed exact-SHA Dev 19-suite benchmark sweep receipt gate.
+unset CHECK_RELEASE_DEV_SWEEP_RECEIPT
+
+if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra 2>&1)"; then
+  fail_test "accepted full mode without Dev sweep receipt: $out"
+fi
+if [[ "$out" != *'dev-sweep-receipt-missing'* ]]; then
+  fail_test "missing Dev sweep receipt failed without 'dev-sweep-receipt-missing': $out"
+fi
+
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra --dev-sweep-receipt "$sweep_pass" >/dev/null \
+  || fail_test 'expected valid exact-SHA 19-suite Dev sweep receipt to pass'
+
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra --skip-dev-sweep-receipt >/dev/null \
+  || fail_test 'expected --skip-dev-sweep-receipt to bypass sweep receipt gate'
+
+if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+   CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+   bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra --dev-sweep-receipt "$tmp/nonexistent-sweep.json" 2>&1)"; then
+  fail_test "accepted nonexistent Dev sweep receipt path: $out"
+fi
+if [[ "$out" != *'dev-sweep-receipt-missing'* ]]; then
+  fail_test "nonexistent Dev sweep receipt failed without 'dev-sweep-receipt-missing': $out"
+fi
+
+for bad_case in \
+  "wrong_sha:dev-sweep-receipt-sha-mismatch:{\"schema_version\":1,\"target\":\"dev\",\"source_sha\":\"0000000000000000000000000000000000000000\",\"status\":\"pass\",\"suites_total\":19,\"suites_passed\":19,\"suites_failed\":0,\"suites_skipped\":0,\"recorded_at\":\"2099-01-01T00:00:00Z\"}" \
+  "wrong_target:dev-sweep-receipt-wrong-target:{\"schema_version\":1,\"target\":\"prod\",\"source_sha\":\"${main_sha}\",\"status\":\"pass\",\"suites_total\":19,\"suites_passed\":19,\"suites_failed\":0,\"suites_skipped\":0,\"recorded_at\":\"2099-01-01T00:00:00Z\"}" \
+  "too_few_suites:dev-sweep-receipt-incomplete:{\"schema_version\":1,\"target\":\"dev\",\"source_sha\":\"${main_sha}\",\"status\":\"pass\",\"suites_total\":18,\"suites_passed\":18,\"suites_failed\":0,\"suites_skipped\":0,\"recorded_at\":\"2099-01-01T00:00:00Z\"}" \
+  "suite_failed:dev-sweep-receipt-failed:{\"schema_version\":1,\"target\":\"dev\",\"source_sha\":\"${main_sha}\",\"status\":\"pass\",\"suites_total\":19,\"suites_passed\":18,\"suites_failed\":1,\"suites_skipped\":0,\"recorded_at\":\"2099-01-01T00:00:00Z\"}" \
+  "before_source:dev-sweep-receipt-before-source:{\"schema_version\":1,\"target\":\"dev\",\"source_sha\":\"${main_sha}\",\"status\":\"pass\",\"suites_total\":19,\"suites_passed\":19,\"suites_failed\":0,\"suites_skipped\":0,\"recorded_at\":\"2000-01-01T00:00:00Z\"}"; do
+  bname="${bad_case%%:*}"
+  rest="${bad_case#*:}"
+  bcode="${rest%%:*}"
+  bjson="${rest#*:}"
+  bfile="$tmp/sweep-${bname}.json"
+  printf '%s\n' "$bjson" >"$bfile"
+  if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+     CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+     bash "$repo/scripts/ci/release/check-release-readiness.sh" --commit "$main_sha" --skip-dev-receipt --no-infra --dev-sweep-receipt "$bfile" 2>&1)"; then
+    fail_test "bad Dev sweep receipt case $bname was unexpectedly accepted: $out"
+  fi
+  if [[ "$out" != *"$bcode"* ]]; then
+    fail_test "bad Dev sweep receipt case $bname failed without '$bcode': $out"
+  fi
+done
+
+echo 'test-check-release-readiness: OK (55 cases)'

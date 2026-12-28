@@ -1777,6 +1777,7 @@ run_packet_diagnostic_phase_order_case
 run_admin_oauth_contract_cases
 bash "$ROOT/scripts/runtime/tests/test-dind-storage-probe.sh"
 bash "$ROOT/scripts/runtime/tests/test-docker-store-journey.sh"
+bash "$ROOT/scripts/runtime/tests/test-core-lifecycle-journey.sh"
 bash "$ROOT/scripts/runtime/tests/test-smoke-dev-application-secrets.sh"
 bash "$ROOT/scripts/runtime/tests/test-provider-ssh-smoke.sh"
 

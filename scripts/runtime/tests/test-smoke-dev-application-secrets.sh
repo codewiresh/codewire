@@ -1403,12 +1403,12 @@ pass
 # so a new stage lands in codewire/deploy's acceptance_stages first
 # (udp-relay: codewire#3827).
 SMOKE_SOURCE="$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
-expected_stages='setup principal oauth-login oauth-principal oauth-cleanup app-prepare app-create app-source-a app-source-b app-source-clear app-cleanup provider-ssh-prepare provider-ssh-cleanup create-environment wait-environment kube-assertions cw-run kube exec coco docker doctor ssh direct-udp udp-relay tailnet-ssh derp-ssh websocket-ssh host-key ssh-burst app-preview resize-guest application-secrets application-secrets-all-scopes provider-ssh'
+expected_stages='setup principal oauth-login oauth-principal oauth-cleanup app-prepare app-create app-source-a app-source-b app-source-clear app-cleanup provider-ssh-prepare provider-ssh-cleanup create-environment wait-environment kube-assertions cw-run kube exec coco docker core-lifecycle doctor ssh direct-udp udp-relay tailnet-ssh derp-ssh websocket-ssh host-key ssh-burst app-preview resize-guest application-secrets application-secrets-all-scopes provider-ssh'
 declared_stages="$(awk '/^smoke_stage\(\) \{/,/^}/' "$SMOKE_SOURCE" | sed -n 's/^ *\([a-z][a-z|-]*\))$/\1/p' | tr '|' ' ')"
 [[ "$declared_stages" == "$expected_stages" ]] || fail 'acceptance stage set changed without its relay contract'
 # Every literal stage, every selectable phase and each source phase is declared.
 selectable_phases="$(sed -n '/^    --only)$/,/;;/p' "$SMOKE_SOURCE" | sed -n 's/^ *\([a-z][a-z|-]*\))$/\1/p' | tr '|' ' ')"
-[[ "$(wc -w <<<"$selectable_phases")" == 23 ]] || fail 'selectable smoke phases were not read'
+[[ "$(wc -w <<<"$selectable_phases")" == 24 ]] || fail 'selectable smoke phases were not read'
 for stage in $(grep -oE 'smoke_stage [a-z][a-z-]*' "$SMOKE_SOURCE" | cut -d ' ' -f 2 | sort -u) \
     $selectable_phases app-source-a app-source-b app-source-clear; do
   # The disk lifecycle journey reports through the existing Docker stage;

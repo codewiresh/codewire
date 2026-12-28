@@ -31,9 +31,16 @@
 #        --allow-recent-canary-failure / --allow-recent-dev-canary-failure is
 #        passed when shipping the fix for that incident).
 #
+#   8. (Full mode, skipped under --dry-run-precheck or --skip-dev-sweep-receipt):
+#      - Recorded passing Dev 19-suite benchmark sweep receipt for
+#        the exact candidate SHA (--dev-sweep-receipt PATH or
+#        CHECK_RELEASE_DEV_SWEEP_RECEIPT; verified fail-closed by
+#        scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py).
+#
 # Usage:
 #   check-release-readiness.sh --commit <40-hex-SHA>
 #       [--dry-run-precheck] [--skip-dev-receipt]
+#       [--dev-sweep-receipt <PATH> | --skip-dev-sweep-receipt]
 #       [--infra-dir <DIR> | --no-infra] [--remote <REMOTE>]
 #       [--prom-url <URL>] [--skip-canary-health] [--allow-recent-canary-failure]
 set -euo pipefail
@@ -68,6 +75,12 @@ Options:
   --dev-soak-burst N   Concurrent burst width when --run-dev-soak is passed (default: 3)
   --dev-soak-p99-budget SEC
                        p99 create latency budget in seconds when --run-dev-soak is passed (default: 10.0)
+  --dev-sweep-receipt PATH
+                       Path to passing Dev 19-suite benchmark sweep receipt JSON
+                       for the exact candidate SHA (required in full mode unless
+                       --skip-dev-sweep-receipt is passed; env: CHECK_RELEASE_DEV_SWEEP_RECEIPT)
+  --skip-dev-sweep-receipt
+                       Skip the Dev 19-suite benchmark sweep receipt gate
 EOF
 }
 
@@ -96,6 +109,8 @@ run_dev_soak=false
 dev_soak_duration='30'
 dev_soak_burst='3'
 dev_soak_p99_budget='10.0'
+dev_sweep_receipt="${CHECK_RELEASE_DEV_SWEEP_RECEIPT:-}"
+skip_dev_sweep_receipt=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -170,6 +185,15 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || fail '--dev-soak-p99-budget requires a numeric value'
       dev_soak_p99_budget="$2"
       shift 2
+      ;;
+    --dev-sweep-receipt)
+      [[ $# -ge 2 ]] || fail '--dev-sweep-receipt requires a file path'
+      dev_sweep_receipt="$2"
+      shift 2
+      ;;
+    --skip-dev-sweep-receipt)
+      skip_dev_sweep_receipt=true
+      shift
       ;;
     -h|--help)
       usage
@@ -604,6 +628,22 @@ PY
   fi
   [[ -z "$soak_tmp" ]] || rm -rf -- "$soak_tmp"
   ok "$soak_msg"
+fi
+
+# 8. Exact-SHA Dev 19-suite benchmark sweep receipt gate (fail-closed).
+if [[ "$skip_dev_sweep_receipt" = false ]]; then
+  if [[ -z "$dev_sweep_receipt" ]]; then
+    fail "missing passing Dev 19-suite benchmark sweep receipt for $commit; pass --dev-sweep-receipt <PATH> or set CHECK_RELEASE_DEV_SWEEP_RECEIPT (dev-sweep-receipt-missing)"
+  fi
+  sweep_receipt_tool="${CHECK_RELEASE_DEV_SWEEP_RECEIPT_TOOL:-$ROOT/scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py}"
+  sweep_commit_ts="$(git -C "$ROOT" show -s --format=%ct "$commit" 2>/dev/null)" \
+    || fail "cannot read committer timestamp for $commit"
+  sweep_out="$(python3 -B "$sweep_receipt_tool" \
+    --commit "$commit" \
+    --commit-timestamp "$sweep_commit_ts" \
+    --receipt "$dev_sweep_receipt" 2>&1)" \
+    || fail "$sweep_out"
+  ok "${sweep_out#dev-sweep-receipt: OK: }"
 fi
 
 printf 'release-readiness: PASS for %s\n' "$commit"

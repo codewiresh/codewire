@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Hermetic fixture tests for scripts/runtime/dev/core-lifecycle-journey.sh.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+SMOKE="$ROOT/scripts/runtime/dev/smoke-dev.sh"
+JOURNEY="$ROOT/scripts/runtime/dev/core-lifecycle-journey.sh"
+WRAPPER="$ROOT/scripts/ci/verify/runtime-dev-smoke.sh"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/codewire-core-lifecycle-tests.XXXXXX")"
+trap 'rm -rf -- "$TMP"' EXIT
+
+fail() {
+  printf 'test-core-lifecycle-journey: FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+bash -n "$JOURNEY"
+bash -n "$SMOKE"
+bash -n "$WRAPPER"
+
+# 1. runtime-dev-smoke.sh enables core-lifecycle, app-preview, and resize-guest by default.
+test_wrapper_defaults() {
+  local root="$TMP/wrapper-root" out err
+  mkdir -p "$root/scripts/ci/verify" "$root/scripts/runtime/dev"
+  cp "$WRAPPER" "$root/scripts/ci/verify/runtime-dev-smoke.sh"
+  cat >"$root/scripts/runtime/dev/smoke-dev.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'core=%s preview=%s resize=%s\n' \
+  "$SMOKE_CORE_LIFECYCLE" "$SMOKE_APP_PREVIEW" "$SMOKE_RESIZE_GUEST"
+EOF
+  chmod 0755 "$root/scripts/runtime/dev/smoke-dev.sh"
+
+  out="$(
+    env -u SMOKE_CORE_LIFECYCLE -u SMOKE_APP_PREVIEW -u SMOKE_RESIZE_GUEST \
+      CODEWIRE_SERVER_URL=https://dev.example.invalid \
+      EXPECTED_CODEWIRE_DEV_SERVER_URL=https://dev.example.invalid \
+      SMOKE_SKIP_KUBE=1 \
+      "$root/scripts/ci/verify/runtime-dev-smoke.sh" 2>/dev/null
+  )" || fail "wrapper default invocation failed"
+  [[ "$out" == "core=1 preview=1 resize=1" ]] ||
+    fail "wrapper did not enable core-lifecycle, app-preview, and resize-guest by default: $out"
+
+  err="$TMP/wrapper-bad-core.err"
+  if env CODEWIRE_SERVER_URL=https://dev.example.invalid \
+    EXPECTED_CODEWIRE_DEV_SERVER_URL=https://dev.example.invalid \
+    SMOKE_SKIP_KUBE=1 SMOKE_CORE_LIFECYCLE=yes \
+    "$root/scripts/ci/verify/runtime-dev-smoke.sh" >/dev/null 2>"$err"; then
+    fail "wrapper accepted SMOKE_CORE_LIFECYCLE=yes"
+  fi
+  grep -Fq 'SMOKE_CORE_LIFECYCLE must be 0 or 1' "$err" ||
+    fail "wrapper did not report invalid SMOKE_CORE_LIFECYCLE"
+}
+
+# Build a reusable mock harness for run_core_lifecycle_smoke.
+run_journey_case() {
+  local case_name="$1" fail_at="${2:-none}"
+  local case_dir="$TMP/$case_name"
+  mkdir -p "$case_dir/guest-fs"
+  local log_file="$case_dir/calls.log"
+  : >"$log_file"
+
+  (
+    set --
+    # shellcheck disable=SC1090
+    source "$SMOKE"
+    # shellcheck disable=SC2034 # Consumed by sourced smoke-dev.sh / core-lifecycle-journey.sh.
+    declare TMPDIR_SMOKE="$case_dir" \
+      ENV_ID="00000000-0000-4000-8000-0000000000aa" \
+      CODEWIRE_SERVER_URL="https://dev.example.invalid" \
+      CODEWIRE_API_KEY="cw_test_synthetic_key" \
+      SMOKE_EXISTING_ENV_ID="" \
+      SMOKE_TTL="1h" \
+      SMOKE_IMAGE="workspace" \
+      SMOKE_ISOLATION_TIER="standard" \
+      SMOKE_CPU="2000" \
+      SMOKE_MEMORY="4096" \
+      SMOKE_DISK="10" \
+      SMOKE_TIMEOUT_SECONDS="30" \
+      SMOKE_CORE_LIFECYCLE_OCI_IMAGE="ubuntu:24.04" \
+      SMOKE_CORE_LIFECYCLE_VOLUME_SIZE_GIB="1" \
+      SMOKE_CORE_LIFECYCLE_VOLUME_MOUNT_PATH="/mnt/smoke-vol"
+    FAIL_AT="$fail_at"
+    CALL_LOG="$log_file"
+    GUEST_FS="$case_dir/guest-fs"
+
+    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    wait_environment() {
+      printf 'wait_env:%s\n' "$ENV_ID" >>"$CALL_LOG"
+      if [[ "$FAIL_AT" == "fork_wait_die" && "$ENV_ID" == "fork-1" ]]; then
+        die "simulated wait_environment failure on child fork"
+      fi
+    }
+    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    wait_for_cw_run() { printf 'wait_run:%s\n' "$ENV_ID" >>"$CALL_LOG"; }
+
+    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    run_cw_session_script() {
+      local script="$1"
+      printf 'exec:%s\n' "$ENV_ID" >>"$CALL_LOG"
+      case "$script" in
+        *fork-marker-*)
+          if [[ "$ENV_ID" == "00000000-0000-4000-8000-0000000000aa" ]]; then
+            printf 'fork-marker-0000000000004000\n' >"$GUEST_FS/fork-marker"
+          else
+            [[ "$(cat "$GUEST_FS/fork-marker")" == "fork-marker-0000000000004000" ]]
+          fi
+          ;;
+        *pause-marker-*)
+          if [[ "$script" == *"> "* ]]; then
+            printf 'pause-marker-0000000000004000\n' >"$GUEST_FS/pause-marker"
+          else
+            [[ "$(cat "$GUEST_FS/pause-marker")" == "pause-marker-0000000000004000" ]]
+          fi
+          ;;
+        *ckpt-before-*)
+          if [[ "$script" == *"> "* ]]; then
+            printf 'ckpt-before-0000000000004000\n' >"$GUEST_FS/ckpt-marker"
+          else
+            [[ "$(cat "$GUEST_FS/ckpt-marker")" == "ckpt-before-0000000000004000" ]]
+          fi
+          ;;
+        *ckpt-after-*)
+          printf 'ckpt-after-0000000000004000\n' >"$GUEST_FS/ckpt-marker"
+          ;;
+        *vol-marker-*)
+          if [[ "$script" == *"> "* ]]; then
+            printf 'vol-marker-0000000000004000\n' >"$GUEST_FS/vol-marker"
+          else
+            [[ "$(cat "$GUEST_FS/vol-marker")" == "vol-marker-0000000000004000" ]]
+          fi
+          ;;
+        *custom-oci-ok*)
+          if [[ "$FAIL_AT" == "oci_exec" ]]; then return 1; fi
+          ;;
+      esac
+    }
+
+    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    cw_with_timeout() {
+      shift # duration
+      if [[ "${1:-}" == "--cloud" ]]; then shift; fi
+      local cmd="${1:-}"
+      shift || true
+      printf 'cw:%s:%s\n' "$cmd" "$*" >>"$CALL_LOG"
+      case "$cmd" in
+        info)
+          printf '{"id":"%s","org_id":"org-test-123"}\n' "$1"
+          ;;
+        snapshot)
+          local sub="$1"; shift
+          case "$sub" in
+            create)
+              printf '{"id":"snap-1","name":"core-snap-0000000000004000","source_environment_id":"%s","state":"ready"}\n' "$1"
+              ;;
+            ls)
+              printf '[{"id":"snap-1","name":"core-snap-0000000000004000","source_environment_id":"00000000-0000-4000-8000-0000000000aa","state":"ready"}]\n'
+              ;;
+            rm)
+              return 0
+              ;;
+          esac
+          ;;
+        fork)
+          if [[ "$FAIL_AT" == "fork" ]]; then return 1; fi
+          printf '{"id":"fork-1","name":"core-fork-0000000000004000","source_environment_id":"%s"}\n' "$1"
+          ;;
+        suspend|resume)
+          return 0
+          ;;
+        checkpoint)
+          local sub="$1"; shift
+          case "$sub" in
+            create)
+              printf '{"id":"ckpt-1","name":"core-ckpt-0000000000004000","source_environment_id":"%s"}\n' "$1"
+              ;;
+            ls)
+              printf '[{"id":"ckpt-1","name":"core-ckpt-0000000000004000"}]\n'
+              ;;
+            restore)
+              if [[ "$FAIL_AT" == "checkpoint_restore" ]]; then return 1; fi
+              printf 'ckpt-before-0000000000004000\n' >"$GUEST_FS/ckpt-marker"
+              printf '{"restored":true}\n'
+              ;;
+            rm)
+              return 0
+              ;;
+          esac
+          ;;
+        cp)
+          local src="$1" dst="$2"
+          if [[ "$dst" == *:* ]]; then
+            cp "$src" "$GUEST_FS/uploaded-file"
+          else
+            cp "$GUEST_FS/uploaded-file" "$dst"
+          fi
+          ;;
+        create)
+          printf '{"id":"oci-1","name":"core-oci-0000000000004000"}\n'
+          ;;
+        rm)
+          return 0
+          ;;
+        *)
+          return 1
+          ;;
+      esac
+    }
+
+    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    core_lifecycle_connect_rpc() {
+      local service="$1" method="$2" payload_file="$3" out_file="$4"
+      printf 'rpc:%s/%s\n' "$service" "$method" >>"$CALL_LOG"
+      case "${service}/${method}" in
+        codewire.v1.VolumeService/CreateVolume)
+          printf '{"volume":{"id":"vol-1","name":"core-vol-0000000000004000","state":"VOLUME_STATE_AVAILABLE"}}\n' >"$out_file"
+          ;;
+        codewire.v1.VolumeService/GetVolume)
+          printf '{"volume":{"id":"vol-1","state":"VOLUME_STATE_AVAILABLE"}}\n' >"$out_file"
+          ;;
+        codewire.v1.VolumeService/DeleteVolume)
+          printf '{}\n' >"$out_file"
+          ;;
+        codewire.v1.EnvironmentService/CreateEnvironment)
+          local env_name
+          env_name="$(jq -r '.name' "$payload_file")"
+          if [[ "$env_name" == *"-a-"* ]]; then
+            printf '{"environment":{"id":"vol-env-a","name":"%s"}}\n' "$env_name" >"$out_file"
+          else
+            if [[ "$FAIL_AT" == "vol_reattach" ]]; then return 1; fi
+            printf '{"environment":{"id":"vol-env-b","name":"%s"}}\n' "$env_name" >"$out_file"
+          fi
+          ;;
+        codewire.v1.FileService/StatFile)
+          local sz
+          sz="$(wc -c <"$GUEST_FS/uploaded-file" | tr -d '[:space:]')"
+          printf '{"entry":{"name":".cw-core-lifecycle-file-0000000000004000.txt","size":"%s","isDir":false}}\n' "$sz" >"$out_file"
+          ;;
+        codewire.v1.FileService/ListFiles)
+          printf '{"entries":[{"name":".cw-core-lifecycle-file-0000000000004000.txt","size":"46","isDir":false}]}\n' >"$out_file"
+          ;;
+        *)
+          return 1
+          ;;
+      esac
+    }
+
+    trap 'cleanup_core_lifecycle_journey || true; printf "exit_env_id:%s\n" "$ENV_ID" >>"$CALL_LOG"' EXIT
+    run_core_lifecycle_smoke
+  ) >"$case_dir/out" 2>"$case_dir/err"
+}
+
+test_wrapper_defaults
+
+# 2. Happy path exercises all 5 Tier 1 flows and cleans up every resource.
+run_journey_case happy none || fail "happy path failed: $(cat "$TMP/happy/err")"
+for expected in \
+  'cw:snapshot:create' \
+  'cw:snapshot:ls' \
+  'cw:fork:' \
+  'cw:rm:--yes fork-1' \
+  'cw:snapshot:rm snap-1' \
+  'cw:suspend:' \
+  'cw:resume:' \
+  'cw:checkpoint:create' \
+  'cw:checkpoint:ls' \
+  'cw:checkpoint:restore ckpt-1' \
+  'cw:checkpoint:rm ckpt-1' \
+  'rpc:codewire.v1.VolumeService/CreateVolume' \
+  'rpc:codewire.v1.EnvironmentService/CreateEnvironment' \
+  'cw:rm:--yes vol-env-a' \
+  'cw:rm:--yes vol-env-b' \
+  'rpc:codewire.v1.VolumeService/DeleteVolume' \
+  'cw:cp:' \
+  'rpc:codewire.v1.FileService/StatFile' \
+  'rpc:codewire.v1.FileService/ListFiles' \
+  'cw:create:--name core-oci-0000000000004000 --image ubuntu:24.04' \
+  'cw:rm:--yes oci-1'; do
+  grep -Fq "$expected" "$TMP/happy/calls.log" ||
+    fail "happy path missing expected call '$expected'"
+done
+
+# 3. Mid-journey fork failure still deletes created snapshot on EXIT.
+if run_journey_case fail-fork fork; then
+  fail "expected fork failure case to fail"
+fi
+grep -Fq 'cw:snapshot:rm snap-1' "$TMP/fail-fork/calls.log" ||
+  fail "EXIT cleanup did not remove snapshot snap-1 after ForkEnvironment failure"
+
+# 4. Mid-journey checkpoint restore failure still deletes checkpoint on EXIT.
+if run_journey_case fail-ckpt checkpoint_restore; then
+  fail "expected checkpoint restore failure case to fail"
+fi
+grep -Fq 'cw:checkpoint:rm ckpt-1' "$TMP/fail-ckpt/calls.log" ||
+  fail "EXIT cleanup did not remove checkpoint ckpt-1 after RestoreCheckpoint failure"
+
+# 5. Mid-journey volume reattach failure still deletes volume on EXIT.
+if run_journey_case fail-vol vol_reattach; then
+  fail "expected volume reattach failure case to fail"
+fi
+grep -Fq 'rpc:codewire.v1.VolumeService/DeleteVolume' "$TMP/fail-vol/calls.log" ||
+  fail "EXIT cleanup did not DeleteVolume after reattach failure"
+
+# 6. Mid-journey custom OCI exec failure still deletes OCI sandbox on EXIT.
+if run_journey_case fail-oci oci_exec; then
+  fail "expected custom OCI exec failure case to fail"
+fi
+grep -Fq 'cw:rm:--yes oci-1' "$TMP/fail-oci/calls.log" ||
+  fail "EXIT cleanup did not remove custom OCI sandbox oci-1 after exec failure"
+
+# 7. Child wait_environment calling die restores primary ENV_ID on EXIT and cleans child resources.
+if run_journey_case fail-fork-wait-die fork_wait_die; then
+  fail "expected fork wait_environment die case to fail"
+fi
+grep -Fq 'cw:rm:--yes fork-1' "$TMP/fail-fork-wait-die/calls.log" ||
+  fail "EXIT cleanup did not remove child fork-1 after wait_environment die"
+grep -Fq 'cw:snapshot:rm snap-1' "$TMP/fail-fork-wait-die/calls.log" ||
+  fail "EXIT cleanup did not remove snapshot snap-1 after wait_environment die"
+grep -Fq 'exit_env_id:00000000-0000-4000-8000-0000000000aa' "$TMP/fail-fork-wait-die/calls.log" ||
+  fail "EXIT cleanup did not restore primary ENV_ID after child wait_environment die"
+
+echo 'test-core-lifecycle-journey: OK (7 cases)'

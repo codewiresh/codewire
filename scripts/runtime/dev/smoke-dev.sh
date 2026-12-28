@@ -40,6 +40,10 @@ SMOKE_DOCKER_LARGE_IMAGE_MAX_SECONDS="${SMOKE_DOCKER_LARGE_IMAGE_MAX_SECONDS:-18
 SMOKE_DOCKER_EGRESS_SMALL_URL="${SMOKE_DOCKER_EGRESS_SMALL_URL:-https://speed.cloudflare.com/__down?bytes=102400}"
 SMOKE_DOCKER_EGRESS_LARGE_URL="${SMOKE_DOCKER_EGRESS_LARGE_URL:-https://speed.cloudflare.com/__down?bytes=10485760}"
 SMOKE_DOCKER_OOM_STRESS="${SMOKE_DOCKER_OOM_STRESS:-1}"
+SMOKE_CORE_LIFECYCLE="${SMOKE_CORE_LIFECYCLE:-1}"
+SMOKE_CORE_LIFECYCLE_OCI_IMAGE="${SMOKE_CORE_LIFECYCLE_OCI_IMAGE:-ubuntu:24.04}"
+SMOKE_CORE_LIFECYCLE_VOLUME_SIZE_GIB="${SMOKE_CORE_LIFECYCLE_VOLUME_SIZE_GIB:-1}"
+SMOKE_CORE_LIFECYCLE_VOLUME_MOUNT_PATH="${SMOKE_CORE_LIFECYCLE_VOLUME_MOUNT_PATH:-/mnt/smoke-vol}"
 SMOKE_APP_PREVIEW="${SMOKE_APP_PREVIEW:-0}"
 SMOKE_APP_PREVIEW_PORT="${SMOKE_APP_PREVIEW_PORT:-8080}"
 SMOKE_APP_PREVIEW_LABEL="${SMOKE_APP_PREVIEW_LABEL:-app}"
@@ -164,6 +168,8 @@ SMOKE_FAILURE_CLASS=""
 source "$ROOT/scripts/runtime/dev/provider-ssh-smoke.sh"
 # shellcheck source=scripts/runtime/dev/docker-store-journey.sh
 source "$ROOT/scripts/runtime/dev/docker-store-journey.sh"
+# shellcheck source=scripts/runtime/dev/core-lifecycle-journey.sh
+source "$ROOT/scripts/runtime/dev/core-lifecycle-journey.sh"
 
 usage() {
   cat <<'USAGE'
@@ -181,7 +187,8 @@ Options:
   --admin-oidc             Use the saved native OIDC login for an admin-only
                            acceptance run. API keys are rejected in this mode.
   --only PHASE             Run only one smoke phase; repeatable. Phases:
-                           kube, exec, coco, docker, docker-store, doctor, ssh,
+                           kube, exec, coco, docker, docker-store,
+                           core-lifecycle, doctor, ssh,
                            tailnet-ssh, derp-ssh, websocket-ssh,
                            host-key, ssh-burst, app-preview, resize-guest,
                            host-key proves the daemon presents the host
@@ -300,6 +307,16 @@ Environment:
   SMOKE_DOCKER_EGRESS_SMALL_URL / SMOKE_DOCKER_EGRESS_LARGE_URL
                            URLs used for guest Docker egress checks
   SMOKE_DOCKER_OOM_STRESS  Defaults to 1 when SMOKE_DOCKER_STRESS=1
+  SMOKE_CORE_LIFECYCLE     Defaults to 1; exercises Tier 1 customer lifecycle
+                           flows (CreateSnapshot/ListSnapshots/ForkEnvironment/
+                           DeleteSnapshot, Pause/Resume, CreateCheckpoint/
+                           RestoreCheckpoint, persistent Volume attach/detach/
+                           reattach/delete, FileService upload/stat/list/
+                           download, and custom OCI image boot) with exact-ID
+                           cleanup on EXIT.
+  SMOKE_CORE_LIFECYCLE_OCI_IMAGE
+                           Custom OCI image booted during core-lifecycle
+                           (default: ubuntu:24.04)
   SMOKE_APP_PREVIEW        Defaults to 0; when set to 1, writes and starts a
                            tiny HTTP service in /workspace, registers it with
                            cw ports --publish, fetches its preview URL, removes the
@@ -414,7 +431,7 @@ die() {
 # websocket-ssh.
 smoke_stage() {
   case "$1" in
-    setup|principal|oauth-login|oauth-principal|oauth-cleanup|app-prepare|app-create|app-source-a|app-source-b|app-source-clear|app-cleanup|provider-ssh-prepare|provider-ssh-cleanup|create-environment|wait-environment|kube-assertions|cw-run|kube|exec|coco|docker|doctor|ssh|direct-udp|udp-relay|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|provider-ssh)
+    setup|principal|oauth-login|oauth-principal|oauth-cleanup|app-prepare|app-create|app-source-a|app-source-b|app-source-clear|app-cleanup|provider-ssh-prepare|provider-ssh-cleanup|create-environment|wait-environment|kube-assertions|cw-run|kube|exec|coco|docker|core-lifecycle|doctor|ssh|direct-udp|udp-relay|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|provider-ssh)
       SMOKE_STAGE="$1" ;;
     *) die 'unknown acceptance stage' ;;
   esac
@@ -525,7 +542,7 @@ while (($# > 0)); do
     --only)
       [[ $# -ge 2 ]] || die "--only requires a phase"
       case "$2" in
-        kube|exec|coco|docker|docker-store|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|application-secrets-all-scopes-lifecycle|application-secrets-all-scopes-only|ux-walkthrough-core|ux-walkthrough-pages|ux-walkthrough-terminal|ux-walkthrough-lifecycle|provider-ssh)
+        kube|exec|coco|docker|docker-store|core-lifecycle|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|application-secrets-all-scopes-lifecycle|application-secrets-all-scopes-only|ux-walkthrough-core|ux-walkthrough-pages|ux-walkthrough-terminal|ux-walkthrough-lifecycle|provider-ssh)
           SMOKE_ONLY_PHASES+=("$2")
           ;;
         *)
@@ -579,6 +596,9 @@ cleanup() {
   # Name the failed stage before any cleanup can add output or exit.
   if [[ "$rc" != "0" ]]; then
     report_acceptance_failure "$rc"
+  fi
+  if [[ "$CORE_LIFECYCLE_ACTIVE" == 1 ]]; then
+    cleanup_core_lifecycle_journey || { [[ "$rc" != 0 ]] || rc=1; failed_cleanup="${failed_cleanup:-core-lifecycle}"; }
   fi
   if [[ "$DOCKER_STORE_FORK_ATTEMPTED" == 1 || "$DOCKER_STORE_SNAPSHOT_ATTEMPTED" == 1 ]]; then
     cleanup_docker_store_journey || { [[ "$rc" != 0 ]] || rc=1; failed_cleanup="${failed_cleanup:-docker}"; }
@@ -5627,6 +5647,10 @@ run_selected_phase() {
       wait_for_cw_run
       run_docker_smoke
       ;;
+    core-lifecycle)
+      wait_for_cw_run
+      run_core_lifecycle_smoke
+      ;;
     doctor)
       run_tailnet_doctor
       ;;
@@ -5706,6 +5730,8 @@ resize_guest_requested() {
 
 main() {
   smoke_stage setup
+  require_bool01 SMOKE_CORE_LIFECYCLE "$SMOKE_CORE_LIFECYCLE"
+  require_bool01 SMOKE_APP_PREVIEW "$SMOKE_APP_PREVIEW"
   require_bool01 SMOKE_RESIZE_GUEST "$SMOKE_RESIZE_GUEST"
   local requested_phase
   for requested_phase in "${SMOKE_ONLY_PHASES[@]}"; do
@@ -5714,6 +5740,9 @@ main() {
     fi
     if [[ "$requested_phase" == docker-store && ( -n "$SMOKE_EXISTING_ENV_ID" || "$SMOKE_KEEP_ENV" != 0 ) ]]; then
       die "docker-store lifecycle journey requires a fresh disposable environment; --existing-env and --keep are unsupported"
+    fi
+    if [[ "$requested_phase" == core-lifecycle && -n "$SMOKE_EXISTING_ENV_ID" ]]; then
+      die "core-lifecycle journey requires a fresh disposable environment; --existing-env is unsupported"
     fi
   done
   if resize_guest_requested && [[ -n "$SMOKE_EXISTING_ENV_ID" ]]; then
@@ -5795,6 +5824,10 @@ main() {
     assert_coco_guest_test_resource
     smoke_stage docker
     run_docker_smoke
+    if [[ "$SMOKE_CORE_LIFECYCLE" == "1" && -z "$SMOKE_EXISTING_ENV_ID" ]]; then
+      smoke_stage core-lifecycle
+      run_core_lifecycle_smoke
+    fi
     if [[ "$SMOKE_APP_PREVIEW" == "1" ]]; then
       smoke_stage app-preview
       run_app_preview_smoke

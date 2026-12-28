@@ -2419,6 +2419,8 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/docker-store-guest.sh|\
       scripts/runtime/dev/docker-store-journey.sh|\
       scripts/runtime/tests/test-docker-store-journey.sh|\
+      scripts/runtime/dev/core-lifecycle-journey.sh|\
+      scripts/runtime/tests/test-core-lifecycle-journey.sh|\
       scripts/runtime/tests/test-dind-storage-probe.sh|\
       scripts/runtime/dev/provider-ssh-smoke.sh|\
       scripts/runtime/dev/provider-codex-smoke.sh|\
@@ -3072,7 +3074,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/release/require-production-accepted.sh|scripts/ci/tests/test-require-production-accepted.sh|\
       scripts/ci/release/wait-for-production-accepted.sh|scripts/ci/tests/test-wait-for-production-accepted.sh|\
       scripts/ci/release/verify-release-support-pair.sh|scripts/ci/tests/test-verify-release-support-pair.sh|\
-      scripts/ci/release/check-release-readiness.sh|scripts/ci/release/check-reliability-canary-health.py|scripts/ci/release/check-runtime-image-pins.py|scripts/ci/tests/test-check-release-readiness.sh|scripts/ci/tests/test-check-runtime-image-pins.py|\
+      scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py|scripts/ci/release/check-release-readiness.sh|scripts/ci/release/check-reliability-canary-health.py|scripts/ci/release/check-runtime-image-pins.py|scripts/ci/tests/test-check-release-readiness.sh|scripts/ci/tests/test-check-runtime-image-pins.py|\
       apps/cli/GPG_PUBLIC_KEY.asc|\
       apps/cli/README.md|apps/cli/install.sh|apps/cli/install.ps1|scripts/dev/test-cw-release-update.py|\
       apps/cli/nfpm.yaml|install.sh)
