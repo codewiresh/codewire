@@ -31,9 +31,15 @@ struct Fixture {
     port: u16,
 }
 
+/// Generous test budgets so heavy parallel CI CPU load never races a launcher
+/// or session exit against a tight wall-clock poll limit.
+const TEST_START_TIMEOUT: Duration = Duration::from_secs(30);
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
+const TEST_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 impl Fixture {
     async fn with_launcher(script: &str) -> Self {
-        Self::build(Some(script), START_TIMEOUT).await
+        Self::build(Some(script), TEST_START_TIMEOUT).await
     }
 
     async fn build(script: Option<&str>, start_timeout: Duration) -> Self {
@@ -111,16 +117,20 @@ impl Fixture {
     }
 
     async fn wait_until_ended(&self, session_id: &str) -> v1::SessionRecord {
-        for _ in 0..200 {
+        let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+        loop {
             let session = self.engine.get(session_id).await.unwrap();
             if session.state != v1::SessionLifecycleState::Starting as i32
                 && session.state != v1::SessionLifecycleState::Running as i32
             {
                 return session;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(
+                Instant::now() < deadline,
+                "session {session_id} did not end within {TEST_WAIT_TIMEOUT:?}"
+            );
+            tokio::time::sleep(TEST_POLL_INTERVAL).await;
         }
-        panic!("session {session_id} did not end");
     }
 
     async fn desktop_session(&self) -> v1::SessionRecord {
@@ -248,24 +258,54 @@ async fn a_start_hands_the_launcher_its_password_and_answers_running_once_it_is_
 
 #[tokio::test]
 async fn a_start_whose_caller_goes_away_still_finishes_and_is_recorded() {
-    // Ready only after the caller has given up.
+    // Gate readiness on a file created only after the caller drops its
+    // `start()` future, so neither the abandonment nor completion races
+    // wall-clock sleeps under heavy parallel CI load.
     let fixture = Fixture::with_launcher(&LAUNCHER.replace(
         "echo 'codewire-desktop: display ready'",
-        "sleep 1; echo 'codewire-desktop: display ready'",
+        "while [ ! -e \"$0.ready\" ]; do sleep 0.02; done; echo 'codewire-desktop: display ready'",
     ))
     .await;
-    let abandoned =
-        tokio::time::timeout(Duration::from_millis(150), fixture.desktop.start("")).await;
-    assert!(abandoned.is_err(), "the start answered before the launcher");
 
-    let mut desktop = fixture.desktop.get().await.unwrap();
-    for _ in 0..200 {
-        if desktop.state != v1::DesktopState::Starting as i32 {
-            break;
+    {
+        let start = fixture.desktop.start("");
+        tokio::pin!(start);
+        let saw_starting = async {
+            let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+            loop {
+                if fixture.desktop.get().await.unwrap().state == v1::DesktopState::Starting as i32 {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "desktop did not enter Starting within {TEST_WAIT_TIMEOUT:?}"
+                );
+                tokio::time::sleep(TEST_POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            result = &mut start => {
+                panic!("the start answered before the launcher was ready: {result:?}");
+            }
+            () = saw_starting => {}
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        desktop = fixture.desktop.get().await.unwrap();
+        // `start` is dropped here while the launcher is still gated.
     }
+
+    std::fs::write(fixture.beside_launcher("ready"), b"").unwrap();
+
+    let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+    let desktop = loop {
+        let desktop = fixture.desktop.get().await.unwrap();
+        if desktop.state != v1::DesktopState::Starting as i32 {
+            break desktop;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "desktop stayed Starting after caller went away: {desktop:?}"
+        );
+        tokio::time::sleep(TEST_POLL_INTERVAL).await;
+    };
     assert_eq!(
         running(&desktop).viewer_password,
         fixture.delivered_password()
