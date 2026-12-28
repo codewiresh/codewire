@@ -347,16 +347,32 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
 
     /// One runtime authority check, the grant and record reads, then a second
     /// check that attenuates the deadline. Refresh and SSH admissions use this.
+    ///
+    /// A record that moved to another revocation generation while the admission
+    /// read it (for example, a concurrent OAuth refresh committed between the
+    /// profile and record reads) evaluates once more, matching
+    /// [`Self::lease_checked`].
     async fn admit(
         &self,
         slot: &CapabilitySlot,
         permission: GrantPermission,
     ) -> Result<Admission, BrokerLeaseError> {
+        match self.admit_once(slot, permission.clone()).await {
+            Err(Checked::Moved) => self
+                .admit_once(slot, permission)
+                .await
+                .map_err(Checked::refused),
+            admitted => admitted.map_err(Checked::refused),
+        }
+    }
+
+    async fn admit_once(
+        &self,
+        slot: &CapabilitySlot,
+        permission: GrantPermission,
+    ) -> Result<Admission, Checked> {
         let session = self.session().await?;
-        let mut admission = self
-            .grant_and_record(&session, slot, permission)
-            .await
-            .map_err(Checked::refused)?;
+        let mut admission = self.grant_and_record(&session, slot, permission).await?;
         // The profile/record reads can wait for SQL locks. Their completion
         // cannot preserve runtime authority that was revoked during that wait.
         let current = self.session().await?;

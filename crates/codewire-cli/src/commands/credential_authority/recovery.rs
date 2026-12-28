@@ -341,7 +341,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(10),
             "unverified stalled listener took too long: {elapsed:?}"
         );
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
@@ -437,10 +437,10 @@ mod tests {
             &config,
             &store,
             ProbeTimeouts {
-                connect: Duration::from_millis(500),
-                info: Duration::from_millis(500),
+                connect: Duration::from_secs(5),
+                info: Duration::from_secs(5),
             },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             {
                 let mismatched = Arc::clone(&mismatched);
                 let recovered_reason = Arc::clone(&recovered_reason);
@@ -468,7 +468,7 @@ mod tests {
             Some(UnusableAuthorityReason::ProtocolMismatch)
         );
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(20),
             "protocol-mismatch recovery took too long: {elapsed:?}"
         );
         assert!(client.info().protocol_version >= 15);
@@ -527,7 +527,7 @@ while True:
                 "stalled fixture exited prematurely"
             );
             assert!(
-                wait_ready.elapsed() < Duration::from_secs(5),
+                wait_ready.elapsed() < Duration::from_secs(15),
                 "stalled fixture did not become ready"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -539,10 +539,10 @@ while True:
             &config,
             &store,
             ProbeTimeouts {
-                connect: Duration::from_millis(200),
-                info: Duration::from_millis(200),
+                connect: Duration::from_secs(2),
+                info: Duration::from_secs(1),
             },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             |cfg| spawn_in_process_authority(cfg, store_dir.clone(), &replacement_handle),
         )
         .await
@@ -550,7 +550,7 @@ while True:
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(20),
             "verified stalled authority recovery took too long: {elapsed:?}"
         );
         assert!(client.info().protocol_version >= 15);

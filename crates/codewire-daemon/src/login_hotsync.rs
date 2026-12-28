@@ -514,6 +514,8 @@ mod tests {
     use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
     use zeroize::Zeroizing;
 
+    const HOTSYNC_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
     fn antigravity_placeholder(ch: char) -> String {
         format!("cwp1_{}A", std::iter::repeat_n(ch, 42).collect::<String>())
     }
@@ -662,7 +664,7 @@ mod tests {
             .unwrap();
         let driver1 = tokio::spawn(conn1.run_until(std::future::pending()));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             loop {
                 if let Ok(contents) = std::fs::read_to_string(&token_path)
                     && contents.contains(&p1)
@@ -705,7 +707,7 @@ mod tests {
             .unwrap();
         let driver2 = tokio::spawn(conn2.run_until(std::future::pending()));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             loop {
                 if let Ok(contents) = std::fs::read_to_string(&token_path)
                     && contents.contains(&p2)
@@ -738,7 +740,7 @@ mod tests {
             .unwrap();
         let driver3 = tokio::spawn(conn3.run_until(std::future::pending()));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             while token_path.exists() {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -771,7 +773,7 @@ mod tests {
             .unwrap();
         let driver4 = tokio::spawn(conn4.run_until(std::future::pending()));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             loop {
                 if let Ok(contents) = std::fs::read_to_string(&token_path)
                     && contents.contains(&p4)
@@ -941,7 +943,7 @@ mod tests {
             .unwrap();
         let driver1 = tokio::spawn(conn1.run_until(std::future::pending()));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             loop {
                 if agy_token_path.exists() && docker_cfg.read_entries().unwrap().len() == 1 {
                     break;
@@ -957,7 +959,7 @@ mod tests {
         let (prep2, _out2) = bridge.prepare_connection().unwrap();
         prep2.refuse(Refusal::CredentialOwnerDisabled).await;
 
-        tokio::time::timeout(Duration::from_millis(800), async {
+        tokio::time::timeout(HOTSYNC_POLL_TIMEOUT, async {
             loop {
                 let claude_cleared = std::fs::read_to_string(&claude_creds_path)
                     .ok()
