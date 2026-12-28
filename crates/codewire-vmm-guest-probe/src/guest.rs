@@ -5272,7 +5272,7 @@ fn spawn_workspace_container(
             record_boot_stage("workspace-readiness-timeout")?;
             bail!("sealed runc workspace startup timed out");
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

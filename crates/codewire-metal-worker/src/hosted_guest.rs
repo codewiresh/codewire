@@ -72,6 +72,22 @@ use crate::types::LaunchMode;
 use crate::uid_pool::DEFAULT_UID_BASE;
 use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
 
+/// Selects the [`SignedInlineBinding`] forwarded on `ColdBoot` / `CaptureRestore`.
+/// Confidential SEV-SNP VMs require remote attestation and never accept a
+/// host-relayed inline binding.
+fn select_cold_boot_inline_binding(
+    is_confidential: bool,
+    effective_inline_binding: Option<
+        &codewire_vmm_guest_probe::hosted_control::SignedInlineBinding,
+    >,
+) -> Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding> {
+    if is_confidential {
+        None
+    } else {
+        effective_inline_binding.cloned()
+    }
+}
+
 /// Internal argv[1] sentinel for the per-VM unprivileged hosted-guest supervisor child.
 pub const HOSTED_SUPERVISOR_ARG: &str = "__metal-hosted-supervisor";
 
@@ -4504,15 +4520,14 @@ impl VmmBackend for HostedGuestVmmBackend {
             egress_token,
             custom_image,
             restore_generation: spec.restore_generation,
-            // Cold boots deliver HostedMessage::Tokens before systemd and
-            // cw-daemon start (`!state.has_owner()`), so inline binding cannot
-            // be acknowledged synchronously; live snapshot/hibernate restores
-            // (`restore_generation.is_some()`) already have `cw-daemon` running
-            // inside the checkpoint and accept `SignedInlineBinding` over
-            // atomic `ResumeAndBind`.
-            inline_binding: spec
-                .restore_generation
-                .and_then(|_| effective_inline_binding.clone()),
+            // Forward `SignedInlineBinding` on non-confidential ColdBoot as well
+            // as `restore_generation` restores so the guest skips the outbound
+            // TLS `BindWorkspace` round trip. Confidential SEV-SNP VMs already
+            // returned via `launch_confidential` and are strictly excluded here.
+            inline_binding: select_cold_boot_inline_binding(
+                spec.confidential.is_some(),
+                effective_inline_binding.as_ref(),
+            ),
             workspace_block_device,
             nested_kvm: spec.nested_kvm,
             extra_volumes: spec
@@ -4643,7 +4658,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         let cold_boot_fallback = if spec.inline_binding.is_some() && !tokens_ack.inline_bound {
             Some(
                 capability_fallback
-                    .unwrap_or(crate::manager::InlineBindingFallbackReason::ColdBoot),
+                    .unwrap_or(crate::manager::InlineBindingFallbackReason::GuestAckFalse),
             )
         } else {
             None
@@ -6606,6 +6621,46 @@ mod tests {
             read_oci_mirror_addr(|key| both.get(key).map(|v| (*v).to_owned())).as_deref(),
             Some("10.45.0.50:5000")
         );
+    }
+
+    #[test]
+    fn cold_boot_enables_signed_inline_binding_and_excludes_confidential() {
+        let binding = codewire_vmm_guest_probe::hosted_control::SignedInlineBinding {
+            environment_id: "5f0c6a1e-0000-4000-8000-000000000011".to_owned(),
+            pod_uid: "5f0c6a1e-0000-4000-8000-000000000022".to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cwtok.payload.sig".to_owned(),
+            projection_selection_sha256: String::new(),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://codewire.example".to_owned(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: "a".repeat(64),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "b".repeat(128),
+        };
+
+        // Non-confidential ColdBoot forwards SignedInlineBinding so the guest
+        // skips the outbound TLS BindWorkspace round trip.
+        let selected = select_cold_boot_inline_binding(false, Some(&binding))
+            .expect("non-confidential cold boot must forward inline_binding");
+        assert_eq!(selected.environment_id, binding.environment_id);
+        assert_eq!(selected.pod_uid, binding.pod_uid);
+
+        // Confidential SEV-SNP ColdBoot strictly excludes SignedInlineBinding.
+        assert!(
+            select_cold_boot_inline_binding(true, Some(&binding)).is_none(),
+            "confidential SEV-SNP cold boot must never receive SignedInlineBinding"
+        );
+
+        // Absent effective inline binding stays None.
+        assert!(select_cold_boot_inline_binding(false, None).is_none());
     }
 }
 

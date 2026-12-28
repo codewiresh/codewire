@@ -77,6 +77,18 @@ pub(super) fn hosted_user_manager_expected() -> bool {
         .unwrap_or_else(hosted_systemd_active)
 }
 
+/// Whether hosted guest readiness (`daemon-started`) must block on
+/// `/run/user/<uid>/bus`. Pre-booted standbys and golden snapshot captures
+/// wait so the warm/captured state already has `user@<uid>.service` running;
+/// hosted ColdBoot reports ready as soon as `cw-daemon` writes its ready
+/// marker while `systemd` finishes bringing up the user manager in parallel.
+pub(super) const fn should_wait_for_user_manager_before_ready(
+    user_manager_expected: bool,
+    is_prebooted_standby: bool,
+) -> bool {
+    user_manager_expected && is_prebooted_standby
+}
+
 /// Whether `root` (the verified read-only OCI image lower root) carries
 /// `/sbin/init` and the `systemd` binary.
 fn has_systemd_binaries(root: &Path) -> bool {
@@ -295,10 +307,14 @@ pub(super) const CONTAINER_DAEMON_SCOPE_PATH: &str = "/sys/fs/cgroup/init.scope"
 pub(super) const CONTAINER_DAEMON_SCOPE_PROCS_PATH: &str = "/sys/fs/cgroup/init.scope/cgroup.procs";
 
 /// Systemd units masked in `/run/systemd/system` for `standard` and local VM
-/// workspaces: the guest's own `dockerd` runs outside the container, and
-/// `/etc/machine-id` is a read-only runtime bind mount so committing it is a
-/// no-op.
-const MASKED_RUNTIME_UNITS: [&str; 2] = ["docker.service", "systemd-machine-id-commit.service"];
+/// workspaces: guest-local `docker-init` owns `/var/run/docker.sock` with lazy
+/// socket activation outside the container, and `/etc/machine-id` is a
+/// read-only runtime bind mount so committing it is a no-op.
+const MASKED_RUNTIME_UNITS: [&str; 3] = [
+    "docker.service",
+    "docker.socket",
+    "systemd-machine-id-commit.service",
+];
 /// Systemd units shipped under `/etc/systemd/system` in the unified `workspace`
 /// image that must be masked there (since `/etc/systemd/system` outranks
 /// `/run/systemd/system`): guest init spawns the hosted daemon directly on
@@ -432,7 +448,7 @@ pub(super) fn serve_cgroup2_join(
                 );
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(1));
             }
             Err(error) => return Err(error).context("read cgroup2 join request"),
         }
@@ -464,7 +480,7 @@ fn wait_for_container_init_pid(
         {
             bail!("workspace container exited before reporting init PID");
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 

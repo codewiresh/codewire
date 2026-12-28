@@ -373,3 +373,52 @@ fn join_delegated_cgroup2_procs_writes_zero_to_init_scope_or_noops_when_absent()
     assert!(super::super::join_delegated_cgroup2_procs(dir.path()));
     assert_eq!(fs::read_to_string(&procs).unwrap(), "0\n");
 }
+
+#[test]
+fn hosted_cold_boot_decouples_ready_from_systemd_user_manager_while_standby_waits() {
+    // Hosted ColdBoot (`is_prebooted_standby == false`) reports ready as soon
+    // as cw-daemon is ready while systemd finishes bringing up user@<uid> in
+    // parallel.
+    assert!(!should_wait_for_user_manager_before_ready(true, false));
+    assert!(!should_wait_for_user_manager_before_ready(false, false));
+
+    // Pre-booted standbys and golden snapshot captures still wait for
+    // /run/user/<uid>/bus so the captured/warm image already has systemd's
+    // user manager up.
+    assert!(should_wait_for_user_manager_before_ready(true, true));
+    assert!(!should_wait_for_user_manager_before_ready(false, true));
+}
+
+#[test]
+fn parallel_readiness_preserves_docker_socket_activation_cgroup_v1_v2_and_dev_fuse() {
+    // Both docker.service and docker.socket are masked inside the container so
+    // systemd never races guest-local socket-activated `docker-init`.
+    assert!(MASKED_RUNTIME_UNITS.contains(&"docker.service"));
+    assert!(MASKED_RUNTIME_UNITS.contains(&"docker.socket"));
+
+    // Guest-local dockerd uses lazy socket activation (`--host=fd://`) and
+    // keeps its cgroup v1 parent for `docker run --cpus` / `pids`.
+    let dockerd_args = super::super::docker_daemon::dockerd_arguments();
+    assert!(dockerd_args.iter().any(|arg| arg == "--host=fd://"));
+    assert!(dockerd_args.iter().any(|arg| arg
+        == &format!(
+            "--cgroup-parent={}",
+            crate::workload_cgroup::DOCKER_CGROUP_PARENT
+        )));
+
+    // Workspace OCI config retains `/dev/fuse` (c 10:229, mode 0o666) alongside
+    // cgroup v1 (`cpu`, `pids`) and delegated cgroup v2.
+    let plan = super::super::tests::test_workspace_plan();
+    let config: serde_json::Value =
+        serde_json::from_slice(&super::super::oci_config::workspace_oci_config(&plan).unwrap())
+            .unwrap();
+    let devices = config["linux"]["devices"].as_array().unwrap();
+    let fuse = devices
+        .iter()
+        .find(|dev| dev["path"] == "/dev/fuse")
+        .expect("/dev/fuse device must remain in workspace OCI config");
+    assert_eq!(fuse["type"], "c");
+    assert_eq!(fuse["major"], 10);
+    assert_eq!(fuse["minor"], 229);
+    assert_eq!(fuse["fileMode"], 0o666);
+}
