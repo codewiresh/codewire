@@ -54,28 +54,45 @@ impl EgressServiceState {
 
     /// Authenticates `guest_token` and enforces per-VM start limiting keyed by
     /// the attested `pod_uid` / `claim_uid`, with separate per-peer limiting
-    /// for unauthenticated failures.
+    /// for unauthenticated failures. When `image_pull` is true, also accepts
+    /// a `cw-metal-worker` Pod's narrow `MetalWorkerImagePull` token in
+    /// `self.server_namespace` strictly for Phase-1 base-image pre-seeding.
     pub(super) async fn review_and_rate_limit_guest(
         &self,
         node: &str,
         peer: IpAddr,
         guest_token: &str,
-    ) -> Result<GuestPod, ConnectError> {
+        image_pull: bool,
+    ) -> Result<(GuestPod, bool), ConnectError> {
         if !self.pre_admit_allow(node, peer, guest_token) {
             tracing::info!(%peer, %node, "egress stream starts limited");
             return Err(ConnectError::resource_exhausted(
                 "egress stream starts are limited; retry shortly",
             ));
         }
-        let identity = match self
+        let (identity, is_metal_worker_preseed) = match self
             .attestation
             .review_egress_guest(guest_token, &self.sandbox_namespace)
             .await
         {
-            Ok(identity) => identity,
+            Ok(identity) => (identity, false),
             Err(PodIdentityError::Unavailable) => {
                 return Err(unavailable("review the guest", "TokenReview"));
             }
+            Err(_) if image_pull => match self
+                .attestation
+                .review_metal_worker_image_pull(guest_token, &self.server_namespace)
+                .await
+            {
+                Ok(identity) => (identity, true),
+                Err(PodIdentityError::Unavailable) => {
+                    return Err(unavailable("review the metal-worker guest", "TokenReview"));
+                }
+                Err(_) => {
+                    self.record_unauthenticated_start_failure(node, peer, guest_token);
+                    return Err(denied());
+                }
+            },
             Err(_) => {
                 self.record_unauthenticated_start_failure(node, peer, guest_token);
                 return Err(denied());
@@ -93,6 +110,6 @@ impl EgressServiceState {
                 "egress stream starts are limited; retry shortly",
             ));
         }
-        Ok(guest)
+        Ok((guest, is_metal_worker_preseed))
     }
 }

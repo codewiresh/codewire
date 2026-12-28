@@ -77,6 +77,9 @@ pub struct KubernetesDriver {
     egress_node_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of a guest's forwarded egress token (#4000).
     egress_guest_reviewer: KubernetesPodIdentityVerifier,
+    /// TokenReview of `cw-metal-worker` opening Phase-1 `ImagePull` egress
+    /// streams to pre-seed public/Zot base OCI images (#8109).
+    metal_worker_image_pull_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of the credential service reporting credential uses
     /// (#6189).
     credential_service_reviewer: KubernetesPodIdentityVerifier,
@@ -100,6 +103,7 @@ impl KubernetesDriver {
             sandbox_api_proxy_reviewer: reviewer(PodIdentityPurpose::SandboxApiProxy),
             egress_node_reviewer: reviewer(PodIdentityPurpose::EgressNode),
             egress_guest_reviewer: reviewer(PodIdentityPurpose::Egress),
+            metal_worker_image_pull_reviewer: reviewer(PodIdentityPurpose::MetalWorkerImagePull),
             credential_service_reviewer: reviewer(PodIdentityPurpose::CredentialService),
             coordinator_reviewer: reviewer(PodIdentityPurpose::Coordinator),
             client,
@@ -350,6 +354,21 @@ impl RuntimeAttestation for KubernetesDriver {
             .coalesce_token_review(purpose, digest, Some(namespace), || {
                 self.egress_guest_reviewer
                     .authenticate_token_in(token, namespace)
+            })
+            .await
+    }
+
+    async fn review_metal_worker_image_pull(
+        &self,
+        token: &str,
+        server_namespace: &str,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError> {
+        let purpose = PodIdentityPurpose::MetalWorkerImagePull;
+        let digest = exact_token_digest(token, purpose).ok();
+        self.attestation_cache
+            .coalesce_token_review(purpose, digest, Some(server_namespace), || {
+                self.metal_worker_image_pull_reviewer
+                    .authenticate_token_in(token, server_namespace)
             })
             .await
     }

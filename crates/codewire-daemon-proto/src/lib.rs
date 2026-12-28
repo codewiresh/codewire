@@ -67,6 +67,15 @@ pub const EGRESS_TOKEN_AUDIENCE: &str = "codewire.internal.egress.v1";
 pub const EGRESS_TOKEN_MOUNT_PATH: &str = "/var/run/secrets/codewire/egress";
 pub const EGRESS_TOKEN_PATH: &str = "/var/run/secrets/codewire/egress/token";
 pub const EGRESS_TOKEN_EXPIRATION_SECONDS: i64 = 600;
+/// Exact projected-token purpose for `cw-metal-worker` opening Phase-1
+/// `ImagePull` egress streams to pre-seed public/Zot base OCI images (#8109).
+/// Orchestration accepts it strictly for [`METAL_WORKER_SERVICE_ACCOUNT`] in
+/// its own (server) namespace and strictly on `image_pull=true` streams; it
+/// never authorizes workload, bound, interception, or front-door streams.
+pub const METAL_WORKER_IMAGE_PULL_TOKEN_AUDIENCE: &str =
+    "codewire.internal.metal-worker-image-pull.v1";
+/// The only service account that may present a metal-worker image-pull token.
+pub const METAL_WORKER_SERVICE_ACCOUNT: &str = "cw-metal-worker";
 /// cw-egress's stream address on the Pod's node, as `address:port`. A Pod
 /// without it has no hosted egress, and its daemon opens no stream.
 pub const EGRESS_STREAM_ADDR_ENV: &str = "CODEWIRE_EGRESS_STREAM_ADDR";

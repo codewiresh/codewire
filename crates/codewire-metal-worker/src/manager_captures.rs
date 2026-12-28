@@ -216,8 +216,30 @@ fn remove_capture_dir_if_exists(dir: &Path) -> Result<(), WorkerError> {
     if !dir.exists() {
         return Ok(());
     }
-    make_tree_writable(dir);
-    fs::remove_dir_all(dir).map_err(WorkerError::Io)?;
+    // Atomically detach the capture directory from its live path before
+    // recursive removal so background post-seal tasks (`spawn_index_capture_memory`)
+    // targeting `dir` cannot race `fs::remove_dir_all` with `ENOTEMPTY`.
+    let target = if let Some(parent) = dir.parent() {
+        let detached = parent.join(format!(".deleting-{}", Uuid::new_v4()));
+        match fs::rename(dir, &detached) {
+            Ok(()) => detached,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => dir.to_path_buf(),
+        }
+    } else {
+        dir.to_path_buf()
+    };
+    for attempt in 0..5 {
+        make_tree_writable(&target);
+        match fs::remove_dir_all(&target) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(WorkerError::Io(err)),
+        }
+    }
     Ok(())
 }
 

@@ -867,3 +867,68 @@ fn pending_metal_v2_precommitted_inline_binding_admits_only_matching_live_worksp
         Err(GuestRefusal::NotARunningWorkspace)
     );
 }
+
+#[test]
+fn metal_worker_image_pull_admission_accepts_only_running_metal_worker_on_caller_node() {
+    let identity = Reviewed {
+        namespace: SERVER,
+        pod_name: "cw-metal-worker-abc",
+        pod_uid: "11111111-2222-3333-4444-555555555555",
+    };
+    let pod = facts(
+        identity,
+        codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        &[(
+            "app.kubernetes.io/name",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        )],
+    );
+
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &pod, NODE, peer(), SERVER),
+        Ok(())
+    );
+
+    // Wrong namespace is refused.
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &pod, NODE, peer(), "prod"),
+        Err(GuestRefusal::WrongNamespace)
+    );
+
+    // Wrong peer IP is refused.
+    let other_peer: IpAddr = "10.0.0.99".parse().unwrap();
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &pod, NODE, other_peer, SERVER),
+        Err(GuestRefusal::PeerIsNotThePod)
+    );
+
+    // Wrong node is refused.
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &pod, "other-node", peer(), SERVER),
+        Err(GuestRefusal::PodOnAnotherNode)
+    );
+
+    // Wrong service account is refused.
+    let mut wrong_sa = pod.clone();
+    wrong_sa.service_account = Some(SANDBOX_SERVICE_ACCOUNT.to_owned());
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &wrong_sa, NODE, peer(), SERVER),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    // Terminating pod is refused.
+    let mut term = pod.clone();
+    term.terminating = true;
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &term, NODE, peer(), SERVER),
+        Err(GuestRefusal::PodTerminating)
+    );
+
+    // Non-running pod is refused.
+    let mut pending = pod.clone();
+    pending.phase = Some("Pending".to_owned());
+    assert_eq!(
+        admit_metal_worker_image_pull_guest(identity, &pending, NODE, peer(), SERVER),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+}

@@ -22,6 +22,7 @@ use reqwest::header::ACCEPT;
 use uuid::Uuid;
 
 use crate::error::WorkerError;
+use crate::hosted_guest::{WarmPoolShape, WarmPoolTarget};
 
 /// Top 5 base images pre-seeded asynchronously on `cw-metal-worker` boot
 /// unless overridden or disabled via [`CW_METAL_OCI_PRESEED_IMAGES_ENV`].
@@ -33,10 +34,49 @@ pub const DEFAULT_OCI_PRESEED_IMAGES: [&str; 5] = [
     "node:22-slim",
 ];
 
+/// Base images that automatically enqueue a post-boot golden snapshot (0 idle
+/// RAM) and register a warm-pool standby target (when admission guardrails
+/// allow) once pre-seeded on node boot.
+pub const DEFAULT_OCI_PRESEED_GOLDEN_IMAGES: [&str; 1] = ["ubuntu:24.04"];
+
+/// Default shapes considered for automatic golden snapshot + warm-pool target
+/// registration on pre-seeded OCI images when
+/// [`CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV`] is unset. When a warm pool is
+/// configured, this list is intersected with the node's configured warm-pool
+/// shapes (falling back to the first warm-pool shape if none intersect).
+pub const DEFAULT_OCI_PRESEED_GOLDEN_SHAPES: [WarmPoolShape; 2] = [
+    WarmPoolShape {
+        vcpus: 1,
+        memory_mib: 1024,
+        disk_gib: 120,
+    },
+    WarmPoolShape {
+        vcpus: 2,
+        memory_mib: 8192,
+        disk_gib: 120,
+    },
+];
+
 /// Comma-separated OCI image references to pre-seed asynchronously on node
 /// boot. Defaults to [`DEFAULT_OCI_PRESEED_IMAGES`]; set to `none`, `off`,
 /// `0`, or `false` to disable.
 pub const CW_METAL_OCI_PRESEED_IMAGES_ENV: &str = "CW_METAL_OCI_PRESEED_IMAGES";
+
+/// Comma-separated OCI image references (or `all` / `none`) that automatically
+/// enqueue a golden snapshot and register a warm-pool target after pre-seeding.
+/// Defaults to [`DEFAULT_OCI_PRESEED_GOLDEN_IMAGES`].
+pub const CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV: &str = "CW_METAL_OCI_PRESEED_GOLDEN_IMAGES";
+
+/// Optional comma-separated `vcpus:memory_mib:disk_gib` shapes for automatic
+/// pre-seed golden snapshot capture and warm-pool target registration.
+pub const CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV: &str = "CW_METAL_OCI_PRESEED_GOLDEN_SHAPES";
+
+/// When set to `true`/`1`/`on`/`both`, pre-seed golden snapshot capture (and
+/// admission-gated warm target registration) also warms the disjoint
+/// `nested_kvm = true` key alongside `nested_kvm = false`. Defaults to `false`
+/// so nodes without nested-KVM orgs waste zero RAM on nested-KVM standbys.
+pub const CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV: &str =
+    "CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM";
 
 /// Periodic tag->digest refresh interval in seconds against the Zot mirror
 /// (default `1800` = 30 min; `0`/`off`/`false`/`none` disables periodic
@@ -65,6 +105,9 @@ const MIRRORED_PUBLIC_REGISTRIES: [&str; 4] = ["docker.io", "ghcr.io", "quay.io"
 #[derive(Debug, Clone)]
 pub(crate) struct OciPreseedConfig {
     pub(crate) images: Vec<String>,
+    pub(crate) golden_images: HashSet<String>,
+    pub(crate) golden_shapes_override: Option<Vec<WarmPoolShape>>,
+    pub(crate) golden_nested_kvm: bool,
     pub(crate) refresh_interval: Option<Duration>,
     pub(crate) egress_token_path: PathBuf,
     pub(crate) egress_token_override: Option<String>,
@@ -74,6 +117,15 @@ pub(crate) struct OciPreseedConfig {
 impl OciPreseedConfig {
     pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         let images = parse_preseed_images(get(CW_METAL_OCI_PRESEED_IMAGES_ENV).as_deref());
+        let golden_images = parse_preseed_golden_images(
+            get(CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV).as_deref(),
+            &images,
+        );
+        let golden_shapes_override =
+            parse_preseed_golden_shapes(get(CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV).as_deref());
+        let golden_nested_kvm = parse_preseed_golden_nested_kvm(
+            get(CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV).as_deref(),
+        );
         let refresh_interval =
             parse_preseed_refresh_interval(get(CW_METAL_OCI_PRESEED_REFRESH_SECS_ENV).as_deref());
         let egress_token_path = get(CW_METAL_OCI_PRESEED_EGRESS_TOKEN_PATH_ENV)
@@ -97,10 +149,48 @@ impl OciPreseedConfig {
         });
         Self {
             images,
+            golden_images,
+            golden_shapes_override,
+            golden_nested_kvm,
             refresh_interval,
             egress_token_path,
             egress_token_override,
             pod_uid,
+        }
+    }
+
+    pub(crate) fn should_golden_preseed(&self, normalized_ref: &str) -> bool {
+        self.golden_images.contains(normalized_ref)
+    }
+
+    pub(crate) fn nested_kvm_variants(&self) -> &'static [bool] {
+        if self.golden_nested_kvm {
+            &[false, true]
+        } else {
+            &[false]
+        }
+    }
+
+    pub(crate) fn resolve_golden_shapes(
+        &self,
+        warm_pool_targets: &[WarmPoolTarget],
+    ) -> Vec<WarmPoolShape> {
+        if let Some(override_shapes) = &self.golden_shapes_override {
+            return override_shapes.clone();
+        }
+        if warm_pool_targets.is_empty() {
+            return vec![DEFAULT_OCI_PRESEED_GOLDEN_SHAPES[1]];
+        }
+        let configured: HashSet<WarmPoolShape> =
+            warm_pool_targets.iter().map(|t| t.shape).collect();
+        let matched: Vec<WarmPoolShape> = DEFAULT_OCI_PRESEED_GOLDEN_SHAPES
+            .into_iter()
+            .filter(|shape| configured.contains(shape))
+            .collect();
+        if !matched.is_empty() {
+            matched
+        } else {
+            vec![warm_pool_targets[0].shape]
         }
     }
 
@@ -212,6 +302,96 @@ pub(crate) fn parse_preseed_images(raw: Option<&str>) -> Vec<String> {
         }
     }
     normalized
+}
+
+pub(crate) fn parse_preseed_golden_images(
+    raw: Option<&str>,
+    preseed_images: &[String],
+) -> HashSet<String> {
+    let raw_entries: Vec<&str> = match raw.map(str::trim) {
+        None | Some("") => DEFAULT_OCI_PRESEED_GOLDEN_IMAGES.to_vec(),
+        Some(v)
+            if matches!(
+                v.to_ascii_lowercase().as_str(),
+                "none" | "off" | "0" | "false"
+            ) =>
+        {
+            return HashSet::new();
+        }
+        Some(v) if v.eq_ignore_ascii_case("all") => {
+            return preseed_images.iter().cloned().collect();
+        }
+        Some(v) => v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
+    let mut out = HashSet::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        match normalize_oci_reference(entry) {
+            Some(canon) => {
+                out.insert(canon);
+            }
+            None => {
+                tracing::warn!(
+                    image = entry,
+                    "ignoring invalid OCI image reference in {CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV}"
+                );
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_preseed_golden_shapes(raw: Option<&str>) -> Option<Vec<WarmPoolShape>> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut shapes = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() != 3 {
+            tracing::warn!(
+                entry,
+                "ignoring invalid shape in {CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV} (expected vcpus:memory_mib:disk_gib)"
+            );
+            continue;
+        }
+        let (Ok(vcpus), Ok(memory_mib), Ok(disk_gib)) = (
+            parts[0].parse::<u32>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        ) else {
+            tracing::warn!(
+                entry,
+                "ignoring non-numeric shape in {CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV}"
+            );
+            continue;
+        };
+        if !(1..=64).contains(&vcpus) || memory_mib < 512 || disk_gib < 2 {
+            tracing::warn!(
+                entry,
+                "ignoring out-of-range shape in {CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV}"
+            );
+            continue;
+        }
+        let shape = WarmPoolShape {
+            vcpus,
+            memory_mib,
+            disk_gib,
+        };
+        if seen.insert(shape) {
+            shapes.push(shape);
+        }
+    }
+    (!shapes.is_empty()).then_some(shapes)
+}
+
+pub(crate) fn parse_preseed_golden_nested_kvm(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes" | "both")
+    )
 }
 
 pub(crate) fn parse_preseed_refresh_interval(raw: Option<&str>) -> Option<Duration> {
@@ -472,5 +652,48 @@ mod tests {
         swap_oci_cache_dir(&staging, &target_v2, &final_dir, "deadbeef0123", 2).unwrap();
         assert_eq!(fs::read(final_dir.join("record.json")).unwrap(), b"v2");
         assert!(!target_v2.exists());
+    }
+
+    #[test]
+    fn golden_preseed_config_parses_images_shapes_and_nested_kvm_variants() {
+        let default_cfg = OciPreseedConfig::from_lookup(|_| None);
+        assert!(default_cfg.should_golden_preseed("docker.io/library/ubuntu:24.04"));
+        assert!(!default_cfg.should_golden_preseed("docker.io/library/alpine:latest"));
+        assert_eq!(default_cfg.nested_kvm_variants(), &[false]);
+        assert_eq!(
+            default_cfg.resolve_golden_shapes(&[]),
+            vec![DEFAULT_OCI_PRESEED_GOLDEN_SHAPES[1]]
+        );
+
+        let all_cfg = OciPreseedConfig::from_lookup(|k| match k {
+            CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV => Some("all".to_owned()),
+            CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV => Some("2:8192:120, 4:4096:120".to_owned()),
+            CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV => Some("both".to_owned()),
+            _ => None,
+        });
+        assert!(all_cfg.should_golden_preseed("docker.io/library/ubuntu:24.04"));
+        assert!(all_cfg.should_golden_preseed("docker.io/library/alpine:latest"));
+        assert_eq!(all_cfg.nested_kvm_variants(), &[false, true]);
+        assert_eq!(
+            all_cfg.resolve_golden_shapes(&[]),
+            vec![
+                WarmPoolShape {
+                    vcpus: 2,
+                    memory_mib: 8192,
+                    disk_gib: 120,
+                },
+                WarmPoolShape {
+                    vcpus: 4,
+                    memory_mib: 4096,
+                    disk_gib: 120,
+                },
+            ]
+        );
+
+        let disabled_cfg = OciPreseedConfig::from_lookup(|k| match k {
+            CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV => Some("off".to_owned()),
+            _ => None,
+        });
+        assert!(!disabled_cfg.should_golden_preseed("docker.io/library/ubuntu:24.04"));
     }
 }

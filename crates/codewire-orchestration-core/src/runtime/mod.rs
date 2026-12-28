@@ -1140,6 +1140,21 @@ pub trait RuntimeAttestation: Send + Sync {
         codewire_server_core::pod_identity::PodIdentityError,
     >;
 
+    /// Authenticate a `cw-metal-worker` Pod's projected image-pull token
+    /// forwarded by `cw-egress` strictly for Phase-1 `ImagePull` pre-seeding
+    /// (#8109): the `MetalWorkerImagePull` audience and `cw-metal-worker`
+    /// service account in `server_namespace`.
+    async fn review_metal_worker_image_pull(
+        &self,
+        _token: &str,
+        _server_namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        Err(codewire_server_core::pod_identity::PodIdentityError::Unauthenticated)
+    }
+
     /// The Pod of this name in `namespace`, any role; `None` when there is
     /// none. The caller compares its UID. May be served from a short-TTL
     /// positive cache for settled Pods; use [`Self::attested_pod_live`] for

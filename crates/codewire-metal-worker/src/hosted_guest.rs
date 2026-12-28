@@ -1152,6 +1152,29 @@ fn stage_cached_oci_image_into_engine_root(
     Ok(custom_dir)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreseedWarmupOutcome {
+    pub(crate) golden_enqueued: usize,
+    pub(crate) warm_targets_registered: usize,
+    pub(crate) warm_targets_deferred_admission: usize,
+    pub(crate) warm_targets_skipped_lru_full: usize,
+}
+
+impl PreseedWarmupOutcome {
+    pub(crate) fn any_activity(self) -> bool {
+        self.golden_enqueued > 0
+            || self.warm_targets_registered > 0
+            || self.warm_targets_deferred_admission > 0
+            || self.warm_targets_skipped_lru_full > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreseedWarmSkip {
+    LruFull,
+    AdmissionBackoff,
+}
+
 type GoldenCaptureJob = (WarmPoolShape, String, Option<CachedOciImage>, bool);
 
 struct GoldenSnapshotState {
@@ -2547,6 +2570,22 @@ impl HostedGuestVmmBackend {
             };
 
             if is_cached && !needs_refresh {
+                if !check_digest_refresh
+                    && let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref)
+                {
+                    let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
+                    if warmup.any_activity() {
+                        tracing::info!(
+                            image = %cached.image_ref,
+                            build_id = %cached.build_id,
+                            golden_enqueued = warmup.golden_enqueued,
+                            warm_targets_registered = warmup.warm_targets_registered,
+                            warm_targets_deferred_admission = warmup.warm_targets_deferred_admission,
+                            warm_targets_skipped_lru_full = warmup.warm_targets_skipped_lru_full,
+                            "warmed pre-existing cached OCI base image on boot"
+                        );
+                    }
+                }
                 continue;
             }
 
@@ -2559,11 +2598,16 @@ impl HostedGuestVmmBackend {
                     if let Some(latest) = latest_digest {
                         self.oci_preseed.record_digest(normalized_ref, latest);
                     }
+                    let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
                     tracing::info!(
                         image = %cached.image_ref,
                         build_id = %cached.build_id,
                         refreshed = needs_refresh,
                         elapsed_ms = started.elapsed().as_millis() as u64,
+                        golden_enqueued = warmup.golden_enqueued,
+                        warm_targets_registered = warmup.warm_targets_registered,
+                        warm_targets_deferred_admission = warmup.warm_targets_deferred_admission,
+                        warm_targets_skipped_lru_full = warmup.warm_targets_skipped_lru_full,
                         "pre-seeded OCI base image via disposable Phase-1 KVM VM"
                     );
                 }
@@ -2577,6 +2621,136 @@ impl HostedGuestVmmBackend {
                 }
             }
         }
+    }
+
+    /// Enqueue automatic golden snapshot capture (0 idle RAM once captured) and
+    /// register admission-gated warm-pool standby targets for a pre-seeded OCI
+    /// base image (#8109). Respects `oci_lru_max` (never evicting active user
+    /// OCI targets) and `WorkerMemoryBudget::can_admit_warm_standby` (graceful
+    /// admission backoff under host memory pressure/cap).
+    fn enqueue_preseeded_golden_and_warm_target(
+        &self,
+        cached: &CachedOciImage,
+    ) -> PreseedWarmupOutcome {
+        let mut outcome = PreseedWarmupOutcome::default();
+        if !self
+            .oci_preseed
+            .config
+            .should_golden_preseed(&cached.image_ref)
+        {
+            return outcome;
+        }
+        let warm_targets = self
+            .warm_pool
+            .as_ref()
+            .map(|pool| pool.targets.as_slice())
+            .unwrap_or(&[]);
+        let shapes = self.oci_preseed.config.resolve_golden_shapes(warm_targets);
+        let nested_variants = self.oci_preseed.config.nested_kvm_variants();
+        let mut projected_extra_warm_mib = 0_u32;
+
+        for &nested_kvm in nested_variants {
+            for &shape in &shapes {
+                if let Some(golden) = &self.golden_snapshots
+                    && let Ok(key) = compute_golden_snapshot_key_for_image_with_nested_kvm(
+                        &self.config,
+                        shape.vcpus,
+                        shape.memory_mib,
+                        shape.disk_gib,
+                        Some((cached.image_ref.as_str(), cached.build_id.as_str())),
+                        nested_kvm,
+                    )
+                    && golden.enqueue_capture(shape, key, Some(cached.clone()), nested_kvm)
+                {
+                    outcome.golden_enqueued += 1;
+                }
+
+                let Some(pool) = &self.warm_pool else {
+                    continue;
+                };
+                if pool.oci_lru_max == 0 {
+                    continue;
+                }
+                let admission = {
+                    // Lock ordering invariant: `oci_targets` before `ready` before `memory_budget`.
+                    let oci_targets = pool
+                        .oci_targets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let already_present = oci_targets
+                        .iter()
+                        .any(|t| t.matches(shape, Some(cached.build_id.as_str()), nested_kvm));
+                    if !already_present && oci_targets.len() >= pool.oci_lru_max {
+                        Err(PreseedWarmSkip::LruFull)
+                    } else {
+                        let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                        let budget = self
+                            .memory_budget
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        match budget {
+                            Some(b) => {
+                                let ready_mib = ready.iter().fold(0_u32, |acc, (key, queue)| {
+                                    let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+                                    let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
+                                        key.shape.memory_mib,
+                                        b.per_vm_overhead_mib(),
+                                        pool.cow_working_set_mib,
+                                    );
+                                    acc.saturating_add(count.saturating_mul(per_vm))
+                                });
+                                let warm_mib = ready_mib
+                                    .saturating_add(
+                                        pool.in_flight_memory_mib.load(Ordering::Acquire),
+                                    )
+                                    .saturating_add(projected_extra_warm_mib);
+                                if b.can_admit_warm_standby(
+                                    shape.memory_mib,
+                                    warm_mib,
+                                    pool.memory_cap,
+                                ) {
+                                    let slot_mib = if already_present {
+                                        0
+                                    } else {
+                                        crate::memory_budget::idle_warm_slot_footprint_mib(
+                                            shape.memory_mib,
+                                            b.per_vm_overhead_mib(),
+                                            pool.cow_working_set_mib,
+                                        )
+                                    };
+                                    Ok(slot_mib)
+                                } else {
+                                    Err(PreseedWarmSkip::AdmissionBackoff)
+                                }
+                            }
+                            None => Ok(0),
+                        }
+                    }
+                };
+                match admission {
+                    Ok(slot_mib) => {
+                        self.record_dynamic_warm_target(shape, Some(cached), nested_kvm);
+                        projected_extra_warm_mib =
+                            projected_extra_warm_mib.saturating_add(slot_mib);
+                        outcome.warm_targets_registered += 1;
+                    }
+                    Err(PreseedWarmSkip::LruFull) => {
+                        outcome.warm_targets_skipped_lru_full += 1;
+                    }
+                    Err(PreseedWarmSkip::AdmissionBackoff) => {
+                        tracing::debug!(
+                            image = %cached.image_ref,
+                            ?shape,
+                            nested_kvm,
+                            "deferring pre-seed OCI warm-pool target registration under memory admission guardrail"
+                        );
+                        outcome.warm_targets_deferred_admission += 1;
+                    }
+                }
+            }
+        }
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6750,6 +6924,319 @@ mod tests {
 
         // Absent effective inline binding stays None.
         assert!(select_cold_boot_inline_binding(false, None).is_none());
+    }
+
+    fn make_preseed_test_backend(
+        dir: &Path,
+        preseed_config: crate::hosted_guest_oci_preseed::OciPreseedConfig,
+        warm_pool: Option<WarmPoolState>,
+        budget: Option<crate::memory_budget::WorkerMemoryBudget>,
+    ) -> HostedGuestVmmBackend {
+        let runtime_root = dir.join("runtime");
+        let artifacts_dir = runtime_root.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        fs::write(runtime_root.join("artifacts.lock"), b"test-artifacts-lock").unwrap();
+        fs::write(
+            runtime_root.join("cw-runtime.lock.json"),
+            b"{\"generation\":\"test\"}",
+        )
+        .unwrap();
+        fs::write(artifacts_dir.join("kernel"), b"test-kernel").unwrap();
+        fs::write(artifacts_dir.join("initramfs.cpio.gz"), b"test-initramfs").unwrap();
+        fs::write(artifacts_dir.join("cloud-hypervisor"), b"test-ch").unwrap();
+        let cw_binary = dir.join("cw");
+        fs::write(&cw_binary, b"test-cw").unwrap();
+        let image_dir = dir.join("image");
+        fs::create_dir_all(&image_dir).unwrap();
+        let config = MetalHostedGuestConfig {
+            runtime_root,
+            cw_binary,
+            image_disk_dir: image_dir,
+            workspace_image: "registry.example.invalid/codewire/workspace@sha256:0000".to_owned(),
+            image_disk_id: "disk-test-id".to_owned(),
+            image_disk_build_id: "build-test-id".to_owned(),
+            platform_peers: Vec::new(),
+            binding_tls_roots_dir: dir.join("binding-roots"),
+            hosted_env: std::collections::BTreeMap::new(),
+            oci_mirror_addr: None,
+            pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
+            disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
+        };
+        let state_root = dir.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        let golden = GoldenSnapshotState::new(
+            state_root.join("golden"),
+            state_root.join("golden-staging"),
+            220_000,
+            16,
+        );
+        let oci_image_cache = OciImageCacheState::new(
+            state_root.join("oci-images"),
+            state_root.join("oci-staging"),
+            230_000,
+            16,
+        );
+        HostedGuestVmmBackend {
+            state_root,
+            config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            vms: Mutex::new(HashMap::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::default(),
+            engine_roots: Mutex::new(HashMap::new()),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
+            warm_pool,
+            warm_pool_metrics: Mutex::new(None),
+            memory_budget: Mutex::new(budget),
+            golden_snapshots: Some(golden),
+            dm_thin: None,
+            oci_image_cache,
+            warm_pull_vm: WarmPullVmState::new(false),
+            oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(preseed_config),
+        }
+    }
+
+    fn make_cached_oci_image(dir: &Path, image_ref: &str, build_id: &str) -> CachedOciImage {
+        let img_dir = dir.join("oci-images").join(build_id);
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(img_dir.join("image.raw"), b"raw-oci").unwrap();
+        CachedOciImage {
+            cache_dir: img_dir,
+            image_ref: image_ref.to_owned(),
+            build_id: build_id.to_owned(),
+            erofs_layer_disks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preseed_enqueues_golden_and_registers_warm_target_with_nested_kvm_keying() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape_1c = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+        };
+        let shape_2c = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let pool = WarmPoolState {
+            targets: vec![
+                WarmPoolTarget {
+                    count: 2,
+                    shape: shape_1c,
+                },
+                WarmPoolTarget {
+                    count: 2,
+                    shape: shape_2c,
+                },
+            ],
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: Some(16_384),
+                max_memory_percent: Some(75),
+            },
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 4,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        };
+        let budget = crate::memory_budget::WorkerMemoryBudget::new(
+            32_768,
+            1024,
+            128,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .with_cow_working_set_mib(crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB);
+        let preseed_cfg =
+            crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|k| match k {
+                crate::hosted_guest_oci_preseed::CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV => {
+                    Some("true".to_owned())
+                }
+                _ => None,
+            });
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, Some(pool), Some(budget));
+
+        let ubuntu = make_cached_oci_image(
+            dir.path(),
+            "docker.io/library/ubuntu:24.04",
+            "ubuntu-build-2404",
+        );
+        let outcome = backend.enqueue_preseeded_golden_and_warm_target(&ubuntu);
+        // 2 shapes (1c/1G, 2c/8G) x 2 nested_kvm variants (false, true) = 4 golden + 4 warm targets.
+        assert_eq!(outcome.golden_enqueued, 4);
+        assert_eq!(outcome.warm_targets_registered, 4);
+        assert_eq!(outcome.warm_targets_deferred_admission, 0);
+        assert_eq!(outcome.warm_targets_skipped_lru_full, 0);
+
+        // Verify golden queue carries disjoint keys for nested_kvm=false and nested_kvm=true.
+        let golden = backend.golden_snapshots.as_ref().unwrap();
+        let queued_keys: Vec<(WarmPoolShape, String, bool)> = golden
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, k, _, n)| (*s, k.clone(), *n))
+            .collect();
+        assert_eq!(queued_keys.len(), 4);
+        let unique_keys: HashSet<&str> = queued_keys.iter().map(|(_, k, _)| k.as_str()).collect();
+        assert_eq!(unique_keys.len(), 4);
+
+        // Non-selected pre-seeded image (alpine) is ignored by default golden list.
+        let alpine = make_cached_oci_image(
+            dir.path(),
+            "docker.io/library/alpine:latest",
+            "alpine-build-latest",
+        );
+        let alpine_outcome = backend.enqueue_preseeded_golden_and_warm_target(&alpine);
+        assert_eq!(alpine_outcome, PreseedWarmupOutcome::default());
+    }
+
+    #[test]
+    fn preseed_respects_oci_lru_max_and_graceful_admission_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape_2c = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let existing_user_oci =
+            make_cached_oci_image(dir.path(), "ghcr.io/team/custom:v1", "custom-user-build");
+
+        // Case 1: oci_lru_max == 1 already occupied by an active user OCI target ->
+        // golden snapshot is STILL enqueued (0 idle RAM), but preseed does NOT evict
+        // the user's warm target.
+        let mut initial_targets = VecDeque::new();
+        upsert_oci_warm_target(
+            &mut initial_targets,
+            shape_2c,
+            Some(existing_user_oci.clone()),
+            false,
+            Instant::now(),
+            1,
+        );
+        let pool_full = WarmPoolState {
+            targets: vec![WarmPoolTarget {
+                count: 1,
+                shape: shape_2c,
+            }],
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: Some(16_384),
+                max_memory_percent: Some(75),
+            },
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 1,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(initial_targets),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        };
+        let budget_ok = crate::memory_budget::WorkerMemoryBudget::new(
+            32_768,
+            1024,
+            128,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        );
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend_full = make_preseed_test_backend(
+            dir.path(),
+            preseed_cfg.clone(),
+            Some(pool_full),
+            Some(budget_ok),
+        );
+
+        let ubuntu = make_cached_oci_image(
+            dir.path(),
+            "docker.io/library/ubuntu:24.04",
+            "ubuntu-build-2404",
+        );
+        let outcome_full = backend_full.enqueue_preseeded_golden_and_warm_target(&ubuntu);
+        assert_eq!(outcome_full.golden_enqueued, 1);
+        assert_eq!(outcome_full.warm_targets_registered, 0);
+        assert_eq!(outcome_full.warm_targets_skipped_lru_full, 1);
+        assert_eq!(outcome_full.warm_targets_deferred_admission, 0);
+        let targets = backend_full
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .oci_targets
+            .lock()
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].image.as_ref().map(|i| i.build_id.as_str()),
+            Some("custom-user-build")
+        );
+
+        // Case 2: Tight memory cap where can_admit_warm_standby returns false ->
+        // golden snapshot is STILL enqueued (0 idle RAM), while warm target
+        // registration backs off gracefully.
+        let pool_tight = WarmPoolState {
+            targets: vec![WarmPoolTarget {
+                count: 1,
+                shape: shape_2c,
+            }],
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: Some(64),
+                max_memory_percent: Some(5),
+            },
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 2,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        };
+        let budget_tight = crate::memory_budget::WorkerMemoryBudget::new(
+            1024,
+            128,
+            128,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .with_cow_working_set_mib(crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB);
+        let dir2 = tempfile::tempdir().unwrap();
+        let backend_tight = make_preseed_test_backend(
+            dir2.path(),
+            preseed_cfg,
+            Some(pool_tight),
+            Some(budget_tight),
+        );
+        let outcome_tight = backend_tight.enqueue_preseeded_golden_and_warm_target(&ubuntu);
+        assert_eq!(outcome_tight.golden_enqueued, 1);
+        assert_eq!(outcome_tight.warm_targets_registered, 0);
+        assert_eq!(outcome_tight.warm_targets_deferred_admission, 1);
+        assert!(
+            backend_tight
+                .warm_pool
+                .as_ref()
+                .unwrap()
+                .oci_targets
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

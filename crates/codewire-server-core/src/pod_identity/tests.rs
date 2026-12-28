@@ -9,12 +9,13 @@ use tokio::sync::Notify;
 
 use super::*;
 
-const PURPOSES: [PodIdentityPurpose; 8] = [
+const PURPOSES: [PodIdentityPurpose; 9] = [
     PodIdentityPurpose::CredentialRelay,
     PodIdentityPurpose::CredentialWorkspace,
     PodIdentityPurpose::WorkspaceBinding,
     PodIdentityPurpose::SandboxApiProxy,
     PodIdentityPurpose::Egress,
+    PodIdentityPurpose::MetalWorkerImagePull,
     PodIdentityPurpose::EgressNode,
     PodIdentityPurpose::CredentialService,
     PodIdentityPurpose::Coordinator,
@@ -280,6 +281,46 @@ async fn the_egress_node_is_only_cw_egress_service_account_and_a_sandbox_cannot_
             PodIdentityPurpose::Egress
         )
         .authenticate(&headers(&future_token()))
+        .await,
+        Err(PodIdentityError::PermissionDenied)
+    );
+}
+
+#[tokio::test]
+async fn metal_worker_image_pull_purpose_is_strictly_scoped_to_cw_metal_worker() {
+    let purpose = PodIdentityPurpose::MetalWorkerImagePull;
+    assert_eq!(purpose.service_account(), METAL_WORKER_SERVICE_ACCOUNT);
+    assert_eq!(purpose.audience(), METAL_WORKER_IMAGE_PULL_TOKEN_AUDIENCE);
+    assert!(
+        KubernetesPodIdentityVerifier::for_test(FakeReviewer::status(status(purpose)), purpose)
+            .authenticate_token_in(&future_token(), "runtime")
+            .await
+            .is_ok()
+    );
+    // A sandbox token cannot present MetalWorkerImagePull.
+    let mut sandbox = status(purpose);
+    sandbox.user.as_mut().unwrap().username = Some(format!(
+        "system:serviceaccount:runtime:{}",
+        SANDBOX_SERVICE_ACCOUNT
+    ));
+    assert_eq!(
+        KubernetesPodIdentityVerifier::for_test(FakeReviewer::status(sandbox), purpose)
+            .authenticate_token_in(&future_token(), "runtime")
+            .await,
+        Err(PodIdentityError::PermissionDenied)
+    );
+    // And cw-metal-worker cannot present a guest's workload Egress purpose.
+    let mut metal_as_guest = status(PodIdentityPurpose::Egress);
+    metal_as_guest.user.as_mut().unwrap().username = Some(format!(
+        "system:serviceaccount:runtime:{}",
+        METAL_WORKER_SERVICE_ACCOUNT
+    ));
+    assert_eq!(
+        KubernetesPodIdentityVerifier::for_test(
+            FakeReviewer::status(metal_as_guest),
+            PodIdentityPurpose::Egress
+        )
+        .authenticate_token_in(&future_token(), "runtime")
         .await,
         Err(PodIdentityError::PermissionDenied)
     );

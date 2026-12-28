@@ -1038,6 +1038,19 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         }
     }
 
+    async fn review_metal_worker_image_pull(
+        &self,
+        token: &str,
+        server_namespace: &str,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        self.primary
+            .review_metal_worker_image_pull(token, server_namespace)
+            .await
+    }
+
     async fn attested_pod(
         &self,
         namespace: &str,

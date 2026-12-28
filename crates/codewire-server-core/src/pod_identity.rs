@@ -20,6 +20,7 @@ use codewire_daemon_proto::{
     CREDENTIAL_RELAY_TOKEN_AUDIENCE, CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
     CREDENTIAL_SERVICE_TOKEN_AUDIENCE, CREDENTIAL_WORKSPACE_TOKEN_AUDIENCE,
     EGRESS_NODE_SERVICE_ACCOUNT, EGRESS_NODE_TOKEN_AUDIENCE, EGRESS_TOKEN_AUDIENCE,
+    METAL_WORKER_IMAGE_PULL_TOKEN_AUDIENCE, METAL_WORKER_SERVICE_ACCOUNT,
     SANDBOX_API_PROXY_TOKEN_AUDIENCE, SANDBOX_SERVICE_ACCOUNT, WORKSPACE_BINDING_TOKEN_AUDIENCE,
 };
 use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenReviewStatus};
@@ -56,6 +57,11 @@ pub enum PodIdentityPurpose {
     /// A broker-mode workspace Pod's egress stream, forwarded by cw-egress
     /// (#4000).
     Egress,
+    /// `cw-metal-worker` opening a Phase-1 `ImagePull` egress stream to
+    /// pre-seed base OCI images through `cw-egress` (#8109). Strictly scoped
+    /// to `cw-metal-worker` in orchestration's server namespace and never
+    /// accepted for workload or bound egress streams.
+    MetalWorkerImagePull,
     /// cw-egress calling orchestration's `EgressService`. The caller must
     /// also check the namespace: the review pins only the account name.
     EgressNode,
@@ -77,6 +83,7 @@ impl PodIdentityPurpose {
             Self::WorkspaceBinding => WORKSPACE_BINDING_TOKEN_AUDIENCE,
             Self::SandboxApiProxy => SANDBOX_API_PROXY_TOKEN_AUDIENCE,
             Self::Egress => EGRESS_TOKEN_AUDIENCE,
+            Self::MetalWorkerImagePull => METAL_WORKER_IMAGE_PULL_TOKEN_AUDIENCE,
             Self::EgressNode => EGRESS_NODE_TOKEN_AUDIENCE,
             Self::CredentialService => CREDENTIAL_SERVICE_TOKEN_AUDIENCE,
             Self::Coordinator => COORDINATOR_TOKEN_AUDIENCE,
@@ -95,6 +102,7 @@ impl PodIdentityPurpose {
             | Self::Egress => SANDBOX_SERVICE_ACCOUNT,
             Self::CredentialRelay => CREDENTIAL_RELAY_SERVICE_ACCOUNT,
             Self::EgressNode => EGRESS_NODE_SERVICE_ACCOUNT,
+            Self::MetalWorkerImagePull => METAL_WORKER_SERVICE_ACCOUNT,
             Self::CredentialService => CREDENTIAL_SERVICE_SERVICE_ACCOUNT,
             Self::Coordinator => COORDINATOR_SERVICE_ACCOUNT,
         }

@@ -10,9 +10,9 @@
 use std::net::IpAddr;
 
 use codewire_daemon_proto::{
-    EGRESS_NODE_SERVICE_ACCOUNT, POD_RUNTIME_IMAGE_SOURCE_ENV, POD_RUNTIME_IMAGE_SOURCE_OCI_PULL,
-    POD_RUNTIME_OCI_PULL_ONLY_ENV, POD_RUNTIME_VM_STATE_ENV, POD_RUNTIME_VM_STATE_NEW,
-    SANDBOX_SERVICE_ACCOUNT,
+    EGRESS_NODE_SERVICE_ACCOUNT, METAL_WORKER_SERVICE_ACCOUNT, POD_RUNTIME_IMAGE_SOURCE_ENV,
+    POD_RUNTIME_IMAGE_SOURCE_OCI_PULL, POD_RUNTIME_OCI_PULL_ONLY_ENV, POD_RUNTIME_VM_STATE_ENV,
+    POD_RUNTIME_VM_STATE_NEW, SANDBOX_SERVICE_ACCOUNT,
 };
 use codewire_server_core::pod_identity::VerifiedPodIdentity;
 
@@ -32,6 +32,7 @@ use crate::workspace_binding::store::LiveBinding;
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_CODEWIRE: &str = "codewire";
+const APP_NAME_LABEL: &str = "app.kubernetes.io/name";
 
 /// The Pod label orchestration renders on every broker-mode sandbox at
 /// creation. Only orchestration sets it.
@@ -320,6 +321,55 @@ pub fn admit_guest_for_stream_with_binding(
         allow_oci_cache_build,
         precommitted_binding,
     )?;
+    if !peer_is_pod(guest, peer) {
+        return Err(GuestRefusal::PeerIsNotThePod);
+    }
+    Ok(())
+}
+
+/// Narrow Phase-1 `ImagePull`-only liveness check for a `cw-metal-worker` Pod
+/// in `server_namespace` on `caller_node` (#8109). Never admits workload,
+/// bound, interception, or front-door streams.
+pub fn metal_worker_image_pull_on_node(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    server_namespace: &str,
+) -> Result<(), GuestRefusal> {
+    if identity.namespace != server_namespace {
+        return Err(GuestRefusal::WrongNamespace);
+    }
+    if guest.name.as_deref() != Some(identity.pod_name)
+        || guest.namespace.as_deref() != Some(identity.namespace)
+        || guest.uid.as_deref() != Some(identity.pod_uid)
+    {
+        return Err(GuestRefusal::PodReplaced);
+    }
+    if guest.terminating {
+        return Err(GuestRefusal::PodTerminating);
+    }
+    if guest.service_account.as_deref() != Some(METAL_WORKER_SERVICE_ACCOUNT)
+        || label(guest, APP_NAME_LABEL) != Some(METAL_WORKER_SERVICE_ACCOUNT)
+        || guest.phase.as_deref() != Some("Running")
+    {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
+    if guest.node_name.as_deref() != Some(caller_node) {
+        return Err(GuestRefusal::PodOnAnotherNode);
+    }
+    Ok(())
+}
+
+/// Admits a new Phase-1 `ImagePull` stream from `cw-metal-worker` on
+/// `caller_node` whose source IP matches the live `cw-metal-worker` Pod IP.
+pub fn admit_metal_worker_image_pull_guest(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    caller_node: &str,
+    peer: IpAddr,
+    server_namespace: &str,
+) -> Result<(), GuestRefusal> {
+    metal_worker_image_pull_on_node(identity, guest, caller_node, server_namespace)?;
     if !peer_is_pod(guest, peer) {
         return Err(GuestRefusal::PeerIsNotThePod);
     }

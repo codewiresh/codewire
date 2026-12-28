@@ -384,7 +384,7 @@ impl EgressServiceState {
         live: bool,
         allow_oci_cache_build: bool,
     ) -> Result<GuestPod, ConnectError> {
-        let facts = if live {
+        let primary_facts = if live {
             self.attestation
                 .attested_pod_live(&guest.namespace, &guest.name)
                 .await
@@ -393,8 +393,60 @@ impl EgressServiceState {
                 .attested_pod(&guest.namespace, &guest.name)
                 .await
         }
-        .map_err(|error| unavailable("read the guest Pod", error))?
-        .ok_or_else(denied)?;
+        .map_err(|error| unavailable("read the guest Pod", error))?;
+        let facts = match primary_facts {
+            Some(facts) => facts,
+            None if allow_oci_cache_build && guest.namespace != self.server_namespace => {
+                let server_facts = if live {
+                    self.attestation
+                        .attested_pod_live(&self.server_namespace, &guest.name)
+                        .await
+                } else {
+                    self.attestation
+                        .attested_pod(&self.server_namespace, &guest.name)
+                        .await
+                }
+                .map_err(|error| unavailable("read the metal-worker Pod", error))?
+                .ok_or_else(denied)?;
+                let resolved = GuestPod {
+                    namespace: self.server_namespace.clone(),
+                    name: guest.name.clone(),
+                    uid: guest.uid.clone(),
+                };
+                admission::metal_worker_image_pull_on_node(
+                    resolved.reviewed(),
+                    &server_facts,
+                    node,
+                    &self.server_namespace,
+                )
+                .map_err(|refusal| {
+                    self.attestation
+                        .invalidate_pod_name_attestation(&resolved.namespace, &resolved.name);
+                    tracing::info!(?refusal, pod = %resolved.name, "metal-worker image-pull guest refused");
+                    denied()
+                })?;
+                return Ok(resolved);
+            }
+            None => return Err(denied()),
+        };
+        if allow_oci_cache_build
+            && guest.namespace == self.server_namespace
+            && self.server_namespace != self.sandbox_namespace
+        {
+            admission::metal_worker_image_pull_on_node(
+                guest.reviewed(),
+                &facts,
+                node,
+                &self.server_namespace,
+            )
+            .map_err(|refusal| {
+                self.attestation
+                    .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
+                tracing::info!(?refusal, pod = %guest.name, "metal-worker image-pull guest refused");
+                denied()
+            })?;
+            return Ok(guest.clone());
+        }
         let resolved = if facts.namespace.as_deref()
             == Some(crate::sandbox::template::RUNTIME_PROFILE_METAL_V2)
             && facts
@@ -707,6 +759,13 @@ impl EgressServiceState {
     ) -> Result<Watched, ConnectError> {
         let binding = self.live_binding(guest).await?;
         if image_pull {
+            if guest.namespace == self.server_namespace
+                && self.server_namespace != self.sandbox_namespace
+            {
+                let policy = image_pull_policy()
+                    .map_err(|error| unavailable("compile the image-pull policy", error))?;
+                return Ok(Watched::Assignment(Assignment::ImagePull(policy)));
+            }
             if binding.is_some() {
                 return Err(denied());
             }
@@ -1255,9 +1314,9 @@ impl EgressService for EgressConnectService {
             let node = self.state.caller_node(&ctx, CallerUse::NewStream).await?;
             let request = request.view();
             let peer: IpAddr = request.peer_ip.parse().map_err(|_| denied())?;
-            let guest = self
+            let (guest, is_metal_worker_preseed) = self
                 .state
-                .review_and_rate_limit_guest(&node, peer, request.guest_token)
+                .review_and_rate_limit_guest(&node, peer, request.guest_token, request.image_pull)
                 .await?;
             let facts = self
                 .state
@@ -1266,6 +1325,35 @@ impl EgressService for EgressConnectService {
                 .await
                 .map_err(|error| unavailable("read the guest Pod", error))?
                 .ok_or_else(denied)?;
+            if is_metal_worker_preseed {
+                debug_assert!(request.image_pull);
+                if !request.image_pull {
+                    return Err(denied());
+                }
+                admission::admit_metal_worker_image_pull_guest(
+                    guest.reviewed(),
+                    &facts,
+                    &node,
+                    peer,
+                    &self.state.server_namespace,
+                )
+                .map_err(|refusal| {
+                    self.state
+                        .attestation
+                        .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
+                    tracing::info!(?refusal, pod = %guest.name, "metal-worker image-pull egress stream refused");
+                    denied()
+                })?;
+                let policy = image_pull_policy()
+                    .map_err(|error| unavailable("compile the image-pull policy", error))?;
+                return connectrpc::Response::ok(AdmitResponse {
+                    pod_uid: guest.uid,
+                    pod_name: guest.name,
+                    assignment: Some(self.state.proto(&Assignment::ImagePull(policy))).into(),
+                    ca_certificate_der: Vec::new(),
+                    ..Default::default()
+                });
+            }
             let preloaded_binding = if admission::is_pending_metal_v2_workload(
                 guest.reviewed(),
                 &facts,
