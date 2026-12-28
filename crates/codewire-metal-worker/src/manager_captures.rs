@@ -309,20 +309,33 @@ fn copy_vm_volume_into_capture(
     staging_dir: &Path,
     volume_mode: CaptureVolumeMode,
     fallback_disk_gib: u32,
-) -> Result<u64, WorkerError> {
+) -> Result<(u64, Option<crate::disk_io::CloneMode>), WorkerError> {
     let mut size_bytes = 0u64;
+    let mut clone_mode = None;
 
     // Stage into `runtime/vms/<POD_VM_ID>/disks/state.raw` so
     // `cw __snapshot-clear --standard-vm` and `--standard-vm-live-checkpoint`
     // operate on the exact layout they expect while reading from metal-v2's
     // `engine_root` (`vms/<POD_VM_ID>/disks/state.raw`).
+    //
+    // Skip per-file `fsync()` on the inline critical path: guest `Freeze`
+    // already `syncfs()`ed `/state`, Cloud Hypervisor uses `O_DIRECT` on XFS,
+    // `FICLONE` shares extents atomically in kernel VFS, and
+    // `spawn_post_seal_durability_sync` flushes the sealed capture off-path.
     if let Some(src_disk) = find_source_state_disk(source_root) {
         let dst_rel = capture_state_disk_rel_path();
         if let Some(parent_rel) = dst_rel.parent() {
             create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
         }
-        size_bytes = copy_regular_reflink_or_copy(&src_disk, &staging_dir.join(&dst_rel), 0o600)
-            .map_err(WorkerError::Io)?;
+        let (len, mode) = crate::disk_io::copy_regular_reflink_or_sparse(
+            &src_disk,
+            &staging_dir.join(&dst_rel),
+            0o600,
+            false,
+        )
+        .map_err(WorkerError::Io)?;
+        size_bytes = len;
+        clone_mode = Some(mode);
     }
 
     if volume_mode == CaptureVolumeMode::StandardVmLiveCheckpoint {
@@ -337,7 +350,7 @@ fn copy_vm_volume_into_capture(
             if let Some(parent_rel) = record_dst_rel.parent() {
                 create_private_dir_chain(staging_dir, parent_rel).map_err(WorkerError::Io)?;
             }
-            // Source checkpoint metadata was already synced when written by
+            // Source checkpoint metadata was already written atomically by
             // `pod-runtime`; skip redundant per-file fsyncs during CoW staging.
             copy_dir_tree_no_symlinks_unsynced(&record_src, &staging_dir.join(&record_dst_rel))
                 .map_err(WorkerError::Io)?;
@@ -361,7 +374,37 @@ fn copy_vm_volume_into_capture(
     if size_bytes == 0 {
         size_bytes = u64::from(fallback_disk_gib.max(1)) * (1 << 30);
     }
-    Ok(size_bytes)
+    Ok((size_bytes, clone_mode))
+}
+
+/// Flush sealed capture artifacts (`capture-meta.json`, `state.raw`, optional
+/// `memory-ranges`, and parent `snapshot_root`) to local NVMe off the inline
+/// `CreateSnapshot` critical path so durability completes asynchronously while
+/// the source VM is already resuming.
+fn spawn_post_seal_durability_sync(capture_dir: PathBuf, snapshot_root: PathBuf) {
+    let run = move || {
+        let sync_if_present = |path: PathBuf| {
+            if let Ok(file) = fs::File::open(&path) {
+                let _ = file.sync_all();
+            }
+        };
+        sync_if_present(capture_dir.join(CAPTURE_META_FILENAME));
+        if let Some(disk) = find_capture_state_disk(&capture_dir) {
+            sync_if_present(disk);
+        }
+        sync_if_present(
+            capture_dir
+                .join(snapshot_checkpoint_rel_dir())
+                .join(MEMORY_RANGES_FILENAME),
+        );
+        sync_if_present(capture_dir);
+        sync_if_present(snapshot_root);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(run));
+    } else {
+        run();
+    }
 }
 
 /// Schedule background UFFD sparse-memory chunk indexing so same-node local CoW
@@ -408,10 +451,21 @@ impl MetalVmManager {
 
     /// Create a raw or direct-kept capture (`cw-snap-*`, `cw-ckpt-*`,
     /// `cw-fork-*`) from a metal-v2 VM's persistent volume.
+    #[tracing::instrument(
+        level = "info",
+        skip(self, req),
+        fields(
+            capture_name = %req.capture_name,
+            source_vm_id = %req.source_vm_id,
+            stage = ?req.stage,
+            volume_mode = ?req.volume_mode,
+        )
+    )]
     pub async fn create_capture(
         &self,
         req: CreateCaptureRequest,
     ) -> Result<CaptureRecord, WorkerError> {
+        let t_total = std::time::Instant::now();
         validate_vm_id(&req.capture_name).map_err(WorkerError::InvalidRequest)?;
         validate_vm_id(&req.source_vm_id).map_err(WorkerError::InvalidRequest)?;
 
@@ -466,14 +520,7 @@ impl MetalVmManager {
             .vm_volume_root(&req.source_vm_id)
             .unwrap_or(vm_state_dir);
 
-        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
-        let staging_dir = self.config.snapshot_root.join(format!(
-            ".staging-{}-{}",
-            req.capture_name,
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
-
+        let t_dm_thin = std::time::Instant::now();
         let dm_thin_snapshot = if let Some(pool) = &self.dm_thin
             && let Ok(src_lv) = crate::dm_thin::vm_lv_name(&req.source_vm_id)
             && pool.lv_exists(&src_lv)?
@@ -484,13 +531,119 @@ impl MetalVmManager {
         } else {
             false
         };
+        let dm_thin_ms = t_dm_thin.elapsed().as_millis();
 
-        let copy_res =
-            copy_vm_volume_into_capture(&source_root, &staging_dir, req.volume_mode, disk_gib);
-        let size_bytes = match copy_res {
-            Ok(size) => size,
+        let snapshot_root = self.config.snapshot_root.clone();
+        let node_name = self.config.node_name.clone();
+        let capture_name = req.capture_name.clone();
+        let source_vm_id = req.source_vm_id.clone();
+        let org_id_for_stage = organization_id.clone();
+        let stage = req.stage;
+        let volume_mode = req.volume_mode;
+        let target_dir_for_stage = target_dir.clone();
+
+        struct StagedCapture {
+            record: CaptureRecord,
+            clone_mode: Option<crate::disk_io::CloneMode>,
+            copy_ms: u128,
+            meta_ms: u128,
+            seal_ms: u128,
+            rename_ms: u128,
+        }
+
+        // Offload filesystem staging (`FICLONE`, metadata write, fd-based
+        // read-only sealing, and atomic rename) onto the blocking pool so it
+        // never stalls Tokio worker threads handling concurrent RPCs.
+        let stage_res =
+            tokio::task::spawn_blocking(move || -> Result<StagedCapture, WorkerError> {
+                fs::create_dir_all(&snapshot_root).map_err(WorkerError::Io)?;
+                let staging_dir =
+                    snapshot_root.join(format!(".staging-{capture_name}-{}", Uuid::new_v4()));
+                fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+
+                let t_copy = std::time::Instant::now();
+                let (size_bytes, clone_mode) = match copy_vm_volume_into_capture(
+                    &source_root,
+                    &staging_dir,
+                    volume_mode,
+                    disk_gib,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = remove_capture_dir_if_exists(&staging_dir);
+                        return Err(err);
+                    }
+                };
+                let copy_ms = t_copy.elapsed().as_millis();
+
+                let t_meta = std::time::Instant::now();
+                let record = CaptureRecord {
+                    capture_name: capture_name.clone(),
+                    source_vm_id,
+                    organization_id: org_id_for_stage,
+                    node_name,
+                    stage,
+                    volume_mode,
+                    size_bytes,
+                    clearing_state: CaptureClearingState::NotStarted,
+                    already_exists: false,
+                    dm_thin_snapshot,
+                };
+                if let Err(err) = write_capture_meta(&staging_dir, &record) {
+                    let _ = remove_capture_dir_if_exists(&staging_dir);
+                    return Err(err);
+                }
+                let meta_ms = t_meta.elapsed().as_millis();
+
+                let t_seal = std::time::Instant::now();
+                if stage == CaptureStageKind::Kept
+                    && let Err(err) = seal_capture_dir_readonly(&staging_dir)
+                {
+                    let _ = remove_capture_dir_if_exists(&staging_dir);
+                    return Err(err);
+                }
+                let seal_ms = t_seal.elapsed().as_millis();
+
+                let t_rename = std::time::Instant::now();
+                if let Err(err) = fs::rename(&staging_dir, &target_dir_for_stage) {
+                    let _ = remove_capture_dir_if_exists(&staging_dir);
+                    if target_dir_for_stage.join(CAPTURE_META_FILENAME).is_file() {
+                        let mut existing = read_capture_meta(&target_dir_for_stage)?;
+                        existing.already_exists = true;
+                        return Ok(StagedCapture {
+                            record: existing,
+                            clone_mode,
+                            copy_ms,
+                            meta_ms,
+                            seal_ms,
+                            rename_ms: t_rename.elapsed().as_millis(),
+                        });
+                    }
+                    return Err(WorkerError::Io(err));
+                }
+                let rename_ms = t_rename.elapsed().as_millis();
+                Ok(StagedCapture {
+                    record,
+                    clone_mode,
+                    copy_ms,
+                    meta_ms,
+                    seal_ms,
+                    rename_ms,
+                })
+            })
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("capture staging task failed: {err}")))?;
+
+        let StagedCapture {
+            record,
+            clone_mode,
+            copy_ms,
+            meta_ms,
+            seal_ms,
+            rename_ms,
+        } = match stage_res {
+            Ok(res) => res,
             Err(err) => {
-                let _ = remove_capture_dir_if_exists(&staging_dir);
                 if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
                     // Best-effort rollback of the freshly created thin snapshot LV.
                     let _ = pool.remove_snapshot(&req.capture_name);
@@ -499,60 +652,34 @@ impl MetalVmManager {
             }
         };
 
-        let record = CaptureRecord {
-            capture_name: req.capture_name.clone(),
-            source_vm_id: req.source_vm_id,
-            organization_id: organization_id.clone(),
-            node_name: self.config.node_name.clone(),
-            stage: req.stage,
-            volume_mode: req.volume_mode,
-            size_bytes,
-            clearing_state: CaptureClearingState::NotStarted,
-            already_exists: false,
-            dm_thin_snapshot,
-        };
-        if let Err(err) = write_capture_meta(&staging_dir, &record) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
-            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
-                // Best-effort rollback of the freshly created thin snapshot LV.
-                let _ = pool.remove_snapshot(&req.capture_name);
-            }
-            return Err(err);
+        if !record.already_exists {
+            spawn_post_seal_durability_sync(target_dir.clone(), self.config.snapshot_root.clone());
         }
 
-        if req.stage == CaptureStageKind::Kept
-            && let Err(err) = seal_capture_dir_readonly(&staging_dir)
-        {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
-            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
-                // Best-effort rollback of the freshly created thin snapshot LV.
-                let _ = pool.remove_snapshot(&req.capture_name);
-            }
-            return Err(err);
-        }
-
-        if let Err(err) = fs::rename(&staging_dir, &target_dir) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
-            if target_dir.join(CAPTURE_META_FILENAME).is_file() {
-                let mut existing = read_capture_meta(&target_dir)?;
-                existing.already_exists = true;
-                return Ok(existing);
-            }
-            if dm_thin_snapshot && let Some(pool) = &self.dm_thin {
-                // Best-effort rollback of the freshly created thin snapshot LV.
-                let _ = pool.remove_snapshot(&req.capture_name);
-            }
-            return Err(WorkerError::Io(err));
-        }
-
-        if req.stage == CaptureStageKind::Kept {
+        if req.stage == CaptureStageKind::Kept && !record.already_exists {
             spawn_index_capture_memory(
                 Arc::clone(&self.disk_snapshots),
                 target_dir,
                 organization_id,
-                req.capture_name,
+                req.capture_name.clone(),
             );
         }
+
+        tracing::info!(
+            capture_name = %req.capture_name,
+            stage = ?req.stage,
+            volume_mode = ?req.volume_mode,
+            clone_mode = clone_mode.map(crate::disk_io::CloneMode::as_str).unwrap_or("none"),
+            dm_thin_snapshot,
+            already_exists = record.already_exists,
+            dm_thin_ms = dm_thin_ms as u64,
+            copy_ms = copy_ms as u64,
+            meta_ms = meta_ms as u64,
+            seal_ms = seal_ms as u64,
+            rename_ms = rename_ms as u64,
+            total_ms = t_total.elapsed().as_millis() as u64,
+            "metal-v2 capture created"
+        );
 
         Ok(record)
     }

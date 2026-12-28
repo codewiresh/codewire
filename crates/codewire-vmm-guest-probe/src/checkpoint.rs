@@ -78,7 +78,10 @@ fn freeze_sync_paths(unified_disk: bool) -> (&'static [&'static str], &'static [
 
 static UNIFIED_DISK: AtomicBool = AtomicBool::new(false);
 /// Maximum wall-clock time spent on best-effort `FITRIM` during `Freeze`.
-const PRE_FREEZE_TRIM_BUDGET: Duration = Duration::from_secs(3);
+/// Kept tight so heavy-disk live snapshots never stall for seconds while
+/// `/workload` is frozen; the background idle `codewire-trim` worker handles
+/// full sparse block reclamation off the snapshot critical path.
+const PRE_FREEZE_TRIM_BUDGET: Duration = Duration::from_millis(100);
 /// Total `Freeze` hook elapsed budget within which pre-freeze `FITRIM` may
 /// run, preserving headroom under the host's 10 s `HOOK_TIMEOUT`.
 const FREEZE_HOOK_TRIM_HEADROOM: Duration = Duration::from_secs(7);
@@ -1074,8 +1077,8 @@ mod tests {
             PRE_FREEZE_TRIM_BUDGET
         );
         assert_eq!(
-            pre_freeze_trim_budget(Duration::from_secs(5)),
-            Duration::from_secs(2)
+            pre_freeze_trim_budget(FREEZE_HOOK_TRIM_HEADROOM - Duration::from_millis(40)),
+            Duration::from_millis(40)
         );
         assert_eq!(
             pre_freeze_trim_budget(FREEZE_HOOK_TRIM_HEADROOM),

@@ -24,7 +24,8 @@ use std::path::Path;
 use super::hibernate::{
     self, FallbackReason, GENERATION_FILE_NAME, HIBERNATE_DIR_NAME, HibernateRecord,
     RECORD_FILE_NAME, admit_record_in, clear_dir_nofollow, clear_hibernate_artifacts, now_unix_ms,
-    read_regular_nofollow, sha256_regular_file, sync_dir, vm_checkpoints_dir, write_record_in,
+    read_regular_nofollow, sha256_regular_file, sync_dir, vm_checkpoints_dir,
+    write_record_in_with_sync,
 };
 use super::{POD_VM_ID, PodRuntimeError, PodSettings};
 use crate::host::path::PrivateRoot;
@@ -127,11 +128,22 @@ pub(super) fn format_fallback_line(restore_generation: u64, reason: FallbackReas
 
 /// Writes `record.json` and the external one-shot `generation` guard durably
 /// under `engine_root/snapshot-checkpoint/` (`0700` dir, `0600` files).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn write_snapshot_record(
     engine_root: &Path,
     record: &HibernateRecord,
 ) -> Result<(), PodRuntimeError> {
-    write_record_in(engine_root, SNAPSHOT_CHECKPOINT_DIR_NAME, record)
+    write_snapshot_record_with_sync(engine_root, record, true)
+}
+
+/// Like [`write_snapshot_record`], allowing local host-VFS staging to skip
+/// redundant `fsync()` barriers before same-kernel `FICLONE` capture.
+pub(super) fn write_snapshot_record_with_sync(
+    engine_root: &Path,
+    record: &HibernateRecord,
+    sync: bool,
+) -> Result<(), PodRuntimeError> {
+    write_record_in_with_sync(engine_root, SNAPSHOT_CHECKPOINT_DIR_NAME, record, sync)
 }
 
 /// Removes live-snapshot checkpoint artifacts (`engine_root/snapshot-checkpoint/`
@@ -270,10 +282,20 @@ fn stage_snapshot_into_input(engine_root: &Path) -> io::Result<()> {
 /// separate Kata clearing Pod. Any unexpected file, symlink, digest mismatch,
 /// or sync failure fails closed (`Err`) so capture falls back to the clearing
 /// Pod path.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_and_clean_for_direct_keep(
     engine_root: &Path,
     record: &HibernateRecord,
     workspace_block_device: Option<&Path>,
+) -> Result<(), &'static str> {
+    verify_and_clean_for_direct_keep_with_sync(engine_root, record, workspace_block_device, true)
+}
+
+pub(super) fn verify_and_clean_for_direct_keep_with_sync(
+    engine_root: &Path,
+    record: &HibernateRecord,
+    workspace_block_device: Option<&Path>,
+    sync_dirs: bool,
 ) -> Result<(), &'static str> {
     const MAX_RECORD_BYTES: u64 = 128 * 1024;
     const EXPECTED_RECORD_FILES: [&str; 2] = [GENERATION_FILE_NAME, RECORD_FILE_NAME];
@@ -371,12 +393,14 @@ pub(super) fn verify_and_clean_for_direct_keep(
         return Err("memory_ranges_size_mismatch");
     }
 
-    if let Some(parent) = state_disk_parent.as_deref() {
-        sync_dir(parent).map_err(|_| "state_dir_sync_failed")?;
+    if sync_dirs {
+        if let Some(parent) = state_disk_parent.as_deref() {
+            sync_dir(parent).map_err(|_| "state_dir_sync_failed")?;
+        }
+        sync_dir(&checkpoints_path).map_err(|_| "checkpoints_dir_sync_failed")?;
+        sync_dir(record_root.path()).map_err(|_| "record_dir_sync_failed")?;
+        sync_dir(ckpt_root.path()).map_err(|_| "snapshot_dir_sync_failed")?;
     }
-    sync_dir(&checkpoints_path).map_err(|_| "checkpoints_dir_sync_failed")?;
-    sync_dir(record_root.path()).map_err(|_| "record_dir_sync_failed")?;
-    sync_dir(ckpt_root.path()).map_err(|_| "snapshot_dir_sync_failed")?;
     Ok(())
 }
 

@@ -209,6 +209,11 @@ pub struct MetalDriver {
     /// Maps `capture_name` -> endpoint index so snapshot/checkpoint/fork
     /// capture and restore operations hit the owning node in one round trip.
     capture_index: Mutex<HashMap<String, usize>>,
+    /// Short-lived cache of `CaptureRecord`s returned synchronously by
+    /// `POST /v1/captures` and `POST /v1/captures/{name}/hydrate-r2` so
+    /// immediate `wait_snapshot` and `capture_storage_node` calls avoid
+    /// redundant HTTP round-trips while the source VM is frozen.
+    capture_record_cache: Mutex<HashMap<String, codewire_metal_worker::types::CaptureRecord>>,
     /// Control-plane Ed25519 epoch authority for Guardrail #4 migration fencing.
     epoch_authority: EpochAuthority,
     /// Stable tenant-scoped virtual IP allocator (`100.96.0.0/12`).
@@ -319,6 +324,7 @@ impl MetalDriver {
             placement_index: Mutex::new(HashMap::new()),
             env_vm_index: Mutex::new(HashMap::new()),
             capture_index: Mutex::new(HashMap::new()),
+            capture_record_cache: Mutex::new(HashMap::new()),
             epoch_authority,
             vip_allocator: VirtualIpAllocator::default(),
             overlay,

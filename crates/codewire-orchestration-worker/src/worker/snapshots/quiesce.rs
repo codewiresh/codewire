@@ -104,6 +104,17 @@ pub(in crate::worker) struct QuiesceConfig {
     pub(in crate::worker) wake_retry_backoff: Duration,
 }
 
+impl QuiesceConfig {
+    /// Tighter pause-log poll interval for Metal V2 workers whose runtime log
+    /// is served from an in-memory ring buffer rather than K8s Pod logs.
+    pub(in crate::worker) fn for_metal_v2() -> Self {
+        Self {
+            pause_poll_interval: Duration::from_millis(5),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for QuiesceConfig {
     fn default() -> Self {
         Self {

@@ -151,6 +151,11 @@ pub async fn capture_raw(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<O
         runtime.clone(),
         ctx.sandbox_cfg.session_secret.clone(),
     ));
+    let quiesce_cfg = if placement.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        QuiesceConfig::for_metal_v2()
+    } else {
+        QuiesceConfig::default()
+    };
     capture_raw_with(
         &ctx.pool,
         runtime.as_ref(),
@@ -160,7 +165,7 @@ pub async fn capture_raw(ctx: &WorkerContext, fork_id: &str) -> anyhow::Result<O
             class: &class,
             fork_id,
             capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
-            quiesce_cfg: QuiesceConfig::default(),
+            quiesce_cfg,
         },
     )
     .await

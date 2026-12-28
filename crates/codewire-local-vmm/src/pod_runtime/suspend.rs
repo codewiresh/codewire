@@ -70,6 +70,13 @@ pub(super) trait PausableVm: Send + Sync + 'static {
             "live snapshot checkpoint capture is not enabled".to_owned(),
         )))
     }
+    fn capture_snapshot_while_paused_with_sync(
+        &self,
+        operation: Uuid,
+        _sync_files: bool,
+    ) -> impl Future<Output = Result<RestoreBoot, PodRuntimeError>> + Send {
+        self.capture_snapshot_while_paused(operation)
+    }
     fn clear_snapshot_files(&self) {}
     fn resume(&self) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn thaw(&self, operation: Uuid) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
@@ -89,6 +96,14 @@ impl PausableVm for crate::runner::SuspendControl {
         operation: Uuid,
     ) -> Result<RestoreBoot, PodRuntimeError> {
         Ok(Self::capture_snapshot_while_paused(self, operation).await?)
+    }
+
+    async fn capture_snapshot_while_paused_with_sync(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> Result<RestoreBoot, PodRuntimeError> {
+        Ok(Self::capture_snapshot_while_paused_with_sync(self, operation, sync_files).await?)
     }
 
     fn clear_snapshot_files(&self) {
@@ -509,10 +524,15 @@ impl<V: PausableVm> Suspender<V> {
         // `state.lock()` to resume the VM right after `vm-pause-record paused`.
         self.store_phase(epoch, PausePhase::SnapshotCapturing);
         let mut phase_guard = PhaseResetGuard::new(&self.phase, epoch, PausePhase::Running);
+        let freeze_started = std::time::Instant::now();
         answer(true).await;
+        let t_cleanup = std::time::Instant::now();
         self.wait_for_snapshot_cleanup_locked(&mut state).await;
+        let cleanup_wait_ms = t_cleanup.elapsed().as_millis();
         let operation = Uuid::new_v4();
+        let t_freeze_pause = std::time::Instant::now();
         self.vm.freeze_and_pause(operation).await?;
+        let freeze_pause_ms = t_freeze_pause.elapsed().as_millis();
         state.paused = Some(ActivePause {
             operation,
             kind: PauseKind::Snapshot { epoch },
@@ -522,8 +542,23 @@ impl<V: PausableVm> Suspender<V> {
         // times out so `wake()` retries cleanup after `vm.resume()` in case
         // Cloud Hypervisor was still flushing `checkpoints/out-<op>/vmm`.
         state.snapshot_artifacts_present = true;
+        // Metal V2 nodes keep `engine_root` on the same local host XFS VFS that
+        // `cw-metal-worker` immediately reflinks via `FICLONE` and unlinks on
+        // wake, so per-file `fsync()` on ephemeral staging adds pure NVMe flush
+        // latency without affecting crash safety. K8s CSI LINSTOR snapshots
+        // (`local_persistent_checkpoint_store = false`) still fsync every file
+        // and directory before block-level CSI capture.
+        let sync_staging = !ctx.local_persistent_checkpoint_store;
         let timeout = hibernate::hibernate_timeout(ctx.settings.memory_mib);
-        match tokio::time::timeout(timeout, self.vm.capture_snapshot_while_paused(operation)).await
+        let t_snapshot_capture = std::time::Instant::now();
+        let mut record_write_ms = 0u128;
+        let mut verify_clean_ms = 0u128;
+        match tokio::time::timeout(
+            timeout,
+            self.vm
+                .capture_snapshot_while_paused_with_sync(operation, sync_staging),
+        )
+        .await
         {
             Ok(Ok(restore_boot)) => {
                 let record = hibernate::build_record(
@@ -535,13 +570,22 @@ impl<V: PausableVm> Suspender<V> {
                     ctx.runtime_image_digest.clone(),
                     restore_boot,
                 );
-                match snapshot_checkpoint::write_snapshot_record(&ctx.engine_root, &record) {
+                let t_record = std::time::Instant::now();
+                let write_res = snapshot_checkpoint::write_snapshot_record_with_sync(
+                    &ctx.engine_root,
+                    &record,
+                    sync_staging,
+                );
+                record_write_ms = t_record.elapsed().as_millis();
+                match write_res {
                     Ok(()) => {
+                        let t_verify = std::time::Instant::now();
                         let verified_clean =
-                            match snapshot_checkpoint::verify_and_clean_for_direct_keep(
+                            match snapshot_checkpoint::verify_and_clean_for_direct_keep_with_sync(
                                 &ctx.engine_root,
                                 &record,
                                 ctx.settings.workspace_block_device.as_deref(),
+                                sync_staging,
                             ) {
                                 Ok(()) => true,
                                 Err(reason) => {
@@ -551,6 +595,7 @@ impl<V: PausableVm> Suspender<V> {
                                     false
                                 }
                             };
+                        verify_clean_ms = t_verify.elapsed().as_millis();
                         // Raw Block PVCs keep `/state` on an ephemeral emptyDir, so
                         // live memory checkpoints MUST be uploaded off-disk via a
                         // one-shot presigned R2 RAM blob grant before emitting
@@ -650,9 +695,22 @@ impl<V: PausableVm> Suspender<V> {
                 ));
             }
         }
+        let snapshot_capture_ms = t_snapshot_capture.elapsed().as_millis();
         self.note(&mut state, PauseEvent::Paused);
         self.store_phase(epoch, PausePhase::SnapshotPaused);
         phase_guard.disarm();
+        let total_freeze_ms = freeze_started.elapsed().as_millis();
+        eprintln!(
+            "standard runtime: snapshot-freeze-timing local_store={} sync_staging={} cleanup_wait_ms={} freeze_pause_ms={} snapshot_capture_ms={} record_write_ms={} verify_clean_ms={} total_freeze_ms={}",
+            ctx.local_persistent_checkpoint_store,
+            sync_staging,
+            cleanup_wait_ms,
+            freeze_pause_ms,
+            snapshot_capture_ms,
+            record_write_ms,
+            verify_clean_ms,
+            total_freeze_ms,
+        );
         Ok(true)
     }
 

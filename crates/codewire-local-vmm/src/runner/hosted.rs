@@ -169,6 +169,18 @@ impl SuspendControl {
         &self,
         operation: Uuid,
     ) -> Result<RestoreBoot, RunnerError> {
+        self.capture_snapshot_while_paused_with_sync(operation, true)
+            .await
+    }
+
+    /// Like [`Self::capture_snapshot_while_paused`], but allows callers whose
+    /// staging tree lives on a local host VFS (and is immediately reflinked
+    /// and unlinked on wake) to skip redundant per-file `fsync()` barriers.
+    pub async fn capture_snapshot_while_paused_with_sync(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> Result<RestoreBoot, RunnerError> {
         let checkpoints = PrivateRoot::open(&self.checkpoints_dir)?;
         for name in checkpoint_tree_names(&checkpoints)? {
             if name == CHECKPOINT_SNAPSHOT || name.starts_with(CHECKPOINT_OUT_PREFIX) {
@@ -189,11 +201,11 @@ impl SuspendControl {
         let seal_started = Instant::now();
         let vmm_for_seal = vmm.clone();
         let memory_mib = self.request.memory_mib;
-        // Offload multi-GiB `fsync` to the blocking pool so sealing never
-        // starves async timeouts or inbound reject loops while preserving full
-        // durability before CSI VolumeSnapshot.
+        // Offload sealing (and multi-GiB `fsync` when `sync_files = true`) to
+        // the blocking pool so it never starves async timeouts or inbound
+        // reject loops.
         let memory_bytes = match tokio::task::spawn_blocking(move || {
-            super::checkpoint::seal_vmm_files(&vmm_for_seal, memory_mib)
+            super::checkpoint::seal_vmm_files_with_sync(&vmm_for_seal, memory_mib, sync_files)
         })
         .await
         {
@@ -216,7 +228,7 @@ impl SuspendControl {
             .map(|meta| meta.blocks().saturating_mul(512))
             .unwrap_or(memory_bytes);
         eprintln!(
-            "standard runtime: captured vm.snapshot in {snapshot_ms} ms (seal {seal_ms} ms, logical {memory_bytes} bytes, allocated {allocated_bytes} bytes)"
+            "standard runtime: captured vm.snapshot in {snapshot_ms} ms (seal {seal_ms} ms, sync {sync_files}, logical {memory_bytes} bytes, allocated {allocated_bytes} bytes)"
         );
         if let Err(error) = PrivateRoot::open(&out).and_then(|out_root| {
             out_root.move_private_directory_to(

@@ -23,6 +23,7 @@ const BOUND: Duration = Duration::from_secs(30);
 #[derive(Clone, Default)]
 struct FakeVm {
     calls: Arc<Mutex<Vec<String>>>,
+    snapshot_sync_flags: Arc<Mutex<Vec<bool>>>,
     fail_freeze: bool,
     fail_snapshot: bool,
     snapshot_entered: Option<Arc<tokio::sync::Notify>>,
@@ -96,6 +97,15 @@ impl PausableVm for FakeVm {
             state_bytes: None,
             sealed_verified: false,
         })
+    }
+
+    async fn capture_snapshot_while_paused_with_sync(
+        &self,
+        operation: Uuid,
+        sync_files: bool,
+    ) -> Result<RestoreBoot, PodRuntimeError> {
+        self.snapshot_sync_flags.lock().unwrap().push(sync_files);
+        self.capture_snapshot_while_paused(operation).await
     }
 
     fn clear_snapshot_files(&self) {
@@ -1958,6 +1968,68 @@ async fn metal_v2_local_persistent_block_device_keeps_live_checkpoint_without_r2
             .join("snapshot-checkpoint")
             .join("generation")
             .is_file()
+    );
+    assert_eq!(
+        *vm.snapshot_sync_flags.lock().unwrap(),
+        vec![false],
+        "local_persistent_checkpoint_store = true must skip redundant staging fsyncs"
+    );
+}
+
+#[tokio::test]
+async fn csi_snapshot_keeps_staging_sync_enabled_while_local_store_skips_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engine");
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let disks = engine
+        .join("vms")
+        .join(super::super::POD_VM_ID.to_string())
+        .join("disks");
+    let ckpt_snap = engine
+        .join("vms")
+        .join(super::super::POD_VM_ID.to_string())
+        .join("checkpoints")
+        .join("snapshot");
+    std::fs::create_dir_all(&disks).unwrap();
+    std::fs::create_dir_all(&ckpt_snap).unwrap();
+    std::fs::write(disks.join("state.raw"), b"state").unwrap();
+    std::fs::write(ckpt_snap.join("config.json"), b"{\"v\":1}").unwrap();
+    std::fs::write(ckpt_snap.join("state.json"), b"{\"s\":1}").unwrap();
+    let mem_bytes = vec![0u8; 4096];
+    std::fs::write(ckpt_snap.join("memory-ranges"), &mem_bytes).unwrap();
+    let config_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("config.json")).unwrap();
+    let state_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("state.json")).unwrap();
+
+    let (mut vm, current, records) = parts();
+    vm.snapshot_hashes = Some((config_sha, state_sha, mem_bytes.len() as u64));
+    let settings = snapshot_settings(Some(&format!("sha256:{}", "e".repeat(64))));
+    let digest = settings.runtime_image_digest.clone().unwrap();
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emitted_sink = Arc::clone(&emitted);
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine,
+            run_directory: run_dir,
+            settings,
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            local_persistent_checkpoint_store: false,
+            emit_line: Box::new(move |line| emitted_sink.lock().unwrap().push(line.to_owned())),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert_eq!(
+        *vm.snapshot_sync_flags.lock().unwrap(),
+        vec![true],
+        "K8s CSI snapshot (local_persistent_checkpoint_store = false) must keep staging fsyncs enabled"
     );
 }
 

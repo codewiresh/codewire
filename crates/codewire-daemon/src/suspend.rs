@@ -27,6 +27,11 @@ use crate::hibernate::{Hibernate, PendingRestore};
 /// How long after answering the daemon waits before it asks for the pause,
 /// so the answer reaches the worker before the workload freezes.
 pub const ANSWER_LEAD: Duration = Duration::from_millis(100);
+/// Shorter answer lead used for live snapshot/checkpoint captures
+/// (`capture_memory = true`), where the RPC reply flushes over local vsock in
+/// sub-millisecond time and 100ms of idle sleep sits directly on the inline
+/// `CreateSnapshot` critical path.
+pub const SNAPSHOT_ANSWER_LEAD: Duration = Duration::from_millis(10);
 /// How often the daemon ticks while it waits for the pause and the wake.
 pub const SUSPEND_TICK: Duration = Duration::from_secs(1);
 /// A tick this much wall-clock time after the one before follows a pause.
@@ -275,8 +280,13 @@ async fn run(ctx: SuspendRun) {
         restore,
         capture_memory,
     } = ctx;
+    let answer_lead = if capture_memory {
+        SNAPSHOT_ANSWER_LEAD
+    } else {
+        ANSWER_LEAD
+    };
     let cancelled_before_pause = tokio::select! {
-        () = tokio::time::sleep(ANSWER_LEAD) => signal.is_woken(),
+        () = tokio::time::sleep(answer_lead) => signal.is_woken(),
         () = signal.notified() => true,
     };
     let paused = if cancelled_before_pause {

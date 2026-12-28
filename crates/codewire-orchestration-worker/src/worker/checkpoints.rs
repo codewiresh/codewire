@@ -173,6 +173,11 @@ pub async fn capture_raw(
     let kube = (placement.namespace != RUNTIME_PROFILE_METAL_V2)
         .then_some(ctx.kube.as_ref())
         .flatten();
+    let quiesce_cfg = if placement.namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2 {
+        QuiesceConfig::for_metal_v2()
+    } else {
+        QuiesceConfig::default()
+    };
     capture_raw_with_kube(
         &ctx.pool,
         kube,
@@ -183,7 +188,7 @@ pub async fn capture_raw(
             class: &class,
             checkpoint_id,
             capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
-            quiesce_cfg: QuiesceConfig::default(),
+            quiesce_cfg,
         },
     )
     .await

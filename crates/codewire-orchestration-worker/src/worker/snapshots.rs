@@ -398,6 +398,11 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
             .as_ref()
             .map(|kube| (kube.clone(), ctx.sandbox_cfg.clone()))
     };
+    let quiesce_cfg = if placement.namespace == RUNTIME_PROFILE_METAL_V2 {
+        QuiesceConfig::for_metal_v2()
+    } else {
+        QuiesceConfig::default()
+    };
     let outcome = capture_raw_inner(
         &ctx.pool,
         runtime.as_ref(),
@@ -407,7 +412,7 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
             class: &class,
             snapshot_id,
             capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
-            quiesce_cfg: QuiesceConfig::default(),
+            quiesce_cfg,
         },
         standby_ctx,
     )
@@ -717,6 +722,7 @@ async fn capture_raw_locked(
     } else {
         backend.namespace.clone()
     };
+    let t_quiesce = tokio::time::Instant::now();
     let captured = match quiesce_source(
         quiescer,
         mode,
@@ -735,6 +741,7 @@ async fn capture_raw_locked(
         QuiesceOutcome::Proceed { captured } => captured,
         QuiesceOutcome::TerminalFailure(failure_code) => return Ok(Some(failure_code)),
     };
+    let quiesce_ms = t_quiesce.elapsed().as_millis() as u64;
     let live_metadata = if source_interception
         && (!source.raw_block || is_standard_or_metal_v2(&row.runtime_profile))
     {
@@ -753,6 +760,7 @@ async fn capture_raw_locked(
             .as_ref()
             .is_some_and(|record| record.verified_clean)
     {
+        let t_create_capture = tokio::time::Instant::now();
         let create_outcome = runtime
             .keep_direct_volume_for(
                 opts.placement,
@@ -762,6 +770,8 @@ async fn capture_raw_locked(
                 opts.class,
             )
             .await?;
+        let create_capture_ms = t_create_capture.elapsed().as_millis() as u64;
+        let t_wait_snapshot = tokio::time::Instant::now();
         let restore_size = runtime
             .wait_snapshot(
                 opts.placement,
@@ -770,6 +780,7 @@ async fn capture_raw_locked(
                 raw_snapshot_wait_timeout(opts.capture_timeout, capture_started.elapsed()),
             )
             .await?;
+        let wait_snapshot_ms = t_wait_snapshot.elapsed().as_millis() as u64;
         let live_json = match create_outcome {
             SnapshotCreateOutcome::Created => live_metadata
                 .as_ref()
@@ -783,6 +794,7 @@ async fn capture_raw_locked(
                 None
             }
         };
+        let t_storage_node = tokio::time::Instant::now();
         let storage_node = match standby_ctx.as_ref() {
             Some((kube, _)) => {
                 resolve_pvc_storage_node(kube, &pod_namespace, &source.pvc_name).await
@@ -798,6 +810,7 @@ async fn capture_raw_locked(
                 .flatten(),
             None => None,
         };
+        let storage_node_ms = t_storage_node.elapsed().as_millis() as u64;
         // Stage zero-RAM CoW standby PVCs before committing `state = 'ready'`
         // so immediate concurrent fanout restores lease these in-flight
         // `'warming'` PVCs instead of missing them and creating duplicate
@@ -830,6 +843,7 @@ async fn capture_raw_locked(
                 );
             }
         }
+        let t_db_commit = tokio::time::Instant::now();
         let sizing = SourceDiskSizingRow {
             runtime_profile: row.runtime_profile.clone(),
             disk_gb: row.disk_gb,
@@ -851,10 +865,17 @@ async fn capture_raw_locked(
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        let db_commit_ms = t_db_commit.elapsed().as_millis() as u64;
         tracing::info!(
             snapshot_id = opts.snapshot_id,
             environment_id,
             storage_node = ?storage_node,
+            quiesce_ms,
+            create_capture_ms,
+            wait_snapshot_ms,
+            storage_node_ms,
+            db_commit_ms,
+            locked_total_ms = capture_started.elapsed().as_millis() as u64,
             "hosted snapshot: direct-kept host-verified live checkpoint without clearing Pod"
         );
         return Ok(None);
@@ -1068,11 +1089,19 @@ async fn capture_raw_inner(
     // VM) runs outside `capture_timeout` and after `tx` has rolled back (or
     // dropped), so the source Sandbox is never left stuck paused or stranded
     // awake on error or timeout.
+    let t_resume = tokio::time::Instant::now();
     let resume_result = resume_guard.resume_now().await;
+    let resume_ms = t_resume.elapsed().as_millis() as u64;
     sleep_lock.release().await;
     if relay_notified {
         quiescer.notify_credential_relay(&environment_id).await;
     }
+    tracing::debug!(
+        snapshot_id,
+        environment_id,
+        resume_ms,
+        "hosted snapshot: post-capture resume finished"
+    );
 
     match capture_result {
         Ok(Ok(None)) => {

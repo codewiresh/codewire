@@ -252,6 +252,17 @@ pub(super) fn write_record_in(
     dir_name: &str,
     record: &HibernateRecord,
 ) -> Result<(), PodRuntimeError> {
+    write_record_in_with_sync(engine_root, dir_name, record, true)
+}
+
+/// Like [`write_record_in`], with optional `fsync()` suppression for ephemeral
+/// local VFS staging that is reflinked immediately in the same kernel VFS.
+pub(super) fn write_record_in_with_sync(
+    engine_root: &Path,
+    dir_name: &str,
+    record: &HibernateRecord,
+    sync: bool,
+) -> Result<(), PodRuntimeError> {
     let root = PrivateRoot::open(engine_root)?;
     let dir = root.path().join(dir_name);
     match fs::create_dir(&dir) {
@@ -263,18 +274,21 @@ pub(super) fn write_record_in(
 
     let bytes = serde_json::to_vec(record)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    write_private_atomic(hib_root.path(), RECORD_FILE_NAME, &bytes)?;
+    write_private_atomic(hib_root.path(), RECORD_FILE_NAME, &bytes, sync)?;
     write_private_atomic(
         hib_root.path(),
         GENERATION_FILE_NAME,
         format!("{}\n", record.restore_generation).as_bytes(),
+        sync,
     )?;
-    sync_dir(hib_root.path())?;
-    sync_dir(root.path())?;
+    if sync {
+        sync_dir(hib_root.path())?;
+        sync_dir(root.path())?;
+    }
     Ok(())
 }
 
-fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8], sync: bool) -> io::Result<()> {
     let staged = dir.join(format!(".{name}.tmp"));
     let _ = fs::remove_file(&staged);
     let mut file = fs::OpenOptions::new()
@@ -284,7 +298,9 @@ fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> 
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&staged)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     drop(file);
     fs::rename(&staged, dir.join(name))?;
     Ok(())

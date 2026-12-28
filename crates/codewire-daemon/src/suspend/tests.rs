@@ -1026,3 +1026,34 @@ async fn credential_bridge_during_answer_lead_does_not_cancel_suspend() {
 
     server.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn capture_memory_suspend_uses_shorter_snapshot_answer_lead() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let suspend_platform = Arc::new(SnapshotFakeSuspend {
+        calls: Mutex::new(Vec::new()),
+        snapshot_answer: Answer::Ok,
+        fallback_answer: Answer::Ok,
+        trigger_restore_on_pause: None,
+    });
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path()).with_suspend_for_test(
+        Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+            .with_own_cgroups(cgroups.path()),
+    );
+
+    let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: true,
+    });
+    req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+    // Fires right after SNAPSHOT_ANSWER_LEAD (10ms), well before plain ANSWER_LEAD (100ms).
+    run_for(SNAPSHOT_ANSWER_LEAD + Duration::from_millis(5)).await;
+    assert_eq!(suspend_platform.calls(), ["hold", "ask-snapshot"]);
+}

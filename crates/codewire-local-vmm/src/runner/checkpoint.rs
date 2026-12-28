@@ -423,6 +423,19 @@ pub(super) fn vmm_exit_wait(discard_guest_state: bool) -> Duration {
 /// Sync the VMM's checkpoint files and their directory, make the files
 /// read-only (0400), and return the memory image size in bytes.
 pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerError> {
+    seal_vmm_files_with_sync(vmm, memory_mib, true)
+}
+
+/// Seal the VMM's checkpoint files (`0400`) and return the memory image size
+/// in bytes. When `sync` is `false` (ephemeral Metal V2 host staging that is
+/// immediately reflinked through the same kernel VFS and unlinked on wake),
+/// skips per-file `fsync()` barriers on multi-GiB `memory-ranges` while
+/// preserving every permission and existence check.
+pub(super) fn seal_vmm_files_with_sync(
+    vmm: &Path,
+    memory_mib: u32,
+    sync: bool,
+) -> Result<u64, RunnerError> {
     #[cfg(target_os = "linux")]
     let _ = memory_mib;
     for name in CHECKPOINT_VMM_FILES {
@@ -434,7 +447,9 @@ pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerE
         let file = File::open(&path).map_err(io_error)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
+        if sync {
+            file.sync_all().map_err(io_error)?;
+        }
     }
     for name in CHECKPOINT_VMM_OPTIONAL_FILES {
         let path = vmm.join(name);
@@ -446,7 +461,9 @@ pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerE
                 };
                 file.set_permissions(std::fs::Permissions::from_mode(0o400))
                     .map_err(io_error)?;
-                file.sync_all().map_err(io_error)?;
+                if sync {
+                    file.sync_all().map_err(io_error)?;
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
@@ -465,12 +482,14 @@ pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerE
         .len();
     #[cfg(target_os = "macos")]
     let memory_bytes = u64::from(memory_mib) << 20;
-    File::open(vmm)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| PathError::Io {
-            path: vmm.to_owned(),
-            source,
-        })?;
+    if sync {
+        File::open(vmm)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|source| PathError::Io {
+                path: vmm.to_owned(),
+                source,
+            })?;
+    }
     Ok(memory_bytes)
 }
 

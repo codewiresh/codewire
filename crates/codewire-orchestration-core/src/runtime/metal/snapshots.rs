@@ -184,6 +184,25 @@ impl MetalDriver {
             .insert(capture_name.to_owned(), idx);
     }
 
+    pub(super) fn cache_capture_record(&self, capture_name: &str, record: CaptureRecord) {
+        let mut cache = self
+            .capture_record_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= 1024 && !cache.contains_key(capture_name) {
+            cache.clear();
+        }
+        cache.insert(capture_name.to_owned(), record);
+    }
+
+    pub(super) fn cached_capture_record(&self, capture_name: &str) -> Option<CaptureRecord> {
+        self.capture_record_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(capture_name)
+            .cloned()
+    }
+
     pub(super) fn forget_capture_endpoints(&self, kept_name: &str) {
         let mut idx = self
             .capture_index
@@ -192,6 +211,13 @@ impl MetalDriver {
         idx.remove(kept_name);
         idx.remove(&format!("{kept_name}-raw"));
         idx.remove(&format!("{kept_name}-clear"));
+        let mut cache = self
+            .capture_record_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.remove(kept_name);
+        cache.remove(&format!("{kept_name}-raw"));
+        cache.remove(&format!("{kept_name}-clear"));
     }
 
     pub(super) async fn find_capture(
@@ -430,8 +456,10 @@ impl MetalDriver {
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
         let record: CaptureRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
+        let already_exists = record.already_exists;
         self.record_capture_endpoint(&capture_name, idx);
-        if record.already_exists {
+        self.cache_capture_record(&capture_name, record);
+        if already_exists {
             Ok(SnapshotCreateOutcome::AlreadyExists)
         } else {
             Ok(SnapshotCreateOutcome::Created)
@@ -446,9 +474,19 @@ impl MetalDriver {
         timeout: Duration,
     ) -> anyhow::Result<String> {
         let capture_name = capture_name_for_stage(kind, capture_id, stage);
+        let expected_stage = match stage {
+            CaptureStage::Raw => CaptureStageKind::Raw,
+            CaptureStage::Kept => CaptureStageKind::Kept,
+        };
+        if let Some(rec) = self.cached_capture_record(&capture_name)
+            && rec.stage == expected_stage
+        {
+            return Ok(rec.size_bytes.to_string());
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some((_, rec)) = self.find_capture(&capture_name).await? {
+                self.cache_capture_record(&capture_name, rec.clone());
                 return Ok(rec.size_bytes.to_string());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -647,6 +685,9 @@ impl MetalDriver {
         capture_id: &str,
     ) -> anyhow::Result<Option<String>> {
         let kept_name = kept_capture_name(kind, capture_id);
+        if let Some(rec) = self.cached_capture_record(&kept_name) {
+            return Ok(Some(rec.node_name));
+        }
         Ok(self
             .find_capture_best_effort(&kept_name)
             .await
@@ -714,6 +755,7 @@ impl MetalDriver {
             .with_context(|| format!("POST {url} status"))?;
         let record: CaptureRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
         self.record_capture_endpoint(capture_name, idx);
+        self.cache_capture_record(capture_name, record.clone());
         Ok(record)
     }
 
@@ -1995,5 +2037,80 @@ mod tests {
             .expect("restore must fall back to node-1 via R2 when node-0 is full");
         assert_eq!(created.node_name.as_deref(), Some("metal-full-1"));
         assert_eq!(r2_state.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn metal_create_capture_caches_record_for_zero_hop_wait_and_storage_node() {
+        let (_dir, url) = spawn_named_worker("metal-cache-node", "tok-cache", 4).await;
+        let driver = make_multi_node_driver(vec![("metal-cache-node", url)], "tok-cache");
+        let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+        let claim = driver
+            .claim_with_details(&placement, &claim_opts("env-cache-src", None))
+            .await
+            .expect("create source VM");
+        let volume = driver
+            .volume(
+                &placement,
+                &VolumeRef {
+                    claim_name: claim.claim.name.clone(),
+                    claim_uid: claim.claim.uid.clone(),
+                    recorded_pvc_name: None,
+                    recorded_pvc_uid: None,
+                },
+            )
+            .await
+            .expect("source volume");
+
+        let outcome = driver
+            .keep_direct_volume_for(
+                &placement,
+                CaptureKind::Snapshot,
+                "snap-cache-1",
+                &volume,
+                "",
+            )
+            .await
+            .expect("direct keep capture");
+        assert_eq!(outcome, SnapshotCreateOutcome::Created);
+
+        let kept_name = kept_capture_name(CaptureKind::Snapshot, "snap-cache-1");
+        let cached = driver
+            .cached_capture_record(&kept_name)
+            .expect("POST /v1/captures must populate capture_record_cache");
+        assert_eq!(cached.stage, CaptureStageKind::Kept);
+        assert_eq!(cached.node_name, "metal-cache-node");
+
+        let wait_size = driver
+            .wait_snapshot_for(
+                &placement,
+                CaptureKind::Snapshot,
+                "snap-cache-1",
+                CaptureStage::Kept,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("wait_snapshot served from cache");
+        assert_eq!(wait_size, cached.size_bytes.to_string());
+
+        let node = driver
+            .capture_storage_node(&placement, CaptureKind::Snapshot, "snap-cache-1")
+            .await
+            .expect("capture_storage_node served from cache");
+        assert_eq!(node.as_deref(), Some("metal-cache-node"));
+
+        driver
+            .delete_capture_for(
+                &placement,
+                CaptureKind::Snapshot,
+                "snap-cache-1",
+                KeptSnapshot::Delete,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("delete capture");
+        assert!(
+            driver.cached_capture_record(&kept_name).is_none(),
+            "delete_capture must evict capture_record_cache"
+        );
     }
 }
