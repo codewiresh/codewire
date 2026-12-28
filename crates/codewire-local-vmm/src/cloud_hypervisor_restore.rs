@@ -7,9 +7,9 @@
 //! produces for a local or hosted VM: the Codewire disks by id with their
 //! read-only flags, one hybrid vsock device, no network, filesystem or
 //! passthrough device, private or expected shared anonymous memory without
-//! hugepages or zones, a discarded serial console, Landlock with exactly one
-//! rule. It then rewrites every host path to the restoring VM's own, and
-//! refuses the result if any absolute path in it is not one of those.
+//! hugepages or zones, a discarded serial console, Landlock with one or two
+//! `rw` path rules. It then rewrites every host path to the restoring VM's own,
+//! and refuses the result if any absolute path in it is not one of those.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -415,19 +415,16 @@ pub(crate) fn admit_and_rewrite(
     }
     vsock.insert("socket".to_owned(), path_value(&target.vsock_socket)?);
 
-    // Landlock rules: when `hotplug_volumes_dir` is None, strictly 1 rule
-    // (the checkpoint directory). When `Some`, admits 1 (legacy snapshot) or
-    // 2 rules and rewrites them to `[checkpoint_dir, hotplug_volumes_dir]`.
+    // Landlock rules: admit 1 (checkpoint dir) or 2 (checkpoint dir +
+    // warm-standby hotplug volumes dir) valid `rw` path rules, then replace
+    // them strictly with `[target.checkpoint_dir]` (or `[target.checkpoint_dir,
+    // volumes_dir]` when `hotplug_volumes_dir` is `Some`) so unused hotplug
+    // rules are stripped on restore.
     let rules = root
         .get_mut("landlock_rules")
         .and_then(Value::as_array_mut)
         .ok_or(RestoreConfigError::Refused("no Landlock rule"))?;
-    let max_rules = if target.hotplug_volumes_dir.is_some() {
-        2
-    } else {
-        1
-    };
-    if rules.is_empty() || rules.len() > max_rules {
+    if rules.is_empty() || rules.len() > 2 {
         return refuse("it has other Landlock rules");
     }
     for rule in rules.iter() {
@@ -697,10 +694,9 @@ mod tests {
             Box::new(|config| config["cpus"]["boot_vcpus"] = 4.into()),
             Box::new(|config| config["landlock_enable"] = false.into()),
             Box::new(|config| {
-                config["landlock_rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"path": "/", "access": "rw"}))
+                let rules = config["landlock_rules"].as_array_mut().unwrap();
+                rules.push(serde_json::json!({"path": "/old/volumes", "access": "rw"}));
+                rules.push(serde_json::json!({"path": "/", "access": "rw"}));
             }),
             Box::new(|config| config["serial"]["mode"] = "File".into()),
             Box::new(|config| config["rng"]["src"] = "/dev/random".into()),
@@ -1138,47 +1134,94 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_restore_config_preserves_and_rewrites_optional_hotplug_volumes_landlock_rule() {
+    fn rewrite_restore_config_admits_one_or_two_landlock_rules_and_rewrites_to_target() {
+        let none_target = target();
         let mut with_vols = target();
         with_vols.hotplug_volumes_dir = Some(PathBuf::from("/var/lib/cw-metal-worker/volumes"));
 
-        // Rewriting a 1-rule checkpoint adds the target hotplug_volumes_dir rule.
-        let admitted = admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &with_vols)
-            .expect("restore with hotplug_volumes_dir must succeed");
-        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
-        assert_eq!(
-            rewritten["landlock_rules"],
-            serde_json::json!([
-                { "path": "/state/vms/new/checkpoints", "access": "rw" },
-                { "path": "/var/lib/cw-metal-worker/volumes", "access": "rw" },
-            ])
-        );
+        let expected_one = serde_json::json!([
+            { "path": "/state/vms/new/checkpoints", "access": "rw" },
+        ]);
+        let expected_two = serde_json::json!([
+            { "path": "/state/vms/new/checkpoints", "access": "rw" },
+            { "path": "/var/lib/cw-metal-worker/volumes", "access": "rw" },
+        ]);
 
-        // Rewriting a 2-rule checkpoint also succeeds and rewrites both paths.
+        // 1-rule snapshot -> None target succeeds and rewrites to 1 rule.
+        let one_to_none =
+            admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &none_target)
+                .expect("1-rule snapshot -> None target must succeed");
+        let one_to_none_json: Value = serde_json::from_slice(&one_to_none.config_json).unwrap();
+        assert_eq!(one_to_none_json["landlock_rules"], expected_one);
+
+        // 1-rule snapshot -> Some target succeeds and rewrites to 2 rules.
+        let one_to_some = admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &with_vols)
+            .expect("1-rule snapshot -> Some target must succeed");
+        let one_to_some_json: Value = serde_json::from_slice(&one_to_some.config_json).unwrap();
+        assert_eq!(one_to_some_json["landlock_rules"], expected_two);
+
+        // 2-rule warm-standby snapshot -> None target succeeds, rewrites to 1
+        // rule, and strips the unused hotplug volumes rule.
         let mut two_rule_captured = captured();
         two_rule_captured["landlock_rules"] = serde_json::json!([
             { "path": "/state/vms/old/checkpoints", "access": "rw" },
             { "path": "/old/volumes", "access": "rw" },
         ]);
-        let admitted_two =
+        let two_to_none = admit_and_rewrite(
+            &serde_json::to_vec(&two_rule_captured).unwrap(),
+            &none_target,
+        )
+        .expect("2-rule warm-standby snapshot -> None target must succeed");
+        let two_to_none_json: Value = serde_json::from_slice(&two_to_none.config_json).unwrap();
+        assert_eq!(two_to_none_json["landlock_rules"], expected_one);
+
+        // 2-rule snapshot -> Some target succeeds and rewrites both paths.
+        let two_to_some =
             admit_and_rewrite(&serde_json::to_vec(&two_rule_captured).unwrap(), &with_vols)
-                .expect("2-rule checkpoint restore must succeed");
-        let rewritten_two: Value = serde_json::from_slice(&admitted_two.config_json).unwrap();
-        assert_eq!(rewritten_two["landlock_rules"], rewritten["landlock_rules"]);
+                .expect("2-rule snapshot -> Some target must succeed");
+        let two_to_some_json: Value = serde_json::from_slice(&two_to_some.config_json).unwrap();
+        assert_eq!(two_to_some_json["landlock_rules"], expected_two);
 
-        // Restoring a 2-rule checkpoint onto a target with hotplug_volumes_dir = None
-        // must fail closed (never silently accept extra Landlock rules).
-        assert!(
-            admit_and_rewrite(&serde_json::to_vec(&two_rule_captured).unwrap(), &target()).is_err()
-        );
-
-        // More than 2 rules in captured config must fail closed.
-        let mut three_rules = captured();
-        three_rules["landlock_rules"] = serde_json::json!([
-            { "path": "/state/vms/old/checkpoints", "access": "rw" },
-            { "path": "/old/volumes", "access": "rw" },
-            { "path": "/etc", "access": "rw" },
-        ]);
-        assert!(admit_and_rewrite(&serde_json::to_vec(&three_rules).unwrap(), &with_vols).is_err());
+        // 0-rule, 3-rule, non-rw, extra-key, and malformed rules are refused
+        // for both None and Some targets.
+        let bad_rule_sets = [
+            serde_json::json!([]),
+            serde_json::json!([
+                { "path": "/state/vms/old/checkpoints", "access": "rw" },
+                { "path": "/old/volumes", "access": "rw" },
+                { "path": "/etc", "access": "rw" },
+            ]),
+            serde_json::json!([
+                { "path": "/state/vms/old/checkpoints", "access": "ro" },
+            ]),
+            serde_json::json!([
+                { "path": "/state/vms/old/checkpoints", "access": "rw" },
+                { "path": "/old/volumes", "access": "ro" },
+            ]),
+            serde_json::json!([
+                { "path": "/state/vms/old/checkpoints", "access": "rw", "extra": true },
+            ]),
+            serde_json::json!([
+                { "path": "/state/vms/old/checkpoints", "access": "rw" },
+                { "path": "/old/volumes", "access": "rw", "extra": true },
+            ]),
+            serde_json::json!([
+                { "path": 123, "access": "rw" },
+            ]),
+            serde_json::json!(["not-an-object",]),
+        ];
+        for bad_rules in bad_rule_sets {
+            let mut bad_config = captured();
+            bad_config["landlock_rules"] = bad_rules.clone();
+            let encoded = serde_json::to_vec(&bad_config).unwrap();
+            assert!(
+                admit_and_rewrite(&encoded, &none_target).is_err(),
+                "expected refusal on None target for {bad_rules}"
+            );
+            assert!(
+                admit_and_rewrite(&encoded, &with_vols).is_err(),
+                "expected refusal on Some target for {bad_rules}"
+            );
+        }
     }
 }
