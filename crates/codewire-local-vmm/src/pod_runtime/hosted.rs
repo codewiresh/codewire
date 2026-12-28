@@ -475,8 +475,42 @@ pub(super) async fn hand_over_with_ack(
     settings: HostedSettings,
     tokens: HostedTokens,
 ) -> Result<TokensAck, PodRuntimeError> {
-    send_settings_only(running, settings).await?;
-    send_tokens_with_ack(running, tokens).await
+    hand_over_with_ack_handle(&running.hosted_control_handle(), settings, tokens).await
+}
+
+/// Sends the settings and first tokens over a cloned
+/// [`crate::runner::HostedControlHandle`], allowing ColdBoot to overlap
+/// hosted handover with `RunningVm::start_network_worker`.
+pub(super) async fn hand_over_with_ack_handle(
+    handle: &crate::runner::HostedControlHandle,
+    settings: HostedSettings,
+    tokens: HostedTokens,
+) -> Result<TokensAck, PodRuntimeError> {
+    send_settings_with_retry(
+        settings,
+        HAND_OVER_TIMEOUT,
+        HAND_OVER_RETRY,
+        |message| async move { handle.send_hosted(&message).await },
+    )
+    .await?;
+    let has_inline = tokens.inline_binding.is_some();
+    match handle
+        .send_hosted_with_ack(&HostedMessage::Tokens(tokens.clone()))
+        .await
+    {
+        Ok(ack) => Ok(ack),
+        Err(
+            crate::runner::HostedSendError::Io(_)
+            | crate::runner::HostedSendError::Protocol(_)
+            | crate::runner::HostedSendError::NotApplied,
+        ) if has_inline => {
+            let mut fallback = tokens;
+            fallback.inline_binding = None;
+            handle.send_hosted(&HostedMessage::Tokens(fallback)).await?;
+            Ok(TokensAck::default())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Sends an authenticated [`HostedMessage::AttachVolumes`] request to a

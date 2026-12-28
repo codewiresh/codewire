@@ -1909,7 +1909,7 @@ pub(super) fn wait_until_ready(
                 format_ready_failure_diagnostics(&diagnostics)
             );
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(1));
     }
     if super::systemd_init::should_wait_for_user_manager_before_ready(
         super::systemd_init::hosted_user_manager_expected(),

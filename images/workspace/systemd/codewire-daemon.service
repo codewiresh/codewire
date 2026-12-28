@@ -1,11 +1,14 @@
 # The environment daemon as a systemd service (docs/dev/SYSTEMD-WORKSPACE.md).
 [Unit]
 Description=Codewire environment daemon
+DefaultDependencies=no
 ConditionPathExists=/codewire/run
-# Sessions use the workspace user's manager (XDG_RUNTIME_DIR), so it starts
-# first; the daemon still starts if it fails.
+After=local-fs.target
+Before=shutdown.target
+Conflicts=shutdown.target
+# Pull in the workspace user's manager in parallel so XDG_RUNTIME_DIR comes up
+# alongside the daemon without blocking daemon startup on it.
 Wants=user@1000.service
-After=user@1000.service
 
 [Service]
 Type=exec

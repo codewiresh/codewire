@@ -134,6 +134,9 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         .ok()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
     #[cfg(target_os = "linux")]
+    let allow_inline_activation =
+        allow_inline_egress_activation(measured, inline_binding_pubkey.as_deref());
+    #[cfg(target_os = "linux")]
     let (egress_activation_tx, egress_activation_rx) =
         tokio::sync::watch::channel(hosted_egress::EgressActivation::Pending);
     #[cfg(target_os = "linux")]
@@ -169,7 +172,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                     let (trust, handle) = hosted_egress::start_with_inline_activation(
                         egress,
                         health.unwrap_or_default(),
-                        preboot_standby,
+                        allow_inline_activation,
                         egress_activation_rx,
                         self_check_passed,
                     )
@@ -324,26 +327,33 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         // Intercepted sandboxes must never claim daemon readiness in TokensAck
         // before `check.finish()` receives and installs the per-Pod interception
         // CA from `cw-egress` (`EgressService::Admit`). Non-intercepted
-        // sandboxes defer writing `daemon_ready = true` until `check.finish()`,
-        // trust installation, and TCP listener bind have actually succeeded.
-        let daemon_ready = self_check_ok && !bound.binding.interception();
-        if daemon_ready {
+        // sandboxes (both pre-booted standbys and inline-bound ColdBoot) defer
+        // writing `inline-bind-ack.json` until `check.finish()`, trust
+        // installation, and TCP listener bind have actually succeeded, then
+        // observe the post-`check.finish()` self-check status.
+        if should_defer_inline_bind_ack(
+            bound.binding.interception(),
+            allow_inline_activation,
+            self_check_ok,
+        ) {
             let ack_paths = paths.clone();
             let ack_env_id = bound.binding.environment_id().to_string();
             let ack_pod_uid = pod_uid.clone();
             let ack_generation = bound.binding.operation_generation();
             let ack_host_key = inline_ack_host_key.clone();
             let ack_stream = inline_ack_stream;
+            let ack_self_check = std::sync::Arc::clone(&egress_self_check_passed);
             pending_inline_ack = Some(Box::new(move || {
+                let checked = ack_self_check.load(std::sync::atomic::Ordering::Acquire);
                 write_inline_bind_ack(
                     &ack_paths,
                     &ack_env_id,
                     &ack_pod_uid,
                     ack_generation,
                     ack_host_key.as_deref(),
-                    self_check_ok,
+                    checked,
                     defaults_generation,
-                    true,
+                    checked,
                     ack_stream,
                 );
             }));
@@ -409,6 +419,31 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         })
     })
     .await
+}
+
+/// Whether inline-binding egress activation is permitted for this daemon boot.
+/// Enabled on both pre-booted standbys and non-confidential ColdBoot when an
+/// immutable Ed25519 inline-binding pubkey is present; strictly disabled for
+/// confidential SEV-SNP (`measured == true`) boots.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn allow_inline_egress_activation(
+    measured: bool,
+    inline_binding_pubkey: Option<&str>,
+) -> bool {
+    !measured && inline_binding_pubkey.is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Whether `inline-bind-ack.json` should be deferred until `check.finish()` and
+/// TCP listener bind succeed so `TokensAck` reports `daemon_ready = true`.
+/// Always `false` for intercepted sandboxes (which must wait for `cw-egress`
+/// `Admit` CA delivery before claiming readiness).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn should_defer_inline_bind_ack(
+    interception: bool,
+    allow_inline_activation: bool,
+    self_check_ok: bool,
+) -> bool {
+    !interception && (self_check_ok || allow_inline_activation)
 }
 
 #[allow(dead_code)]
@@ -1548,5 +1583,34 @@ mod tests {
             TOKEN
         );
         assert!(pod_paths.has_installed_binding());
+    }
+
+    #[test]
+    fn inline_egress_activation_enables_cold_boot_and_excludes_confidential() {
+        let pubkey = Some("a".repeat(64));
+        // Standard non-confidential ColdBoot / standby with immutable pubkey enables inline egress activation.
+        assert!(super::allow_inline_egress_activation(
+            false,
+            pubkey.as_deref()
+        ));
+        // Missing or blank pubkey disables inline egress activation.
+        assert!(!super::allow_inline_egress_activation(false, None));
+        assert!(!super::allow_inline_egress_activation(false, Some("   ")));
+        // Confidential SEV-SNP (`measured = true`) strictly bypasses inline egress activation.
+        assert!(!super::allow_inline_egress_activation(
+            true,
+            pubkey.as_deref()
+        ));
+
+        // Non-intercepted ColdBoot defers inline-bind-ack until check.finish() + listener bind,
+        // even before the concurrent self-check finishes.
+        assert!(super::should_defer_inline_bind_ack(false, true, false));
+        // Pre-booted standby with self-check already passed also defers until listener bind.
+        assert!(super::should_defer_inline_bind_ack(false, true, true));
+        // Intercepted sandboxes never defer/claim daemon_ready=true before cw-egress Admit CA delivery.
+        assert!(!super::should_defer_inline_bind_ack(true, true, true));
+        assert!(!super::should_defer_inline_bind_ack(true, true, false));
+        // Without inline activation or prior self-check, do not defer.
+        assert!(!super::should_defer_inline_bind_ack(false, false, false));
     }
 }

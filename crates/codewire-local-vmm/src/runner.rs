@@ -113,6 +113,8 @@ mod hosted;
 #[cfg(target_os = "linux")]
 mod live_migration;
 #[cfg(target_os = "linux")]
+pub(crate) use hosted::HostedControlHandle;
+#[cfg(target_os = "linux")]
 pub use hosted::{HostedSendError, SuspendControl};
 #[cfg(target_os = "linux")]
 pub use live_migration::ReceivingVm;

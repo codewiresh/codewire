@@ -422,3 +422,35 @@ fn parallel_readiness_preserves_docker_socket_activation_cgroup_v1_v2_and_dev_fu
     assert_eq!(fuse["minor"], 229);
     assert_eq!(fuse["fileMode"], 0o666);
 }
+
+#[test]
+fn workspace_codewire_daemon_service_boots_early_in_parallel_with_user_manager() {
+    let unit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../images/workspace/systemd/codewire-daemon.service");
+    let content = fs::read_to_string(&unit_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", unit_path.display()));
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+
+    assert!(
+        lines.contains(&"DefaultDependencies=no"),
+        "codewire-daemon.service must set DefaultDependencies=no so it starts early in parallel"
+    );
+    assert!(
+        lines.contains(&"After=local-fs.target"),
+        "codewire-daemon.service must order only after local-fs.target"
+    );
+    assert!(
+        lines.contains(&"Before=shutdown.target") && lines.contains(&"Conflicts=shutdown.target"),
+        "codewire-daemon.service must preserve clean shutdown ordering under DefaultDependencies=no"
+    );
+    assert!(
+        lines.contains(&"Wants=user@1000.service"),
+        "codewire-daemon.service must pull in user@1000.service in parallel"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("After=") && line.contains("user@1000.service")),
+        "codewire-daemon.service must not block startup behind After=user@1000.service"
+    );
+}

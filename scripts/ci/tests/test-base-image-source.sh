@@ -190,6 +190,16 @@ grep -qF '      systemd systemd-sysv dbus dbus-user-session libpam-systemd && \'
   fail 'workspace image does not install systemd packages directly'
 grep -qxF 'COPY --chown=0:0 --chmod=0644 images/workspace/systemd/codewire-daemon.service /etc/systemd/system/codewire-daemon.service' \
   "$workspace_dockerfile" || fail 'workspace image does not install codewire-daemon.service'
+daemon_unit="$ROOT/images/workspace/systemd/codewire-daemon.service"
+grep -qxF 'DefaultDependencies=no' "$daemon_unit" ||
+  fail 'codewire-daemon.service must set DefaultDependencies=no for early parallel boot'
+grep -qxF 'After=local-fs.target' "$daemon_unit" ||
+  fail 'codewire-daemon.service must order only after local-fs.target'
+grep -qxF 'Wants=user@1000.service' "$daemon_unit" ||
+  fail 'codewire-daemon.service must pull in user@1000.service in parallel'
+if grep -qE '^After=.*user@1000\.service' "$daemon_unit"; then
+  fail 'codewire-daemon.service must not block startup behind After=user@1000.service'
+fi
 grep -qxF 'USER codewire' "$workspace_dockerfile" ||
   fail 'workspace image must still finish as USER codewire for non-systemd runtimes'
 python3 - "$workspace_dockerfile" <<'PY' ||

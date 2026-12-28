@@ -491,20 +491,21 @@ pub(crate) async fn start(
     start_with_inline_activation(settings, refusal, false, rx, passed).await
 }
 
-/// Like [`start`], supporting pre-boot warm-standby lockdown self-checks and
-/// inline-binding egress activation (#8109).
+/// Like [`start`], supporting pre-boot warm-standby and non-confidential
+/// ColdBoot lockdown self-checks with inline-binding egress activation (#8109).
 ///
-/// In a pre-booted warm standby (`preboot_standby = true`), the routing and
-/// lockdown self-check runs immediately while idle before claim; if it fails,
-/// the standby fails closed and exits. Once it passes, an inline-bound plain
-/// non-intercepted claim unblocks serving immediately with `EgressTrust::None`
-/// while the background egress task connects to `cw-egress` with `pinned =
-/// Some(EgressTrust::None)` (refusing to bridge if `cw-egress` ever returns a
-/// different trust).
+/// When `allow_inline_activation` is `true` (non-confidential pre-booted
+/// standby or non-confidential ColdBoot carrying an immutable Ed25519
+/// inline-binding pubkey), the routing and lockdown self-check runs immediately
+/// in parallel with binding; if it fails, the daemon fails closed and exits
+/// unbound. Once it passes, an inline-bound plain non-intercepted boot unblocks
+/// serving immediately with `EgressTrust::None` while the background egress
+/// task connects to `cw-egress` with `pinned = Some(EgressTrust::None)`
+/// (refusing to bridge if `cw-egress` ever returns a different trust).
 pub(crate) async fn start_with_inline_activation(
     settings: EgressSettings,
     refusal: codewire_daemon::platform_refusal::PlatformRefusal,
-    preboot_standby: bool,
+    allow_inline_activation: bool,
     mut activation_rx: tokio::sync::watch::Receiver<EgressActivation>,
     self_check_passed: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<(EgressTrust, EgressHandle)> {
@@ -518,7 +519,7 @@ pub(crate) async fn start_with_inline_activation(
         tun: Arc::clone(&tun),
         task: Mutex::new(None),
     };
-    if !preboot_standby {
+    if !allow_inline_activation {
         let trust = handle.restart(settings, refusal).await?;
         return Ok((trust, handle));
     }
@@ -536,24 +537,21 @@ pub(crate) async fn start_with_inline_activation(
         let routing_log = Mutex::new(RoundLog::default());
         let token_path = std::path::Path::new(EGRESS_TOKEN_PATH);
 
-        // If the egress token has not arrived yet, run the lockdown self-check
-        // right now while the warm standby sits idle so claim never pays for
-        // routing/probe checks or the cw-egress Admit RTT on plain creates.
-        let mut preboot_ok = false;
-        if tokio::fs::try_exists(token_path).await.ok() == Some(false) {
-            match run_self_check(&routing_log, dns).await {
-                SelfCheck::Passed => {
-                    preboot_ok = true;
-                    self_check_passed.store(true, std::sync::atomic::Ordering::Release);
-                    tracing::info!("pre-boot standby egress lockdown self-check passed");
-                }
-                SelfCheck::Failed(reason) => {
-                    tracing::error!(
-                        ?reason,
-                        "pre-boot standby egress lockdown self-check failed; failing closed"
-                    );
-                    return;
-                }
+        // Run the lockdown self-check immediately (while idle on pre-boot
+        // standbys, or in parallel with inline binding verification on
+        // ColdBoot) so plain non-intercepted inline-bound boots never block
+        // serving on the `cw-egress` Admit RTT.
+        match run_self_check(&routing_log, dns).await {
+            SelfCheck::Passed => {
+                self_check_passed.store(true, std::sync::atomic::Ordering::Release);
+                tracing::info!("inline-activation egress lockdown self-check passed");
+            }
+            SelfCheck::Failed(reason) => {
+                tracing::error!(
+                    ?reason,
+                    "inline-activation egress lockdown self-check failed; failing closed"
+                );
+                return;
             }
         }
 
@@ -565,12 +563,11 @@ pub(crate) async fn start_with_inline_activation(
         let effective_pod_uid = activation
             .map(|act| act.pod_uid)
             .unwrap_or(settings.pod_uid);
-        let initial_pinned = if preboot_ok && activation.is_some_and(|act| act.skip_handshake_gate)
-        {
-            // Lockdown self-check already passed and the signed inline binding
-            // proved interception is off (`EgressTrust::None`). Unblock
-            // `serve_after` immediately and pin `EgressTrust::None` so the
-            // background `cw-egress` stream fails closed on any trust mismatch.
+        let initial_pinned = if activation.is_some_and(|act| act.skip_handshake_gate) {
+            // Lockdown self-check passed and the signed inline binding proved
+            // interception is off (`EgressTrust::None`). Unblock `serve_after`
+            // immediately and pin `EgressTrust::None` so the background
+            // `cw-egress` stream fails closed on any trust mismatch.
             events.egress_trust(&EgressTrust::None);
             events.ready();
             Some(EgressTrust::None)

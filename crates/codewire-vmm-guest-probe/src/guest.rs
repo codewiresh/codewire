@@ -5702,7 +5702,7 @@ fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()
             let _ = child.wait();
             bail!("guest-local Docker daemon readiness timed out");
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
 }
 

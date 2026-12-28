@@ -595,11 +595,20 @@ async fn init_metal_hosted_runner(
     Ok((runner, catalog))
 }
 
-async fn boot_standby_with_runner(
+struct StartedMetalVm {
+    runner: CloudHypervisorRunner,
+    running: RunningVm,
+    log_forwarder: guest_log::GuestLogForwarder,
+    boot: sleep::MetalVmBootContext,
+    runner_init_ms: u128,
+    prepare_ms: u128,
+    start_ms: u128,
+}
+
+async fn start_metal_hosted_vm(
     cfg: &MetalHostedGuestConfig,
     spec: &MetalHostedStandbySpec,
-) -> Result<(CloudHypervisorRunner, MetalHostedStandbyVm), PodRuntimeError> {
-    let t_boot = Instant::now();
+) -> Result<StartedMetalVm, PodRuntimeError> {
     let engine_root = ensure_private_dir(&spec.engine_root)?;
     let run_directory = ensure_private_dir(&engine_root.join("run"))?;
     let paths = PodPaths {
@@ -733,7 +742,7 @@ async fn boot_standby_with_runner(
     let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     let t_start = Instant::now();
-    let mut running = match runner.start(prepared).await {
+    let running = match runner.start(prepared).await {
         Ok(running) => running,
         Err(error) => {
             log_forwarder.abort();
@@ -741,6 +750,38 @@ async fn boot_standby_with_runner(
         }
     };
     let start_ms = t_start.elapsed().as_millis();
+
+    Ok(StartedMetalVm {
+        runner,
+        running,
+        log_forwarder,
+        boot: sleep::MetalVmBootContext {
+            runner: None,
+            engine_root,
+            settings,
+            image,
+            runtime_root: cfg.runtime_root.clone(),
+        },
+        runner_init_ms,
+        prepare_ms,
+        start_ms,
+    })
+}
+
+async fn boot_standby_with_runner(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedStandbySpec,
+) -> Result<(CloudHypervisorRunner, MetalHostedStandbyVm), PodRuntimeError> {
+    let t_boot = Instant::now();
+    let StartedMetalVm {
+        runner,
+        mut running,
+        log_forwarder,
+        boot,
+        runner_init_ms,
+        prepare_ms,
+        start_ms,
+    } = start_metal_hosted_vm(cfg, spec).await?;
 
     // Start the per-VM platform-peer network worker during standby (zero tenant
     // state: it only forwards static platform peers) so guest-probe's network
@@ -812,13 +853,7 @@ async fn boot_standby_with_runner(
             running,
             log_forwarder,
             prebooted_claim_uid,
-            boot: sleep::MetalVmBootContext {
-                runner: None,
-                engine_root,
-                settings,
-                image,
-                runtime_root: cfg.runtime_root.clone(),
-            },
+            boot,
         },
     ))
 }
@@ -1021,9 +1056,10 @@ pub async fn boot_metal_hosted_vm_with_records(
     spec: &MetalHostedVmSpec,
     record_sink: MetalRecordSink,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
+    let t_total = Instant::now();
     // Validate settings and tokens up front before booting Cloud Hypervisor so
     // bad specs fail fast without spinning up a VM.
-    let _ = build_hosted_settings(cfg, spec)?;
+    let hosted_settings = build_hosted_settings(cfg, spec)?;
     let tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
@@ -1049,7 +1085,15 @@ pub async fn boot_metal_hosted_vm_with_records(
         crate::pod_runtime::snapshot_checkpoint::clear_all_restore_artifacts(&spec.engine_root);
     }
 
-    let standby = boot_metal_hosted_standby(
+    let StartedMetalVm {
+        runner: _runner,
+        mut running,
+        log_forwarder,
+        boot,
+        runner_init_ms,
+        prepare_ms,
+        start_ms,
+    } = start_metal_hosted_vm(
         cfg,
         &MetalHostedStandbySpec {
             engine_root: spec.engine_root.clone(),
@@ -1064,7 +1108,74 @@ pub async fn boot_metal_hosted_vm_with_records(
         },
     )
     .await?;
-    activate_metal_hosted_standby_with_records(standby, cfg, spec, record_sink).await
+
+    // Overlap host network worker startup with hosted settings + tokens
+    // handover (guest PID 1 binds the hosted control vsock listener before
+    // spawning the network agent, so Settings + Tokens arrive before
+    // `hosted.prepare` even wakes up).
+    let t_net_and_handover = Instant::now();
+    let hosted_handle = running.hosted_control_handle();
+    let tokens_for_handover = tokens.clone();
+    let tokens_ack = match tokio::try_join!(
+        async {
+            running
+                .start_network_worker(&cfg.cw_binary, BOOT_TIMEOUT)
+                .await
+                .map_err(PodRuntimeError::from)
+        },
+        hosted::hand_over_with_ack_handle(&hosted_handle, hosted_settings, tokens_for_handover),
+    ) {
+        Ok(((), ack)) => ack,
+        Err(error) => {
+            log_forwarder.abort();
+            let _ = running.stop_discarding_guest_state().await;
+            return Err(error);
+        }
+    };
+    let net_and_handover_ms = t_net_and_handover.elapsed().as_millis();
+
+    let sleep = match sleep::MetalSleepControl::attach(
+        &running,
+        tokens,
+        boot,
+        std::sync::Arc::new(hibernate::HibernateControl::normal()),
+        record_sink,
+    ) {
+        Ok(sleep) => sleep,
+        Err(error) => {
+            log_forwarder.abort();
+            let _ = running.stop_discarding_guest_state().await;
+            return Err(error);
+        }
+    };
+
+    eprintln!(
+        "metal-hosted-timing: phase=cold-boot vm_id={} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} net_and_handover_ms={} inline_bound={} daemon_ready={} total_ms={}",
+        spec.vm_id,
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        runner_init_ms,
+        prepare_ms,
+        start_ms,
+        net_and_handover_ms,
+        tokens_ack.inline_bound,
+        tokens_ack.daemon_ready,
+        t_total.elapsed().as_millis(),
+    );
+
+    let refusals = Mutex::new(egress_signal::RefusalSignal::with_vm_id(
+        running.generation(),
+        spec.vm_id.clone(),
+        Instant::now(),
+    ));
+    Ok(MetalHostedVm {
+        running,
+        guest_log_task: Some(log_forwarder.into_task()),
+        sleep,
+        refusals,
+        tokens_ack,
+    })
 }
 
 fn build_metal_oci_pull_request(
@@ -2852,6 +2963,66 @@ mod tests {
                 "cold boot (nested_kvm={nested_kvm}) must clear stale snapshot-checkpoint artifacts"
             );
         }
+    }
+
+    #[test]
+    fn cold_boot_hosted_settings_forward_inline_binding_pubkey_without_preboot_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let pubkey = "c".repeat(64);
+        let mut cfg = MetalHostedGuestConfig {
+            runtime_root: dir.path().join("runtime"),
+            image_disk_dir: dir.path().join("image-disk"),
+            image_disk_id: "img".to_owned(),
+            image_disk_build_id: "build".to_owned(),
+            workspace_image: "ghcr.io/codewiresh/workspace@sha256:0000".to_owned(),
+            binding_tls_roots_dir: dir.path().join("missing-roots"),
+            cw_binary: PathBuf::from("/bin/true"),
+            hosted_env: BTreeMap::new(),
+            platform_peers: Vec::new(),
+            oci_mirror_addr: None,
+            pre_admitted_runtime: None,
+            disk_rate_limiter: None,
+            inline_binding_pubkey: Some(pubkey.clone()),
+            hotplug_volumes_dir: None,
+        };
+        let spec = MetalHostedVmSpec {
+            engine_root: dir.path().join("engine"),
+            vm_id: "vm-cold-inline".to_owned(),
+            claim_uid: "11111111-1111-1111-1111-111111111111".to_owned(),
+            vcpus: 2,
+            memory_mib: 1024,
+            disk_gib: 10,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            custom_image: None,
+            restore_generation: None,
+            inline_binding: None,
+            workspace_block_device: None,
+            nested_kvm: false,
+            extra_volumes: Vec::new(),
+        };
+
+        let cold = build_hosted_settings(&cfg, &spec).expect("build cold-boot hosted settings");
+        assert!(!cold.preboot_without_tokens);
+        assert_eq!(
+            cold.environment
+                .get(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+                .map(String::as_str),
+            Some(pubkey.as_str())
+        );
+        assert!(
+            !cold
+                .environment
+                .contains_key(codewire_daemon_proto::PREBOOT_STANDBY_ENV)
+        );
+
+        cfg.inline_binding_pubkey = None;
+        let without_pubkey = build_hosted_settings(&cfg, &spec).expect("build without pubkey");
+        assert!(
+            !without_pubkey
+                .environment
+                .contains_key(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+        );
     }
 
     #[test]

@@ -57,7 +57,56 @@ impl HostedSendError {
     }
 }
 
+/// Cloneable handle to a booted VM's authenticated hosted-control vsock
+/// channel, allowing callers to overlap settings/tokens handover with
+/// `&mut RunningVm` operations such as `start_network_worker`.
+#[derive(Clone)]
+pub(crate) struct HostedControlHandle {
+    hybrid: HybridVsockTarget,
+    token: Zeroizing<String>,
+    vm_id: Uuid,
+    generation: u64,
+}
+
+impl HostedControlHandle {
+    pub(crate) async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
+        send_hosted_target(
+            &self.hybrid,
+            &self.token,
+            self.vm_id,
+            self.generation,
+            message,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_hosted_with_ack(
+        &self,
+        message: &HostedMessage,
+    ) -> Result<TokensAck, HostedSendError> {
+        send_hosted_target_with_ack(
+            &self.hybrid,
+            &self.token,
+            self.vm_id,
+            self.generation,
+            message,
+        )
+        .await
+    }
+}
+
 impl RunningVm {
+    /// Returns a cloneable handle to this boot's hosted-control vsock channel
+    /// so cold-boot handover can run concurrently with `start_network_worker`.
+    pub(crate) fn hosted_control_handle(&self) -> HostedControlHandle {
+        HostedControlHandle {
+            hybrid: self.hybrid.clone(),
+            token: self.token.clone(),
+            vm_id: self.vm_id(),
+            generation: self.generation(),
+        }
+    }
+
     /// Sends one message to this boot's guest and returns once the guest
     /// has answered that it applied it.
     pub async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
