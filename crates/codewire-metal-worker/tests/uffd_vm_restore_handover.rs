@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use codewire_metal_worker::admission::{
@@ -87,10 +87,12 @@ fn worker_config(node: &str, tmp: &Path) -> WorkerConfig {
     }
 }
 
-/// Mock VMM backend with configurable launch delay and destroy counter to
-/// verify overlapped VMM spawn + manifest fetch and fail-closed rollback.
+/// Mock VMM backend with configurable launch delay, optional concurrency
+/// barrier, and destroy counter to verify overlapped VMM spawn + manifest
+/// fetch and fail-closed rollback.
 struct DelayedLaunchVmmBackend {
     launch_delay: Duration,
+    launch_barrier: Option<Arc<tokio::sync::Barrier>>,
     launched_count: AtomicU32,
     destroyed_count: AtomicU32,
 }
@@ -99,9 +101,15 @@ impl DelayedLaunchVmmBackend {
     fn new(launch_delay: Duration) -> Self {
         Self {
             launch_delay,
+            launch_barrier: None,
             launched_count: AtomicU32::new(0),
             destroyed_count: AtomicU32::new(0),
         }
+    }
+
+    fn with_launch_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+        self.launch_barrier = Some(barrier);
+        self
     }
 }
 
@@ -109,7 +117,14 @@ impl DelayedLaunchVmmBackend {
 impl VmmBackend for DelayedLaunchVmmBackend {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
         let built = CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), spec)?;
-        tokio::time::sleep(self.launch_delay).await;
+        if let Some(barrier) = &self.launch_barrier {
+            tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                .await
+                .expect("VMM spawn and manifest fetch must overlap concurrently");
+        }
+        if !self.launch_delay.is_zero() {
+            tokio::time::sleep(self.launch_delay).await;
+        }
         let n = self.launched_count.fetch_add(1, Ordering::AcqRel);
         Ok(VmmHandle {
             pid: 50_000 + n,
@@ -257,17 +272,33 @@ async fn overlapped_uffd_wake_runs_vmm_spawn_and_manifest_hot_chunk_fetch_concur
         .register_snapshot_chunks(manifest, chunks)
         .expect("register chunks");
 
-    // Wrap the peer router with a 120ms latency layer so serial execution with
-    // a 120ms VMM launch would take >=240ms, while overlapped execution finishes
-    // in ~120-180ms.
+    // Synchronize the first peer HTTP request (manifest fetch) and VMM launch
+    // at a 2-party barrier: serial execution deadlocks and times out, while
+    // overlapped execution releases both tasks deterministically regardless of
+    // host CPU load.
+    let overlap_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let waited_once = Arc::new(AtomicBool::new(false));
+    let overlap_observed = Arc::new(AtomicBool::new(false));
     let inner_router = build_router(ServerState {
         manager: Arc::clone(&src_mgr),
         auth_token: Arc::new(token.to_owned()),
     });
+    let router_barrier = Arc::clone(&overlap_barrier);
+    let router_overlap = Arc::clone(&overlap_observed);
     let delayed_router = inner_router.layer(axum::middleware::from_fn(
-        |req: axum::extract::Request, next: axum::middleware::Next| async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            next.run(req).await
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let router_barrier = Arc::clone(&router_barrier);
+            let waited_once = Arc::clone(&waited_once);
+            let router_overlap = Arc::clone(&router_overlap);
+            async move {
+                if !waited_once.swap(true, Ordering::AcqRel) {
+                    tokio::time::timeout(Duration::from_secs(10), router_barrier.wait())
+                        .await
+                        .expect("manifest fetch and VMM spawn must overlap concurrently");
+                    router_overlap.store(true, Ordering::Release);
+                }
+                next.run(req).await
+            }
         },
     ));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -276,7 +307,8 @@ async fn overlapped_uffd_wake_runs_vmm_spawn_and_manifest_hot_chunk_fetch_concur
         let _ = axum::serve(listener, delayed_router).await;
     });
 
-    let delayed_vmm = Arc::new(DelayedLaunchVmmBackend::new(Duration::from_millis(120)));
+    let delayed_vmm =
+        Arc::new(DelayedLaunchVmmBackend::new(Duration::ZERO).with_launch_barrier(overlap_barrier));
     let dst_mgr = MetalVmManager::new(
         worker_config("metal-dst", tmp_dst.path()),
         Arc::new(InMemoryCgroupManager::default()),
@@ -286,7 +318,6 @@ async fn overlapped_uffd_wake_runs_vmm_spawn_and_manifest_hot_chunk_fetch_concur
     .expect("dst mgr")
     .with_peer_auth_token(token);
 
-    let started = Instant::now();
     dst_mgr
         .create_vm(CreateVmRequest {
             vm_id: "vm-overlap-1".into(),
@@ -320,12 +351,9 @@ async fn overlapped_uffd_wake_runs_vmm_spawn_and_manifest_hot_chunk_fetch_concur
         })
         .await
         .expect("overlapped create_vm");
-    let elapsed = started.elapsed();
-    // Serial would be >= 120ms (VMM) + 60ms (manifest) + 60ms (hot chunk 0) = 240ms.
-    // Overlapped runs VMM spawn concurrently with manifest + hot chunk 0 (~120-160ms).
     assert!(
-        elapsed < Duration::from_millis(220),
-        "expected overlapped VMM spawn + manifest/hot-chunk fetch < 220ms, took {elapsed:?}"
+        overlap_observed.load(Ordering::Acquire),
+        "expected VMM spawn and manifest fetch to meet at the concurrency barrier"
     );
     // Hot chunk 0 was pre-warmed into the read-through cache during overlap.
     let stats = dst_mgr.vm_uffd_stats("vm-overlap-1").expect("uffd stats");

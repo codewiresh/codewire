@@ -35,13 +35,27 @@ pub(super) struct MockCdpServer {
 
 impl MockCdpServer {
     pub(super) async fn start(valid_version: bool, page_target: bool) -> Self {
+        Self::start_with_gate(valid_version, page_target, None).await
+    }
+
+    async fn start_with_gate(
+        valid_version: bool,
+        page_target: bool,
+        ready_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let mut ready_gate = ready_gate.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if let Some(gate) = ready_gate.as_mut()
+                        && gate.wait_for(|ready| *ready).await.is_err()
+                    {
+                        return;
+                    }
                     let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
                     let body = if req.starts_with("GET /json/version ") {
                         if valid_version {
@@ -325,16 +339,55 @@ async fn missing_chromium_reports_unavailable_and_refuses_start() {
 
 #[tokio::test]
 async fn early_chromium_exit_fails_immediately_even_if_port_answers() {
-    let fixture = Fixture::build(Some(EXITING_CHROMIUM), true, true, START_TIMEOUT).await;
+    // Gate the mock CDP response until the exiting browser session is actually
+    // observed non-live: under heavy CI load, the launcher's short startup
+    // check can emit `launched` before `EXITING_CHROMIUM` finishes exec+exit,
+    // in which case an ungated mock would race ahead of the exit itself.
+    let temp = exec_tempdir();
+    let chromium = temp.path().join("fake-chromium");
+    std::fs::write(&chromium, EXITING_CHROMIUM).unwrap();
+    std::fs::set_permissions(&chromium, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    let cdp = MockCdpServer::start_with_gate(true, true, Some(ready_rx)).await;
+    let cfg = config(temp.path());
+    let engine = SessionEngine::new(&cfg, CredentialBridge::new(None));
+    let browser = Browser::new(
+        &cfg,
+        engine.clone(),
+        WorkloadSockets::default(),
+        Layout {
+            chromium: chromium.to_string_lossy().into_owned(),
+            port: cdp.port,
+            start_timeout: START_TIMEOUT,
+        },
+    );
+    let watcher = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            loop {
+                if let Ok(sessions) = engine.list().await
+                    && sessions
+                        .iter()
+                        .any(|session| Browser::owns(session) && !is_live(session))
+                {
+                    let _ = ready_tx.send(true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
 
-    let err = fixture
-        .browser
+    let err = browser
         .start(v1::StartBrowserRequest::default())
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
 
-    fixture.finish().await;
+    watcher.abort();
+    let _ = watcher.await;
+    let _ = browser.stop().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

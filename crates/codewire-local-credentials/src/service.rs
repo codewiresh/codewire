@@ -296,6 +296,20 @@ where
     serve_authority(config, authority, shutdown, adapters).await
 }
 
+#[cfg(test)]
+pub(crate) async fn serve_opened_authority<S, F>(
+    config: AuthorityRuntimeConfig,
+    authority: LocalCredentialAuthority<S>,
+    shutdown: F,
+    adapters: AuthorityRuntimeAdapters,
+) -> Result<(), AuthorityRuntimeError>
+where
+    S: ProtectedStore + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_authority(config, authority, shutdown, adapters).await
+}
+
 async fn serve_authority<S, F>(
     config: AuthorityRuntimeConfig,
     authority: LocalCredentialAuthority<S>,

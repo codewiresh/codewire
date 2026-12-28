@@ -171,6 +171,16 @@ async fn admission_and_connect_or_start_survive_atomic_replacement_mid_probe() {
         };
         config.prepare_root().unwrap();
 
+        // Open the replacement authority before binding the retiring listener
+        // so SQLite initialization and fsyncs never run while the client's
+        // probe timeout is ticking on the retiring socket.
+        let replacement_authority = crate::LocalCredentialAuthority::open(
+            &config.root,
+            TestProtectedStore::default(),
+            catalog(),
+        )
+        .unwrap();
+
         // Bind a retiring 0600 listener at config.socket(). As soon as the
         // client's initial probe connects to it, publish the live replacement
         // authority atomically over config.socket() and drop the retiring
@@ -183,7 +193,7 @@ async fn admission_and_connect_or_start_survive_atomic_replacement_mid_probe() {
         let handoff = tokio::spawn(async move {
             let (stream, _) = retiring_listener.accept().await.unwrap();
             let (replacement_shutdown, server) =
-                super::start_server(replacement_config, TestProtectedStore::default()).await;
+                super::start_opened_server(replacement_config, replacement_authority).await;
             drop(stream);
             drop(retiring_listener);
             (replacement_shutdown, server)

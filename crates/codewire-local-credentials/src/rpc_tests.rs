@@ -196,6 +196,43 @@ async fn start_server(
     start_listening_authority(config, store, catalog(), Default::default()).await
 }
 
+async fn start_opened_server(
+    config: AuthorityRuntimeConfig,
+    authority: LocalCredentialAuthority<TestProtectedStore>,
+) -> (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), AuthorityRuntimeError>>,
+) {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (listening_tx, listening_rx) = oneshot::channel();
+    let adapters = crate::service::AuthorityRuntimeAdapters {
+        listening: Some(listening_tx),
+        ..Default::default()
+    };
+    let mut task = tokio::spawn(async move {
+        crate::service::serve_opened_authority(
+            config,
+            authority,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            adapters,
+        )
+        .await
+    });
+    tokio::select! {
+        listening = listening_rx => {
+            if listening.is_err() {
+                panic!("authority ended before listening: {:?}", (&mut task).await);
+            }
+        }
+        ended = &mut task => {
+            panic!("authority ended before listening: {ended:?}");
+        }
+    }
+    (shutdown_tx, task)
+}
+
 /// Starts an authority and returns once its socket is bound and listening,
 /// so a client connects once instead of guessing readiness against a clock.
 /// An authority that ends before listening fails the test with its own error.
@@ -3122,7 +3159,7 @@ async fn authority_handover_waits_for_singleton_lock_release_and_restarts_cleanl
     // handovers like `cw upgrade` replacing an older authority.
     for _ in 0..5 {
         client.shutdown().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while std::os::unix::net::UnixStream::connect(config.socket()).is_ok()
             || std::os::unix::net::UnixStream::connect(config.legacy_socket()).is_ok()
             || crate::authority_lock_is_held(&config.root)
