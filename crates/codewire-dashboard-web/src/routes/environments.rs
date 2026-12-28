@@ -4786,7 +4786,7 @@ mod tests {
         }
         assert_eq!(
             crate::assets::TERMINAL_READINESS_SCRIPT_PATH,
-            "/assets/codewire/terminal-readiness-v8.js"
+            "/assets/codewire/terminal-readiness-v9.js"
         );
         assert_eq!(
             page_error("setup-running"),

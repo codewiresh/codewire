@@ -550,9 +550,21 @@
     let retryDelay = 0;
     // An event that arrives during a read asks for one more read after it.
     let owed = false;
+    let recheckTransitionalAfterPending = false;
     let paused = document.hidden;
     let lastRequest = -Infinity;
     let lastStatus = null;
+    const isTransitional = () => {
+      if (lifecycleFlow !== "idle" || restartPendingStart || submissionPending) return true;
+      if (!lastStatus || !lastStatus.available) return true;
+      return lastStatus.setupRunning === true
+        || lastStatus.starting === true
+        || lastStatus.stopping === true
+        || lastStatus.hibernating === true
+        || lastStatus.waking === true
+        || lastStatus.pending === true
+        || (lastStatus.running === true && lastStatus.setupComplete !== true && lastStatus.setupFailed !== true);
+    };
     const sendStatus = () => document.dispatchEvent(new CustomEvent("codewire:sandbox-status", { detail: { ...lastStatus } }));
     // A script that mounts after a report, such as Resize or setup progress
     // when its file arrives late, asks for the current one: nothing repeats
@@ -610,6 +622,7 @@
       clearTimeout(timer);
       timer = null;
       owed = false;
+      recheckTransitionalAfterPending = false;
       pending?.abort();
       pending = null;
       checking();
@@ -669,7 +682,9 @@
         checking();
         if (version === epoch && !paused && !document.hidden && root.isConnected && !deleted) {
           retryDelay = failed ? Math.min(retryDelay ? retryDelay * 2 : RETRY_FIRST_MS, RETRY_MAX_MS) : 0;
-          if (owed) { owed = false; void refresh(); }
+          const recheck = recheckTransitionalAfterPending;
+          recheckTransitionalAfterPending = false;
+          if (owed || (!failed && recheck && isTransitional())) { owed = false; void refresh(); }
           else if (failed) timer = setTimeout(retryAfterFailure, retryDelay);
         }
       }
@@ -693,6 +708,19 @@
     }, { signal: mountSignal });
     document.body.addEventListener("codewire:live:resync", () => {
       if (!deleted) void refresh();
+    }, { signal: mountSignal });
+    // Close the SSR-to-SSE race window when live.js suppresses the initial
+    // resync handshake on fresh loads: if this Sandbox is in a transitional
+    // state (e.g. setup or setup-retry running), re-read once now that the
+    // live stream is subscribed so a completion that committed before Watch
+    // subscribed is never missed.
+    document.body.addEventListener("codewire:live:connected", () => {
+      if (deleted || paused || document.hidden) return;
+      if (pending) {
+        recheckTransitionalAfterPending = true;
+      } else if (isTransitional()) {
+        void refresh();
+      }
     }, { signal: mountSignal });
     // An open Resize dialog keeps its draft; closing it shows the last
     // observed resources at once, with no read to wait for.

@@ -23,7 +23,7 @@ pub(crate) const ONBOARDING_STYLE_PATH: &str = "/assets/codewire/routes/onboardi
 pub(crate) const ONBOARDING_SCRIPT_PATH: &str = "/assets/codewire/onboarding-v1.js";
 pub(crate) const PUBLIC_STYLE_PATH: &str = "/assets/codewire/routes/public-v2.css";
 pub(crate) const DEVICE_SCRIPT_PATH: &str = "/assets/codewire/device-v1.js";
-pub(crate) const LIVE_SCRIPT_PATH: &str = "/assets/codewire/live-v1.js";
+pub(crate) const LIVE_SCRIPT_PATH: &str = "/assets/codewire/live-v2.js";
 pub(crate) const ACCEPT_INVITE_SCRIPT_PATH: &str = "/assets/codewire/accept-invite-v1.js";
 pub(crate) const SIGNUP_SCRIPT_PATH: &str = "/assets/codewire/signup-v1.js";
 pub(crate) const RECOVERY_CODES_SCRIPT_PATH: &str = "/assets/codewire/recovery-codes-v1.js";
@@ -70,10 +70,10 @@ pub(crate) const DURABLE_TERMINAL_SCRIPT_PATH: &str = "/assets/codewire/durable-
 pub(crate) const TERMINAL_PROTOCOL_SCRIPT_PATH: &str = "/assets/codewire/terminal-protocol-v1.js";
 pub(crate) const TERMINAL_LOCAL_ECHO_SCRIPT_PATH: &str =
     "/assets/codewire/terminal-local-echo-v1.js";
-pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v8.js";
+pub(crate) const TERMINAL_READINESS_SCRIPT_PATH: &str = "/assets/codewire/terminal-readiness-v9.js";
 pub(crate) const SUSPEND_SCREEN_SCRIPT_PATH: &str = "/assets/codewire/suspend-screen-v2.js";
 pub(crate) const SANDBOX_METRICS_SCRIPT_PATH: &str = "/assets/codewire/sandbox-metrics-v1.js";
-pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v10.js";
+pub(crate) const SETUP_PROGRESS_SCRIPT_PATH: &str = "/assets/codewire/setup-progress-v11.js";
 pub(crate) const SANDBOX_RESIZE_SCRIPT_PATH: &str = "/assets/codewire/sandbox-resize-v3.js";
 /// The Billing page's card form, over Stripe's Payment Element (#4750).
 pub(crate) const BILLING_CARDS_SCRIPT_PATH: &str = "/assets/codewire/billing-cards-v1.js";

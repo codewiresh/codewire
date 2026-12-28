@@ -27,8 +27,10 @@
   // Orchestration always emits an initial `resync` frame as soon as a stream
   // connects. When a freshly SSR'd document opens its very first stream within
   // this window, treat that first frame as the stream-ready handshake instead
-  // of triggering a duplicate storm of fragment refetches; reconnects, tab
-  // returns, bfcache restores, and mid-stream resyncs still emit `resync`.
+  // of triggering a duplicate storm of fragment refetches; emit `connected` so
+  // transitional views (such as in-flight Sandbox setup/retry) can still close
+  // the SSR-to-SSE race window. Reconnects, tab returns, bfcache restores, and
+  // mid-stream resyncs still emit `resync`.
   const INITIAL_HANDSHAKE_FRESH_MS = 5_000;
 
   let source = null;
@@ -109,6 +111,7 @@
           if (initialHandshakePending) {
             initialHandshakePending = false;
             if (typeof performance === "undefined" || performance.now() < INITIAL_HANDSHAKE_FRESH_MS) {
+              emit("connected", {});
               return;
             }
           }

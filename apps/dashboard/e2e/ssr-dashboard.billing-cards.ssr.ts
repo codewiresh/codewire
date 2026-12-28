@@ -182,8 +182,29 @@ test("a credit change on the live stream re-fetches the stack", async ({ page })
   await expect.poll(() => refreshes.length).toBe(1);
 });
 
-test("initial handshake resync on a fresh page load does not trigger redundant stack refetch", async ({ page }) => {
-  const refreshes = await openLive(page, { status: 200, events: ["resync"] });
+test("initial handshake resync on a fresh page load emits connected without triggering redundant stack refetch", async ({ page }) => {
+  await open(page);
+  let connected = 0;
+  await page.evaluate(() => {
+    (window as unknown as { __liveConnected?: number }).__liveConnected = 0;
+    document.body.addEventListener("codewire:live:connected", () => {
+      (window as unknown as { __liveConnected: number }).__liveConnected += 1;
+    });
+  });
+  const refreshes: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/_fragments/billing")) refreshes.push(request.url());
+  });
+  await page.route("**/_events/live", (route) => route.fulfill({
+    status: 200,
+    contentType: "text/event-stream",
+    body: "retry: 600000\n\nevent: resync\ndata: {}\n\n",
+  }));
+  await page.addScriptTag({ url: `${process.env.CODEWIRE_DESIGN_ORIGIN}/live.js` });
+  await expect.poll(async () => {
+    connected = await page.evaluate(() => (window as unknown as { __liveConnected?: number }).__liveConnected ?? 0);
+    return connected;
+  }).toBe(1);
   await page.waitForTimeout(1_200);
   expect(refreshes).toHaveLength(0);
 });

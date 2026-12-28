@@ -672,6 +672,7 @@
           stage.detail.textContent = elapsed(stage, event);
         }
         say("Setup complete. The terminal opens when the Sandbox reports it is ready.");
+        document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: environmentId } }));
       }
       progress();
       follow();

@@ -1018,6 +1018,52 @@ test("Suspend followed immediately by Resume without page refresh stays Resuming
   await expect.poll(() => state.connections.length).toBe(2);
 });
 
+test("initial live handshake closes the SSR-to-SSE race for in-flight setup without re-fetching steady sandboxes", async ({ page }) => {
+  const state = await transport(page);
+  state.setupComplete = false;
+  state.notice = {
+    kind: "setup",
+    text: "Setting up this Sandbox. Terminals open when setup completes.",
+    tone: "neutral",
+    action: "",
+    label: "",
+    dismissible: false,
+    graphic: "",
+  };
+  let releaseLive = () => {};
+  const liveGate = new Promise<void>((resolve) => { releaseLive = resolve; });
+  await page.route("**/_events/live", async (route) => {
+    await liveGate;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: "retry: 600000\n\nevent: resync\ndata: {}\n\n",
+    });
+  });
+
+  await gotoFixture(page);
+  await expect.poll(() => state.readinessReads).toBe(1);
+  await expect(page.locator("[data-sandbox-notice]")).toBeVisible();
+
+  // Setup completes before /_events/live subscribes, so Watch only delivers
+  // its initial resync handshake (no sandbox event).
+  state.setupComplete = true;
+  state.notice = { kind: "none", text: "", tone: "neutral", action: "", label: "", dismissible: false, graphic: "" };
+
+  await page.addScriptTag({ url: `${process.env.CODEWIRE_DESIGN_ORIGIN}/live.js` });
+  releaseLive();
+
+  await expect(page.locator("[data-sandbox-notice]")).toBeHidden();
+  await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+  await expect(page.getByRole("button", { name: "New tab", exact: true })).toBeEnabled();
+  expect(state.readinessReads).toBe(2);
+
+  // A subsequent live:connected on a steady Sandbox must not trigger an extra read.
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:connected", { detail: {} })));
+  await page.waitForTimeout(300);
+  expect(state.readinessReads).toBe(2);
+});
+
 test("Resume recovers live SSE after a prior 503 fallback and clears Resuming… without page refresh (#7075)", async ({ page }) => {
   await page.clock.install();
   const state = await transport(page);
