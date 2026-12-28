@@ -332,9 +332,22 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         if let Some(netns) = self.netns.take() {
             let _ = manager.netns.destroy(&netns);
         }
-        if let Some(cgroup) = self.cgroup.take() {
-            let _ = manager.cgroups.destroy(&cgroup);
-        }
+        let cgroup_destroyed = if let Some(cgroup) = self.cgroup.take() {
+            match manager.cgroups.destroy(&cgroup) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %self.vm_id,
+                        cgroup = %cgroup.path.display(),
+                        error = %err,
+                        "cgroup teardown failed during provisioning rollback; quarantining UID slot"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
         if let Some(credentials) = self.credentials.take() {
             credentials.wipe();
         }
@@ -345,7 +358,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             manager.release_provisioning_slot(&self.vm_id);
         }
         if let Some(uid_slot) = self.uid_slot.take() {
-            manager.uid_pool.release(uid_slot);
+            if cgroup_destroyed {
+                manager.uid_pool.release(uid_slot);
+            } else {
+                manager.uid_pool.quarantine(uid_slot);
+            }
         }
         if let Some(resources) = self.capacity_reserved.take() {
             manager.release_capacity(resources.vcpus, resources.memory_mib);
@@ -2639,10 +2656,22 @@ impl MetalVmManager {
         let is_confidential = managed.confidential.is_some();
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
-        if let Some(handle) = managed.vmm.take() {
-            // Best-effort VMM termination during destroy.
-            let _ = self.vmm.destroy(vm_id, &handle).await;
-        }
+        let vmm_destroyed = if let Some(handle) = managed.vmm.take() {
+            match self.vmm.destroy(vm_id, &handle).await {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %vm_id,
+                        uid = managed.uid_slot.uid,
+                        error = %err,
+                        "VMM teardown failed during destroy_vm; quarantining UID slot"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
         // Detach persistent volumes strictly AFTER VMM exit so Cloud
         // Hypervisor has released its `lock_granularity=full` file lock and
         // flushed buffers before immediate reattach (#8109).
@@ -2686,7 +2715,7 @@ impl MetalVmManager {
             managed.uid_slot,
             managed.record.phase,
             managed.record.resources,
-            cgroup_destroyed,
+            vmm_destroyed && cgroup_destroyed,
         );
 
         let vm_state_dir = managed.vm_state_dir;
@@ -2727,9 +2756,22 @@ impl MetalVmManager {
         let vm_netns = managed.netns;
         let vm_state_dir = managed.vm_state_dir;
         if is_confidential {
-            if let Some(handle) = vmm_handle.take() {
-                let _ = self.vmm.destroy(vm_id, &handle).await;
-            }
+            let vmm_destroyed = if let Some(handle) = vmm_handle.take() {
+                match self.vmm.destroy(vm_id, &handle).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            vm_id = %vm_id,
+                            uid = uid_slot.uid,
+                            error = %err,
+                            "VMM teardown failed during confidential destroy_vm; quarantining UID slot"
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
             self.volumes.detach_all_for_vm(vm_id);
             let cgroups = Arc::clone(&self.cgroups);
             let netns = Arc::clone(&self.netns);
@@ -2759,7 +2801,12 @@ impl MetalVmManager {
             })
             .await
             .unwrap_or(false);
-            self.release_destroyed_vm_accounting(uid_slot, phase, resources, cgroup_destroyed);
+            self.release_destroyed_vm_accounting(
+                uid_slot,
+                phase,
+                resources,
+                vmm_destroyed && cgroup_destroyed,
+            );
             return Ok(true);
         }
 
@@ -2768,9 +2815,18 @@ impl MetalVmManager {
         // returning so an immediate reattach on the next `POST /v1/vms` never
         // races with a still-running Cloud Hypervisor holding the volume lock
         // (#8109). Cgroup/netns/state-dir cleanup still runs asynchronously.
+        let mut vmm_destroyed = true;
         if has_attached_volumes {
-            if let Some(handle) = vmm_handle.take() {
-                let _ = self.vmm.destroy(vm_id, &handle).await;
+            if let Some(handle) = vmm_handle.take()
+                && let Err(err) = self.vmm.destroy(vm_id, &handle).await
+            {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    uid = uid_slot.uid,
+                    error = %err,
+                    "VMM teardown failed during destroy_vm_async; quarantining UID slot"
+                );
+                vmm_destroyed = false;
             }
             self.volumes.detach_all_for_vm(vm_id);
         }
@@ -2778,8 +2834,16 @@ impl MetalVmManager {
         let manager = Arc::clone(self);
         let vm_id_owned = vm_id.to_owned();
         self.teardown_queue.enqueue(async move {
-            if let Some(handle) = vmm_handle {
-                let _ = manager.vmm.destroy(&vm_id_owned, &handle).await;
+            if let Some(handle) = vmm_handle
+                && let Err(err) = manager.vmm.destroy(&vm_id_owned, &handle).await
+            {
+                tracing::error!(
+                    vm_id = %vm_id_owned,
+                    uid = uid_slot.uid,
+                    error = %err,
+                    "VMM teardown failed during async destroy_vm; quarantining UID slot"
+                );
+                vmm_destroyed = false;
             }
             manager.volumes.detach_all_for_vm(&vm_id_owned);
             let cgroups = Arc::clone(&manager.cgroups);
@@ -2817,9 +2881,14 @@ impl MetalVmManager {
             .await
             .unwrap_or(false);
             // Release/quarantine UID slot and compute capacity ONLY after
-            // cgroup teardown finishes so no surviving process can collide
-            // with a future tenant's UID and accounting stays exact.
-            manager.release_destroyed_vm_accounting(uid_slot, phase, resources, cgroup_destroyed);
+            // VMM and cgroup teardown finish so no surviving process or
+            // leftover engine_root can collide with a future tenant's UID.
+            manager.release_destroyed_vm_accounting(
+                uid_slot,
+                phase,
+                resources,
+                vmm_destroyed && cgroup_destroyed,
+            );
         });
         Ok(true)
     }
@@ -5195,6 +5264,239 @@ mod tests {
                 .mode()
                 & 0o7777,
             0o400
+        );
+    }
+
+    struct FailingDestroyCgroupManager {
+        inner: InMemoryCgroupManager,
+        fail_destroy: AtomicBool,
+    }
+
+    impl CgroupManager for FailingDestroyCgroupManager {
+        fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+            self.inner.create(vm_id, resources)
+        }
+
+        fn update(
+            &self,
+            handle: &CgroupHandle,
+            resources: VmResources,
+        ) -> Result<CgroupHandle, WorkerError> {
+            self.inner.update(handle, resources)
+        }
+
+        fn attach_pid(&self, handle: &CgroupHandle, pid: u32) -> Result<(), WorkerError> {
+            self.inner.attach_pid(handle, pid)
+        }
+
+        fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
+            if self.fail_destroy.load(Ordering::SeqCst) {
+                return Err(WorkerError::Cgroup(
+                    "synthetic cgroup destroy failure (surviving process)".into(),
+                ));
+            }
+            self.inner.destroy(handle)
+        }
+    }
+
+    struct FailingDestroyVmmBackend;
+
+    #[async_trait]
+    impl VmmBackend for FailingDestroyVmmBackend {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            Ok(VmmHandle {
+                pid: 42_001,
+                api_socket: spec.vm_state_dir.join("ch.sock"),
+            })
+        }
+
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_url: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: true,
+            })
+        }
+
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Err(WorkerError::Vmm(
+                "synthetic engine_root trash rename failure".into(),
+            ))
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn provisioning_guard_drop_quarantines_uid_slot_when_cgroup_destroy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WorkerConfig {
+            node_name: "node-guard-quarantine".into(),
+            state_root: dir.path().join("state"),
+            kernel_path: dir.path().join("vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 4,
+            uid_base: DEFAULT_UID_BASE,
+        };
+        let cgroups = Arc::new(FailingDestroyCgroupManager {
+            inner: InMemoryCgroupManager::default(),
+            fail_destroy: AtomicBool::new(true),
+        });
+        let mgr = MetalVmManager::new(
+            config,
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(FailingDestroyVmmBackend),
+        )
+        .unwrap();
+
+        let resources = VmResources {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 10,
+        };
+        let slot0 = mgr.uid_pool.allocate().unwrap();
+        assert_eq!(slot0.slot_index, 0);
+        let cgroup = cgroups.create("vm-aborted-0", resources).unwrap();
+        {
+            let mut guard = ProvisioningGuard::new(&mgr, "vm-aborted-0".to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(slot0);
+            guard.cgroup = Some(cgroup);
+        }
+
+        assert_eq!(
+            mgr.quarantined_uid_count(),
+            1,
+            "failed cgroup destroy in ProvisioningGuard::drop must quarantine uid_slot"
+        );
+        let next_slot = mgr.uid_pool.allocate().unwrap();
+        assert_ne!(
+            next_slot.slot_index, slot0.slot_index,
+            "quarantined uid_slot must never be reallocated"
+        );
+        mgr.uid_pool.release(next_slot);
+
+        // When cgroup destroy succeeds, ProvisioningGuard::drop releases uid_slot normally.
+        cgroups.fail_destroy.store(false, Ordering::SeqCst);
+        let slot_ok = mgr.uid_pool.allocate().unwrap();
+        let cgroup_ok = cgroups.create("vm-aborted-ok", resources).unwrap();
+        {
+            let mut guard = ProvisioningGuard::new(&mgr, "vm-aborted-ok".to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(slot_ok);
+            guard.cgroup = Some(cgroup_ok);
+        }
+        assert_eq!(mgr.quarantined_uid_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn destroy_vm_quarantines_uid_slot_when_vmm_destroy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel_path = dir.path().join("vmlinux");
+        fs::write(&kernel_path, b"synthetic-kernel").unwrap();
+        let config = WorkerConfig {
+            node_name: "node-vmm-destroy-quarantine".into(),
+            state_root: dir.path().join("state"),
+            kernel_path,
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 4,
+            uid_base: DEFAULT_UID_BASE,
+        };
+        let mgr = MetalVmManager::new(
+            config,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(FailingDestroyVmmBackend),
+        )
+        .unwrap();
+
+        let rec = mgr
+            .create_vm(CreateVmRequest {
+                vm_id: "vm-vmm-destroy-fail".into(),
+                environment_id: "env-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "uid-vmm-destroy-fail".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 10,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "d-tok".into(),
+                egress_token: "e-tok".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                volumes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rec.uid, DEFAULT_UID_BASE);
+
+        mgr.destroy_vm("vm-vmm-destroy-fail").await.unwrap();
+        assert_eq!(
+            mgr.quarantined_uid_count(),
+            1,
+            "failed VmmBackend::destroy must quarantine uid_slot"
+        );
+        let next = mgr.uid_pool.allocate().unwrap();
+        assert_ne!(
+            next.uid, DEFAULT_UID_BASE,
+            "quarantined uid_slot from failed vmm.destroy must never be reused"
         );
     }
 }

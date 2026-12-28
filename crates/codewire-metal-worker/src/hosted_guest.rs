@@ -3183,11 +3183,16 @@ impl HostedGuestVmmBackend {
         golden.touch(&key);
 
         let golden_dir = golden.snapshot_dir(&key);
-        let engine_root = self.engine_root_for_slot(spec.uid_slot.slot_index);
-        if metal_hosted_state_disk_exists(&engine_root) {
-            // Never overwrite or delete a stopped VM's persistent state disk.
+        if self
+            .engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&spec.vm_id)
+        {
+            // Never overwrite or delete a tracked VM's persistent state disk.
             return None;
         }
+        let engine_root = self.fresh_engine_root_for_slot(spec.uid_slot.slot_index);
         if let Some(pool) = &self.dm_thin {
             if crate::dm_thin::vm_lv_name(&spec.vm_id)
                 .and_then(|lv| pool.lv_exists(&lv))
@@ -4151,21 +4156,27 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    fn engine_root_for_slot(&self, slot_index: u32) -> PathBuf {
+    fn fresh_engine_root_for_slot(&self, slot_index: u32) -> PathBuf {
         // Keep path short so `<engine_root>/vms/<uuid>/vsock.sock` stays well
-        // below Linux's 108-byte `sun_path` limit.
-        self.state_root.join("r").join(slot_index.to_string())
+        // below Linux's 108-byte `sun_path` limit while giving every VM
+        // incarnation a unique directory that never collides with prior tenants
+        // on the same UID slot.
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        self.state_root
+            .join("r")
+            .join(format!("{slot_index}-{}", &token[..8]))
     }
 
-    /// Resolve whether `launch` is resuming a stopped VM that already has a
-    /// persistent `engine_root` / `state.raw` (`stop_vm -> start_vm`).
+    /// Resolve whether `launch` is resuming a stopped/tracked VM that already
+    /// owns a persistent `engine_root` (`stop_vm -> start_vm` or staged
+    /// `CaptureRestore`).
     ///
     /// Returns `(engine_root, owner_uid, owner_gid, allow_fresh_fast_paths)`:
-    /// when an existing `(engine_root, owner_uid)` is tracked for `vm_id` or
-    /// `state.raw` already exists on disk, warm-standby and golden-snapshot
-    /// fast paths are disabled and the exact existing `engine_root` + original
-    /// `owner_uid` are reused so `local-vmm`'s immutable `state.raw` UID
-    /// identity check succeeds and persistent workspace data is preserved.
+    /// only a VM already tracked in `self.engine_roots` reuses its existing
+    /// `engine_root` and `owner_uid` (disabling warm-standby and
+    /// golden-snapshot fast paths). A fresh `vm_id` always gets a unique
+    /// per-incarnation directory and never inherits untracked disk state left
+    /// behind by a previous tenant or worker restart.
     fn resolve_cold_boot_target(
         &self,
         vm_id: &str,
@@ -4180,9 +4191,8 @@ impl HostedGuestVmmBackend {
         {
             return (existing_root, existing_uid, existing_uid, false);
         }
-        let slot_root = self.engine_root_for_slot(uid_slot.slot_index);
-        let allow_fast_paths = !metal_hosted_state_disk_exists(&slot_root);
-        (slot_root, uid_slot.uid, uid_slot.gid, allow_fast_paths)
+        let fresh_root = self.fresh_engine_root_for_slot(uid_slot.slot_index);
+        (fresh_root, uid_slot.uid, uid_slot.gid, true)
     }
 }
 
@@ -4279,17 +4289,12 @@ impl HostedGuestVmmBackend {
             .contains_key(&spec.vm_id);
         let (engine_root, cold_boot_uid, cold_boot_gid, _) =
             self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
-        let has_existing_confidential_disk = engine_root
-            .join("state")
-            .join(
-                codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME,
-            )
-            .exists();
-        // Arm cleanup before creating/populating `<state_root>/r/<slot>` and
-        // before spawning the supervisor child so reverse drop order kills the
-        // child first and then removes the fresh slot directory on any error or
-        // future cancellation (e.g. HTTP client timeout).
-        let mut engine_root_guard = if had_tracked_engine_root || has_existing_confidential_disk {
+        // Arm cleanup before creating/populating the fresh `<state_root>/r/<slot>-<token>`
+        // directory and before spawning the supervisor child so reverse drop
+        // order kills the child first and removes the fresh directory on any
+        // error or future cancellation. Never treat an untracked disk on a
+        // fresh `vm_id` as resumable.
+        let mut engine_root_guard = if had_tracked_engine_root {
             FreshEngineRootGuard::disarmed()
         } else {
             FreshEngineRootGuard::armed(engine_root.clone())
@@ -4730,6 +4735,11 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
 
         let engine_root = cold_boot_engine_root;
+        let mut engine_root_guard = if allow_fresh_fast_paths {
+            FreshEngineRootGuard::armed(engine_root.clone())
+        } else {
+            FreshEngineRootGuard::disarmed()
+        };
         // Backward-compatible fallback: if a file-backed capture was staged
         // into `engine_root` (`state.raw` exists) on a `dm-thin` node and no
         // per-VM thin LV was cloned for it, boot/restore directly from the
@@ -4924,6 +4934,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), (engine_root, cold_boot_uid));
+        engine_root_guard.defuse();
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         guard.insert(
             spec.vm_id.clone(),
@@ -5080,15 +5091,41 @@ impl VmmBackend for HostedGuestVmmBackend {
             active.live.finish_reader().await;
         }
         self.runtime_logs.remove(vm_id);
+        // Atomically move the VM's engine_root into `<state_root>/trash/<uuid>`
+        // synchronously before returning (and before `uid_slot` is released) so
+        // immediate slot reuse can never observe prior tenant state. Only
+        // recursive deletion of the trashed directory runs asynchronously.
+        let trashed_root = if let Some((engine_root, _owner_uid)) = tracked_root {
+            crate::vmm_teardown::move_engine_root_to_trash(&self.state_root, &engine_root).map_err(
+                |err| {
+                    WorkerError::Vmm(format!(
+                        "move engine_root {} to trash for {}: {err}",
+                        engine_root.display(),
+                        vm_id
+                    ))
+                },
+            )?
+        } else {
+            None
+        };
         let dm_thin = self.dm_thin.clone();
         let vm_id_owned = vm_id.to_owned();
-        if tracked_root.is_some() || dm_thin.is_some() {
-            // Offload recursive directory and dm-thin LV cleanup strictly off
-            // the caller path once the supervisor has already exited (#8841).
+        if trashed_root.is_some() || dm_thin.is_some() {
+            // Offload recursive trash removal and dm-thin LV cleanup strictly
+            // off the caller path once the supervisor has exited and the
+            // engine_root has been atomically moved into trash (#8841).
             crate::vmm_teardown::spawn_background_teardown(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Some((engine_root, _owner_uid)) = tracked_root {
-                        let _ = fs::remove_dir_all(&engine_root);
+                    if let Some(trash_dir) = trashed_root
+                        && let Err(err) = fs::remove_dir_all(&trash_dir)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            trash_dir = %trash_dir.display(),
+                            error = %err,
+                            "failed to remove trashed engine_root during background destroy"
+                        );
                     }
                     if let Some(pool) = dm_thin
                         && let Err(err) = pool.remove_vm_volume(&vm_id_owned)
@@ -5224,7 +5261,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         vm_id: &str,
         uid_slot: &crate::uid_pool::UidSlot,
     ) -> Result<Option<PathBuf>, WorkerError> {
-        let slot_root = self.engine_root_for_slot(uid_slot.slot_index);
+        let slot_root = self.fresh_engine_root_for_slot(uid_slot.slot_index);
         if slot_root.exists() {
             let _ = fs::remove_dir_all(&slot_root);
         }
@@ -5999,16 +6036,28 @@ mod tests {
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
         };
 
-        // Fresh VM on empty slot allows warm/golden fast paths.
+        // Fresh VM on empty slot gets a unique per-incarnation path under
+        // `<state_root>/r/<slot>-<token>` (not bare `r/<slot>`) and allows
+        // warm/golden fast paths.
         let fresh_slot = crate::uid_pool::UidSlot {
             slot_index: 0,
             uid: 200_000,
             gid: 200_000,
         };
-        let (fresh_root, fresh_uid, fresh_gid, allow_fresh) =
-            backend.resolve_cold_boot_target("vm-fresh", &fresh_slot);
+        let (fresh_root_a, fresh_uid, fresh_gid, allow_fresh) =
+            backend.resolve_cold_boot_target("vm-fresh-a", &fresh_slot);
+        let (fresh_root_b, _, _, allow_fresh_b) =
+            backend.resolve_cold_boot_target("vm-fresh-b", &fresh_slot);
         assert!(allow_fresh);
-        assert_eq!(fresh_root, state_root.join("r/0"));
+        assert!(allow_fresh_b);
+        assert_ne!(fresh_root_a, state_root.join("r/0"));
+        assert_ne!(fresh_root_a, fresh_root_b);
+        assert!(
+            fresh_root_a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("0-"))
+        );
         assert_eq!((fresh_uid, fresh_gid), (200_000, 200_000));
 
         // Stopped VM with tracked warm-pool engine_root (`r/w7`) disables fast
@@ -6031,24 +6080,66 @@ mod tests {
         assert_eq!(resumed_root, warm_root);
         assert_eq!((resumed_uid, resumed_gid), (210_007, 210_007));
 
-        // Slot with an existing persisted `state.raw` disables fast paths and
-        // `try_restore_golden_snapshot` refuses to overwrite or delete it.
-        let slot_root = state_root.join("r/2");
-        let state_disk =
-            codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(&slot_root);
-        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
-        let sentinel = b"persisted-tenant-state";
-        fs::write(&state_disk, sentinel).unwrap();
+        // Untracked leftover `state.raw` or `state/confidential-workspace.raw`
+        // on disk for slot 2 is NEVER inherited by a fresh `vm_id`.
+        let legacy_slot_root = state_root.join("r/2");
+        let legacy_state_disk =
+            codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(
+                &legacy_slot_root,
+            );
+        fs::create_dir_all(legacy_state_disk.parent().unwrap()).unwrap();
+        let sentinel = b"prior-tenant-state";
+        fs::write(&legacy_state_disk, sentinel).unwrap();
+        let legacy_conf_disk = legacy_slot_root.join("state").join(
+            codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME,
+        );
+        fs::create_dir_all(legacy_conf_disk.parent().unwrap()).unwrap();
+        fs::write(&legacy_conf_disk, b"prior-tenant-confidential").unwrap();
 
         let slot2 = crate::uid_pool::UidSlot {
             slot_index: 2,
             uid: 200_002,
             gid: 200_002,
         };
+        let (fresh_slot2_root, _, _, allow_fresh_slot2) =
+            backend.resolve_cold_boot_target("vm-fresh-tenant-b", &slot2);
+        assert!(
+            allow_fresh_slot2,
+            "fresh vm_id must not treat untracked leftover disk on slot 2 as resumable"
+        );
+        assert_ne!(fresh_slot2_root, legacy_slot_root);
+        assert!(
+            !metal_hosted_state_disk_exists(&fresh_slot2_root),
+            "fresh vm_id engine_root must never contain prior tenant state.raw"
+        );
+        assert!(
+            !fresh_slot2_root
+                .join("state")
+                .join(
+                    codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME
+                )
+                .exists(),
+            "fresh vm_id engine_root must never contain prior tenant confidential workspace.raw"
+        );
+
+        // Intentional resume of a tracked stopped VM preserves its exact
+        // tracked engine_root and `try_restore_golden_snapshot` refuses to
+        // overwrite or delete it.
+        let tracked_slot_root = state_root.join("r/2-tracked1");
+        let state_disk = codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(
+            &tracked_slot_root,
+        );
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::write(&state_disk, sentinel).unwrap();
+        backend.engine_roots.lock().unwrap().insert(
+            "vm-stopped-slot".to_owned(),
+            (tracked_slot_root.clone(), 200_002),
+        );
+
         let (slot_resumed_root, _, _, allow_slot_resume) =
             backend.resolve_cold_boot_target("vm-stopped-slot", &slot2);
         assert!(!allow_slot_resume);
-        assert_eq!(slot_resumed_root, slot_root);
+        assert_eq!(slot_resumed_root, tracked_slot_root);
 
         let spec = VmmLaunchSpec {
             vm_id: "vm-stopped-slot".to_owned(),
@@ -6090,9 +6181,116 @@ mod tests {
                 )
                 .await
                 .is_none(),
-            "golden snapshot restore must be skipped when state.raw exists"
+            "golden snapshot restore must be skipped for a tracked stopped VM"
         );
         assert_eq!(fs::read(&state_disk).unwrap(), sentinel);
+    }
+
+    #[tokio::test]
+    async fn destroy_atomically_moves_engine_root_to_trash_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let runtime_root = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_root).unwrap();
+
+        let config = MetalHostedGuestConfig {
+            runtime_root,
+            cw_binary: PathBuf::from("/opt/codewire/runtime/cw"),
+            image_disk_dir: PathBuf::from("/image"),
+            workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
+            image_disk_id: "img-test".to_owned(),
+            image_disk_build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            platform_peers: vec![],
+            binding_tls_roots_dir: PathBuf::from("/nonexistent/binding-roots"),
+            hosted_env: BTreeMap::new(),
+            oci_mirror_addr: None,
+            pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
+            disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
+        };
+        let backend = HostedGuestVmmBackend {
+            state_root: state_root.clone(),
+            config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            vms: Mutex::new(HashMapEntry::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
+            engine_roots: Mutex::new(HashMap::new()),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
+            warm_pool: None,
+            warm_pool_metrics: Mutex::new(None),
+            memory_budget: Mutex::new(None),
+            golden_snapshots: None,
+            dm_thin: None,
+            oci_image_cache: OciImageCacheState::new(
+                state_root.join("oci-images"),
+                state_root.join("oci-images-staging"),
+                230_000,
+                DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
+            ),
+            warm_pull_vm: WarmPullVmState::new(false),
+            oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
+        };
+
+        let slot = crate::uid_pool::UidSlot {
+            slot_index: 0,
+            uid: 200_000,
+            gid: 200_000,
+        };
+        let (tenant_a_root, _, _, _) = backend.resolve_cold_boot_target("vm-tenant-a", &slot);
+        let state_disk = codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(
+            &tenant_a_root,
+        );
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::write(&state_disk, b"tenant-a-secret-disk").unwrap();
+        let conf_disk = tenant_a_root.join("state").join(
+            codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME,
+        );
+        fs::create_dir_all(conf_disk.parent().unwrap()).unwrap();
+        fs::write(&conf_disk, b"tenant-a-secret-conf").unwrap();
+
+        backend
+            .engine_roots
+            .lock()
+            .unwrap()
+            .insert("vm-tenant-a".to_owned(), (tenant_a_root.clone(), slot.uid));
+
+        let handle = VmmHandle {
+            pid: 999_999,
+            api_socket: dir.path().join("nonexistent-ch.sock"),
+        };
+        backend.destroy("vm-tenant-a", &handle).await.unwrap();
+
+        // Immediately upon return (without waiting for background deletion),
+        // tenant A's engine_root must already be gone from `<state_root>/r/`.
+        assert!(
+            !tenant_a_root.exists(),
+            "destroy must atomically rename engine_root out of r/ before returning"
+        );
+        assert!(
+            !backend
+                .engine_roots
+                .lock()
+                .unwrap()
+                .contains_key("vm-tenant-a"),
+            "engine_roots entry must be removed by destroy"
+        );
+
+        // Immediate reuse of slot 0 by tenant B gets a fresh, empty engine_root.
+        let (tenant_b_root, _, _, allow_fast_paths) =
+            backend.resolve_cold_boot_target("vm-tenant-b", &slot);
+        assert!(allow_fast_paths);
+        assert_ne!(tenant_b_root, tenant_a_root);
+        assert!(!metal_hosted_state_disk_exists(&tenant_b_root));
+        assert!(
+            !tenant_b_root
+                .join("state")
+                .join(
+                    codewire_local_vmm::pod_runtime::metal_guest::CONFIDENTIAL_WORKSPACE_DISK_FILENAME
+                )
+                .exists()
+        );
     }
 
     #[test]

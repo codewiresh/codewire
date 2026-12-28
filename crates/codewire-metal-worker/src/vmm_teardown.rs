@@ -21,6 +21,100 @@ use tokio::sync::{Notify, mpsc};
 use crate::ch_api;
 use crate::error::WorkerError;
 
+/// Summary of orphaned directories removed by [`scrub_orphaned_runtime_dirs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartupScrubReport {
+    pub removed_runtime_entries: usize,
+    pub removed_trash_entries: usize,
+}
+
+/// Atomically move a VM's `engine_root` into `<state_root>/trash/<uuid>` on
+/// the same filesystem so no subsequent VM on the same UID slot can observe
+/// leftover `state.raw` or `workspace.raw` files while recursive deletion runs
+/// asynchronously.
+///
+/// Returns `Ok(None)` when `engine_root` is already absent (`NotFound`),
+/// `Ok(Some(trash_dir))` when moved, or `Err` if the rename failed (callers
+/// must quarantine the UID slot on error).
+pub fn move_engine_root_to_trash(
+    state_root: &Path,
+    engine_root: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(engine_root) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+
+    let trash_root = state_root.join("trash");
+    std::fs::create_dir_all(&trash_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&trash_root, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let trash_dir = trash_root.join(uuid::Uuid::new_v4().to_string());
+    match std::fs::rename(engine_root, &trash_dir) {
+        Ok(()) => Ok(Some(trash_dir)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn scrub_dir_entries(dir: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_dir() {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// Scrub all orphaned per-VM runtime directories under `<state_root>/r/` and
+/// unfinished async-delete directories under `<state_root>/trash/` on worker
+/// startup before serving traffic.
+pub fn scrub_orphaned_runtime_dirs(state_root: &Path) -> std::io::Result<StartupScrubReport> {
+    let removed_runtime_entries = scrub_dir_entries(&state_root.join("r"))?;
+    let removed_trash_entries = scrub_dir_entries(&state_root.join("trash"))?;
+    if removed_runtime_entries > 0 || removed_trash_entries > 0 {
+        tracing::info!(
+            state_root = %state_root.display(),
+            removed_runtime_entries,
+            removed_trash_entries,
+            "scrubbed orphaned runtime and trash directories on worker startup"
+        );
+    }
+    Ok(StartupScrubReport {
+        removed_runtime_entries,
+        removed_trash_entries,
+    })
+}
+
 /// Bounded per-call timeout for `PUT /api/v1/vm.shutdown` and
 /// `PUT /api/v1/vmm.shutdown` during teardown.
 pub(crate) const CH_SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(2);
@@ -635,5 +729,94 @@ mod tests {
         );
         assert_eq!(parse_proc_stat_state("9999 (vmm) X 1 9999"), Some('X'));
         assert_eq!(parse_proc_stat_state("malformed"), None);
+    }
+
+    #[test]
+    fn move_engine_root_to_trash_renames_atomically_and_handles_not_found_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path();
+
+        // Missing engine_root is a clean no-op.
+        let missing = state_root.join("r/0-deadbeef");
+        assert_eq!(
+            move_engine_root_to_trash(state_root, &missing).unwrap(),
+            None
+        );
+
+        // Existing engine_root is moved atomically into <state_root>/trash/<uuid>.
+        let engine_root = state_root.join("r/0-a1b2c3d4");
+        std::fs::create_dir_all(engine_root.join("state")).unwrap();
+        std::fs::write(engine_root.join("state/state.raw"), b"tenant-a-data").unwrap();
+        let trashed = move_engine_root_to_trash(state_root, &engine_root)
+            .unwrap()
+            .expect("existing engine_root must be moved to trash");
+        assert!(
+            !engine_root.exists(),
+            "original engine_root must no longer exist after atomic rename"
+        );
+        assert!(trashed.starts_with(state_root.join("trash")));
+        assert_eq!(
+            std::fs::read(trashed.join("state/state.raw")).unwrap(),
+            b"tenant-a-data"
+        );
+
+        // Non-NotFound rename failure (e.g. trash path is a regular file) returns Err
+        // so callers quarantine the UID slot.
+        let blocked_state_root = dir.path().join("blocked");
+        let blocked_engine_root = blocked_state_root.join("r/1-cafebabe");
+        std::fs::create_dir_all(&blocked_engine_root).unwrap();
+        std::fs::write(blocked_state_root.join("trash"), b"not-a-dir").unwrap();
+        let err = move_engine_root_to_trash(&blocked_state_root, &blocked_engine_root)
+            .expect_err("rename failure must propagate so caller quarantines uid_slot");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(blocked_engine_root.exists());
+    }
+
+    #[test]
+    fn startup_scrub_removes_orphaned_runtime_and_trash_dirs_preserving_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path();
+
+        // Missing r/ and trash/ is a clean no-op.
+        assert_eq!(
+            scrub_orphaned_runtime_dirs(state_root).unwrap(),
+            StartupScrubReport::default()
+        );
+
+        // Populate orphaned runtime dirs, orphaned trash dirs, and sibling state dirs.
+        let orphan_std = state_root.join("r/0-11223344");
+        let orphan_conf = state_root.join("r/1-55667788");
+        let orphan_legacy = state_root.join("r/2");
+        let orphan_trash = state_root.join("trash/old-uuid-1");
+        let golden = state_root.join("golden/key-1");
+        let oci = state_root.join("oci-images/img-1");
+
+        std::fs::create_dir_all(orphan_std.join("state")).unwrap();
+        std::fs::write(orphan_std.join("state/state.raw"), b"orphan-std").unwrap();
+        std::fs::create_dir_all(orphan_conf.join("state")).unwrap();
+        std::fs::write(
+            orphan_conf.join("state/confidential-workspace.raw"),
+            b"orphan-conf",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&orphan_legacy).unwrap();
+        std::fs::create_dir_all(&orphan_trash).unwrap();
+        std::fs::write(orphan_trash.join("leftover"), b"trash").unwrap();
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::write(golden.join("manifest.json"), b"{}").unwrap();
+        std::fs::create_dir_all(&oci).unwrap();
+        std::fs::write(oci.join("image.raw"), b"oci").unwrap();
+
+        let report = scrub_orphaned_runtime_dirs(state_root).unwrap();
+        assert_eq!(report.removed_runtime_entries, 3);
+        assert_eq!(report.removed_trash_entries, 1);
+        assert_eq!(std::fs::read_dir(state_root.join("r")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(state_root.join("trash")).unwrap().count(),
+            0
+        );
+        // Sibling directories must be untouched.
+        assert!(golden.join("manifest.json").is_file());
+        assert!(oci.join("image.raw").is_file());
     }
 }

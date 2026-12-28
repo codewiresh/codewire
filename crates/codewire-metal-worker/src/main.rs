@@ -579,6 +579,9 @@ async fn async_main() -> anyhow::Result<()> {
         TapIsolationEnforcer::new(tap_config).context("initialize TAP eBPF isolation enforcer")?,
     );
 
+    codewire_metal_worker::vmm_teardown::scrub_orphaned_runtime_dirs(&config.state_root)
+        .context("scrub orphaned runtime and trash directories on startup")?;
+
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
     #[cfg(feature = "hosted-guest")]
