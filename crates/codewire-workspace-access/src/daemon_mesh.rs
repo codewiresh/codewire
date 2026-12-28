@@ -92,6 +92,8 @@ pub trait MeshMembership: Send + Sync {
     fn conn(&self) -> Arc<Conn>;
     fn is_ready(&self) -> bool;
     /// One TCP stream to `port` on the member named `node` in this network.
+    /// Resolves only after the TCP handshake completes, so a refused or
+    /// timed-out handshake fails before the connect socket answers `OK`.
     async fn dial(&self, node: &str, port: u16) -> anyhow::Result<Box<dyn MeshStream>>;
 }
 

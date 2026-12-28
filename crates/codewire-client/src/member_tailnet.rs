@@ -471,13 +471,20 @@ impl MemberTailnet {
         })
         .await
         .context("the member did not appear in this network")??;
-        let stream = tokio::time::timeout(
-            SETUP_TIMEOUT,
-            self.conn.dial_context_tcp(SocketAddr::new(address, port)),
-        )
+        let stream = tokio::time::timeout(SETUP_TIMEOUT, async {
+            let stream = self
+                .conn
+                .dial_context_tcp(SocketAddr::new(address, port))
+                .await
+                .context("member TCP dial failed")?;
+            stream
+                .wait_connected()
+                .await
+                .context("member refused TCP connection")?;
+            Ok::<_, anyhow::Error>(stream)
+        })
         .await
-        .context("member TCP dial timed out")?
-        .context("member TCP dial failed")?;
+        .context("member TCP dial timed out")??;
         Ok(stream)
     }
 

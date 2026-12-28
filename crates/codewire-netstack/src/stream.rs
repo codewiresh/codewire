@@ -7,7 +7,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -23,6 +23,10 @@ use super::driver::Command;
 /// side stitches them back into the caller's buffer.
 pub(crate) type ByteChunk = Vec<u8>;
 
+const CONNECT_CONNECTING: u8 = 0;
+const CONNECT_ESTABLISHED: u8 = 1;
+const CONNECT_REFUSED: u8 = 2;
+
 /// Driver-visible lifecycle flags for a stream. These are bounded by the live
 /// connection count and avoid relying on a possibly-full command queue for
 /// shutdown or drop notification.
@@ -31,6 +35,8 @@ pub(crate) struct StreamControl {
     dropped: AtomicBool,
     peer_aborted: AtomicBool,
     driver_closed: AtomicBool,
+    connect_state: AtomicU8,
+    connect_notify: Notify,
     accepted: AtomicU64,
     handed_off: AtomicU64,
     acknowledged: AtomicU64,
@@ -40,16 +46,82 @@ pub(crate) struct StreamControl {
 
 impl StreamControl {
     pub(crate) fn new(notify: Arc<Notify>) -> Self {
+        Self::with_state(notify, CONNECT_ESTABLISHED)
+    }
+
+    pub(crate) fn connecting(notify: Arc<Notify>) -> Self {
+        Self::with_state(notify, CONNECT_CONNECTING)
+    }
+
+    fn with_state(notify: Arc<Notify>, connect_state: u8) -> Self {
         Self {
             shutdown: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             peer_aborted: AtomicBool::new(false),
             driver_closed: AtomicBool::new(false),
+            connect_state: AtomicU8::new(connect_state),
+            connect_notify: Notify::new(),
             accepted: AtomicU64::new(0),
             handed_off: AtomicU64::new(0),
             acknowledged: AtomicU64::new(0),
             flush_waker: Mutex::new(None),
             notify,
+        }
+    }
+
+    pub(crate) fn mark_established(&self) {
+        if self
+            .connect_state
+            .compare_exchange(
+                CONNECT_CONNECTING,
+                CONNECT_ESTABLISHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.connect_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn mark_connect_refused(&self) {
+        if self
+            .connect_state
+            .compare_exchange(
+                CONNECT_CONNECTING,
+                CONNECT_REFUSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.connect_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_connected(&self) -> io::Result<()> {
+        loop {
+            let notified = self.connect_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.connect_state.load(Ordering::Acquire) {
+                CONNECT_ESTABLISHED => return Ok(()),
+                CONNECT_REFUSED => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "userspace TCP connection refused",
+                    ));
+                }
+                _ => {
+                    if self.driver_closed.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "netstack driver gone before TCP handshake completed",
+                        ));
+                    }
+                }
+            }
+            notified.await;
         }
     }
 
@@ -97,6 +169,7 @@ impl StreamControl {
 
     pub(crate) fn mark_driver_closed(&self) {
         self.driver_closed.store(true, Ordering::Release);
+        self.connect_notify.notify_waiters();
         self.wake_writer();
     }
 
@@ -204,6 +277,14 @@ impl TcpStream {
     /// Source address of the peer on the packet transport.
     pub fn peer_addr(&self) -> std::net::SocketAddr {
         self.peer_addr
+    }
+
+    /// Wait until the TCP handshake completes, or fail if the peer refuses
+    /// (RST) or closes before the connection is established.
+    ///
+    /// Accepted streams are already established and return `Ok(())` at once.
+    pub async fn wait_connected(&self) -> io::Result<()> {
+        self.control.wait_connected().await
     }
 }
 

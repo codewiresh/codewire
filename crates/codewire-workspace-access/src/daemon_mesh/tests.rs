@@ -628,3 +628,77 @@ async fn a_broker_daemon_without_a_mesh_address_refuses_mesh_rather_than_look_it
     assert!(matches!(joined, Err(JoinError::Unreachable)));
     assert!(dialled.lock().unwrap().is_empty());
 }
+
+struct NetstackMembership {
+    conn: Arc<Conn>,
+    client: Arc<codewire_netstack::Netstack>,
+    peer_ip: IpAddr,
+}
+
+#[async_trait]
+impl MeshMembership for NetstackMembership {
+    fn conn(&self) -> Arc<Conn> {
+        self.conn.clone()
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    async fn dial(&self, node: &str, port: u16) -> anyhow::Result<Box<dyn MeshStream>> {
+        anyhow::ensure!(node == "app-2", "unknown member");
+        let stream = self
+            .client
+            .connect(std::net::SocketAddr::new(self.peer_ip, port))
+            .await?;
+        stream.wait_connected().await?;
+        Ok(Box::new(stream))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_socket_waits_for_handshake_and_rejects_unpublished_port() {
+    let client_ip = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 10));
+    let server_ip = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 20));
+    let (a_to_b_tx, b_in_rx) = mpsc::channel(64);
+    let (b_to_a_tx, a_in_rx) = mpsc::channel(64);
+    let client_stack = Arc::new(codewire_netstack::Netstack::new(
+        client_ip, 64, a_in_rx, a_to_b_tx,
+    ));
+    let server_stack = codewire_netstack::Netstack::new(server_ip, 64, b_in_rx, b_to_a_tx);
+
+    // Member app-2 serves only its published port 8000 (not 8001).
+    let mut listener = server_stack.bind(8000).await.unwrap();
+    tokio::spawn(async move {
+        while let Some(mut stream) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(&mut stream);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+
+    let membership: Arc<dyn MeshMembership> = Arc::new(NetstackMembership {
+        conn: idle_conn(),
+        client: client_stack,
+        peer_ip: server_ip,
+    });
+    let (_tx, current) = watch::channel(MeshConnectState::Joined(membership));
+
+    // Published port answers OK and relays bytes.
+    let (answer, mut stream) =
+        connect(current.clone(), HANG_GUARD, b"CWMESHCONNECT1 app-2 8000\n").await;
+    assert_eq!(answer, "OK\n");
+    stream.get_mut().write_all(b"hello mesh\n").await.unwrap();
+    let mut echoed = String::new();
+    tokio::time::timeout(HANG_GUARD, stream.read_line(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed, "hello mesh\n");
+
+    // Unpublished port replies RST and the connect socket answers ERR unreachable, never OK.
+    let (answer, _) = connect(current, HANG_GUARD, b"CWMESHCONNECT1 app-2 8001\n").await;
+    assert_eq!(answer, "ERR unreachable\n");
+    drop(server_stack);
+}

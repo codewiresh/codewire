@@ -123,7 +123,9 @@ fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
     {
         return Some(ArgValueCompleter::new(account_names::networks));
     }
-    if matches!(path, ["network", "revoke" | "connect"]) && matches!(id, "node_name" | "node") {
+    if matches!(path, ["network", "revoke" | "connect" | "forward"])
+        && matches!(id, "node_name" | "node")
+    {
         return Some(ArgValueCompleter::new(account_names::network_nodes));
     }
     if id == "preset_slug" || (path == ["preset", "info"] && id == "selector") {

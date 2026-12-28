@@ -1604,6 +1604,11 @@ pub(crate) enum NetworkCommand {
         long_about = "Inside a cloud environment that joined a Mesh network, open one TCP stream to PORT on the member NODE of the same network, carried on standard input and output:\n  cw network connect app-2 8080\n\nThe member serves only its own application ports. Members of other networks are never reachable."
     )]
     Connect(NetworkConnectArgs),
+    #[command(
+        about = "Forward a Mesh member's port to a local loopback TCP listener",
+        long_about = "Inside a cloud environment that joined a Mesh network, bind a local loopback TCP listener and forward each connection to PORT on the member NODE of the same network:\n  cw network forward app-2 8080\n  cw network forward app-2 8080 --local-port 18080\n\nThe member serves only its published application ports. Members of other networks are never reachable."
+    )]
+    Forward(NetworkForwardArgs),
     #[command(about = "Create or redeem node enrollment grants")]
     Enroll {
         #[command(subcommand)]
@@ -1846,6 +1851,27 @@ pub(crate) struct NetworkConnectArgs {
     node: String,
     #[arg(help = "One of the member's application ports")]
     port: u16,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct NetworkForwardArgs {
+    #[arg(help = "The member's node name: its environment's name")]
+    pub(crate) node: String,
+    #[arg(help = "One of the member's published application ports")]
+    pub(crate) port: u16,
+    #[arg(
+        long,
+        value_name = "ADDR",
+        default_value = "127.0.0.1",
+        help = "Local loopback address to bind"
+    )]
+    pub(crate) bind: std::net::IpAddr,
+    #[arg(
+        long = "local-port",
+        value_name = "PORT",
+        help = "Local TCP port to listen on (defaults to PORT)"
+    )]
+    pub(crate) local_port: Option<u16>,
 }
 
 #[derive(Debug, Args)]

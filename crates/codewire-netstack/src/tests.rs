@@ -2015,3 +2015,34 @@ async fn the_hosted_connection_cap_refuses_the_connection_past_it() {
     let replacement_server = accept_one(&mut listener).await;
     drop((replacement, replacement_server, open));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_connected_resolves_on_bound_port_and_refuses_unbound_port() {
+    let (client_stack, server_stack) = wired_pair();
+    let mut listener = server_stack.bind(8000).await.expect("bind published port");
+
+    // Bound port completes handshake and carries data.
+    let published = SocketAddr::new(IpAddr::V6(B_IP), 8000);
+    let mut client = client_stack.connect(published).await.expect("dial");
+    tokio::time::timeout(Duration::from_secs(5), client.wait_connected())
+        .await
+        .expect("wait_connected did not hang")
+        .expect("bound port handshake succeeds");
+    let mut server = accept_one(&mut listener).await;
+    client.write_all(b"ping").await.expect("write");
+    let mut buf = [0u8; 4];
+    server.read_exact(&mut buf).await.expect("read");
+    assert_eq!(&buf, b"ping");
+
+    // Unbound port replies RST and wait_connected fails with ConnectionRefused.
+    let unpublished = SocketAddr::new(IpAddr::V6(B_IP), 8001);
+    let refused = client_stack
+        .connect(unpublished)
+        .await
+        .expect("dial starts");
+    let err = tokio::time::timeout(Duration::from_secs(5), refused.wait_connected())
+        .await
+        .expect("wait_connected did not hang on RST")
+        .expect_err("unbound port must refuse");
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+}

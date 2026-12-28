@@ -3096,6 +3096,7 @@ dependencies = [
  "codewire-daemon-bridge",
  "codewire-daemon-proto",
  "codewire-derp",
+ "codewire-netstack",
  "codewire-proto",
  "codewire-tailnet",
  "codewire-tls",

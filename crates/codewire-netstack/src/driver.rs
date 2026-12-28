@@ -267,7 +267,7 @@ impl Driver {
                     return;
                 }
                 let handle = self.sockets.add(socket);
-                let Some((stream, conn)) = self.stream_for_socket(handle) else {
+                let Some((stream, conn)) = self.stream_for_socket(handle, false) else {
                     self.sockets.remove(handle);
                     let _ = reply.send(Err(std::io::Error::other(
                         "netstack TCP socket has no endpoints",
@@ -286,13 +286,21 @@ impl Driver {
         }
     }
 
-    fn stream_for_socket(&self, handle: SocketHandle) -> Option<(TcpStream, Conn)> {
+    fn stream_for_socket(
+        &self,
+        handle: SocketHandle,
+        established: bool,
+    ) -> Option<(TcpStream, Conn)> {
         let socket = self.sockets.get::<tcp::Socket>(handle);
         let local = socket.local_endpoint()?;
         let peer = socket.remote_endpoint()?;
         let (to_stream, rx) = mpsc::channel(self.limits.stream_receive_queue);
         let (tx, from_stream) = mpsc::channel(self.limits.stream_send_queue);
-        let control = Arc::new(StreamControl::new(self.stream_notify.clone()));
+        let control = Arc::new(if established {
+            StreamControl::new(self.stream_notify.clone())
+        } else {
+            StreamControl::connecting(self.stream_notify.clone())
+        });
         let stream = TcpStream::new(
             rx,
             tx,
@@ -302,7 +310,9 @@ impl Driver {
             peer,
             self.limits.stream_chunk_bytes,
         );
-        Some((stream, Conn::new(to_stream, from_stream, control)))
+        let mut conn = Conn::new(to_stream, from_stream, control);
+        conn.was_established = established;
+        Some((stream, conn))
     }
 
     fn reap_closed_handles(&mut self) {
@@ -699,7 +709,7 @@ impl Driver {
                     "rust userspace netstack rejected TCP stream at connection limit"
                 );
                 false
-            } else if let Some((stream, conn)) = self.stream_for_socket(h) {
+            } else if let Some((stream, conn)) = self.stream_for_socket(h, true) {
                 let slot = match owner {
                     Some(endpoint) => self.listeners.get(&endpoint),
                     None => self.catch_all.as_ref(),
@@ -755,8 +765,10 @@ impl Driver {
                     | tcp::State::Closing
                     | tcp::State::LastAck
                     | tcp::State::TimeWait
-            ) {
+            ) && !conn.was_established
+            {
                 conn.was_established = true;
+                conn.control.mark_established();
             }
 
             // Pull at most one bounded stream chunk at a time, then move it
@@ -820,6 +832,9 @@ impl Driver {
             }
 
             if matches!(socket.state(), tcp::State::Closed) && !conn.control.shutdown_requested() {
+                if !conn.was_established {
+                    conn.control.mark_connect_refused();
+                }
                 conn.control.mark_peer_aborted();
             }
 

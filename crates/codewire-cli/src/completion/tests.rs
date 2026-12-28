@@ -363,6 +363,7 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["network", "revoke"], "network"),
         (&["network", "revoke"], "node_name"),
         (&["network", "connect"], "node"),
+        (&["network", "forward"], "node"),
         (&["network", "enroll", "create"], "network"),
         // Presets
         (&["create"], "preset_slug"),
