@@ -136,7 +136,7 @@ async fn admission(
 }
 
 async fn blocked_by(pool: &PgPool, waiter: i32, blocker: i32) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT $2::integer = ANY(pg_catalog.pg_blocking_pids($1::integer))",
@@ -541,11 +541,14 @@ async fn original_authority_server_timeouts_bound_rollback_preserve_shorter_sett
                 let pool = reader.clone();
                 let original = authority.clone();
                 let (pid_tx, pid_rx) = oneshot::channel();
+                let (go_tx, go_rx) = oneshot::channel();
                 let guarded = tokio::spawn(async move {
                     let mut connection = pool.acquire().await?;
                     let mut tx = connection.begin().await?;
                     if shorter {
-                        sqlx::query("SET LOCAL statement_timeout='150ms'")
+                        // Shorter than the 5 s default server bound, with enough
+                        // window for pg_blocking_pids observation under CI load.
+                        sqlx::query("SET LOCAL statement_timeout='1000ms'")
                             .execute(&mut *tx)
                             .await?;
                     }
@@ -553,6 +556,7 @@ async fn original_authority_server_timeouts_bound_rollback_preserve_shorter_sett
                         .fetch_one(&mut *tx)
                         .await?;
                     let _ = pid_tx.send(pid);
+                    let _ = go_rx.await;
                     let outcome = original.lock_for_publication(&mut tx).await;
                     allow_pending_statement_timeout(tx.rollback().await)?;
                     let ready: i32 = sqlx::query_scalar("SELECT 1")
@@ -561,11 +565,13 @@ async fn original_authority_server_timeouts_bound_rollback_preserve_shorter_sett
                     ensure!(ready == 1);
                     Ok::<_, anyhow::Error>(outcome)
                 });
-                blocked_by(&db.pool, pid_rx.await?, blocker_pid).await?;
+                let waiter_pid = pid_rx.await?;
+                let _ = go_tx.send(());
+                blocked_by(&db.pool, waiter_pid, blocker_pid).await?;
                 let budget = if shorter {
-                    Duration::from_secs(2)
+                    Duration::from_secs(3)
                 } else {
-                    Duration::from_secs(7)
+                    Duration::from_secs(9)
                 };
                 let outcome = tokio::time::timeout(budget, guarded).await???;
                 ensure!(outcome == Err(OAuthBearerAuthorityError::Unavailable));

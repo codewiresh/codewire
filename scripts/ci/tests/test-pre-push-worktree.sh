@@ -314,7 +314,7 @@ assert_contains branch_push "$(cat "$log")" 'cargo fmt'
 # tests are pull-request CI's, and the push says so.
 assert_not_contains branch_push_fast "$(cat "$log")" 'cargo clippy'
 assert_not_contains branch_push_fast "$(cat "$log")" 'cargo test'
-assert_contains branch_push_fast "$output" 'left to pull-request CI: rust-clippy,rust-unit-tests-lib (PREFLIGHT_PUSH_COMPILES=1 runs them here)'
+assert_contains branch_push_fast "$output" 'left to pull-request CI: rust-clippy,rust-unit-tests-lib,darwin-cross-cli (PREFLIGHT_PUSH_COMPILES=1 runs them here)'
 output="$(push HEAD:refs/heads/feature-again)" || fail "a repeat push failed: $output"
 assert_contains repeat_push "$(cat "$log")" 'cargo fmt'
 # Asked to, it runs them here as well, and a failure there refuses the push.
@@ -322,6 +322,7 @@ export PREFLIGHT_PUSH_COMPILES=1
 output="$(push HEAD:refs/heads/feature-compiled)" || fail "a compiling branch push failed: $output"
 assert_contains compiled_push "$(cat "$log")" 'cargo clippy'
 assert_contains compiled_push "$(cat "$log")" 'cargo test'
+assert_contains compiled_push "$(cat "$log")" 'check-darwin-cross.sh --cli'
 assert_not_contains compiled_push "$output" 'left to pull-request CI'
 # A failing push check refuses the push.
 if output="$(PREFLIGHT_TEST_CARGO_FAIL=clippy push HEAD:refs/heads/broken)"; then

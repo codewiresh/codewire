@@ -57,13 +57,23 @@ if [ -e "${FIXTURE_WORK}/fail-select-verification" ]; then
 fi
 exit 0
 SH
+cat >"$repo/scripts/ci/verify/check-darwin-cross.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'darwin-cross %s\n' "$*" >>"${FIXTURE_WORK:?}/calls"
+if [ -e "${FIXTURE_WORK}/fail-darwin-cross" ]; then
+  echo '[darwin-cross] ERROR: macOS clippy failed' >&2
+  exit 1
+fi
+exit 0
+SH
 chmod 755 "$repo/scripts/dev/preflight-environment.sh" \
   "$repo/scripts/ci/verify/check-shell-scripts.sh" \
   "$repo/scripts/ci/verify/resolve-cargo-target-dir.sh" \
   "$repo/scripts/ci/select/select-verification.sh" \
   "$repo/scripts/dev/other.sh" \
   "$repo/scripts/ci/verify/check-workspace-hack.sh" \
-  "$repo/scripts/ci/tests/test-select-verification.sh"
+  "$repo/scripts/ci/tests/test-select-verification.sh" \
+  "$repo/scripts/ci/verify/check-darwin-cross.sh"
 printf '# shellcheck shell=bash\nselect_local_rust_cache() { return 0; }\n' \
   >"$repo/scripts/ci/verify/local-rust-cache.sh"
 
@@ -209,6 +219,10 @@ for path in crates/codewire-metal-worker/src/lib.rs crates/codewire-local-vmm/sr
   push_check "$path" || { cat "$work/out" >&2; fail "$path fast push failed"; }
   grep -Fq 'rust-clippy-metal-worker-all-features' "$work/out" ||
     { cat "$work/out" >&2; fail "$path did not list rust-clippy-metal-worker-all-features"; }
+  if [ "$path" = crates/codewire-local-vmm/src/lib.rs ]; then
+    grep -Fq 'darwin-cross-transport' "$work/out" ||
+      { cat "$work/out" >&2; fail "$path did not list darwin-cross-transport"; }
+  fi
 
   PREFLIGHT_PUSH_COMPILES=1 push_check "$path" ||
     { cat "$work/out" >&2; fail "$path compiled push failed"; }
@@ -216,6 +230,12 @@ for path in crates/codewire-metal-worker/src/lib.rs crates/codewire-local-vmm/sr
     fail "$path did not run rust-clippy-metal-worker-all-features"
   grep -Fq 'cargo clippy --locked -p codewire-metal-worker --all-targets --all-features -- -D warnings' "$work/cargo-calls" ||
     { cat "$work/cargo-calls" >&2; fail "$path did not invoke metal-worker --all-features clippy"; }
+  if [ "$path" = crates/codewire-local-vmm/src/lib.rs ] && [ "$(uname -s)" = Linux ]; then
+    grep -qx darwin-cross-transport "$work/ran" ||
+      fail "$path did not run darwin-cross-transport"
+    grep -Fxq 'darwin-cross ' "$work/calls" ||
+      { cat "$work/calls" >&2; fail "$path did not invoke check-darwin-cross.sh without --cli"; }
+  fi
 done
 
 touch "$work/fail-metal-worker-all-features"
@@ -270,4 +290,34 @@ fi
 grep -Fq 'push check mirror-content FAILED' "$work/out" ||
   { cat "$work/out" >&2; fail 'private pattern match did not fail as mirror-content'; }
 
-printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, and mirror-content gate cleanly\n'
+# 8. Mergeability check against origin/main fails fast on stale-base conflicts
+#    and passes on clean non-fast-forward merges.
+git_fixture reset -q --hard "$base_sha"
+git_fixture checkout -q -b origin-main-head "$base_sha"
+printf 'main-side line\n' >"$repo/docs/notes.md"
+git_fixture add docs/notes.md
+git_fixture commit -q -m 'advance origin/main'
+origin_main_sha="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" update-ref refs/remotes/origin/main "$origin_main_sha"
+
+git_fixture checkout -q -b clean-branch "$base_sha"
+printf '# disjoint file\n' >"$repo/docs/other.md"
+git_fixture add docs/other.md
+git_fixture commit -q -m 'disjoint branch change'
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" push_check docs/other.md ||
+  { cat "$work/out" >&2; fail 'clean non-fast-forward branch failed merge-clean check'; }
+grep -qx merge-clean "$work/ran" || fail 'clean branch with origin/main did not run merge-clean'
+
+git_fixture checkout -q -b conflict-branch "$base_sha"
+printf 'branch-side conflicting line\n' >"$repo/docs/notes.md"
+git_fixture add docs/notes.md
+git_fixture commit -q -m 'conflicting branch change'
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" push_check docs/notes.md; then
+  fail 'branch conflicting with origin/main passed merge-clean check'
+fi
+grep -Fq 'push check merge-clean FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'conflicting branch did not fail as merge-clean'; }
+grep -Fq 'CONFLICT ' "$work/out" ||
+  { cat "$work/out" >&2; fail 'conflicting branch did not report CONFLICT details'; }
+
+printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, and merge-clean gate cleanly\n'

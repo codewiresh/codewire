@@ -52,7 +52,7 @@ step() {
   shift
   CPU_SLOT_PREFIX=()
   case "$name" in
-    rust-clippy*|rust-unit-tests-*|desktop-check)
+    rust-clippy*|rust-unit-tests-*|desktop-check|darwin-cross-*)
       cpu_slot_prefix
       if [ "${#CPU_SLOT_PREFIX[@]}" -eq 0 ] && [ -z "${CODEWIRE_CPU_SLOT:-}" ]; then
         preflight_lock_acquire "push check $name" || exit 1
@@ -94,7 +94,8 @@ kind_suite_rows_changed=false
 workspace_hack_changed=false
 select_verification_changed=false
 metal_worker_all_features_changed=false
-darwin_cfg_paths=()
+darwin_cli_changed=false
+darwin_transport_changed=false
 
 while IFS= read -r path; do
   [ -n "$path" ] || continue
@@ -173,8 +174,11 @@ while IFS= read -r path; do
       ;;
   esac
   case "$path" in
-    crates/codewire-cli/src/*.rs | crates/codewire-local-vmm/src/*.rs)
-      [ -f "$path" ] && grep -q 'target_os' "$path" && darwin_cfg_paths+=("$path") || true
+    crates/codewire-cli/* | crates/codewire-cli-bin/*)
+      darwin_cli_changed=true
+      ;;
+    crates/codewire-local-vmm/* | crates/codewire-vmm-guest-probe/* | crates/codewire-confinement/* | crates/codewire-egress-worker/*)
+      darwin_transport_changed=true
       ;;
   esac
   # Deleted files need no lint; pull-request CI checks the rest.
@@ -191,10 +195,48 @@ if [ "${#crate_dirs[@]}" -gt 0 ] || [ "$rust_workspace" = true ] || [ "$detached
   rust_needed=true
 fi
 
+compiles="${PREFLIGHT_PUSH_COMPILES:-0}"
+
 environment_args=()
 [ "$rust_needed" = false ] && [ "$workspace_hack_changed" = false ] || environment_args+=(--rust)
 [ "$dashboard_changed" = false ] || environment_args+=(--node-modules)
+if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ] \
+  && { [ "$darwin_cli_changed" = true ] || [ "$darwin_transport_changed" = true ]; }; then
+  environment_args+=(--darwin-cross)
+fi
 step environment "$ROOT/scripts/dev/preflight-environment.sh" "${environment_args[@]}"
+
+git_supports_merge_tree_write_tree() {
+  local version major minor
+  version="$(git --version 2>/dev/null | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')"
+  [ -n "$version" ] || return 1
+  read -r major minor <<<"$version"
+  [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 38 ]; }
+}
+
+merge_clean_with_origin_main() {
+  local head_ref="$1" output status=0
+  output="$(git merge-tree --write-tree origin/main "$head_ref" 2>&1)" || status=$?
+  if [ "$status" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$status" -eq 1 ]; then
+    printf 'push-check: branch has merge conflicts with origin/main; rebase or merge origin/main before pushing\n' >&2
+    printf '%s\n' "$output" | grep -E '^CONFLICT ' >&2 || printf '%s\n' "$output" >&2
+    return 1
+  fi
+  printf 'push-check: git merge-tree failed (exit %s):\n%s\n' "$status" "$output" >&2
+  return 1
+}
+
+merge_head_ref="${PREFLIGHT_HEAD_SHA:-HEAD}"
+if [ "$(git rev-parse --show-toplevel 2>/dev/null || true)" = "$ROOT" ] \
+  && git_supports_merge_tree_write_tree \
+  && git rev-parse --verify --quiet 'origin/main^{commit}' >/dev/null 2>&1 \
+  && git rev-parse --verify --quiet "${merge_head_ref}^{commit}" >/dev/null 2>&1 \
+  && git merge-base origin/main "$merge_head_ref" >/dev/null 2>&1; then
+  step merge-clean merge_clean_with_origin_main "$merge_head_ref"
+fi
 
 if [ "$rust_needed" = true ]; then
   CARGO_TARGET_DIR="$(scripts/ci/verify/resolve-cargo-target-dir.sh "$ROOT")"
@@ -230,7 +272,6 @@ fi
 # (run-rust-checks.sh: clippy over the whole workspace; the Rust shards: the
 # changed packages' tests), and it is the merge gate. PREFLIGHT_PUSH_COMPILES=1
 # runs them here as well, for a change you want proven before it leaves.
-compiles="${PREFLIGHT_PUSH_COMPILES:-0}"
 left_to_ci=()
 compile_step() {
   if [ "$compiles" = 1 ]; then step "$@"; else left_to_ci+=("$1"); fi
@@ -399,11 +440,18 @@ fi
 if [ "$select_verification_changed" = true ]; then
   step select-verification scripts/ci/tests/test-select-verification.sh
 fi
-if [ "${#darwin_cfg_paths[@]}" -gt 0 ]; then
+if [ "$darwin_cli_changed" = true ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
     step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
   else
-    left_to_ci+=(darwin-cross-check)
+    left_to_ci+=(darwin-cross-cli)
+  fi
+fi
+if [ "$darwin_transport_changed" = true ]; then
+  if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
+    step darwin-cross-transport scripts/ci/verify/check-darwin-cross.sh
+  else
+    left_to_ci+=(darwin-cross-transport)
   fi
 fi
 
