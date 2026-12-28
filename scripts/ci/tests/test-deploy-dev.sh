@@ -558,17 +558,17 @@ mirror_steps="$(awk '
 # Never piped into `grep -q`: its early exit would kill the writer, and pipefail
 # would then pass the violation it just found.
 # The OS-package scan reports, signs clean passes with dev.codewire.os-scan=pass,
-# and uploads findings JSON/SBOM artifacts without blocking Dev delivery
-# (codewire#5402): it runs in its own post-dispatch job, its login, scan,
-# pass-signing, and upload steps continue on error, and it shreds the pull
-# login in always().
+# uploads findings JSON/SBOM artifacts after shredding the pull login in
+# always(), and then enforces the blocking vulnerability gate so a failed scan
+# or missing attestation fails the job immediately instead of leaving an image
+# unsigned for publish-release-manifest (codewire#5402, #8904).
 scan_steps="$(awk '
-  /^      - name: / { capture = ($0 ~ /image scan|OS packages \(report only\)/) }
+  /^      - name: / { capture = ($0 ~ /image scan|OS packages/) }
   capture { print }
 ' <<<"$scan_job")"
 scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
 [[ "$scan_best_effort" -eq 4 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
-  fail "an image scan, pass-signing, or upload step can fail delivery"
+  fail "an image scan, pass-signing, or upload step does not continue so cleanup and artifact upload still run"
 grep -Fxq '    needs: [publish-runtime-images]' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not run strictly after publish-runtime-images"
 [[ "$(grep -n "^      - name: Remove the image scan's Harbor pull login$" <<<"$scan_job" | cut -d: -f1)" -lt \
@@ -578,6 +578,17 @@ grep -Fq 'sign-runtime-image-set.sh --os-scan-pass' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not sign passing OS-package scan attestations"
 grep -Fq 'runtime-os-scan-findings-' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not upload OS-package scan findings artifacts"
+grep -Fq 'name: Enforce the runtime images OS-package vulnerability gate' <<<"$scan_job" ||
+  fail "scan-runtime-images-os is missing its blocking OS-package vulnerability gate step"
+runtime_gate_block="$(awk '/^      - name: / { capture = ($0 ~ /Enforce the runtime images OS-package vulnerability gate/) } capture { print }' <<<"$scan_job")"
+if grep -Fq 'continue-on-error: true' <<<"$runtime_gate_block"; then
+  fail "scan-runtime-images-os blocking OS-package vulnerability gate still continues on error"
+fi
+grep -Fq 'SIGN_SCANS_OUTCOME: ${{ steps.sign-scans.outcome }}' <<<"$runtime_gate_block" ||
+  fail "scan-runtime-images-os blocking gate does not require --os-scan-pass signing"
+[[ "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$scan_job" | cut -d: -f1)" -lt \
+   "$(grep -n '^      - name: Enforce the runtime images OS-package vulnerability gate$' <<<"$scan_job" | cut -d: -f1)" ]] ||
+  fail "scan-runtime-images-os blocking gate runs before uploading scan findings"
 if grep -q 'continue-on-error' <<<"$publish_job"; then
   fail "a delivery step in publish-runtime-images continues on error"
 fi

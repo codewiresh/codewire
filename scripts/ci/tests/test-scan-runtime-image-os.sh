@@ -29,7 +29,16 @@ cat >"$work/bin/supplychain" <<'STUB'
 # Like the job image's selector: the default unless EXPECTED_SUPPLYCHAIN names a revision.
 if [[ "$1" == version ]]; then echo "supplychain ${STUB_VERSION:-${EXPECTED_SUPPLYCHAIN:-ee0abebcd79661e59b02a22688d929dffa4b9506}}"; exit 0; fi
 printf '%s\n' "$*" >"$STUB_CALL"
-env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=|TMPDIR=)' | sort >"$STUB_ENV"
+env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=|TMPDIR=|SQLITE_TMPDIR=|XDG_CACHE_HOME=)' | sort >"$STUB_ENV"
+if [[ -n "${STUB_REQUIRE_SEEDED_DB:-}" ]]; then
+  [[ -f "${XDG_CACHE_HOME:-}/grype/db/6/metadata.json" && -f "${XDG_CACHE_HOME:-}/grype/db/6/vulnerability.db" ]] || {
+    echo "missing seeded Grype DB under XDG_CACHE_HOME=${XDG_CACHE_HOME:-}" >&2
+    exit 18
+  }
+  stat -c '%i' "${XDG_CACHE_HOME}/grype/db/6/vulnerability.db" >"${STUB_INODE_OUT:?}"
+  printf 'mutated-by-%s\n' "${STUB_SCAN_TAG:-scan}" >"${XDG_CACHE_HOME}/grype/db/6/metadata.json"
+  printf 'mutated-by-%s\n' "${STUB_SCAN_TAG:-scan}" >"${XDG_CACHE_HOME}/grype/db/6/worker.stamp"
+fi
 if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" ]]; then
   printf 'simulated stereoscope layer unpack\n' >"$TMPDIR/stereoscope-layer.tar"
 fi
@@ -72,13 +81,20 @@ done
   echo "missing grype DB freshness env" >&2
   exit 15
 }
-[[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
-  echo "missing grype DB update-check/cache env" >&2
-  exit 17
-}
+if [[ "${STUB_PREWARMED:-false}" == "true" ]]; then
+  [[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "false" && "${GRYPE_DB_AUTO_UPDATE:-}" == "false" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
+    echo "missing prewarmed grype DB env" >&2
+    exit 17
+  }
+else
+  [[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
+    echo "missing grype DB update-check/cache env" >&2
+    exit 17
+  }
+fi
 [[ -z "${GRYPE_INJECTED_OVERRIDE:-}" ]] || { echo "caller GRYPE_* env leaked" >&2; exit 16; }
 if [[ -n "${STUB_GRYPE_ENV:-}" ]]; then
-  env | grep -E '^(TMPDIR=|GRYPE_DB_CACHE_DIR=)' | sort >"$STUB_GRYPE_ENV"
+  env | grep -E '^(TMPDIR=|SQLITE_TMPDIR=|GRYPE_DB_CACHE_DIR=)' | sort >"$STUB_GRYPE_ENV"
 fi
 
 suppressed=false
@@ -241,14 +257,23 @@ grep -qx 'GRYPE_DB_REQUIRE_UPDATE_CHECK=true' "$work/env" && grep -qx 'GRYPE_DB_
   grep -qx 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' "$work/env" || fail "the database freshness checks are not set"
 grep -qx "EXPECTED_SUPPLYCHAIN=$pinned" "$work/env" || fail "the scanner does not run the pinned sealed version"
 supplychain_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/env")"
+supplychain_sqlite_tmpdir="$(sed -nE 's/^SQLITE_TMPDIR=(.+)$/\1/p' "$work/env")"
+supplychain_xdg="$(sed -nE 's/^XDG_CACHE_HOME=(.+)$/\1/p' "$work/env")"
 grype_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/grype-env")"
+grype_sqlite_tmpdir="$(sed -nE 's/^SQLITE_TMPDIR=(.+)$/\1/p' "$work/grype-env")"
 grype_db_dir="$(sed -nE 's/^GRYPE_DB_CACHE_DIR=(.+)$/\1/p' "$work/grype-env")"
 [[ "$supplychain_tmpdir" == "$work/workspace/.tmp/os-scan-work-dashboard."*"/tmp" ]] ||
   fail "supplychain/syft TMPDIR did not use workspace disk scratch: $supplychain_tmpdir"
+[[ "$supplychain_sqlite_tmpdir" == "$supplychain_tmpdir" ]] ||
+  fail "supplychain SQLITE_TMPDIR differed from TMPDIR: $supplychain_sqlite_tmpdir vs $supplychain_tmpdir"
+[[ "$supplychain_xdg" == "$(dirname "$supplychain_tmpdir")/xdg-cache" ]] ||
+  fail "supplychain XDG_CACHE_HOME was not isolated inside per-scan scratch: $supplychain_xdg"
 [[ "$grype_tmpdir" == "$supplychain_tmpdir" ]] ||
   fail "grype TMPDIR differed from supplychain TMPDIR: $grype_tmpdir vs $supplychain_tmpdir"
-[[ "$grype_db_dir" == "$work/workspace/.tmp/os-scan-grype-db" ]] ||
-  fail "GRYPE_DB_CACHE_DIR did not use workspace disk scratch: $grype_db_dir"
+[[ "$grype_sqlite_tmpdir" == "$supplychain_tmpdir" ]] ||
+  fail "grype SQLITE_TMPDIR differed from TMPDIR: $grype_sqlite_tmpdir vs $supplychain_tmpdir"
+[[ "$grype_db_dir" == "$supplychain_xdg/grype/db" ]] ||
+  fail "GRYPE_DB_CACHE_DIR did not match isolated XDG_CACHE_HOME/grype/db: $grype_db_dir vs $supplychain_xdg/grype/db"
 [[ ! -e "$supplychain_tmpdir" && ! -e "$(dirname "$supplychain_tmpdir")" ]] ||
   fail "per-scan scratch directory was not cleaned up on exit: $supplychain_tmpdir"
 python3 - "$work/temp/os-scan-dashboard-pass.json" "$digest" "$pinned" <<'PY' || fail "pass receipt mismatch"
@@ -477,4 +502,49 @@ fi
 [[ ! -e "$work/temp/os-scan-pod-runtime-pass.json" ]] ||
   fail "pass receipt remained after mixed-SBOM OS-package failure"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, and OpenVEX expiry passed'
+# 10. Parallel scans with IMAGE_SCAN_PREWARMED_GRYPE_DB=true seed isolated
+# per-scan XDG_CACHE_HOME/grype/db directories from the single pre-warmed cache,
+# never write to the caller's shared XDG_CACHE_HOME (e.g. /opt/supplychain/cache),
+# and never mutate the shared pre-warmed cache or each other's DB directories.
+mkdir -p "$work/workspace/.tmp/os-scan-grype-db/6" "$work/shared-xdg"
+printf '{"built":"2026-12-06T06:20:04Z"}\n' >"$work/workspace/.tmp/os-scan-grype-db/6/metadata.json"
+printf 'fake-sqlite-db\n' >"$work/workspace/.tmp/os-scan-grype-db/6/vulnerability.db"
+shared_db_inode="$(stat -c '%i' "$work/workspace/.tmp/os-scan-grype-db/6/vulnerability.db")"
+(
+  XDG_CACHE_HOME="$work/shared-xdg" IMAGE_SCAN_PREWARMED_GRYPE_DB=true STUB_PREWARMED=true \
+    STUB_REQUIRE_SEEDED_DB=1 STUB_SCAN_TAG=mesh STUB_INODE_OUT="$work/inode-mesh" \
+    STUB_SBOM_SOURCE="$work/sample.spdx.json" \
+    STUB_HAS_FIXABLE=0 PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" \
+    GITHUB_WORKSPACE="$work/workspace" TMPDIR="/tmp" \
+    STUB_CALL="$work/call-mesh" STUB_ENV="$work/env-mesh" STUB_GRYPE_ENV="$work/grype-env-mesh" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z "$SCAN" mesh "$digest" >/dev/null
+) &
+pid_mesh=$!
+(
+  XDG_CACHE_HOME="$work/shared-xdg" IMAGE_SCAN_PREWARMED_GRYPE_DB=true STUB_PREWARMED=true \
+    STUB_REQUIRE_SEEDED_DB=1 STUB_SCAN_TAG=services STUB_INODE_OUT="$work/inode-services" \
+    STUB_SBOM_SOURCE="$work/sample.spdx.json" \
+    STUB_HAS_FIXABLE=0 PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" \
+    GITHUB_WORKSPACE="$work/workspace" TMPDIR="/tmp" \
+    STUB_CALL="$work/call-services" STUB_ENV="$work/env-services" STUB_GRYPE_ENV="$work/grype-env-services" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z "$SCAN" services "$egress_digest" >/dev/null
+) &
+pid_services=$!
+wait "$pid_mesh" || fail "parallel pre-warmed mesh scan failed"
+wait "$pid_services" || fail "parallel pre-warmed services scan failed"
+mesh_xdg="$(sed -nE 's/^XDG_CACHE_HOME=(.+)$/\1/p' "$work/env-mesh")"
+services_xdg="$(sed -nE 's/^XDG_CACHE_HOME=(.+)$/\1/p' "$work/env-services")"
+[[ -n "$mesh_xdg" && -n "$services_xdg" && "$mesh_xdg" != "$services_xdg" ]] ||
+  fail "parallel scans did not get distinct XDG_CACHE_HOME dirs: mesh=$mesh_xdg services=$services_xdg"
+[[ "$mesh_xdg" != "$work/shared-xdg" && "$services_xdg" != "$work/shared-xdg" ]] ||
+  fail "parallel scan inherited shared XDG_CACHE_HOME instead of isolating it"
+[[ "$(<"$work/inode-mesh")" == "$shared_db_inode" && "$(<"$work/inode-services")" == "$shared_db_inode" ]] ||
+  fail "parallel scans did not hardlink vulnerability.db from pre-warmed cache (would duplicate ~4 GB per worker)"
+[[ "$(<"$work/workspace/.tmp/os-scan-grype-db/6/metadata.json")" == '{"built":"2026-12-06T06:20:04Z"}' ]] ||
+  fail "parallel scan mutated shared metadata.json in pre-warmed cache"
+[[ ! -e "$work/workspace/.tmp/os-scan-grype-db/6/worker.stamp" ]] ||
+  fail "parallel scan mutated the shared pre-warmed Grype DB cache"
+[[ -z "$(ls -A "$work/shared-xdg")" ]] ||
+  fail "parallel scan wrote into caller's shared XDG_CACHE_HOME"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, OpenVEX expiry, and parallel DB isolation passed'

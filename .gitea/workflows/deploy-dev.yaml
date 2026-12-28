@@ -408,11 +408,11 @@ jobs:
             "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
             scripts/ci/trust/codewire-runtime-signing.pub
 
-  # The OS-package scan of each published runtime digest (codewire#5402) runs
-  # in its own post-dispatch job so it never holds the Dev delivery turn lock
-  # or delays downstream builds. Each clean pass receives a
-  # dev.codewire.os-scan=pass Cosign signature; findings JSON and SPDX SBOMs
-  # are uploaded after the pull-only login is shredded.
+  # The OS-package scan of each published runtime digest (codewire#5402, #8904)
+  # runs in parallel right after publish-runtime-images. Each clean pass receives
+  # a dev.codewire.os-scan=pass Cosign signature; findings JSON and SPDX SBOMs
+  # are uploaded after the pull-only login is shredded, and the final blocking
+  # gate fails fast if any family failed scanning or attestation signing.
   scan-runtime-images-os:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Scan the published runtime images' OS packages
@@ -435,7 +435,7 @@ jobs:
           SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$SERVICES_REF"
 
-      - name: Scan the runtime images in parallel for OS packages (report only)
+      - name: Scan the runtime images in parallel for OS packages
         id: scan-images
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
@@ -455,21 +455,28 @@ jobs:
             scripts/ci/images/install-image-scan-tools.sh "$tools_dir"
             export PATH="$tools_dir:$PATH"
           fi
-          # Warm the shared Grype vulnerability database once before parallel scans
-          # so the 5 parallel scanners do not race on concurrent DB downloads.
+          # Warm the shared disk-backed Grype vulnerability database once before
+          # fanning out so each parallel scan hardlinks the ~4 GB DB into its
+          # own isolated XDG cache instead of racing on concurrent DB downloads.
           scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
-          mkdir -p "$scratch_root/os-scan-grype-db"
+          prewarm_tmp="$scratch_root/os-scan-prewarm-tmp"
+          mkdir -p "$scratch_root/os-scan-grype-db" "$prewarm_tmp"
+          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
+          trap 'rm -rf -- "$scan_work" "$prewarm_tmp" "$scratch_root/os-scan-grype-db"' EXIT
           prewarmed=false
-          if GRYPE_CHECK_FOR_APP_UPDATE=false \
+          if TMPDIR="$prewarm_tmp" \
+            SQLITE_TMPDIR="$prewarm_tmp" \
+            GRYPE_CHECK_FOR_APP_UPDATE=false \
             GRYPE_DB_CACHE_DIR="$scratch_root/os-scan-grype-db" \
             GRYPE_DB_AUTO_UPDATE=true \
             GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
             grype db update >/dev/null 2>&1; then
             prewarmed=true
+          else
+            echo "::warning::Grype DB pre-warm failed; parallel scans will populate isolated per-scan DB caches" >&2
           fi
+          rm -rf -- "$prewarm_tmp"
 
-          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
-          trap 'rm -rf -- "$scan_work"' EXIT
           families=(dashboard derp daemon services mesh)
           pids=()
           (
@@ -544,6 +551,7 @@ jobs:
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
       - name: Sign passing runtime image scan attestations
+        id: sign-scans
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -616,6 +624,38 @@ jobs:
             ${{ runner.temp }}/os-scan-*.spdx.json
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Enforce the runtime images OS-package vulnerability gate
+        if: ${{ always() }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_IMAGES_OUTCOME: ${{ steps.scan-images.outcome }}
+          SIGN_SCANS_OUTCOME: ${{ steps.sign-scans.outcome }}
+          SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-images.outputs.dashboard_outcome }}
+          SCAN_DERP_OUTCOME: ${{ steps.scan-images.outputs.derp_outcome }}
+          SCAN_DAEMON_OUTCOME: ${{ steps.scan-images.outputs.daemon_outcome }}
+          SCAN_SERVICES_OUTCOME: ${{ steps.scan-images.outputs.services_outcome }}
+          SCAN_MESH_OUTCOME: ${{ steps.scan-images.outputs.mesh_outcome }}
+        run: |
+          set -euo pipefail
+          failed=()
+          for entry in \
+            "dashboard:${SCAN_DASHBOARD_OUTCOME}" \
+            "derp:${SCAN_DERP_OUTCOME}" \
+            "daemon:${SCAN_DAEMON_OUTCOME}" \
+            "services:${SCAN_SERVICES_OUTCOME}" \
+            "mesh:${SCAN_MESH_OUTCOME}"; do
+            family="${entry%%:*}"
+            outcome="${entry#*:}"
+            if [[ "$outcome" != success ]]; then
+              failed+=("$family")
+            fi
+          done
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_IMAGES_OUTCOME" != success || "$SIGN_SCANS_OUTCOME" != success || "${#failed[@]}" -gt 0 ]]; then
+            printf '::error::runtime images failed the OS-package vulnerability scan gate (auth=%s scan=%s sign=%s failed_families=%s)\n' \
+              "${SCAN_AUTH_OUTCOME:-unset}" "${SCAN_IMAGES_OUTCOME:-unset}" "${SIGN_SCANS_OUTCOME:-unset}" "${failed[*]:-none}" >&2
+            exit 1
+          fi
 
   # cw-egress is built and signed here but never delivered: only a merged pin
   # in deployments/k8s/egress decides what runs (private-docs

@@ -84,25 +84,50 @@ mkdir -p "$scratch_root"
 
 work="$(mktemp -d "$scratch_root/os-scan-work-$name.XXXXXX")"
 scan_tmpdir="$work/tmp"
-mkdir -m 0700 "$scan_tmpdir"
+scan_xdg_cache="$work/xdg-cache"
+scan_grype_db_cache="$scan_xdg_cache/grype/db"
+mkdir -m 0700 "$scan_tmpdir" "$scan_xdg_cache"
+mkdir -p "$scan_grype_db_cache"
 trap 'rm -rf -- "$work"' EXIT
-export TMPDIR="$scan_tmpdir"
+export TMPDIR="$scan_tmpdir" SQLITE_TMPDIR="$scan_tmpdir"
 printf 'ignore: []\n' >"$work/grype.yaml"
 
 grype_db_cache="$scratch_root/os-scan-grype-db"
-mkdir -p "$grype_db_cache"
+if [[ -e "$grype_db_cache" && -L "$grype_db_cache" ]]; then
+  fail "the shared Grype DB cache directory must not be a symbolic link: $grype_db_cache"
+fi
 
-# When the caller warmed the shared disk-backed Grype DB once before parallel
-# scans in the same job (IMAGE_SCAN_PREWARMED_GRYPE_DB=true), skip redundant
-# concurrent downloads while still enforcing hash and age validation on start.
+# supplychain image strips caller GRYPE_* env vars and forces grype to auto-update
+# into $XDG_CACHE_HOME/grype/db. Give every scan its own disk-backed XDG_CACHE_HOME
+# so parallel scans never race on a shared Grype DB directory (such as
+# /opt/supplychain/cache/grype/db). When the caller pre-warmed the shared DB
+# once before fanning out (IMAGE_SCAN_PREWARMED_GRYPE_DB=true), seed this
+# scan's isolated cache from it so grype's update check finds a current DB
+# without re-downloading.
 grype_auto_update=true
 grype_require_update_check=true
 if [[ "${IMAGE_SCAN_PREWARMED_GRYPE_DB:-false}" == "true" ]]; then
   grype_auto_update=false
   grype_require_update_check=false
+  if [[ -d "$grype_db_cache" && -n "$(ls -A "$grype_db_cache" 2>/dev/null)" ]]; then
+    # Hardlink the ~4 GB read-only vulnerability.db so parallel workers share
+    # one disk copy at zero extra space, then break hardlinks on small mutable
+    # metadata files (such as last_update_check) so workers never share a
+    # writable inode.
+    if ! cp -al "$grype_db_cache/." "$scan_grype_db_cache/" 2>/dev/null; then
+      cp -a "$grype_db_cache/." "$scan_grype_db_cache/" ||
+        fail "could not seed isolated Grype DB cache from $grype_db_cache"
+    else
+      while IFS= read -r -d '' meta_file; do
+        tmp_copy="${meta_file}.copy.$$"
+        cp -p "$meta_file" "$tmp_copy" && mv -f "$tmp_copy" "$meta_file"
+      done < <(find "$scan_grype_db_cache" -type f ! -name 'vulnerability.db' -print0)
+    fi
+  fi
 fi
 
-export GRYPE_DB_CACHE_DIR="$grype_db_cache" \
+export XDG_CACHE_HOME="$scan_xdg_cache" \
+  GRYPE_DB_CACHE_DIR="$scan_grype_db_cache" \
   GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
   GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
   GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
@@ -144,9 +169,9 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   fi
 
   # Strip any caller-provided GRYPE_* variables so only this script's isolated
-  # empty config and database freshness rules apply. Keep a job-scoped Grype DB
-  # cache under scratch_root (disk-backed workspace .tmp) because supplychain
-  # does not populate ~/.cache/grype and /tmp / RUNNER_TEMP may be a small tmpfs.
+  # empty config and database freshness rules apply. Reuse this scan's isolated
+  # disk-backed Grype DB cache ($scan_grype_db_cache) populated by pre-warm
+  # seeding or supplychain image above.
   unset_grype=()
   while IFS='=' read -r env_key _; do
     [[ "$env_key" == GRYPE_* ]] && unset_grype+=(-u "$env_key")
@@ -159,7 +184,7 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   grype_err="$work/grype-report.err"
   if env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
-      GRYPE_DB_CACHE_DIR="$grype_db_cache" \
+      GRYPE_DB_CACHE_DIR="$scan_grype_db_cache" \
       GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
       GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
@@ -193,7 +218,7 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
     os_gate_rc=0
     env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
-      GRYPE_DB_CACHE_DIR="$grype_db_cache" \
+      GRYPE_DB_CACHE_DIR="$scan_grype_db_cache" \
       GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
       GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
