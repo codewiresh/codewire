@@ -5593,6 +5593,13 @@ fn rechown_engine_root_tree(engine_root: &Path, uid: u32, gid: u32) -> Result<()
                 path.display()
             )));
         }
+        // Leave sealed root-owned `0o444` shared RO hardlinks (`image.raw`,
+        // `record.json`, `.erofs` layers, `memory-ranges`) owned by root so
+        // warm-pool resume never transfers a shared inode to a tenant UID.
+        if meta.file_type().is_file() && crate::fs_guard::is_sealed_shared_ro_file_no_follow(&path)
+        {
+            continue;
+        }
         crate::fs_guard::chown_no_follow_if_root(&path, uid, gid).map_err(|err| {
             WorkerError::Vmm(format!(
                 "fchown hosted engine path {} to {}:{}: {err}",
@@ -6457,12 +6464,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine_root = dir.path().join("r/w0");
         let run_dir = engine_root.join("run");
+        let custom_dir = engine_root.join("image-disks/custom");
         fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
         fs::write(run_dir.join("marker"), b"ok").unwrap();
+
+        // Hardlinked sealed 0o444 RO image.raw must be skipped (never chowned
+        // and never rejected for nlink > 1).
+        let shared_cache = dir.path().join("shared-image.raw");
+        fs::write(&shared_cache, b"ro-image").unwrap();
+        fs::set_permissions(&shared_cache, fs::Permissions::from_mode(0o444)).unwrap();
+        let staged_image = custom_dir.join("image.raw");
+        fs::hard_link(&shared_cache, &staged_image).unwrap();
 
         let uid = crate::fs_guard::current_euid();
         let gid = fs::symlink_metadata(&engine_root).unwrap().gid();
         rechown_engine_root_tree(&engine_root, uid, gid).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&staged_image).unwrap().mode() & 0o7777,
+            0o444
+        );
+        assert_eq!(fs::symlink_metadata(&staged_image).unwrap().nlink(), 2);
+
+        // Hardlinked writable file (0o600, nlink == 2) must still fail closed.
+        let writable_src = dir.path().join("writable-src");
+        fs::write(&writable_src, b"rw").unwrap();
+        fs::set_permissions(&writable_src, fs::Permissions::from_mode(0o600)).unwrap();
+        let writable_link = run_dir.join("writable-link");
+        fs::hard_link(&writable_src, &writable_link).unwrap();
+        assert!(rechown_engine_root_tree(&engine_root, uid, gid).is_err());
+        fs::remove_file(&writable_link).unwrap();
 
         // Symlink nested inside engine_root fails closed.
         std::os::unix::fs::symlink("/etc/passwd", run_dir.join("escape")).unwrap();

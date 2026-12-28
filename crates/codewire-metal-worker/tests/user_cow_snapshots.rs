@@ -415,7 +415,7 @@ async fn dm_thin_user_cow_snapshot_capture_fanout_isolation_and_cleanup() {
         assert_eq!(fs::metadata(&mem_path).unwrap().len(), 64 * 1024);
         assert_eq!(
             fs::metadata(&mem_path).unwrap().permissions().mode() & 0o777,
-            0o400
+            0o444
         );
     }
     assert!(

@@ -1168,8 +1168,8 @@ pub(crate) fn remove_checkpoint_tree(
     Ok(())
 }
 
-/// Remove each named regular file the VMM or the runner wrote (0600, or 0400
-/// once sealed).
+/// Remove each named regular file the VMM or the runner wrote (0600, 0400 once
+/// sealed, or hardlinked root-owned 0444 `memory-ranges`).
 fn remove_checkpoint_files(directory: &PrivateRoot, names: &[&str]) -> Result<(), StateError> {
     for name in names {
         let mut removed = false;
@@ -1179,6 +1179,13 @@ fn remove_checkpoint_files(directory: &PrivateRoot, names: &[&str]) -> Result<()
                     removed = true;
                     break;
                 }
+                Err(PathError::UnsafeFile(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !removed && *name == "memory-ranges" {
+            match directory.remove_shared_ro_regular(Path::new(name)) {
+                Ok(_) => removed = true,
                 Err(PathError::UnsafeFile(_)) => {}
                 Err(error) => return Err(error.into()),
             }

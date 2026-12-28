@@ -476,6 +476,10 @@ impl PrivateRoot {
         })
     }
 
+    pub fn remove_shared_ro_regular(&self, relative: &Path) -> Result<bool, PathError> {
+        self.remove_private_regular(relative, 0o400)
+    }
+
     pub fn remove_private_socket(&self, relative: &Path) -> Result<bool, PathError> {
         self.remove_private_socket_with_permissions(relative, &[0o600])
     }

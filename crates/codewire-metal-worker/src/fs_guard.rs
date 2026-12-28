@@ -119,6 +119,41 @@ pub(crate) fn open_regular_no_follow(
     Ok(file)
 }
 
+/// Returns `true` when `path` is an immutable, sealed, shared read-only
+/// regular file (`0o444`, no write/exec/special bits, owned by root when
+/// running as effective root) opened strictly with `O_NOFOLLOW | O_NONBLOCK`.
+///
+/// Used to admit zero-copy hardlinking of shared RO backing files (`image.raw`,
+/// `memory-ranges`, `.erofs` layers) and to ensure per-VM recursive `chown`
+/// passes never transfer ownership of a shared root-owned inode to a tenant UID.
+pub(crate) fn is_sealed_shared_ro_file_no_follow(path: &Path) -> bool {
+    let Ok(c_path) = path_to_cstring(path) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; no mode is needed
+    // without `O_CREAT`. `O_NONBLOCK` prevents blocking on a hostile FIFO.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned exclusively by this scope.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Ok(st) = fstat_fd(owned.as_raw_fd()) else {
+        return false;
+    };
+    let owner_ok = if is_effective_root() {
+        st.st_uid == 0
+    } else {
+        st.st_uid == 0 || st.st_uid == current_euid()
+    };
+    is_regular_file(&st) && owner_ok && (st.st_mode & 0o7777) == 0o444
+}
+
 /// Create or open a regular file for writing without following symlinks,
 /// verifying `S_ISREG` and `nlink == 1`, and setting `mode` via `fchmod`.
 pub(crate) fn open_create_regular_no_follow(

@@ -1783,11 +1783,26 @@ fn move_or_clone_file(src: &Path, dst: &Path, mode: u32) -> Result<(), PodRuntim
 /// world-readable (`0o444`, no write bits) so it can be hardlinked directly
 /// into a per-VM `engine_root` without cloning, fsync, or per-VM `chown`.
 fn is_sealed_shared_ro_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    else {
         return false;
     };
-    let mode = meta.permissions().mode() & 0o777;
-    meta.file_type().is_file() && (mode & 0o222 == 0) && (mode & 0o444 == 0o444)
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let owner_ok = if euid == 0 {
+        meta.uid() == 0
+    } else {
+        meta.uid() == 0 || meta.uid() == euid
+    };
+    meta.file_type().is_file() && owner_ok && (meta.mode() & 0o7777) == 0o444
 }
 
 /// Stage a cached sealed custom OCI image disk (`image.raw` + `record.json`)
@@ -2881,6 +2896,20 @@ mod tests {
             !created_golden.contains(&dst_mem),
             "hardlinked shared memory-ranges must not be returned for per-VM chown"
         );
+
+        // Hardened O_NOFOLLOW + exact 0o444 admission rejects symlinks,
+        // writable 0o644, and executable 0o555 files.
+        let sym_img = dir.path().join("sym-image.raw");
+        std::os::unix::fs::symlink(&src_image, &sym_img).unwrap();
+        assert!(!is_sealed_shared_ro_file(&sym_img));
+        let exec_img = dir.path().join("exec-image.raw");
+        fs::write(&exec_img, b"x").unwrap();
+        fs::set_permissions(&exec_img, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!is_sealed_shared_ro_file(&exec_img));
+        let rw_img = dir.path().join("rw-image.raw");
+        fs::write(&rw_img, b"x").unwrap();
+        fs::set_permissions(&rw_img, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_sealed_shared_ro_file(&rw_img));
     }
 
     #[tokio::test]

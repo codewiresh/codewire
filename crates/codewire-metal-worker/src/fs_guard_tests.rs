@@ -239,3 +239,32 @@ fn ephemeral_helper_cgroup_writes_kill_and_drains_when_unpopulated() {
         "1\n"
     );
 }
+
+#[test]
+fn is_sealed_shared_ro_file_no_follow_enforces_mode_regular_and_nofollow() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let ro_file = dir.path().join("image.raw");
+    fs::write(&ro_file, b"sealed").unwrap();
+    fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(is_sealed_shared_ro_file_no_follow(&ro_file));
+
+    // Symlink to a sealed 0o444 file must be rejected via O_NOFOLLOW.
+    let sym = dir.path().join("sym.raw");
+    symlink(&ro_file, &sym).unwrap();
+    assert!(!is_sealed_shared_ro_file_no_follow(&sym));
+
+    // Directory must be rejected.
+    assert!(!is_sealed_shared_ro_file_no_follow(dir.path()));
+
+    // Non-0o444 modes (writable, private 0o400, executable 0o555) must be rejected.
+    for mode in [0o644_u32, 0o600, 0o400, 0o555] {
+        let f = dir.path().join(format!("mode-{mode:o}.raw"));
+        fs::write(&f, b"x").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(
+            !is_sealed_shared_ro_file_no_follow(&f),
+            "mode {mode:o} must not be admitted as shared RO"
+        );
+    }
+}

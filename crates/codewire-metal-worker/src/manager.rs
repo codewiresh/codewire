@@ -1503,6 +1503,7 @@ impl MetalVmManager {
                     uid_slot.gid,
                     *requested_gen,
                     guard.dm_thin_vm_id.is_some(),
+                    req.confidential.is_some(),
                 ) {
                     self.vmm.cleanup_restored_volume_root(&req.vm_id);
                     return Err(err);
@@ -1523,6 +1524,7 @@ impl MetalVmManager {
                         &vm_state_dir,
                         &disk_path,
                         uid_slot,
+                        req.confidential.is_some(),
                     )?)
                 } else {
                     Some(golden_dir)
@@ -3146,6 +3148,7 @@ fn prepare_cow_restore_dir(
     vm_state_dir: &Path,
     disk_path: &Path,
     uid_slot: UidSlot,
+    is_confidential: bool,
 ) -> Result<PathBuf, WorkerError> {
     let restore_dir = vm_state_dir.join("restore");
     fs::create_dir_all(&restore_dir).map_err(WorkerError::Io)?;
@@ -3209,7 +3212,13 @@ fn prepare_cow_restore_dir(
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))
                 .map_err(WorkerError::Io)?;
             chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
-        } else if fs::hard_link(&src, &dst).is_err() {
+        } else if !is_confidential
+            && crate::fs_guard::is_sealed_shared_ro_file_no_follow(&src)
+            && fs::hard_link(&src, &dst).is_ok()
+        {
+            // Share sealed root-owned `0o444` RO memory/state files directly
+            // without cloning or transferring ownership to the tenant UID.
+        } else {
             crate::disk_io::copy_regular_reflink_or_sparse(&src, &dst, 0o400, false)
                 .map_err(WorkerError::Io)?;
             chown_if_root(&dst, uid_slot.uid, uid_slot.gid)?;
@@ -5122,5 +5131,90 @@ mod tests {
             .await
             .expect_err("GoldenSnapshotFork must refuse nested KVM");
         assert!(matches!(err, WorkerError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn prepare_cow_restore_dir_hardlinks_sealed_ro_and_bypasses_confidential_or_writable() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let golden = dir.path().join("golden");
+        fs::create_dir_all(&golden).unwrap();
+        fs::write(golden.join("disk.raw"), b"disk").unwrap();
+        fs::write(
+            golden.join("config.json"),
+            b"{\"disks\":[{\"path\":\"/old\"}]}",
+        )
+        .unwrap();
+        let mem_src = golden.join("memory-ranges");
+        fs::write(&mem_src, vec![0x77_u8; 4096]).unwrap();
+        fs::set_permissions(&mem_src, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let uid = crate::fs_guard::current_euid();
+        let slot = UidSlot {
+            uid,
+            gid: uid,
+            slot_index: 0,
+        };
+
+        // Standard restore hardlinks sealed 0o444 memory-ranges.
+        let std_vm = dir.path().join("std-vm");
+        fs::create_dir_all(&std_vm).unwrap();
+        let std_restore =
+            prepare_cow_restore_dir(&golden, &std_vm, &std_vm.join("disk.raw"), slot, false)
+                .unwrap();
+        assert_eq!(
+            fs::metadata(&mem_src).unwrap().ino(),
+            fs::metadata(std_restore.join("memory-ranges"))
+                .unwrap()
+                .ino()
+        );
+        assert_eq!(
+            fs::metadata(std_restore.join("memory-ranges"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o444
+        );
+
+        // Confidential restore bypasses RO hardlinking.
+        let conf_vm = dir.path().join("conf-vm");
+        fs::create_dir_all(&conf_vm).unwrap();
+        let conf_restore =
+            prepare_cow_restore_dir(&golden, &conf_vm, &conf_vm.join("disk.raw"), slot, true)
+                .unwrap();
+        assert_ne!(
+            fs::metadata(&mem_src).unwrap().ino(),
+            fs::metadata(conf_restore.join("memory-ranges"))
+                .unwrap()
+                .ino()
+        );
+        assert_eq!(
+            fs::metadata(conf_restore.join("memory-ranges"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o400
+        );
+
+        // Writable 0o644 memory-ranges is never hardlinked even for standard restore.
+        fs::set_permissions(&mem_src, fs::Permissions::from_mode(0o644)).unwrap();
+        let rw_vm = dir.path().join("rw-vm");
+        fs::create_dir_all(&rw_vm).unwrap();
+        let rw_restore =
+            prepare_cow_restore_dir(&golden, &rw_vm, &rw_vm.join("disk.raw"), slot, false).unwrap();
+        assert_ne!(
+            fs::metadata(&mem_src).unwrap().ino(),
+            fs::metadata(rw_restore.join("memory-ranges"))
+                .unwrap()
+                .ino()
+        );
+        assert_eq!(
+            fs::metadata(rw_restore.join("memory-ranges"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o400
+        );
     }
 }

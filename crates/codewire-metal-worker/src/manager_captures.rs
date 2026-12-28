@@ -112,14 +112,6 @@ fn copy_dir_tree_no_symlinks_unsynced(src: &Path, dst: &Path) -> io::Result<()> 
     copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, 0o600, false)
 }
 
-fn copy_dir_tree_no_symlinks_unsynced_with_mode(
-    src: &Path,
-    dst: &Path,
-    file_mode: u32,
-) -> io::Result<()> {
-    copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, file_mode, false)
-}
-
 /// Create each directory component of `rel` beneath `base` with `0o700`
 /// permissions so `PrivateRoot::open` admits the staged tree.
 ///
@@ -152,6 +144,65 @@ fn create_private_dir_chain(base: &Path, rel: &Path) -> io::Result<PathBuf> {
     Ok(cur)
 }
 
+/// Stage a live-checkpoint directory (`config.json`, `state.json`,
+/// `memory-ranges`, plus optional metadata) into a per-VM `checkpoints/snapshot`
+/// directory.
+///
+/// For standard (non-confidential) VMs, a sealed root-owned `0o444`
+/// `memory-ranges` file verified via `O_NOFOLLOW` is hardlinked directly so
+/// concurrent `MAP_PRIVATE` CoW restores share host page-cache pages with zero
+/// copy, zero reflink, and zero fsync. Confidential VMs, non-`0o444` files, and
+/// cross-device fallbacks copy into a private per-VM `0o400` inode. Small
+/// per-VM metadata files (`config.json`, `state.json`) are always copied to
+/// private `0o400` inodes.
+fn stage_checkpoint_dir_for_restore(
+    src: &Path,
+    dst: &Path,
+    allow_shared_ro_hardlink: bool,
+) -> io::Result<&'static str> {
+    let meta = fs::symlink_metadata(src)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-directory {}", src.display()),
+        ));
+    }
+    fs::create_dir_all(dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
+    let mut memory_mode = "none";
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        let file_name = entry.file_name();
+        let target = dst.join(&file_name);
+        if entry_meta.file_type().is_dir() {
+            copy_dir_tree_no_symlinks_with_mode_and_sync(&path, &target, 0o400, false)?;
+        } else if entry_meta.file_type().is_file() {
+            if file_name == MEMORY_RANGES_FILENAME {
+                if allow_shared_ro_hardlink
+                    && crate::fs_guard::is_sealed_shared_ro_file_no_follow(&path)
+                    && fs::hard_link(&path, &target).is_ok()
+                {
+                    memory_mode = "hardlink";
+                    continue;
+                }
+                let (_, mode) =
+                    crate::disk_io::copy_regular_reflink_or_sparse(&path, &target, 0o400, false)?;
+                memory_mode = mode.as_str();
+            } else {
+                copy_regular_reflink_or_copy_unsynced(&path, &target, 0o400)?;
+            }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing non-regular entry {}", path.display()),
+            ));
+        }
+    }
+    Ok(memory_mode)
+}
+
 fn chown_tree_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError> {
     let meta = fs::symlink_metadata(path).map_err(WorkerError::Io)?;
     if meta.file_type().is_dir() {
@@ -159,6 +210,10 @@ fn chown_tree_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError
             let entry = entry.map_err(WorkerError::Io)?;
             chown_tree_if_root(&entry.path(), uid, gid)?;
         }
+    } else if meta.file_type().is_file()
+        && crate::fs_guard::is_sealed_shared_ro_file_no_follow(path)
+    {
+        return Ok(());
     }
     chown_if_root(path, uid, gid)
 }
@@ -1099,6 +1154,7 @@ impl MetalVmManager {
         gid: u32,
         restore_generation: Option<u64>,
         skip_state_disk: bool,
+        is_confidential: bool,
     ) -> Result<(), WorkerError> {
         let t_total = std::time::Instant::now();
         let t_validate = std::time::Instant::now();
@@ -1134,6 +1190,7 @@ impl MetalVmManager {
 
         let mut record_ms = 0u64;
         let mut checkpoint_clone_ms = 0u64;
+        let mut memory_clone_mode = "none";
         if restore_generation.is_some() {
             let t_record = std::time::Instant::now();
             let record_src = [
@@ -1163,8 +1220,9 @@ impl MetalVmManager {
                     create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
                 }
                 let ckpt_dst = dest_root.join(&ckpt_dst_rel);
-                copy_dir_tree_no_symlinks_unsynced_with_mode(&ckpt_src, &ckpt_dst, 0o400)
-                    .map_err(WorkerError::Io)?;
+                memory_clone_mode =
+                    stage_checkpoint_dir_for_restore(&ckpt_src, &ckpt_dst, !is_confidential)
+                        .map_err(WorkerError::Io)?;
                 staged_vms_tree = true;
             }
             checkpoint_clone_ms = u64::try_from(t_ckpt.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1183,6 +1241,7 @@ impl MetalVmManager {
             disk_clone_mode = disk_clone_mode
                 .map(crate::disk_io::CloneMode::as_str)
                 .unwrap_or("none"),
+            memory_clone_mode,
             validate_ms,
             disk_clone_ms,
             record_ms,
@@ -2234,6 +2293,7 @@ mod tests {
             200_001,
             Some(1),
             false,
+            false,
         );
         assert!(matches!(err, Err(WorkerError::EpochFencingViolation(_))));
         assert!(!cross_tenant_dest.path().join("vms").exists());
@@ -2249,6 +2309,7 @@ mod tests {
             200_002,
             Some(1),
             true,
+            false,
         )
         .unwrap();
         assert!(
@@ -2263,5 +2324,150 @@ mod tests {
                 .join(engine_snapshot_checkpoint_rel_dir())
                 .is_dir()
         );
+    }
+
+    #[tokio::test]
+    async fn stage_capture_into_vm_hardlinks_sealed_memory_ranges_and_bypasses_confidential() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let (mgr, vmm) = test_manager(&dir, None);
+
+        mgr.create_vm(sample_create(
+            "sandbox-src-ro-mem",
+            "org-a",
+            LaunchMode::ColdBoot,
+        ))
+        .await
+        .unwrap();
+        let src_root = vmm.vm_volume_root("sandbox-src-ro-mem").unwrap();
+        fs::create_dir_all(src_root.join(engine_snapshot_record_rel_dir())).unwrap();
+        fs::write(
+            src_root
+                .join(engine_snapshot_record_rel_dir())
+                .join("generation"),
+            b"1\n",
+        )
+        .unwrap();
+        let src_ckpt = src_root.join(engine_snapshot_checkpoint_rel_dir());
+        fs::create_dir_all(&src_ckpt).unwrap();
+        fs::write(src_ckpt.join("config.json"), b"{\"cpus\":1}").unwrap();
+        fs::write(src_ckpt.join("state.json"), b"{\"ok\":true}").unwrap();
+        fs::write(src_ckpt.join(MEMORY_RANGES_FILENAME), vec![0x5a_u8; 4096]).unwrap();
+
+        mgr.create_capture(CreateCaptureRequest {
+            source_vm_id: "sandbox-src-ro-mem".into(),
+            capture_name: "cw-snap-ro-mem".into(),
+            organization_id: "org-a".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVmLiveCheckpoint,
+        })
+        .await
+        .unwrap();
+
+        let cap_mem = mgr
+            .config
+            .snapshot_root
+            .join("cw-snap-ro-mem")
+            .join(snapshot_checkpoint_rel_dir())
+            .join(MEMORY_RANGES_FILENAME);
+        let cap_cfg = mgr
+            .config
+            .snapshot_root
+            .join("cw-snap-ro-mem")
+            .join(snapshot_checkpoint_rel_dir())
+            .join("config.json");
+        assert_eq!(fs::metadata(&cap_mem).unwrap().mode() & 0o7777, 0o444);
+
+        // Standard (non-confidential) restore hardlinks sealed 0o444
+        // `memory-ranges` directly while isolating `config.json` and `state.json`.
+        let std_dest = TempDir::new().unwrap();
+        mgr.stage_capture_into_vm(
+            "org-a",
+            "cw-snap-ro-mem",
+            std_dest.path(),
+            200_010,
+            200_010,
+            Some(1),
+            false,
+            false,
+        )
+        .unwrap();
+        let std_mem = std_dest
+            .path()
+            .join(engine_snapshot_checkpoint_rel_dir())
+            .join(MEMORY_RANGES_FILENAME);
+        let std_cfg = std_dest
+            .path()
+            .join(engine_snapshot_checkpoint_rel_dir())
+            .join("config.json");
+        assert_eq!(
+            fs::metadata(&cap_mem).unwrap().ino(),
+            fs::metadata(&std_mem).unwrap().ino(),
+            "standard capture restore must hardlink sealed 0o444 memory-ranges"
+        );
+        assert_eq!(fs::metadata(&std_mem).unwrap().mode() & 0o7777, 0o444);
+        assert_eq!(fs::metadata(&std_mem).unwrap().nlink(), 2);
+        assert_ne!(
+            fs::metadata(&cap_cfg).unwrap().ino(),
+            fs::metadata(&std_cfg).unwrap().ino(),
+            "per-VM config.json must stay an isolated private inode"
+        );
+        assert_eq!(fs::metadata(&std_cfg).unwrap().mode() & 0o7777, 0o400);
+
+        // Confidential / SEV-SNP explicitly bypasses RO hardlinking.
+        let conf_dest = TempDir::new().unwrap();
+        mgr.stage_capture_into_vm(
+            "org-a",
+            "cw-snap-ro-mem",
+            conf_dest.path(),
+            200_011,
+            200_011,
+            Some(1),
+            false,
+            true,
+        )
+        .unwrap();
+        let conf_mem = conf_dest
+            .path()
+            .join(engine_snapshot_checkpoint_rel_dir())
+            .join(MEMORY_RANGES_FILENAME);
+        assert_ne!(
+            fs::metadata(&cap_mem).unwrap().ino(),
+            fs::metadata(&conf_mem).unwrap().ino(),
+            "confidential restore must bypass shared RO hardlinking"
+        );
+        assert_eq!(fs::metadata(&conf_mem).unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(fs::metadata(&conf_mem).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn stage_checkpoint_dir_for_restore_rejects_symlinks_and_avoids_hardlinking_writable_memory() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let writable_mem = src.join(MEMORY_RANGES_FILENAME);
+        fs::write(&writable_mem, vec![0x33_u8; 4096]).unwrap();
+        fs::set_permissions(&writable_mem, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Writable 0o644 memory-ranges must never be hardlinked.
+        let dst = dir.path().join("dst");
+        let mode = stage_checkpoint_dir_for_restore(&src, &dst, true).unwrap();
+        assert_ne!(mode, "hardlink");
+        let dst_mem = dst.join(MEMORY_RANGES_FILENAME);
+        assert_ne!(
+            fs::metadata(&writable_mem).unwrap().ino(),
+            fs::metadata(&dst_mem).unwrap().ino()
+        );
+        assert_eq!(fs::metadata(&dst_mem).unwrap().mode() & 0o7777, 0o400);
+
+        // Symlinked memory-ranges must be rejected fail-closed.
+        let sym_src = dir.path().join("sym-src");
+        fs::create_dir_all(&sym_src).unwrap();
+        std::os::unix::fs::symlink(&writable_mem, sym_src.join(MEMORY_RANGES_FILENAME)).unwrap();
+        let sym_dst = dir.path().join("sym-dst");
+        assert!(stage_checkpoint_dir_for_restore(&sym_src, &sym_dst, true).is_err());
     }
 }

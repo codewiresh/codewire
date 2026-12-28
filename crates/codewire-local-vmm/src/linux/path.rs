@@ -488,6 +488,32 @@ impl PrivateRoot {
         }
     }
 
+    /// Unlink a regular file admitted by [`Self::open_shared_ro_regular`]
+    /// (either a private `0400` single-link file or a hardlinked root-owned
+    /// `0444` shared RO file such as golden/capture `memory-ranges`).
+    pub fn remove_shared_ro_regular(&self, relative: &Path) -> Result<bool, PathError> {
+        validate_single_component(relative)?;
+        let path = self.path.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                self.open_shared_ro_regular(relative, None)?;
+                unlinkat(self.directory.as_fd(), relative, AtFlags::empty()).map_err(|source| {
+                    PathError::Openat2 {
+                        path: relative.to_owned(),
+                        source,
+                    }
+                })?;
+                self.directory.sync_all().map_err(|source| PathError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(PathError::Io { path, source }),
+        }
+    }
+
     /// Renames the regular file `source` to `destination` in this directory,
     /// replacing a file already there. `false` when there is no `source`.
     pub fn rename_private_regular(
@@ -868,7 +894,7 @@ fn shared_ro_regular_file_admitted(
         && expected_size.is_none_or(|size| len == size)
         && root_owned
         && mode & 0o222 == 0
-        && mode & 0o777 == 0o444
+        && mode & 0o7777 == 0o444
 }
 
 fn validate_private_directory(path: &Path, metadata: &Metadata) -> Result<(), PathError> {
@@ -1449,6 +1475,17 @@ mod tests {
             65534,
             Some(16),
         ));
+        // Special mode bits (setuid/setgid/sticky) on 0444 must be rejected.
+        assert!(!shared_ro_regular_file_admitted(
+            true,
+            0,
+            0o104444,
+            2,
+            16,
+            200010,
+            65534,
+            Some(16),
+        ));
     }
 
     #[test]
@@ -1489,5 +1526,40 @@ mod tests {
             std::fs::read(dir.path().join("seed.bin")).unwrap(),
             b"second-seed"
         );
+    }
+
+    #[test]
+    fn remove_shared_ro_regular_removes_admitted_and_refuses_writable_or_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = PrivateRoot::open(dir.path()).unwrap();
+
+        // Missing file returns Ok(false).
+        assert!(!root.remove_shared_ro_regular(Path::new("missing")).unwrap());
+
+        // Admitted 0o400 single-link file is removed cleanly.
+        let ro_path = dir.path().join("memory-ranges");
+        std::fs::write(&ro_path, b"pages").unwrap();
+        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(
+            root.remove_shared_ro_regular(Path::new("memory-ranges"))
+                .unwrap()
+        );
+        assert!(!ro_path.exists());
+
+        // Writable 0o600 file is refused fail-closed.
+        let rw_path = dir.path().join("writable");
+        std::fs::write(&rw_path, b"rw").unwrap();
+        std::fs::set_permissions(&rw_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            root.remove_shared_ro_regular(Path::new("writable"))
+                .is_err()
+        );
+        assert!(rw_path.exists());
+
+        // Symlink is refused fail-closed via O_NOFOLLOW.
+        let sym_path = dir.path().join("sym");
+        std::os::unix::fs::symlink(&rw_path, &sym_path).unwrap();
+        assert!(root.remove_shared_ro_regular(Path::new("sym")).is_err());
     }
 }
