@@ -67,7 +67,9 @@ pub(crate) struct BrowserEnvArgs {
         help = "Organization for this command; overrides the saved default"
     )]
     pub(crate) org: Option<String>,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -114,7 +116,9 @@ pub(crate) struct BrowserStartArgs {
         help = "Optional unauthenticated proxy URI (http://, https://, or socks5://)"
     )]
     pub(crate) proxy: String,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -170,7 +174,9 @@ pub(crate) struct BrowserCreateArgs {
         help = "Optional idempotency key for safe retries"
     )]
     pub(crate) idempotency_key: String,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -186,7 +192,9 @@ pub(crate) struct BrowserGetArgs {
     pub(crate) org: Option<String>,
     #[arg(long, help = "Also mint and include a short-lived CDP connect URL")]
     pub(crate) include_url: bool,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -200,7 +208,9 @@ pub(crate) struct BrowserListArgs {
     pub(crate) org: Option<String>,
     #[arg(long, help = "Include completed, failed, and timed-out sessions")]
     pub(crate) include_ended: bool,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -214,7 +224,9 @@ pub(crate) struct BrowserDeleteArgs {
         help = "Organization for this command; overrides the saved default"
     )]
     pub(crate) org: Option<String>,
-    #[arg(long, help = "Emit machine-readable JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    #[arg(long, help = "Emit machine-readable JSON (alias for --output json)")]
     pub(crate) json: bool,
 }
 
@@ -306,7 +318,7 @@ async fn handle_create(globals: &Globals, args: BrowserCreateArgs) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("server returned no browser session"))?;
     let expires_at = format_timestamp(response.connect_url_expires_at.as_option());
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -337,7 +349,7 @@ async fn handle_list(globals: &Globals, args: BrowserListArgs) -> anyhow::Result
         .await
         .context("list browser sessions")?;
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         let items: Vec<_> = response.sessions.iter().map(session_json).collect();
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else if response.sessions.is_empty() {
@@ -379,7 +391,7 @@ async fn handle_get(globals: &Globals, args: BrowserGetArgs) -> anyhow::Result<(
     let connect_url = (!response.connect_url.is_empty()).then_some(response.connect_url.as_str());
     let connect_url_expires_at = format_timestamp(response.connect_url_expires_at.as_option());
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -423,7 +435,7 @@ async fn handle_delete(globals: &Globals, args: BrowserDeleteArgs) -> anyhow::Re
         .as_option()
         .ok_or_else(|| anyhow::anyhow!("server returned no browser session"))?;
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!("{}", serde_json::to_string_pretty(&session_json(session))?);
     } else {
         println!(
@@ -459,7 +471,7 @@ async fn handle_start(globals: &Globals, args: BrowserStartArgs) -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("server returned no browser details"))?;
     let expires_at = format_timestamp(response.connect_url_expires_at.as_option());
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -508,7 +520,7 @@ async fn handle_status(globals: &Globals, args: BrowserEnvArgs) -> anyhow::Resul
         .as_option()
         .ok_or_else(|| anyhow::anyhow!("server returned no browser details"))?;
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!("{}", serde_json::to_string_pretty(&browser_json(browser))?);
     } else {
         println!("state: {}", browser_state_str(browser));
@@ -550,7 +562,7 @@ async fn handle_url(globals: &Globals, args: BrowserEnvArgs) -> anyhow::Result<(
         .context("mint browser connect URL")?;
     let expires_at = format_timestamp(response.expires_at.as_option());
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -582,7 +594,7 @@ async fn handle_stop(globals: &Globals, args: BrowserEnvArgs) -> anyhow::Result<
         .as_option()
         .ok_or_else(|| anyhow::anyhow!("server returned no browser details"))?;
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         println!("{}", serde_json::to_string_pretty(&browser_json(browser))?);
     } else {
         println!("state: {}", browser_state_str(browser));

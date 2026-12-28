@@ -36,7 +36,7 @@ pub(crate) struct PolicyLogArgs {
         help = "With --cloud: refusals since a duration ago, such as 24h or 90d, or a time; 7d by default"
     )]
     pub(crate) since: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

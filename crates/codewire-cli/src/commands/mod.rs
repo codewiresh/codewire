@@ -161,7 +161,7 @@ pub(crate) struct SshRemoveArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct DoctorArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
     #[command(subcommand)]
     command: Option<DoctorCommand>,
@@ -179,7 +179,7 @@ pub(crate) enum DoctorCommand {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Args)]
 pub(crate) struct DoctorLocalArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -187,7 +187,7 @@ pub(crate) struct DoctorLocalArgs {
 pub(crate) struct DoctorTailnetArgs {
     #[arg(value_name = "ENV", help = "Environment name or ID")]
     environment: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
     #[arg(
         long,
@@ -334,7 +334,7 @@ pub(crate) enum CompletionShell {
 
 #[derive(Debug, Args)]
 pub(crate) struct WhoamiArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -528,7 +528,7 @@ pub(crate) struct CredentialGetArgs {
     pub(crate) credential: Option<String>,
     #[arg(long, help = "Inspect one exact immutable profile revision")]
     pub(crate) revision: Option<u64>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -536,7 +536,7 @@ pub(crate) struct CredentialGetArgs {
 pub(crate) struct CredentialSelectorArgs {
     #[arg(value_name = "CREDENTIAL", help = SELECTOR_HELP)]
     pub(crate) credential: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -577,7 +577,7 @@ pub(crate) struct CredentialDeleteArgs {
 pub(crate) struct CurrentTargetArgs {
     #[arg(short, long, help = "Also show the environment's ID and organization")]
     pub(crate) verbose: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -1044,7 +1044,7 @@ pub(crate) struct EnvInfoArgs {
         help = "Environment name or ID (defaults to this sandbox when run inside one)"
     )]
     environment: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1082,7 +1082,7 @@ pub(crate) struct EnvResizeArgs {
         help = "Apply a validated resize without the default-no prompt"
     )]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -1090,7 +1090,7 @@ pub(crate) struct EnvResizeArgs {
 pub(crate) struct EnvReportArgs {
     #[arg(value_name = "ID_OR_NAME", help = "Environment name or ID")]
     environment: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1134,7 +1134,7 @@ pub(crate) struct EnvDeleteArgs {
         help = "Remove without asking; needed without a terminal or with --output json"
     )]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -1174,7 +1174,7 @@ pub(crate) struct EnvExtendArgs {
     environment: String,
     #[arg(long, default_value_t = 1, help = "Hours to extend TTL by")]
     hours: i32,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1182,7 +1182,7 @@ pub(crate) struct EnvExtendArgs {
 pub(crate) struct EnvAccessArgs {
     #[arg(value_name = "ID_OR_NAME")]
     environment: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1206,7 +1206,7 @@ pub(crate) enum EnvShareCommand {
 pub(crate) struct EnvShareTargetArgs {
     #[arg(value_name = "ID_OR_NAME")]
     environment: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1222,7 +1222,7 @@ pub(crate) struct EnvShareGrantArgs {
         help = "Permission level: owner, operator, or viewer"
     )]
     permission: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1232,7 +1232,7 @@ pub(crate) struct EnvShareRevokeArgs {
     environment: String,
     #[arg(long, required = true, help = "User ID to revoke access from")]
     user: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1285,7 +1285,7 @@ pub(crate) struct PortsArgs {
         help = "Cloud only: preview access, public, org_members or creator (default: creator)"
     )]
     pub(crate) access: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -1452,7 +1452,7 @@ pub(crate) struct EnvDaemonTargetArgs {
         help = "Environment name or ID; defaults to the selected environment"
     )]
     environment: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1491,7 +1491,7 @@ pub(crate) struct LocalFilesListArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct CostArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
     #[arg(long, help = "Filter to a specific organization (slug or ID)")]
     org: Option<String>,
@@ -1559,7 +1559,7 @@ pub(crate) struct PresetRmArgs {
 pub(crate) enum ConfigCommand {
     #[command(about = "Show resolved non-secret CLI configuration")]
     Inspect {
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
         output: OutputFormat,
     },
 }
@@ -1662,19 +1662,19 @@ pub(crate) struct MeshUpArgs {
     derp_listen: String,
     #[arg(long = "no-derp", help = "Do not start a managed local DERP process")]
     no_derp: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct MeshStatusArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct MeshDownArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1688,7 +1688,7 @@ pub(crate) struct NetworkListArgs {
         help = "Organization ID or slug to list"
     )]
     org: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1758,7 +1758,7 @@ pub(crate) struct NetworkDeleteArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct NetworkCurrentArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1789,7 +1789,7 @@ pub(crate) struct NetworkNodesArgs {
     network: Option<String>,
     #[arg(long, help = "List nodes across all visible networks")]
     all: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1807,7 +1807,7 @@ pub(crate) struct NetworkInviteArgs {
     network: Option<String>,
     #[arg(long, default_value = "1h", help = "Time-to-live for the invite")]
     ttl: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1890,7 +1890,7 @@ pub(crate) struct NetworkEnrollCreateArgs {
     node_name: Option<String>,
     #[arg(long, default_value = "10m", help = "Time-to-live for the enrollment")]
     ttl: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 
@@ -1948,7 +1948,7 @@ pub(crate) struct ListArgs {
         help = "Include destroyed cloud environments in the inventory"
     )]
     pub(crate) all: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -2498,4 +2498,5 @@ mod tests {
     include!("tests/sessions.rs");
     include!("tests/collaboration.rs");
     include!("tests/ssh_trust.rs");
+    include!("tests/output_and_placement.rs");
 }

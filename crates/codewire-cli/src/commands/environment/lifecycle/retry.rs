@@ -27,7 +27,7 @@ pub(crate) struct RetryArgs {
         help = "Retry even when the retry clones the repositories again, deleting their directories"
     )]
     yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
 }
 

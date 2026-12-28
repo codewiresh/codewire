@@ -141,13 +141,13 @@ pub(crate) struct PolicyCreateArgs {
         help = "Opt into outbound UDP to any public address and port (except port 53 and credential-intercepted hosts on port 443)"
     )]
     pub(crate) allow_udp: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct PolicyListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -166,7 +166,7 @@ pub(crate) struct PolicyEditArgs {
         help = "Enable (with `allow`) or disable (with `rm`) policy-level outbound public UDP"
     )]
     pub(crate) allow_udp: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -176,7 +176,7 @@ pub(crate) struct PolicyDenyArgs {
     pub(crate) name: String,
     #[arg(required = true, value_name = "TARGET[:PORT]", help = "Destinations")]
     pub(crate) targets: Vec<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -189,7 +189,7 @@ pub(crate) struct PolicyCheckArgs {
         help = "A DNS name or IP address; the port defaults to 443"
     )]
     pub(crate) destination: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -197,7 +197,7 @@ pub(crate) struct PolicyCheckArgs {
 pub(crate) struct PolicyDeleteArgs {
     #[arg(help = "The policy to delete")]
     pub(crate) name: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

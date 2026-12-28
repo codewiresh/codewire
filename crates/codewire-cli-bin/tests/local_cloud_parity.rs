@@ -552,7 +552,6 @@ async fn representative_commands_behave_the_same_in_local_and_cloud() {
         (&["init"], 1, None),
         (&["current"], 1, None),
         (&["whoami"], 1, None),
-        (&["cost"], 1, None),
     ];
 
     let mut failures = Vec::new();
@@ -567,6 +566,23 @@ async fn representative_commands_behave_the_same_in_local_and_cloud() {
         failures.is_empty(),
         "local/cloud parity failures:\n{}",
         failures.join("\n\n")
+    );
+
+    // Cloud-only commands accept `--cloud` as an explicit no-op and refuse
+    // `--local` with a clear explanation (#9006).
+    let cloud_cost = harness.run("--cloud", &["cost", "-o", "json"]).await;
+    assert_eq!(
+        cloud_cost.status.code(),
+        Some(0),
+        "cw --cloud cost -o json stderr: {}",
+        text(&cloud_cost.stderr)
+    );
+    let local_cost = harness.run("--local", &["cost", "-o", "json"]).await;
+    let local_cost_stderr = text(&local_cost.stderr);
+    assert_eq!(local_cost.status.code(), Some(1), "{local_cost_stderr}");
+    assert!(
+        local_cost_stderr.contains("`cw cost` targets Codewire Cloud only; --local does not apply"),
+        "{local_cost_stderr}"
     );
 
     // A1: cloud-only create options refused locally say "local environments",

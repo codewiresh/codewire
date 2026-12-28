@@ -70,7 +70,7 @@ pub(crate) struct EnvUpdateArgs {
     pub(crate) file: Vec<PathBuf>,
     #[arg(short, long, help = "Apply without the confirmation prompt")]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

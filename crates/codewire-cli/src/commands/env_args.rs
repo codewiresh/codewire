@@ -284,7 +284,7 @@ pub(crate) struct EnvCreateArgs {
     pub(crate) no_wait: bool,
     #[arg(short, long, help = "Skip confirmation prompts")]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
     #[arg(
         long,
@@ -349,7 +349,7 @@ pub(crate) struct EnvCreateArgs {
 pub(crate) struct EnvTargetArgs {
     #[arg(value_name = "ID_OR_NAME")]
     pub(crate) environment: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

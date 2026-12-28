@@ -21,7 +21,7 @@ pub(crate) struct CredentialRevokeArgs {
         help = "Revoke without asking; needed without a terminal or with --output json"
     )]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

@@ -78,8 +78,16 @@ struct StoreArgs {
     /// $XDG_DATA_HOME/codewire/cli]
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
-    #[arg(long, help = "Print JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = crate::OutputFormat::Text, help = "Output format")]
+    output: crate::OutputFormat,
+    #[arg(long, help = "Print JSON (alias for --output json)")]
     json: bool,
+}
+
+impl StoreArgs {
+    fn is_json(&self) -> bool {
+        self.json || matches!(self.output, crate::OutputFormat::Json)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -186,7 +194,7 @@ fn upgrade_plan(
         },
         (None, false, true) => {
             anyhow::ensure!(
-                args.selection.expect_generation.is_none() && !args.selection.store.json,
+                args.selection.expect_generation.is_none() && !args.selection.store.is_json(),
                 "--expect-generation and --json describe a CLI selection; `cw upgrade --vms` alone selects none"
             );
             UpgradePlan::Vms
@@ -211,7 +219,9 @@ pub(crate) struct InstallArgs {
     /// Managed version store [default: $XDG_DATA_HOME/codewire/cli]
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
-    #[arg(long, help = "Print JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = crate::OutputFormat::Text, help = "Output format")]
+    output: crate::OutputFormat,
+    #[arg(long, help = "Print JSON (alias for --output json)")]
     json: bool,
     /// Also show the installed version's digest, entry, store, generation
     /// and build identity.
@@ -252,7 +262,7 @@ pub(crate) async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
         Some(UpgradeCommand::Check) => return notice::run_check().await,
         Some(UpgradeCommand::Rollback(rollback)) => rollback,
         None => {
-            let interactive = !args.selection.store.json
+            let interactive = !args.selection.store.is_json()
                 && io::stdin().is_terminal()
                 && io::stderr().is_terminal();
             let local_vms = cfg!(any(target_os = "linux", target_os = "macos"));
@@ -286,7 +296,7 @@ pub(crate) async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
             previous: selected.previous.as_deref(),
             identity: None,
         },
-        rollback.selection.store.json,
+        rollback.selection.store.is_json(),
         rollback.selection.verbose,
     )?;
     hand_off_local_vms(
@@ -330,7 +340,7 @@ async fn select_cli(source: CliSource, options: SelectionArgs, vms: bool) -> any
                     previous: selected.previous.as_deref(),
                     identity: None,
                 },
-                options.store.json,
+                options.store.is_json(),
                 options.verbose,
             )?;
             hand_off_local_vms(&store, &published.sha256, &options, vms).await;
@@ -453,7 +463,7 @@ async fn ask_and_upgrade(options: SelectionArgs) -> anyhow::Result<()> {
             previous: selected.previous.as_deref(),
             identity: Some(&identity),
         },
-        options.store.json,
+        options.store.is_json(),
         options.verbose,
     )?;
     hand_off_local_vms(&store, &published.sha256, &options, restart).await;
@@ -644,7 +654,7 @@ async fn public_release(
             previous: selected.previous.as_deref(),
             identity: Some(&identity),
         },
-        options.store.json,
+        options.store.is_json(),
         options.verbose,
     )?;
     hand_off_local_vms(&store, &published.sha256, &options, vms).await;
@@ -710,7 +720,7 @@ async fn hand_off_local_vms(store: &Store, sha256: &str, options: &SelectionArgs
     } else {
         command.stdin(Stdio::null());
     }
-    if options.store.json {
+    if options.store.is_json() {
         // stdout carries the JSON report alone.
         match std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned() {
             Ok(stderr) => {
@@ -853,7 +863,7 @@ fn install_identified(
             previous: installed.selected.previous.as_deref(),
             identity: Some(identity),
         },
-        args.json,
+        args.json || matches!(args.output, crate::OutputFormat::Json),
         args.verbose,
     )
 }
@@ -897,7 +907,7 @@ fn consistent(record: &VersionRecord, identity: &CwPayloadIdentity) -> anyhow::R
 async fn status(args: StatusArgs) -> anyhow::Result<()> {
     let store = open_store(args.store.store.as_deref())?;
     let status = store.status()?;
-    if args.store.json {
+    if args.store.is_json() {
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
@@ -1901,6 +1911,7 @@ mod tests {
                 vms: false,
                 store: StoreArgs {
                     store: Some(store.clone()),
+                    output: crate::OutputFormat::Text,
                     json: false,
                 },
             },
@@ -1999,6 +2010,7 @@ mod tests {
             managed: true,
             bin_dir: Some(directory.join("bin")),
             store: Some(directory.join("store")),
+            output: crate::OutputFormat::Text,
             json: false,
             verbose: false,
         }

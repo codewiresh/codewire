@@ -53,7 +53,7 @@ pub(crate) struct SecretPreviewArgs {
         help = "Project document to preview"
     )]
     pub(crate) file: PathBuf,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -96,7 +96,7 @@ pub(crate) struct SecretProjectEnvCreateArgs {
 pub(crate) struct SecretProjectEnvListArgs {
     #[arg(long, value_name = "NAME", value_parser = parse_secret_project_reference, help = "Secret project whose environments to list")]
     pub(crate) project: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -147,7 +147,7 @@ pub(crate) enum ScopedSecretCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct ScopedSecretListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -155,7 +155,7 @@ pub(crate) struct ScopedSecretListArgs {
 /// when it was created.
 #[derive(Debug, Args)]
 pub(crate) struct SecretKeyListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
     #[arg(
         short,
@@ -171,7 +171,7 @@ pub(crate) struct ScopedSecretKeyArgs {
     pub(crate) key: Option<String>,
     #[command(flatten)]
     pub(crate) binding: SecretBindingArgs,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
     #[arg(skip)]
     pub(crate) guided: bool,

@@ -29,6 +29,28 @@ pub(crate) fn validate_placement_scope(
         };
         anyhow::bail!("the {flag} flag does not apply to `cw setup {name}`");
     }
+    let cloud_only = matches!(
+        command,
+        Command::Cost(_)
+            | Command::Artifacts { .. }
+            | Command::Cache(_)
+            | Command::Preset { .. }
+            | Command::ApiKeys { .. }
+            | Command::Org { .. }
+            | Command::Identity(_)
+            | Command::Browser(_)
+            | Command::Tailscale(_)
+            | Command::Host { .. }
+            | Command::Hosts(_)
+    );
+    if cloud_only {
+        return match placement {
+            EnvironmentPlacement::Platform => Ok(()),
+            EnvironmentPlacement::Local => {
+                anyhow::bail!("`cw {name}` targets Codewire Cloud only; --local does not apply")
+            }
+        };
+    }
     let reads = matches!(
         command,
         Command::Setup(_)

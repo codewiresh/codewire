@@ -18,7 +18,7 @@ use codewire_proto::codewire::v1::{
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
-use super::resolve_platform;
+use super::{OutputFormat, resolve_platform};
 use crate::Globals;
 use crate::config::{Env, OsEnv, ResolvePaths, ResolvedPlatformConfig};
 
@@ -53,7 +53,10 @@ pub(crate) struct PublishArtifactArgs {
     /// Optional publisher label (e.g. "Claude Code", "Codex")
     #[arg(long)]
     pub(crate) publisher: Option<String>,
-    /// Output machine-readable JSON
+    /// Output format
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    /// Output machine-readable JSON (alias for --output json)
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -69,7 +72,10 @@ pub(crate) struct ListArtifactsArgs {
     /// Maximum number of artifacts to return
     #[arg(long, default_value_t = 50)]
     pub(crate) limit: i32,
-    /// Output machine-readable JSON
+    /// Output format
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    /// Output machine-readable JSON (alias for --output json)
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -104,9 +110,18 @@ pub(crate) struct ShareArtifactArgs {
     /// Visibility level
     #[arg(long, value_enum)]
     pub(crate) access: ShareAccessArg,
-    /// Output machine-readable JSON
+    /// Output format
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+    /// Output machine-readable JSON (alias for --output json)
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+impl ShareArtifactArgs {
+    pub(crate) fn is_json(&self) -> bool {
+        self.json || matches!(self.output, OutputFormat::Json)
+    }
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -273,7 +288,7 @@ async fn handle_publish(globals: &Globals, args: PublishArtifactArgs) -> Result<
         }
     };
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         let out = serde_json::json!({
             "artifact_id": begin.artifact_id,
             "version": begin.version_number,
@@ -318,7 +333,7 @@ async fn handle_list(globals: &Globals, args: ListArtifactsArgs) -> Result<()> {
         .await
         .context("list artifacts")?;
 
-    if args.json {
+    if args.json || matches!(args.output, OutputFormat::Json) {
         let rows: Vec<_> = response
             .artifacts
             .iter()
@@ -442,7 +457,7 @@ async fn handle_share(globals: &Globals, args: ShareArtifactArgs) -> Result<()> 
         ShareAccessArg::Private => "private",
         ShareAccessArg::Org => "org",
     };
-    if args.json {
+    if args.is_json() {
         let out = serde_json::json!({
             "artifact_id": args.artifact_id,
             "access": access_label,

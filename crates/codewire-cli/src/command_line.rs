@@ -339,7 +339,7 @@ impl Options {
     }
 }
 
-/// Whether the invoked command, at any depth, asked for `--output json`.
+/// Whether the invoked command, at any depth, asked for `--output json` or `--json`.
 pub(super) fn requested_json_output(matches: &clap::ArgMatches) -> bool {
     std::iter::successors(Some(matches), |matches| {
         matches.subcommand().map(|(_, matches)| matches)
@@ -348,7 +348,7 @@ pub(super) fn requested_json_output(matches: &clap::ArgMatches) -> bool {
         matches!(
             matches.try_get_one::<OutputFormat>("output"),
             Ok(Some(OutputFormat::Json))
-        )
+        ) || matches!(matches.try_get_one::<bool>("json"), Ok(Some(true)))
     })
 }
 

@@ -58,7 +58,7 @@ pub(crate) struct AuditArgs {
         help = "Continue from an answer's next_cursor"
     )]
     pub(crate) cursor: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

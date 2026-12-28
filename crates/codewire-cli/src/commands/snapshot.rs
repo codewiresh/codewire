@@ -42,13 +42,13 @@ pub(crate) struct SnapshotCreateArgs {
         help = "The snapshot's name (default ENV-YYYYMMDD-HHMMSS)"
     )]
     pub(crate) name: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct SnapshotListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -56,7 +56,7 @@ pub(crate) struct SnapshotListArgs {
 pub(crate) struct SnapshotTargetArgs {
     #[arg(help = "The snapshot, by name or ID")]
     pub(crate) snapshot: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 

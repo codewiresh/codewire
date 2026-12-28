@@ -47,8 +47,16 @@ enum UpgradeCommand {
 struct StoreArgs {
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
-    #[arg(long, help = "Print JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = crate::OutputFormat::Text, help = "Output format")]
+    output: crate::OutputFormat,
+    #[arg(long, help = "Print JSON (alias for --output json)")]
     json: bool,
+}
+
+impl StoreArgs {
+    fn is_json(&self) -> bool {
+        self.json || matches!(self.output, crate::OutputFormat::Json)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -87,7 +95,9 @@ pub(crate) struct InstallArgs {
     bin_dir: Option<PathBuf>,
     #[arg(long, value_name = "DIR")]
     store: Option<PathBuf>,
-    #[arg(long, help = "Print JSON")]
+    #[arg(short = 'o', long, value_enum, default_value_t = crate::OutputFormat::Text, help = "Output format")]
+    output: crate::OutputFormat,
+    #[arg(long, help = "Print JSON (alias for --output json)")]
     json: bool,
     #[arg(short, long)]
     verbose: bool,
@@ -123,7 +133,7 @@ pub(crate) async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
             let latest = public_fetch::stable_release(STATUS_CHECK_DEADLINE)
                 .await
                 .ok();
-            if status.store.json {
+            if status.store.is_json() {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({

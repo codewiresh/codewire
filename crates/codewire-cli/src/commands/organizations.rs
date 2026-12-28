@@ -93,7 +93,7 @@ pub(crate) enum OrgMemberCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct OrgInvitationsArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(super) output: OutputFormat,
 }
 
@@ -125,7 +125,7 @@ pub(crate) struct OrgMembersArgs {
         help = "Organization ID or slug (default: the current organization)"
     )]
     pub(super) org: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(super) output: OutputFormat,
 }
 
@@ -145,7 +145,7 @@ pub(crate) struct OrgMemberRmArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct OrgListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(super) output: OutputFormat,
 }
 

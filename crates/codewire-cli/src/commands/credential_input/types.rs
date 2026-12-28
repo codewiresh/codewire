@@ -141,7 +141,7 @@ pub(crate) struct CredentialAddArgs {
     pub(crate) registry: RegistryAddArgs,
     #[arg(short, long, help = YES_HELP)]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
     #[arg(skip)]
     pub(crate) guided: bool,

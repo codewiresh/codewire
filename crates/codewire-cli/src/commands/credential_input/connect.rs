@@ -49,7 +49,7 @@ pub(crate) struct CredentialConnectArgs {
     pub(crate) name: Option<String>,
     #[arg(short, long, help = super::types::YES_HELP)]
     pub(crate) yes: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
     #[arg(long, value_name = "DATE", value_parser = super::expiry_arg, help = super::EXPIRES_AT_HELP)]
     pub(crate) expires_at: Option<u64>,
