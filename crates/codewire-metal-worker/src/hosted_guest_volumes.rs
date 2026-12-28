@@ -33,6 +33,7 @@ use crate::vmm::{VmmExtraVolume, VmmLaunchSpec};
 /// - `volumes_dir` is non-absolute or contains traversal components,
 /// - any volume path escapes `volumes_dir`, contains traversal components, or
 ///   is a symlink / non-regular file.
+#[allow(dead_code)]
 pub(crate) fn can_warm_attach_volumes(
     spec: &VmmLaunchSpec,
     volumes_dir: &Path,
@@ -105,6 +106,7 @@ pub(crate) fn to_extra_volume_disks(volumes: &[VmmExtraVolume]) -> Vec<ExtraVolu
 /// volumes were initially `chown`ed to `spec.uid_slot.uid`, and to restore
 /// ownership back to `spec.uid_slot.uid` if warm activation fails and falls
 /// back to golden restore or `ColdBoot`.
+#[allow(dead_code)]
 pub(crate) fn reown_warm_attach_volumes(
     volumes: &[VmmExtraVolume],
     volumes_dir: &Path,

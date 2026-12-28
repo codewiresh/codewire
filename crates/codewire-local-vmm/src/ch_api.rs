@@ -322,6 +322,11 @@ impl ChApiClient {
             .request(Method::Put, Endpoint::VmAddDisk, &body)
             .await?;
         if !(200..300).contains(&response.status) {
+            let detail = sanitize_error_body(&response.body);
+            eprintln!(
+                "ch-api: PUT /api/v1/vm.add-disk failed status={} id=cw-vol-{index} serial={} body={detail}",
+                response.status, volume.serial
+            );
             return Err(ChApiError::HttpStatus(response.status));
         }
         Ok(())
@@ -500,6 +505,37 @@ fn is_permission_denial(body: &[u8]) -> bool {
                 message.contains("permission denied") || message.contains("operation not permitted")
             })
         })
+}
+
+const MAX_LOGGED_ERROR_BODY_BYTES: usize = 256;
+
+/// Produce a bounded, single-line, control-character-free summary of a Cloud
+/// Hypervisor HTTP error response body for operator diagnostics.
+fn sanitize_error_body(body: &[u8]) -> String {
+    let prefix = &body[..body.len().min(MAX_LOGGED_ERROR_BODY_BYTES)];
+    let raw = String::from_utf8_lossy(prefix);
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return "(empty)".to_owned();
+    }
+    if body.len() > MAX_LOGGED_ERROR_BODY_BYTES {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Validates and serializes a Cloud Hypervisor `PUT /api/v1/vm.add-disk`
@@ -1251,5 +1287,53 @@ mod tests {
         let request = captured.lock().await;
         assert!(request.starts_with(b"PUT /api/v1/vm.remove-device HTTP/1.1\r\n"));
         assert!(String::from_utf8_lossy(&request).contains("\"id\":\"cw-vol-0\""));
+    }
+
+    #[test]
+    fn sanitize_error_body_strips_controls_collapses_whitespace_and_bounds_length() {
+        assert_eq!(sanitize_error_body(b""), "(empty)");
+        assert_eq!(sanitize_error_body(b"  \r\n\t\x00  "), "(empty)");
+        assert_eq!(
+            sanitize_error_body(b"[\"Error adding disk:\\n\\tPermission denied (os error 13)\"]"),
+            "[\"Error adding disk:\\n\\tPermission denied (os error 13)\"]"
+        );
+        assert_eq!(
+            sanitize_error_body(b"line1\n\r\tline2\x1b[31mred"),
+            "line1 line2 [31mred"
+        );
+        let oversized = vec![b'a'; MAX_LOGGED_ERROR_BODY_BYTES + 32];
+        let sanitized = sanitize_error_body(&oversized);
+        assert!(sanitized.ends_with("..."));
+        assert_eq!(sanitized.len(), MAX_LOGGED_ERROR_BODY_BYTES + 3);
+    }
+
+    #[tokio::test]
+    async fn add_volume_disk_returns_http_status_on_server_500() {
+        let body = br#"["Failed to add disk: permission denied"]"#;
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let (_dir, socket, _captured) = fake_api(response.into_bytes().leak()).await;
+        let vol_root = tempfile::tempdir().unwrap();
+        let volumes_dir = vol_root.path().join("volumes");
+        std::fs::create_dir_all(&volumes_dir).unwrap();
+        let vol_file = volumes_dir.join("vol-err.raw");
+        std::fs::write(&vol_file, b"ext4").unwrap();
+
+        let volume = crate::runner::ExtraVolumeDisk {
+            path: vol_file,
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/data".into(),
+            read_only: false,
+            direct: true,
+        };
+        let err = ChApiClient::new(socket)
+            .unwrap()
+            .add_volume_disk(&volume, 0, &volumes_dir)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChApiError::HttpStatus(500)));
     }
 }
