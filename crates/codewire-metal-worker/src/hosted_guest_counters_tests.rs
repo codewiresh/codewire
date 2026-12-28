@@ -39,6 +39,8 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         vms: Mutex::new(HashMapEntry::new()),
         bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
         engine_roots: Mutex::new(HashMap::new()),
+        standby_uid_slots: Mutex::new(HashMap::new()),
+        cgroups: Mutex::new(None),
         runtime_logs: Arc::new(RuntimeLogStore::default()),
         warm_pool: None,
         warm_pool_metrics: Mutex::new(None),

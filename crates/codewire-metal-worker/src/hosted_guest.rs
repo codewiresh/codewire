@@ -147,6 +147,8 @@ const DEFAULT_OCI_WARM_STANDBY_TTL_SECS: u64 = 300;
 const MAX_OCI_WARM_STANDBY_TTL_SECS: u64 = 3600;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for warm-pool standby slots.
 const WARM_POOL_UID_OFFSET: u32 = 10_000;
+/// Capacity of the disjoint warm-pool standby UID range (`[base + 10_000, base + 20_000)`).
+const WARM_POOL_UID_CAPACITY: u32 = 10_000;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for golden snapshot capture.
 const GOLDEN_UID_OFFSET: u32 = 20_000;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for Phase 1 OCI image pulls.
@@ -745,7 +747,8 @@ struct StandbySupervisor {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     engine_root: PathBuf,
-    uid: u32,
+    uid_slot: crate::uid_pool::UidSlot,
+    standby_cgroup: Option<crate::cgroup::CgroupHandle>,
     claim_uid: Option<String>,
     custom_image: Option<MetalCustomOciImage>,
 }
@@ -782,7 +785,7 @@ struct WarmPoolState {
     oci_targets: Mutex<VecDeque<OciWarmTarget>>,
     paused: std::sync::atomic::AtomicBool,
     refill_notify: Notify,
-    uid_base: u32,
+    uid_pool: Arc<crate::uid_pool::UidPool>,
     next_seq: AtomicU64,
 }
 
@@ -1513,6 +1516,12 @@ pub struct HostedGuestVmmBackend {
     /// Tracks each VM's short `<state_root>/r/<slot>` directory across
     /// `stop` -> `start` cycles so `destroy` always cleans it up with 0 leaks.
     engine_roots: Mutex<HashMap<String, (PathBuf, u32)>>,
+    /// Tracks claimed warm-pool standby `UidSlot`s until the owning VM's
+    /// per-VM cgroup teardown finishes (`on_vm_cgroup_destroyed`), ensuring
+    /// standby UIDs are never reused while a claimed VM is live or across
+    /// `stop` -> `start` cycles, and are quarantined if cgroup teardown fails.
+    standby_uid_slots: Mutex<HashMap<String, crate::uid_pool::UidSlot>>,
+    cgroups: Mutex<Option<Arc<dyn crate::cgroup::CgroupManager>>>,
     runtime_logs: Arc<RuntimeLogStore>,
     warm_pool: Option<WarmPoolState>,
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
@@ -1688,6 +1697,16 @@ impl HostedGuestVmmBackend {
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .unwrap_or(DEFAULT_OCI_WARM_STANDBY_TTL_SECS)
                         .clamp(10, MAX_OCI_WARM_STANDBY_TTL_SECS);
+                    let uid_reuse_cooldown_secs = std::env::var("CW_METAL_UID_REUSE_COOLDOWN_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(crate::uid_pool::DEFAULT_UID_REUSE_COOLDOWN.as_secs());
+                    let warm_uid_pool = crate::uid_pool::UidPool::new_with_cooldown(
+                        base_uid.saturating_add(WARM_POOL_UID_OFFSET),
+                        WARM_POOL_UID_CAPACITY,
+                        Duration::from_secs(uid_reuse_cooldown_secs),
+                    )
+                    .map_err(|err| anyhow!("initialize warm-pool UID pool: {err}"))?;
                     Some(WarmPoolState {
                         targets,
                         memory_cap,
@@ -1701,7 +1720,7 @@ impl HostedGuestVmmBackend {
                         oci_targets: Mutex::new(VecDeque::new()),
                         paused: std::sync::atomic::AtomicBool::new(false),
                         refill_notify: Notify::new(),
-                        uid_base: base_uid.saturating_add(WARM_POOL_UID_OFFSET),
+                        uid_pool: Arc::new(warm_uid_pool),
                         next_seq: AtomicU64::new(0),
                     })
                 }
@@ -1776,6 +1795,8 @@ impl HostedGuestVmmBackend {
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
             warm_pool_metrics: Mutex::new(None),
@@ -1786,6 +1807,19 @@ impl HostedGuestVmmBackend {
             warm_pull_vm,
             oci_preseed,
         }))
+    }
+
+    /// Attach the worker's cgroup v2 manager so warm-pool standbys boot inside
+    /// dedicated per-standby cgroup leaves and migrate cleanly on claim.
+    pub fn set_cgroup_manager(&self, cgroups: Arc<dyn crate::cgroup::CgroupManager>) {
+        *self.cgroups.lock().unwrap_or_else(PoisonError::into_inner) = Some(cgroups);
+    }
+
+    fn cgroup_manager(&self) -> Option<Arc<dyn crate::cgroup::CgroupManager>> {
+        self.cgroups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Attach the worker's memory budget so background warm-pool refills never
@@ -3615,11 +3649,19 @@ impl HostedGuestVmmBackend {
             to_stop
         };
         if !evicted.is_empty() {
-            tokio::spawn(async move {
+            let uid_pool = Arc::clone(&pool.uid_pool);
+            let cgroups = self.cgroup_manager();
+            crate::vmm_teardown::spawn_background_teardown(async move {
                 for standby in evicted {
-                    stop_supervisor_child(standby.child).await;
-                    let _ = fs::remove_dir_all(&standby.engine_root);
-                    cleanup_uid_socket_root(standby.uid);
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        Arc::clone(&uid_pool),
+                        cgroups.clone(),
+                    )
+                    .await;
                 }
             });
         }
@@ -3658,9 +3700,15 @@ impl HostedGuestVmmBackend {
                 engine_root = %standby.engine_root.display(),
                 "evicted idle OCI warm-pool standby VM after TTL"
             );
-            stop_supervisor_child(standby.child).await;
-            let _ = fs::remove_dir_all(&standby.engine_root);
-            cleanup_uid_socket_root(standby.uid);
+            teardown_standby_resources(
+                Some(standby.child),
+                standby.engine_root,
+                standby.standby_cgroup,
+                standby.uid_slot,
+                Arc::clone(&pool.uid_pool),
+                self.cgroup_manager(),
+            )
+            .await;
         }
     }
 
@@ -3837,9 +3885,15 @@ impl HostedGuestVmmBackend {
                         self.sync_warm_pool_ready_gauge(&guard);
                         in_flight_guard.release_now();
                     } else {
-                        stop_supervisor_child(standby.child).await;
-                        let _ = fs::remove_dir_all(&standby.engine_root);
-                        cleanup_uid_socket_root(standby.uid);
+                        teardown_standby_resources(
+                            Some(standby.child),
+                            standby.engine_root,
+                            standby.standby_cgroup,
+                            standby.uid_slot,
+                            Arc::clone(&pool.uid_pool),
+                            self.cgroup_manager(),
+                        )
+                        .await;
                         in_flight_guard.release_now();
                     }
                 }
@@ -3964,12 +4018,43 @@ impl HostedGuestVmmBackend {
             .warm_pool
             .as_ref()
             .ok_or_else(|| WorkerError::Vmm("warm pool not configured".into()))?;
+        let uid_slot = pool.uid_pool.allocate()?;
+        let uid = uid_slot.uid;
+        let gid = uid_slot.gid;
         let seq = pool.next_seq.fetch_add(1, Ordering::Relaxed);
-        let slot_offset = u32::try_from(seq % 10_000).unwrap_or(0);
-        let uid = pool.uid_base.saturating_add(slot_offset);
-        let gid = uid;
         let engine_root = self.state_root.join("r").join(format!("w{seq}"));
-        self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
+        let cgroups = self.cgroup_manager();
+
+        let standby_cgroup = if let Some(ref mgr) = cgroups {
+            let standby_cg_id = format!("warm-standby-{seq}");
+            let standby_resources = crate::types::VmResources {
+                vcpus: shape.vcpus,
+                memory_mib: shape.memory_mib,
+                disk_gib: shape.disk_gib,
+            };
+            match mgr.create(&standby_cg_id, standby_resources) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    pool.uid_pool.release(uid_slot);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib) {
+            teardown_standby_resources(
+                None,
+                engine_root,
+                standby_cgroup,
+                uid_slot,
+                Arc::clone(&pool.uid_pool),
+                cgroups,
+            )
+            .await;
+            return Err(err);
+        }
 
         let custom_image = match custom {
             Some(cached) => {
@@ -3980,7 +4065,15 @@ impl HostedGuestVmmBackend {
                         erofs_layer_disks: staged_erofs_layers,
                     }),
                     Err(err) => {
-                        let _ = fs::remove_dir_all(&engine_root);
+                        teardown_standby_resources(
+                            None,
+                            engine_root,
+                            standby_cgroup,
+                            uid_slot,
+                            Arc::clone(&pool.uid_pool),
+                            cgroups,
+                        )
+                        .await;
                         return Err(err);
                     }
                 }
@@ -3988,18 +4081,52 @@ impl HostedGuestVmmBackend {
             None => None,
         };
 
-        let mut child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| WorkerError::Vmm("standby supervisor stdin missing".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerError::Vmm("standby supervisor stdout missing".into()))?;
+        let mut child = match self.spawn_unprivileged_supervisor(
+            uid,
+            gid,
+            standby_cgroup.as_ref().map(|cg| cg.path.as_path()),
+        ) {
+            Ok(child) => child,
+            Err(err) => {
+                teardown_standby_resources(
+                    None,
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            teardown_standby_resources(
+                Some(child),
+                engine_root,
+                standby_cgroup,
+                uid_slot,
+                Arc::clone(&pool.uid_pool),
+                cgroups,
+            )
+            .await;
+            return Err(WorkerError::Vmm("standby supervisor stdin missing".into()));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            teardown_standby_resources(
+                Some(child),
+                engine_root,
+                standby_cgroup,
+                uid_slot,
+                Arc::clone(&pool.uid_pool),
+                cgroups,
+            )
+            .await;
+            return Err(WorkerError::Vmm("standby supervisor stdout missing".into()));
+        };
 
         let standby_claim_uid = uuid::Uuid::new_v4().to_string();
-        let mut req_line = serde_json::to_string(&HostedSupervisorCommand::Standby {
+        let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::Standby {
             config: self.config_for_supervisor().await,
             standby: MetalHostedStandbySpec {
                 engine_root: engine_root.clone(),
@@ -4012,18 +4139,45 @@ impl HostedGuestVmmBackend {
                 nested_kvm,
                 extra_volumes: Vec::new(),
             },
-        })
-        .map_err(|err| WorkerError::Vmm(format!("encode standby command: {err}")))?;
+        }) {
+            Ok(line) => line,
+            Err(err) => {
+                teardown_standby_resources(
+                    Some(child),
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
+                return Err(WorkerError::Vmm(format!("encode standby command: {err}")));
+            }
+        };
         req_line.push('\n');
 
         if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-            stop_supervisor_child(child).await;
-            let _ = fs::remove_dir_all(&engine_root);
+            teardown_standby_resources(
+                Some(child),
+                engine_root,
+                standby_cgroup,
+                uid_slot,
+                Arc::clone(&pool.uid_pool),
+                cgroups,
+            )
+            .await;
             return Err(WorkerError::Vmm(format!("write standby command: {err}")));
         }
         if let Err(err) = stdin.flush().await {
-            stop_supervisor_child(child).await;
-            let _ = fs::remove_dir_all(&engine_root);
+            teardown_standby_resources(
+                Some(child),
+                engine_root,
+                standby_cgroup,
+                uid_slot,
+                Arc::clone(&pool.uid_pool),
+                cgroups,
+            )
+            .await;
             return Err(WorkerError::Vmm(format!("flush standby command: {err}")));
         }
 
@@ -4032,7 +4186,15 @@ impl HostedGuestVmmBackend {
         let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
             Ok(0) => {
                 let status = child.wait().await.ok();
-                let _ = fs::remove_dir_all(&engine_root);
+                teardown_standby_resources(
+                    None,
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
                 return Err(WorkerError::Vmm(format!(
                     "standby supervisor exited before ready (status: {status:?})"
                 )));
@@ -4040,14 +4202,28 @@ impl HostedGuestVmmBackend {
             Ok(_) => match serde_json::from_str(line.trim()) {
                 Ok(reply) => reply,
                 Err(err) => {
-                    stop_supervisor_child(child).await;
-                    let _ = fs::remove_dir_all(&engine_root);
+                    teardown_standby_resources(
+                        Some(child),
+                        engine_root,
+                        standby_cgroup,
+                        uid_slot,
+                        Arc::clone(&pool.uid_pool),
+                        cgroups,
+                    )
+                    .await;
                     return Err(WorkerError::Vmm(format!("decode standby reply: {err}")));
                 }
             },
             Err(err) => {
-                stop_supervisor_child(child).await;
-                let _ = fs::remove_dir_all(&engine_root);
+                teardown_standby_resources(
+                    Some(child),
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
                 return Err(WorkerError::Vmm(format!("read standby reply: {err}")));
             }
         };
@@ -4057,6 +4233,7 @@ impl HostedGuestVmmBackend {
                 tracing::info!(
                     pid,
                     prebooted,
+                    uid,
                     ?shape,
                     oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
                     engine_root = %engine_root.display(),
@@ -4067,19 +4244,35 @@ impl HostedGuestVmmBackend {
                     stdin,
                     stdout: reader,
                     engine_root,
-                    uid,
+                    uid_slot,
+                    standby_cgroup,
                     claim_uid: prebooted.then_some(standby_claim_uid),
                     custom_image,
                 })
             }
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
-                let _ = fs::remove_dir_all(&engine_root);
+                teardown_standby_resources(
+                    None,
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
                 Err(WorkerError::Vmm(format!("boot standby VM: {message}")))
             }
             _ => {
-                stop_supervisor_child(child).await;
-                let _ = fs::remove_dir_all(&engine_root);
+                teardown_standby_resources(
+                    Some(child),
+                    engine_root,
+                    standby_cgroup,
+                    uid_slot,
+                    Arc::clone(&pool.uid_pool),
+                    cgroups,
+                )
+                .await;
                 Err(WorkerError::Vmm(
                     "unexpected reply from standby supervisor".into(),
                 ))
@@ -4111,8 +4304,19 @@ impl HostedGuestVmmBackend {
                     engine_root = %standby.engine_root.display(),
                     "discarded exited warm-pool standby VM before claim"
                 );
-                let _ = fs::remove_dir_all(&standby.engine_root);
-                cleanup_uid_socket_root(standby.uid);
+                let uid_pool = Arc::clone(&pool.uid_pool);
+                let cgroups = self.cgroup_manager();
+                crate::vmm_teardown::spawn_background_teardown(async move {
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        uid_pool,
+                        cgroups,
+                    )
+                    .await;
+                });
                 continue;
             }
             live = Some(standby);
@@ -4139,7 +4343,8 @@ impl HostedGuestVmmBackend {
             ChildStdin,
             BufReader<ChildStdout>,
             PathBuf,
-            u32,
+            crate::uid_pool::UidSlot,
+            Option<crate::cgroup::CgroupHandle>,
             u32,
             PathBuf,
             PathBuf,
@@ -4147,6 +4352,8 @@ impl HostedGuestVmmBackend {
         ),
         WorkerError,
     > {
+        let uid_pool = self.warm_pool.as_ref().map(|p| Arc::clone(&p.uid_pool));
+        let cgroups = self.cgroup_manager();
         let vm_spec = MetalHostedVmSpec {
             engine_root: standby.engine_root.clone(),
             vm_id: spec.vm_id.clone(),
@@ -4163,19 +4370,50 @@ impl HostedGuestVmmBackend {
             nested_kvm: false,
             extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
         };
-        let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
-            .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
+        let mut line = match serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec }) {
+            Ok(line) => line,
+            Err(err) => {
+                if let Some(pool) = uid_pool {
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        pool,
+                        cgroups,
+                    )
+                    .await;
+                }
+                return Err(WorkerError::Vmm(format!("encode activate command: {err}")));
+            }
+        };
         line.push('\n');
         if let Err(err) = standby.stdin.write_all(line.as_bytes()).await {
-            stop_supervisor_child(standby.child).await;
-            let _ = fs::remove_dir_all(&standby.engine_root);
-            cleanup_uid_socket_root(standby.uid);
+            if let Some(pool) = uid_pool {
+                teardown_standby_resources(
+                    Some(standby.child),
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    pool,
+                    cgroups,
+                )
+                .await;
+            }
             return Err(WorkerError::Vmm(format!("write activate command: {err}")));
         }
         if let Err(err) = standby.stdin.flush().await {
-            stop_supervisor_child(standby.child).await;
-            let _ = fs::remove_dir_all(&standby.engine_root);
-            cleanup_uid_socket_root(standby.uid);
+            if let Some(pool) = uid_pool {
+                teardown_standby_resources(
+                    Some(standby.child),
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    pool,
+                    cgroups,
+                )
+                .await;
+            }
             return Err(WorkerError::Vmm(format!("flush activate stdin: {err}")));
         }
 
@@ -4188,8 +4426,17 @@ impl HostedGuestVmmBackend {
         {
             Ok(None) => {
                 let status = standby.child.wait().await.ok();
-                let _ = fs::remove_dir_all(&standby.engine_root);
-                cleanup_uid_socket_root(standby.uid);
+                if let Some(pool) = uid_pool {
+                    teardown_standby_resources(
+                        None,
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        pool,
+                        cgroups,
+                    )
+                    .await;
+                }
                 return Err(WorkerError::Vmm(format!(
                     "warm standby for {} exited before ready (status: {status:?})",
                     spec.vm_id
@@ -4197,9 +4444,17 @@ impl HostedGuestVmmBackend {
             }
             Ok(Some(reply)) => reply,
             Err(err) => {
-                stop_supervisor_child(standby.child).await;
-                let _ = fs::remove_dir_all(&standby.engine_root);
-                cleanup_uid_socket_root(standby.uid);
+                if let Some(pool) = uid_pool {
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        pool,
+                        cgroups,
+                    )
+                    .await;
+                }
                 return Err(err);
             }
         };
@@ -4215,7 +4470,8 @@ impl HostedGuestVmmBackend {
                 standby.stdin,
                 standby.stdout,
                 standby.engine_root,
-                standby.uid,
+                standby.uid_slot,
+                standby.standby_cgroup,
                 pid,
                 api_socket,
                 vsock_socket,
@@ -4223,17 +4479,34 @@ impl HostedGuestVmmBackend {
             )),
             HostedSupervisorReply::Error { message } => {
                 let _ = standby.child.wait().await;
-                let _ = fs::remove_dir_all(&standby.engine_root);
-                cleanup_uid_socket_root(standby.uid);
+                if let Some(pool) = uid_pool {
+                    teardown_standby_resources(
+                        None,
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        pool,
+                        cgroups,
+                    )
+                    .await;
+                }
                 Err(WorkerError::Vmm(format!(
                     "activate warm standby for {}: {message}",
                     spec.vm_id
                 )))
             }
             _ => {
-                stop_supervisor_child(standby.child).await;
-                let _ = fs::remove_dir_all(&standby.engine_root);
-                cleanup_uid_socket_root(standby.uid);
+                if let Some(pool) = uid_pool {
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        pool,
+                        cgroups,
+                    )
+                    .await;
+                }
                 Err(WorkerError::Vmm(format!(
                     "unexpected reply activating {}",
                     spec.vm_id
@@ -4298,6 +4571,55 @@ async fn stop_supervisor_child(child: SupervisorChild) {
     crate::vmm_teardown::spawn_background_teardown(async move {
         stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
     });
+}
+
+/// Tear down an unclaimed or failed warm-pool standby supervisor, destroy its
+/// dedicated per-standby cgroup (via `cgroup.kill` + `rmdir`), remove its
+/// `engine_root`, and release `uid_slot` back to `uid_pool` ONLY when cgroup
+/// teardown succeeded — quarantining the slot on cgroup teardown failure so no
+/// surviving process under that UID can ever collide with a future tenant.
+async fn teardown_standby_resources(
+    child: Option<SupervisorChild>,
+    engine_root: PathBuf,
+    standby_cgroup: Option<crate::cgroup::CgroupHandle>,
+    uid_slot: crate::uid_pool::UidSlot,
+    uid_pool: Arc<crate::uid_pool::UidPool>,
+    cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
+) {
+    if let Some(child) = child {
+        stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+    }
+    let cgroup_destroyed = match (standby_cgroup, cgroups) {
+        (Some(cg), Some(mgr)) => {
+            let cg_path = cg.path.clone();
+            tokio::task::spawn_blocking(move || match mgr.destroy(&cg) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        uid = uid_slot.uid,
+                        cgroup = %cg_path.display(),
+                        error = %err,
+                        "standby cgroup teardown failed; quarantining warm-pool UID slot"
+                    );
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+        _ => true,
+    };
+    let owner_uid = uid_slot.uid;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_dir_all(&engine_root);
+        cleanup_uid_socket_root(owner_uid);
+    })
+    .await;
+    if cgroup_destroyed {
+        uid_pool.release(uid_slot);
+    } else {
+        uid_pool.quarantine(uid_slot);
+    }
 }
 
 /// Removes a freshly created `<state_root>/r/<slot>` directory when a
@@ -4700,12 +5022,18 @@ impl VmmBackend for HostedGuestVmmBackend {
                             stdin,
                             stdout,
                             engine_root,
-                            owner_uid,
+                            uid_slot,
+                            standby_cgroup,
                             pid,
                             api_socket,
                             vsock_socket,
                             tokens_ack,
                         )) => {
+                            let owner_uid = uid_slot.uid;
+                            let warm_uid_pool = self
+                                .warm_pool
+                                .as_ref()
+                                .map(|pool| Arc::clone(&pool.uid_pool));
                             let (api_socket, vsock_socket, vsock_root) =
                                 match validate_supervisor_ready(
                                     &engine_root,
@@ -4719,11 +5047,82 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         if let Some(cb) = &on_claim_uid_selected {
                                             cb(&claim_uid);
                                         }
-                                        stop_supervisor_child(child).await;
-                                        let _ = fs::remove_dir_all(&engine_root);
+                                        if let Some(pool) = warm_uid_pool {
+                                            teardown_standby_resources(
+                                                Some(child),
+                                                engine_root,
+                                                standby_cgroup,
+                                                uid_slot,
+                                                pool,
+                                                self.cgroup_manager(),
+                                            )
+                                            .await;
+                                        } else {
+                                            stop_supervisor_child(child).await;
+                                            let _ = fs::remove_dir_all(&engine_root);
+                                        }
                                         return Err(err);
                                     }
                                 };
+                            if let Some(target_cgroup_path) = spec.cgroup_path.as_deref() {
+                                let mut required_pids = vec![pid];
+                                if let Some(sup_pid) = child.id()
+                                    && sup_pid != pid
+                                {
+                                    required_pids.push(sup_pid);
+                                }
+                                let optional_pids: Vec<u32> =
+                                    child.vmm_launcher_pid().into_iter().collect();
+                                let standby_cg_path =
+                                    standby_cgroup.as_ref().map(|cg| cg.path.clone());
+                                let target_cg_owned = target_cgroup_path.to_path_buf();
+                                let migrate_res = tokio::task::spawn_blocking(move || {
+                                    crate::cgroup::migrate_standby_into_vm_cgroup(
+                                        standby_cg_path.as_deref(),
+                                        &target_cg_owned,
+                                        &required_pids,
+                                        &optional_pids,
+                                    )
+                                })
+                                .await
+                                .map_err(|err| {
+                                    WorkerError::Cgroup(format!(
+                                        "warm-pool cgroup migration task failed: {err}"
+                                    ))
+                                })
+                                .and_then(|res| res);
+                                if let Err(err) = migrate_res {
+                                    if let Some(cb) = &on_claim_uid_selected {
+                                        cb(&claim_uid);
+                                    }
+                                    if let Some(pool) = warm_uid_pool {
+                                        teardown_standby_resources(
+                                            Some(child),
+                                            engine_root,
+                                            standby_cgroup,
+                                            uid_slot,
+                                            pool,
+                                            self.cgroup_manager(),
+                                        )
+                                        .await;
+                                    } else {
+                                        stop_supervisor_child(child).await;
+                                        let _ = fs::remove_dir_all(&engine_root);
+                                    }
+                                    return Err(err);
+                                }
+                                if let (Some(standby_cg), Some(mgr)) =
+                                    (standby_cgroup, self.cgroup_manager())
+                                    && let Err(err) = mgr.remove_empty(&standby_cg)
+                                {
+                                    tracing::warn!(
+                                        vm_id = %spec.vm_id,
+                                        standby_cgroup = %standby_cg.path.display(),
+                                        error = %err,
+                                        "failed to remove emptied standby cgroup after migration"
+                                    );
+                                }
+                            }
                             let live = SupervisorLiveBridge::spawn(
                                 spec.vm_id.clone(),
                                 stdin,
@@ -4738,6 +5137,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                             let effective_claim_uid =
                                 claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
                             let handle = VmmHandle { pid, api_socket };
+                            self.standby_uid_slots
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(spec.vm_id.clone(), uid_slot);
                             self.engine_roots
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -5558,15 +5961,17 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
         let evicted_count = u32::try_from(victims.len()).unwrap_or(u32::MAX);
         for standby in victims {
-            let engine_root = standby.engine_root;
-            let owner_uid = standby.uid;
-            let child = standby.child;
+            let uid_pool = Arc::clone(&pool.uid_pool);
+            let cgroups = self.cgroup_manager();
             crate::vmm_teardown::spawn_background_teardown(async move {
-                stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = fs::remove_dir_all(&engine_root);
-                    cleanup_uid_socket_root(owner_uid);
-                })
+                teardown_standby_resources(
+                    Some(standby.child),
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                )
                 .await;
             });
         }
@@ -5597,6 +6002,26 @@ impl VmmBackend for HostedGuestVmmBackend {
         if let Some(pool) = self.warm_pool.as_ref() {
             pool.paused.store(paused, Ordering::Release);
             pool.refill_notify.notify_one();
+        }
+    }
+
+    fn on_vm_cgroup_destroyed(&self, vm_id: &str, cgroup_destroyed: bool) {
+        let uid_slot = self
+            .standby_uid_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        if let (Some(uid_slot), Some(pool)) = (uid_slot, self.warm_pool.as_ref()) {
+            if cgroup_destroyed {
+                pool.uid_pool.release(uid_slot);
+            } else {
+                tracing::error!(
+                    vm_id,
+                    uid = uid_slot.uid,
+                    "per-VM cgroup teardown failed for claimed warm-pool VM; quarantining standby UID slot"
+                );
+                pool.uid_pool.quarantine(uid_slot);
+            }
         }
     }
 
@@ -6115,6 +6540,8 @@ mod tests {
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
@@ -6317,6 +6744,8 @@ mod tests {
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
@@ -6875,7 +7304,9 @@ mod tests {
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(210_000, WARM_POOL_UID_CAPACITY).unwrap(),
+            ),
             next_seq: AtomicU64::new(0),
         });
 
@@ -7043,6 +7474,8 @@ mod tests {
             vms: Mutex::new(HashMapEntry::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
             engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
@@ -7471,6 +7904,8 @@ mod tests {
             vms: Mutex::new(HashMap::new()),
             bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::default(),
             engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             warm_pool,
             warm_pool_metrics: Mutex::new(None),
@@ -7544,7 +7979,9 @@ mod tests {
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(210_000, WARM_POOL_UID_CAPACITY).unwrap(),
+            ),
             next_seq: AtomicU64::new(0),
         };
         let budget = crate::memory_budget::WorkerMemoryBudget::new(
@@ -7652,7 +8089,9 @@ mod tests {
             oci_targets: Mutex::new(initial_targets),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(210_000, WARM_POOL_UID_CAPACITY).unwrap(),
+            ),
             next_seq: AtomicU64::new(0),
         };
         let budget_ok = crate::memory_budget::WorkerMemoryBudget::new(
@@ -7714,7 +8153,9 @@ mod tests {
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(210_000, WARM_POOL_UID_CAPACITY).unwrap(),
+            ),
             next_seq: AtomicU64::new(0),
         };
         let budget_tight = crate::memory_budget::WorkerMemoryBudget::new(
@@ -7906,7 +8347,7 @@ mod tests {
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(crate::uid_pool::UidPool::new(210_000, 64).unwrap()),
             next_seq: AtomicU64::new(0),
         };
         let budget = crate::memory_budget::WorkerMemoryBudget::new(
@@ -7962,7 +8403,7 @@ mod tests {
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
-            uid_base: 210_000,
+            uid_pool: Arc::new(crate::uid_pool::UidPool::new(210_000, 64).unwrap()),
             next_seq: AtomicU64::new(0),
         };
         let budget2 = crate::memory_budget::WorkerMemoryBudget::new(
@@ -8042,6 +8483,136 @@ mod tests {
             wrong_owner_dir.exists(),
             "directory owned by a different UID must not be removed"
         );
+    }
+
+    #[tokio::test]
+    async fn warm_pool_uid_pool_prevents_wraparound_and_releases_or_quarantines_on_cgroup_teardown()
+    {
+        struct FailingDestroyCgroupManager;
+        impl crate::cgroup::CgroupManager for FailingDestroyCgroupManager {
+            fn create(
+                &self,
+                vm_id: &str,
+                resources: crate::types::VmResources,
+            ) -> Result<crate::cgroup::CgroupHandle, WorkerError> {
+                Ok(crate::cgroup::CgroupHandle {
+                    path: PathBuf::from(format!("/mem/cg/{vm_id}")),
+                    cpu_quota_us: u64::from(resources.vcpus) * crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                    cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                    memory_max_bytes: (u64::from(resources.memory_mib)
+                        + crate::cgroup::VMM_MEMORY_OVERHEAD_MIB)
+                        * 1024
+                        * 1024,
+                    pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                })
+            }
+            fn update(
+                &self,
+                handle: &crate::cgroup::CgroupHandle,
+                _resources: crate::types::VmResources,
+            ) -> Result<crate::cgroup::CgroupHandle, WorkerError> {
+                Ok(handle.clone())
+            }
+            fn attach_pid(
+                &self,
+                _handle: &crate::cgroup::CgroupHandle,
+                _pid: u32,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn destroy(&self, handle: &crate::cgroup::CgroupHandle) -> Result<(), WorkerError> {
+                Err(WorkerError::Cgroup(format!(
+                    "simulated EBUSY on {}",
+                    handle.path.display()
+                )))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uid_pool = Arc::new(crate::uid_pool::UidPool::new(210_000, 2).unwrap());
+        let shape = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+        };
+        let pool = WarmPoolState {
+            targets: vec![WarmPoolTarget { count: 2, shape }],
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 1,
+            oci_lru_ttl: Duration::from_secs(60),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_pool: Arc::clone(&uid_pool),
+            next_seq: AtomicU64::new(0),
+        };
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, Some(pool), None);
+
+        // Allocate both slots from the tracked pool; a 3rd allocation must fail
+        // rather than wrapping around onto an in-use UID.
+        let s0 = uid_pool.allocate().unwrap();
+        let s1 = uid_pool.allocate().unwrap();
+        assert_eq!(s0.uid, 210_000);
+        assert_eq!(s1.uid, 210_001);
+        assert!(matches!(
+            uid_pool.allocate(),
+            Err(WorkerError::UidPoolExhausted)
+        ));
+
+        // Simulate claiming both standbys for two tenant VMs.
+        {
+            let mut slots = backend.standby_uid_slots.lock().unwrap();
+            slots.insert("vm-a".to_owned(), s0);
+            slots.insert("vm-b".to_owned(), s1);
+        }
+
+        // Verified cgroup teardown releases vm-a's standby UID slot cleanly.
+        backend.on_vm_cgroup_destroyed("vm-a", true);
+        let recycled = uid_pool.allocate().unwrap();
+        assert_eq!(recycled.uid, 210_000);
+
+        // Failed cgroup teardown quarantines vm-b's standby UID slot permanently.
+        backend.on_vm_cgroup_destroyed("vm-b", false);
+        assert_eq!(uid_pool.quarantined_count(), 1);
+        assert!(matches!(
+            uid_pool.allocate(),
+            Err(WorkerError::UidPoolExhausted)
+        ));
+
+        // Teardown of an unclaimed standby whose cgroup destroy fails also
+        // quarantines its UID slot instead of releasing it.
+        let failing_cg: Arc<dyn crate::cgroup::CgroupManager> =
+            Arc::new(FailingDestroyCgroupManager);
+        let standby_cg = failing_cg
+            .create(
+                "warm-standby-99",
+                crate::types::VmResources {
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 20,
+                },
+            )
+            .unwrap();
+        let engine_root = dir.path().join("r").join("w99");
+        fs::create_dir_all(&engine_root).unwrap();
+        teardown_standby_resources(
+            None,
+            engine_root.clone(),
+            Some(standby_cg),
+            recycled,
+            Arc::clone(&uid_pool),
+            Some(failing_cg),
+        )
+        .await;
+        assert!(!engine_root.exists());
+        assert_eq!(uid_pool.quarantined_count(), 2);
+        assert_eq!(uid_pool.active_count(), 0);
     }
 }
 

@@ -221,7 +221,15 @@ fn chown_tree_if_root(path: &Path, uid: u32, gid: u32) -> Result<(), WorkerError
 fn seal_capture_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
     #[cfg(target_os = "linux")]
     {
-        crate::fs_guard::seal_dir_tree_fd(dir, Some((0, 0)), 0o755, 0o444, true, None)?;
+        crate::fs_guard::seal_dir_tree_fd_with_shared_ro_files(
+            dir,
+            Some((0, 0)),
+            0o700,
+            0o400,
+            &[MEMORY_RANGES_FILENAME],
+            true,
+            None,
+        )?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -234,11 +242,19 @@ fn seal_capture_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
                     seal_rec(&entry.path())?;
                 }
                 chown_if_root(path, 0, 0)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
                     .map_err(WorkerError::Io)?;
             } else if meta.file_type().is_file() {
+                let mode = if path
+                    .file_name()
+                    .is_some_and(|n| n == MEMORY_RANGES_FILENAME)
+                {
+                    0o444
+                } else {
+                    0o400
+                };
                 chown_if_root(path, 0, 0)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))
                     .map_err(WorkerError::Io)?;
             } else {
                 return Err(WorkerError::Vmm(format!(
@@ -255,7 +271,7 @@ fn seal_capture_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
 fn make_tree_writable(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_dir() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
             if let Ok(entries) = fs::read_dir(path) {
                 for entry in entries.flatten() {
                     make_tree_writable(&entry.path());
@@ -633,10 +649,13 @@ impl MetalVmManager {
         // never stalls Tokio worker threads handling concurrent RPCs.
         let stage_res =
             tokio::task::spawn_blocking(move || -> Result<StagedCapture, WorkerError> {
-                fs::create_dir_all(&snapshot_root).map_err(WorkerError::Io)?;
+                crate::manager::ensure_snapshot_root_permissions(&snapshot_root)?;
                 let staging_dir =
                     snapshot_root.join(format!(".staging-{capture_name}-{}", Uuid::new_v4()));
                 fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+                chown_if_root(&staging_dir, 0, 0)?;
+                fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(WorkerError::Io)?;
 
                 let t_copy = std::time::Instant::now();
                 let (size_bytes, clone_mode) = match copy_vm_volume_into_capture(
@@ -902,6 +921,7 @@ impl MetalVmManager {
             });
         }
 
+        crate::manager::ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
         let staging_dir = self
             .config
             .snapshot_root
@@ -1073,12 +1093,15 @@ impl MetalVmManager {
             return Ok(existing);
         }
 
-        fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
+        crate::manager::ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
         let staging_dir = self.config.snapshot_root.join(format!(
             ".staging-hydrate-{capture_name}-{}",
             Uuid::new_v4()
         ));
         fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+        chown_if_root(&staging_dir, 0, 0)?;
+        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
+            .map_err(WorkerError::Io)?;
 
         let dst_rel = capture_state_disk_rel_path();
         if let Some(parent_rel) = dst_rel.parent()
@@ -2365,18 +2388,27 @@ mod tests {
         .await
         .unwrap();
 
-        let cap_mem = mgr
-            .config
-            .snapshot_root
-            .join("cw-snap-ro-mem")
-            .join(snapshot_checkpoint_rel_dir())
-            .join(MEMORY_RANGES_FILENAME);
-        let cap_cfg = mgr
-            .config
-            .snapshot_root
-            .join("cw-snap-ro-mem")
-            .join(snapshot_checkpoint_rel_dir())
-            .join("config.json");
+        let cap_dir = mgr.config.snapshot_root.join("cw-snap-ro-mem");
+        let cap_ckpt_dir = cap_dir.join(snapshot_checkpoint_rel_dir());
+        let cap_mem = cap_ckpt_dir.join(MEMORY_RANGES_FILENAME);
+        let cap_cfg = cap_ckpt_dir.join("config.json");
+        let cap_state = cap_ckpt_dir.join("state.json");
+        let cap_disk = cap_dir.join(capture_state_disk_rel_path());
+        let cap_meta = cap_dir.join(CAPTURE_META_FILENAME);
+
+        // snapshot_root must be 0o711 (non-listable), tenant capture dirs
+        // must be 0o700, non-memory capture files must be 0o400, and only
+        // memory-ranges keeps 0o444 inside the 0o700 dir for RO hardlinks.
+        assert_eq!(
+            fs::metadata(&mgr.config.snapshot_root).unwrap().mode() & 0o7777,
+            0o711
+        );
+        assert_eq!(fs::metadata(&cap_dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::metadata(&cap_ckpt_dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::metadata(&cap_disk).unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(fs::metadata(&cap_cfg).unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(fs::metadata(&cap_state).unwrap().mode() & 0o7777, 0o400);
+        assert_eq!(fs::metadata(&cap_meta).unwrap().mode() & 0o7777, 0o400);
         assert_eq!(fs::metadata(&cap_mem).unwrap().mode() & 0o7777, 0o444);
 
         // Standard (non-confidential) restore hardlinks sealed 0o444

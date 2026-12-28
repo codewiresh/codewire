@@ -348,6 +348,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         } else {
             true
         };
+        manager
+            .vmm
+            .on_vm_cgroup_destroyed(&self.vm_id, cgroup_destroyed);
         if let Some(credentials) = self.credentials.take() {
             credentials.wipe();
         }
@@ -2513,12 +2516,7 @@ impl MetalVmManager {
                 // under `fs.protected_hardlinks=1`.
                 seal_snapshot_dir_readonly(&staging_dir)?;
 
-                fs::create_dir_all(&self.config.snapshot_root).map_err(WorkerError::Io)?;
-                fs::set_permissions(
-                    &self.config.snapshot_root,
-                    fs::Permissions::from_mode(0o755),
-                )
-                .map_err(WorkerError::Io)?;
+                ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
                 fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
                 Ok((
                     memory_nominal_bytes,
@@ -2574,9 +2572,9 @@ impl MetalVmManager {
         if !target_dir.exists() {
             return Err(WorkerError::NotFound(format!("snapshot {snapshot_id}")));
         }
-        // Snapshot files are sealed read-only (`0o444`/`0o555`); restore write
-        // permission on the directory before recursive removal.
-        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755));
+        // Snapshot files are sealed read-only (`0o400`/`0o444`/`0o700`);
+        // restore owner write permission on the directory before recursive removal.
+        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700));
         fs::remove_dir_all(&target_dir).map_err(WorkerError::Io)?;
         self.disk_snapshots.remove_snapshot(snapshot_id);
         self.chunk_store.remove_snapshot(snapshot_id);
@@ -2632,11 +2630,13 @@ impl MetalVmManager {
 
     fn release_destroyed_vm_accounting(
         &self,
+        vm_id: &str,
         uid_slot: UidSlot,
         phase: VmPhase,
         resources: crate::types::VmResources,
         cgroup_destroyed: bool,
     ) {
+        self.vmm.on_vm_cgroup_destroyed(vm_id, cgroup_destroyed);
         if cgroup_destroyed {
             self.uid_pool.release(uid_slot);
         } else {
@@ -2712,6 +2712,7 @@ impl MetalVmManager {
         .await
         .unwrap_or(false);
         self.release_destroyed_vm_accounting(
+            vm_id,
             managed.uid_slot,
             managed.record.phase,
             managed.record.resources,
@@ -2802,6 +2803,7 @@ impl MetalVmManager {
             .await
             .unwrap_or(false);
             self.release_destroyed_vm_accounting(
+                vm_id,
                 uid_slot,
                 phase,
                 resources,
@@ -2884,6 +2886,7 @@ impl MetalVmManager {
             // VMM and cgroup teardown finish so no surviving process or
             // leftover engine_root can collide with a future tenant's UID.
             manager.release_destroyed_vm_accounting(
+                &vm_id_owned,
                 uid_slot,
                 phase,
                 resources,
@@ -3165,10 +3168,26 @@ fn measure_snapshot_memory(
     Ok((fallback, fallback))
 }
 
+pub(crate) fn ensure_snapshot_root_permissions(snapshot_root: &Path) -> Result<(), WorkerError> {
+    fs::create_dir_all(snapshot_root).map_err(WorkerError::Io)?;
+    chown_if_root(snapshot_root, 0, 0)?;
+    fs::set_permissions(snapshot_root, fs::Permissions::from_mode(0o711))
+        .map_err(WorkerError::Io)?;
+    Ok(())
+}
+
 pub(crate) fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> {
     #[cfg(target_os = "linux")]
     {
-        crate::fs_guard::seal_dir_tree_fd(dir, Some((0, 0)), 0o755, 0o444, false, None)?;
+        crate::fs_guard::seal_dir_tree_fd_with_shared_ro_files(
+            dir,
+            Some((0, 0)),
+            0o700,
+            0o400,
+            &[MEMORY_RANGES_FILENAME],
+            false,
+            None,
+        )?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -3177,13 +3196,18 @@ pub(crate) fn seal_snapshot_dir_readonly(dir: &Path) -> Result<(), WorkerError> 
             let entry = entry.map_err(WorkerError::Io)?;
             let path = entry.path();
             if entry.file_type().map_err(WorkerError::Io)?.is_file() {
+                let mode = if entry.file_name() == MEMORY_RANGES_FILENAME {
+                    0o444
+                } else {
+                    0o400
+                };
                 chown_if_root(&path, 0, 0)?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))
                     .map_err(WorkerError::Io)?;
             }
         }
         chown_if_root(dir, 0, 0)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(WorkerError::Io)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(WorkerError::Io)?;
         Ok(())
     }
 }
@@ -5497,6 +5521,71 @@ mod tests {
         assert_ne!(
             next.uid, DEFAULT_UID_BASE,
             "quarantined uid_slot from failed vmm.destroy must never be reused"
+        );
+    }
+
+    #[test]
+    fn seal_snapshot_dir_readonly_and_snapshot_root_enforce_private_modes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_root = dir.path().join("snapshots");
+        ensure_snapshot_root_permissions(&snap_root).unwrap();
+        assert_eq!(fs::metadata(&snap_root).unwrap().mode() & 0o7777, 0o711);
+
+        let snap_dir = snap_root.join("snap-1");
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("disk.raw"), b"disk-bytes").unwrap();
+        fs::write(snap_dir.join("config.json"), b"{\"disks\":[]}").unwrap();
+        fs::write(snap_dir.join("state.json"), b"{\"ok\":true}").unwrap();
+        fs::write(snap_dir.join(MEMORY_RANGES_FILENAME), vec![0xab_u8; 4096]).unwrap();
+
+        seal_snapshot_dir_readonly(&snap_dir).unwrap();
+        assert_eq!(fs::metadata(&snap_dir).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(
+            fs::metadata(snap_dir.join("disk.raw")).unwrap().mode() & 0o7777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(snap_dir.join("config.json")).unwrap().mode() & 0o7777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(snap_dir.join("state.json")).unwrap().mode() & 0o7777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(snap_dir.join(MEMORY_RANGES_FILENAME))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o444
+        );
+
+        let uid = crate::fs_guard::current_euid();
+        let slot = UidSlot {
+            uid,
+            gid: uid,
+            slot_index: 0,
+        };
+        let vm_dir = dir.path().join("vm-restore");
+        fs::create_dir_all(&vm_dir).unwrap();
+        let restore_dir =
+            prepare_cow_restore_dir(&snap_dir, &vm_dir, &vm_dir.join("disk.raw"), slot, false)
+                .unwrap();
+        assert_eq!(
+            fs::metadata(snap_dir.join(MEMORY_RANGES_FILENAME))
+                .unwrap()
+                .ino(),
+            fs::metadata(restore_dir.join(MEMORY_RANGES_FILENAME))
+                .unwrap()
+                .ino(),
+            "standard CoW restore must still hardlink sealed 0o444 memory-ranges"
+        );
+        assert_ne!(
+            fs::metadata(snap_dir.join("state.json")).unwrap().ino(),
+            fs::metadata(restore_dir.join("state.json")).unwrap().ino(),
+            "sealed 0o400 state.json must be copied privately instead of hardlinked"
         );
     }
 }

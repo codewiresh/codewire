@@ -431,11 +431,37 @@ pub(crate) fn wipe_regular_no_follow(dir: &Path, filename: &str) -> io::Result<(
 /// Returns the set of top-level entry names seen and the pinned directory fd
 /// so callers can read sealed metadata files (e.g. `record.json`) directly via
 /// `openat` on the sealed descriptor.
+#[cfg(any(feature = "hosted-guest", test))]
 pub(crate) fn seal_dir_tree_fd(
     dir: &Path,
     target_owner: Option<(u32, u32)>,
     dir_mode: u32,
     file_mode: u32,
+    allow_subdirs: bool,
+    top_level_allowlist: Option<&[&str]>,
+) -> Result<(OwnedFd, BTreeSet<String>), WorkerError> {
+    seal_dir_tree_fd_with_shared_ro_files(
+        dir,
+        target_owner,
+        dir_mode,
+        file_mode,
+        &[],
+        allow_subdirs,
+        top_level_allowlist,
+    )
+}
+
+/// Variant of [`seal_dir_tree_fd`] that seals regular files matching
+/// `shared_ro_filenames` (e.g. `memory-ranges`) with `0o444` so root-initiated
+/// read-only hardlinks remain readable by unprivileged VM UIDs inside a
+/// `0o700` parent directory, while sealing all other regular files with
+/// `default_file_mode` (e.g. `0o400`).
+pub(crate) fn seal_dir_tree_fd_with_shared_ro_files(
+    dir: &Path,
+    target_owner: Option<(u32, u32)>,
+    dir_mode: u32,
+    default_file_mode: u32,
+    shared_ro_filenames: &[&str],
     allow_subdirs: bool,
     top_level_allowlist: Option<&[&str]>,
 ) -> Result<(OwnedFd, BTreeSet<String>), WorkerError> {
@@ -450,7 +476,8 @@ pub(crate) fn seal_dir_tree_fd(
         dir,
         target_owner,
         dir_mode,
-        file_mode,
+        default_file_mode,
+        shared_ro_filenames,
         allow_subdirs,
         top_level_allowlist,
     )?;
@@ -465,12 +492,14 @@ pub(crate) fn seal_dir_tree_fd(
     Ok((dir_fd, seen))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seal_dir_fd_recursive(
     parent_fd: RawFd,
     parent_path: &Path,
     target_owner: Option<(u32, u32)>,
     dir_mode: u32,
-    file_mode: u32,
+    default_file_mode: u32,
+    shared_ro_filenames: &[&str],
     allow_subdirs: bool,
     allowlist: Option<&[&str]>,
 ) -> Result<BTreeSet<String>, WorkerError> {
@@ -536,9 +565,14 @@ fn seal_dir_fd_recursive(
                     ))
                 })?;
             }
-            fchmod_fd(child_fd.as_raw_fd(), file_mode).map_err(|err| {
+            let mode = if shared_ro_filenames.contains(&name_str) {
+                0o444
+            } else {
+                default_file_mode
+            };
+            fchmod_fd(child_fd.as_raw_fd(), mode).map_err(|err| {
                 WorkerError::Vmm(format!(
-                    "fchmod {}/{name_str} to {file_mode:o}: {err}",
+                    "fchmod {}/{name_str} to {mode:o}: {err}",
                     parent_path.display()
                 ))
             })?;
@@ -549,7 +583,8 @@ fn seal_dir_fd_recursive(
                 &child_path,
                 target_owner,
                 dir_mode,
-                file_mode,
+                default_file_mode,
+                shared_ro_filenames,
                 true,
                 None,
             )?;

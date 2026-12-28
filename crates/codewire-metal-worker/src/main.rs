@@ -583,6 +583,9 @@ async fn async_main() -> anyhow::Result<()> {
         .context("scrub orphaned runtime and trash directories on startup")?;
 
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
+    #[cfg(feature = "hosted-guest")]
+    let cgroups_for_hosted: Arc<dyn codewire_metal_worker::cgroup::CgroupManager> =
+        Arc::clone(&cgroups) as Arc<dyn codewire_metal_worker::cgroup::CgroupManager>;
     let netns = Arc::new(LinuxNetnsManager::new(netns_dir));
     #[cfg(feature = "hosted-guest")]
     let mut hosted_backend: Option<
@@ -685,6 +688,7 @@ async fn async_main() -> anyhow::Result<()> {
     }
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend.as_ref() {
+        hosted.set_cgroup_manager(cgroups_for_hosted);
         hosted.set_memory_budget(manager.memory_budget());
         hosted.set_warm_pool_metrics(manager.warm_pool_metrics());
         hosted.start_warm_pool();

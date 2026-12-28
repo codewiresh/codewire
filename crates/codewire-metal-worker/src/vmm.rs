@@ -1020,6 +1020,11 @@ pub trait VmmBackend: Send + Sync {
     /// Pause or resume background warm-pool standby replenishment (used when a
     /// worker is cordoned for maintenance drain and uncordoned after reboot).
     fn set_warm_pool_paused(&self, _paused: bool) {}
+    /// Notify the backend after a VM's per-VM cgroup teardown finishes so any
+    /// backend-owned UID slot (such as a claimed warm-pool standby slot) is
+    /// released only when cgroup teardown succeeded and quarantined otherwise.
+    fn on_vm_cgroup_destroyed(&self, _vm_id: &str, _cgroup_destroyed: bool) {}
+
     /// Wait up to `timeout` for an in-flight warm-pool standby boot matching
     /// `(vcpus, memory_mib, disk_gib, image_ref)` to finish (or return `true`
     /// immediately if a matching standby is already ready).

@@ -373,6 +373,12 @@ pub trait CgroupManager: Send + Sync {
         Ok(())
     }
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError>;
+    /// Remove a cgroup v2 leaf directory that has already been emptied (e.g.
+    /// after migrating a claimed warm-pool standby's processes into its per-VM
+    /// cgroup) without issuing `cgroup.kill`.
+    fn remove_empty(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
+        self.destroy(handle)
+    }
     /// Effective cgroup v2 memory ceiling (MiB) enclosing this worker, if a
     /// finite numeric `memory.max` cap is enforced (e.g. Kubernetes Pod limit).
     fn memory_limit_mib(&self) -> Option<u32> {
@@ -589,6 +595,25 @@ impl CgroupManager for LinuxCgroupV2Manager {
         Ok(())
     }
 
+    fn remove_empty(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
+        for attempt in 0..25 {
+            match fs::remove_dir(&handle.path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(16) && attempt < 24 => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(WorkerError::Cgroup(format!(
+                        "remove empty cgroup {}: {err}",
+                        handle.path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn memory_limit_mib(&self) -> Option<u32> {
         if let Ok(effective_root) = self.resolve_and_prepare_root()
             && let Some(limit) =
@@ -764,6 +789,179 @@ pub(crate) unsafe fn write_self_to_cgroup_procs_fd(fd: std::os::fd::RawFd) -> st
         written += n as usize;
     }
     Ok(())
+}
+
+/// Parse a cgroup v2 `cgroup.procs` file into the set of resident PIDs.
+#[cfg(any(feature = "hosted-guest", test))]
+pub(crate) fn parse_cgroup_procs(raw: &str) -> HashSet<u32> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(any(feature = "hosted-guest", test))]
+fn is_missing_process_cgroup_err(err: &WorkerError) -> bool {
+    matches!(err, WorkerError::Cgroup(msg) if msg.contains("No such process") || msg.contains("os error 3"))
+}
+
+/// Core testable implementation of [`migrate_standby_into_vm_cgroup`].
+#[cfg(any(feature = "hosted-guest", test))]
+pub(crate) fn migrate_standby_into_vm_cgroup_with<FR, FW, FD>(
+    has_standby_procs: bool,
+    required_pids: &[u32],
+    optional_pids: &[u32],
+    mut read_procs: FR,
+    mut write_target_pid: FW,
+    mut descendants_of: FD,
+) -> Result<(), WorkerError>
+where
+    FR: FnMut(bool) -> Result<HashSet<u32>, WorkerError>,
+    FW: FnMut(u32) -> Result<(), WorkerError>,
+    FD: FnMut(u32) -> Vec<u32>,
+{
+    let mut migrated = HashSet::new();
+
+    // 1. Drain any processes currently in the dedicated per-standby cgroup.
+    if has_standby_procs {
+        for _ in 0..5 {
+            let standby_pids = read_procs(false)?;
+            if standby_pids.is_empty() {
+                break;
+            }
+            for pid in standby_pids {
+                if let Err(err) = write_target_pid(pid)
+                    && !is_missing_process_cgroup_err(&err)
+                {
+                    return Err(err);
+                }
+                migrated.insert(pid);
+            }
+        }
+    }
+
+    // 2. Explicitly migrate every required PID (supervisor + Cloud Hypervisor)
+    //    and their descendants.
+    for &pid in required_pids {
+        if !migrated.contains(&pid) {
+            write_target_pid(pid)?;
+            migrated.insert(pid);
+        }
+        for desc in descendants_of(pid) {
+            if migrated.contains(&desc) {
+                continue;
+            }
+            if let Err(err) = write_target_pid(desc)
+                && !is_missing_process_cgroup_err(&err)
+            {
+                return Err(err);
+            }
+            migrated.insert(desc);
+        }
+    }
+
+    // 3. Best-effort migrate optional companion PIDs (e.g. launcher) and descendants.
+    for &pid in optional_pids {
+        if !migrated.contains(&pid) {
+            if let Err(err) = write_target_pid(pid)
+                && !is_missing_process_cgroup_err(&err)
+            {
+                return Err(err);
+            }
+            migrated.insert(pid);
+        }
+        for desc in descendants_of(pid) {
+            if migrated.contains(&desc) {
+                continue;
+            }
+            if let Err(err) = write_target_pid(desc)
+                && !is_missing_process_cgroup_err(&err)
+            {
+                return Err(err);
+            }
+            migrated.insert(desc);
+        }
+    }
+
+    // 4. Final drain pass on the standby cgroup in case a child forked mid-migration.
+    if has_standby_procs {
+        let remaining = read_procs(false)?;
+        for pid in remaining {
+            if let Err(err) = write_target_pid(pid)
+                && !is_missing_process_cgroup_err(&err)
+            {
+                return Err(err);
+            }
+        }
+        let still_present = read_procs(false)?;
+        if !still_present.is_empty() {
+            return Err(WorkerError::Cgroup(format!(
+                "standby cgroup still contains processes after migration: {still_present:?}"
+            )));
+        }
+    }
+
+    // 5. Verify target `cgroup.procs` contains every required PID.
+    let target_pids = read_procs(true)?;
+    for &pid in required_pids {
+        if !target_pids.contains(&pid) {
+            return Err(WorkerError::Cgroup(format!(
+                "claimed warm-pool process {pid} missing from target cgroup.procs after migration"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Migrate a claimed warm-pool standby's processes from `standby_cgroup_dir`
+/// (and explicit `required_pids` / `optional_pids` plus their descendants) into
+/// `target_cgroup_dir`, then verify `target_cgroup_dir/cgroup.procs` contains
+/// every required PID before returning.
+///
+/// Fails closed when `target_cgroup_dir` is a live cgroup v2 directory (has
+/// `cgroup.procs` or `cgroup.controllers`) and migration or verification fails.
+/// Returns `Ok(())` as a no-op for non-cgroupfs stub paths (e.g. in-memory
+/// test cgroups).
+#[cfg(any(feature = "hosted-guest", test))]
+pub(crate) fn migrate_standby_into_vm_cgroup(
+    standby_cgroup_dir: Option<&Path>,
+    target_cgroup_dir: &Path,
+    required_pids: &[u32],
+    optional_pids: &[u32],
+) -> Result<(), WorkerError> {
+    let target_procs = target_cgroup_dir.join("cgroup.procs");
+    if !target_procs.exists() {
+        if target_cgroup_dir.join("cgroup.controllers").exists() {
+            return Err(WorkerError::Cgroup(format!(
+                "target cgroup v2 directory {} missing cgroup.procs",
+                target_cgroup_dir.display()
+            )));
+        }
+        return Ok(());
+    }
+    let standby_procs = standby_cgroup_dir
+        .map(|dir| dir.join("cgroup.procs"))
+        .filter(|p| p.exists());
+    migrate_standby_into_vm_cgroup_with(
+        standby_procs.is_some(),
+        required_pids,
+        optional_pids,
+        |is_target| {
+            let path = if is_target {
+                &target_procs
+            } else {
+                standby_procs
+                    .as_ref()
+                    .ok_or_else(|| WorkerError::Cgroup("standby cgroup.procs unavailable".into()))?
+            };
+            let raw = fs::read_to_string(path)
+                .map_err(|err| WorkerError::Cgroup(format!("read {}: {err}", path.display())))?;
+            Ok(parse_cgroup_procs(&raw))
+        },
+        |pid| write_cgroup_file(target_cgroup_dir, "cgroup.procs", &format!("{pid}\n")),
+        collect_descendant_pids,
+    )
 }
 
 /// Parse the parent PID (`ppid`, field 4) from a Linux `/proc/<pid>/stat`
@@ -1178,5 +1376,134 @@ mod tests {
             descendants.contains(&child_pid),
             "expected child pid {child_pid} in descendants {descendants:?}"
         );
+    }
+
+    #[test]
+    fn migrate_standby_into_vm_cgroup_moves_all_pids_and_verifies_target() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+
+        let standby_pids: RefCell<HashSet<u32>> =
+            RefCell::new([1001, 1002, 1003].into_iter().collect());
+        let target_pids: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+
+        super::migrate_standby_into_vm_cgroup_with(
+            true,
+            &[1001, 1002],
+            &[1003],
+            |is_target| {
+                if is_target {
+                    Ok(target_pids.borrow().clone())
+                } else {
+                    Ok(standby_pids.borrow().clone())
+                }
+            },
+            |pid| {
+                standby_pids.borrow_mut().remove(&pid);
+                target_pids.borrow_mut().insert(pid);
+                Ok(())
+            },
+            |pid| if pid == 1001 { vec![1004] } else { Vec::new() },
+        )
+        .expect("standby cgroup migration must succeed");
+
+        assert!(standby_pids.borrow().is_empty());
+        let target = target_pids.borrow();
+        assert!(target.contains(&1001));
+        assert!(target.contains(&1002));
+        assert!(target.contains(&1003));
+        assert!(target.contains(&1004));
+    }
+
+    #[test]
+    fn migrate_standby_into_vm_cgroup_fails_closed_when_required_pid_missing() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+
+        let standby_pids: RefCell<HashSet<u32>> = RefCell::new([2001, 2002].into_iter().collect());
+        let target_pids: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+
+        let err = super::migrate_standby_into_vm_cgroup_with(
+            true,
+            &[2001, 2002],
+            &[],
+            |is_target| {
+                if is_target {
+                    Ok(target_pids.borrow().clone())
+                } else {
+                    Ok(standby_pids.borrow().clone())
+                }
+            },
+            |pid| {
+                standby_pids.borrow_mut().remove(&pid);
+                if pid == 2001 {
+                    target_pids.borrow_mut().insert(pid);
+                }
+                Ok(())
+            },
+            |_| Vec::new(),
+        )
+        .expect_err("missing required VMM pid in target cgroup.procs must fail closed");
+        assert!(err.to_string().contains("2002"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn migrate_standby_into_vm_cgroup_fails_closed_when_standby_not_emptied() {
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+
+        let standby_pids: RefCell<HashSet<u32>> = RefCell::new([3001].into_iter().collect());
+        let target_pids: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+
+        let err = super::migrate_standby_into_vm_cgroup_with(
+            true,
+            &[3001],
+            &[],
+            |is_target| {
+                if is_target {
+                    Ok(target_pids.borrow().clone())
+                } else {
+                    Ok(standby_pids.borrow().clone())
+                }
+            },
+            |pid| {
+                target_pids.borrow_mut().insert(pid);
+                Ok(())
+            },
+            |_| Vec::new(),
+        )
+        .expect_err("non-empty standby cgroup after migration must fail closed");
+        assert!(
+            err.to_string().contains("still contains processes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn migrate_standby_into_vm_cgroup_fails_closed_on_live_cgroup_dir_missing_procs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        let err = super::migrate_standby_into_vm_cgroup(None, dir.path(), &[1234], &[])
+            .expect_err("cgroup v2 dir without cgroup.procs must fail closed");
+        assert!(err.to_string().contains("missing cgroup.procs"));
+    }
+
+    #[test]
+    fn linux_cgroup_remove_empty_removes_dir_without_touching_cgroup_kill() {
+        use super::CgroupManager as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("vm-warm-standby-0");
+        std::fs::create_dir(&leaf).unwrap();
+        let mgr = super::LinuxCgroupV2Manager::new(dir.path().to_path_buf());
+        let handle = super::CgroupHandle {
+            path: leaf.clone(),
+            cpu_quota_us: 100_000,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 512 * 1024 * 1024,
+            pids_max: super::DEFAULT_VMM_PIDS_MAX,
+        };
+        mgr.remove_empty(&handle).unwrap();
+        assert!(!leaf.exists());
     }
 }
