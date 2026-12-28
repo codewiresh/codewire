@@ -61,8 +61,10 @@ use crate::hosted_guest_oci_preseed::{
 };
 use crate::hosted_guest_oci_pull::{
     CW_METAL_EROFS_LAYERS_ENABLED_ENV, CW_METAL_WARM_PULL_VM_ENABLED_ENV, ParkedPullVm,
-    WARM_PULL_VM_MEMORY_MIB, WARM_PULL_VM_RETRY_BACKOFF, WARM_PULL_VM_VCPUS, WarmPullVmState,
-    parse_erofs_layers_enabled, parse_warm_pull_vm_enabled, promote_staged_erofs_layers,
+    PullExchangeError, WARM_PULL_VM_MEMORY_MIB, WARM_PULL_VM_RETRY_BACKOFF, WARM_PULL_VM_VCPUS,
+    WarmPullClaim, WarmPullVmState, exchange_pull_supervisor_command, parse_erofs_layers_enabled,
+    parse_warm_pull_vm_enabled, promote_staged_erofs_layers, stop_parked_pull_vm_async,
+    stop_parked_pull_vm_sync,
 };
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
@@ -385,7 +387,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
             }
         }
         HostedSupervisorCommand::WarmPullOciImage { config, spec } => {
-            let warm_vm = match boot_metal_warm_oci_pull_vm(&config, &spec).await {
+            let mut warm_vm = match boot_metal_warm_oci_pull_vm(&config, &spec).await {
                 Ok(vm) => vm,
                 Err(err) => {
                     let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
@@ -399,6 +401,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
             let mut activate_line = String::new();
             let read_res = tokio::select! {
                 res = stdin.read_line(&mut activate_line) => Some(res),
+                _ = warm_vm.wait_exited() => None,
                 _ = sigterm.recv() => None,
                 _ = sigint.recv() => None,
             };
@@ -1780,9 +1783,10 @@ impl HostedGuestVmmBackend {
         if self.warm_pull_vm.is_enabled() {
             tracing::info!("cw-metal-worker warm single-use Phase-1 OCI pull VM enabled (slot=1)");
             let backend = Arc::clone(self);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 backend.warm_pull_vm_refill_loop().await;
             });
+            self.warm_pull_vm.set_refill_task(handle);
         }
         if !self.oci_preseed.config.images.is_empty() {
             for image in &self.oci_preseed.config.images {
@@ -2337,27 +2341,50 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    /// Gracefully stop the warm Phase-1 OCI pull VM refiller and synchronously
+    /// tear down any parked single-use pull VM so worker exit leaks zero
+    /// VMM processes, helper cgroups, or temporary engine roots.
+    pub async fn shutdown_warm_pull_vm(&self) {
+        self.warm_pull_vm
+            .shutdown_and_drain(SUPERVISOR_STOP_TIMEOUT)
+            .await;
+    }
+
     async fn warm_pull_vm_refill_loop(self: Arc<Self>) {
-        loop {
+        while !self.warm_pull_vm.is_shutting_down() {
             if !self.warm_pull_vm.has_parked() {
                 match self.boot_parked_pull_vm().await {
                     Ok(parked) => {
                         let pid = parked.pid;
                         if let Some(displaced) = self.warm_pull_vm.install_parked(parked) {
-                            stop_parked_pull_vm(displaced).await;
+                            if self.warm_pull_vm.is_shutting_down() {
+                                stop_parked_pull_vm_sync(displaced, SUPERVISOR_STOP_TIMEOUT).await;
+                                break;
+                            }
+                            stop_parked_pull_vm_async(displaced, SUPERVISOR_STOP_TIMEOUT).await;
+                        } else {
+                            tracing::info!(pid, "parked warm single-use Phase-1 OCI pull VM ready");
                         }
-                        tracing::info!(pid, "parked warm single-use Phase-1 OCI pull VM ready");
                     }
                     Err(err) => {
+                        if self.warm_pull_vm.is_shutting_down() {
+                            break;
+                        }
                         tracing::warn!(
                             error = %err,
                             retry_secs = WARM_PULL_VM_RETRY_BACKOFF.as_secs(),
                             "warm Phase-1 OCI pull VM pre-boot failed; will retry"
                         );
-                        tokio::time::sleep(WARM_PULL_VM_RETRY_BACKOFF).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(WARM_PULL_VM_RETRY_BACKOFF) => {}
+                            _ = self.warm_pull_vm.wait_for_refill_signal() => {}
+                        }
                         continue;
                     }
                 }
+            }
+            if self.warm_pull_vm.is_shutting_down() {
+                break;
             }
             self.warm_pull_vm.wait_for_refill_signal().await;
         }
@@ -2807,91 +2834,22 @@ impl HostedGuestVmmBackend {
         })?;
 
         // Try claiming a pre-booted zero-secret single-use Phase-1 Pull VM
-        // first (-550ms cold). `take_parked()` immediately triggers an async
-        // replacement boot in the background.
-        let mut parked = self.warm_pull_vm.take_parked();
-        if let Some(ref mut candidate) = parked
-            && !matches!(candidate.child.try_wait(), Ok(None))
-            && let Some(stale) = parked.take()
-        {
-            stop_parked_pull_vm(stale).await;
-        }
-
-        let (seq, engine_root, uid, gid, mut cleanup, mut child, mut reader) =
-            if let Some(mut warm) = parked {
-                let cleanup = OciPullCleanupGuard {
-                    engine_root: Some(warm.engine_root.clone()),
-                    tmp_dir: None,
-                    helper_cgroup: warm.helper_cgroup.take(),
-                };
-                (
-                    warm.seq,
-                    warm.engine_root,
-                    warm.uid,
-                    warm.gid,
-                    cleanup,
-                    warm.child,
-                    Some(warm.stdout),
-                )
-            } else {
-                let seq = self
-                    .oci_image_cache
-                    .next_seq
-                    .fetch_add(1, Ordering::Relaxed);
-                let engine_root = self.state_root.join("r").join(format!("p{seq}"));
-                // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
-                // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
-                let uid = self
-                    .oci_image_cache
-                    .uid_base
-                    .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
-                let gid = uid;
-                self.prepare_engine_root_dir(&engine_root, uid, gid)?;
-                let mut cleanup = OciPullCleanupGuard {
-                    engine_root: Some(engine_root.clone()),
-                    tmp_dir: None,
-                    helper_cgroup: None,
-                };
-                let child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
-                cleanup.helper_cgroup = child.id().and_then(|pid| {
-                    crate::fs_guard::helper_cgroup_root().and_then(|root| {
-                        let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
-                            &root,
-                            &format!("helper-oci-{seq}"),
-                            pid,
-                        )?;
-                        if let Some(launcher_pid) = child.vmm_launcher_pid() {
-                            cg.attach_pid(launcher_pid);
-                        }
-                        Some(cg)
-                    })
-                });
-                (seq, engine_root, uid, gid, cleanup, child, None)
-            };
-
-        let staging_parent = self
-            .oci_image_cache
-            .staging_root
-            .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
-        let _ = fs::remove_dir_all(&staging_parent);
-        fs::create_dir_all(&staging_parent).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "create OCI pull staging dir {}: {err}",
-                staging_parent.display()
-            ))
-        })?;
-        cleanup.tmp_dir = Some(staging_parent.clone());
-        fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            WorkerError::Vmm(format!("chmod {}: {err}", staging_parent.display()))
-        })?;
-        crate::fs_guard::chown_no_follow_if_root(&staging_parent, uid, gid).map_err(|err| {
-            WorkerError::Vmm(format!("fchown {}: {err}", staging_parent.display()))
-        })?;
-        // `run_oci_pull_vm` calls `set_permissions(parent, 0o700)` and creates
-        // a sibling `.staging-custom-*` dir inside `target_directory.parent()`,
-        // so `target_directory` must sit one level below the pull-UID-owned
-        // `staging_parent` (never directly under root-owned `staging_root`).
-        let target_dir = staging_parent.join("out");
+        // first (-550ms cold). `claim_healthy()` immediately triggers an async
+        // replacement boot in the background. If the standby is empty, already
+        // exited, or dies during activation, fall back cleanly to a fresh cold
+        // Phase-1 Pull VM.
+        let mut parked = match self.warm_pull_vm.claim_healthy() {
+            WarmPullClaim::Ready(warm) => Some(warm),
+            WarmPullClaim::Unhealthy(stale) => {
+                tracing::warn!(
+                    pid = stale.pid,
+                    "discarded unhealthy parked warm Phase-1 OCI pull VM; falling back to cold pull"
+                );
+                stop_parked_pull_vm_async(stale, SUPERVISOR_STOP_TIMEOUT).await;
+                None
+            }
+            WarmPullClaim::Empty => None,
+        };
 
         let erofs_enabled = parse_erofs_layers_enabled(
             std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
@@ -2907,79 +2865,142 @@ impl HostedGuestVmmBackend {
         } else {
             Vec::new()
         };
-        let pull_spec = MetalOciPullSpec {
-            engine_root: engine_root.clone(),
-            image_reference: normalized_ref.to_owned(),
-            pod_uid,
-            egress_token: egress_token.to_owned(),
-            vcpus: vcpus.max(2),
-            memory_mib: memory_mib.max(1024),
-            target_directory: target_dir.clone(),
-            erofs_enabled,
-            erofs_cached_layers,
-        };
-        let mut req_line = if reader.is_some() {
-            serde_json::to_string(&HostedSupervisorPullActivate { spec: pull_spec })
-                .map_err(|err| WorkerError::Vmm(format!("encode pull_activate command: {err}")))?
-        } else {
-            serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
-                config: self.config_for_supervisor().await,
-                spec: pull_spec,
-            })
-            .map_err(|err| WorkerError::Vmm(format!("encode pull_oci_image command: {err}")))?
-        };
-        req_line.push('\n');
 
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "write pull_oci_image stdin: {err}"
-                )));
-            }
-            let _ = stdin.shutdown().await;
-        }
-        let mut reader = match reader.take() {
-            Some(existing) => existing,
-            None => {
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| WorkerError::Vmm("pull_oci_image stdout missing".into()))?;
-                BufReader::new(stdout)
-            }
-        };
-        let mut line = String::new();
-        let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
-            Ok(0) => {
-                let status = child.wait().await.ok();
-                return Err(WorkerError::Vmm(format!(
-                    "pull_oci_image supervisor exited before reply (status: {status:?})"
-                )));
-            }
-            Ok(_) => match serde_json::from_str(line.trim()) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    stop_supervisor_child(child).await;
-                    return Err(WorkerError::Vmm(format!(
-                        "decode pull_oci_image reply: {err}"
-                    )));
+        let (reply, target_dir, seq, _cleanup) = loop {
+            let is_warm = parked.is_some();
+            let (seq, engine_root, uid, gid, mut cleanup, child, reader) =
+                if let Some(mut warm) = parked.take() {
+                    let cleanup = OciPullCleanupGuard {
+                        engine_root: Some(warm.engine_root.clone()),
+                        tmp_dir: None,
+                        helper_cgroup: warm.helper_cgroup.take(),
+                    };
+                    (
+                        warm.seq,
+                        warm.engine_root,
+                        warm.uid,
+                        warm.gid,
+                        cleanup,
+                        warm.child,
+                        Some(warm.stdout),
+                    )
+                } else {
+                    let seq = self
+                        .oci_image_cache
+                        .next_seq
+                        .fetch_add(1, Ordering::Relaxed);
+                    let engine_root = self.state_root.join("r").join(format!("p{seq}"));
+                    // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
+                    // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
+                    let uid = self
+                        .oci_image_cache
+                        .uid_base
+                        .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
+                    let gid = uid;
+                    self.prepare_engine_root_dir(&engine_root, uid, gid)?;
+                    let mut cleanup = OciPullCleanupGuard {
+                        engine_root: Some(engine_root.clone()),
+                        tmp_dir: None,
+                        helper_cgroup: None,
+                    };
+                    let child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
+                    cleanup.helper_cgroup = child.id().and_then(|pid| {
+                        crate::fs_guard::helper_cgroup_root().and_then(|root| {
+                            let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                                &root,
+                                &format!("helper-oci-{seq}"),
+                                pid,
+                            )?;
+                            if let Some(launcher_pid) = child.vmm_launcher_pid() {
+                                cg.attach_pid(launcher_pid);
+                            }
+                            Some(cg)
+                        })
+                    });
+                    (seq, engine_root, uid, gid, cleanup, child, None)
+                };
+
+            let staging_parent = self
+                .oci_image_cache
+                .staging_root
+                .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
+            let _ = fs::remove_dir_all(&staging_parent);
+            fs::create_dir_all(&staging_parent).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "create OCI pull staging dir {}: {err}",
+                    staging_parent.display()
+                ))
+            })?;
+            cleanup.tmp_dir = Some(staging_parent.clone());
+            fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700)).map_err(
+                |err| WorkerError::Vmm(format!("chmod {}: {err}", staging_parent.display())),
+            )?;
+            crate::fs_guard::chown_no_follow_if_root(&staging_parent, uid, gid).map_err(|err| {
+                WorkerError::Vmm(format!("fchown {}: {err}", staging_parent.display()))
+            })?;
+            // `run_oci_pull_vm` calls `set_permissions(parent, 0o700)` and creates
+            // a sibling `.staging-custom-*` dir inside `target_directory.parent()`,
+            // so `target_directory` must sit one level below the pull-UID-owned
+            // `staging_parent` (never directly under root-owned `staging_root`).
+            let target_dir = staging_parent.join("out");
+
+            let pull_spec = MetalOciPullSpec {
+                engine_root: engine_root.clone(),
+                image_reference: normalized_ref.to_owned(),
+                pod_uid,
+                egress_token: egress_token.to_owned(),
+                vcpus: vcpus.max(2),
+                memory_mib: memory_mib.max(1024),
+                target_directory: target_dir.clone(),
+                erofs_enabled,
+                erofs_cached_layers: erofs_cached_layers.clone(),
+            };
+            let mut req_line = if is_warm {
+                serde_json::to_string(&HostedSupervisorPullActivate { spec: pull_spec }).map_err(
+                    |err| WorkerError::Vmm(format!("encode pull_activate command: {err}")),
+                )?
+            } else {
+                serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
+                    config: self.config_for_supervisor().await,
+                    spec: pull_spec,
+                })
+                .map_err(|err| WorkerError::Vmm(format!("encode pull_oci_image command: {err}")))?
+            };
+            req_line.push('\n');
+
+            match exchange_pull_supervisor_command(
+                child,
+                reader,
+                &req_line,
+                is_warm,
+                SUPERVISOR_STOP_TIMEOUT,
+            )
+            .await
+            {
+                Ok(line) => {
+                    let reply: HostedSupervisorReply =
+                        serde_json::from_str(line.trim()).map_err(|err| {
+                            WorkerError::Vmm(format!("decode pull_oci_image reply: {err}"))
+                        })?;
+                    if let Some(cg) = cleanup.helper_cgroup.take() {
+                        cg.kill_and_drain(Duration::from_secs(2));
+                    }
+                    if let Some(dir) = cleanup.engine_root.take() {
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                    break (reply, target_dir, seq, cleanup);
                 }
-            },
-            Err(err) => {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "read pull_oci_image reply: {err}"
-                )));
+                Err(PullExchangeError::StandbyUnhealthy(reason)) => {
+                    tracing::warn!(
+                        reason = %reason,
+                        "warm Phase-1 OCI pull VM unhealthy during activation; falling back to cold pull"
+                    );
+                    drop(cleanup);
+                    continue;
+                }
+                Err(PullExchangeError::Fatal(err)) => return Err(err),
             }
         };
-        let _ = child.wait().await;
-        if let Some(cg) = cleanup.helper_cgroup.take() {
-            cg.kill_and_drain(Duration::from_secs(2));
-        }
-        if let Some(dir) = cleanup.engine_root.take() {
-            let _ = fs::remove_dir_all(&dir);
-        }
 
         match reply {
             HostedSupervisorReply::Pulled { .. } => {
@@ -4111,16 +4132,6 @@ async fn stop_supervisor_child(child: SupervisorChild) {
     // asynchronously off create/burst and warm-pool refill paths (#8841).
     crate::vmm_teardown::spawn_background_teardown(async move {
         stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
-    });
-}
-
-async fn stop_parked_pull_vm(mut parked: ParkedPullVm) {
-    crate::vmm_teardown::spawn_background_teardown(async move {
-        stop_supervisor_child_with_timeout(parked.child, SUPERVISOR_STOP_TIMEOUT).await;
-        if let Some(cg) = parked.helper_cgroup.take() {
-            cg.kill_and_drain(Duration::from_secs(2));
-        }
-        let _ = fs::remove_dir_all(&parked.engine_root);
     });
 }
 

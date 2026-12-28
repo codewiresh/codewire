@@ -681,7 +681,7 @@ async fn async_main() -> anyhow::Result<()> {
         manager = manager.with_igvm_sha256(igvm_sha256);
     }
     #[cfg(feature = "hosted-guest")]
-    if let Some(hosted) = hosted_backend {
+    if let Some(hosted) = hosted_backend.as_ref() {
         hosted.set_memory_budget(manager.memory_budget());
         hosted.set_warm_pool_metrics(manager.warm_pool_metrics());
         hosted.start_warm_pool();
@@ -796,7 +796,12 @@ async fn async_main() -> anyhow::Result<()> {
         }
     };
 
-    tokio::try_join!(control_fut, metrics_fut).map(|_| ())
+    let serve_result = tokio::try_join!(control_fut, metrics_fut).map(|_| ());
+    #[cfg(feature = "hosted-guest")]
+    if let Some(hosted) = hosted_backend.as_ref() {
+        hosted.shutdown_warm_pull_vm().await;
+    }
+    serve_result
 }
 
 struct NoDelayTcpListener(tokio::net::TcpListener);
@@ -965,8 +970,31 @@ where
 }
 
 async fn shutdown_signal() {
-    // Ctrl-C listener returns Err only if signal handler registration fails.
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            // Ctrl-C listener returns Err only if signal handler registration fails.
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sigterm.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Ctrl-C listener returns Err only if signal handler registration fails.
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// When `cw-metal-worker` runs as container PID 1, reparented orphan

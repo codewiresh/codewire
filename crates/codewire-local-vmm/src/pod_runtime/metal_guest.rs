@@ -307,6 +307,11 @@ impl MetalWarmOciPullVm {
         self.vm.is_alive()
     }
 
+    /// Wait until the parked Cloud Hypervisor process exits unexpectedly.
+    pub async fn wait_exited(&mut self) {
+        self.vm.wait_exited().await;
+    }
+
     pub async fn stop(self) {
         self.vm.stop().await;
     }

@@ -196,6 +196,11 @@ impl WarmOciPullVm {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// Wait until the parked Cloud Hypervisor process exits unexpectedly.
+    pub async fn wait_exited(&mut self) {
+        let _ = self.child.wait().await;
+    }
+
     /// Terminate the parked pull VM and release its temporary workspace.
     pub async fn stop(mut self) {
         let _ = self.child.start_kill();

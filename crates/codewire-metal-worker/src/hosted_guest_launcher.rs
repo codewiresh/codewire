@@ -96,6 +96,18 @@ impl SupervisorChild {
         reap_launcher(&mut self.vmm_launcher).await;
         status
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_children(mut supervisor: Child, vmm_launcher: Child) -> Self {
+        let stdin = supervisor.stdin.take();
+        let stdout = supervisor.stdout.take();
+        Self {
+            supervisor,
+            vmm_launcher,
+            stdin,
+            stdout,
+        }
+    }
 }
 
 /// Entrypoint for `cw-metal-worker __metal-vmm-launcher <control_fd>`.
