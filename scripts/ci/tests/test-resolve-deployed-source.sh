@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 readonly RESOLVER="$ROOT/scripts/ci/deploy/resolve-deployed-source.sh"
 readonly SOURCE_SHA='1111111111111111111111111111111111111111'
+readonly SOURCE_TREE='3333333333333333333333333333333333333333'
 readonly HEAD_SHA='2222222222222222222222222222222222222222'
 readonly TEST_REQUEST_TOKEN='test-only-oidc-request-token'
 readonly TEST_JWT='synthetic.header.signature'
@@ -21,19 +22,170 @@ work="$(mktemp -d "$ROOT/.tmp/codewire-resolver-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/capture" "$work/runner"
 
-python3 - "$work/valid.json" "$SOURCE_SHA" <<'PY'
+python3 - "$work" "$SOURCE_SHA" "$SOURCE_TREE" <<'PY'
 import base64
 import json
 from pathlib import Path
 import sys
 
-release = {
-    "source": {"repository": "codewire/codewire", "sha": sys.argv[2]},
-    "images": {"daemon": "sha256:" + "1" * 64},
-}
-encoded = base64.b64encode(json.dumps(release).encode()).decode()
-Path(sys.argv[1]).write_text(
-    json.dumps({"encoding": "base64", "content": encoded}), encoding="utf-8"
+work = Path(sys.argv[1])
+sha = sys.argv[2]
+tree = sys.argv[3]
+images = {"daemon": "sha256:" + "1" * 64}
+
+
+def write_manifest(name: str, payload: bytes) -> None:
+    encoded = base64.b64encode(payload).decode()
+    (work / f"{name}.json").write_text(
+        json.dumps({"encoding": "base64", "content": encoded}), encoding="utf-8"
+    )
+
+
+def write_json(name: str, document: dict) -> None:
+    write_manifest(name, json.dumps(document).encode())
+
+
+write_json(
+    "valid",
+    {"source": {"repository": "codewire/codewire", "sha": sha}, "images": images},
+)
+write_json(
+    "valid-v1-explicit",
+    {
+        "schemaVersion": 1,
+        "source": {"repository": "codewire/codewire", "sha": sha},
+        "images": images,
+    },
+)
+write_json(
+    "valid-v2",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": 141713,
+        },
+        "images": images,
+    },
+)
+write_json(
+    "v2-bad-tree",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": "not-a-sha",
+            "mainCiRun": 141713,
+        },
+    },
+)
+write_json(
+    "v2-zero-tree",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": "0" * 40,
+            "mainCiRun": 141713,
+        },
+    },
+)
+write_json(
+    "v2-bad-main-ci-run-zero",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": 0,
+        },
+    },
+)
+write_json(
+    "v2-bad-main-ci-run-bool",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": True,
+        },
+    },
+)
+write_json(
+    "v2-bad-main-ci-run-str",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": "141713",
+        },
+    },
+)
+write_json(
+    "v2-extra-key",
+    {
+        "schemaVersion": 2,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": 141713,
+            "extra": "unexpected",
+        },
+    },
+)
+write_json(
+    "v2-missing-schema-version",
+    {
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": 141713,
+        },
+    },
+)
+write_json(
+    "v2-missing-fields",
+    {
+        "schemaVersion": 2,
+        "source": {"repository": "codewire/codewire", "sha": sha},
+    },
+)
+write_json(
+    "v1-bool-schema-version",
+    {
+        "schemaVersion": True,
+        "source": {"repository": "codewire/codewire", "sha": sha},
+    },
+)
+write_json(
+    "unknown-schema-version",
+    {
+        "schemaVersion": 3,
+        "source": {
+            "repository": "codewire/codewire",
+            "sha": sha,
+            "tree": tree,
+            "mainCiRun": 141713,
+        },
+    },
+)
+write_manifest(
+    "v2-duplicate-key",
+    (
+        '{"schemaVersion":2,"source":{"repository":"codewire/codewire",'
+        f'"sha":"{sha}","sha":"{sha}","tree":"{tree}","mainCiRun":141713}}'
+    ).encode(),
 )
 PY
 
@@ -95,7 +247,23 @@ jq -e --arg source "$SOURCE_SHA" --arg head "$HEAD_SHA" '
 grep -Fxq "Authorization: Bearer $TEST_JWT" "$work/capture/auth-header" ||
   fail 'resolver did not use the short-lived Bearer JWT'
 
-for case_name in forbidden malformed oversized; do
+for valid_case in valid-v1-explicit valid-v2; do
+  valid_candidate="$work/$valid_case-candidate.json"
+  MOCK_RESPONSE="$work/$valid_case.json" \
+    "$RESOLVER" "$valid_candidate" "$HEAD_SHA" >"$work/$valid_case.out" 2>&1 ||
+    fail "$valid_case release manifest was rejected"
+  cmp -s "$candidate" "$valid_candidate" ||
+    fail "$valid_case candidate did not match the v1 candidate contract"
+  [[ "$(stat -c '%a' "$valid_candidate")" == 600 ]] ||
+    fail "$valid_case candidate mode is not 0600"
+done
+
+for case_name in \
+  forbidden malformed oversized \
+  v2-bad-tree v2-zero-tree \
+  v2-bad-main-ci-run-zero v2-bad-main-ci-run-bool v2-bad-main-ci-run-str \
+  v2-extra-key v2-missing-schema-version v2-missing-fields \
+  v1-bool-schema-version unknown-schema-version v2-duplicate-key; do
   case "$case_name" in
     forbidden)
       response="$work/valid.json"; status=403; expected=api_http_403 ;;
@@ -105,6 +273,8 @@ for case_name in forbidden malformed oversized; do
     oversized)
       dd if=/dev/zero of="$work/oversized.json" bs=1048577 count=1 status=none
       response="$work/oversized.json"; status=200; expected=manifest_oversized ;;
+    *)
+      response="$work/$case_name.json"; status=200; expected=manifest_invalid ;;
   esac
   case_candidate="$work/$case_name-candidate.json"
   MOCK_RESPONSE="$response" MOCK_HTTP_STATUS="$status" \

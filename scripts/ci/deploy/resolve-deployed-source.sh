@@ -121,10 +121,24 @@ def reject_duplicate_keys(pairs):
     return result
 
 
+def is_nonzero_hex40(value):
+    return (
+        isinstance(value, str)
+        and bool(re.fullmatch(r"[0-9a-f]{40}", value))
+        and value != "0" * 40
+    )
+
+
+def is_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 try:
     envelope = json.loads(
         Path(sys.argv[1]).read_bytes(), object_pairs_hook=reject_duplicate_keys
     )
+    if not isinstance(envelope, dict):
+        raise ValueError
     encoded = envelope["content"]
     if envelope.get("encoding") != "base64" or not isinstance(encoded, str):
         raise ValueError
@@ -133,16 +147,38 @@ try:
         base64.b64decode(compact, validate=True),
         object_pairs_hook=reject_duplicate_keys,
     )
+    if not isinstance(release, dict):
+        raise ValueError
     source = release["source"]
-    sha = source["sha"]
-    if (
-        not isinstance(source, dict)
-        or source.get("repository") != "codewire/codewire"
-        or set(source) != {"repository", "sha"}
-        or not isinstance(sha, str)
-        or not re.fullmatch(r"[0-9a-f]{40}", sha)
-        or sha == "0" * 40
-    ):
+    if not isinstance(source, dict) or source.get("repository") != "codewire/codewire":
+        raise ValueError
+    sha = source.get("sha")
+    if not is_nonzero_hex40(sha):
+        raise ValueError
+    has_schema_version = "schemaVersion" in release
+    schema_version = release.get("schemaVersion")
+    is_v1 = not has_schema_version or (
+        isinstance(schema_version, int)
+        and not isinstance(schema_version, bool)
+        and schema_version == 1
+    )
+    is_v2 = (
+        has_schema_version
+        and isinstance(schema_version, int)
+        and not isinstance(schema_version, bool)
+        and schema_version == 2
+    )
+    if is_v1:
+        if set(source) != {"repository", "sha"}:
+            raise ValueError
+    elif is_v2:
+        if (
+            set(source) != {"repository", "sha", "tree", "mainCiRun"}
+            or not is_nonzero_hex40(source["tree"])
+            or not is_positive_int(source["mainCiRun"])
+        ):
+            raise ValueError
+    else:
         raise ValueError
 except (KeyError, TypeError, ValueError, json.JSONDecodeError):
     raise SystemExit(1)
