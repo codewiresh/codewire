@@ -642,6 +642,65 @@ pub async fn wait_for_ready_fd(
     })?
 }
 
+/// Subset of Cloud Hypervisor's `GET /api/v1/vm.info` payload used to verify
+/// live `virtio-mem` hotplug convergence (`memory_actual_size`) on universal
+/// warm-pool claims (#9041).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct VmInfoSummary {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub memory_actual_size: Option<u64>,
+}
+
+/// Query Cloud Hypervisor `GET /api/v1/vm.info` for live VM state and actual
+/// plugged guest memory size.
+pub async fn vm_info(api_socket: &Path, timeout: Duration) -> Result<VmInfoSummary, WorkerError> {
+    let body = get_json(api_socket, "/api/v1/vm.info", timeout).await?;
+    serde_json::from_slice(&body)
+        .map_err(|err| WorkerError::Vmm(format!("decode vm.info JSON: {err}")))
+}
+
+/// Poll `GET /api/v1/vm.info` until `memory_actual_size >= min_ram_bytes`,
+/// confirming that the guest kernel's `virtio_mem` driver has plugged and
+/// auto-onlined the hotplugged RAM blocks before returning `Ready` (#9041).
+pub async fn wait_for_memory_actual_size(
+    api_socket: &Path,
+    min_ram_bytes: u64,
+    timeout: Duration,
+) -> Result<u64, WorkerError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(2);
+    let mut last_actual: Option<u64> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(WorkerError::Vmm(format!(
+                "guest virtio-mem did not converge to {} bytes within {}ms (last memory_actual_size={last_actual:?})",
+                min_ram_bytes,
+                timeout.as_millis()
+            )));
+        }
+        let info = vm_info(api_socket, remaining.min(DEFAULT_CH_API_TIMEOUT)).await?;
+        last_actual = info.memory_actual_size;
+        if let Some(actual) = info.memory_actual_size
+            && actual >= min_ram_bytes
+        {
+            return Ok(actual);
+        }
+        let sleep_for = delay.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if sleep_for.is_zero() {
+            return Err(WorkerError::Vmm(format!(
+                "guest virtio-mem did not converge to {} bytes within {}ms (last memory_actual_size={last_actual:?})",
+                min_ram_bytes,
+                timeout.as_millis()
+            )));
+        }
+        tokio::time::sleep(sleep_for).await;
+        delay = (delay * 2).min(Duration::from_millis(25));
+    }
+}
+
 /// Resize a running Cloud Hypervisor VMM's vCPUs and/or guest RAM in place
 /// (`PUT /api/v1/vm.resize`).
 pub async fn vm_resize(

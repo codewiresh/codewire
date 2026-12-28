@@ -978,11 +978,8 @@ impl MetalVmManager {
         let ready_count: u32 = hints
             .iter()
             .filter(|h| {
-                h.vcpus == key.vcpus
-                    && h.memory_mib == key.memory_mib
-                    && h.disk_gib == key.disk_gib
+                h.matches_shape(key.vcpus, key.memory_mib, key.disk_gib, key.nested_kvm)
                     && h.image_ref == key.image_ref
-                    && h.nested_kvm == key.nested_kvm
             })
             .map(|h| h.ready_count)
             .fold(0_u32, u32::saturating_add);

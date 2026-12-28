@@ -686,18 +686,18 @@ fn warm_affinity_tier(
     WarmAffinityTier::Cold
 }
 
-fn warm_slot_matches(
+pub(super) fn warm_slot_matches(
     slot: &codewire_metal_worker::types::WarmPoolSlotHint,
     resources: VmResources,
     image_ref: Option<&str>,
     nested_kvm: bool,
 ) -> bool {
-    if slot.ready_count == 0
-        || slot.vcpus != resources.vcpus
-        || slot.memory_mib != resources.memory_mib
-        || slot.disk_gib != resources.disk_gib
-        || slot.nested_kvm != nested_kvm
-    {
+    if !slot.matches_shape(
+        resources.vcpus,
+        resources.memory_mib,
+        resources.disk_gib,
+        nested_kvm,
+    ) {
         return false;
     }
     match (slot.image_ref.as_deref(), image_ref) {

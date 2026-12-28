@@ -29,13 +29,14 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime, SealedGoldenSnapshotHandle,
     activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
-    boot_metal_hosted_vm_with_records, boot_metal_warm_oci_pull_vm,
-    capture_metal_hosted_golden_snapshot, compute_golden_snapshot_key_for_image,
-    compute_golden_snapshot_key_for_image_with_nested_kvm, execute_metal_oci_pull_on_warm_vm,
-    metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
-    prune_stale_golden_snapshots, pull_metal_oci_image, resolve_metal_oci_mirror_addr,
-    seed_empty_state_disk_from_template, stage_custom_oci_image_disk, stage_erofs_layer_disks,
-    stage_golden_snapshot_with_sealed_handle, verify_sealed_golden_snapshot_handle,
+    boot_metal_hosted_standby_from_golden_snapshot, boot_metal_hosted_vm_with_records,
+    boot_metal_warm_oci_pull_vm, capture_metal_hosted_golden_snapshot,
+    compute_golden_snapshot_key_for_image, compute_golden_snapshot_key_for_image_with_nested_kvm,
+    execute_metal_oci_pull_on_warm_vm, metal_hosted_state_disk_exists,
+    pre_admit_metal_hosted_runtime_with_pvh_cache, prune_stale_golden_snapshots,
+    pull_metal_oci_image, resolve_metal_oci_mirror_addr, seed_empty_state_disk_from_template,
+    stage_custom_oci_image_disk, stage_erofs_layer_disks, stage_golden_snapshot_with_sealed_handle,
+    verify_sealed_golden_snapshot_handle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -70,6 +71,12 @@ use crate::hosted_guest_oci_pull::{
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
     read_supervisor_reply_capturing_records,
+};
+use crate::hosted_guest_warm_pool::{
+    CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV, UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+    UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
+    collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
+    parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_shape_satisfies_request,
 };
 use crate::types::LaunchMode;
 use crate::uid_pool::DEFAULT_UID_BASE;
@@ -226,6 +233,11 @@ enum HostedSupervisorCommand {
         config: MetalHostedGuestConfig,
         standby: MetalHostedStandbySpec,
     },
+    StandbyFromGolden {
+        config: MetalHostedGuestConfig,
+        standby: MetalHostedStandbySpec,
+        manifest: Box<GoldenSnapshotManifest>,
+    },
     CaptureGolden {
         config: MetalHostedGuestConfig,
         standby: MetalHostedStandbySpec,
@@ -266,6 +278,8 @@ pub(crate) enum HostedSupervisorReply {
         pid: u32,
         #[serde(default)]
         prebooted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_socket: Option<PathBuf>,
     },
     WarmPullReady {
         pid: u32,
@@ -472,48 +486,49 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                     return Err(anyhow!(err));
                 }
             };
-            write_supervisor_reply(&HostedSupervisorReply::Standby {
-                pid: standby_vm.pid(),
-                prebooted: standby_vm.is_prebooted(),
-            })?;
-
-            let mut activate_line = String::new();
-            let read_res = tokio::select! {
-                res = stdin.read_line(&mut activate_line) => Some(res),
-                _ = sigterm.recv() => None,
-                _ = sigint.recv() => None,
-            };
-            let Some(Ok(bytes)) = read_res.filter(|r| matches!(r, Ok(n) if *n > 0)) else {
-                let _ = standby_vm.stop().await;
-                return Ok(());
-            };
-            let _ = bytes;
-            let activate: HostedSupervisorActivate =
-                match serde_json::from_str(activate_line.trim()) {
-                    Ok(activate) => activate,
+            match finish_supervisor_standby_activation(
+                standby_vm,
+                &config,
+                &mut stdin,
+                &mut sigterm,
+                &mut sigint,
+                Arc::clone(&record_sink),
+            )
+            .await?
+            {
+                Some(vm) => vm,
+                None => return Ok(()),
+            }
+        }
+        HostedSupervisorCommand::StandbyFromGolden {
+            config,
+            standby,
+            manifest,
+        } => {
+            let standby_vm =
+                match boot_metal_hosted_standby_from_golden_snapshot(&config, &standby, &manifest)
+                    .await
+                {
+                    Ok(vm) => vm,
                     Err(err) => {
                         let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                            message: format!("decode hosted supervisor activate: {err}"),
+                            message: err.to_string(),
                         });
-                        let _ = standby_vm.stop().await;
                         return Err(anyhow!(err));
                     }
                 };
-            match activate_metal_hosted_standby_with_records(
+            match finish_supervisor_standby_activation(
                 standby_vm,
                 &config,
-                &activate.spec,
+                &mut stdin,
+                &mut sigterm,
+                &mut sigint,
                 Arc::clone(&record_sink),
             )
-            .await
+            .await?
             {
-                Ok(vm) => vm,
-                Err(err) => {
-                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                        message: err.to_string(),
-                    });
-                    return Err(anyhow!(err));
-                }
+                Some(vm) => vm,
+                None => return Ok(()),
             }
         }
     };
@@ -603,6 +618,58 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         let _ = vm.stop().await;
     }
     Ok(())
+}
+
+async fn finish_supervisor_standby_activation(
+    standby_vm: codewire_local_vmm::pod_runtime::metal_guest::MetalHostedStandbyVm,
+    config: &MetalHostedGuestConfig,
+    stdin: &mut BufReader<tokio::io::Stdin>,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    record_sink: MetalRecordSink,
+) -> anyhow::Result<Option<codewire_local_vmm::pod_runtime::metal_guest::MetalHostedVm>> {
+    write_supervisor_reply(&HostedSupervisorReply::Standby {
+        pid: standby_vm.pid(),
+        prebooted: standby_vm.is_prebooted(),
+        api_socket: Some(standby_vm.api_socket().to_path_buf()),
+    })?;
+
+    let mut activate_line = String::new();
+    let read_res = tokio::select! {
+        res = stdin.read_line(&mut activate_line) => Some(res),
+        _ = sigterm.recv() => None,
+        _ = sigint.recv() => None,
+    };
+    let Some(Ok(_bytes)) = read_res.filter(|r| matches!(r, Ok(n) if *n > 0)) else {
+        let _ = standby_vm.stop().await;
+        return Ok(None);
+    };
+    let activate: HostedSupervisorActivate = match serde_json::from_str(activate_line.trim()) {
+        Ok(activate) => activate,
+        Err(err) => {
+            let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                message: format!("decode hosted supervisor activate: {err}"),
+            });
+            let _ = standby_vm.stop().await;
+            return Err(anyhow!(err));
+        }
+    };
+    match activate_metal_hosted_standby_with_records(
+        standby_vm,
+        config,
+        &activate.spec,
+        record_sink,
+    )
+    .await
+    {
+        Ok(vm) => Ok(Some(vm)),
+        Err(err) => {
+            let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                message: err.to_string(),
+            });
+            Err(anyhow!(err))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -751,10 +818,13 @@ struct StandbySupervisor {
     standby_cgroup: Option<crate::cgroup::CgroupHandle>,
     claim_uid: Option<String>,
     custom_image: Option<MetalCustomOciImage>,
+    api_socket: Option<PathBuf>,
+    base_shape: WarmPoolShape,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InFlightWarmStandby {
+    key: WarmPoolKey,
     shape: WarmPoolShape,
     image_ref: Option<String>,
     nested_kvm: bool,
@@ -762,6 +832,7 @@ struct InFlightWarmStandby {
 
 struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
+    universal_enabled: bool,
     memory_cap: crate::memory_budget::WarmPoolMemoryCap,
     cow_working_set_mib: u32,
     /// Lock ordering invariant: whenever both `oci_targets` and `ready` are
@@ -771,11 +842,13 @@ struct WarmPoolState {
     /// inside `spawn_standby_supervisor`, released under `ready` lock once
     /// pushed into `ready` (or on boot failure).
     in_flight_memory_mib: std::sync::atomic::AtomicU32,
-    /// Shape and optional OCI image ref of the standby VM currently booting
-    /// inside `spawn_standby_supervisor`. Lock ordering invariant: whenever
-    /// both `ready` and `in_flight_standby` are acquired together, ALWAYS lock
-    /// `ready` before `in_flight_standby`.
-    in_flight_standby: Mutex<Option<InFlightWarmStandby>>,
+    /// Standby VMs currently booting in parallel inside
+    /// `spawn_standby_supervisor`, keyed by unique flight sequence ID.
+    /// Lock ordering invariant: whenever both `ready` and `in_flight_standbys`
+    /// are acquired together, ALWAYS lock `ready` before `in_flight_standbys`.
+    in_flight_standbys: Mutex<HashMap<u64, InFlightWarmStandby>>,
+    /// Bounded concurrency semaphore controlling parallel warm-pool standby refills.
+    refill_semaphore: Arc<tokio::sync::Semaphore>,
     /// Notified whenever an in-flight standby boot finishes (either promoted
     /// to `ready` or dropped on failure) so a racing matching `create_vm` that
     /// hit `CapacityExhausted` can retry admission instead of failing with 503.
@@ -799,72 +872,106 @@ impl WarmPoolState {
         nested_kvm: bool,
         timeout: Duration,
     ) -> bool {
-        let notified = self.in_flight_done.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        {
-            let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
-            let already_ready = ready.iter().any(|(key, queue)| {
-                key.shape.vcpus == vcpus
-                    && key.shape.memory_mib == memory_mib
-                    && key.shape.disk_gib == disk_gib
-                    && key.nested_kvm == nested_kvm
-                    && queue.front().is_some_and(|standby| {
-                        standby
-                            .custom_image
-                            .as_ref()
-                            .map(|img| img.image_ref.as_str())
-                            == image_ref
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut tracked_ids: Option<HashSet<u64>> = None;
+        loop {
+            let notified = self.in_flight_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                let already_ready = ready.iter().any(|(key, queue)| {
+                    standby_shape_satisfies_request(
+                        key.shape,
+                        self.universal_enabled,
+                        vcpus,
+                        memory_mib,
+                        disk_gib,
+                    ) && key.nested_kvm == nested_kvm
+                        && queue.front().is_some_and(|standby| {
+                            standby
+                                .custom_image
+                                .as_ref()
+                                .map(|img| img.image_ref.as_str())
+                                == image_ref
+                        })
+                });
+                if already_ready {
+                    return true;
+                }
+                let in_flight = self
+                    .in_flight_standbys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let current_matching: HashSet<u64> = in_flight
+                    .iter()
+                    .filter(|(_, slot)| {
+                        standby_shape_satisfies_request(
+                            slot.shape,
+                            self.universal_enabled,
+                            vcpus,
+                            memory_mib,
+                            disk_gib,
+                        ) && slot.image_ref.as_deref() == image_ref
+                            && slot.nested_kvm == nested_kvm
                     })
-            });
-            if already_ready {
-                return true;
+                    .map(|(id, _)| *id)
+                    .collect();
+                if let Some(prev) = &tracked_ids
+                    && prev.iter().any(|id| !current_matching.contains(id))
+                {
+                    return true;
+                }
+                if current_matching.is_empty() {
+                    return false;
+                }
+                tracked_ids = Some(current_matching);
             }
-            let in_flight = self
-                .in_flight_standby
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let matches_in_flight = in_flight.as_ref().is_some_and(|slot| {
-                slot.shape.vcpus == vcpus
-                    && slot.shape.memory_mib == memory_mib
-                    && slot.shape.disk_gib == disk_gib
-                    && slot.image_ref.as_deref() == image_ref
-                    && slot.nested_kvm == nested_kvm
-            });
-            if !matches_in_flight {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
                 return false;
             }
         }
-        tokio::time::timeout(timeout, notified).await.is_ok()
     }
 }
 
-struct InFlightStandbyMemGuard<'a> {
-    pool: &'a WarmPoolState,
+struct InFlightStandbyMemGuard {
+    pool: Arc<WarmPoolState>,
+    flight_id: u64,
     footprint_mib: u32,
     active: bool,
 }
 
-impl<'a> InFlightStandbyMemGuard<'a> {
+impl InFlightStandbyMemGuard {
     fn acquire(
-        pool: &'a WarmPoolState,
+        pool: Arc<WarmPoolState>,
         footprint_mib: u32,
+        key: WarmPoolKey,
         shape: WarmPoolShape,
         image_ref: Option<String>,
         nested_kvm: bool,
     ) -> Self {
+        let flight_id = pool.next_seq.fetch_add(1, Ordering::Relaxed);
         pool.in_flight_memory_mib
             .fetch_add(footprint_mib, Ordering::AcqRel);
-        *pool
-            .in_flight_standby
+        pool.in_flight_standbys
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(InFlightWarmStandby {
-            shape,
-            image_ref,
-            nested_kvm,
-        });
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                flight_id,
+                InFlightWarmStandby {
+                    key,
+                    shape,
+                    image_ref,
+                    nested_kvm,
+                },
+            );
         Self {
             pool,
+            flight_id,
             footprint_mib,
             active: true,
         }
@@ -878,11 +985,11 @@ impl<'a> InFlightStandbyMemGuard<'a> {
                 Ordering::Acquire,
                 |cur| Some(cur.saturating_sub(self.footprint_mib)),
             );
-            *self
-                .pool
-                .in_flight_standby
+            self.pool
+                .in_flight_standbys
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.flight_id);
             self.pool.in_flight_done.notify_waiters();
         }
     }
@@ -892,7 +999,7 @@ impl<'a> InFlightStandbyMemGuard<'a> {
     }
 }
 
-impl Drop for InFlightStandbyMemGuard<'_> {
+impl Drop for InFlightStandbyMemGuard {
     fn drop(&mut self) {
         self.release_inner();
     }
@@ -1523,7 +1630,7 @@ pub struct HostedGuestVmmBackend {
     standby_uid_slots: Mutex<HashMap<String, crate::uid_pool::UidSlot>>,
     cgroups: Mutex<Option<Arc<dyn crate::cgroup::CgroupManager>>>,
     runtime_logs: Arc<RuntimeLogStore>,
-    warm_pool: Option<WarmPoolState>,
+    warm_pool: Option<Arc<WarmPoolState>>,
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
@@ -1634,9 +1741,14 @@ impl HostedGuestVmmBackend {
         }
         let oci_preseed =
             OciPreseedState::new(OciPreseedConfig::from_lookup(|key| std::env::var(key).ok()));
+        let universal_enabled = dm_thin.is_none();
         let warm_pool = match std::env::var(CW_METAL_WARM_POOL_SHAPES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => {
-                let targets = parse_warm_pool_shapes(raw.trim())?;
+                let targets = collapse_universal_warm_pool_targets(
+                    parse_warm_pool_shapes(raw.trim())?,
+                    universal_enabled,
+                    MAX_WARM_POOL_TOTAL,
+                );
                 if targets.is_empty() {
                     None
                 } else {
@@ -1707,13 +1819,20 @@ impl HostedGuestVmmBackend {
                         Duration::from_secs(uid_reuse_cooldown_secs),
                     )
                     .map_err(|err| anyhow!("initialize warm-pool UID pool: {err}"))?;
-                    Some(WarmPoolState {
+                    let refill_concurrency = parse_warm_pool_refill_concurrency(
+                        std::env::var(CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV)
+                            .ok()
+                            .as_deref(),
+                    );
+                    Some(Arc::new(WarmPoolState {
                         targets,
+                        universal_enabled,
                         memory_cap,
                         cow_working_set_mib,
                         ready: Mutex::new(HashMap::new()),
                         in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-                        in_flight_standby: Mutex::new(None),
+                        in_flight_standbys: Mutex::new(HashMap::new()),
+                        refill_semaphore: Arc::new(tokio::sync::Semaphore::new(refill_concurrency)),
                         in_flight_done: Notify::new(),
                         oci_lru_max,
                         oci_lru_ttl: Duration::from_secs(oci_lru_ttl_secs),
@@ -1722,7 +1841,7 @@ impl HostedGuestVmmBackend {
                         refill_notify: Notify::new(),
                         uid_pool: Arc::new(warm_uid_pool),
                         next_seq: AtomicU64::new(0),
-                    })
+                    }))
                 }
             }
             _ => None,
@@ -2091,6 +2210,9 @@ impl HostedGuestVmmBackend {
                             Err(err) => {
                                 tracing::warn!(error = %err, "prune stale golden snapshots failed");
                             }
+                        }
+                        if let Some(pool) = &self.warm_pool {
+                            pool.refill_notify.notify_one();
                         }
                     }
                     Err(err) => {
@@ -3267,11 +3389,12 @@ impl HostedGuestVmmBackend {
             return None;
         }
         let golden = self.golden_snapshots.as_ref()?;
-        let shape = WarmPoolShape {
+        let requested_shape = WarmPoolShape {
             vcpus: spec.resources.vcpus,
             memory_mib: spec.resources.memory_mib,
             disk_gib: spec.resources.disk_gib,
         };
+        let shape = canonical_warm_pool_shape(requested_shape, self.dm_thin.is_none());
         let key = match compute_golden_snapshot_key_for_image_with_nested_kvm(
             &self.config,
             shape.vcpus,
@@ -3421,9 +3544,9 @@ impl HostedGuestVmmBackend {
             engine_root: engine_root.clone(),
             vm_id: spec.vm_id.clone(),
             claim_uid: activate_claim_uid.to_owned(),
-            vcpus: spec.resources.vcpus,
-            memory_mib: spec.resources.memory_mib,
-            disk_gib: spec.resources.disk_gib,
+            vcpus: shape.vcpus,
+            memory_mib: shape.memory_mib,
+            disk_gib: shape.disk_gib,
             daemon_token: daemon_token.to_owned(),
             egress_token: egress_token.to_owned(),
             custom_image,
@@ -3560,6 +3683,21 @@ impl HostedGuestVmmBackend {
                 return Some(Err(err));
             }
         };
+
+        if (spec.resources.vcpus != shape.vcpus || spec.resources.memory_mib != shape.memory_mib)
+            && let Err(err) = resize_standby_for_claim(
+                &api_socket,
+                shape,
+                spec.resources,
+                UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+            )
+            .await
+        {
+            stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
+            let _ = fs::remove_dir_all(&engine_root);
+            return Some(Err(err));
+        }
 
         let live = SupervisorLiveBridge::spawn(
             spec.vm_id.clone(),
@@ -3759,17 +3897,28 @@ impl HostedGuestVmmBackend {
                         .await;
                 continue;
             }
+            let Ok(permit) = Arc::clone(&pool.refill_semaphore).acquire_owned().await else {
+                return;
+            };
             let (needed, had_unadmittable_deficit) = {
                 // Lock ordering invariant: acquire `oci_targets` before `ready`
-                // (matching `record_oci_warm_target` and
-                // `reap_expired_oci_warm_targets`) to prevent AB-BA deadlock.
+                // before `in_flight_standbys` to prevent AB-BA deadlock.
                 let oci_targets = pool
                     .oci_targets
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                let ready_counts: HashMap<WarmPoolKey, usize> =
+                let mut effective_counts: HashMap<WarmPoolKey, usize> =
                     guard.iter().map(|(k, q)| (k.clone(), q.len())).collect();
+                {
+                    let in_flight = pool
+                        .in_flight_standbys
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for slot in in_flight.values() {
+                        *effective_counts.entry(slot.key.clone()).or_insert(0) += 1;
+                    }
+                }
                 let budget = self
                     .memory_budget
                     .lock()
@@ -3791,7 +3940,7 @@ impl HostedGuestVmmBackend {
                     &pool.targets,
                     &oci_targets,
                     pool.oci_lru_max,
-                    &ready_counts,
+                    &effective_counts,
                     |guest_memory_mib| match &budget {
                         Some(b) => {
                             b.can_admit_warm_standby(guest_memory_mib, warm_mib, pool.memory_cap)
@@ -3801,6 +3950,7 @@ impl HostedGuestVmmBackend {
                 )
             };
             let Some((shape, custom, nested_kvm)) = needed else {
+                drop(permit);
                 if had_unadmittable_deficit {
                     tracing::warn!(
                         "deferring warm-pool standby refill: no deficit shape fits within node memory cap/headroom"
@@ -3840,6 +3990,7 @@ impl HostedGuestVmmBackend {
                 nested_kvm,
             );
             if !self.can_admit_standby(shape.memory_mib) {
+                drop(permit);
                 tracing::warn!(
                     ?shape,
                     nested_kvm,
@@ -3857,58 +4008,69 @@ impl HostedGuestVmmBackend {
                 pool.cow_working_set_mib,
             );
             let in_flight_guard = InFlightStandbyMemGuard::acquire(
-                pool,
+                Arc::clone(pool),
                 standby_footprint,
+                key.clone(),
                 shape,
                 custom.as_ref().map(|c| c.image_ref.clone()),
                 nested_kvm,
             );
-            match self
-                .spawn_standby_supervisor(shape, custom.as_ref(), nested_kvm)
-                .await
-            {
-                Ok(standby) => {
-                    self.record_warm_pool_boot_outcome(true);
-                    let keep = if custom.is_some() || nested_kvm {
-                        let build_id = custom.as_ref().map(|img| img.build_id.as_str());
-                        pool.oci_targets
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .iter()
-                            .any(|t| t.matches(shape, build_id, nested_kvm))
-                    } else {
-                        true
-                    };
-                    if keep {
-                        let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.entry(key).or_default().push_back(standby);
-                        self.sync_warm_pool_ready_gauge(&guard);
-                        in_flight_guard.release_now();
-                    } else {
-                        teardown_standby_resources(
-                            Some(standby.child),
-                            standby.engine_root,
-                            standby.standby_cgroup,
-                            standby.uid_slot,
-                            Arc::clone(&pool.uid_pool),
-                            self.cgroup_manager(),
-                        )
-                        .await;
-                        in_flight_guard.release_now();
+            let backend = Arc::clone(&self);
+            let pool_for_task = Arc::clone(pool);
+            tokio::spawn(async move {
+                let _permit = permit;
+                match backend
+                    .spawn_standby_supervisor(shape, custom.as_ref(), nested_kvm)
+                    .await
+                {
+                    Ok(standby) => {
+                        backend.record_warm_pool_boot_outcome(true);
+                        let keep = if custom.is_some() || nested_kvm {
+                            let build_id = custom.as_ref().map(|img| img.build_id.as_str());
+                            pool_for_task
+                                .oci_targets
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .iter()
+                                .any(|t| t.matches(shape, build_id, nested_kvm))
+                        } else {
+                            true
+                        };
+                        if keep {
+                            let mut guard = pool_for_task
+                                .ready
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            guard.entry(key).or_default().push_back(standby);
+                            backend.sync_warm_pool_ready_gauge(&guard);
+                            in_flight_guard.release_now();
+                        } else {
+                            teardown_standby_resources(
+                                Some(standby.child),
+                                standby.engine_root,
+                                standby.standby_cgroup,
+                                standby.uid_slot,
+                                Arc::clone(&pool_for_task.uid_pool),
+                                backend.cgroup_manager(),
+                            )
+                            .await;
+                            in_flight_guard.release_now();
+                        }
+                    }
+                    Err(err) => {
+                        drop(in_flight_guard);
+                        backend.record_warm_pool_boot_outcome(false);
+                        tracing::warn!(
+                            error = %err,
+                            ?shape,
+                            oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
+                            "cw-metal-worker warm-pool standby boot failed; backing off"
+                        );
+                        tokio::time::sleep(WARM_POOL_RETRY_BACKOFF).await;
                     }
                 }
-                Err(err) => {
-                    drop(in_flight_guard);
-                    self.record_warm_pool_boot_outcome(false);
-                    tracing::warn!(
-                        error = %err,
-                        ?shape,
-                        oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
-                        "cw-metal-worker warm-pool standby boot failed; backing off"
-                    );
-                    tokio::time::sleep(WARM_POOL_RETRY_BACKOFF).await;
-                }
-            }
+                pool_for_task.refill_notify.notify_one();
+            });
         }
     }
 
@@ -4008,6 +4170,76 @@ impl HostedGuestVmmBackend {
         spawn_supervisor_pair(uid, gid, cgroup_path)
     }
 
+    fn try_stage_golden_for_standby(
+        &self,
+        shape: WarmPoolShape,
+        custom: Option<&CachedOciImage>,
+        nested_kvm: bool,
+        engine_root: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> Option<GoldenSnapshotManifest> {
+        if self.dm_thin.is_some() {
+            return None;
+        }
+        let golden = self.golden_snapshots.as_ref()?;
+        let key = compute_golden_snapshot_key_for_image_with_nested_kvm(
+            &self.config,
+            shape.vcpus,
+            shape.memory_mib,
+            shape.disk_gib,
+            custom.map(|c| (c.image_ref.as_str(), c.build_id.as_str())),
+            nested_kvm,
+        )
+        .ok()?;
+        if !golden.has_ready(&key) {
+            golden.enqueue_capture(shape, key, custom.cloned(), nested_kvm);
+            return None;
+        }
+        golden.touch(&key);
+        let golden_dir = golden.snapshot_dir(&key);
+        let sealed_handle = golden
+            .sealed_handles
+            .get_or_verify(&key, &golden_dir)
+            .ok()?;
+        if self.prepare_engine_root_dir(engine_root, uid, gid).is_err() {
+            return None;
+        }
+        let (manifest, _mem_mode, created_paths) = match stage_golden_snapshot_with_sealed_handle(
+            &golden_dir,
+            engine_root,
+            &sealed_handle,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => {
+                golden.sealed_handles.remove(&key);
+                let _ = fs::remove_dir_all(engine_root);
+                tracing::warn!(
+                    error = %err,
+                    ?shape,
+                    "stage golden snapshot for standby failed; falling back to cold standby boot"
+                );
+                return None;
+            }
+        };
+        if manifest.dm_thin_backed {
+            let _ = fs::remove_dir_all(engine_root);
+            return None;
+        }
+        for path in &created_paths {
+            if let Err(err) = crate::fs_guard::chown_no_follow_if_root(path, uid, gid) {
+                let _ = fs::remove_dir_all(engine_root);
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "fchown staged golden standby path failed; falling back to cold standby boot"
+                );
+                return None;
+            }
+        }
+        Some(manifest)
+    }
+
     async fn spawn_standby_supervisor(
         &self,
         shape: WarmPoolShape,
@@ -4043,7 +4275,11 @@ impl HostedGuestVmmBackend {
             None
         };
 
-        if let Err(err) = self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib) {
+        let golden_manifest =
+            self.try_stage_golden_for_standby(shape, custom, nested_kvm, &engine_root, uid, gid);
+        if golden_manifest.is_none()
+            && let Err(err) = self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)
+        {
             teardown_standby_resources(
                 None,
                 engine_root,
@@ -4125,21 +4361,33 @@ impl HostedGuestVmmBackend {
             return Err(WorkerError::Vmm("standby supervisor stdout missing".into()));
         };
 
-        let standby_claim_uid = uuid::Uuid::new_v4().to_string();
-        let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::Standby {
-            config: self.config_for_supervisor().await,
-            standby: MetalHostedStandbySpec {
-                engine_root: engine_root.clone(),
-                vcpus: shape.vcpus,
-                memory_mib: shape.memory_mib,
-                disk_gib: shape.disk_gib,
-                custom_image: custom_image.clone(),
-                standby_claim_uid: Some(standby_claim_uid.clone()),
-                workspace_block_device: None,
-                nested_kvm,
-                extra_volumes: Vec::new(),
+        let standby_claim_uid = golden_manifest
+            .as_ref()
+            .and_then(|m| m.prebooted_claim_uid.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let standby_spec = MetalHostedStandbySpec {
+            engine_root: engine_root.clone(),
+            vcpus: shape.vcpus,
+            memory_mib: shape.memory_mib,
+            disk_gib: shape.disk_gib,
+            custom_image: custom_image.clone(),
+            standby_claim_uid: Some(standby_claim_uid.clone()),
+            workspace_block_device: None,
+            nested_kvm,
+            extra_volumes: Vec::new(),
+        };
+        let command = match golden_manifest {
+            Some(manifest) => HostedSupervisorCommand::StandbyFromGolden {
+                config: self.config_for_supervisor().await,
+                standby: standby_spec,
+                manifest: Box::new(manifest),
             },
-        }) {
+            None => HostedSupervisorCommand::Standby {
+                config: self.config_for_supervisor().await,
+                standby: standby_spec,
+            },
+        };
+        let mut req_line = match serde_json::to_string(&command) {
             Ok(line) => line,
             Err(err) => {
                 teardown_standby_resources(
@@ -4229,7 +4477,11 @@ impl HostedGuestVmmBackend {
         };
 
         match reply {
-            HostedSupervisorReply::Standby { pid, prebooted } => {
+            HostedSupervisorReply::Standby {
+                pid,
+                prebooted,
+                api_socket,
+            } => {
                 tracing::info!(
                     pid,
                     prebooted,
@@ -4248,6 +4500,8 @@ impl HostedGuestVmmBackend {
                     standby_cgroup,
                     claim_uid: prebooted.then_some(standby_claim_uid),
                     custom_image,
+                    api_socket,
+                    base_shape: shape,
                 })
             }
             HostedSupervisorReply::Error { message } => {
@@ -4985,11 +5239,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         // (`FICLONE`) and `dm-thin` (O(1) thin snapshot LV clone) nodes.
         if should_use_fresh_fast_paths(spec, allow_fresh_fast_paths) {
             if self.dm_thin.is_none() {
-                let shape = WarmPoolShape {
+                let requested_shape = WarmPoolShape {
                     vcpus: spec.resources.vcpus,
                     memory_mib: spec.resources.memory_mib,
                     disk_gib: spec.resources.disk_gib,
                 };
+                let shape = canonical_warm_pool_shape(requested_shape, true);
                 if cached_oci.is_some() || spec.nested_kvm {
                     self.record_dynamic_warm_target(shape, cached_oci.as_ref(), spec.nested_kvm);
                 }
@@ -4998,100 +5253,105 @@ impl VmmBackend for HostedGuestVmmBackend {
                     cached_oci.as_ref().map(|oci| oci.build_id.clone()),
                     spec.nested_kvm,
                 );
-                if let Some(standby) = self.take_warm_standby(&warm_key) {
-                    let prebooted_claim_uid = standby.claim_uid.clone();
-                    let activate_claim_uid = select_standby_activate_claim_uid(
-                        prebooted_claim_uid.as_deref(),
-                        claim_uid.as_str(),
-                        effective_inline_binding.is_some(),
-                        on_claim_uid_selected.as_ref(),
-                    );
-                    match self
-                        .activate_standby(
+                if let Some(mut standby) = self.take_warm_standby(&warm_key) {
+                    let base_shape = standby.base_shape;
+                    let needs_resize = spec.resources.vcpus != base_shape.vcpus
+                        || spec.resources.memory_mib != base_shape.memory_mib;
+                    let cgroup_update_res = if needs_resize
+                        && let (Some(standby_cg), Some(mgr)) =
+                            (standby.standby_cgroup.as_ref(), self.cgroup_manager())
+                    {
+                        mgr.update(standby_cg, spec.resources).map(|updated| {
+                            standby.standby_cgroup = Some(updated);
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = cgroup_update_res {
+                        if let Some(pool) = self.warm_pool.as_ref() {
+                            teardown_standby_resources(
+                                Some(standby.child),
+                                standby.engine_root,
+                                standby.standby_cgroup,
+                                standby.uid_slot,
+                                Arc::clone(&pool.uid_pool),
+                                self.cgroup_manager(),
+                            )
+                            .await;
+                        } else {
+                            stop_supervisor_child(standby.child).await;
+                            let _ = fs::remove_dir_all(&standby.engine_root);
+                        }
+                        tracing::warn!(
+                            vm_id = %spec.vm_id,
+                            error = %err,
+                            "warm-pool standby cgroup resize failed; falling back to golden/cold boot"
+                        );
+                    } else {
+                        let prebooted_claim_uid = standby.claim_uid.clone();
+                        let activate_claim_uid = select_standby_activate_claim_uid(
+                            prebooted_claim_uid.as_deref(),
+                            claim_uid.as_str(),
+                            effective_inline_binding.is_some(),
+                            on_claim_uid_selected.as_ref(),
+                        );
+                        let parallel_resize_socket =
+                            needs_resize.then(|| standby.api_socket.clone()).flatten();
+                        let activate_fut = self.activate_standby(
                             standby,
                             spec,
                             activate_claim_uid,
                             &daemon_token,
                             &egress_token,
                             effective_inline_binding.clone(),
-                        )
-                        .await
-                    {
-                        Ok((
-                            child,
-                            stdin,
-                            stdout,
-                            engine_root,
-                            uid_slot,
-                            standby_cgroup,
-                            pid,
-                            api_socket,
-                            vsock_socket,
-                            tokens_ack,
-                        )) => {
-                            let owner_uid = uid_slot.uid;
-                            let warm_uid_pool = self
-                                .warm_pool
-                                .as_ref()
-                                .map(|pool| Arc::clone(&pool.uid_pool));
-                            let (api_socket, vsock_socket, vsock_root) =
-                                match validate_supervisor_ready(
-                                    &engine_root,
-                                    owner_uid,
-                                    pid,
-                                    &api_socket,
-                                    &vsock_socket,
-                                ) {
-                                    Ok(paths) => paths,
-                                    Err(err) => {
-                                        if let Some(cb) = &on_claim_uid_selected {
-                                            cb(&claim_uid);
-                                        }
-                                        if let Some(pool) = warm_uid_pool {
-                                            teardown_standby_resources(
-                                                Some(child),
-                                                engine_root,
-                                                standby_cgroup,
-                                                uid_slot,
-                                                pool,
-                                                self.cgroup_manager(),
-                                            )
-                                            .await;
-                                        } else {
-                                            stop_supervisor_child(child).await;
-                                            let _ = fs::remove_dir_all(&engine_root);
-                                        }
-                                        return Err(err);
-                                    }
-                                };
-                            if let Some(target_cgroup_path) = spec.cgroup_path.as_deref() {
-                                let mut required_pids = vec![pid];
-                                if let Some(sup_pid) = child.id()
-                                    && sup_pid != pid
-                                {
-                                    required_pids.push(sup_pid);
-                                }
-                                let optional_pids: Vec<u32> =
-                                    child.vmm_launcher_pid().into_iter().collect();
-                                let standby_cg_path =
-                                    standby_cgroup.as_ref().map(|cg| cg.path.clone());
-                                let target_cg_owned = target_cgroup_path.to_path_buf();
-                                let migrate_res = tokio::task::spawn_blocking(move || {
-                                    crate::cgroup::migrate_standby_into_vm_cgroup(
-                                        standby_cg_path.as_deref(),
-                                        &target_cg_owned,
-                                        &required_pids,
-                                        &optional_pids,
-                                    )
-                                })
+                        );
+                        let resize_fut = async {
+                            if let Some(ref api_socket) = parallel_resize_socket {
+                                resize_standby_for_claim(
+                                    api_socket,
+                                    base_shape,
+                                    spec.resources,
+                                    UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                                )
                                 .await
-                                .map_err(|err| {
-                                    WorkerError::Cgroup(format!(
-                                        "warm-pool cgroup migration task failed: {err}"
-                                    ))
-                                })
-                                .and_then(|res| res);
-                                if let Err(err) = migrate_res {
+                            } else {
+                                Ok(())
+                            }
+                        };
+                        let (activate_res, parallel_resize_res) =
+                            tokio::join!(activate_fut, resize_fut);
+                        match activate_res {
+                            Ok((
+                                child,
+                                stdin,
+                                stdout,
+                                engine_root,
+                                uid_slot,
+                                standby_cgroup,
+                                pid,
+                                api_socket,
+                                vsock_socket,
+                                tokens_ack,
+                            )) => {
+                                let owner_uid = uid_slot.uid;
+                                let warm_uid_pool = self
+                                    .warm_pool
+                                    .as_ref()
+                                    .map(|pool| Arc::clone(&pool.uid_pool));
+                                let post_resize_res = if parallel_resize_socket.is_some() {
+                                    parallel_resize_res
+                                } else if needs_resize {
+                                    resize_standby_for_claim(
+                                        &api_socket,
+                                        base_shape,
+                                        spec.resources,
+                                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                                    )
+                                    .await
+                                } else {
+                                    Ok(())
+                                };
+                                if let Err(err) = post_resize_res {
                                     if let Some(cb) = &on_claim_uid_selected {
                                         cb(&claim_uid);
                                     }
@@ -5109,80 +5369,165 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         stop_supervisor_child(child).await;
                                         let _ = fs::remove_dir_all(&engine_root);
                                     }
-                                    return Err(err);
-                                }
-                                if let (Some(standby_cg), Some(mgr)) =
-                                    (standby_cgroup, self.cgroup_manager())
-                                    && let Err(err) = mgr.remove_empty(&standby_cg)
-                                {
                                     tracing::warn!(
                                         vm_id = %spec.vm_id,
-                                        standby_cgroup = %standby_cg.path.display(),
                                         error = %err,
-                                        "failed to remove emptied standby cgroup after migration"
+                                        "warm-pool standby live resize failed; falling back to golden/cold boot"
                                     );
+                                } else {
+                                    let (api_socket, vsock_socket, vsock_root) =
+                                        match validate_supervisor_ready(
+                                            &engine_root,
+                                            owner_uid,
+                                            pid,
+                                            &api_socket,
+                                            &vsock_socket,
+                                        ) {
+                                            Ok(paths) => paths,
+                                            Err(err) => {
+                                                if let Some(cb) = &on_claim_uid_selected {
+                                                    cb(&claim_uid);
+                                                }
+                                                if let Some(pool) = warm_uid_pool {
+                                                    teardown_standby_resources(
+                                                        Some(child),
+                                                        engine_root,
+                                                        standby_cgroup,
+                                                        uid_slot,
+                                                        pool,
+                                                        self.cgroup_manager(),
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    stop_supervisor_child(child).await;
+                                                    let _ = fs::remove_dir_all(&engine_root);
+                                                }
+                                                return Err(err);
+                                            }
+                                        };
+                                    if let Some(target_cgroup_path) = spec.cgroup_path.as_deref() {
+                                        let mut required_pids = vec![pid];
+                                        if let Some(sup_pid) = child.id()
+                                            && sup_pid != pid
+                                        {
+                                            required_pids.push(sup_pid);
+                                        }
+                                        let optional_pids: Vec<u32> =
+                                            child.vmm_launcher_pid().into_iter().collect();
+                                        let standby_cg_path =
+                                            standby_cgroup.as_ref().map(|cg| cg.path.clone());
+                                        let target_cg_owned = target_cgroup_path.to_path_buf();
+                                        let migrate_res = tokio::task::spawn_blocking(move || {
+                                            crate::cgroup::migrate_standby_into_vm_cgroup(
+                                                standby_cg_path.as_deref(),
+                                                &target_cg_owned,
+                                                &required_pids,
+                                                &optional_pids,
+                                            )
+                                        })
+                                        .await
+                                        .map_err(|err| {
+                                            WorkerError::Cgroup(format!(
+                                                "warm-pool cgroup migration task failed: {err}"
+                                            ))
+                                        })
+                                        .and_then(|res| res);
+                                        if let Err(err) = migrate_res {
+                                            if let Some(cb) = &on_claim_uid_selected {
+                                                cb(&claim_uid);
+                                            }
+                                            if let Some(pool) = warm_uid_pool {
+                                                teardown_standby_resources(
+                                                    Some(child),
+                                                    engine_root,
+                                                    standby_cgroup,
+                                                    uid_slot,
+                                                    pool,
+                                                    self.cgroup_manager(),
+                                                )
+                                                .await;
+                                            } else {
+                                                stop_supervisor_child(child).await;
+                                                let _ = fs::remove_dir_all(&engine_root);
+                                            }
+                                            return Err(err);
+                                        }
+                                        if let (Some(standby_cg), Some(mgr)) =
+                                            (standby_cgroup, self.cgroup_manager())
+                                            && let Err(err) = mgr.remove_empty(&standby_cg)
+                                        {
+                                            tracing::warn!(
+                                                vm_id = %spec.vm_id,
+                                                standby_cgroup = %standby_cg.path.display(),
+                                                error = %err,
+                                                "failed to remove emptied standby cgroup after migration"
+                                            );
+                                        }
+                                    }
+                                    let live = SupervisorLiveBridge::spawn(
+                                        spec.vm_id.clone(),
+                                        stdin,
+                                        stdout,
+                                        Arc::clone(&self.runtime_logs),
+                                    );
+                                    let claim_uid_override = finalize_standby_claim_uid_override(
+                                        prebooted_claim_uid,
+                                        tokens_ack.inline_bound,
+                                        on_claim_uid_selected.as_ref(),
+                                    );
+                                    let effective_claim_uid =
+                                        claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
+                                    let handle = VmmHandle { pid, api_socket };
+                                    self.standby_uid_slots
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(spec.vm_id.clone(), uid_slot);
+                                    self.engine_roots
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(spec.vm_id.clone(), (engine_root, owner_uid));
+                                    self.vms
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(
+                                            spec.vm_id.clone(),
+                                            ActiveHostedVm {
+                                                child,
+                                                vmm_pid: pid,
+                                                vsock_root,
+                                                vsock_socket,
+                                                owner_uid,
+                                                live,
+                                                has_attached_volumes: false,
+                                            },
+                                        );
+                                    tracing::info!(
+                                        vm_id = %spec.vm_id,
+                                        claim_uid = %effective_claim_uid,
+                                        inline_bound = tokens_ack.inline_bound,
+                                        ?shape,
+                                        ?requested_shape,
+                                        resized_on_claim = needs_resize,
+                                        "claimed pre-booted warm-pool standby VM"
+                                    );
+                                    return Ok(crate::vmm::VmmLaunchOutcome {
+                                        handle,
+                                        claim_uid_override,
+                                        tokens_ack,
+                                        inline_binding_fallback: capability_fallback,
+                                    });
                                 }
                             }
-                            let live = SupervisorLiveBridge::spawn(
-                                spec.vm_id.clone(),
-                                stdin,
-                                stdout,
-                                Arc::clone(&self.runtime_logs),
-                            );
-                            let claim_uid_override = finalize_standby_claim_uid_override(
-                                prebooted_claim_uid,
-                                tokens_ack.inline_bound,
-                                on_claim_uid_selected.as_ref(),
-                            );
-                            let effective_claim_uid =
-                                claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
-                            let handle = VmmHandle { pid, api_socket };
-                            self.standby_uid_slots
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(spec.vm_id.clone(), uid_slot);
-                            self.engine_roots
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(spec.vm_id.clone(), (engine_root, owner_uid));
-                            self.vms
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(
-                                    spec.vm_id.clone(),
-                                    ActiveHostedVm {
-                                        child,
-                                        vmm_pid: pid,
-                                        vsock_root,
-                                        vsock_socket,
-                                        owner_uid,
-                                        live,
-                                        has_attached_volumes: false,
-                                    },
+                            Err(err) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "warm-pool standby activation failed; falling back to golden/cold boot"
                                 );
-                            tracing::info!(
-                                vm_id = %spec.vm_id,
-                                claim_uid = %effective_claim_uid,
-                                inline_bound = tokens_ack.inline_bound,
-                                ?shape,
-                                "claimed pre-booted warm-pool standby VM"
-                            );
-                            return Ok(crate::vmm::VmmLaunchOutcome {
-                                handle,
-                                claim_uid_override,
-                                tokens_ack,
-                                inline_binding_fallback: capability_fallback,
-                            });
-                        }
-                        Err(err) => {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&claim_uid);
                             }
-                            tracing::warn!(
-                                vm_id = %spec.vm_id,
-                                error = %err,
-                                "warm-pool standby activation failed; falling back to golden/cold boot"
-                            );
                         }
                     }
                 }
@@ -5851,10 +6196,21 @@ impl VmmBackend for HostedGuestVmmBackend {
                 if let Some(ref img) = image_ref {
                     cached_images.insert(img.clone());
                 }
+                let (max_vcpus, max_memory_mib) =
+                    if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
+                        (
+                            Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
+                            Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
+                        )
+                    } else {
+                        (None, None)
+                    };
                 warm_pool.push(crate::types::WarmPoolSlotHint {
                     vcpus: key.shape.vcpus,
                     memory_mib: key.shape.memory_mib,
                     disk_gib: key.shape.disk_gib,
+                    max_vcpus,
+                    max_memory_mib,
                     image_ref,
                     nested_kvm: key.nested_kvm,
                     ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
@@ -5927,11 +6283,22 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     .map(|s| (*s).to_owned())
                             })
                     });
+                    let (max_vcpus, max_memory_mib) =
+                        if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
+                            (
+                                Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
+                                Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
+                            )
+                        } else {
+                            (None, None)
+                        };
                     crate::hosted_guest_warm_pool::WarmQueueEvictionCandidate {
                         key: key.clone(),
                         vcpus: key.shape.vcpus,
                         memory_mib: key.shape.memory_mib,
                         disk_gib: key.shape.disk_gib,
+                        max_vcpus,
+                        max_memory_mib,
                         is_custom_oci: key.oci_build_id.is_some(),
                         image_ref,
                         nested_kvm: key.nested_kvm,
@@ -7293,11 +7660,13 @@ mod tests {
         };
         let pool = Arc::new(WarmPoolState {
             targets: vec![WarmPoolTarget { count: 1, shape }],
+            universal_enabled: false,
             memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             in_flight_done: Notify::new(),
             oci_lru_max: 1,
             oci_lru_ttl: Duration::from_secs(60),
@@ -7317,7 +7686,14 @@ mod tests {
                 .await
         );
 
-        let guard = InFlightStandbyMemGuard::acquire(&pool, 8_320, shape, None, false);
+        let guard = InFlightStandbyMemGuard::acquire(
+            Arc::clone(&pool),
+            8_320,
+            WarmPoolKey::default_image(shape),
+            shape,
+            None,
+            false,
+        );
         assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 8_320);
 
         // Non-matching shape or mismatched nested_kvm returns false immediately.
@@ -7344,11 +7720,101 @@ mod tests {
         assert!(waiter.await.unwrap());
         assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 0);
         assert!(
-            pool.in_flight_standby
+            pool.in_flight_standbys
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .is_none()
+                .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn universal_in_flight_waiter_matches_larger_shapes_and_ignores_unrelated_flights() {
+        let base_shape = crate::hosted_guest_warm_pool::UNIVERSAL_WARM_POOL_BASE_SHAPE;
+        let pool = Arc::new(WarmPoolState {
+            targets: vec![WarmPoolTarget {
+                count: 4,
+                shape: base_shape,
+            }],
+            universal_enabled: true,
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 4,
+            oci_lru_ttl: Duration::from_secs(60),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(210_000, WARM_POOL_UID_CAPACITY).unwrap(),
+            ),
+            next_seq: AtomicU64::new(0),
+        });
+
+        let matching_guard = InFlightStandbyMemGuard::acquire(
+            Arc::clone(&pool),
+            224,
+            WarmPoolKey::default_image(base_shape),
+            base_shape,
+            None,
+            false,
+        );
+        let unrelated_guard = InFlightStandbyMemGuard::acquire(
+            Arc::clone(&pool),
+            224,
+            WarmPoolKey::for_launch(base_shape, None, true),
+            base_shape,
+            None,
+            true,
+        );
+        assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 448);
+
+        // Request for 8c/16G/120G matches the universal 1c/1G/120G in-flight standby.
+        let pool_waiter = Arc::clone(&pool);
+        let waiter = tokio::spawn(async move {
+            pool_waiter
+                .wait_for_in_flight_standby(8, 16_384, 120, None, false, Duration::from_secs(5))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Completing the unrelated nested_kvm flight must NOT wake the non-nested waiter prematurely.
+        unrelated_guard.release_now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        // Completing the matching universal flight wakes the waiter and returns true.
+        matching_guard.release_now();
+        assert!(waiter.await.unwrap());
+        assert_eq!(pool.in_flight_memory_mib.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn standby_reply_deserializes_with_and_without_api_socket() {
+        let legacy: HostedSupervisorReply =
+            serde_json::from_str(r#"{"status":"standby","pid":42,"prebooted":true}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            HostedSupervisorReply::Standby {
+                pid: 42,
+                prebooted: true,
+                api_socket: None
+            }
+        ));
+        let modern: HostedSupervisorReply = serde_json::from_str(
+            r#"{"status":"standby","pid":43,"prebooted":true,"api_socket":"/run/ch.sock"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            modern,
+            HostedSupervisorReply::Standby {
+                pid: 43,
+                prebooted: true,
+                api_socket: Some(ref p)
+            } if p == Path::new("/run/ch.sock")
+        ));
     }
 
     #[tokio::test]
@@ -7907,7 +8373,7 @@ mod tests {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
-            warm_pool,
+            warm_pool: warm_pool.map(Arc::new),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(budget),
             golden_snapshots: Some(golden),
@@ -7972,7 +8438,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: default_lru_max,
             oci_lru_ttl: Duration::from_secs(600),
@@ -8082,7 +8550,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: 1,
             oci_lru_ttl: Duration::from_secs(600),
@@ -8146,7 +8616,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: 2,
             oci_lru_ttl: Duration::from_secs(600),
@@ -8340,7 +8812,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: default_lru_max,
             oci_lru_ttl: Duration::from_secs(600),
@@ -8396,7 +8870,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: 1,
             oci_lru_ttl: Duration::from_secs(600),
@@ -8541,7 +9017,9 @@ mod tests {
             cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
             ready: Mutex::new(HashMap::new()),
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
-            in_flight_standby: Mutex::new(None),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            universal_enabled: true,
             in_flight_done: Notify::new(),
             oci_lru_max: 1,
             oci_lru_ttl: Duration::from_secs(60),

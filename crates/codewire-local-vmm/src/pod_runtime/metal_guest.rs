@@ -409,6 +409,10 @@ impl MetalHostedStandbyVm {
         self.running.process_identity().pid
     }
 
+    pub fn api_socket(&self) -> &Path {
+        &self.running.paths().api_socket
+    }
+
     pub fn is_prebooted(&self) -> bool {
         self.prebooted_claim_uid.is_some()
     }
@@ -2080,6 +2084,195 @@ fn stage_golden_snapshot_with_manifest(
     }
 
     Ok((manifest, mem_mode, created))
+}
+
+/// Boot a warm-pool standby VM by CoW-forking (`memory_restore_mode=copyonwrite`)
+/// from a verified zero-secret golden snapshot, reseeding guest CRNG/clock/boot
+/// identity, attaching the platform-peer network worker, and stopping at the
+/// vsock token-handover gate (~150-300 ms instead of a full cold boot).
+pub async fn boot_metal_hosted_standby_from_golden_snapshot(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalHostedStandbySpec,
+    manifest: &GoldenSnapshotManifest,
+) -> Result<MetalHostedStandbyVm, PodRuntimeError> {
+    let t_boot = Instant::now();
+    let admitted_custom = match &spec.custom_image {
+        Some(custom) => Some((
+            custom.image_ref.as_str(),
+            admit_custom(&custom.image_disk_dir, None)?,
+        )),
+        None => None,
+    };
+    let expected_key = compute_golden_snapshot_key_for_image_with_nested_kvm(
+        cfg,
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        admitted_custom
+            .as_ref()
+            .map(|(image_ref, disk)| (*image_ref, disk.record.build_id.as_str())),
+        spec.nested_kvm,
+    )?;
+    if manifest.key != expected_key {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot key does not match standby runtime/image/shape",
+        ));
+    }
+    if manifest.dm_thin_backed != spec.workspace_block_device.is_some() {
+        return Err(PodRuntimeError::Setting(
+            "golden snapshot storage backend (dm-thin vs file) does not match standby spec",
+        ));
+    }
+
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let t_runner_init = Instant::now();
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let state_disk_path = engine_root
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("disks")
+        .join("state.raw");
+    let use_direct_io = spec.workspace_block_device.is_some()
+        || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let runner = runner
+        .with_state_disk_direct(use_direct_io)
+        .with_state_disk_io_uring(use_direct_io)
+        .with_disk_rate_limiter(Some(
+            cfg.disk_rate_limiter
+                .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
+        ))
+        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
+    let runner_init_ms = t_runner_init.elapsed().as_millis();
+
+    let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    let (workspace_image, image_source, workspace_init) = match &spec.custom_image {
+        Some(custom) => (
+            custom.image_ref.clone(),
+            PodImageSource::OciPull,
+            HostedWorkspaceInit::Auto,
+        ),
+        None => (
+            cfg.workspace_image.clone(),
+            PodImageSource::ImageDisk {
+                image_disk_id: cfg.image_disk_id.clone(),
+                build_id: cfg.image_disk_build_id.clone(),
+            },
+            HostedWorkspaceInit::Systemd,
+        ),
+    };
+    let settings = PodSettings {
+        vcpus: u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1),
+        memory_mib: spec.memory_mib.max(512),
+        state_disk_bytes: disk_bytes,
+        root_disk_bytes: super::settings::DEFAULT_ROOT_DISK_BYTES,
+        docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
+        workspace_image,
+        image_source,
+        platform_peers: cfg.platform_peers.clone(),
+        udp_peers: Vec::new(),
+        vm_state: VmState::Existing,
+        egress_mode: EgressMode::Broker,
+        workspace_init,
+        restore_generation: None,
+        runtime_image_digest: None,
+        oci_pull_only: false,
+        workspace_block_device: spec.workspace_block_device.clone(),
+        migration_generation: None,
+        migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+        migration_peer_cert_sha256: None,
+    };
+
+    let image = match admitted_custom {
+        Some((_, disk)) => oci_pull::admit_custom_image(&settings, disk)?,
+        None => admit_published_image(
+            &settings,
+            &paths,
+            &cfg.image_disk_id,
+            &cfg.image_disk_build_id,
+        )?,
+    };
+
+    let restore = manifest.to_sealed_restore_boot();
+    let mut request = boot_request(
+        &settings,
+        &paths,
+        &engine_root,
+        &image,
+        catalog,
+        Some(restore),
+        false,
+    )?;
+    request.nested_kvm = spec.nested_kvm;
+    if let Some(custom) = &spec.custom_image {
+        request.erofs_layer_disks = custom.erofs_layer_disks.clone();
+    }
+
+    let t_prepare = Instant::now();
+    let prepared = runner
+        .prepare_hosted(
+            request,
+            settings.egress_mode.hosted(),
+            settings.workspace_init,
+        )
+        .await?;
+    let prepare_ms = t_prepare.elapsed().as_millis();
+    let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
+    let (running, restore_elapsed, network_worker_elapsed) = match runner
+        .start_with_overlapped_network_worker_and_hosted_restore(
+            prepared,
+            &cfg.cw_binary,
+            BOOT_TIMEOUT,
+            None,
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(error) => {
+            log_forwarder.abort();
+            return Err(error.into());
+        }
+    };
+
+    eprintln!(
+        "metal-hosted-timing: phase=standby-from-golden vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} restore_ms={} network_worker_ms={} standby_total_ms={}",
+        spec.vcpus,
+        spec.memory_mib,
+        spec.disk_gib,
+        runner_init_ms,
+        prepare_ms,
+        restore_elapsed.as_millis(),
+        network_worker_elapsed.as_millis(),
+        t_boot.elapsed().as_millis(),
+    );
+
+    Ok(MetalHostedStandbyVm {
+        running,
+        log_forwarder,
+        prebooted_claim_uid: manifest.prebooted_claim_uid.clone(),
+        boot: sleep::MetalVmBootContext {
+            runner: Some(runner),
+            engine_root,
+            settings,
+            image,
+            runtime_root: cfg.runtime_root.clone(),
+        },
+    })
 }
 
 /// Restore a fresh hosted guest VM from a staged pre-handover golden snapshot

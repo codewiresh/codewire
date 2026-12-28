@@ -242,6 +242,8 @@ async fn two_node_scheduler_prefers_warm_standby_and_cached_oci_hits() {
             vcpus: 2,
             memory_mib: 2_048,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -312,6 +314,8 @@ async fn two_node_scheduler_fails_over_on_503_to_healthy_second_node() {
             vcpus: 2,
             memory_mib: 2_048,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 2,
@@ -399,6 +403,8 @@ async fn two_node_scheduler_fails_over_when_first_node_is_unreachable() {
             vcpus: 2,
             memory_mib: 2_048,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -449,6 +455,8 @@ async fn two_node_scheduler_skips_warm_pool_saturated_16gib_node_for_12gib_vm() 
             vcpus: 1,
             memory_mib: 1_024,
             disk_gib: 120,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 8,
@@ -611,6 +619,8 @@ async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallba
             vcpus: 2,
             memory_mib: 2048,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 4,
@@ -798,6 +808,8 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
             vcpus: 8,
             memory_mib: 16_384,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -809,6 +821,8 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
             vcpus: 4,
             memory_mib: 8_192,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -865,6 +879,8 @@ async fn cow_scheduler_avoids_overpacking_warm_node_whose_active_ram_cannot_abso
             vcpus: 8,
             memory_mib: 16_384,
             disk_gib: 20,
+            max_vcpus: None,
+            max_memory_mib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 2,
@@ -892,6 +908,139 @@ async fn cow_scheduler_avoids_overpacking_warm_node_whose_active_ram_cannot_abso
         .await
         .expect("probe 16g");
     assert_eq!(probe.node_name, "metal-cow-b");
+}
+
+#[test]
+fn warm_slot_matches_universal_envelope_and_preserves_legacy_exact_match() {
+    use super::scheduler::warm_slot_matches;
+
+    let universal = WarmPoolSlotHint {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 120,
+        max_vcpus: Some(32),
+        max_memory_mib: Some(32_768),
+        image_ref: None,
+        nested_kvm: false,
+        ready_count: 5,
+    };
+
+    // Matches any standard shape from 1c/1G up to 32c/32G on 120 GiB disk.
+    for (vcpus, mem) in [
+        (1, 1_024),
+        (2, 8_192),
+        (4, 8_192),
+        (8, 16_384),
+        (32, 32_768),
+    ] {
+        assert!(
+            warm_slot_matches(
+                &universal,
+                VmResources {
+                    vcpus,
+                    memory_mib: mem,
+                    disk_gib: 120,
+                },
+                None,
+                false,
+            ),
+            "expected universal slot to match {vcpus}c/{mem}MiB/120GiB"
+        );
+    }
+
+    // Rejects out-of-envelope shapes, disk mismatch, nested_kvm mismatch, or image mismatch.
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 33,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        },
+        None,
+        false,
+    ));
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 8,
+            memory_mib: 65_536,
+            disk_gib: 120,
+        },
+        None,
+        false,
+    ));
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 120,
+        },
+        None,
+        false,
+    ));
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 20,
+        },
+        None,
+        false,
+    ));
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        },
+        None,
+        true,
+    ));
+    assert!(!warm_slot_matches(
+        &universal,
+        VmResources {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        },
+        Some("ubuntu:24.04"),
+        false,
+    ));
+
+    // Legacy slot without max_vcpus / max_memory_mib requires exact match.
+    let legacy = WarmPoolSlotHint {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 120,
+        max_vcpus: None,
+        max_memory_mib: None,
+        image_ref: None,
+        nested_kvm: false,
+        ready_count: 2,
+    };
+    assert!(warm_slot_matches(
+        &legacy,
+        VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 120,
+        },
+        None,
+        false,
+    ));
+    assert!(!warm_slot_matches(
+        &legacy,
+        VmResources {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        },
+        None,
+        false,
+    ));
 }
 
 fn sample_inline_binding_spec(env_id: &str) -> crate::sandbox::InlineBindingSpec {

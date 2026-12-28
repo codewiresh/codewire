@@ -1,10 +1,177 @@
-//! Eviction victim selection and CoW standby RSS accounting helpers for
-//! [`crate::hosted_guest::HostedGuestVmmBackend`] (#8109).
+//! Universal XFS warm-pool shape collapsing, parallel refill concurrency
+//! parsing, live `virtio-mem` claim resize, and eviction victim selection
+//! helpers for [`crate::hosted_guest::HostedGuestVmmBackend`] (#8109, #9041).
 
 use std::cmp::Reverse;
+use std::path::Path;
+use std::time::Duration;
 
+use crate::ch_api;
+use crate::error::WorkerError;
+use crate::hosted_guest::{WarmPoolShape, WarmPoolTarget};
 use crate::memory_budget::idle_warm_slot_footprint_mib;
+use crate::types::VmResources;
 use crate::vmm::WarmStandbyEvictionPreserve;
+
+/// Canonical base shape for the universal XFS warm pool and golden snapshots.
+/// Every standard Cloud Hypervisor VM boots with `max_vcpus = 32` and
+/// `hotplug_method=virtio-mem,hotplug_size=31744M`, allowing a single `1c/1G`
+/// standby pool to satisfy any standard shape up to `32c/32G` on claim (#9041).
+pub const UNIVERSAL_WARM_POOL_BASE_SHAPE: WarmPoolShape = WarmPoolShape {
+    vcpus: 1,
+    memory_mib: 1_024,
+    disk_gib: 120,
+};
+
+/// Maximum vCPUs supported by live CPU hotplug on a universal warm standby.
+pub const UNIVERSAL_WARM_POOL_MAX_VCPUS: u32 = 32;
+
+/// Maximum guest RAM (MiB) supported by `virtio-mem` hotplug on a universal
+/// warm standby (32 GiB).
+pub const UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB: u32 = 32_768;
+
+/// Optional env var configuring the bounded parallel warm-pool refill
+/// semaphore width (default `6`, clamped `1..=8`).
+pub const CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV: &str = "CW_METAL_WARM_POOL_REFILL_CONCURRENCY";
+pub(crate) const DEFAULT_WARM_POOL_REFILL_CONCURRENCY: usize = 6;
+pub(crate) const MIN_WARM_POOL_REFILL_CONCURRENCY: usize = 1;
+pub(crate) const MAX_WARM_POOL_REFILL_CONCURRENCY: usize = 8;
+
+/// Timeout waiting for `PUT /api/v1/vm.resize` and guest `virtio_mem`
+/// auto-online convergence on a universal warm-pool claim.
+pub(crate) const UNIVERSAL_CLAIM_RESIZE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Parse `CW_METAL_WARM_POOL_REFILL_CONCURRENCY` (clamped `1..=8`, default `6`).
+pub(crate) fn parse_warm_pool_refill_concurrency(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WARM_POOL_REFILL_CONCURRENCY)
+        .clamp(
+            MIN_WARM_POOL_REFILL_CONCURRENCY,
+            MAX_WARM_POOL_REFILL_CONCURRENCY,
+        )
+}
+
+/// Returns `true` when `shape` can be satisfied by hotplugging vCPUs and
+/// `virtio-mem` RAM on top of [`UNIVERSAL_WARM_POOL_BASE_SHAPE`].
+pub const fn is_universal_warm_pool_eligible(shape: WarmPoolShape) -> bool {
+    shape.vcpus >= UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
+        && shape.vcpus <= UNIVERSAL_WARM_POOL_MAX_VCPUS
+        && shape.memory_mib >= UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
+        && shape.memory_mib <= UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB
+        && shape.disk_gib == UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib
+}
+
+/// Map a requested shape to the canonical universal base shape when
+/// `universal_enabled` is `true` and the shape fits within the universal
+/// hotplug envelope; otherwise return `shape` unchanged.
+pub const fn canonical_warm_pool_shape(
+    shape: WarmPoolShape,
+    universal_enabled: bool,
+) -> WarmPoolShape {
+    if universal_enabled && is_universal_warm_pool_eligible(shape) {
+        UNIVERSAL_WARM_POOL_BASE_SHAPE
+    } else {
+        shape
+    }
+}
+
+/// Collapse all universal-eligible configured warm-pool shape targets into a
+/// single [`UNIVERSAL_WARM_POOL_BASE_SHAPE`] bucket whose `count` is the sum
+/// of the collapsed buckets (clamped to `max_total`), preserving any
+/// non-eligible targets unchanged.
+pub(crate) fn collapse_universal_warm_pool_targets(
+    targets: Vec<WarmPoolTarget>,
+    universal_enabled: bool,
+    max_total: usize,
+) -> Vec<WarmPoolTarget> {
+    if !universal_enabled {
+        return targets;
+    }
+    let mut universal_count = 0_usize;
+    let mut non_universal = Vec::new();
+    for target in targets {
+        if target.count == 0 {
+            continue;
+        }
+        if is_universal_warm_pool_eligible(target.shape) {
+            universal_count = universal_count.saturating_add(target.count);
+        } else {
+            non_universal.push(target);
+        }
+    }
+    let mut out = Vec::with_capacity(non_universal.len() + usize::from(universal_count > 0));
+    if universal_count > 0 {
+        out.push(WarmPoolTarget {
+            count: universal_count.min(max_total),
+            shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+        });
+    }
+    out.extend(non_universal);
+    out
+}
+
+/// Returns `true` when a standby booted at `standby_shape` can satisfy a
+/// request for `(req_vcpus, req_memory_mib, req_disk_gib)`.
+pub const fn standby_shape_satisfies_request(
+    standby_shape: WarmPoolShape,
+    universal_enabled: bool,
+    req_vcpus: u32,
+    req_memory_mib: u32,
+    req_disk_gib: u32,
+) -> bool {
+    if standby_shape.disk_gib != req_disk_gib {
+        return false;
+    }
+    if universal_enabled
+        && standby_shape.vcpus == UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
+        && standby_shape.memory_mib == UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
+        && standby_shape.disk_gib == UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib
+    {
+        return req_vcpus >= UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
+            && req_vcpus <= UNIVERSAL_WARM_POOL_MAX_VCPUS
+            && req_memory_mib >= UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
+            && req_memory_mib <= UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB;
+    }
+    standby_shape.vcpus == req_vcpus && standby_shape.memory_mib == req_memory_mib
+}
+
+/// Hotplug vCPUs and/or `virtio-mem` RAM on a claimed universal standby (or
+/// canonical golden restore) via Cloud Hypervisor `PUT /api/v1/vm.resize`,
+/// then poll `GET /api/v1/vm.info` until `memory_actual_size` reflects the
+/// requested guest RAM so guest kernel memory auto-online is verified before
+/// returning `Ready` (#9041).
+pub(crate) async fn resize_standby_for_claim(
+    api_socket: &Path,
+    base_shape: WarmPoolShape,
+    target: VmResources,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let desired_vcpus = if target.vcpus != base_shape.vcpus {
+        let vcpus_u8 = u8::try_from(target.vcpus).map_err(|_| {
+            WorkerError::InvalidRequest(format!("vcpus {} exceeds u8 range", target.vcpus))
+        })?;
+        Some(vcpus_u8)
+    } else {
+        None
+    };
+    let desired_ram_bytes = if target.memory_mib != base_shape.memory_mib {
+        Some(u64::from(target.memory_mib).saturating_mul(1024 * 1024))
+    } else {
+        None
+    };
+    if desired_vcpus.is_none() && desired_ram_bytes.is_none() {
+        return Ok(());
+    }
+    ch_api::vm_resize(api_socket, desired_vcpus, desired_ram_bytes, timeout).await?;
+    if let Some(target_ram_bytes) = desired_ram_bytes
+        && target.memory_mib > base_shape.memory_mib
+    {
+        ch_api::wait_for_memory_actual_size(api_socket, target_ram_bytes, timeout).await?;
+    }
+    Ok(())
+}
 
 /// Metadata for a single warm-pool queue used to pick idle eviction victims
 /// without holding any async lock across process teardown.
@@ -14,6 +181,8 @@ pub(crate) struct WarmQueueEvictionCandidate<K> {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
+    pub max_vcpus: Option<u32>,
+    pub max_memory_mib: Option<u32>,
     pub is_custom_oci: bool,
     pub image_ref: Option<String>,
     pub nested_kvm: bool,
@@ -22,11 +191,23 @@ pub(crate) struct WarmQueueEvictionCandidate<K> {
 
 impl<K> WarmQueueEvictionCandidate<K> {
     fn matches_preserve(&self, preserve: &WarmStandbyEvictionPreserve) -> bool {
-        self.vcpus == preserve.vcpus
-            && self.memory_mib == preserve.memory_mib
-            && self.disk_gib == preserve.disk_gib
-            && self.image_ref == preserve.image_ref
-            && self.nested_kvm == preserve.nested_kvm
+        if self.disk_gib != preserve.disk_gib
+            || self.image_ref != preserve.image_ref
+            || self.nested_kvm != preserve.nested_kvm
+        {
+            return false;
+        }
+        let vcpu_ok = match self.max_vcpus {
+            Some(max_vcpus) => preserve.vcpus >= self.vcpus && preserve.vcpus <= max_vcpus,
+            None => self.vcpus == preserve.vcpus,
+        };
+        let mem_ok = match self.max_memory_mib {
+            Some(max_mem) => {
+                preserve.memory_mib >= self.memory_mib && preserve.memory_mib <= max_mem
+            }
+            None => self.memory_mib == preserve.memory_mib,
+        };
+        vcpu_ok && mem_ok
     }
 }
 
@@ -107,6 +288,8 @@ mod tests {
                 vcpus: 1,
                 memory_mib: 1_024,
                 disk_gib: 120,
+                max_vcpus: None,
+                max_memory_mib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -117,6 +300,8 @@ mod tests {
                 vcpus: 8,
                 memory_mib: 16_384,
                 disk_gib: 120,
+                max_vcpus: None,
+                max_memory_mib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -127,6 +312,8 @@ mod tests {
                 vcpus: 4,
                 memory_mib: 8_192,
                 disk_gib: 120,
+                max_vcpus: None,
+                max_memory_mib: None,
                 is_custom_oci: true,
                 image_ref: Some("ubuntu:24.04".into()),
                 nested_kvm: false,
@@ -164,6 +351,8 @@ mod tests {
                 vcpus: 1,
                 memory_mib: 1_024,
                 disk_gib: 120,
+                max_vcpus: None,
+                max_memory_mib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -174,6 +363,8 @@ mod tests {
                 vcpus: 8,
                 memory_mib: 16_384,
                 disk_gib: 120,
+                max_vcpus: None,
+                max_memory_mib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -182,5 +373,393 @@ mod tests {
         ];
         let picks = select_idle_eviction_keys(&candidates, 200, None, 128, 96);
         assert_eq!(picks, vec![("default-16g", 224)]);
+    }
+
+    #[test]
+    fn collapse_universal_warm_pool_targets_merges_eligible_buckets_and_preserves_outliers() {
+        let targets = vec![
+            WarmPoolTarget {
+                count: 4,
+                shape: WarmPoolShape {
+                    vcpus: 1,
+                    memory_mib: 1_024,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: WarmPoolShape {
+                    vcpus: 2,
+                    memory_mib: 8_192,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: WarmPoolShape {
+                    vcpus: 4,
+                    memory_mib: 8_192,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: WarmPoolShape {
+                    vcpus: 4,
+                    memory_mib: 16_384,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: WarmPoolShape {
+                    vcpus: 8,
+                    memory_mib: 16_384,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 1,
+                shape: WarmPoolShape {
+                    vcpus: 16,
+                    memory_mib: 32_768,
+                    disk_gib: 120,
+                },
+            },
+            // Outlier: non-standard disk_gib != 120 must remain separate.
+            WarmPoolTarget {
+                count: 1,
+                shape: WarmPoolShape {
+                    vcpus: 2,
+                    memory_mib: 4_096,
+                    disk_gib: 40,
+                },
+            },
+            // Outlier: > 32 GiB RAM must remain separate.
+            WarmPoolTarget {
+                count: 1,
+                shape: WarmPoolShape {
+                    vcpus: 16,
+                    memory_mib: 65_536,
+                    disk_gib: 120,
+                },
+            },
+        ];
+
+        let collapsed = collapse_universal_warm_pool_targets(targets.clone(), true, 64);
+        assert_eq!(
+            collapsed,
+            vec![
+                WarmPoolTarget {
+                    count: 13,
+                    shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+                },
+                WarmPoolTarget {
+                    count: 1,
+                    shape: WarmPoolShape {
+                        vcpus: 2,
+                        memory_mib: 4_096,
+                        disk_gib: 40,
+                    },
+                },
+                WarmPoolTarget {
+                    count: 1,
+                    shape: WarmPoolShape {
+                        vcpus: 16,
+                        memory_mib: 65_536,
+                        disk_gib: 120,
+                    },
+                },
+            ]
+        );
+
+        // When universal_enabled is false (e.g. dm-thin), targets are untouched.
+        assert_eq!(
+            collapse_universal_warm_pool_targets(targets.clone(), false, 64),
+            targets
+        );
+    }
+
+    #[test]
+    fn universal_eligibility_and_canonical_shape_enforce_bounds() {
+        let ok_min = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 120,
+        };
+        let ok_mid = WarmPoolShape {
+            vcpus: 8,
+            memory_mib: 16_384,
+            disk_gib: 120,
+        };
+        let ok_max = WarmPoolShape {
+            vcpus: 32,
+            memory_mib: 32_768,
+            disk_gib: 120,
+        };
+        assert!(is_universal_warm_pool_eligible(ok_min));
+        assert!(is_universal_warm_pool_eligible(ok_mid));
+        assert!(is_universal_warm_pool_eligible(ok_max));
+        assert_eq!(
+            canonical_warm_pool_shape(ok_mid, true),
+            UNIVERSAL_WARM_POOL_BASE_SHAPE
+        );
+        assert_eq!(canonical_warm_pool_shape(ok_mid, false), ok_mid);
+
+        for bad in [
+            WarmPoolShape {
+                vcpus: 0,
+                memory_mib: 1_024,
+                disk_gib: 120,
+            },
+            WarmPoolShape {
+                vcpus: 33,
+                memory_mib: 1_024,
+                disk_gib: 120,
+            },
+            WarmPoolShape {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 120,
+            },
+            WarmPoolShape {
+                vcpus: 1,
+                memory_mib: 32_769,
+                disk_gib: 120,
+            },
+            WarmPoolShape {
+                vcpus: 2,
+                memory_mib: 4_096,
+                disk_gib: 20,
+            },
+        ] {
+            assert!(!is_universal_warm_pool_eligible(bad), "{bad:?}");
+            assert_eq!(canonical_warm_pool_shape(bad, true), bad);
+        }
+    }
+
+    #[test]
+    fn parse_refill_concurrency_clamps_to_safe_bounds() {
+        assert_eq!(
+            parse_warm_pool_refill_concurrency(None),
+            DEFAULT_WARM_POOL_REFILL_CONCURRENCY
+        );
+        assert_eq!(
+            parse_warm_pool_refill_concurrency(Some("")),
+            DEFAULT_WARM_POOL_REFILL_CONCURRENCY
+        );
+        assert_eq!(
+            parse_warm_pool_refill_concurrency(Some("invalid")),
+            DEFAULT_WARM_POOL_REFILL_CONCURRENCY
+        );
+        assert_eq!(parse_warm_pool_refill_concurrency(Some("0")), 1);
+        assert_eq!(parse_warm_pool_refill_concurrency(Some("4")), 4);
+        assert_eq!(parse_warm_pool_refill_concurrency(Some("8")), 8);
+        assert_eq!(parse_warm_pool_refill_concurrency(Some("64")), 8);
+    }
+
+    #[test]
+    fn eviction_preserves_universal_standby_for_larger_shape_claim() {
+        let candidates = vec![
+            WarmQueueEvictionCandidate {
+                key: "universal-default",
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 120,
+                max_vcpus: Some(32),
+                max_memory_mib: Some(32_768),
+                is_custom_oci: false,
+                image_ref: None,
+                nested_kvm: false,
+                ready_count: 2,
+            },
+            WarmQueueEvictionCandidate {
+                key: "universal-nested",
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 120,
+                max_vcpus: Some(32),
+                max_memory_mib: Some(32_768),
+                is_custom_oci: false,
+                image_ref: None,
+                nested_kvm: true,
+                ready_count: 1,
+            },
+        ];
+        let preserve = WarmStandbyEvictionPreserve {
+            vcpus: 8,
+            memory_mib: 16_384,
+            disk_gib: 120,
+            image_ref: None,
+            nested_kvm: false,
+        };
+        let picks = select_idle_eviction_keys(&candidates, 10_000, Some(&preserve), 128, 96);
+        let keys: Vec<&str> = picks.iter().map(|(k, _)| *k).collect();
+        // Evicts non-matching nested_kvm slot + 1 of 2 universal-default slots,
+        // keeping 1 universal-default slot intact for the 8c/16G claim.
+        assert_eq!(keys, vec!["universal-nested", "universal-default"]);
+    }
+
+    #[tokio::test]
+    async fn resize_standby_for_claim_issues_vm_resize_and_waits_for_memory_convergence() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let resize_bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let resize_bodies_srv = Arc::clone(&resize_bodies);
+        let info_calls_srv = Arc::clone(&info_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let resize_bodies = Arc::clone(&resize_bodies_srv);
+                let info_calls = Arc::clone(&info_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("PUT /api/v1/vm.resize ") {
+                            if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                                resize_bodies.lock().unwrap().push(body.to_owned());
+                            }
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /api/v1/vm.info ") {
+                            let call = info_calls.fetch_add(1, Ordering::SeqCst);
+                            // First call reports base 1 GiB (still plugging);
+                            // second call reports converged 8 GiB.
+                            let actual_bytes: u64 = if call == 0 {
+                                1_024 * 1024 * 1024
+                            } else {
+                                8_192 * 1024 * 1024
+                            };
+                            let payload = format!(
+                                r#"{{"state":"Running","memory_actual_size":{actual_bytes}}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. No-op when target matches base shape -> 0 requests.
+        resize_standby_for_claim(
+            &sock_path,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            VmResources {
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 120,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("no-op resize succeeds");
+        assert!(resize_bodies.lock().unwrap().is_empty());
+        assert_eq!(info_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Scaling 1c/1G -> 4c/8G sends vm.resize and polls vm.info until >= 8 GiB.
+        resize_standby_for_claim(
+            &sock_path,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            VmResources {
+                vcpus: 4,
+                memory_mib: 8_192,
+                disk_gib: 120,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("resize + virtio-mem convergence succeeds");
+
+        let bodies = resize_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(parsed["desired_vcpus"], 4);
+        assert_eq!(parsed["desired_ram"], 8_192_u64 * 1024 * 1024);
+        assert!(info_calls.load(Ordering::SeqCst) >= 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resize_standby_for_claim_fails_closed_when_guest_memory_never_onlines() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ch-stuck.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("PUT /api/v1/vm.resize ") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /api/v1/vm.info ") {
+                            let payload = r#"{"state":"Running","memory_actual_size":1073741824}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let err = resize_standby_for_claim(
+            &sock_path,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            VmResources {
+                vcpus: 4,
+                memory_mib: 8_192,
+                disk_gib: 120,
+            },
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("stuck memory_actual_size must fail closed");
+        assert!(
+            err.to_string().contains("virtio-mem did not converge"),
+            "unexpected error: {err}"
+        );
+
+        server.abort();
     }
 }

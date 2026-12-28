@@ -375,6 +375,14 @@ pub struct WarmPoolSlotHint {
     pub vcpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
+    /// Maximum vCPUs this warm standby can scale up to in-place on claim via
+    /// Cloud Hypervisor CPU hotplug (`None` means exact-shape match only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vcpus: Option<u32>,
+    /// Maximum guest RAM (MiB) this warm standby can scale up to in-place on
+    /// claim via `virtio-mem` hotplug (`None` means exact-shape match only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u32>,
     /// `None` for the baked default workspace image; `Some(ref)` for a cached
     /// custom OCI image reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +393,37 @@ pub struct WarmPoolSlotHint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested_kvm: bool,
     pub ready_count: u32,
+}
+
+impl WarmPoolSlotHint {
+    /// Returns `true` when this warm slot's resource envelope and `nested_kvm`
+    /// isolation bit can satisfy a VM request for `(vcpus, memory_mib, disk_gib)`.
+    ///
+    /// Slots advertising `max_vcpus`/`max_memory_mib` (universal `virtio-mem`
+    /// standbys) match any request in `[vcpus..=max_vcpus]` and
+    /// `[memory_mib..=max_memory_mib]` with matching `disk_gib`; legacy slots
+    /// omitting those ceilings require exact `(vcpus, memory_mib, disk_gib)`
+    /// equality.
+    pub fn matches_shape(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        disk_gib: u32,
+        nested_kvm: bool,
+    ) -> bool {
+        if self.ready_count == 0 || self.disk_gib != disk_gib || self.nested_kvm != nested_kvm {
+            return false;
+        }
+        let vcpu_ok = match self.max_vcpus {
+            Some(max_vcpus) => vcpus >= self.vcpus && vcpus <= max_vcpus,
+            None => self.vcpus == vcpus,
+        };
+        let mem_ok = match self.max_memory_mib {
+            Some(max_memory_mib) => memory_mib >= self.memory_mib && memory_mib <= max_memory_mib,
+            None => self.memory_mib == memory_mib,
+        };
+        vcpu_ok && mem_ok
+    }
 }
 
 /// Node capacity and security posture reported by `GET /v1/capacity`.
