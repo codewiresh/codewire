@@ -705,3 +705,134 @@ async fn admission_pins_igvm_path_and_lockfile_sha256_fail_closed() {
         }
     ));
 }
+
+#[tokio::test]
+async fn confidential_start_replace_and_desired_size_enforce_fail_closed_invariants() {
+    let tmp = tempfile::tempdir().expect("test fixture");
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+
+    let cfg = test_config(tmp.path());
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .expect("test fixture")
+        .with_cpu_burst_max_vcpus(8)
+        .with_igvm_path(PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm")),
+    );
+
+    let created = manager
+        .create_vm(confidential_create_req("sandbox-conf-lifecycle"))
+        .await
+        .expect("create confidential VM");
+    assert_eq!(created.burst_vcpus, None);
+
+    // 1. replace_vm must fail closed for confidential SEV-SNP VMs.
+    let replace_err = manager
+        .replace_vm(
+            "sandbox-conf-lifecycle",
+            codewire_metal_worker::types::ReplaceVmRequest {
+                expected_incarnation_uid: created.pod_uid().to_owned(),
+                support_image: None,
+            },
+        )
+        .await
+        .expect_err("confidential replace_vm must fail closed");
+    assert!(matches!(replace_err, WorkerError::InvalidRequest(_)));
+    assert!(replace_err.to_string().contains("confidential SEV-SNP"));
+
+    // 2. set_desired_size must enforce SEV-SNP memory bounds as well as disk immutability.
+    let mem_err = manager
+        .set_desired_size(
+            "sandbox-conf-lifecycle",
+            codewire_metal_worker::types::SetDesiredSizeRequest {
+                vcpus: 2,
+                memory_mib: 131_072,
+                disk_gib: 20,
+            },
+        )
+        .expect_err("out-of-bounds SEV-SNP memory_mib must be rejected");
+    assert!(matches!(mem_err, WorkerError::InvalidRequest(_)));
+    assert!(mem_err.to_string().contains("confidential SEV-SNP"));
+
+    let disk_err = manager
+        .set_desired_size(
+            "sandbox-conf-lifecycle",
+            codewire_metal_worker::types::SetDesiredSizeRequest {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 40,
+            },
+        )
+        .expect_err("disk resize on confidential VM must be rejected");
+    assert!(matches!(disk_err, WorkerError::InvalidRequest(_)));
+
+    // 3. After stop_vm, starting without a fresh ConfidentialLaunchSpec must fail closed.
+    let stopped = manager
+        .stop_vm("sandbox-conf-lifecycle")
+        .await
+        .expect("stop confidential VM");
+    assert_eq!(stopped.phase, VmPhase::Stopped);
+
+    let stale_start_err = manager
+        .start_vm("sandbox-conf-lifecycle")
+        .await
+        .expect_err("confidential start without fresh init_data must fail closed");
+    assert!(matches!(stale_start_err, WorkerError::InvalidRequest(_)));
+    assert!(stale_start_err.to_string().contains("confidential SEV-SNP"));
+
+    let app = build_router(ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("test-token".into()),
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/vms/sandbox-conf-lifecycle/start")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "POST /start with empty body must fail closed for confidential VMs"
+    );
+
+    // 4. Applying valid desired CPU/RAM on restart with fresh ConfidentialLaunchSpec
+    //    must keep burst_vcpus == None (no CPU burst overcommit on measured vCPUs).
+    manager
+        .set_desired_size(
+            "sandbox-conf-lifecycle",
+            codewire_metal_worker::types::SetDesiredSizeRequest {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 20,
+            },
+        )
+        .expect("valid confidential desired size");
+
+    let fresh_spec = ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\nboot = \"resized-2\"\n".to_owned(),
+        None,
+    )
+    .expect("fresh spec");
+    let restarted = manager
+        .start_vm_with_confidential("sandbox-conf-lifecycle", Some(fresh_spec))
+        .await
+        .expect("restart confidential VM with fresh init_data");
+    assert_eq!(restarted.phase, VmPhase::Running);
+    assert_eq!(restarted.resources.vcpus, 4);
+    assert_eq!(restarted.resources.memory_mib, 4096);
+    assert_eq!(
+        restarted.burst_vcpus, None,
+        "resized confidential SEV-SNP VM must never receive dynamic CPU burst overcommit"
+    );
+}

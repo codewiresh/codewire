@@ -278,6 +278,51 @@ pub fn stage_init_data_disk(
     Ok(final_path)
 }
 
+/// Enforce fail-closed confidential launch contract on `start_vm`:
+/// - non-confidential VMs must not receive a [`ConfidentialLaunchSpec`];
+/// - confidential SEV-SNP VMs must receive a fresh RVPS-authorized
+///   [`ConfidentialLaunchSpec`] rather than reusing a prior boot's revoked
+///   `init_data.raw` / `host_data_hex`.
+pub(crate) fn resolve_confidential_start_spec(
+    is_confidential: bool,
+    confidential_override: Option<ConfidentialLaunchSpec>,
+    vm_state_dir: &Path,
+    uid: u32,
+    gid: u32,
+    default_igvm_path: Option<&Path>,
+    previous_igvm_path: Option<&Path>,
+) -> Result<Option<ConfidentialVmmSpec>, WorkerError> {
+    match (is_confidential, confidential_override) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(WorkerError::InvalidRequest(
+            "cannot supply confidential launch spec when starting a non-confidential VM".into(),
+        )),
+        (true, None) => Err(WorkerError::InvalidRequest(
+            "confidential SEV-SNP start requires a freshly authorized confidential launch spec"
+                .into(),
+        )),
+        (true, Some(conf)) => {
+            let igvm_path = conf
+                .igvm_path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| default_igvm_path.map(Path::to_path_buf))
+                .or_else(|| previous_igvm_path.map(Path::to_path_buf))
+                .ok_or_else(|| {
+                    WorkerError::InvalidRequest(
+                        "confidential SEV-SNP start requires an admitted IGVM firmware path".into(),
+                    )
+                })?;
+            let init_data_disk_path = stage_init_data_disk(vm_state_dir, &conf, uid, gid)?;
+            Ok(Some(ConfidentialVmmSpec {
+                igvm_path,
+                host_data_hex: conf.host_data_hex,
+                init_data_disk_path,
+            }))
+        }
+    }
+}
+
 /// Read and verify a staged `CWINITD1` disk image, returning the exact
 /// unmodified raw `init_data.toml` bytes after proving `SHA-256(raw) ==
 /// expected_host_data_hex` in constant time.

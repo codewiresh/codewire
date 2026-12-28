@@ -374,3 +374,102 @@ async fn metal_driver_disk_growth_resolves_recorded_pvc_name_fallback() {
         .await
         .expect("wait_volume_capacity via recorded_pvc_name");
 }
+
+#[tokio::test]
+async fn metal_driver_replace_member_fails_closed_for_confidential_vm() {
+    use codewire_metal_worker::confidential::ConfidentialLaunchSpec;
+    use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmResources};
+
+    let token = "test-metal-conf-replace-token";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: "metal-v2-resize-node-0".to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 64,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&vmm) as _,
+        )
+        .expect("init MetalVmManager")
+        .with_igvm_path(PathBuf::from("/opt/codewire/runtime/artifacts/stage0.igvm")),
+    );
+    let conf = ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\n\"environment_id\" = \"env-conf-replace\"\n"
+            .to_owned(),
+        None,
+    )
+    .expect("confidential spec");
+    let created = manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-conf-replace".into(),
+            environment_id: "env-conf-replace".into(),
+            organization_id: "org-metal".into(),
+            claim_uid: "claim-conf-replace".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "cwmv2.daemon.conf".into(),
+            egress_token: "cwmv2.egress.conf".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: Some(conf),
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create confidential VM");
+
+    let app = build_router(ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(token.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let driver = make_driver(format!("http://{addr}"), token);
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let member = Incarnation {
+        name: created.vm_id.clone(),
+        uid: created.pod_uid().to_owned(),
+    };
+
+    let err = driver
+        .replace_member(&placement, "env-conf-replace", &member, "")
+        .await
+        .expect_err("replace_member must fail closed for confidential SEV-SNP VM");
+    assert!(
+        err.to_string().contains("confidential SEV-SNP"),
+        "expected confidential refusal, got: {err:#}"
+    );
+    let after = manager
+        .get_vm("sandbox-conf-replace")
+        .expect("VM must remain intact");
+    assert_eq!(after.pod_uid(), created.pod_uid());
+    assert_eq!(after.phase, VmPhase::Running);
+}

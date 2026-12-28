@@ -70,10 +70,14 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
-        if vm.record.confidential && desired.disk_gib != vm.record.resources.disk_gib {
-            return Err(WorkerError::InvalidRequest(
-                "disk resize is forbidden for confidential SEV-SNP VMs".into(),
-            ));
+        if vm.record.confidential {
+            if desired.disk_gib != vm.record.resources.disk_gib {
+                return Err(WorkerError::InvalidRequest(
+                    "disk resize is forbidden for confidential SEV-SNP VMs".into(),
+                ));
+            }
+            crate::confidential::validate_sev_snp_resources(desired)
+                .map_err(WorkerError::InvalidRequest)?;
         }
         if desired.disk_gib < vm.record.resources.disk_gib {
             return Err(WorkerError::InvalidRequest(format!(
@@ -527,6 +531,11 @@ impl MetalVmManager {
             Some(ShardSlot::Ready(vm)) => vm,
             _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
         };
+        if vm.record.confidential {
+            return Err(WorkerError::InvalidRequest(
+                "VM member replacement is forbidden for confidential SEV-SNP VMs".into(),
+            ));
+        }
         if vm.pending_migration.is_some() {
             return Err(WorkerError::EpochFencingViolation(format!(
                 "VM {vm_id} is staged for live migration and cannot be replaced"
@@ -610,12 +619,18 @@ impl MetalVmManager {
             return Ok(());
         };
         desired.validate().map_err(WorkerError::InvalidRequest)?;
-        let effective_vcpus = Self::effective_burst_vcpus(
-            desired.vcpus,
-            vm.dedicated_cpu,
-            self.cpu_burst_max_vcpus,
-            self.config.total_vcpus,
-        );
+        // Confidential SEV-SNP vCPU counts are measured (--cpus boot=N,max=N)
+        // and must never receive dynamic CPU burst overcommit.
+        let effective_vcpus = if vm.record.confidential {
+            desired.vcpus
+        } else {
+            Self::effective_burst_vcpus(
+                desired.vcpus,
+                vm.dedicated_cpu,
+                self.cpu_burst_max_vcpus,
+                self.config.total_vcpus,
+            )
+        };
         let effective_resources = VmResources {
             vcpus: effective_vcpus,
             ..desired

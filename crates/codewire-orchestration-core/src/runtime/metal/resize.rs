@@ -430,6 +430,9 @@ impl MetalDriver {
         if rec.pod_uid() != member.uid {
             return Ok(MemberReplacement::AlreadyReplaced);
         }
+        if rec.confidential {
+            bail!("VM member replacement is forbidden for confidential SEV-SNP VMs");
+        }
 
         let ep = &self.config.endpoints[idx];
         let url = format!(

@@ -1985,36 +1985,16 @@ impl MetalVmManager {
                     action: "start",
                 });
             }
-            if let Some(conf) = confidential_override {
-                if !vm.record.confidential {
-                    return Err(WorkerError::InvalidRequest(
-                        "cannot supply confidential launch spec when starting a non-confidential VM"
-                            .into(),
-                    ));
-                }
-                let igvm_path = conf
-                    .igvm_path
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .or_else(|| self.igvm_path.clone())
-                    .or_else(|| vm.confidential.as_ref().map(|c| c.igvm_path.clone()))
-                    .ok_or_else(|| {
-                        WorkerError::InvalidRequest(
-                            "confidential SEV-SNP start requires an admitted IGVM firmware path"
-                                .into(),
-                        )
-                    })?;
-                let init_data_disk_path = stage_init_data_disk(
-                    &vm.vm_state_dir,
-                    &conf,
-                    vm.uid_slot.uid,
-                    vm.uid_slot.gid,
-                )?;
-                vm.confidential = Some(ConfidentialVmmSpec {
-                    igvm_path,
-                    host_data_hex: conf.host_data_hex,
-                    init_data_disk_path,
-                });
+            if let Some(conf_vmm) = crate::confidential::resolve_confidential_start_spec(
+                vm.record.confidential,
+                confidential_override,
+                &vm.vm_state_dir,
+                vm.uid_slot.uid,
+                vm.uid_slot.gid,
+                self.igvm_path.as_deref(),
+                vm.confidential.as_ref().map(|c| c.igvm_path.as_path()),
+            )? {
+                vm.confidential = Some(conf_vmm);
             }
             self.apply_pending_desired_resources_locked(vm)?;
             self.reserve_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib)?;
