@@ -20,4 +20,4 @@ resources:
 
 images:
   - name: git.example.com/codewire/metal-worker
-    digest: sha256:d5a804de22500ef4bd5ab32d30be51d345e5177a5ec5b6be808ea210e022049e
+    digest: sha256:bddc607489be1d0860a208af3f5a6834143a07f6e5ec1f377ee0aedbe42b1378
