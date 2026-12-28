@@ -289,12 +289,10 @@ assert_step_if() {
 assert_step_if 'Publish the complete runtime set to Harbor without rebuilding' "steps.verdict.outputs.verified == 'true'"
 assert_step_if 'Require this commit to move Dev forward before signing' "steps.verdict.outputs.verified == 'true'"
 assert_step_if 'Sign the exact runtime set' "steps.descent-before-signing.outputs.deliver == 'true'"
-assert_step_if 'Require this commit to move Dev forward before dispatch' "steps.descent-before-signing.outputs.deliver == 'true'"
-assert_step_if 'Dispatch only the canonical source SHA' "steps.descent-before-dispatch.outputs.deliver == 'true'"
-grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.dispatched == 'true' }}" <<<"$mirror_job" ||
-  fail "mirror-runtime-images-ghcr does not gate on publish-runtime-images.outputs.dispatched == 'true'"
-grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.dispatched == 'true' }}" <<<"$scan_job" ||
-  fail "scan-runtime-images-os does not gate on publish-runtime-images.outputs.dispatched == 'true'"
+grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.signed == 'true' }}" <<<"$mirror_job" ||
+  fail "mirror-runtime-images-ghcr does not gate on publish-runtime-images.outputs.signed == 'true'"
+grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.signed == 'true' }}" <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not gate on publish-runtime-images.outputs.signed == 'true'"
 grep -Fxq "        if: \${{ steps.ghcr-mirror.outcome == 'success' }}" \
   <<<"$(step_of_job "$mirror_job" 'Sign the GHCR mirror without gating delivery')" ||
   fail "the step 'Sign the GHCR mirror without gating delivery' does not run only when steps.ghcr-mirror.outcome == 'success'"
@@ -302,7 +300,7 @@ grep -Fxq '        run: scripts/ci/deploy/require-dev-descent.sh signing' \
   <<<"$(step_of_job "$publish_job" 'Require this commit to move Dev forward before signing')" ||
   fail "the descent check before signing is not the shared descent check"
 grep -Fxq '        run: scripts/ci/deploy/require-dev-descent.sh dispatching' \
-  <<<"$(step_of_job "$publish_job" 'Require this commit to move Dev forward before dispatch')" ||
+  <<<"$(step_of_job "$manifest_publish_job" 'Require this commit to move Dev forward before dispatch')" ||
   fail "the descent check before dispatch is not the shared descent check"
 # The descent checks need main's history, not one commit.
 [[ "$(sed -n '/^    steps:$/,/^      # Main CI/p' <<<"$publish_job" | grep -Fxc '          fetch-depth: 0')" -eq 1 ]] ||
@@ -418,6 +416,30 @@ for purpose in signing dispatching; do
       fail "a Dev source off main's history blocked delivery before $purpose: $result"
   done
 done
+# --allow-current lets release-manifest publication sign the exact commit Dev
+# already runs (SHA == DEV_SHA) while still refusing commits strictly behind Dev.
+allow_current_case() {
+  local purpose="$1" dev="$2" output log
+  output="$(mktemp)"
+  log="$(mktemp)"
+  if (cd "$descent_root/repo" && env FAKE_DEV_SHA="$dev" GITHUB_SHA="$sha_b" GITHUB_OUTPUT="$output" \
+      "$descent_root/bin/scripts/ci/deploy/require-dev-descent.sh" --allow-current "$purpose") >"$log" 2>&1; then
+    printf '%s|%s\n' "$(cat "$output")" "$(cat "$log")"
+  else
+    printf 'failed|%s\n' "$(cat "$log")"
+  fi
+  rm -f -- "$output" "$log"
+}
+result="$(allow_current_case signing "$sha_b")"
+[[ "$result" == "deliver=true|descent check before signing: Dev already runs $sha_b; signing current Dev source" ]] ||
+  fail "--allow-current did not permit signing the exact commit Dev already runs: $result"
+result="$(allow_current_case signing "$sha_c")"
+[[ "$result" == "deliver=false|descent check before signing: Dev runs $sha_c, which $sha_b does not move forward; signing nothing, Dev never moves backwards" ]] ||
+  fail "--allow-current permitted a commit strictly behind Dev: $result"
+result="$(allow_current_case signing "$sha_a")"
+[[ "$result" == "deliver=true|descent check before signing: $sha_b descends from Dev's source $sha_a" ]] ||
+  fail "--allow-current did not permit a descendant of Dev: $result"
+
 # An unreadable main fails closed.
 git -C "$descent_root/repo" remote set-url origin "$descent_root/missing.git"
 [[ "$(descent_case signing "$stranded")" == failed* ]] ||
@@ -608,8 +630,11 @@ for dev_dispatch_source in \
   fi
 done
 # shellcheck disable=SC2016
-grep -Fq 'scripts/ci/deploy/dispatch-deploy-dev.sh "${GITHUB_SHA:?}"' <<<"$publish_job" ||
+grep -Fq 'scripts/ci/deploy/dispatch-deploy-dev.sh "${GITHUB_SHA:?}"' <<<"$manifest_publish_job" ||
   fail "deploy dispatch sends anything other than the workflow source SHA"
+if grep -Fq 'dispatch-deploy-dev.sh' <<<"$publish_job"; then
+  fail "publish-runtime-images must not dispatch promote-dev before release-manifest is published"
+fi
 grep -Fq 'return_run_info:true' "$ROOT/scripts/ci/deploy/dispatch-deploy-dev.sh" ||
   fail "Dev dispatch does not request its exact Forgejo run ID"
 if grep -Fq 'wait-for-deploy-run.sh' "$ROOT/scripts/ci/deploy/dispatch-deploy-dev.sh"; then
@@ -1006,17 +1031,27 @@ for job in prepare-workspace-disk-inputs build-workspace-disk publish-workspace-
   [[ "$waiting" -eq "$expected" ]] || fail "a job outside the workspace disk chain or additive manifest job waits for $job"
 done
 
-# Phase 1 additive release-manifest publication (#8904): trusted runner only,
-# non-disruptive (continue-on-error: true), gated on main CI verdict and Dev
-# descent, and signs via publish-release-manifest.py.
+# Release-manifest publication and Dev promotion dispatch (#8904): trusted
+# runner only, gated on main CI verdict, OS scan, and Dev descent (--allow-current
+# for signing, strict descent for dispatching), and dispatches promote-dev only
+# after publish-release-manifest.py publish succeeds.
 [[ -n "$manifest_publish_job" ]] || fail 'publish-release-manifest job is missing'
-grep -Fq 'continue-on-error: true' <<<"$manifest_publish_job" ||
-  fail 'Phase 1 publish-release-manifest must be non-disruptive (continue-on-error: true)'
+if grep -Fq 'continue-on-error: true' <<<"$manifest_publish_job"; then
+  fail 'publish-release-manifest must fail closed now that it gates promote-dev dispatch'
+fi
+grep -Fq 'scan-runtime-images-os' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest must wait for scan-runtime-images-os'
 grep -Fq 'main-ci-verdict.py check' <<<"$manifest_publish_job" ||
   fail 'publish-release-manifest does not read main CI verdict'
-grep -Fq 'scripts/ci/deploy/require-dev-descent.sh signing' <<<"$manifest_publish_job" ||
-  fail 'publish-release-manifest does not check Dev descent before signing'
+grep -Fq 'scripts/ci/deploy/require-dev-descent.sh --allow-current signing' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not allow current Dev source when signing'
 grep -Fq 'scripts/ci/images/publish-release-manifest.py publish' <<<"$manifest_publish_job" ||
   fail 'publish-release-manifest does not publish through publish-release-manifest.py'
+grep -Fxq "        if: \${{ steps.publish-manifest.outcome == 'success' }}" \
+  <<<"$(step_of_job "$manifest_publish_job" 'Require this commit to move Dev forward before dispatch')" ||
+  fail 'publish-release-manifest does not gate dispatch descent check on manifest publication'
+grep -Fxq "        if: \${{ steps.descent-before-dispatch.outputs.deliver == 'true' }}" \
+  <<<"$(step_of_job "$manifest_publish_job" 'Dispatch only the canonical source SHA')" ||
+  fail 'publish-release-manifest does not gate promote-dev dispatch on descent check'
 
 printf '[test-deploy-dev] SHA-only dispatch contract passed\n'

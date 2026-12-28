@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Report whether this workflow's commit still moves Dev forward (#2892).
 #
-#   require-dev-descent.sh signing|dispatching
+#   require-dev-descent.sh [--allow-current] signing|dispatching
 #
 # Deploy Dev signs a runtime set, and dispatches its commit to promote-dev,
 # only while the commit is a proper descendant of the source Dev runs now. It
@@ -24,8 +24,15 @@ fail() {
   exit 1
 }
 
+allow_current=false
+if [[ "${1:-}" == --allow-current ]]; then
+  allow_current=true
+  shift
+fi
+readonly allow_current
+
 [[ $# -eq 1 && ( "$1" == signing || "$1" == dispatching ) ]] || {
-  echo 'Usage: require-dev-descent.sh signing|dispatching' >&2
+  echo 'Usage: require-dev-descent.sh [--allow-current] signing|dispatching' >&2
   exit 2
 }
 readonly purpose="$1"
@@ -67,8 +74,13 @@ is_ancestor() {
 }
 
 if [[ "$dev_sha" == "$sha" ]]; then
-  echo 'deliver=false' >>"$GITHUB_OUTPUT"
-  printf 'descent check before %s: Dev already runs %s; %s nothing\n' "$purpose" "$sha" "$purpose"
+  if [[ "$allow_current" == true ]]; then
+    echo 'deliver=true' >>"$GITHUB_OUTPUT"
+    printf 'descent check before %s: Dev already runs %s; %s current Dev source\n' "$purpose" "$sha" "$purpose"
+  else
+    echo 'deliver=false' >>"$GITHUB_OUTPUT"
+    printf 'descent check before %s: Dev already runs %s; %s nothing\n' "$purpose" "$sha" "$purpose"
+  fi
 elif [ "$dev_present" = true ] && is_ancestor "$dev_sha" "$sha"; then
   echo 'deliver=true' >>"$GITHUB_OUTPUT"
   printf "descent check before %s: %s descends from Dev's source %s\n" "$purpose" "$sha" "$dev_sha"

@@ -62,8 +62,11 @@ METAL_WORKER_SIGN_JOB = "Sign the metal-worker image"
 METAL_WORKER_SIGNED = ("Verified and signed the exact metal-worker image", "metal-worker image already signed")
 POD_RUNTIME_SIGN_JOB = "Sign the pod-runtime image"
 POD_RUNTIME_SIGNED = ("Verified and signed the exact pod-runtime image", "pod-runtime image already signed")
-# dispatch-deploy-dev.sh prints this once promote-dev accepted the commit.
+# dispatch-deploy-dev.sh prints this once promote-dev accepted the commit;
+# sign-runtime-image-set.sh prints RUNTIME_SIGNED once publish-runtime-images
+# signed the core five-image set (dispatch now follows release-manifest publish).
 DELIVERED = "[dispatch-deploy-dev] accepted canonical source {sha} as deploy run"
+RUNTIME_SIGNED = "Verified and signed the exact five-image runtime set in Harbor"
 DEFAULT_WAIT_SECONDS = 600
 DEFAULT_POLL_SECONDS = 15
 
@@ -166,7 +169,8 @@ def trigger(
                     f"it reads this verdict itself when it runs")
                 return 0
             if state == "success" or state == "failure":
-                if DELIVERED.format(sha=sha) in api.get_text(f"/actions/jobs/{job_id}/logs"):
+                logs = api.get_text(f"/actions/jobs/{job_id}/logs")
+                if DELIVERED.format(sha=sha) in logs or (state == "success" and RUNTIME_SIGNED in logs):
                     log(f"Deploy Dev run {run_id}'s publish job {job_id} already delivered {sha}")
                     return 0
                 if refused:
