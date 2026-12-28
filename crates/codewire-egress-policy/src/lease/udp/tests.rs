@@ -321,6 +321,71 @@ fn replace_intercepts_and_policy_report_revoked_established_udp_flows() {
 }
 
 #[test]
+fn udp_not_carried_precedes_protected_address_when_policy_disallows_udp() {
+    let protected_targets = [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 10)),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        PUBLIC_IP,
+    ];
+    let host_addresses = HostAddressSet::new([], [PUBLIC_IP]).unwrap();
+
+    // (a) Built-in policies do not carry outbound UDP, so UDP probes to
+    // protected or host-refused addresses are strictly refused as
+    // `UdpNotCarried` rather than `ProtectedAddress`.
+    for builtin in BuiltinPolicy::ALL {
+        let policy = builtin.compile();
+        assert!(!policy.allows_any_udp(), "{builtin} must not opt into UDP");
+        let mut table = EgressLeaseTable::new(policy);
+        table.set_host_addresses(host_addresses.clone());
+        for target in protected_targets {
+            let refusal = table
+                .admit_udp(target, 56_991, RouteClass::General, LeaseInstant::ZERO)
+                .unwrap()
+                .expect_err("non-UDP policy must refuse UDP to protected address");
+            assert_eq!(
+                refusal.reason,
+                RefusalReason::UdpNotCarried,
+                "{builtin} target {target}"
+            );
+        }
+        assert_eq!(
+            table.refusal_counts().get(RefusalReason::ProtectedAddress),
+            0,
+            "{builtin} must not count non-carried UDP as protected_address"
+        );
+        assert_eq!(
+            table.refusal_counts().get(RefusalReason::UdpNotCarried),
+            protected_targets.len() as u64,
+            "{builtin} must count all refused probes as udp_not_carried"
+        );
+    }
+
+    // (b) Once a policy opts into outbound UDP, protected and host-refused
+    // addresses are strictly refused with `ProtectedAddress`.
+    let mut udp_table = EgressLeaseTable::new(broad_udp_policy());
+    udp_table.set_host_addresses(host_addresses);
+    for target in protected_targets {
+        let refusal = udp_table
+            .admit_udp(target, 56_991, RouteClass::General, LeaseInstant::ZERO)
+            .unwrap()
+            .expect_err("UDP-enabled policy must refuse protected address");
+        assert_eq!(
+            refusal.reason,
+            RefusalReason::ProtectedAddress,
+            "UDP-enabled target {target}"
+        );
+    }
+    assert_eq!(
+        udp_table
+            .refusal_counts()
+            .get(RefusalReason::ProtectedAddress),
+        protected_targets.len() as u64
+    );
+}
+
+#[test]
 fn platform_peers_never_admit_udp() {
     let policy = CompiledPolicy::locked_with_platform_peers(&[SocketAddrV4::new(
         Ipv4Addr::new(10, 96, 0, 10),
@@ -338,7 +403,7 @@ fn platform_peers_never_admit_udp() {
         )
         .unwrap()
         .expect_err("platform peers are TCP-only and must refuse UDP");
-    assert_eq!(refusal.reason, RefusalReason::ProtectedAddress);
+    assert_eq!(refusal.reason, RefusalReason::UdpNotCarried);
 }
 
 #[test]

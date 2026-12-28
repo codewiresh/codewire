@@ -83,16 +83,19 @@ impl EgressLeaseTable {
     /// active DNS lease evidence.
     ///
     /// Enforcement order:
-    /// 1. Protected and host/refused addresses (`HostAddressSet`, RFC1918,
-    ///    loopback, link-local, metadata, etc.) are always refused first,
-    ///    identically to TCP.
-    /// 2. Any destination whose address is attributed to a hostname bound for
-    ///    front-door interception on `port` (such as UDP 443 / QUIC for model
-    ///    providers, GitHub, or host-bound secret hosts) is refused as
-    ///    [`RefusalReason::UdpNotCarried`] before any allow rule, so HTTP/3
-    ///    clients fall back to intercepted TCP HTTPS.
-    /// 3. Policies without any UDP allow rule (including built-ins `open`,
-    ///    `web`, and `locked`) refuse with [`RefusalReason::UdpNotCarried`].
+    /// 1. Policies without any UDP allow rule (including built-ins `open`,
+    ///    `web`, and `locked`) refuse all non-DNS UDP with
+    ///    [`RefusalReason::UdpNotCarried`] before address classification, so
+    ///    background UDP probes to peer RFC1918 endpoints (such as managed
+    ///    tailnet discovery) do not surface as protected-address bursts.
+    /// 2. Whenever a policy opts into outbound UDP, protected and host/refused
+    ///    addresses (`HostAddressSet`, RFC1918, loopback, link-local,
+    ///    metadata, etc.) are always refused first, identically to TCP.
+    /// 3. Raw workload UDP on port 53 and any destination whose address is
+    ///    attributed to a hostname bound for front-door interception on `port`
+    ///    (such as UDP 443 / QUIC for model providers, GitHub, or host-bound
+    ///    secret hosts) are refused as [`RefusalReason::UdpNotCarried`] before
+    ///    any allow rule, so HTTP/3 clients fall back to intercepted TCP HTTPS.
     /// 4. Direct CIDR allow rules and active/expired DNS-attributed named
     ///    rules are evaluated deny-first, identically to TCP.
     pub fn admit_udp_or_expired(
@@ -104,6 +107,9 @@ impl EgressLeaseTable {
     ) -> Result<UdpVerdict, LeaseError> {
         self.purge_expired(now);
         let direct_request = EgressRequest::udp(address, port, None, route_class)?;
+        if !self.policy.allows_any_udp() {
+            return Ok(UdpVerdict::Refused(self.refuse_udp()));
+        }
         if let Some(class) = self.host_addresses.classify(address) {
             let decision = self
                 .policy
@@ -134,11 +140,6 @@ impl EgressLeaseTable {
             let decision = self.policy.deny(DecisionReason::InterceptBinding, None);
             return Ok(UdpVerdict::Refused(
                 self.refuse(RefusalReason::UdpNotCarried, decision),
-            ));
-        }
-        if !self.policy.allows_any_udp() {
-            return Ok(UdpVerdict::Refused(
-                self.refuse(RefusalReason::UdpNotCarried, direct_decision),
             ));
         }
         // On any port present in InterceptSet, broad CIDR rules (0.0.0.0/0,
