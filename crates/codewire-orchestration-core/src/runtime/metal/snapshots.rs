@@ -811,29 +811,12 @@ impl MetalDriver {
         required_endpoint: Option<usize>,
         sync_live_restore: bool,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
-        let cursor = self.pick_endpoint_index();
-        let mut candidates = match required_endpoint {
-            Some(req_idx) => vec![req_idx],
-            None => {
-                self.scheduler
-                    .rank_candidates(
-                        &self.client,
-                        &self.config,
-                        &req.organization_id,
-                        req.resources,
-                        req.image_ref.as_deref(),
-                        req.nested_kvm,
-                        false,
-                        cursor,
-                    )
-                    .await
-            }
-        };
-
         let mut last_err: Option<anyhow::Error> = None;
         let mut tried_local: Option<usize> = None;
 
-        // 1. Local-hit fast path: prefer originating node if eligible.
+        // 1. Local-hit fast path: prefer originating node if eligible BEFORE
+        // ranking all remote candidates so same-node restores skip multi-node
+        // scheduler work.
         if let Some(lidx) = local_idx
             && required_endpoint.is_none_or(|r| r == lidx)
             && self
@@ -869,6 +852,25 @@ impl MetalDriver {
                 }
             }
         }
+
+        let cursor = self.pick_endpoint_index();
+        let mut candidates = match required_endpoint {
+            Some(req_idx) => vec![req_idx],
+            None => {
+                self.scheduler
+                    .rank_candidates(
+                        &self.client,
+                        &self.config,
+                        &req.organization_id,
+                        req.resources,
+                        req.image_ref.as_deref(),
+                        req.nested_kvm,
+                        false,
+                        cursor,
+                    )
+                    .await
+            }
+        };
 
         // Remove the originating node if we already tried and failed it.
         if let Some(lidx) = tried_local {

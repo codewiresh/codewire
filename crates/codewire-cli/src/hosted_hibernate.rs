@@ -34,7 +34,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codewire_daemon::WorkspaceBindingConfig;
 use codewire_daemon::app_ports::AppPortsSender;
@@ -54,8 +54,24 @@ use crate::hosted_binding::{self, BindTiming, BindingClient, BindingRoots};
 use crate::hosted_egress::{self, EgressHandle};
 
 const RESTORE_SETTINGS_POLL: Duration = Duration::from_millis(5);
-const REBIND_OK_ATTEMPTS: u32 = 10;
-const REBIND_OK_RETRY: Duration = Duration::from_millis(200);
+const REBIND_OK_ATTEMPTS: u32 = 12;
+
+fn ms_u64(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Exponential backoff for `rebind-ok\n` retries over vsock 7784 so transient
+/// host-listener startup races recover in ~10 ms instead of sleeping a flat
+/// 200 ms, while preserving >1.5 s total retry budget under host load.
+fn rebind_ok_retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_millis(10),
+        2 => Duration::from_millis(25),
+        3 => Duration::from_millis(50),
+        4 => Duration::from_millis(100),
+        _ => Duration::from_millis(200),
+    }
+}
 
 pub(crate) struct AccessTask {
     shutdown: watch::Sender<bool>,
@@ -110,6 +126,7 @@ struct PendingInlineAck {
     pod_uid: String,
     operation_generation: u64,
     host_public_key_openssh: Option<String>,
+    defaults_generation: Option<i64>,
 }
 
 struct PendingAccess {
@@ -149,22 +166,29 @@ impl HostedHibernate {
     }
 
     async fn rebind_after_restore(&self) -> Result<ReboundIdentity, String> {
+        let t_total = Instant::now();
         let min_generation = self.last_restore_generation.load(Ordering::SeqCst);
+        let t_settings = Instant::now();
         let settings =
             wait_for_restore_settings(&self.restore_settings_path, min_generation).await?;
+        let wait_settings_elapsed = t_settings.elapsed();
 
         // Shut down the old Pod's workspace access (SSH :2222, tailnet, Mesh)
         // and stop the old Pod's broker egress stream before binding as the
         // new Pod. Fail re-bind closed (aborting the stuck task) if access
         // shutdown times out.
+        let t_stop = Instant::now();
         if let Some(old_access) = self.access.lock().await.take() {
             old_access.stop().await?;
         }
         if let Some(handle) = self.config.egress.as_ref() {
             handle.stop_stream();
         }
+        let stop_access_elapsed = t_stop.elapsed();
 
+        let t_prepare = Instant::now();
         let mut prepared = self.prepare_restored_binding(&settings).await?;
+        let prepare_elapsed = t_prepare.elapsed();
         let egress_settings = prepared.egress_settings.take();
 
         // Fast path for non-credentialed live snapshot/fork restores (#8109):
@@ -173,12 +197,14 @@ impl HostedHibernate {
         // locally in ~1 ms and restart broker egress asynchronously in the
         // background instead of blocking `rebind-ok\n` on `BindWorkspace` +
         // `EgressService.Admit` network round-trips.
+        let t_inline = Instant::now();
         if let Some(bound) = try_inline_restore_binding(
             &prepared.restored_config,
             self.config.inline_binding_pubkey.as_deref(),
         )
         .await
         {
+            let inline_verify_elapsed = t_inline.elapsed();
             if let (Some(handle), Some(egress_settings)) =
                 (self.config.egress.as_ref().map(Arc::clone), egress_settings)
                 && !self.config.carried
@@ -208,9 +234,21 @@ impl HostedHibernate {
                     }
                 });
             }
-            return self
+            let t_finalize = Instant::now();
+            let rebound = self
                 .finalize_restored_binding(&settings, prepared, bound, None, true)
-                .await;
+                .await?;
+            tracing::info!(
+                from_inline = true,
+                wait_settings_ms = ms_u64(wait_settings_elapsed),
+                stop_access_ms = ms_u64(stop_access_elapsed),
+                prepare_ms = ms_u64(prepare_elapsed),
+                inline_verify_ms = ms_u64(inline_verify_elapsed),
+                finalize_ms = ms_u64(t_finalize.elapsed()),
+                total_ms = ms_u64(t_total.elapsed()),
+                "post-restore daemon rebind completed"
+            );
+            return Ok(rebound);
         }
 
         // Run `BindWorkspace` (over `pod_dial`) and broker egress restart
@@ -224,6 +262,7 @@ impl HostedHibernate {
         // Running them sequentially in either order deadlocks; running them
         // concurrently resolves the two-step handshake while keeping ports
         // 7777/2222 and PlatformQuiet closed until both pass.
+        let t_bind = Instant::now();
         let (bound, trust) = run_bind_and_broker_egress_concurrently(
             hosted_binding::bind_until_accepted(&prepared.client, &prepared.restored_config),
             async {
@@ -247,9 +286,23 @@ impl HostedHibernate {
             },
         )
         .await?;
+        let bind_and_egress_elapsed = t_bind.elapsed();
 
-        self.finalize_restored_binding(&settings, prepared, bound, trust, false)
-            .await
+        let t_finalize = Instant::now();
+        let rebound = self
+            .finalize_restored_binding(&settings, prepared, bound, trust, false)
+            .await?;
+        tracing::info!(
+            from_inline = false,
+            wait_settings_ms = ms_u64(wait_settings_elapsed),
+            stop_access_ms = ms_u64(stop_access_elapsed),
+            prepare_ms = ms_u64(prepare_elapsed),
+            bind_and_egress_ms = ms_u64(bind_and_egress_elapsed),
+            finalize_ms = ms_u64(t_finalize.elapsed()),
+            total_ms = ms_u64(t_total.elapsed()),
+            "post-restore daemon rebind completed"
+        );
+        Ok(rebound)
     }
 
     async fn prepare_restored_binding(
@@ -462,11 +515,17 @@ impl HostedHibernate {
         );
         let identity_tokens = self.config.identity_tokens.clone();
 
+        let defaults_generation = bound
+            .defaults
+            .is_none()
+            .then(|| i64::try_from(bound.binding.operation_generation()).ok())
+            .flatten();
         let inline_ack = from_inline.then(|| PendingInlineAck {
             environment_id: bound.binding.environment_id().to_string(),
             pod_uid: prepared.restored_config.pod_uid().to_owned(),
             operation_generation: bound.binding.operation_generation(),
             host_public_key_openssh: recorded_host_key.clone(),
+            defaults_generation,
         });
 
         // Hold the new workspace access (fresh per-generation SSH host key +
@@ -514,7 +573,7 @@ impl HostedHibernate {
                 ack.operation_generation,
                 ack.host_public_key_openssh.as_deref(),
                 false,
-                None,
+                ack.defaults_generation,
                 true,
                 None,
             );
@@ -562,11 +621,19 @@ impl HibernatePlatform for HostedHibernate {
 
     fn on_rebind_serving(&self) -> Pending<'_, ()> {
         Box::pin(async {
+            let t_serving = Instant::now();
             self.start_rebound_access().await;
+            let start_access_elapsed = t_serving.elapsed();
+            let t_notify = Instant::now();
             for attempt in 1..=REBIND_OK_ATTEMPTS {
                 match codewire_vmm_guest_probe::hosted_control::notify_rebind_complete().await {
                     Ok(true) => {
-                        tracing::info!("notified Pod runtime that post-restore re-bind succeeded");
+                        tracing::info!(
+                            attempt,
+                            start_access_ms = ms_u64(start_access_elapsed),
+                            rebind_ok_ms = ms_u64(t_notify.elapsed()),
+                            "notified Pod runtime that post-restore re-bind succeeded"
+                        );
                         return;
                     }
                     Ok(false) => {
@@ -585,7 +652,7 @@ impl HibernatePlatform for HostedHibernate {
                     }
                 }
                 if attempt < REBIND_OK_ATTEMPTS {
-                    tokio::time::sleep(REBIND_OK_RETRY).await;
+                    tokio::time::sleep(rebind_ok_retry_delay(attempt)).await;
                 }
             }
         })

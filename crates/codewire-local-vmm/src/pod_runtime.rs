@@ -1237,7 +1237,11 @@ async fn try_restore_pending(
         }
     }
     let vmm_sha = attempt.runner.vmm_identity().1;
-    let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
+    let snapshot_checkpoint::AdmittedPendingRestore {
+        kind: restore_kind,
+        record,
+        state_bytes,
+    } = match snapshot_checkpoint::admit_pending_restore_with_state_bytes(
         attempt.engine_root,
         attempt.settings,
         snapshot_checkpoint::RestoreAdmission {
@@ -1265,7 +1269,7 @@ async fn try_restore_pending(
         attempt.engine_root,
         attempt.image,
         attempt.catalog.to_owned(),
-        Some(record.to_restore_boot()),
+        Some(record.to_admitted_restore_boot(state_bytes)),
         attempt.host_tailnet.is_some(),
     ) {
         Ok(request) => request,

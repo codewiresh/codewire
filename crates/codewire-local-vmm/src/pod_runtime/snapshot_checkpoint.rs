@@ -196,18 +196,36 @@ pub(super) struct RestoreAdmission<'a> {
     pub current_vmm_sha256: &'a str,
 }
 
+pub(super) struct AdmittedPendingRestore {
+    pub kind: RestoreKind,
+    pub record: HibernateRecord,
+    pub state_bytes: u64,
+}
+
 /// Admits either a pending hibernate restore (`hibernate/`) or a pending live
 /// snapshot checkpoint restore (`snapshot-checkpoint/`) when
 /// `CODEWIRE_VM_RESTORE_GENERATION` is set.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn admit_pending_restore(
     engine_root: &Path,
     settings: &PodSettings,
     admission: RestoreAdmission<'_>,
 ) -> Result<(RestoreKind, HibernateRecord), (RestoreKind, FallbackReason)> {
+    admit_pending_restore_with_state_bytes(engine_root, settings, admission)
+        .map(|admitted| (admitted.kind, admitted.record))
+}
+
+/// Like [`admit_pending_restore`], also returning the SHA-256-verified byte
+/// length of `state.json` so `restore_command` does not hash `state.json` twice.
+pub(super) fn admit_pending_restore_with_state_bytes(
+    engine_root: &Path,
+    settings: &PodSettings,
+    admission: RestoreAdmission<'_>,
+) -> Result<AdmittedPendingRestore, (RestoreKind, FallbackReason)> {
     let has_hibernate = path_present(&engine_root.join(HIBERNATE_DIR_NAME));
     let has_snapshot = path_present(&engine_root.join(SNAPSHOT_CHECKPOINT_DIR_NAME));
     if has_hibernate {
-        return hibernate::admit_hibernate_restore(
+        return hibernate::admit_hibernate_restore_with_state_bytes(
             engine_root,
             settings,
             admission.image_disk_id,
@@ -216,7 +234,11 @@ pub(super) fn admit_pending_restore(
             admission.expected_generation,
             admission.current_vmm_sha256,
         )
-        .map(|record| (RestoreKind::Hibernate, record))
+        .map(|(record, state_bytes)| AdmittedPendingRestore {
+            kind: RestoreKind::Hibernate,
+            record,
+            state_bytes,
+        })
         .map_err(|reason| {
             clear_all_restore_artifacts(engine_root);
             (RestoreKind::Hibernate, reason)
@@ -224,7 +246,11 @@ pub(super) fn admit_pending_restore(
     }
     if has_snapshot {
         return admit_snapshot_restore(engine_root, settings, admission)
-            .map(|record| (RestoreKind::Snapshot, record))
+            .map(|(record, state_bytes)| AdmittedPendingRestore {
+                kind: RestoreKind::Snapshot,
+                record,
+                state_bytes,
+            })
             .map_err(|reason| {
                 clear_all_restore_artifacts(engine_root);
                 (RestoreKind::Snapshot, reason)
@@ -241,8 +267,8 @@ pub(super) fn admit_snapshot_restore(
     engine_root: &Path,
     settings: &PodSettings,
     admission: RestoreAdmission<'_>,
-) -> Result<HibernateRecord, FallbackReason> {
-    let record = admit_record_in(
+) -> Result<(HibernateRecord, u64), FallbackReason> {
+    let (record, state_bytes) = admit_record_in(
         engine_root,
         SNAPSHOT_CHECKPOINT_DIR_NAME,
         CHECKPOINT_SNAPSHOT,
@@ -252,7 +278,7 @@ pub(super) fn admit_snapshot_restore(
     if stage_snapshot_into_input(engine_root).is_err() {
         return Err(FallbackReason::DamagedMemoryFile);
     }
-    Ok(record)
+    Ok((record, state_bytes))
 }
 
 fn stage_snapshot_into_input(engine_root: &Path) -> io::Result<()> {

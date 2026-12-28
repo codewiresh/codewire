@@ -1052,13 +1052,10 @@ pub(super) async fn stop_awake<V: PausableVm, T>(
 /// Every connection must start with `expected_preface` (#8584) so direct
 /// unprivileged guest `AF_VSOCK` connections bypassing guest PID 1's `0600`
 /// Unix socket relay are rejected fail-closed.
-pub(super) fn listen<V: PausableVm>(
-    vsock_socket: &Path,
-    suspender: Arc<Suspender<V>>,
-    hibernate: Arc<HibernateControl>,
-    bound_notify: Option<Arc<tokio::sync::Notify>>,
-    expected_preface: VsockRelayPreface,
-) -> std::io::Result<tokio::task::JoinHandle<()>> {
+/// Binds the private host-side Unix socket for vsock port 7784 so guest
+/// `rebind-ok\n` connections queue in the kernel immediately on restore thaw
+/// without racing `listen_with_listener`.
+pub(super) fn bind_listener(vsock_socket: &Path) -> std::io::Result<(UnixListener, PathBuf)> {
     let path = super::guest_log::host_socket(vsock_socket, HOSTED_SUSPEND_VSOCK_PORT);
     // A socket left by this Pod's last boot would refuse the bind.
     match std::fs::remove_file(&path) {
@@ -1067,13 +1064,41 @@ pub(super) fn listen<V: PausableVm>(
     }
     let listener = UnixListener::bind(&path)?;
     crate::linux::path::set_socket_private(&path).map_err(std::io::Error::other)?;
-    Ok(tokio::spawn(serve(
+    Ok((listener, path))
+}
+
+/// Starts serving sleep/hibernate/rebind control on a pre-bound `listener`.
+pub(super) fn listen_with_listener<V: PausableVm>(
+    listener: UnixListener,
+    suspender: Arc<Suspender<V>>,
+    hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
+    expected_preface: VsockRelayPreface,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(serve(
         listener,
         suspender,
         hibernate,
         bound_notify,
         expected_preface,
-    )))
+    ))
+}
+
+pub(super) fn listen<V: PausableVm>(
+    vsock_socket: &Path,
+    suspender: Arc<Suspender<V>>,
+    hibernate: Arc<HibernateControl>,
+    bound_notify: Option<Arc<tokio::sync::Notify>>,
+    expected_preface: VsockRelayPreface,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    let (listener, _path) = bind_listener(vsock_socket)?;
+    Ok(listen_with_listener(
+        listener,
+        suspender,
+        hibernate,
+        bound_notify,
+        expected_preface,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

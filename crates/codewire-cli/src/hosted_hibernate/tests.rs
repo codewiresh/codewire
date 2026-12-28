@@ -251,3 +251,19 @@ async fn inline_restore_binding_accepts_non_intercepted_and_falls_back_on_interc
         "intercepted inline restore must fall back to synchronous BindWorkspace + egress handshake"
     );
 }
+
+#[test]
+fn rebind_ok_retry_delay_uses_fast_initial_backoff_and_bounded_window() {
+    assert_eq!(rebind_ok_retry_delay(1), Duration::from_millis(10));
+    assert_eq!(rebind_ok_retry_delay(2), Duration::from_millis(25));
+    assert_eq!(rebind_ok_retry_delay(3), Duration::from_millis(50));
+    assert_eq!(rebind_ok_retry_delay(4), Duration::from_millis(100));
+    assert_eq!(rebind_ok_retry_delay(5), Duration::from_millis(200));
+    assert_eq!(rebind_ok_retry_delay(11), Duration::from_millis(200));
+
+    let total_retry_budget: Duration = (1..REBIND_OK_ATTEMPTS).map(rebind_ok_retry_delay).sum();
+    assert!(
+        total_retry_budget >= Duration::from_millis(1_500),
+        "total retry budget {total_retry_budget:?} must stay >= 1.5s under host load"
+    );
+}

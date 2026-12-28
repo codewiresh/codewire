@@ -2140,3 +2140,73 @@ async fn vsock_7784_rejects_unauthorized_direct_connections_and_accepts_authenti
     assert!(suspender.is_paused().await);
     assert_eq!(vm.calls(), ["pause"]);
 }
+
+#[tokio::test]
+async fn prebound_suspend_listener_accepts_queued_rebind_ok_and_rejects_bad_preface() {
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    let hibernate = Arc::new(HibernateControl::awaiting_rebind());
+
+    let dir = tempfile::tempdir().unwrap();
+    let vsock_socket = dir.path().join("vsock.sock");
+    let expected = VsockRelayPreface::derive(
+        &"a".repeat(64),
+        Uuid::from_u128(1),
+        1,
+        HOSTED_SUSPEND_VSOCK_PORT,
+    )
+    .unwrap();
+    let bad_preface = VsockRelayPreface::derive(
+        &"b".repeat(64),
+        Uuid::from_u128(1),
+        1,
+        HOSTED_SUSPEND_VSOCK_PORT,
+    )
+    .unwrap();
+
+    // Pre-bind `<vsock_socket>_7784` BEFORE spawning `listen_with_listener`.
+    let (listener, sock_path) = bind_listener(&vsock_socket).unwrap();
+
+    // Queue a bad-preface connection followed by a valid `rebind-ok\n`
+    // connection before the accept loop has started (simulating a guest that
+    // finishes inline rebind while `start_hosted_restored` is still returning).
+    let mut bad_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    write_preface(&mut bad_stream, &bad_preface).await.unwrap();
+    bad_stream
+        .write_all(HOSTED_REBIND_COMPLETE_REQUEST)
+        .await
+        .unwrap();
+
+    let mut good_stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    write_preface(&mut good_stream, &expected).await.unwrap();
+    good_stream
+        .write_all(HOSTED_REBIND_COMPLETE_REQUEST)
+        .await
+        .unwrap();
+
+    // Now attach the listener and prove the bad preface is rejected while the
+    // valid queued `rebind-ok\n` succeeds immediately on attempt #1.
+    let task = listen_with_listener(
+        listener,
+        Arc::clone(&suspender),
+        Arc::clone(&hibernate),
+        None,
+        expected,
+    );
+
+    let mut bad_reply = Vec::new();
+    let _ = tokio::time::timeout(BOUND, bad_stream.read_to_end(&mut bad_reply))
+        .await
+        .expect("bad-preface queued connection hung");
+    assert!(bad_reply.is_empty(), "bad preface must be rejected");
+
+    let mut good_reply = Vec::new();
+    tokio::time::timeout(BOUND, good_stream.read_to_end(&mut good_reply))
+        .await
+        .expect("queued valid rebind-ok hung")
+        .unwrap();
+    assert_eq!(good_reply, b"ok\n");
+    assert!(hibernate.is_rebound());
+
+    task.abort();
+}

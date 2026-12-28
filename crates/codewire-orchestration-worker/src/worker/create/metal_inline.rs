@@ -1130,7 +1130,7 @@ fn missing_inline_front_door_hosts(
 /// completed inline binding, reported `daemon_ready`, and reported a positive
 /// `defaults_generation` matching this claim's `operation_generation` (#8109).
 /// Fails closed (`None`) so older workers/guests fall back to the daemon tunnel.
-fn inline_daemon_readiness_from_claim(
+pub(super) fn inline_daemon_readiness_from_claim(
     created: &crate::runtime::ClaimCreated,
 ) -> Option<DaemonReadiness> {
     if !created.inline_bound || !created.daemon_ready {

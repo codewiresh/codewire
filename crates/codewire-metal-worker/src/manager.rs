@@ -1502,6 +1502,7 @@ impl MetalVmManager {
                     uid_slot.uid,
                     uid_slot.gid,
                     *requested_gen,
+                    guard.dm_thin_vm_id.is_some(),
                 ) {
                     self.vmm.cleanup_restored_volume_root(&req.vm_id);
                     return Err(err);

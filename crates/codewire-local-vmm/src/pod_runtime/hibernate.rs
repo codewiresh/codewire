@@ -102,7 +102,20 @@ pub(super) struct HibernateRecord {
 }
 
 impl HibernateRecord {
+    #[cfg(test)]
     pub(super) fn to_restore_boot(&self) -> RestoreBoot {
+        self.to_restore_boot_inner(None)
+    }
+
+    /// Builds a [`RestoreBoot`] after [`admit_record_in`] has already verified
+    /// `state.json`'s SHA-256 and exact byte length under `PrivateRoot`, so
+    /// `restore_command` validates `state.json`'s regular-file mode and exact
+    /// byte length without re-hashing megabytes a second time.
+    pub(super) fn to_admitted_restore_boot(&self, verified_state_bytes: u64) -> RestoreBoot {
+        self.to_restore_boot_inner(Some(verified_state_bytes))
+    }
+
+    fn to_restore_boot_inner(&self, verified_state_bytes: Option<u64>) -> RestoreBoot {
         RestoreBoot {
             checkpoint_id: self.checkpoint_id,
             source_environment_id: POD_VM_ID,
@@ -126,8 +139,8 @@ impl HibernateRecord {
             }),
             bound_secrets: Default::default(),
             state_identity: None,
-            state_bytes: None,
-            sealed_verified: false,
+            state_bytes: verified_state_bytes,
+            sealed_verified: verified_state_bytes.is_some(),
         }
     }
 }
@@ -449,6 +462,7 @@ pub(super) fn clear_vm_checkpoint_entries(engine_root: &Path) {
 /// restored at most once. On any mismatch or corruption, clears all hibernate
 /// artifacts and returns `Err(FallbackReason)` so the caller falls back to a
 /// clean cold boot from disks.
+#[cfg(test)]
 pub(super) fn admit_hibernate_restore(
     engine_root: &Path,
     settings: &PodSettings,
@@ -458,6 +472,27 @@ pub(super) fn admit_hibernate_restore(
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
+    admit_hibernate_restore_with_state_bytes(
+        engine_root,
+        settings,
+        image_disk_id,
+        build_id,
+        root_generation,
+        expected_generation,
+        current_vmm_sha256,
+    )
+    .map(|(record, _)| record)
+}
+
+pub(super) fn admit_hibernate_restore_with_state_bytes(
+    engine_root: &Path,
+    settings: &PodSettings,
+    image_disk_id: &str,
+    build_id: &str,
+    root_generation: &str,
+    expected_generation: u64,
+    current_vmm_sha256: &str,
+) -> Result<(HibernateRecord, u64), FallbackReason> {
     let result = admit_hibernate_restore_inner(
         engine_root,
         settings,
@@ -507,7 +542,7 @@ fn admit_hibernate_restore_inner(
     root_generation: &str,
     expected_generation: u64,
     current_vmm_sha256: &str,
-) -> Result<HibernateRecord, FallbackReason> {
+) -> Result<(HibernateRecord, u64), FallbackReason> {
     admit_record_in(
         engine_root,
         HIBERNATE_DIR_NAME,
@@ -529,7 +564,7 @@ pub(super) fn admit_record_in(
     checkpoint_subdir: &str,
     settings: &PodSettings,
     admission: super::snapshot_checkpoint::RestoreAdmission<'_>,
-) -> Result<HibernateRecord, FallbackReason> {
+) -> Result<(HibernateRecord, u64), FallbackReason> {
     let super::snapshot_checkpoint::RestoreAdmission {
         image_disk_id,
         build_id,
@@ -649,13 +684,14 @@ pub(super) fn admit_record_in(
     }
     let config_sha = sha256_regular_file(&ckpt_root.path().join("config.json"))
         .map_err(|_| FallbackReason::DamagedMemoryFile)?;
-    let state_sha = sha256_regular_file(&ckpt_root.path().join("state.json"))
-        .map_err(|_| FallbackReason::DamagedMemoryFile)?;
+    let (state_sha, state_bytes) =
+        sha256_regular_file_with_len(&ckpt_root.path().join("state.json"))
+            .map_err(|_| FallbackReason::DamagedMemoryFile)?;
     if config_sha != record.config_sha256 || state_sha != record.state_sha256 {
         return Err(FallbackReason::DamagedMemoryFile);
     }
 
-    Ok(record)
+    Ok((record, state_bytes))
 }
 
 pub(super) fn read_regular_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -683,8 +719,14 @@ pub(super) fn read_regular_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u
 }
 
 pub(super) fn sha256_regular_file(path: &Path) -> io::Result<String> {
+    sha256_regular_file_with_len(path).map(|(digest, _)| digest)
+}
+
+pub(super) fn sha256_regular_file_with_len(path: &Path) -> io::Result<(String, u64)> {
     let bytes = read_regular_nofollow(path, 16 * 1024 * 1024)?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    let len = u64::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+    Ok((format!("{:x}", Sha256::digest(&bytes)), len))
 }
 
 /// Builds a [`HibernateRecord`] from a completed [`crate::runner::Hibernation`].

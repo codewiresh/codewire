@@ -505,3 +505,79 @@ fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
         Err("vmm_metadata_digest_mismatch")
     );
 }
+
+#[test]
+fn admit_pending_restore_with_state_bytes_returns_verified_length_and_fails_closed_on_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+    let written = write_fake_snapshot(&engine, &settings, 6, &vmm_sha, DIGEST_A);
+    let expected_state_len = fs::metadata(
+        vm_checkpoints_dir(&engine)
+            .join(CHECKPOINT_SNAPSHOT)
+            .join("state.json"),
+    )
+    .unwrap()
+    .len();
+
+    let (image_disk_id, build_id) = match &settings.image_source {
+        PodImageSource::ImageDisk {
+            image_disk_id,
+            build_id,
+        } => (image_disk_id.as_str(), build_id.as_str()),
+        PodImageSource::OciPull => unreachable!(),
+    };
+
+    let admitted = admit_pending_restore_with_state_bytes(
+        &engine,
+        &settings,
+        RestoreAdmission {
+            image_disk_id,
+            build_id,
+            root_generation: "root-gen",
+            expected_generation: 6,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .expect("valid snapshot checkpoint must admit with verified state_bytes");
+    assert_eq!(admitted.kind, RestoreKind::Snapshot);
+    assert_eq!(admitted.record, written);
+    assert_eq!(admitted.state_bytes, expected_state_len);
+
+    let boot = admitted
+        .record
+        .to_admitted_restore_boot(admitted.state_bytes);
+    assert!(boot.sealed_verified);
+    assert_eq!(boot.state_bytes, Some(expected_state_len));
+
+    // Tampered state.json fails closed even before returning state_bytes.
+    let dir2 = tempfile::tempdir().unwrap();
+    let engine2 = dir2.path().join("runtime");
+    fs::create_dir(&engine2).unwrap();
+    fs::set_permissions(&engine2, fs::Permissions::from_mode(0o700)).unwrap();
+    let _written2 = write_fake_snapshot(&engine2, &settings, 7, &vmm_sha, DIGEST_A);
+    let state_path = vm_checkpoints_dir(&engine2)
+        .join(CHECKPOINT_SNAPSHOT)
+        .join("state.json");
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&state_path, b"{\"state\":\"tampered\"}").unwrap();
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).unwrap();
+    let err = admit_pending_restore_with_state_bytes(
+        &engine2,
+        &settings,
+        RestoreAdmission {
+            image_disk_id,
+            build_id,
+            root_generation: "root-gen",
+            expected_generation: 7,
+            current_vmm_sha256: &vmm_sha,
+        },
+    );
+    assert!(matches!(
+        err,
+        Err((RestoreKind::Snapshot, FallbackReason::DamagedMemoryFile))
+    ));
+}

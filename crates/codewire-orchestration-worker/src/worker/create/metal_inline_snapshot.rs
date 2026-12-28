@@ -40,7 +40,8 @@ use super::direct_warm::{
     commit_single_pass_create_tx3,
 };
 use super::metal_inline::{
-    build_metal_inline_binding_spec, commit_credentialed_inline_tx1, read_metal_daemon_readiness,
+    build_metal_inline_binding_spec, commit_credentialed_inline_tx1,
+    inline_daemon_readiness_from_claim, read_metal_daemon_readiness,
     release_precommitted_credentialed_inline_tx1, verify_inline_interception_and_front_door,
 };
 use super::{
@@ -106,6 +107,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         return Ok(None);
     }
 
+    let resolve_started = Instant::now();
     let (image_ref, template_base) = match resolve_environment_template_config_in_memory(
         ctx.sandbox_cfg.standard_runtime.as_ref(),
         &row,
@@ -127,25 +129,37 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         &row,
         authority.operation_generation(),
     )?;
+    let mut claim_opts = environment_claim_opts(
+        &image_ref,
+        &template_base,
+        &row,
+        authority.operation_generation(),
+    );
 
     if row.source_snapshot_id.is_some() {
-        intent.identity.vm_restore_generation =
+        let (restore_gen, volumes_res) = tokio::join!(
             snapshot_restore::resolve_snapshot_restore_generation(
                 &ctx.pool,
                 &ctx.sandbox_cfg,
                 &row,
                 &intent,
-            )
-            .await;
+            ),
+            populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts),
+        );
+        volumes_res?;
+        intent.identity.vm_restore_generation = restore_gen;
     } else {
-        let is_fork = snapshot_restore::apply_fork_capture_to_intent(
-            &ctx.pool,
-            &ctx.sandbox_cfg,
-            &row,
-            &mut intent,
-        )
-        .await?;
-        if !is_fork {
+        let (fork_res, volumes_res) = tokio::join!(
+            snapshot_restore::apply_fork_capture_to_intent(
+                &ctx.pool,
+                &ctx.sandbox_cfg,
+                &row,
+                &mut intent,
+            ),
+            populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts),
+        );
+        volumes_res?;
+        if !fork_res? {
             return Ok(None);
         }
     }
@@ -155,13 +169,6 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         anyhow::bail!("runtime profile: {err}");
     }
 
-    let mut claim_opts = environment_claim_opts(
-        &image_ref,
-        &template_base,
-        &row,
-        authority.operation_generation(),
-    );
-    populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
     super::super::snapshots::prepare_metal_snapshot_r2_download_for_claim(
         ctx,
         &row,
@@ -169,6 +176,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         super::super::snapshots::FRESH_SNAPSHOT_R2_WAIT_TIMEOUT,
     )
     .await?;
+    let resolve_elapsed = resolve_started.elapsed();
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
     let profile = start_profile(&ctx.sandbox_cfg, &row);
@@ -226,11 +234,12 @@ pub async fn try_metal_v2_inline_snapshot_restore(
     if let Some(notifications) = &ctx.binding_notifications {
         notifications.notify(&pre_claim_uid);
     }
+    let tx1_bind_elapsed = bind_started.elapsed();
     observe_create_stage(
         StartStage::WorkspaceBind,
         StartPath::Cold,
         profile,
-        bind_started.elapsed(),
+        tx1_bind_elapsed,
     );
 
     let ca_prewarm = if wants_interception && let Some(cas) = ctx.interception_cas.clone() {
@@ -296,10 +305,22 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         claim_elapsed,
     );
 
+    let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
+    let folded_readiness = inline_daemon_readiness.is_some();
+    let inline_bound = created.inline_bound;
+    let inline_daemon_ready = created.daemon_ready;
+    let inline_host_key = created
+        .host_public_key_openssh
+        .filter(|key| crate::workspace_binding::valid_host_key(key));
     let vm_id = created.claim.name;
     let claim_uid = created.claim.uid;
     let claimed_member_ip = created.member_ip.filter(|ip| !ip.is_empty());
     let claimed_node_name = created.node_name.filter(|n| !n.trim().is_empty());
+    if inline_host_key.is_some()
+        && let Some(hub) = &ctx.host_key_notifications
+    {
+        hub.notify(env_id);
+    }
 
     // If a 409 Conflict adopted an already-existing VM with a different UID,
     // swap the pre-committed binding over to the adopted `(vm_id, claim_uid)`.
@@ -330,6 +351,15 @@ pub async fn try_metal_v2_inline_snapshot_restore(
     let ((proven_pod_uid, pod_ip), daemon) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
             let prove_ip_fut = async {
+                // When the synchronous live restore already acked inline
+                // binding and daemon readiness and returned the VM's virtual
+                // IP, skip the redundant `GET /v1/vms/{vm_id}` RTT.
+                if inline_bound
+                    && inline_daemon_ready
+                    && let Some(ip) = claimed_member_ip.as_ref()
+                {
+                    return Ok::<_, anyhow::Error>((claim_uid.clone(), ip.clone()));
+                }
                 let member = runtime.observe_member(&placement, &vm_id).await?;
                 if let Some(member) = member
                     && member.phase.as_deref() == Some("Running")
@@ -360,10 +390,17 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 Ok((proven, ip))
             };
             // For synchronous live restores (`sync_live_restore = true`),
-            // `POST /v1/vms` only returned after `rebind-ok\n`, so the daemon is
-            // already serving; overlap `prove_ip_fut` with `read_metal_daemon_readiness`.
-            let daemon_fut =
-                read_metal_daemon_readiness(ctx, env_id, &claim_uid, false, host_key_notify);
+            // reuse the inline-acked readiness when present; otherwise overlap
+            // `prove_ip_fut` with `read_metal_daemon_readiness` (passing
+            // `inline_bound` so inline-bound restores never sleep waiting for
+            // `host_key_notify`).
+            let daemon_fut = async {
+                if let Some(folded) = inline_daemon_readiness {
+                    return Some(folded);
+                }
+                read_metal_daemon_readiness(ctx, env_id, &claim_uid, inline_bound, host_key_notify)
+                    .await
+            };
             let (prove_res, daemon) = tokio::join!(prove_ip_fut, daemon_fut);
             Ok((prove_res?, daemon))
         })
@@ -421,6 +458,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         .map(InlineCreatedAudit::into_parts)
         .unzip();
 
+    let tx3_started = Instant::now();
     let committed = commit_single_pass_create_tx3(
         authority,
         SinglePassCreateTx3Input {
@@ -444,10 +482,11 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 .map(|handle| handle.lease_id().to_owned()),
             created_audit_event,
             deferred_metal_binding: None,
-            inline_host_key: None,
+            inline_host_key,
         },
     )
     .await?;
+    let tx3_elapsed = tx3_started.elapsed();
 
     if committed.org_mutation_lease_released
         && let Some(lease_handle) = inline.org_mutation_lease
@@ -462,6 +501,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
 
     // Finalize snapshot/fork restore metadata (clear `restore_generation` and
     // mark any ephemeral `environment_fork_captures` row for immediate cleanup).
+    let finalize_started = Instant::now();
     let backend = load_backend_row(&ctx.pool, env_id).await.ok();
     if let Some(fork_id) = snapshot_restore::finalize_snapshot_restore(
         &ctx.pool,
@@ -505,6 +545,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
             }
         });
     }
+    let finalize_elapsed = finalize_started.elapsed();
 
     let handover = committed.handover;
     if handover.setup_completed() {
@@ -520,6 +561,14 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         tracing::info!(
             environment_id = env_id,
             restore_live = intent.identity.vm_restore_generation.is_some(),
+            inline_bound,
+            folded_readiness,
+            resolve_ms = duration_ms(resolve_elapsed),
+            tx1_bind_ms = duration_ms(tx1_bind_elapsed),
+            claim_ms = duration_ms(claim_elapsed),
+            gateway_ms = duration_ms(gateway_elapsed),
+            tx3_commit_ms = duration_ms(tx3_elapsed),
+            finalize_ms = duration_ms(finalize_elapsed),
             elapsed_ms = duration_ms(inline.accepted_at.elapsed()),
             "metal-v2 snapshot/fork restore completed inline"
         );

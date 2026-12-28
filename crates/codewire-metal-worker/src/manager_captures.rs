@@ -1089,6 +1089,7 @@ impl MetalVmManager {
 
     /// Stage a kept capture's disk (and optional live-checkpoint files) into a
     /// new VM's volume root with strict tenant isolation and per-VM UID ownership.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_capture_into_vm(
         &self,
         organization_id: &str,
@@ -1097,8 +1098,12 @@ impl MetalVmManager {
         uid: u32,
         gid: u32,
         restore_generation: Option<u64>,
+        skip_state_disk: bool,
     ) -> Result<(), WorkerError> {
+        let t_total = std::time::Instant::now();
+        let t_validate = std::time::Instant::now();
         let _meta = self.validate_capture_for_restore(organization_id, capture_name)?;
+        let validate_ms = u64::try_from(t_validate.elapsed().as_millis()).unwrap_or(u64::MAX);
         let capture_dir = self.config.snapshot_root.join(capture_name);
 
         // Stage into metal-v2's `engine_root` layout (`vms/<POD_VM_ID>/disks/state.raw`)
@@ -1108,17 +1113,29 @@ impl MetalVmManager {
         // Skip per-file `sync_all()` because staged restore inputs are ephemeral
         // one-boot artifacts discarded on crash or unlinked immediately after restore.
         let mut staged_vms_tree = false;
-        if let Some(src_disk) = find_capture_state_disk(&capture_dir) {
+        let t_disk = std::time::Instant::now();
+        let mut disk_clone_mode: Option<crate::disk_io::CloneMode> = None;
+        if !skip_state_disk && let Some(src_disk) = find_capture_state_disk(&capture_dir) {
             let dst_rel = engine_state_disk_rel_path();
             if let Some(parent_rel) = dst_rel.parent() {
                 create_private_dir_chain(dest_root, parent_rel).map_err(WorkerError::Io)?;
             }
-            copy_regular_reflink_or_copy_unsynced(&src_disk, &dest_root.join(&dst_rel), 0o600)
-                .map_err(WorkerError::Io)?;
+            let (_, mode) = crate::disk_io::copy_regular_reflink_or_sparse(
+                &src_disk,
+                &dest_root.join(&dst_rel),
+                0o600,
+                false,
+            )
+            .map_err(WorkerError::Io)?;
+            disk_clone_mode = Some(mode);
             staged_vms_tree = true;
         }
+        let disk_clone_ms = u64::try_from(t_disk.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+        let mut record_ms = 0u64;
+        let mut checkpoint_clone_ms = 0u64;
         if restore_generation.is_some() {
+            let t_record = std::time::Instant::now();
             let record_src = [
                 capture_dir.join(snapshot_record_rel_dir()),
                 capture_dir.join(engine_snapshot_record_rel_dir()),
@@ -1131,6 +1148,9 @@ impl MetalVmManager {
                     .map_err(WorkerError::Io)?;
                 chown_tree_if_root(&record_dst, uid, gid)?;
             }
+            record_ms = u64::try_from(t_record.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+            let t_ckpt = std::time::Instant::now();
             let ckpt_src = [
                 capture_dir.join(snapshot_checkpoint_rel_dir()),
                 capture_dir.join(engine_snapshot_checkpoint_rel_dir()),
@@ -1147,11 +1167,30 @@ impl MetalVmManager {
                     .map_err(WorkerError::Io)?;
                 staged_vms_tree = true;
             }
+            checkpoint_clone_ms = u64::try_from(t_ckpt.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
 
+        let t_chown = std::time::Instant::now();
         if staged_vms_tree {
             chown_tree_if_root(&dest_root.join("vms"), uid, gid)?;
         }
+        let chown_ms = u64::try_from(t_chown.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        tracing::info!(
+            capture_name,
+            restore_live = restore_generation.is_some(),
+            skip_state_disk,
+            disk_clone_mode = disk_clone_mode
+                .map(crate::disk_io::CloneMode::as_str)
+                .unwrap_or("none"),
+            validate_ms,
+            disk_clone_ms,
+            record_ms,
+            checkpoint_clone_ms,
+            chown_ms,
+            total_ms = u64::try_from(t_total.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "metal-v2 capture staged into VM"
+        );
 
         Ok(())
     }
@@ -1230,6 +1269,7 @@ impl MetalVmManager {
         } = prepared;
         let vm_id = record.vm_id.clone();
         let is_capture_restore = matches!(launch_mode, LaunchMode::CaptureRestore { .. });
+        let t_launch_total = std::time::Instant::now();
 
         let shard_for_cb = Arc::clone(self.shard_for(&vm_id));
         let vm_id_for_cb = vm_id.clone();
@@ -1240,6 +1280,7 @@ impl MetalVmManager {
                     vm.record.claim_uid = selected_uid.to_owned();
                 }
             });
+        let t_vmm_launch = std::time::Instant::now();
         let (
             crate::vmm::VmmLaunchOutcome {
                 handle: vmm_handle,
@@ -1264,6 +1305,7 @@ impl MetalVmManager {
                 return Err(err);
             }
         };
+        let vmm_launch_ms = u64::try_from(t_vmm_launch.elapsed().as_millis()).unwrap_or(u64::MAX);
         guard.uffd_session = uffd_session.clone();
         if let Some(selected_uid) = claim_uid_override {
             record.claim_uid = selected_uid;
@@ -1329,6 +1371,7 @@ impl MetalVmManager {
             }
         }
 
+        let t_cgroup = std::time::Instant::now();
         if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
             && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
         {
@@ -1345,6 +1388,21 @@ impl MetalVmManager {
         if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
             let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
             return Err(err);
+        }
+        let cgroup_attach_ms = u64::try_from(t_cgroup.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        if is_capture_restore {
+            tracing::info!(
+                vm_id = %vm_id,
+                environment_id = %record.environment_id,
+                restore_generation = record.restore_generation,
+                inline_bound = record.inline_bound,
+                daemon_ready = record.daemon_ready,
+                vmm_launch_ms,
+                cgroup_attach_ms,
+                total_ms = u64::try_from(t_launch_total.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "metal-v2 capture restore VM launched"
+            );
         }
 
         record.phase = VmPhase::Running;
@@ -2124,5 +2182,86 @@ mod tests {
         let sym_base = TempDir::new().unwrap();
         std::os::unix::fs::symlink(outside.path(), sym_base.path().join("vms")).unwrap();
         assert!(create_private_dir_chain(sym_base.path(), rel).is_err());
+    }
+
+    #[tokio::test]
+    async fn stage_capture_into_vm_skips_state_disk_when_dm_thin_cloned_and_enforces_tenant_isolation()
+     {
+        let dir = TempDir::new().unwrap();
+        let (mgr, vmm) = test_manager(&dir, None);
+
+        mgr.create_vm(sample_create(
+            "sandbox-src-stage",
+            "org-a",
+            LaunchMode::ColdBoot,
+        ))
+        .await
+        .unwrap();
+        let src_root = vmm.vm_volume_root("sandbox-src-stage").unwrap();
+        fs::create_dir_all(src_root.join(engine_snapshot_record_rel_dir())).unwrap();
+        fs::write(
+            src_root
+                .join(engine_snapshot_record_rel_dir())
+                .join("generation"),
+            b"1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src_root.join(engine_snapshot_checkpoint_rel_dir())).unwrap();
+        fs::write(
+            src_root
+                .join(engine_snapshot_checkpoint_rel_dir())
+                .join("config.json"),
+            b"{}",
+        )
+        .unwrap();
+        mgr.create_capture(CreateCaptureRequest {
+            source_vm_id: "sandbox-src-stage".into(),
+            capture_name: "cw-snap-stage1".into(),
+            organization_id: "org-a".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVmLiveCheckpoint,
+        })
+        .await
+        .unwrap();
+
+        // Cross-tenant staging must fail closed.
+        let cross_tenant_dest = TempDir::new().unwrap();
+        let err = mgr.stage_capture_into_vm(
+            "org-b",
+            "cw-snap-stage1",
+            cross_tenant_dest.path(),
+            200_001,
+            200_001,
+            Some(1),
+            false,
+        );
+        assert!(matches!(err, Err(WorkerError::EpochFencingViolation(_))));
+        assert!(!cross_tenant_dest.path().join("vms").exists());
+
+        // When `skip_state_disk = true` (dm-thin LV already cloned), `state.raw`
+        // is not copied while live-checkpoint files are still staged.
+        let dm_thin_dest = TempDir::new().unwrap();
+        mgr.stage_capture_into_vm(
+            "org-a",
+            "cw-snap-stage1",
+            dm_thin_dest.path(),
+            200_002,
+            200_002,
+            Some(1),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !dm_thin_dest
+                .path()
+                .join(engine_state_disk_rel_path())
+                .exists()
+        );
+        assert!(
+            dm_thin_dest
+                .path()
+                .join(engine_snapshot_checkpoint_rel_dir())
+                .is_dir()
+        );
     }
 }

@@ -82,6 +82,17 @@ impl MetalSleepControl {
         hibernate_control: Arc<hibernate::HibernateControl>,
         record_sink: MetalRecordSink,
     ) -> Result<Self, PodRuntimeError> {
+        Self::attach_with_listener(running, tokens, boot, hibernate_control, record_sink, None)
+    }
+
+    pub(super) fn attach_with_listener(
+        running: &RunningVm,
+        tokens: HostedTokens,
+        boot: MetalVmBootContext,
+        hibernate_control: Arc<hibernate::HibernateControl>,
+        record_sink: MetalRecordSink,
+        prebound_listener: Option<tokio::net::UnixListener>,
+    ) -> Result<Self, PodRuntimeError> {
         let vmm_sha = boot
             .runner
             .as_ref()
@@ -120,13 +131,22 @@ impl MetalSleepControl {
         let suspend_preface = running.vsock_relay_preface(
             codewire_vmm_guest_probe::hosted_control::HOSTED_SUSPEND_VSOCK_PORT,
         )?;
-        let suspend_listener = suspend::listen(
-            &running.paths().vsock_socket,
-            Arc::clone(&suspender),
-            Arc::clone(&hibernate_control),
-            None,
-            suspend_preface,
-        )?;
+        let suspend_listener = match prebound_listener {
+            Some(listener) => suspend::listen_with_listener(
+                listener,
+                Arc::clone(&suspender),
+                Arc::clone(&hibernate_control),
+                None,
+                suspend_preface,
+            ),
+            None => suspend::listen(
+                &running.paths().vsock_socket,
+                Arc::clone(&suspender),
+                Arc::clone(&hibernate_control),
+                None,
+                suspend_preface,
+            )?,
+        };
         Ok(Self {
             suspender,
             hibernate_control,
@@ -356,6 +376,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         migration_peer_cert_sha256: None,
     };
 
+    let t_image_admit = Instant::now();
     let image = match &spec.custom_image {
         Some(custom) => {
             let disk = admit_custom(&custom.image_disk_dir, None)?;
@@ -368,10 +389,15 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
             &cfg.image_disk_build_id,
         )?,
     };
+    let image_admit_ms = t_image_admit.elapsed().as_millis();
     let storage_generation = storage_generation_for_image(&image)?;
     let t_admit = Instant::now();
     let vmm_sha = runner.vmm_identity().1;
-    let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
+    let snapshot_checkpoint::AdmittedPendingRestore {
+        kind: restore_kind,
+        record,
+        state_bytes,
+    } = match snapshot_checkpoint::admit_pending_restore_with_state_bytes(
         &engine_root,
         &settings,
         snapshot_checkpoint::RestoreAdmission {
@@ -408,7 +434,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         &engine_root,
         &image,
         catalog,
-        Some(record.to_restore_boot()),
+        Some(record.to_admitted_restore_boot(state_bytes)),
         false,
     )?;
     restore_request.nested_kvm = spec.nested_kvm;
@@ -435,12 +461,19 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     };
     let prepare_ms = t_prepare.elapsed().as_millis();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
+    // Pre-bind vsock 7784 before `start_hosted_restored` thaws `/workload` so
+    // `cw-daemon`'s immediate `rebind-ok\n` queues in the kernel listen backlog
+    // and succeeds on attempt #1 without hitting `ECONNREFUSED` or retry sleep.
+    let (suspend_listener, suspend_socket_path) =
+        suspend::bind_listener(&prepared.paths().vsock_socket)?;
     let prestart_params = prepared
         .prestart_network_stack_params(&cfg.cw_binary, BOOT_TIMEOUT)
         .map_err(PodRuntimeError::from);
     let prestart_params = match prestart_params {
         Ok(params) => params,
         Err(error) => {
+            drop(suspend_listener);
+            let _ = fs::remove_file(&suspend_socket_path);
             log_forwarder.abort();
             eprintln!("metal-v2 runtime: live restore network prestart prep failed: {error}");
             snapshot_checkpoint::clear_all_restore_artifacts(&engine_root);
@@ -459,6 +492,8 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     let mut running = match start_res {
         Ok(running) => running,
         Err(error) => {
+            drop(suspend_listener);
+            let _ = fs::remove_file(&suspend_socket_path);
             if let Ok(prestarted) = prestart_res {
                 prestarted.stop().await;
             }
@@ -475,7 +510,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     let restore_ms = t_start.elapsed().as_millis();
 
     let hibernate_control = Arc::new(hibernate::HibernateControl::awaiting_rebind());
-    let sleep = match MetalSleepControl::attach(
+    let sleep = match MetalSleepControl::attach_with_listener(
         &running,
         tokens,
         MetalVmBootContext {
@@ -487,9 +522,11 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         },
         Arc::clone(&hibernate_control),
         Arc::clone(&record_sink),
+        Some(suspend_listener),
     ) {
         Ok(sleep) => sleep,
         Err(error) => {
+            let _ = fs::remove_file(&suspend_socket_path);
             if let Ok(prestarted) = prestart_res {
                 prestarted.stop().await;
             }
@@ -580,17 +617,39 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         .suspender
         .spawn_restore_checkpoint_cleanup(engine_root.clone())
         .await;
+    let restore_report = running.restore_report();
+    let tokens_ack = restore_report
+        .as_ref()
+        .and_then(|report| report.tokens_ack.clone())
+        .unwrap_or_default();
+    let (restore_admit_ms, restore_vmm_ms, restore_resume_ms, restore_thaw_ms) =
+        match restore_report.as_ref() {
+            Some(report) => (
+                report.admit.as_millis(),
+                report.vmm.as_millis(),
+                report.resume.as_millis(),
+                report.thaw.as_millis(),
+            ),
+            None => (0, 0, 0, 0),
+        };
     (record_sink)(&restore_kind.format_restored_line(expected_generation));
     eprintln!(
-        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} runner_init_ms={} admit_ms={} prepare_ms={} restore_ms={} network_worker_ms={} rebind_ms={} restore_total_ms={}",
+        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} runner_init_ms={} image_admit_ms={} admit_ms={} prepare_ms={} restore_ms={} restore_admit_ms={} restore_vmm_ms={} restore_resume_ms={} restore_thaw_ms={} network_worker_ms={} rebind_ms={} inline_bound={} daemon_ready={} restore_total_ms={}",
         spec.vm_id,
         expected_generation,
         runner_init_ms,
+        image_admit_ms,
         admit_ms,
         prepare_ms,
         restore_ms,
+        restore_admit_ms,
+        restore_vmm_ms,
+        restore_resume_ms,
+        restore_thaw_ms,
         network_worker_ms,
         rebind_ms,
+        tokens_ack.inline_bound,
+        tokens_ack.daemon_ready,
         t_restore.elapsed().as_millis(),
     );
 
@@ -606,7 +665,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         guest_log_task: Some(log_forwarder.into_task()),
         sleep,
         refusals,
-        tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+        tokens_ack,
     }))
 }
 
