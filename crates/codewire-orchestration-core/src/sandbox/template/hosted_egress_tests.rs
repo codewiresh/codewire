@@ -515,15 +515,6 @@ fn broker_mode_environment_policies_match_their_golden_files() {
             &network::render_workspace_daemon_network_policy(NAMESPACE, &opts),
         );
     }
-    let opts = TemplateOpts {
-        stun_host: "stun.codewire-dev.sh".into(),
-        ..opts(RUNTIME_PROFILE_COMMODITY, true, Some(egress_template()))
-    };
-    crate::test_golden::assert_golden(
-        "warm-member-bridge-broker-daemon-networkpolicy.golden.json",
-        &render_warm_member_bridge(NAMESPACE, &opts, "0b6f4a52-5d1e-4c2a-9a4e-3f1d2c7b8e90")
-            .unwrap(),
-    );
 }
 
 /// The world never reaches a broker-mode workspace (#5002): no tailnet UDP
@@ -561,10 +552,8 @@ fn broker_mode_admits_no_world_ingress_and_no_direct_udp_service() {
 }
 
 /// On `standard` in broker mode (#6836), direct-UDP LB renders `cw-udp-<env>`
-/// and world UDP 31000 ingress on both `cw-daemon-net-<env>` and
-/// `cw-daemon-warm-<env>` (even before a port is allocated, so warm-member
-/// bridges match the egress lockdown check), while egress stays strictly
-/// broker peers. With direct-UDP LB off, neither renders.
+/// and world UDP 31000 ingress on `cw-daemon-net-<env>`, while egress stays
+/// strictly broker peers. With direct-UDP LB off, neither renders.
 #[test]
 fn standard_broker_mode_renders_direct_udp_service_and_world_udp_31000_ingress() {
     let base = TemplateOpts {
@@ -611,20 +600,6 @@ fn standard_broker_mode_renders_direct_udp_service_and_world_udp_31000_ingress()
         service["spec"]["ports"][0]["targetPort"],
         i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT)
     );
-
-    // Warm-member bridge renders before port allocation (`direct_udp_lb_port == 0`)
-    // and still carries the exact same world UDP 31000 ingress rule.
-    let unallocated = TemplateOpts {
-        direct_udp_lb_port: 0,
-        ..base.clone()
-    };
-    let bridge = render_warm_member_bridge(
-        NAMESPACE,
-        &unallocated,
-        "0b6f4a52-5d1e-4c2a-9a4e-3f1d2c7b8e90",
-    )
-    .unwrap();
-    assert!(has_world_udp_31000(&bridge));
 
     // When direct-UDP LB is disabled, neither world ingress nor Service renders.
     let disabled = TemplateOpts {

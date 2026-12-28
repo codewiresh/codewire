@@ -543,16 +543,6 @@ impl EgressServiceState {
                 runtime_class,
             )
             .map_err(|error| unavailable("render the guest's NetworkPolicy", error))?;
-        let rendered_bridge = self
-            .attestation
-            .rendered_warm_member_bridge(
-                &guest.namespace,
-                &binding.environment_id,
-                isolation,
-                &binding.sandbox_uid,
-                runtime_class,
-            )
-            .map_err(|error| unavailable("render the guest's warm member bridge", error))?;
         let rendered_template = match lockdown::template_ref_hash(facts) {
             Some(hash) => self
                 .attestation
@@ -618,7 +608,6 @@ impl EgressServiceState {
             &lockdown::LockdownExpected {
                 own: rendered.as_ref(),
                 template: rendered_template.as_ref(),
-                warm_bridge: rendered_bridge.as_ref(),
                 direct_pool: rendered_direct_pool.as_ref(),
                 direct_claimed: rendered_direct_claimed.as_ref(),
                 live_migration: rendered_live_migration.as_ref(),

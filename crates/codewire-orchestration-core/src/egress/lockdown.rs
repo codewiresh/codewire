@@ -48,9 +48,7 @@ use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 
 use crate::runtime::{MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts};
 use crate::sandbox::LABEL_ENV_ID;
-use crate::sandbox::template::{
-    warm_member_daemon_bridge_name, workspace_daemon_network_policy_name,
-};
+use crate::sandbox::template::workspace_daemon_network_policy_name;
 use crate::sandbox::warm_pool::TEMPLATE_REF_HASH_LABEL;
 
 use super::admission::{EGRESS_MODE_BROKER, EGRESS_MODE_LABEL};
@@ -144,7 +142,6 @@ pub fn template_ref_hash(guest: &MemberFacts) -> Option<&str> {
 pub struct LockdownExpected<'a> {
     pub own: Option<&'a NetworkPolicyFacts>,
     pub template: Option<&'a NetworkPolicyFacts>,
-    pub warm_bridge: Option<&'a NetworkPolicyFacts>,
     pub direct_pool: Option<&'a NetworkPolicyFacts>,
     pub direct_claimed: Option<&'a NetworkPolicyFacts>,
     pub live_migration: Option<&'a NetworkPolicyFacts>,
@@ -154,15 +151,12 @@ pub struct LockdownExpected<'a> {
 /// the live binding says is bound to `environment_id`. `rendered` is what
 /// orchestration renders for that environment, `rendered_template` what the
 /// sandbox controller makes from the guest's template as orchestration
-/// renders it, `rendered_bridge` the warm-member bridge orchestration renders
-/// for the Sandbox the binding recorded, and `live` every NetworkPolicy in
-/// the guest's namespace.
+/// renders it, and `live` every NetworkPolicy in the guest's namespace.
 pub fn lockdown_applied(
     guest: &MemberFacts,
     environment_id: &str,
     rendered: Option<&NetworkPolicyFacts>,
     rendered_template: Option<&NetworkPolicyFacts>,
-    rendered_bridge: Option<&NetworkPolicyFacts>,
     live: &[NamedNetworkPolicy],
 ) -> Result<(), LockdownRefusal> {
     lockdown_applied_with_policies(
@@ -171,7 +165,6 @@ pub fn lockdown_applied(
         &LockdownExpected {
             own: rendered,
             template: rendered_template,
-            warm_bridge: rendered_bridge,
             direct_pool: None,
             direct_claimed: None,
             live_migration: None,
@@ -269,7 +262,6 @@ pub fn lockdown_applied_with_policies(
         if !may_select(&policy.facts, guest)
             || allows_nothing(&policy.facts)
             || is_template_policy(policy, expected.template)
-            || is_warm_member_bridge(policy, environment_id, expected.warm_bridge)
             || (is_direct && is_direct_pool_policy(policy, expected.direct_pool))
             || (is_direct
                 && !is_gvisor
@@ -516,21 +508,6 @@ fn direct_warm_claimed_spec_matches_with_gvisor_fallback(
 /// names it `<template>-network-policy`.
 fn is_template_policy(policy: &NamedNetworkPolicy, rendered: Option<&NetworkPolicyFacts>) -> bool {
     policy.name.ends_with("-network-policy") && rendered == Some(&policy.facts)
-}
-
-/// Whether `policy` is the bridge orchestration applies to the environment's
-/// adopted warm member: its name, and the rendered content (or its exact
-/// pre-#3319 world-peers variant on UDP 31000 during a rolling upgrade), whose
-/// selector names the Sandbox the binding recorded. Another environment's
-/// bridge, or one rendered from other settings, is not.
-fn is_warm_member_bridge(
-    policy: &NamedNetworkPolicy,
-    environment_id: &str,
-    rendered: Option<&NetworkPolicyFacts>,
-) -> bool {
-    policy.name == warm_member_daemon_bridge_name(environment_id)
-        && rendered
-            .is_some_and(|expected| matches_rendered_or_legacy_world_peers(&policy.facts, expected))
 }
 
 /// Whether `live` matches `expected` exactly, or differs only by carrying the

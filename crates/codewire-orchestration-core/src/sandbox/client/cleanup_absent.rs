@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::super::template::{
-    direct_udp_service_name, warm_member_daemon_bridge_name, workspace_daemon_network_policy_name,
-    workspace_daemon_service_name,
+    direct_udp_service_name, workspace_daemon_network_policy_name, workspace_daemon_service_name,
 };
 use super::{SandboxClient, dynamic_exists};
 
@@ -82,7 +81,6 @@ pub(super) struct ProvenAbsentAccessResources {
     daemon_service: bool,
     direct_udp_service: bool,
     daemon_network_policy: bool,
-    warm_member_bridge: bool,
 }
 
 impl ProvenAbsentAccessResources {
@@ -113,12 +111,6 @@ impl ProvenAbsentAccessResources {
                 &network_policies,
                 workspace_daemon_network_policy_name(env_id),
             ),
-            (
-                AccessResourceSlot::WarmMemberBridge,
-                "NetworkPolicy",
-                &network_policies,
-                warm_member_daemon_bridge_name(env_id),
-            ),
         ];
         for (slot, kind, api, name) in checks {
             if proven_absent
@@ -141,7 +133,6 @@ impl ProvenAbsentAccessResources {
             AccessResourceSlot::DaemonService => self.daemon_service,
             AccessResourceSlot::DirectUdpService => self.direct_udp_service,
             AccessResourceSlot::DaemonNetworkPolicy => self.daemon_network_policy,
-            AccessResourceSlot::WarmMemberBridge => self.warm_member_bridge,
         }
     }
 
@@ -150,7 +141,6 @@ impl ProvenAbsentAccessResources {
             AccessResourceSlot::DaemonService => self.daemon_service = true,
             AccessResourceSlot::DirectUdpService => self.direct_udp_service = true,
             AccessResourceSlot::DaemonNetworkPolicy => self.daemon_network_policy = true,
-            AccessResourceSlot::WarmMemberBridge => self.warm_member_bridge = true,
         }
     }
 }
@@ -160,5 +150,4 @@ enum AccessResourceSlot {
     DaemonService,
     DirectUdpService,
     DaemonNetworkPolicy,
-    WarmMemberBridge,
 }

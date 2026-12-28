@@ -820,7 +820,6 @@ async fn a_pool_born_sandbox_moves_onto_its_own_template_and_leaves_the_pools_po
             Some(&policy_facts(
                 &render_template_network_policy(&opts(true), &hash)["spec"],
             )),
-            None,
             &live,
         )
     };

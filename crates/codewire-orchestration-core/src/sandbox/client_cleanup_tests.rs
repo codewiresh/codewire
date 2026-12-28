@@ -320,62 +320,6 @@ async fn destroy_proves_the_recorded_workspace_pvc_gone_even_before_adoption() {
     )));
 }
 
-fn insert_bridge(objects: &Arc<Mutex<Objects>>, environment: &str) {
-    let name = warm_member_daemon_bridge_name(environment);
-    objects.lock().unwrap().insert(
-        ("networkpolicies".into(), name.clone()),
-        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
-            "metadata":{"name":name,"namespace":"dev-sandboxes","uid":format!("uid-{name}"),
-                "labels":{LABEL_ENV_ID:environment}}}),
-    );
-}
-
-fn has_bridge(objects: &Arc<Mutex<Objects>>, environment: &str) -> bool {
-    objects.lock().unwrap().contains_key(&(
-        "networkpolicies".into(),
-        warm_member_daemon_bridge_name(environment),
-    ))
-}
-
-/// Program #2238 C6 (#2434): both bridge halves are environment residue and
-/// leave with the gateway stack, which stop, destroy and every cleanup path
-/// delete; a cold re-claim deletes them by name. Another environment's
-/// bridge is never touched.
-#[tokio::test]
-async fn warm_member_bridge_is_residue_and_leaves_with_the_access_stack() {
-    let (client, objects) = fixture(false, false, false);
-    insert_bridge(&objects, "env-test");
-    insert_bridge(&objects, "env-foreign");
-    let residue = client
-        .environment_residue("env-test", "", None, false)
-        .await
-        .unwrap();
-    assert!(
-        residue
-            .resources
-            .contains(&"NetworkPolicy/cw-daemon-warm-env-test".to_owned()),
-        "the bridge is not residue: {:?}",
-        residue.resources
-    );
-    client.delete_access_stack("env-test").await.unwrap();
-    assert!(!has_bridge(&objects, "env-test"));
-    assert!(has_bridge(&objects, "env-foreign"));
-
-    insert_bridge(&objects, "env-test");
-    client.delete_warm_member_bridge("env-test").await.unwrap();
-    assert!(!has_bridge(&objects, "env-test"));
-    // NotFound is success.
-    client.delete_warm_member_bridge("env-test").await.unwrap();
-
-    insert_bridge(&objects, "env-test");
-    client
-        .delete_environment_resources("env-test", "", None, false, Duration::from_secs(1))
-        .await
-        .unwrap();
-    assert!(!has_bridge(&objects, "env-test"));
-    assert!(has_bridge(&objects, "env-foreign"));
-}
-
 /// #7140: While waiting for Terminating Pods to exit across retry ticks,
 /// `delete_environment_resources_with_recorded_storage` checks each already-
 /// absent (404) Service and NetworkPolicy once instead of re-polling it on
@@ -392,7 +336,6 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
     let daemon_svc = workspace_daemon_service_name(ENV_ID);
     let direct_udp_svc = direct_udp_service_name(ENV_ID);
     let daemon_np = workspace_daemon_network_policy_name(ENV_ID);
-    let warm_np = warm_member_daemon_bridge_name(ENV_ID);
 
     let pod_list_ticks = Arc::new(AtomicUsize::new(0));
     let get_counts: Arc<Mutex<BTreeMap<(String, String), usize>>> =
@@ -513,10 +456,6 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
             counts.get(&("networkpolicies".into(), daemon_np.clone())),
             Some(&1)
         );
-        assert_eq!(
-            counts.get(&("networkpolicies".into(), warm_np.clone())),
-            Some(&1)
-        );
         // Present on tick 1 (200), absent on tick 2 (404), skipped on tick 3.
         assert_eq!(
             counts.get(&("services".into(), direct_udp_svc.clone())),
@@ -524,7 +463,7 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
         );
     }
 
-    // Standalone `environment_residue` still performs fresh live GETs for all 4.
+    // Standalone `environment_residue` still performs fresh live GETs for all 3.
     let residue = client
         .environment_residue(ENV_ID, "", None, false)
         .await
@@ -534,7 +473,6 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
     assert_eq!(counts.get(&("services".into(), daemon_svc)), Some(&2));
     assert_eq!(counts.get(&("services".into(), direct_udp_svc)), Some(&3));
     assert_eq!(counts.get(&("networkpolicies".into(), daemon_np)), Some(&2));
-    assert_eq!(counts.get(&("networkpolicies".into(), warm_np)), Some(&2));
 }
 
 /// #7140: Direct warm-Pod teardown has no `Sandbox` CRD or `SandboxClaim` and

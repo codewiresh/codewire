@@ -11,8 +11,7 @@ use crate::sandbox::template::{
     RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_NONE,
     RUNTIME_PROFILE_RUNC, RUNTIME_PROFILE_STANDARD, RuntimeProfileSpec, StandardRuntime,
     TemplateOpts, WORKSPACE_KEEPALIVE_COMMAND, render_template_network_policy,
-    render_warm_member_bridge, render_workspace_daemon_network_policy, runtime_profile_spec,
-    validate_managed_runtime_profile,
+    render_workspace_daemon_network_policy, runtime_profile_spec, validate_managed_runtime_profile,
 };
 use crate::sandbox::{
     CANONICAL_WORKSPACE_RUNTIME_TEMPLATE_NAME, canonical_workspace_runtime_image,
@@ -483,46 +482,6 @@ impl KubernetesRenderConfig {
     ) -> Option<serde_json::Value> {
         self.workspace_policy_opts(environment_id, isolation, runtime_class)
             .map(|opts| render_workspace_daemon_network_policy(namespace, &opts))
-    }
-
-    /// The bridge an adopted warm member of `environment_id` carries (#2434),
-    /// selecting the member whose Sandbox UID the binding recorded, as the
-    /// egress lockdown check expects to read it back; `None` when this
-    /// deployment leaves workspace NetworkPolicies to someone else, or the
-    /// binding recorded no Sandbox UID. It grants the environment policy's
-    /// ingress, from the same inputs.
-    pub fn warm_member_bridge(
-        &self,
-        namespace: &str,
-        environment_id: &str,
-        isolation: Isolation,
-        sandbox_uid: &str,
-    ) -> anyhow::Result<Option<serde_json::Value>> {
-        self.warm_member_bridge_for_runtime_class(
-            namespace,
-            environment_id,
-            isolation,
-            sandbox_uid,
-            None,
-        )
-    }
-
-    /// [`Self::warm_member_bridge`] for a guest Pod whose `runtimeClassName` is
-    /// known (#6836).
-    pub fn warm_member_bridge_for_runtime_class(
-        &self,
-        namespace: &str,
-        environment_id: &str,
-        isolation: Isolation,
-        sandbox_uid: &str,
-        runtime_class: Option<&str>,
-    ) -> anyhow::Result<Option<serde_json::Value>> {
-        if sandbox_uid.is_empty() {
-            return Ok(None);
-        }
-        self.workspace_policy_opts(environment_id, isolation, runtime_class)
-            .map(|opts| render_warm_member_bridge(namespace, &opts, sandbox_uid))
-            .transpose()
     }
 
     /// The options a broker Sandbox's own NetworkPolicies render from, or

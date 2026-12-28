@@ -1332,54 +1332,14 @@ def assert_workspace_binding_ingress(resources: list[str], target: dict[str, str
 
 # Program #2238 C6 (#2434): the warm-member bridge. Orchestration renders
 # every NetworkPolicy it creates in template/network.rs; the Rust test pins the
-# renderer to these goldens, and this guard pins every rendered policy that
-# selects through an agents.x-k8s.io label against the bridge invariant, so
-# neither can drift alone.
+# Guard that retired warm-member bridge NetworkPolicies (`cw-daemon-warm-*`)
+# and `agents.x-k8s.io/` NetworkPolicy selectors cannot reappear (#7414).
 WARM_BRIDGE_FIXTURE_DIR = "crates/codewire-orchestration/tests/fixtures/sandbox"
-WARM_BRIDGE_FIXTURES = {
-    "daemon": f"{WARM_BRIDGE_FIXTURE_DIR}/warm-member-bridge-daemon-networkpolicy.golden.json",
-}
 WARM_BRIDGE_RENDERER = "crates/codewire-orchestration-core/src/sandbox/template/network.rs"
 WARM_BRIDGE_NAMING = "crates/codewire-orchestration-core/src/sandbox/template/naming.rs"
 AGENTS_LABEL_PREFIX = "agents.x-k8s.io/"
 SANDBOX_UID_LABEL = "agents.x-k8s.io/sandbox-uid"
-CANONICAL_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-WARM_BRIDGE_NAME = re.compile(rf"cw-(daemon)-warm-({CANONICAL_UUID})")
-ORCHESTRATION_PEER_POD = {"app.kubernetes.io/name": "codewire", "app.kubernetes.io/component": "orchestration"}
-# The daemon's tailnet UDP port admits the world only (design §5, N1): every
-# cluster and Pod range is excepted.
-WORKSPACE_TAILNET_UDP_PORTS = [{"port": 31000, "protocol": "UDP"}]
-WORLD_EXCEPTIONS = {
-    "0.0.0.0/0": {
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.0.0.0/24",
-        "192.0.2.0/24",
-        "192.168.0.0/16",
-        "198.18.0.0/15",
-        "198.51.100.0/24",
-        "203.0.113.0/24",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    },
-    "::/0": {
-        "::/128",
-        "::1/128",
-        "64:ff9b::/96",
-        "64:ff9b:1::/48",
-        "100::/64",
-        "2001::/32",
-        "2001:db8::/32",
-        "2002::/16",
-        "fc00::/7",
-        "fe80::/10",
-        "ff00::/8",
-    },
-}
+WARM_BRIDGE_NAME_PREFIX = "cw-daemon-warm-"
 
 
 UDP_RELAY = "codewire-udp-relay"
@@ -1784,15 +1744,6 @@ def relay_allocator_client_self_test(resources: list[str]) -> None:
         raise RuntimeError(f"{label} a leaf in another package passed the check")
 
 
-def world_peer(peer: Any) -> bool:
-    """An ipBlock peer for the whole world less every cluster and Pod range."""
-    if not isinstance(peer, dict) or set(peer) != {"ipBlock"} or not isinstance(peer["ipBlock"], dict):
-        return False
-    block = peer["ipBlock"]
-    required = WORLD_EXCEPTIONS.get(block.get("cidr"))
-    return required is not None and set(block) == {"cidr", "except"} and required <= set(block.get("except") or [])
-
-
 def label_selectors(policy: dict[str, Any]) -> list[Any]:
     """Every label selector of a NetworkPolicy: its own and each peer's."""
     spec = policy.get("spec") if isinstance(policy.get("spec"), dict) else {}
@@ -1819,62 +1770,20 @@ def uses_agents_selector(policy: dict[str, Any]) -> bool:
 
 
 def warm_bridge_violations(policy: dict[str, Any], label: str) -> list[str]:
-    """A NetworkPolicy selecting through any agents.x-k8s.io label must be one
-    environment's warm-member bridge: named cw-daemon-warm-<env>, selecting
-    the member by exactly its Sandbox UID and the workspace type, and
-    admitting only what cw-daemon-net-<env> admits: orchestration, and the
-    world on the tailnet UDP port. There is no gateway to peer."""
-    if not uses_agents_selector(policy):
-        return []
+    """Warm-member bridge NetworkPolicies are retired (#7414): no rendered
+    NetworkPolicy may name cw-daemon-warm-* or select through any
+    agents.x-k8s.io label."""
     output: list[str] = []
     name = str((policy.get("metadata") or {}).get("name", ""))
-    matched = WARM_BRIDGE_NAME.fullmatch(name)
-    if policy.get("kind") != "NetworkPolicy" or not matched:
-        return [f"{label}: {name!r} selects through an agents.x-k8s.io label but is not cw-daemon-warm-<env>"]
-    _, environment = matched.groups()
-    members = [selector for selector in label_selectors(policy) if any(key.startswith(AGENTS_LABEL_PREFIX) for key in selector_keys(selector))]
-    uids = set()
-    for selector in members:
-        labels = selector.get("matchLabels") if isinstance(selector, dict) else None
-        if (set(selector) != {"matchLabels"} or not isinstance(labels, dict) or set(labels) != {SANDBOX_UID_LABEL, "codewire.sh/type"}
-                or labels.get("codewire.sh/type") != "workspace" or not re.fullmatch(CANONICAL_UUID, str(labels.get(SANDBOX_UID_LABEL)))):
-            output.append(f"{label}: a member selector is not exactly {{{SANDBOX_UID_LABEL}: <uid>, codewire.sh/type: workspace}}: {selector}")
-        else:
-            uids.add(labels[SANDBOX_UID_LABEL])
-    if len(uids) > 1:
-        output.append(f"{label}: the bridge names more than one Sandbox UID: {sorted(uids)}")
-    member = members[0] if len(members) > 0 else None
-    spec = policy.get("spec") if isinstance(policy.get("spec"), dict) else {}
-    if spec.get("podSelector") != member:
-        output.append(f"{label}: the bridge must apply to the member alone: {spec.get('podSelector')}")
-    expected_types = [direction.capitalize() for direction in ("ingress", "egress") if spec.get(direction)]
-    if spec.get("policyTypes") != expected_types:
-        output.append(f"{label}: policyTypes must be exactly the granted directions {expected_types}: {spec.get('policyTypes')}")
-    for direction, peers_key in (("ingress", "from"), ("egress", "to")):
-        for rule in spec.get(direction) or []:
-            peers = (rule or {}).get(peers_key)
-            if not peers:
-                output.append(f"{label}: a {direction} rule without {peers_key!r} peers admits every source or destination")
-                continue
-            for peer in peers:
-                allowed = direction == "ingress" and (
-                    (
-                        isinstance(peer, dict)
-                        and set(peer) == {"namespaceSelector", "podSelector"}
-                        and set((peer["namespaceSelector"] or {}).get("matchLabels") or {}) == {"kubernetes.io/metadata.name"}
-                        and set(peer["namespaceSelector"]) == {"matchLabels"}
-                        and peer["podSelector"] == {"matchLabels": ORCHESTRATION_PEER_POD}
-                    )
-                    or (world_peer(peer) and (rule or {}).get("ports") == WORKSPACE_TAILNET_UDP_PORTS)
-                )
-                if not allowed:
-                    output.append(f"{label}: environment {environment}'s bridge admits something other than orchestration or the world's tailnet traffic: {peer}")
+    if policy.get("kind") == "NetworkPolicy" and name.startswith(WARM_BRIDGE_NAME_PREFIX):
+        output.append(f"{label}: retired warm-member bridge NetworkPolicy {name!r} must not exist")
+    if uses_agents_selector(policy):
+        output.append(f"{label}: {name!r} selects through an agents.x-k8s.io label")
     return output
 
 
 def warm_bridge_manifest_violations(resources: list[str], label: str) -> list[str]:
-    """Bridges are per environment and created only by orchestration at
-    runtime: no deployment manifest may select through agents.x-k8s.io."""
+    """No deployment manifest NetworkPolicy may select through agents.x-k8s.io."""
     return [
         f"{label}: NetworkPolicy {metadata_field(resource, 'name')} selects through an agents.x-k8s.io label in a manifest"
         for resource in resources
@@ -1883,97 +1792,36 @@ def warm_bridge_manifest_violations(resources: list[str], label: str) -> list[st
 
 
 def warm_bridge_source_violations(renderer: str, naming: str) -> list[str]:
-    """The renderer names no agents.x-k8s.io label key itself; the naming
-    leaf's only one is the Sandbox UID the bridge selects by."""
+    """The NetworkPolicy renderer names no agents.x-k8s.io label key; the
+    naming leaf keeps at most SANDBOX_UID_LABEL for runtime observation."""
     output: list[str] = []
     if re.search(r'"agents\.x-k8s\.io/', renderer):
         output.append(f"{WARM_BRIDGE_RENDERER}: names an agents.x-k8s.io label key directly")
+    if WARM_BRIDGE_NAME_PREFIX in renderer or WARM_BRIDGE_NAME_PREFIX in naming:
+        output.append(f"{WARM_BRIDGE_RENDERER}/{WARM_BRIDGE_NAMING}: retired {WARM_BRIDGE_NAME_PREFIX!r} reference remains")
     keys = re.findall(r'"(agents\.x-k8s\.io/[^"]*)"', naming)
-    if keys != [SANDBOX_UID_LABEL]:
-        output.append(f"{WARM_BRIDGE_NAMING}: agents.x-k8s.io label keys must be exactly [{SANDBOX_UID_LABEL!r}]: {keys}")
+    if keys not in ([], [SANDBOX_UID_LABEL]):
+        output.append(f"{WARM_BRIDGE_NAMING}: agents.x-k8s.io label keys must be [] or [{SANDBOX_UID_LABEL!r}]: {keys}")
     return output
 
 
-def warm_bridge_golden_violations(goldens: dict[str, Any], others: list[tuple[str, Any]]) -> list[str]:
-    output: list[str] = []
-    for half, policy in goldens.items():
-        rel = WARM_BRIDGE_FIXTURES[half]
-        if not uses_agents_selector(policy):
-            output.append(f"{rel}: the {half} bridge golden does not select through the Sandbox UID")
-        name = str((policy.get("metadata") or {}).get("name", ""))
-        matched = WARM_BRIDGE_NAME.fullmatch(name)
-        if not matched or matched.group(1) != half:
-            output.append(f"{rel}: is not the {half} half: {name!r}")
-        output.extend(warm_bridge_violations(policy, rel))
-    for rel, document in others:
-        if isinstance(document, dict) and document.get("kind") == "NetworkPolicy":
-            output.extend(warm_bridge_violations(document, rel))
-    return output
-
-
-def warm_bridge_self_test(goldens: dict[str, Any], manifests: list[str]) -> None:
-    other_environment = "3d6bb495-efac-419f-bf3a-91696e7c7ca4"
-
-    def rejected(name: str, half: str, mutate: Callable[[dict[str, Any]], Any]) -> None:
-        fixture = copy.deepcopy(goldens[half])
-        mutate(fixture)
-        if not warm_bridge_violations(fixture, f"negative bridge fixture {name}"):
-            raise RuntimeError(f"negative bridge fixture {name} was accepted")
-
-    def member_labels(fixture: dict[str, Any]) -> dict[str, Any]:
-        return fixture["spec"]["podSelector"]["matchLabels"]
-
-    def name_hash(labels: dict[str, Any]) -> None:
-        labels.pop(SANDBOX_UID_LABEL)
-        labels["agents.x-k8s.io/sandbox-name-hash"] = "d0258436"
-
-    # Old and new: the reviewed UID bridge and the unchanged environment
-    # policies pass, while the issue's first design (a name-hash selector)
-    # fails both as a bridge and as an extra cw-daemon-net term.
-    for half, policy in goldens.items():
-        if warm_bridge_violations(policy, f"positive bridge fixture {half}"):
-            raise RuntimeError(f"positive bridge fixture {half} was rejected")
-    legacy = copy.deepcopy(goldens["daemon"])
-    legacy["metadata"]["name"] = legacy["metadata"]["name"].replace("cw-daemon-warm-", "cw-daemon-net-")
-    legacy["spec"]["podSelector"] = {"matchLabels": {"codewire.sh/environment-id": legacy["metadata"]["labels"]["codewire.sh/environment-id"], "codewire.sh/type": "workspace"}}
-    if warm_bridge_violations(legacy, "unchanged cw-daemon-net"):
+def warm_bridge_self_test(manifests: list[str]) -> None:
+    clean_policy = {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "cw-daemon-net-be31063a-8ec8-46d5-aa17-75cda1729370"},
+        "spec": {"podSelector": {"matchLabels": {"codewire.sh/type": "workspace"}}},
+    }
+    if warm_bridge_violations(clean_policy, "clean cw-daemon-net"):
         raise RuntimeError("an environment policy without agents.x-k8s.io selectors was rejected")
-    rejected("name-hash bridge (old design)", "daemon", lambda f: name_hash(member_labels(f)))
-
-    def name_hash_term(f: dict[str, Any]) -> None:
-        f["metadata"]["name"] = f["metadata"]["name"].replace("cw-daemon-warm-", "cw-daemon-net-")
-        name_hash(member_labels(f))
-
-    def world_rule(f: dict[str, Any]) -> dict[str, Any]:
-        return next(rule for rule in f["spec"]["ingress"] if any("ipBlock" in peer for peer in rule["from"]))
-
-    environment = goldens["daemon"]["metadata"]["labels"]["codewire.sh/environment-id"]
-    rejected("name-hash term on cw-daemon-net (old design)", "daemon", name_hash_term)
-    rejected("name hash beside the UID", "daemon", lambda f: member_labels(f).__setitem__("agents.x-k8s.io/sandbox-name-hash", "d0258436"))
-    rejected("claim UID instead of the Sandbox UID", "daemon", lambda f: member_labels(f).__setitem__(
-        "agents.x-k8s.io/claim-uid", member_labels(f).pop(SANDBOX_UID_LABEL)))
-    rejected("UID without the workspace type", "daemon", lambda f: member_labels(f).pop("codewire.sh/type"))
-    rejected("gateway type", "daemon", lambda f: member_labels(f).__setitem__("codewire.sh/type", "gateway"))
-    rejected("uppercase UID", "daemon", lambda f: member_labels(f).__setitem__(SANDBOX_UID_LABEL, member_labels(f)[SANDBOX_UID_LABEL].upper()))
-    rejected("UID expression", "daemon", lambda f: f["spec"].__setitem__("podSelector", {
-        "matchExpressions": [{"key": SANDBOX_UID_LABEL, "operator": "Exists"}], "matchLabels": {"codewire.sh/type": "workspace"}}))
-    rejected("another name", "daemon", lambda f: f["metadata"].__setitem__("name", "cw-pool-member-bridge"))
-    rejected("unsuffixed name", "daemon", lambda f: f["metadata"].__setitem__("name", "cw-daemon-warm"))
-    rejected("gateway half name", "daemon", lambda f: f["metadata"].__setitem__("name", f"cw-gw-warm-{environment}"))
-    rejected("this environment's gateway (old design)", "daemon", lambda f: f["spec"]["ingress"][0]["from"].append(
-        {"podSelector": {"matchLabels": {"codewire.sh/environment-id": environment, "codewire.sh/type": "gateway"}}}))
-    rejected("a server Pod other than orchestration", "daemon", lambda f: f["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"].__setitem__(
-        "app.kubernetes.io/component", "gateway"))
-    rejected("every Pod in the namespace", "daemon", lambda f: f["spec"]["ingress"][0]["from"].append({"podSelector": {}}))
-    rejected("every namespace", "daemon", lambda f: f["spec"]["ingress"][0]["from"].append({"namespaceSelector": {}}))
-    rejected("an address block on the daemon ports", "daemon", lambda f: f["spec"]["ingress"][0]["from"].append({"ipBlock": {"cidr": "10.0.0.0/8"}}))
-    rejected("cluster addresses on the tailnet port", "daemon", lambda f: world_rule(f)["from"][0]["ipBlock"].__setitem__("except", ["127.0.0.0/8"]))
-    rejected("the world on a TCP port", "daemon", lambda f: world_rule(f).__setitem__("ports", [{"port": 31000, "protocol": "TCP"}]))
-    rejected("every source", "daemon", lambda f: f["spec"]["ingress"][0].pop("from"))
-    rejected("orchestration egress", "daemon", lambda f: f["spec"].update(
-        egress=[{"to": f["spec"]["ingress"][0]["from"], "ports": [{"port": 8084, "protocol": "TCP"}]}],
-        policyTypes=["Ingress", "Egress"]))
-    rejected("isolating an ungranted direction", "daemon", lambda f: f["spec"]["policyTypes"].append("Egress"))
+    agents_policy = copy.deepcopy(clean_policy)
+    agents_policy["spec"]["podSelector"]["matchLabels"][SANDBOX_UID_LABEL] = "0b6f4a52-5d1e-4c2a-9a4e-3f1d2c7b8e90"
+    if not warm_bridge_violations(agents_policy, "agents selector fixture"):
+        raise RuntimeError("negative agents.x-k8s.io selector fixture was accepted")
+    retired_name = copy.deepcopy(clean_policy)
+    retired_name["metadata"]["name"] = "cw-daemon-warm-be31063a-8ec8-46d5-aa17-75cda1729370"
+    if not warm_bridge_violations(retired_name, "retired bridge name fixture"):
+        raise RuntimeError("negative retired bridge name fixture was accepted")
     if not warm_bridge_source_violations('json!({"agents.x-k8s.io/sandbox-name-hash": hash})', 'pub const SANDBOX_UID_LABEL: &str = "agents.x-k8s.io/sandbox-uid";'):
         raise RuntimeError("negative bridge source fixture (renderer names a label key) was accepted")
     if not warm_bridge_source_violations("", 'pub const SANDBOX_UID_LABEL: &str = "agents.x-k8s.io/sandbox-name-hash";'):
@@ -1985,26 +1833,19 @@ def warm_bridge_self_test(goldens: dict[str, Any], manifests: list[str]) -> None
 
 def check_warm_member_bridge(self_test: bool, manifests: list[str]) -> list[str]:
     failures: list[str] = []
-    goldens: dict[str, Any] = {}
-    for half, rel in WARM_BRIDGE_FIXTURES.items():
-        try:
-            goldens[half] = json.loads((ROOT / rel).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            failures.append(f"{rel}: unreadable ({error})")
-    others: list[tuple[str, Any]] = []
     for path in sorted((ROOT / WARM_BRIDGE_FIXTURE_DIR).glob("*.json")):
         rel = str(path.relative_to(ROOT))
-        if rel not in WARM_BRIDGE_FIXTURES.values():
-            try:
-                others.append((rel, json.loads(path.read_text(encoding="utf-8"))))
-            except (OSError, ValueError) as error:
-                failures.append(f"{rel}: unreadable ({error})")
-    if len(goldens) == len(WARM_BRIDGE_FIXTURES):
-        failures.extend(warm_bridge_golden_violations(goldens, others))
-    failures.extend(warm_bridge_source_violations(read_text(WARM_BRIDGE_RENDERER), read_text(WARM_BRIDGE_NAMING)))
-    if self_test and len(goldens) == len(WARM_BRIDGE_FIXTURES):
         try:
-            warm_bridge_self_test(goldens, manifests)
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            failures.append(f"{rel}: unreadable ({error})")
+            continue
+        if isinstance(document, dict) and document.get("kind") == "NetworkPolicy":
+            failures.extend(warm_bridge_violations(document, rel))
+    failures.extend(warm_bridge_source_violations(read_text(WARM_BRIDGE_RENDERER), read_text(WARM_BRIDGE_NAMING)))
+    if self_test:
+        try:
+            warm_bridge_self_test(manifests)
         except (RuntimeError, KeyError, IndexError, TypeError, StopIteration) as error:
             failures.append(f"warm member bridge self-test: {error!r}")
     return failures

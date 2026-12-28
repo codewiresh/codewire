@@ -2158,17 +2158,6 @@ impl RuntimeAttestation for MetalDriver {
         Ok(None)
     }
 
-    fn rendered_warm_member_bridge(
-        &self,
-        _namespace: &str,
-        _environment_id: &str,
-        _isolation: Isolation,
-        _sandbox_uid: &str,
-        _runtime_class: Option<&str>,
-    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
-        Ok(None)
-    }
-
     async fn attested_runtime(
         &self,
         placement: &Placement,

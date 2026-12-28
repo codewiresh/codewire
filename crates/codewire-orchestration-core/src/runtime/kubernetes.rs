@@ -473,26 +473,6 @@ impl RuntimeAttestation for KubernetesDriver {
             .transpose()
     }
 
-    fn rendered_warm_member_bridge(
-        &self,
-        namespace: &str,
-        environment_id: &str,
-        isolation: Isolation,
-        sandbox_uid: &str,
-        runtime_class: Option<&str>,
-    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
-        self.rendering
-            .warm_member_bridge_for_runtime_class(
-                namespace,
-                environment_id,
-                isolation,
-                sandbox_uid,
-                runtime_class,
-            )?
-            .map(attestation::rendered_network_policy)
-            .transpose()
-    }
-
     async fn attested_runtime(
         &self,
         placement: &Placement,

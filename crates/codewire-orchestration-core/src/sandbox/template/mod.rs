@@ -63,9 +63,8 @@ pub use credentials::{CredentialRuntimeTemplateConfig, MANAGED_CREDENTIAL_CLIENT
 pub use kbs::{KbsPeer, KbsSettings};
 
 pub use naming::{
-    SANDBOX_UID_LABEL, direct_udp_service_name, warm_member_daemon_bridge_name,
-    workspace_daemon_network_policy_name, workspace_daemon_service_addr,
-    workspace_daemon_service_name,
+    SANDBOX_UID_LABEL, direct_udp_service_name, workspace_daemon_network_policy_name,
+    workspace_daemon_service_addr, workspace_daemon_service_name,
 };
 pub use network::{
     NON_WORLD_IPV4, NON_WORLD_IPV6, claimed_network_policy_name_for_profile,
@@ -73,7 +72,7 @@ pub use network::{
     render_direct_udp_service, render_direct_warm_claimed_gvisor_network_policy,
     render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
     render_live_migration_network_policy, render_template_network_policy,
-    render_warm_member_bridge, render_workspace_daemon_network_policy,
+    render_workspace_daemon_network_policy,
 };
 pub(crate) use network::{legacy_world_peers, world_peers};
 pub use runtime_policy::{
@@ -855,8 +854,6 @@ pub fn render_sandbox_shadow_pool(
 
 include!("tests.rs");
 
-#[cfg(test)]
-mod bridge_tests;
 #[cfg(test)]
 mod docker_data_tests;
 #[cfg(test)]

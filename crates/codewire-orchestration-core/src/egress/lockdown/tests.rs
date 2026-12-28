@@ -2,7 +2,6 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::sandbox::LABEL_TYPE;
-use crate::sandbox::template::{SANDBOX_UID_LABEL, warm_member_daemon_bridge_name};
 
 const ENVIRONMENT: &str = "0f8c2f6e-2c1e-4a8e-9c55-3b1f0f7d9a11";
 const ANOTHER: &str = "9d2a4b7c-51f3-4e0a-8b66-2a7c1e5f3d08";
@@ -10,9 +9,7 @@ const ANOTHER: &str = "9d2a4b7c-51f3-4e0a-8b66-2a7c1e5f3d08";
 const HASH: &str = "2f9c41ab";
 const ANOTHER_HASH: &str = "77d0e3c5";
 const TEMPLATE_POLICY: &str = "warm-2000m-4096mi-20gi-r7-network-policy";
-/// The Sandbox UID the guest's warm binding recorded, and another Sandbox's.
 const SANDBOX_UID: &str = "51c208bf-0e29-452b-8d74-06d77da367a9";
-const ANOTHER_SANDBOX_UID: &str = "c3a1e7d2-6f4b-4b9a-9e2d-7a5f0c1b8e44";
 
 fn guest(labels: &[(&str, &str)]) -> MemberFacts {
     MemberFacts {
@@ -121,7 +118,6 @@ fn check(guest: &MemberFacts, live: &[NamedNetworkPolicy]) -> Result<(), Lockdow
         ENVIRONMENT,
         Some(&rendered()),
         Some(&template()),
-        Some(&bridge_for(SANDBOX_UID)),
         live,
     )
 }
@@ -180,7 +176,7 @@ fn any_difference_from_the_rendered_policy_fails_closed() {
         Err(LockdownRefusal::PolicyMissing)
     );
     assert_eq!(
-        lockdown_applied(&bound(), ENVIRONMENT, None, None, None, &[own(rendered())]),
+        lockdown_applied(&bound(), ENVIRONMENT, None, None, &[own(rendered())]),
         Err(LockdownRefusal::PolicyUnmanaged)
     );
     let allow_all = live(|spec| spec["egress"] = json!([{}]));
@@ -239,7 +235,6 @@ fn the_rendered_policy_must_select_the_pod() {
                 ENVIRONMENT,
                 Some(&policy),
                 None,
-                None,
                 &[own(policy.clone())]
             ),
             Err(LockdownRefusal::PolicyDoesNotSelect),
@@ -286,7 +281,6 @@ fn a_wide_template_policy_beside_an_exact_environment_policy_fails_closed() {
             &unhashed,
             ENVIRONMENT,
             Some(&rendered()),
-            None,
             None,
             &[own(rendered()), named(TEMPLATE_POLICY, any_hash)]
         ),
@@ -404,139 +398,6 @@ fn a_policy_with_no_rules_allows_nothing_and_passes() {
     }
 }
 
-/// The adopted warm member's bridge (#2434), shaped like the one orchestration
-/// renders for `ENVIRONMENT`'s member `uid`: ingress only, by Sandbox UID.
-fn bridge_for(uid: &str) -> NetworkPolicyFacts {
-    NetworkPolicyFacts {
-        spec: json!({
-            "podSelector": {"matchLabels": {SANDBOX_UID_LABEL: uid, LABEL_TYPE: "workspace"}},
-            "policyTypes": ["Ingress"],
-            "ingress": [{
-                "from": [{
-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "dev"}},
-                    "podSelector": {"matchLabels": {"app.kubernetes.io/component": "orchestration"}},
-                }],
-                "ports": [{"protocol": "TCP", "port": 7777}],
-            }],
-        }),
-    }
-}
-
-fn claimed() -> MemberFacts {
-    guest(&[
-        (LABEL_ENV_ID, ENVIRONMENT),
-        (LABEL_TYPE, "workspace"),
-        (EGRESS_MODE_LABEL, EGRESS_MODE_BROKER),
-        (TEMPLATE_REF_HASH_LABEL, HASH),
-        (SANDBOX_UID_LABEL, SANDBOX_UID),
-    ])
-}
-
-#[test]
-fn a_claimed_warm_member_under_its_rendered_bridge_passes() {
-    // Dev, 2026-11-21 (#4000): a pooled create's member carried its own
-    // policy, its template's and its bridge, each as orchestration rendered
-    // it, and was refused `policy_differs` on the bridge.
-    assert_eq!(
-        check(
-            &claimed(),
-            &[
-                own(rendered()),
-                named(TEMPLATE_POLICY, template()),
-                named(
-                    &warm_member_daemon_bridge_name(ENVIRONMENT),
-                    bridge_for(SANDBOX_UID)
-                ),
-            ]
-        ),
-        Ok(())
-    );
-}
-
-#[test]
-fn a_bridge_that_is_not_exactly_the_rendered_one_fails_closed() {
-    let name = warm_member_daemon_bridge_name(ENVIRONMENT);
-    let bridge = |edit: fn(&mut Value)| {
-        let mut policy = bridge_for(SANDBOX_UID);
-        edit(&mut policy.spec);
-        policy
-    };
-    for (live_name, live_policy) in [
-        // One rule added to it.
-        (
-            name.clone(),
-            bridge(|spec| {
-                spec["ingress"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}));
-            }),
-        ),
-        // A render from other settings: an older revision's.
-        (
-            name.clone(),
-            bridge(|spec| spec["ingress"][0]["ports"][0]["port"] = json!(7778)),
-        ),
-        // The same name, with egress added.
-        (
-            name.clone(),
-            bridge(|spec| {
-                spec["policyTypes"] = json!(["Ingress", "Egress"]);
-                spec["egress"] = json!([{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]);
-            }),
-        ),
-        // Another environment's bridge, selecting this member.
-        (
-            warm_member_daemon_bridge_name(ANOTHER),
-            bridge_for(SANDBOX_UID),
-        ),
-        // The rendered content under another name.
-        ("copied-bridge".to_owned(), bridge_for(SANDBOX_UID)),
-    ] {
-        assert_eq!(
-            check(
-                &claimed(),
-                &[own(rendered()), named(&live_name, live_policy.clone())]
-            ),
-            differs(&live_name),
-            "{live_name}: {}",
-            live_policy.spec
-        );
-    }
-    // With no rendered bridge (a binding that recorded no Sandbox UID), a
-    // live one is not accepted either.
-    assert_eq!(
-        lockdown_applied(
-            &claimed(),
-            ENVIRONMENT,
-            Some(&rendered()),
-            Some(&template()),
-            None,
-            &[own(rendered()), named(&name, bridge_for(SANDBOX_UID))]
-        ),
-        differs(&name)
-    );
-}
-
-#[test]
-fn a_bridge_for_another_sandbox_does_not_select_the_member() {
-    // Rendered for the binding's Sandbox, a bridge naming another Sandbox's
-    // UID selects another Pod, so it neither passes nor fails this one.
-    assert_eq!(
-        check(
-            &claimed(),
-            &[
-                own(rendered()),
-                named(
-                    &warm_member_daemon_bridge_name(ENVIRONMENT),
-                    bridge_for(ANOTHER_SANDBOX_UID)
-                ),
-            ]
-        ),
-        Ok(())
-    );
-}
-
 #[test]
 fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
     let mut direct_guest = bound();
@@ -580,7 +441,6 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
             &LockdownExpected {
                 own: Some(&rendered()),
                 template: None,
-                warm_bridge: None,
                 direct_pool: Some(&direct_policy),
                 direct_claimed: None,
                 live_migration: None,
@@ -598,7 +458,6 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
             &LockdownExpected {
                 own: Some(&rendered()),
                 template: None,
-                warm_bridge: None,
                 direct_pool: Some(&direct_policy),
                 direct_claimed: None,
                 live_migration: None,
@@ -616,7 +475,6 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
             &LockdownExpected {
                 own: Some(&rendered()),
                 template: None,
-                warm_bridge: None,
                 direct_pool: None,
                 direct_claimed: None,
                 live_migration: None,
@@ -746,7 +604,6 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
     let expected_direct = LockdownExpected {
         own: Some(&rendered()),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&claimed_facts),
         live_migration: None,
@@ -920,7 +777,6 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
     let gvisor_expected = LockdownExpected {
         own: Some(&gvisor_own_facts),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&gvisor_claimed_expected),
         live_migration: None,
@@ -985,7 +841,6 @@ fn gvisor_direct_pod_excluded_from_standard_claimed_policy_passes_lockdown() {
     let standard_expected = LockdownExpected {
         own: Some(&standard_own_facts),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&standard_claimed_facts),
         live_migration: None,
@@ -1021,7 +876,7 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
     use crate::sandbox::template::{
         RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_STANDARD, legacy_world_peers,
         render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
-        render_warm_member_bridge, render_workspace_daemon_network_policy,
+        render_workspace_daemon_network_policy,
     };
 
     let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
@@ -1036,18 +891,11 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
     let expected_pool = NetworkPolicyFacts {
         spec: render_direct_warm_pool_network_policy(&standard_opts)["spec"].clone(),
     };
-    let expected_bridge = NetworkPolicyFacts {
-        spec:
-            render_warm_member_bridge("dev-sandboxes", &standard_opts, SANDBOX_UID).unwrap()["spec"]
-                .clone(),
-    };
 
     let mut legacy_claimed = expected_claimed.clone();
     legacy_claimed.spec["ingress"][1]["from"] = legacy_world_peers();
     let mut legacy_own = expected_own.clone();
     legacy_own.spec["ingress"][1]["from"] = legacy_world_peers();
-    let mut legacy_bridge = expected_bridge.clone();
-    legacy_bridge.spec["ingress"][1]["from"] = legacy_world_peers();
 
     let mut direct_guest = bound();
     direct_guest.labels.insert(
@@ -1063,7 +911,6 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
     let expected_direct = LockdownExpected {
         own: Some(&expected_own),
         template: None,
-        warm_bridge: Some(&expected_bridge),
         direct_pool: Some(&expected_pool),
         direct_claimed: Some(&expected_claimed),
         live_migration: None,
@@ -1096,27 +943,19 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
         ),
         Ok(())
     );
-    // Legacy cw-daemon-net-<env> and legacy warm-member bridge pass during rollout.
-    let mut bridged_guest = bound();
-    bridged_guest
-        .labels
-        .insert(SANDBOX_UID_LABEL.into(), SANDBOX_UID.into());
+    // Legacy cw-daemon-net-<env> passes during rollout.
     assert_eq!(
         lockdown_applied_with_policies(
-            &bridged_guest,
+            &bound(),
             ENVIRONMENT,
             &LockdownExpected {
                 own: Some(&expected_own),
                 template: None,
-                warm_bridge: Some(&expected_bridge),
                 direct_pool: None,
                 direct_claimed: None,
                 live_migration: None,
             },
-            &[
-                own(legacy_own),
-                named(&warm_member_daemon_bridge_name(ENVIRONMENT), legacy_bridge),
-            ],
+            &[own(legacy_own)],
         ),
         Ok(())
     );
@@ -1170,7 +1009,6 @@ fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
             &LockdownExpected {
                 own: Some(&expected_own),
                 template: None,
-                warm_bridge: None,
                 direct_pool: Some(&expected_pool),
                 direct_claimed: Some(&expected_commodity_claimed),
                 live_migration: None,
@@ -1219,7 +1057,6 @@ fn live_migration_network_policy_passes_only_with_exact_spec_on_standard_direct_
     let expected_standard = LockdownExpected {
         own: Some(&rendered()),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&claimed_facts),
         live_migration: Some(&live_migration_facts),
@@ -1296,7 +1133,6 @@ fn live_migration_network_policy_passes_only_with_exact_spec_on_standard_direct_
     let expected_gvisor = LockdownExpected {
         own: Some(&gvisor_own),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&gvisor_claimed),
         live_migration: None,
@@ -1442,7 +1278,6 @@ fn confidential_lockdown_accepts_7777_only_and_refuses_ssh_or_preview_ingress() 
     let expected = LockdownExpected {
         own: Some(&rendered),
         template: None,
-        warm_bridge: None,
         direct_pool: None,
         direct_claimed: None,
         live_migration: None,
@@ -1539,7 +1374,6 @@ fn low_cardinality_claimed_label_selectors_satisfy_lockdown_and_fail_closed() {
     let expected = LockdownExpected {
         own: Some(&own_facts),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&pool_facts),
         direct_claimed: Some(&expected_claimed_facts),
         live_migration: Some(&expected_migration_facts),
@@ -1683,7 +1517,6 @@ fn gvisor_and_confidential_shared_claimed_policies_satisfy_lockdown_and_fail_clo
     let gvisor_expected = LockdownExpected {
         own: Some(&gvisor_own),
         template: None,
-        warm_bridge: None,
         direct_pool: Some(&gvisor_pool),
         direct_claimed: Some(&gvisor_claimed),
         live_migration: None,
@@ -1779,7 +1612,6 @@ fn gvisor_and_confidential_shared_claimed_policies_satisfy_lockdown_and_fail_clo
     let conf_expected = LockdownExpected {
         own: Some(&conf_own),
         template: None,
-        warm_bridge: None,
         direct_pool: None,
         direct_claimed: Some(&conf_claimed),
         live_migration: None,

@@ -2460,14 +2460,6 @@ mod tests {
 
         let template_policy = render_template_network_policy(&opts, "hash-123");
         assert_eq!(template_policy["spec"]["egress"][0]["to"], expected_world);
-
-        let bridge_policy = render_warm_member_bridge(
-            "prod-sandboxes",
-            &opts,
-            "11111111-2222-3333-4444-555555555555",
-        )
-        .unwrap();
-        assert_eq!(bridge_policy["spec"]["ingress"][1]["from"], expected_world);
     }
 
     #[test]
@@ -3396,16 +3388,6 @@ mod tests {
                 "port": i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT),
             }])
         );
-        let bridge = render_warm_member_bridge(
-            "dev-sandboxes",
-            &TemplateOpts {
-                environment_id: "3d6bb495-efac-419f-bf3a-91696e7c7ca4".into(),
-                ..opts.clone()
-            },
-            "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d",
-        )
-        .unwrap();
-        assert_eq!(bridge["spec"]["ingress"], daemon["spec"]["ingress"]);
     }
 
     /// A commodity Block workspace's `/workspace` is the filesystem's

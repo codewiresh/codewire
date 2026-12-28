@@ -6,8 +6,7 @@
 use serde_json::{Map, Value, json};
 
 use super::naming::{
-    direct_udp_service_name, warm_member_daemon_bridge_name, warm_member_selector,
-    workspace_daemon_network_policy_name, workspace_selector,
+    direct_udp_service_name, workspace_daemon_network_policy_name, workspace_selector,
 };
 use super::runtime_policy::{RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD};
 use super::{
@@ -779,85 +778,4 @@ pub fn render_direct_udp_service(namespace: &str, opts: &TemplateOpts) -> Option
         },
         "spec": spec,
     }))
-}
-
-/// Program #2238 C6 (#2434): the bridge for one adopted warm-pool member.
-///
-/// A member gains `codewire.sh/environment-id` only when its claim relabels
-/// it, and Cilium drops traffic to it until the relabelled Pod has a new
-/// security identity. `cw-daemon-warm-<env>` selects the member by the label
-/// the fork stamped at its birth, `agents.x-k8s.io/sandbox-uid`, together
-/// with the workspace type, so the existing identity is admitted at once. It
-/// grants exactly what `cw-daemon-net-<env>` grants beyond the shared
-/// template: ingress from orchestration and, for the tailnet, from the world.
-///
-/// The caller applies it only after the warm binding that recorded
-/// `sandbox_uid` committed. A Pod without the label is never selected, so
-/// until the fork stamps it the bridge is inert and the environment policies
-/// behave exactly as before. There is no gateway half: the gateway is gone.
-pub fn render_warm_member_bridge(
-    namespace: &str,
-    opts: &TemplateOpts,
-    sandbox_uid: &str,
-) -> anyhow::Result<Value> {
-    anyhow::ensure!(
-        canonical_uuid(&opts.environment_id),
-        "warm member bridge: the environment ID is not a canonical UUID"
-    );
-    anyhow::ensure!(
-        canonical_uuid(sandbox_uid),
-        "warm member bridge: the recorded Sandbox UID is not a canonical UUID"
-    );
-    let member = warm_member_selector(sandbox_uid);
-    let labels = json!({
-        "app.kubernetes.io/name": "codewire-warm-member-bridge",
-        "app.kubernetes.io/component": "warm-member-bridge",
-        "app.kubernetes.io/managed-by": "codewire",
-        "codewire.sh/environment-id": opts.environment_id,
-    });
-    Ok(bridge_policy(
-        namespace,
-        &warm_member_daemon_bridge_name(&opts.environment_id),
-        labels,
-        member,
-        workspace_daemon_ingress_rules(opts),
-        Vec::new(),
-    ))
-}
-
-/// A bridge declares only the directions it grants, so it never isolates a
-/// direction that no other policy already isolates.
-fn bridge_policy(
-    namespace: &str,
-    name: &str,
-    labels: Value,
-    selector: Value,
-    ingress: Vec<Value>,
-    egress: Vec<Value>,
-) -> Value {
-    let mut policy_types = Vec::new();
-    let mut spec = json!({ "podSelector": { "matchLabels": selector } });
-    if !ingress.is_empty() {
-        policy_types.push("Ingress");
-        spec["ingress"] = Value::Array(ingress);
-    }
-    if !egress.is_empty() {
-        policy_types.push("Egress");
-        spec["egress"] = Value::Array(egress);
-    }
-    spec["policyTypes"] = json!(policy_types);
-    json!({
-        "apiVersion": "networking.k8s.io/v1",
-        "kind": "NetworkPolicy",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": labels,
-        },
-        "spec": spec,
-    })
-}
-
-fn canonical_uuid(value: &str) -> bool {
-    uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }

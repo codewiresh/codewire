@@ -1306,8 +1306,6 @@ def network_policy_cases(cluster: "Cluster") -> list[bool]:
     runtime class."""
     env = load("environment-broker-daemon-networkpolicy.golden.json")
     conf = load("confidential-broker-daemon-networkpolicy.golden.json")
-    warm = load("warm-member-bridge-broker-daemon-networkpolicy.golden.json")
-    direct_warm = load("warm-member-bridge-daemon-networkpolicy.golden.json")
     claim = mutate(load("sandboxclaim.golden.json"), lambda c: c["metadata"].__setitem__("namespace", SANDBOXES),
                    lambda c: c["metadata"].pop("finalizers", None))
     rule = lambda p, component: next(r for r in p["spec"]["egress"] if any(
@@ -1323,9 +1321,6 @@ def network_policy_cases(cluster: "Cluster") -> list[bool]:
     for name, param, document, expected in [
         ("on: an environment's broker policy", ON, env, None),
         ("on: a confidential environment's broker policy, with its KBS", ON, conf, None),
-        ("on: an adopted warm member's bridge", ON, warm, None),
-        ("on: a bridge with the world's tailnet UDP 31000 (standard direct-UDP)", ON, direct_warm, None),
-        ("off: a direct-mode bridge, with the world's tailnet UDP", OFF, direct_warm, None),
         ("off: an environment's policy is not held to the broker shape", OFF,
          mutate(env, lambda p: p["spec"]["egress"].append(copy.deepcopy(WORLD))), None),
         ("off: still only its own names: the default deny", OFF, DEFAULT_DENY, OWN_POLICY),

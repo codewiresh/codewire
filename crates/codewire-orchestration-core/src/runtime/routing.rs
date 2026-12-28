@@ -1185,36 +1185,6 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         }
     }
 
-    fn rendered_warm_member_bridge(
-        &self,
-        namespace: &str,
-        environment_id: &str,
-        isolation: Isolation,
-        sandbox_uid: &str,
-        runtime_class: Option<&str>,
-    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
-        if namespace == RUNTIME_PROFILE_METAL_V2
-            || runtime_class == Some(RUNTIME_PROFILE_METAL_V2)
-            || self.has_metal_key(environment_id)
-        {
-            self.metal.rendered_warm_member_bridge(
-                namespace,
-                environment_id,
-                isolation,
-                sandbox_uid,
-                runtime_class,
-            )
-        } else {
-            self.primary.rendered_warm_member_bridge(
-                namespace,
-                environment_id,
-                isolation,
-                sandbox_uid,
-                runtime_class,
-            )
-        }
-    }
-
     async fn attested_runtime(
         &self,
         placement: &Placement,

@@ -35,8 +35,8 @@ use super::template::{
     eager_mkfs_dind_bootstrap_script, growth_in_dind_bootstrap_script, is_commodity_runtime_class,
     pre_growth_dind_bootstrap_script, render_direct_udp_service, render_sandbox_shadow_pool,
     render_sandbox_template, render_workspace_daemon_network_policy,
-    render_workspace_daemon_service, warm_member_daemon_bridge_name,
-    workspace_daemon_network_policy_name, workspace_daemon_service_name,
+    render_workspace_daemon_service, workspace_daemon_network_policy_name,
+    workspace_daemon_service_name,
 };
 use super::{
     CRD_VERSION, ClaimOpts, EXTENSIONS_GROUP, LABEL_ENV_ID, LABEL_ORG_ID, LABEL_TYPE,
@@ -3469,22 +3469,12 @@ impl SandboxClient {
         Ok(())
     }
 
-    /// Remove an environment's warm-member bridge. NotFound is success.
-    pub async fn delete_warm_member_bridge(&self, env_id: &str) -> anyhow::Result<()> {
-        delete_dynamic(
-            &self.network_policies(),
-            &warm_member_daemon_bridge_name(env_id),
-        )
-        .await
-    }
-
     /// Remove the environment's access objects.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
     pub async fn delete_access_stack(&self, env_id: &str) -> anyhow::Result<()> {
         let services = self.services();
         delete_dynamic(&services, &workspace_daemon_service_name(env_id)).await?;
         delete_dynamic(&services, &direct_udp_service_name(env_id)).await?;
-        self.delete_warm_member_bridge(env_id).await?;
         delete_dynamic(
             &self.network_policies(),
             &workspace_daemon_network_policy_name(env_id),
