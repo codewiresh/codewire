@@ -602,6 +602,7 @@ struct StartedMetalVm {
     boot: sleep::MetalVmBootContext,
     runner_init_ms: u128,
     prepare_ms: u128,
+    prepare_timings: crate::runner::PrepareTimings,
     start_ms: u128,
 }
 
@@ -740,6 +741,7 @@ async fn start_metal_hosted_vm(
         )
         .await?;
     let prepare_ms = t_prepare.elapsed().as_millis();
+    let prepare_timings = prepared.prepare_timings();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     let t_start = Instant::now();
     let running = match runner.start(prepared).await {
@@ -764,6 +766,7 @@ async fn start_metal_hosted_vm(
         },
         runner_init_ms,
         prepare_ms,
+        prepare_timings,
         start_ms,
     })
 }
@@ -780,6 +783,7 @@ async fn boot_standby_with_runner(
         boot,
         runner_init_ms,
         prepare_ms,
+        prepare_timings,
         start_ms,
     } = start_metal_hosted_vm(cfg, spec).await?;
 
@@ -822,12 +826,19 @@ async fn boot_standby_with_runner(
     };
     if let Some(preboot_ms) = preboot_ms {
         eprintln!(
-            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} preboot_ms={} standby_total_ms={}",
+            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} prepare_preflight_ms={} prepare_admit_restore_ms={} prepare_runtime_disks_ms={} prepare_state_disks_ms={} prepare_seed_diag_ms={} prepare_pvh_ms={} prepare_cmd_ms={} start_ms={} network_worker_ms={} preboot_ms={} standby_total_ms={}",
             spec.vcpus,
             spec.memory_mib,
             spec.disk_gib,
             runner_init_ms,
             prepare_ms,
+            prepare_timings.preflight_and_abi.as_millis(),
+            prepare_timings.admit_restore.as_millis(),
+            prepare_timings.runtime_disks.as_millis(),
+            prepare_timings.state_disks.as_millis(),
+            prepare_timings.seed_and_diag.as_millis(),
+            prepare_timings.pvh_kernel.as_millis(),
+            prepare_timings.command_build.as_millis(),
             start_ms,
             network_worker_ms,
             preboot_ms,
@@ -835,12 +846,19 @@ async fn boot_standby_with_runner(
         );
     } else {
         eprintln!(
-            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
+            "metal-hosted-timing: phase={phase} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} prepare_preflight_ms={} prepare_admit_restore_ms={} prepare_runtime_disks_ms={} prepare_state_disks_ms={} prepare_seed_diag_ms={} prepare_pvh_ms={} prepare_cmd_ms={} start_ms={} network_worker_ms={} standby_total_ms={}",
             spec.vcpus,
             spec.memory_mib,
             spec.disk_gib,
             runner_init_ms,
             prepare_ms,
+            prepare_timings.preflight_and_abi.as_millis(),
+            prepare_timings.admit_restore.as_millis(),
+            prepare_timings.runtime_disks.as_millis(),
+            prepare_timings.state_disks.as_millis(),
+            prepare_timings.seed_and_diag.as_millis(),
+            prepare_timings.pvh_kernel.as_millis(),
+            prepare_timings.command_build.as_millis(),
             start_ms,
             network_worker_ms,
             t_boot.elapsed().as_millis(),
@@ -1092,6 +1110,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         boot,
         runner_init_ms,
         prepare_ms,
+        prepare_timings,
         start_ms,
     } = start_metal_hosted_vm(
         cfg,
@@ -1150,13 +1169,20 @@ pub async fn boot_metal_hosted_vm_with_records(
     };
 
     eprintln!(
-        "metal-hosted-timing: phase=cold-boot vm_id={} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} start_ms={} net_and_handover_ms={} inline_bound={} daemon_ready={} total_ms={}",
+        "metal-hosted-timing: phase=cold-boot vm_id={} vcpus={} memory_mib={} disk_gib={} runner_init_ms={} prepare_ms={} prepare_preflight_ms={} prepare_admit_restore_ms={} prepare_runtime_disks_ms={} prepare_state_disks_ms={} prepare_seed_diag_ms={} prepare_pvh_ms={} prepare_cmd_ms={} start_ms={} net_and_handover_ms={} inline_bound={} daemon_ready={} total_ms={}",
         spec.vm_id,
         spec.vcpus,
         spec.memory_mib,
         spec.disk_gib,
         runner_init_ms,
         prepare_ms,
+        prepare_timings.preflight_and_abi.as_millis(),
+        prepare_timings.admit_restore.as_millis(),
+        prepare_timings.runtime_disks.as_millis(),
+        prepare_timings.state_disks.as_millis(),
+        prepare_timings.seed_and_diag.as_millis(),
+        prepare_timings.pvh_kernel.as_millis(),
+        prepare_timings.command_build.as_millis(),
         start_ms,
         net_and_handover_ms,
         tokens_ack.inline_bound,
@@ -2205,6 +2231,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         )
         .await?;
     let prepare_ms = t_prepare.elapsed().as_millis();
+    let prepare_timings = prepared.prepare_timings();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     let handover = crate::runner::HostedRestoreHandover {
         settings: restore_settings,
@@ -2285,13 +2312,20 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
 
     eprintln!(
-        "metal-hosted-timing: phase=golden-restore vm_id={} key={} post_systemd={} inline_bound={} runner_init_ms={} prepare_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
+        "metal-hosted-timing: phase=golden-restore vm_id={} key={} post_systemd={} inline_bound={} runner_init_ms={} prepare_ms={} prepare_preflight_ms={} prepare_admit_restore_ms={} prepare_runtime_disks_ms={} prepare_state_disks_ms={} prepare_seed_diag_ms={} prepare_pvh_ms={} prepare_cmd_ms={} admit_ms={} restore_ms={} vmm_ms={} resume_ms={} thaw_ms={} network_worker_ms={} restore_total_ms={}",
         spec.vm_id,
         &manifest.key[..12.min(manifest.key.len())],
         manifest.prebooted_claim_uid.is_some(),
         vm.tokens_ack.inline_bound,
         runner_init_ms,
         prepare_ms,
+        prepare_timings.preflight_and_abi.as_millis(),
+        prepare_timings.admit_restore.as_millis(),
+        prepare_timings.runtime_disks.as_millis(),
+        prepare_timings.state_disks.as_millis(),
+        prepare_timings.seed_and_diag.as_millis(),
+        prepare_timings.pvh_kernel.as_millis(),
+        prepare_timings.command_build.as_millis(),
         admit_ms,
         restore_ms,
         vmm_ms,

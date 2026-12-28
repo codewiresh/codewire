@@ -460,6 +460,7 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         }
     };
     let prepare_ms = t_prepare.elapsed().as_millis();
+    let prepare_timings = prepared.prepare_timings();
     let log_forwarder = guest_log::forward_to(&prepared.paths().vsock_socket, tokio::io::stderr())?;
     // Pre-bind vsock 7784 before `start_hosted_restored` thaws `/workload` so
     // `cw-daemon`'s immediate `rebind-ok\n` queues in the kernel listen backlog
@@ -634,13 +635,20 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
         };
     (record_sink)(&restore_kind.format_restored_line(expected_generation));
     eprintln!(
-        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} runner_init_ms={} image_admit_ms={} admit_ms={} prepare_ms={} restore_ms={} restore_admit_ms={} restore_vmm_ms={} restore_resume_ms={} restore_thaw_ms={} network_worker_ms={} rebind_ms={} inline_bound={} daemon_ready={} restore_total_ms={}",
+        "metal-hosted-timing: phase=hibernate-restore vm_id={} generation={} runner_init_ms={} image_admit_ms={} admit_ms={} prepare_ms={} prepare_preflight_ms={} prepare_admit_restore_ms={} prepare_runtime_disks_ms={} prepare_state_disks_ms={} prepare_seed_diag_ms={} prepare_pvh_ms={} prepare_cmd_ms={} restore_ms={} restore_admit_ms={} restore_vmm_ms={} restore_resume_ms={} restore_thaw_ms={} network_worker_ms={} rebind_ms={} inline_bound={} daemon_ready={} restore_total_ms={}",
         spec.vm_id,
         expected_generation,
         runner_init_ms,
         image_admit_ms,
         admit_ms,
         prepare_ms,
+        prepare_timings.preflight_and_abi.as_millis(),
+        prepare_timings.admit_restore.as_millis(),
+        prepare_timings.runtime_disks.as_millis(),
+        prepare_timings.state_disks.as_millis(),
+        prepare_timings.seed_and_diag.as_millis(),
+        prepare_timings.pvh_kernel.as_millis(),
+        prepare_timings.command_build.as_millis(),
         restore_ms,
         restore_admit_ms,
         restore_vmm_ms,

@@ -71,6 +71,20 @@ impl CloudHypervisorRunner {
     }
 
     #[cfg(target_arch = "x86_64")]
+    pub(super) fn resolve_direct_boot_pvh_kernel_for_request(
+        &self,
+        request: &super::CreateVmRequest,
+    ) -> Option<PathBuf> {
+        // Checkpoint restore loads guest memory directly from `memory-ranges`
+        // and never boots `payload.kernel`, so skip PVH ELF validation and
+        // fallback bzImage decompression on the restore path (#8109).
+        if request.checkpoint.is_some() {
+            return None;
+        }
+        self.resolve_direct_boot_pvh_kernel()
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn resolve_direct_boot_pvh_kernel(&self) -> Option<PathBuf> {
         let sha = self.artifacts.kernel.sha256();
         if let Some(path) = &self.pvh_kernel_path
@@ -350,6 +364,59 @@ finally:
         assert!(
             status.success(),
             "isolated VMM probe failed with status {status:?} (11=reached loopback TCP, 12=reached sibling abstract Unix socket)"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn restore_request_skips_pvh_kernel_resolution_and_cache_creation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        std::fs::create_dir(&state_root).unwrap();
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let artifacts = crate::artifact::AdmittedArtifacts::for_test(
+            crate::artifact::AdmittedArtifact::for_test("/unused/vmm"),
+            crate::artifact::AdmittedArtifact::for_test("/unused/kernel"),
+            crate::artifact::AdmittedArtifact::for_test("/unused/initramfs"),
+        );
+        let runner =
+            super::CloudHypervisorRunner::from_admitted(state_root.clone(), artifacts).unwrap();
+        let mut request = super::super::tests::request(2, 512);
+        request.checkpoint = Some(crate::runner::RestoreBoot {
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: uuid::Uuid::new_v4(),
+            config_sha256: "b".repeat(64),
+            state_sha256: "c".repeat(64),
+            memory_bytes: 512 * 1024 * 1024,
+            setup_disk_bytes: None,
+            vmm_sha256: "d".repeat(64),
+            source_generation: 1,
+            skill_snapshot_sha256: None,
+            environment_projection_sha256: None,
+            managed_credential_clients: Default::default(),
+            docker: false,
+            unified_disk: false,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            intercept: false,
+            image_disk: None,
+            bound_secrets: Default::default(),
+            state_identity: None,
+            state_bytes: None,
+            sealed_verified: true,
+        });
+
+        assert!(
+            runner
+                .resolve_direct_boot_pvh_kernel_for_request(&request)
+                .is_none()
+        );
+        assert!(
+            !state_root.join("pvh-kernel").exists(),
+            "restore path must not touch or create per-VM pvh-kernel cache"
         );
     }
 }

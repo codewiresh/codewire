@@ -464,20 +464,34 @@ impl CloudHypervisorRunner {
             codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit,
         >,
     ) -> Result<PreparedVm, RunnerError> {
+        let t_preflight = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         preflight()?;
         validate_request(&request)?;
         self.artifacts.require_current_guest_seed_abi()?;
-        if let Some(restore) = &request.checkpoint {
-            self.admit_restore(&request, restore)?;
-        }
+        let preflight_and_abi = t_preflight.elapsed();
+
+        let t_admit_restore = std::time::Instant::now();
+        let restored_image_disk = match &request.checkpoint {
+            Some(restore) => Some(self.admit_restore(&request, restore)?),
+            None => None,
+        };
+        let admit_restore = t_admit_restore.elapsed();
+
+        let t_runtime_disks = std::time::Instant::now();
         let cw_runtime_disk =
             self.open_cw_runtime_disk(request.cw_runtime_catalog_generation.as_deref())?;
-        let image_disk = request
-            .image_disk
-            .as_ref()
-            .map(|disk| disk.admit(&self.state_root))
-            .transpose()?;
+        let image_disk = match restored_image_disk {
+            Some(admitted) => admitted,
+            None => request
+                .image_disk
+                .as_ref()
+                .map(|disk| disk.admit(&self.state_root))
+                .transpose()?,
+        };
+        let runtime_disks = t_runtime_disks.elapsed();
+
+        let t_state_disks = std::time::Instant::now();
         let host_port_listeners = reserve_host_ports(&request.host_ports)?;
         let paths = VmPaths::create(&self.state_root, request.vm_id)?;
         let lock = paths.lock()?;
@@ -518,7 +532,9 @@ impl CloudHypervisorRunner {
         if request.checkpoint.is_none() {
             checkpoint::remove_restored_input(&paths)?;
         }
+        let state_disks = t_state_disks.elapsed();
 
+        let t_seed_and_diag = std::time::Instant::now();
         let direct_shares = self.prepare_direct_shares(&request, &paths)?;
         let direct_share_plan = direct_share_plan(&request.direct_shares)?;
         let direct_shares_sha256 = direct_share_plan
@@ -545,6 +561,7 @@ impl CloudHypervisorRunner {
         )?;
         publish_seed(&paths.seed_disk, &seed.encode())?;
         paths.prepare_diagnostics()?;
+        let seed_and_diag = t_seed_and_diag.elapsed();
 
         #[cfg(target_os = "linux")]
         if request.nested_kvm {
@@ -647,11 +664,18 @@ impl CloudHypervisorRunner {
             .with_erofs_layer_disks(request.erofs_layer_disks.clone())?
             .with_extra_volumes(request.extra_volumes.clone())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let config = if let Some(pvh_path) = self.resolve_direct_boot_pvh_kernel() {
-            config.with_kernel(pvh_path)?
-        } else {
-            config
-        };
+        let t_pvh_kernel = std::time::Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let config =
+            if let Some(pvh_path) = self.resolve_direct_boot_pvh_kernel_for_request(&request) {
+                config.with_kernel(pvh_path)?
+            } else {
+                config
+            };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let pvh_kernel = t_pvh_kernel.elapsed();
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let pvh_kernel = Duration::ZERO;
         #[cfg(target_os = "linux")]
         let admitting = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -659,10 +683,23 @@ impl CloudHypervisorRunner {
             Some(restore) => self.restore_command(&paths, &config, restore)?,
             None => config.command()?,
         };
+        #[cfg(target_os = "linux")]
+        let command_build = admitting.elapsed();
+        #[cfg(not(target_os = "linux"))]
+        let command_build = Duration::ZERO;
         // How long admitting and rewriting a VM checkpoint's configuration
         // took; logged with the restore (#3046).
         #[cfg(target_os = "linux")]
-        let restore_admit = request.checkpoint.as_ref().map(|_| admitting.elapsed());
+        let restore_admit = request.checkpoint.as_ref().map(|_| command_build);
+        let prepare_timings = PrepareTimings {
+            preflight_and_abi,
+            admit_restore,
+            runtime_disks,
+            state_disks,
+            seed_and_diag,
+            pvh_kernel,
+            command_build,
+        };
         Ok(PreparedVm {
             request,
             paths,
@@ -678,6 +715,7 @@ impl CloudHypervisorRunner {
             command,
             #[cfg(target_os = "linux")]
             restore_admit,
+            prepare_timings,
             host_port_listeners,
             front_door,
             lock,
@@ -1444,6 +1482,19 @@ fn reserve_host_ports(bindings: &[HostPortBinding]) -> Result<Vec<ReservedHostPo
     Ok(listeners)
 }
 
+/// Sub-span durations inside `prepare_boot` for diagnosing cold-boot and
+/// checkpoint-restore preparation latency (#8109).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrepareTimings {
+    pub preflight_and_abi: Duration,
+    pub admit_restore: Duration,
+    pub runtime_disks: Duration,
+    pub state_disks: Duration,
+    pub seed_and_diag: Duration,
+    pub pvh_kernel: Duration,
+    pub command_build: Duration,
+}
+
 pub struct PreparedVm {
     request: CreateVmRequest,
     paths: VmPaths,
@@ -1459,6 +1510,7 @@ pub struct PreparedVm {
     command: CommandSpec,
     #[cfg(target_os = "linux")]
     restore_admit: Option<Duration>,
+    prepare_timings: PrepareTimings,
     host_port_listeners: Vec<ReservedHostPort>,
     /// The boot's front door, started before the seed (#3999).
     front_door: Option<front_door::RunningFrontDoor>,
@@ -1498,6 +1550,10 @@ impl PreparedVm {
 
     pub fn paths(&self) -> &VmPaths {
         &self.paths
+    }
+
+    pub fn prepare_timings(&self) -> PrepareTimings {
+        self.prepare_timings
     }
 
     pub fn state_disk_identity(&self) -> &StateDiskIdentity {

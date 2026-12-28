@@ -1064,3 +1064,151 @@ fn retained_metadata_accepts_historical_ch_release_while_strict_rejects_it() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn require_guest_checkpoint_abi_fast_path_persists_across_serde_and_rejects_tampered_initramfs() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().join("artifacts");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = PrivateRoot::open(&root_path).unwrap();
+
+    let architecture = ArtifactArchitecture::host().unwrap();
+    let mut executable = vec![0_u8; 64];
+    executable[..4].copy_from_slice(b"\x7fELF");
+    executable[4] = 2;
+    executable[5] = 1;
+    executable[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    executable[18..20].copy_from_slice(&architecture.elf_machine().to_le_bytes());
+    let mut init = executable.clone();
+    init.extend_from_slice(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER);
+    init.extend_from_slice(codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI_MARKER);
+    let archive = canonical_guest_root_newc(&init, &executable, &executable).unwrap();
+
+    let initramfs_path = root_path.join("initramfs");
+    write_artifact(&initramfs_path, &archive, 0o400);
+    let initramfs_spec = spec("initramfs", &archive);
+    let initramfs = admit_initramfs(&root, &initramfs_spec, architecture).unwrap();
+    assert!(initramfs.guest_seed_abi_verified);
+    assert!(initramfs.guest_checkpoint_abi_verified);
+
+    // Round-trip through JSON to simulate parent->supervisor child handoff
+    // where the process-local initramfs capability cache starts empty.
+    let artifacts = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/vmm"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        initramfs,
+    );
+    let encoded = serde_json::to_vec(&artifacts).unwrap();
+    let decoded: AdmittedArtifacts = serde_json::from_slice(&encoded).unwrap();
+    assert!(decoded.initramfs.guest_checkpoint_abi_verified);
+
+    // Evict this artifact from the process-local cache so any fallback to
+    // `cached_initramfs_capabilities` (full initramfs read + SHA-256 + CPIO
+    // parse) would re-insert its key.
+    let cache_key = initramfs_caps_key(&decoded.initramfs);
+    initramfs_caps_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&cache_key);
+
+    decoded.require_guest_checkpoint_abi().unwrap();
+    assert!(
+        !initramfs_caps_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&cache_key),
+        "expected require_guest_checkpoint_abi to take the persisted fast path without re-reading initramfs"
+    );
+
+    // Same-inode, same-size in-place tampering updates ctime, forcing
+    // `revalidate()` to SHA-256 check and reject the modified initramfs.
+    std::fs::set_permissions(&initramfs_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut tampered = archive.clone();
+    tampered[0] ^= 0xff;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&initramfs_path)
+        .unwrap();
+    file.write_all(&tampered).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::set_permissions(&initramfs_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert!(matches!(
+        decoded.require_guest_checkpoint_abi(),
+        Err(ArtifactError::IdentityChanged(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn require_guest_checkpoint_abi_rejects_missing_marker_and_defaults_false_for_legacy_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_path = dir.path().join("artifacts");
+    std::fs::create_dir(&root_path).unwrap();
+    std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = PrivateRoot::open(&root_path).unwrap();
+
+    let architecture = ArtifactArchitecture::host().unwrap();
+    let mut executable = vec![0_u8; 64];
+    executable[..4].copy_from_slice(b"\x7fELF");
+    executable[4] = 2;
+    executable[5] = 1;
+    executable[16..18].copy_from_slice(&2_u16.to_le_bytes());
+    executable[18..20].copy_from_slice(&architecture.elf_machine().to_le_bytes());
+
+    // Initramfs without GUEST_CHECKPOINT_ABI_MARKER must set flag=false and be rejected.
+    let mut init_no_ckpt = executable.clone();
+    init_no_ckpt.extend_from_slice(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER);
+    let archive_no_ckpt =
+        canonical_guest_root_newc(&init_no_ckpt, &executable, &executable).unwrap();
+    write_artifact(&root_path.join("initramfs-nockpt"), &archive_no_ckpt, 0o400);
+    let initramfs_no_ckpt = admit_initramfs(
+        &root,
+        &spec("initramfs-nockpt", &archive_no_ckpt),
+        architecture,
+    )
+    .unwrap();
+    assert!(!initramfs_no_ckpt.guest_checkpoint_abi_verified);
+    let artifacts_no_ckpt = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/vmm"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        initramfs_no_ckpt,
+    );
+    assert!(matches!(
+        artifacts_no_ckpt.require_guest_checkpoint_abi(),
+        Err(ArtifactError::GuestCheckpointUnsupported(_))
+    ));
+
+    // Legacy JSON without `guest_checkpoint_abi_verified` deserializes with
+    // `false` and safely falls back to inspecting the initramfs.
+    let mut init_with_ckpt = executable.clone();
+    init_with_ckpt.extend_from_slice(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER);
+    init_with_ckpt.extend_from_slice(codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI_MARKER);
+    let archive_with_ckpt =
+        canonical_guest_root_newc(&init_with_ckpt, &executable, &executable).unwrap();
+    write_artifact(&root_path.join("initramfs-ckpt"), &archive_with_ckpt, 0o400);
+    let initramfs_ckpt = admit_initramfs(
+        &root,
+        &spec("initramfs-ckpt", &archive_with_ckpt),
+        architecture,
+    )
+    .unwrap();
+    let mut value = serde_json::to_value(&initramfs_ckpt).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("guest_checkpoint_abi_verified");
+    let legacy_decoded: AdmittedArtifact = serde_json::from_value(value).unwrap();
+    assert!(!legacy_decoded.guest_checkpoint_abi_verified);
+    let artifacts_legacy = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/vmm"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        legacy_decoded,
+    );
+    artifacts_legacy.require_guest_checkpoint_abi().unwrap();
+}

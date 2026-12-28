@@ -186,6 +186,8 @@ pub struct AdmittedArtifact {
     sha256: String,
     executable: bool,
     guest_seed_abi_verified: bool,
+    #[serde(default)]
+    guest_checkpoint_abi_verified: bool,
 }
 
 impl fmt::Debug for AdmittedArtifact {
@@ -296,6 +298,7 @@ impl AdmittedArtifact {
             sha256: "a".repeat(64),
             executable: false,
             guest_seed_abi_verified: false,
+            guest_checkpoint_abi_verified: false,
         }
     }
 
@@ -481,6 +484,10 @@ impl AdmittedArtifacts {
     /// The guest init answers the VM checkpoint hook (#3046 R4): only a boot
     /// of such a guest is checkpointed, and its checkpoints restored.
     pub(crate) fn require_guest_checkpoint_abi(&self) -> Result<(), ArtifactError> {
+        if self.initramfs.guest_checkpoint_abi_verified {
+            self.initramfs.revalidate()?;
+            return Ok(());
+        }
         let caps = cached_initramfs_capabilities(&self.initramfs)?;
         if !caps.guest_checkpoint {
             return Err(ArtifactError::GuestCheckpointUnsupported(
@@ -1433,6 +1440,7 @@ fn admit_one(
         sha256: spec.sha256.clone(),
         executable,
         guest_seed_abi_verified: false,
+        guest_checkpoint_abi_verified: false,
     })
 }
 
@@ -1642,6 +1650,7 @@ fn admit_initramfs(
         sha256: spec.sha256.clone(),
         executable: false,
         guest_seed_abi_verified: capabilities.guest_seed_abi_verified,
+        guest_checkpoint_abi_verified: capabilities.guest_checkpoint,
     };
     record_initramfs_capabilities(&admitted, capabilities);
     Ok(admitted)

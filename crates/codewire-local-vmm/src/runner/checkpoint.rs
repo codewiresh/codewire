@@ -721,8 +721,16 @@ mod tests {
             other => panic!("{other:?}"),
         };
 
-        admit_restored_image_disk(&engine, None, None).unwrap();
-        admit_restored_image_disk(&engine, Some(&attachment), Some(&recorded)).unwrap();
+        assert!(
+            admit_restored_image_disk(&engine, None, None)
+                .unwrap()
+                .is_none()
+        );
+        let admitted = admit_restored_image_disk(&engine, Some(&attachment), Some(&recorded))
+            .unwrap()
+            .expect("matching image disk should be returned for reuse without re-admission");
+        assert_eq!(admitted.path, disk.path().join("image.raw"));
+        assert_eq!(admitted.record.build_id, build);
         assert_eq!(
             refusal(None, Some(&recorded)),
             RestoreImageDiskError::NotNamed(recorded.clone())
@@ -960,7 +968,7 @@ impl CloudHypervisorRunner {
         &self,
         request: &CreateVmRequest,
         restore: &RestoreBoot,
-    ) -> Result<(), RunnerError> {
+    ) -> Result<Option<crate::image_disk::AdmittedImageDisk>, RunnerError> {
         self.artifacts.require_guest_checkpoint_abi()?;
         #[cfg(target_os = "linux")]
         let (vmm_sha256, another_build) = (
@@ -1156,9 +1164,9 @@ fn admit_restored_image_disk(
     engine_root: &PrivateRoot,
     named: Option<&ImageDiskAttachment>,
     recorded: Option<&CheckpointImageDisk>,
-) -> Result<(), RunnerError> {
+) -> Result<Option<crate::image_disk::AdmittedImageDisk>, RunnerError> {
     let refused = match (named, recorded) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(None),
         (Some(named), None) => RestoreImageDiskError::NotRecorded(named.into()),
         (None, Some(recorded)) => RestoreImageDiskError::NotNamed(recorded.clone()),
         (Some(named), Some(recorded)) if CheckpointImageDisk::from(named) != *recorded => {
@@ -1168,7 +1176,7 @@ fn admit_restored_image_disk(
             }
         }
         (Some(named), Some(recorded)) => match named.admit(engine_root) {
-            Ok(_) => return Ok(()),
+            Ok(admitted) => return Ok(Some(admitted)),
             Err(ImageDiskError::BuildMismatch { found, .. }) => RestoreImageDiskError::Rebuilt {
                 recorded: recorded.clone(),
                 found,
