@@ -4,8 +4,8 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -31,6 +31,49 @@ const PROBE_BYTES: usize = 2048;
 
 /// Linux `BLKGETSIZE64` ioctl (`_IOR(0x12, 114, size_t)`).
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
+/// Linux `open_tree(2)` flags for cloning an existing mount into a detached fd.
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+const OPEN_TREE_CLOEXEC: libc::c_uint = libc::O_CLOEXEC as libc::c_uint;
+/// Linux `move_mount(2)` flag: source is an empty path relative to `from_dfd`.
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+/// Linux `mount_setattr(2)` attribute flags.
+const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+fn build_volume_mount_attr(read_only: bool) -> MountAttr {
+    let mut attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+    if read_only {
+        attr_set |= MOUNT_ATTR_RDONLY;
+    }
+    MountAttr {
+        attr_set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    }
+}
+
+fn validate_hosted_volume_source_path(source_path: &str) -> Result<()> {
+    let prefix = format!("{HOSTED_VOLUMES_ROOT}/");
+    let serial = source_path.strip_prefix(&prefix).ok_or_else(|| {
+        anyhow::anyhow!("volume source {source_path:?} must live under {HOSTED_VOLUMES_ROOT}/")
+    })?;
+    ensure!(
+        is_valid_volume_serial(serial),
+        "volume source {source_path:?} does not name a valid volume serial"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MountedVolume {
@@ -330,7 +373,7 @@ pub(super) fn hotplug_attach_volumes(
             }
 
             if let Err(err) =
-                invoke_mount_volume_in_ns(init_pid, device_str, &spec.mount_path, spec.read_only)
+                invoke_mount_volume_in_ns(init_pid, &target, &spec.mount_path, spec.read_only)
             {
                 let _ = umount_path(&target);
                 return Err(err);
@@ -420,7 +463,7 @@ pub(super) fn hotplug_detach_volumes(serials: &[String]) -> Result<()> {
 
 fn invoke_mount_volume_in_ns(
     init_pid: i32,
-    device: &str,
+    source_path: &str,
     mount_path: &str,
     read_only: bool,
 ) -> Result<()> {
@@ -429,7 +472,7 @@ fn invoke_mount_volume_in_ns(
         .args([
             "mount-volume-in-ns",
             &init_pid.to_string(),
-            device,
+            source_path,
             mount_path,
             mode,
         ])
@@ -497,31 +540,98 @@ fn enter_mount_namespace(init_pid: i32) -> Result<()> {
     Ok(())
 }
 
-/// Single-threaded child helper entrypoint: enters the workspace container's
-/// mount namespace, verifies `mount_path` is safe and symlink-free, and mounts
-/// the ext4 block device with `MS_NOSUID | MS_NODEV` (and `MS_RDONLY` if `ro`).
+fn open_detached_mount_tree(source_path: &str) -> Result<OwnedFd> {
+    let c_source = CString::new(source_path).context("volume source path contains NUL")?;
+    // SAFETY: `c_source` is a valid NUL-terminated path; `SYS_open_tree`
+    // returns a new detached mount fd on success or -1 with errno set.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            c_source.as_ptr(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open_tree(OPEN_TREE_CLONE) on {source_path}"));
+    }
+    // SAFETY: `fd` is a freshly returned, non-negative owned file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+fn apply_volume_mount_attrs(tree_fd: &OwnedFd, read_only: bool) -> Result<()> {
+    let attr = build_volume_mount_attr(read_only);
+    let empty = CString::new("").expect("empty CString");
+    // SAFETY: `tree_fd` is a valid detached mount fd, `empty` is NUL-terminated,
+    // and `attr` is a properly aligned `MountAttr` struct matching `MOUNT_ATTR_SIZE_VER0`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree_fd.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_EMPTY_PATH,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("mount_setattr on detached volume mount");
+    }
+    Ok(())
+}
+
+fn move_detached_mount_tree(tree_fd: &OwnedFd, mount_path: &str) -> Result<()> {
+    let empty = CString::new("").expect("empty CString");
+    let c_target = CString::new(mount_path).context("mount target contains NUL")?;
+    // SAFETY: `tree_fd` is a valid detached mount fd and both C strings are
+    // valid NUL-terminated pointers.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree_fd.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_FDCWD,
+            c_target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("move_mount onto container {mount_path}"));
+    }
+    Ok(())
+}
+
+/// Single-threaded child helper entrypoint: clones the already-mounted volume
+/// under `/run/codewire/volumes/<serial>` into a detached mount fd via
+/// `open_tree(OPEN_TREE_CLONE)`, enters the workspace container's mount
+/// namespace, verifies `mount_path` is safe and symlink-free, and attaches the
+/// mount with `move_mount` so no `/dev/vd*` block devices are needed inside the
+/// container's private `/dev`.
 pub fn run_mount_volume_in_ns(
     init_pid: i32,
-    device: &str,
+    source_path: &str,
     mount_path: &str,
     read_only: bool,
 ) -> Result<()> {
     validate_volume_mount_path(mount_path).context("validate container volume mount path")?;
-    let dev_path = Path::new(device);
+    validate_hosted_volume_source_path(source_path)
+        .context("validate hosted volume source path")?;
+    let meta = fs::symlink_metadata(source_path)
+        .with_context(|| format!("stat hosted volume source {source_path}"))?;
     ensure!(
-        dev_path.starts_with(DEV_PATH),
-        "volume device {device:?} must live under {DEV_PATH}"
+        !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+        "hosted volume source {source_path} must be a real directory"
     );
-    validate_block_device(dev_path)?;
+
+    let tree_fd = open_detached_mount_tree(source_path)?;
+    apply_volume_mount_attrs(&tree_fd, read_only)?;
     enter_mount_namespace(init_pid)?;
     ensure_symlink_free_mount_target(Path::new("/"), mount_path)
         .context("prepare symlink-free container mount target")?;
-    let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
-    if read_only {
-        flags |= libc::MS_RDONLY;
-    }
-    mount_fs(device, mount_path, "ext4", flags, "")
-        .with_context(|| format!("mount {device} onto container {mount_path}"))?;
+    move_detached_mount_tree(&tree_fd, mount_path)?;
     Ok(())
 }
 
@@ -605,5 +715,46 @@ mod tests {
             mounts[1]["options"],
             serde_json::json!(["rbind", "ro", "nosuid", "nodev"])
         );
+    }
+
+    #[test]
+    fn validates_hosted_volume_source_paths_strictly() {
+        for serial in ["CWVOL0", "CWVOL1", "CWVOL2", "CWVOL3"] {
+            let valid = format!("{HOSTED_VOLUMES_ROOT}/{serial}");
+            validate_hosted_volume_source_path(&valid)
+                .unwrap_or_else(|err| panic!("expected {valid} to be valid: {err}"));
+        }
+        for bad in [
+            "/dev/vde",
+            "/run/codewire/volumes",
+            "/run/codewire/volumes/",
+            "/run/codewire/volumes/CWVOL4",
+            "/run/codewire/volumes/CWVOL0/",
+            "/run/codewire/volumes/CWVOL0/sub",
+            "/run/codewire/volumes/../etc",
+            "/etc/passwd",
+            "",
+        ] {
+            assert!(
+                validate_hosted_volume_source_path(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_mount_attrs_always_enforce_nosuid_nodev_and_optional_rdonly() {
+        let rw = build_volume_mount_attr(false);
+        assert_eq!(rw.attr_set, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
+        assert_eq!(rw.attr_clr, 0);
+        assert_eq!(rw.propagation, 0);
+        assert_eq!(rw.userns_fd, 0);
+
+        let ro = build_volume_mount_attr(true);
+        assert_eq!(
+            ro.attr_set,
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_RDONLY
+        );
+        assert_eq!(ro.attr_clr, 0);
     }
 }

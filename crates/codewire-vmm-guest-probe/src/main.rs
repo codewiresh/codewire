@@ -206,10 +206,10 @@ fn entrypoint() -> anyhow::Result<()> {
                 .next()
                 .and_then(|v| v.into_string().ok())
                 .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires init_pid"))?;
-            let device = arguments
+            let source_path = arguments
                 .next()
                 .and_then(|v| v.into_string().ok())
-                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires device"))?;
+                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires source_path"))?;
             let mount_path = arguments
                 .next()
                 .and_then(|v| v.into_string().ok())
@@ -230,7 +230,7 @@ fn entrypoint() -> anyhow::Result<()> {
                 "rw" => false,
                 _ => bail!("mount-volume-in-ns mode must be ro or rw"),
             };
-            guest::run_mount_volume_in_ns(init_pid, &device, &mount_path, read_only)
+            guest::run_mount_volume_in_ns(init_pid, &source_path, &mount_path, read_only)
         }
         Some("unmount-volume-in-ns") => {
             let pid_str = arguments

@@ -927,6 +927,9 @@ pub async fn activate_metal_hosted_standby_with_records(
     }
     let tokens_ack = if let Some(expected_uid) = prebooted_claim_uid {
         if spec.inline_binding.is_none() && spec.claim_uid != expected_uid {
+            if !spec.extra_volumes.is_empty() {
+                let _ = hosted::detach_volumes(&running, Vec::new()).await;
+            }
             log_forwarder.abort();
             let _ = running.stop().await;
             return Err(PodRuntimeError::Setting(
@@ -936,6 +939,9 @@ pub async fn activate_metal_hosted_standby_with_records(
         match hosted::send_tokens_with_ack(&running, tokens.clone()).await {
             Ok(ack) => ack,
             Err(error) => {
+                if !spec.extra_volumes.is_empty() {
+                    let _ = hosted::detach_volumes(&running, Vec::new()).await;
+                }
                 log_forwarder.abort();
                 let _ = running.stop().await;
                 return Err(error);
@@ -949,6 +955,9 @@ pub async fn activate_metal_hosted_standby_with_records(
         match res {
             Ok(ack) => ack,
             Err(error) => {
+                if !spec.extra_volumes.is_empty() {
+                    let _ = hosted::detach_volumes(&running, Vec::new()).await;
+                }
                 log_forwarder.abort();
                 let _ = running.stop().await;
                 return Err(error);
@@ -1938,8 +1947,17 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             "prebooted standby claim_uid mismatch",
         ));
     }
+    // Golden restore hotplugs persistent volumes via `vm.add-disk` +
+    // `HostedMessage::AttachVolumes` after restore handover completes, so
+    // non-prebooted restore settings must not ask guest PID 1 to wait for
+    // `CWVOL*` disks before they have been hotplugged.
     let restore_settings = if manifest.prebooted_claim_uid.is_none() {
-        Some(build_hosted_settings(cfg, spec)?)
+        Some(build_hosted_settings_for_claim_uid(
+            cfg,
+            &spec.claim_uid,
+            false,
+            &[],
+        )?)
     } else {
         None
     };
@@ -2084,15 +2102,13 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
     let restore_ms = restore_elapsed.as_millis();
     let network_worker_ms = network_worker_elapsed.as_millis();
-    if !spec.extra_volumes.is_empty() {
-        let is_prebooted = manifest.prebooted_claim_uid.is_some();
-        if let Err(error) =
-            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, is_prebooted).await
-        {
-            log_forwarder.abort();
-            let _ = running.stop().await;
-            return Err(error);
-        }
+    if !spec.extra_volumes.is_empty()
+        && let Err(error) =
+            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, true).await
+    {
+        log_forwarder.abort();
+        let _ = running.stop().await;
+        return Err(error);
     }
     let report = running.restore_report();
     let (admit_ms, vmm_ms, resume_ms, thaw_ms) = report
@@ -2836,5 +2852,31 @@ mod tests {
                 "cold boot (nested_kvm={nested_kvm}) must clear stale snapshot-checkpoint artifacts"
             );
         }
+    }
+
+    #[test]
+    fn golden_restore_settings_omit_volume_mounts_until_hotplug_while_cold_boot_includes_them() {
+        let cfg = sample_config(BTreeMap::new());
+        let mut spec = sample_spec();
+        spec.extra_volumes = vec![crate::cloud_hypervisor::ExtraVolumeDisk {
+            path: PathBuf::from("/var/lib/cw-metal-worker/volumes/vol-1.raw"),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/data".into(),
+            read_only: false,
+            direct: true,
+        }];
+
+        let cold_settings = build_hosted_settings(&cfg, &spec).expect("cold boot settings");
+        assert_eq!(cold_settings.volume_mounts.len(), 1);
+        assert_eq!(cold_settings.volume_mounts[0].serial, "CWVOL0");
+        assert_eq!(cold_settings.volume_mounts[0].mount_path, "/mnt/data");
+
+        let golden_restore_settings =
+            build_hosted_settings_for_claim_uid(&cfg, &spec.claim_uid, false, &[])
+                .expect("golden restore settings");
+        assert!(
+            golden_restore_settings.volume_mounts.is_empty(),
+            "non-prebooted golden restore settings must defer volume mounts to post-restore vm.add-disk + AttachVolumes"
+        );
     }
 }

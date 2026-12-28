@@ -4553,15 +4553,16 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
 
         // Fast paths (warm-pool standby & golden snapshot) apply to fresh
-        // ColdBoot creates with no existing engine_root / state.raw and no
-        // extra persistent volumes. Both warm-pool standbys and automatic
-        // content-addressed golden snapshots are keyed separately by
-        // `spec.nested_kvm` so `nested=on` and `nested=off` VMs never share
-        // state, while confidential SEV-SNP VMs already returned above.
-        // Warm-pool standbys require file-backed storage
-        // (`self.dm_thin.is_none()`), while content-addressed golden snapshots
-        // work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1) thin
-        // snapshot LV clone) nodes.
+        // ColdBoot creates with no existing engine_root / state.raw; standard
+        // file-backed persistent volumes warm-attach via `vm.add-disk` while
+        // `dm-thin` volumes and confidential SEV-SNP VMs fall back to ColdBoot.
+        // Both warm-pool standbys and automatic content-addressed golden
+        // snapshots are keyed separately by `spec.nested_kvm` so `nested=on`
+        // and `nested=off` VMs never share state, while confidential SEV-SNP
+        // VMs already returned above. Warm-pool standbys require file-backed
+        // storage (`self.dm_thin.is_none()`), while content-addressed golden
+        // snapshots work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1)
+        // thin snapshot LV clone) nodes.
         let volumes_dir = self.state_root.join("volumes");
         let warm_attach_volumes = !spec.extra_volumes.is_empty()
             && crate::hosted_guest_volumes::can_warm_attach_volumes(
