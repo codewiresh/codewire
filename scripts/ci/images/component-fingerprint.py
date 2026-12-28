@@ -4,6 +4,14 @@
 Uses `scripts/ci/plan/planner.py` and `scripts/ci/plan/artifact-graph.json` as
 the single source of truth so fingerprints computed during `deploy-dev`,
 `publish-release-manifest`, and `promote-dev`/`promote-prod` are byte-identical.
+
+Test-only exclusion invariant (enforced fail-closed in `planner.rust_test_only_sources`):
+only paths provably excluded from every shipped binary/image are omitted from
+component fingerprints — specifically `#[cfg(test)]`-only `src/` modules and
+Rust package `<pkg>/tests/**` integration test directories whose `Cargo.toml`
+declares no non-test target under `tests/` and that are not reached via
+`include*!` or non-test `#[path]` (or any `#[path]` from packages in
+`TEST_BINARY_PACKAGE_DIRECTORIES`).
 """
 
 from __future__ import annotations

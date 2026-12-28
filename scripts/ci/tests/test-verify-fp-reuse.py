@@ -178,6 +178,138 @@ class ComponentFingerprintTests(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("pod-runtime", bad.stderr)
 
+    def test_test_only_paths_do_not_change_fp_while_production_inputs_do(self) -> None:
+        """Prove (#8904):
+        (a) editing pure test files (crates/*/tests/**, #[cfg(test)]-only src
+            modules including dual-root lib.rs+main.rs crates) does not change
+            production image fingerprints;
+        (b) editing any production .rs, Cargo.toml, Cargo.lock, migration,
+            Dockerfile, or production-included file under tests/ DOES change
+            the fingerprint.
+        """
+        with tempfile.TemporaryDirectory(prefix="cw-fp-excl-", dir=TMP_BASE) as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.invalid")
+
+            files = {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/app"]\nresolver = "2"\n',
+                "Cargo.lock": 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n',
+                "deployments/docker/app.Dockerfile": "FROM scratch\nCOPY . /src\n",
+                "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n',
+                "crates/app/migrations/0001_init.sql": "CREATE TABLE t (id INT);\n",
+                "crates/app/src/lib.rs": (
+                    "pub mod desktop;\n"
+                    "#[cfg(test)]\nmod unit_tests;\n"
+                    'pub const SCHEMA: &str = include_str!("../tests/data/prod_included.sql");\n'
+                ),
+                "crates/app/src/main.rs": "fn main() {}\n",
+                "crates/app/src/desktop.rs": "#[cfg(test)]\nmod lifecycle_tests;\npub fn run() {}\n",
+                "crates/app/src/desktop/lifecycle_tests.rs": "#[test] fn desktop_v1() {}\n",
+                "crates/app/src/unit_tests.rs": "#[test] fn unit_v1() {}\n",
+                "crates/app/tests/integration.rs": "#[test] fn integration_v1() {}\n",
+                "crates/app/tests/data/prod_included.sql": "SELECT 1;\n",
+            }
+            for rel, content in files.items():
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            graph = {
+                "schema": "codewire.ci-artifact-graph/v1",
+                "policy_files": [],
+                "non_artifact_inputs": [],
+                "artifacts": {
+                    name: {
+                        "kind": "file-set",
+                        "inputs": [
+                            "Cargo.toml",
+                            "Cargo.lock",
+                            "crates/**",
+                            "deployments/docker/app.Dockerfile",
+                        ],
+                    }
+                    for name in (
+                        "dashboard_image",
+                        "derp_image",
+                        "daemon_image",
+                        "services_image",
+                        "mesh_image",
+                        "pod_runtime_image",
+                        "metal_worker_image",
+                        "egress_image",
+                        "kvm_device_plugin_image",
+                        "workspace_image",
+                        "workspace_disk_image",
+                        "trustee_custody_image",
+                    )
+                },
+            }
+            graph_path = repo / "scripts/ci/plan/artifact-graph.json"
+            graph_path.parent.mkdir(parents=True, exist_ok=True)
+            graph_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            def fp_at(rev: str) -> str:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(FP_SCRIPT),
+                        "compute",
+                        "--repo",
+                        str(repo),
+                        "--commit",
+                        rev,
+                        "--component",
+                        "services",
+                        "--raw",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+
+            base_fp = fp_at(base_sha)
+
+            # (a) Pure test-only edits must NOT change the production image fingerprint.
+            for rel, updated in (
+                ("crates/app/tests/integration.rs", "#[test] fn integration_v2() {}\n"),
+                ("crates/app/src/desktop/lifecycle_tests.rs", "#[test] fn desktop_v2() {}\n"),
+                ("crates/app/src/unit_tests.rs", "#[test] fn unit_v2() {}\n"),
+            ):
+                _git(repo, "checkout", "-q", base_sha)
+                (repo / rel).write_text(updated, encoding="utf-8")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-q", "-m", f"test-only edit {rel}")
+                self.assertEqual(
+                    fp_at("HEAD"),
+                    base_fp,
+                    f"pure test-only edit to {rel} unexpectedly changed fingerprint",
+                )
+
+            # (b) Production inputs MUST change the fingerprint.
+            for rel, updated in (
+                ("crates/app/src/desktop.rs", "#[cfg(test)]\nmod lifecycle_tests;\npub fn run() { let _ = 1; }\n"),
+                ("crates/app/Cargo.toml", '[package]\nname = "app"\nversion = "0.1.1"\nedition = "2021"\n'),
+                ("Cargo.lock", 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.1"\n'),
+                ("crates/app/migrations/0001_init.sql", "CREATE TABLE t (id BIGINT);\n"),
+                ("deployments/docker/app.Dockerfile", "FROM scratch\nCOPY . /src\nENV X=1\n"),
+                ("crates/app/tests/data/prod_included.sql", "SELECT 2;\n"),
+            ):
+                _git(repo, "checkout", "-q", base_sha)
+                (repo / rel).write_text(updated, encoding="utf-8")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-q", "-m", f"prod edit {rel}")
+                self.assertNotEqual(
+                    fp_at("HEAD"),
+                    base_fp,
+                    f"production edit to {rel} failed to change fingerprint",
+                )
+
 
 class VerifyFpReuseTests(unittest.TestCase):
     def _run_check(

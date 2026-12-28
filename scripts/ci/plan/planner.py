@@ -302,20 +302,35 @@ def validate_exported_tree(root: Path) -> None:
         raise PlannerError(f"candidate tree supplies Cargo configuration: {cargo_config}")
 
 
-# Rust test modules (#3194). A source file that Rust reaches only through test
-# modules, such as `#[cfg(test)] mod database_tests;`, compiles into test builds
-# alone, so no shipped binary or image depends on it, and artifact fingerprints
-# leave it out. The proof is syntactic and fails closed:
-# - every declaration of the module in its parent (`mod name;` or an inline
-#   `mod name { ... }`) carries `#[cfg(test)]` or `#[cfg(all(test, ...))]`, or
-#   the parent module is itself test-only;
-# - a `#[path]` declaration counts only when it carries the same cfg;
-# - no include macro in the package names the file.
+# Rust test-only sources (#3194, #8904). Two classes of files compile into test
+# builds alone, so no shipped binary or image depends on them, and artifact
+# fingerprints leave them out. Both proofs are syntactic and fail closed:
+#
+# 1. Test-only `src/` modules:
+#    - every declaration of the module in its parent (`mod name;` or an inline
+#      `mod name { ... }`) carries `#[cfg(test)]` or `#[cfg(all(test, ...))]`,
+#      or the parent module is itself test-only (including crates that have
+#      both `src/lib.rs` and `src/main.rs`, where at least one root declares
+#      the module test-only and neither declares it unconditionally);
+#    - a `#[path]` declaration counts only when it carries the same cfg (and
+#      the declarer is not in `TEST_BINARY_PACKAGE_DIRECTORIES`);
+#    - no `include*!` macro names the file.
+#
+# 2. Rust package integration test directories (`<pkg>/tests/**`):
+#    - `<pkg>/Cargo.toml` is a valid `[package]` manifest whose `[lib]`,
+#      `[[bin]]`, `[[example]]`, `[[bench]]`, and `package.build` do not point
+#      into `tests/`;
+#    - `<pkg>` is not in `TEST_BINARY_PACKAGE_DIRECTORIES`;
+#    - no production `.rs` file (or any file in `TEST_BINARY_PACKAGE_DIRECTORIES`)
+#      reaches the file via `include*!` or a non-test `#[path]` (or any `#[path]`
+#      from `TEST_BINARY_PACKAGE_DIRECTORIES`), transitively.
+#
 # Anything else stays an artifact input.
 #
 # A package whose test binary ships in an image is the exception: the Kind
 # services image carries codewire-credential-service's `--lib` test binary
-# (deployments/docker/services.Dockerfile), so its test modules are inputs.
+# (deployments/docker/services.Dockerfile), so its test modules and anything
+# they reach via `#[path]` / `include*!` remain inputs.
 # test_planner.py keeps this list equal to the image builds that ship one.
 TEST_BINARY_PACKAGE_DIRECTORIES = ("crates/codewire-credential-service",)
 RUST_MOD_DECLARATION_RE = re.compile(
@@ -420,8 +435,50 @@ def _declaration_test_only(text: str, name: str) -> bool | None:
     return _module_declarations(text).get(name)
 
 
+def _is_in_test_binary_package(path: str) -> bool:
+    return any(
+        path == directory or path.startswith(directory + "/")
+        for directory in TEST_BINARY_PACKAGE_DIRECTORIES
+    )
+
+
+def _cargo_toml_uses_tests_dir(cargo_toml_text: str | None) -> bool:
+    """Fail closed: True if Cargo.toml is not a valid [package] manifest or
+    points any non-test target ([lib], [[bin]], [[example]], [[bench]],
+    package.build) into `tests/`.
+    """
+    if cargo_toml_text is None:
+        return True
+    try:
+        document = tomllib.loads(cargo_toml_text)
+    except tomllib.TOMLDecodeError:
+        return True
+    package = document.get("package")
+    if not isinstance(package, dict):
+        return True
+
+    def _points_to_tests(raw_path: Any) -> bool:
+        if not isinstance(raw_path, str):
+            return False
+        normalized = posixpath.normpath(raw_path)
+        return normalized == "tests" or normalized.startswith("tests/")
+
+    if _points_to_tests(package.get("build")):
+        return True
+    lib = document.get("lib")
+    if isinstance(lib, dict) and _points_to_tests(lib.get("path")):
+        return True
+    for section in ("bin", "example", "bench"):
+        entries = document.get(section)
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict) and _points_to_tests(item.get("path")):
+                    return True
+    return False
+
+
 def rust_test_only_sources(index: "TreeIndex") -> frozenset[str]:
-    """Paths of Rust source files that only test builds compile (see above)."""
+    """Paths of Rust source and integration-test files that only test builds compile."""
     texts: dict[str, str | None] = {}
     mod_decls: dict[str, dict[str, bool]] = {}
 
@@ -444,76 +501,102 @@ def rust_test_only_sources(index: "TreeIndex") -> frozenset[str]:
             mod_decls[path] = decls
         return decls.get(name)
 
+    cargo_package_dirs: set[str] = set()
     by_root: dict[str, list[str]] = {}
     all_rs_paths: list[str] = []
     for path, entry in index.entries.items():
-        if entry.kind == "file" and path.endswith(".rs"):
+        if entry.kind != "file":
+            continue
+        if path.endswith("/Cargo.toml"):
+            cargo_package_dirs.add(path[: -len("/Cargo.toml")])
+        elif path.endswith(".rs"):
             all_rs_paths.append(path)
             if "/src/" in path:
                 by_root.setdefault(path[: path.index("/src/") + len("/src")], []).append(path)
 
-    package_roots = [
-        source_root[: -len("/src")]
-        for source_root in by_root
-        if not any(
-            source_root == directory + "/src" or source_root.startswith(directory + "/")
-            for directory in TEST_BINARY_PACKAGE_DIRECTORIES
-        )
-    ]
-    # Group all .rs files under each package in one pass over .rs paths.
-    rs_by_package: dict[str, list[str]] = {pkg: [] for pkg in package_roots}
-    sorted_rs = sorted(all_rs_paths)
-    for pkg in package_roots:
-        prefix = pkg + "/"
-        lo = bisect.bisect_left(sorted_rs, prefix)
-        pkg_files = rs_by_package[pkg]
-        while lo < len(sorted_rs) and sorted_rs[lo].startswith(prefix):
-            pkg_files.append(sorted_rs[lo])
-            lo += 1
+    def package_dir_of(path: str) -> str:
+        directory = posixpath.dirname(path)
+        while directory and directory != ".":
+            if directory in cargo_package_dirs:
+                return directory
+            parent = posixpath.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+        if "/src/" in path:
+            return path[: path.index("/src/")]
+        return posixpath.dirname(path)
 
-    result: set[str] = set()
+    # Single pass over every .rs file to record mod declarations, #[path]
+    # targets, and include*! targets (including cross-crate references).
+    include_refs_by_src: dict[str, list[str]] = {}
+    path_refs_by_src: dict[str, list[tuple[str, bool]]] = {}
+    all_included: set[str] = set()
+    all_path_targets: dict[str, list[tuple[bool, str]]] = {}
+
+    for path in all_rs_paths:
+        content = text_of(path) or ""
+        if "include" in content:
+            pkg_dir = package_dir_of(path)
+            inc_targets: list[str] = []
+            for literal in RUST_INCLUDE_LITERAL_RE.findall(content):
+                # include!("x") is relative to the including file; a
+                # concat!(env!("CARGO_MANIFEST_DIR"), "/x") literal to the package.
+                base = pkg_dir if literal.startswith("/") else posixpath.dirname(path)
+                resolved = posixpath.normpath(posixpath.join(base, literal.lstrip("/")))
+                inc_targets.append(resolved)
+                all_included.add(resolved)
+            if inc_targets:
+                include_refs_by_src[path] = inc_targets
+        if "mod " in content or "mod\t" in content:
+            decls: dict[str, bool] = {}
+            path_refs: list[tuple[str, bool]] = []
+            exempt_declarer = _is_in_test_binary_package(path)
+            for mod_name, attributes in _iter_mod_declarations(content):
+                has_path = False
+                is_test = any(_cfg_requires_test(other) for other in attributes)
+                for attribute in attributes:
+                    target = RUST_PATH_ATTRIBUTE_RE.fullmatch(attribute)
+                    if target:
+                        has_path = True
+                        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target.group(1)))
+                        path_refs.append((resolved, is_test))
+                        all_path_targets.setdefault(resolved, []).append(
+                            (is_test and not exempt_declarer, path)
+                        )
+                if not has_path:
+                    decls[mod_name] = decls[mod_name] and is_test if mod_name in decls else is_test
+            mod_decls[path] = decls
+            if path_refs:
+                path_refs_by_src[path] = path_refs
+        else:
+            mod_decls[path] = {}
+
+    src_test_only: set[str] = set()
     for source_root, sources in by_root.items():
-        if any(source_root == directory + "/src" or source_root.startswith(directory + "/")
-               for directory in TEST_BINARY_PACKAGE_DIRECTORIES):
-            continue
         package = source_root[: -len("/src")]
-        included: set[str] = set()
-        # #[path] declarations: target file -> whether each declaration is test-only.
-        path_targets: dict[str, list[tuple[bool, str]]] = {}
-        for path in rs_by_package[package]:
-            content = text_of(path) or ""
-            if "include" in content:
-                for literal in RUST_INCLUDE_LITERAL_RE.findall(content):
-                    # include!("x") is relative to the including file; a
-                    # concat!(env!("CARGO_MANIFEST_DIR"), "/x") literal to the package.
-                    base = package if literal.startswith("/") else posixpath.dirname(path)
-                    included.add(posixpath.normpath(posixpath.join(base, literal.lstrip("/"))))
-            if "mod " in content or "mod\t" in content:
-                decls: dict[str, bool] = {}
-                for mod_name, attributes in _iter_mod_declarations(content):
-                    has_path = False
-                    for attribute in attributes:
-                        target = RUST_PATH_ATTRIBUTE_RE.fullmatch(attribute)
-                        if target:
-                            has_path = True
-                            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target.group(1)))
-                            path_targets.setdefault(resolved, []).append(
-                                (any(_cfg_requires_test(other) for other in attributes), path))
-                    if not has_path:
-                        is_test = any(_cfg_requires_test(other) for other in attributes)
-                        decls[mod_name] = decls[mod_name] and is_test if mod_name in decls else is_test
-                mod_decls[path] = decls
-            else:
-                mod_decls[path] = {}
+        if _is_in_test_binary_package(package):
+            continue
 
-        def module_file(parts: tuple[str, ...]) -> str | None:
+        def module_files(parts: tuple[str, ...]) -> list[str]:
             if not parts:
                 candidates = [f"{source_root}/lib.rs", f"{source_root}/main.rs"]
-            else:
-                stem = posixpath.join(source_root, *parts)
-                candidates = [stem + ".rs", stem + "/mod.rs"]
+                return [candidate for candidate in candidates if text_of(candidate) is not None]
+            stem = posixpath.join(source_root, *parts)
+            candidates = [stem + ".rs", stem + "/mod.rs"]
             existing = [candidate for candidate in candidates if text_of(candidate) is not None]
-            return existing[0] if len(existing) == 1 else None
+            return existing if len(existing) == 1 else []
+
+        def parent_decl_test_only(parent: tuple[str, ...], name: str) -> bool | None:
+            files = module_files(parent)
+            if not files:
+                return None
+            verdicts = [decl_test_only(parent_file, name) for parent_file in files]
+            if False in verdicts:
+                return False
+            if True in verdicts:
+                return True
+            return None
 
         decided: dict[tuple[str, ...], bool] = {}
 
@@ -524,10 +607,9 @@ def rust_test_only_sources(index: "TreeIndex") -> frozenset[str]:
                 return decided[parts]
             decided[parts] = False
             parent = parts[:-1]
-            parent_file = module_file(parent)
             verdict = False
-            if parent_file is not None:
-                declared = decl_test_only(parent_file, parts[-1])
+            if module_files(parent):
+                declared = parent_decl_test_only(parent, parts[-1])
                 if declared is True:
                     verdict = True
                 elif declared is False:
@@ -536,16 +618,23 @@ def rust_test_only_sources(index: "TreeIndex") -> frozenset[str]:
                 # The parent is an inline module of a test-only module.
                 verdict = True
             elif len(parts) >= 2:
-                grandparent_file = module_file(parts[:-2])
-                if grandparent_file is not None:
-                    verdict = decl_test_only(grandparent_file, parts[-1]) is True
+                verdict = parent_decl_test_only(parts[:-2], parts[-1]) is True
             decided[parts] = verdict
             return verdict
 
-        def file_test_only(path: str) -> bool:
-            if path in included:
+        def file_test_only_parent(declarer: str) -> bool:
+            if not declarer.startswith(source_root + "/"):
                 return False
-            declarations = path_targets.get(path, [])
+            relative = PurePosixPath(declarer[len(source_root) + 1:])
+            if relative.parent.parts == () and relative.name in {"lib.rs", "main.rs"}:
+                return False
+            parts = relative.parent.parts if relative.name == "mod.rs" else (*relative.parent.parts, relative.stem)
+            return module_test_only(tuple(parts))
+
+        def file_test_only(path: str) -> bool:
+            if path in all_included:
+                return False
+            declarations = all_path_targets.get(path, [])
             if declarations and not all(
                 test_cfg or file_test_only_parent(declarer) for test_cfg, declarer in declarations
             ):
@@ -560,22 +649,70 @@ def rust_test_only_sources(index: "TreeIndex") -> frozenset[str]:
                 return False
             # Every #[path] declaration is test-only; the file is test-only
             # unless its parent also declares it by name outside a test cfg.
-            parent_file = module_file(tuple(parts[:-1]))
-            if parent_file is None or module_file(tuple(parts)) != path:
+            parent_files = module_files(tuple(parts[:-1]))
+            if not parent_files or module_files(tuple(parts)) != [path]:
                 return True
-            return decl_test_only(parent_file, parts[-1]) is None
-
-        def file_test_only_parent(declarer: str) -> bool:
-            relative = PurePosixPath(declarer[len(source_root) + 1:])
-            if relative.parent.parts == () and relative.name in {"lib.rs", "main.rs"}:
-                return False
-            parts = relative.parent.parts if relative.name == "mod.rs" else (*relative.parent.parts, relative.stem)
-            return module_test_only(tuple(parts))
+            return all(decl_test_only(pf, parts[-1]) is None for pf in parent_files)
 
         for path in sources:
             if file_test_only(path):
-                result.add(path)
-    return frozenset(result)
+                src_test_only.add(path)
+
+    # Pass 2: Rust package integration test directories (`<pkg>/tests/**`).
+    eligible_test_prefixes = tuple(
+        f"{pkg}/tests/"
+        for pkg in sorted(cargo_package_dirs)
+        if not _is_in_test_binary_package(pkg)
+        and not _cargo_toml_uses_tests_dir(text_of(f"{pkg}/Cargo.toml"))
+    )
+    tests_candidates: set[str] = set()
+    if eligible_test_prefixes:
+        for path, entry in index.entries.items():
+            if entry.kind == "file" and path.startswith(eligible_test_prefixes):
+                tests_candidates.add(path)
+
+    reachable_tests_paths: set[str] = set()
+    if tests_candidates:
+        sorted_candidates = sorted(tests_candidates)
+        queue: deque[tuple[str, bool]] = deque()
+        visited_sources: set[tuple[str, bool]] = set()
+        for rs_path in all_rs_paths:
+            if rs_path in src_test_only or rs_path in tests_candidates:
+                continue
+            item = (rs_path, _is_in_test_binary_package(rs_path))
+            visited_sources.add(item)
+            queue.append(item)
+
+        def mark_reachable(target: str, exempt: bool) -> None:
+            if target in tests_candidates and target not in reachable_tests_paths:
+                reachable_tests_paths.add(target)
+                if target.endswith(".rs"):
+                    item = (target, exempt)
+                    if item not in visited_sources:
+                        visited_sources.add(item)
+                        queue.append(item)
+
+        while queue:
+            src_file, exempt = queue.popleft()
+            for target in include_refs_by_src.get(src_file, ()):
+                mark_reachable(target, exempt)
+            for target, has_test_cfg in path_refs_by_src.get(src_file, ()):
+                if not exempt and has_test_cfg:
+                    continue
+                mark_reachable(target, exempt)
+                if target in tests_candidates and target.endswith(".rs"):
+                    # A reachable #[path] module file can declare submodules in
+                    # its directory (dir/ for dir/mod.rs, or dir/foo/ for dir/foo.rs).
+                    if target.endswith("/mod.rs"):
+                        sub_prefix = target[: -len("mod.rs")]
+                    else:
+                        sub_prefix = target[: -len(".rs")] + "/"
+                    lo = bisect.bisect_left(sorted_candidates, sub_prefix)
+                    while lo < len(sorted_candidates) and sorted_candidates[lo].startswith(sub_prefix):
+                        mark_reachable(sorted_candidates[lo], exempt)
+                        lo += 1
+
+    return frozenset(src_test_only | (tests_candidates - reachable_tests_paths))
 
 
 @dataclass(frozen=True)

@@ -884,6 +884,82 @@ class RustTestOnlySourceTests(unittest.TestCase):
         })
         self.assertEqual(found, frozenset())
 
+    def test_dual_root_crate_excludes_test_only_top_level_modules_and_fails_closed(self) -> None:
+        found = self.sources_of({
+            "crates/dual/Cargo.toml": '[package]\nname = "dual"\nversion = "0.1.0"\n',
+            "crates/dual/src/lib.rs": (
+                "#[cfg(test)]\nmod lib_only_tests;\n"
+                "#[cfg(test)]\nmod shared_with_main;\n"
+                "#[cfg(test)]\nmod both_cfg_tests;\n"
+                "mod prod;\n"
+            ),
+            "crates/dual/src/main.rs": (
+                "mod shared_with_main;\n"
+                "#[cfg(test)]\nmod both_cfg_tests;\n"
+                "fn main() {}\n"
+            ),
+            "crates/dual/src/lib_only_tests.rs": "mod helper;\n",
+            "crates/dual/src/lib_only_tests/helper.rs": "",
+            "crates/dual/src/shared_with_main.rs": "",
+            "crates/dual/src/both_cfg_tests.rs": "",
+            "crates/dual/src/prod.rs": "",
+        })
+        self.assertEqual(sorted(found), [
+            "crates/dual/src/both_cfg_tests.rs",
+            "crates/dual/src/lib_only_tests.rs",
+            "crates/dual/src/lib_only_tests/helper.rs",
+        ])
+
+    def test_integration_tests_dir_exclusion_and_fail_closed_guards(self) -> None:
+        found = self.sources_of({
+            # Normal package: pure integration tests + test-only-included fixture excluded,
+            # while production-included fixture and exempt-crate #[path] subtree stay.
+            "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n',
+            "crates/a/src/lib.rs": (
+                "#[cfg(test)]\nmod unit_tests;\n"
+                'const PROD_SQL: &str = include_str!("../tests/data/prod_included.sql");\n'
+                '#[path = "../tests/non_test_path.rs"]\nmod non_test_path;\n'
+            ),
+            "crates/a/src/unit_tests.rs": (
+                'const TEST_FIXTURE: &str = include_str!("../tests/fixtures/test_only.json");\n'
+            ),
+            "crates/a/tests/integration.rs": "#[test] fn it_works() {}\n",
+            "crates/a/tests/common/mod.rs": "pub fn helper() {}\n",
+            "crates/a/tests/fixtures/test_only.json": "{}\n",
+            "crates/a/tests/data/prod_included.sql": "SELECT 1;\n",
+            "crates/a/tests/non_test_path.rs": "pub fn used_in_prod() {}\n",
+            # Cross-crate #[path] from TEST_BINARY_PACKAGE_DIRECTORIES keeps target + submodules.
+            "crates/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.1.0"\n',
+            "crates/b/src/lib.rs": "",
+            "crates/b/tests/pure.rs": "#[test] fn pure() {}\n",
+            "crates/b/tests/support/mod.rs": "pub mod child;\n",
+            "crates/b/tests/support/child.rs": "pub fn helper() {}\n",
+            "crates/codewire-credential-service/Cargo.toml": (
+                '[package]\nname = "codewire-credential-service"\nversion = "0.1.0"\n'
+            ),
+            "crates/codewire-credential-service/src/lib.rs": (
+                '#[cfg(test)]\n#[path = "../../b/tests/support/mod.rs"]\nmod shared_support;\n'
+            ),
+            "crates/codewire-credential-service/tests/cred_it.rs": "#[test] fn c() {}\n",
+            # Cargo.toml pointing a [[bin]] into tests/ fails closed for that package.
+            "crates/bin_in_tests/Cargo.toml": (
+                '[package]\nname = "bin_in_tests"\nversion = "0.1.0"\n'
+                '[[bin]]\nname = "tool"\npath = "tests/tool.rs"\n'
+            ),
+            "crates/bin_in_tests/src/lib.rs": "",
+            "crates/bin_in_tests/tests/tool.rs": "fn main() {}\n",
+            "crates/bin_in_tests/tests/other.rs": "#[test] fn other() {}\n",
+            # Non-Rust tests/ directory (no Cargo.toml) is never excluded.
+            "apps/docs/zola/tests/verify.sh": "#!/bin/sh\nexit 0\n",
+        })
+        self.assertEqual(sorted(found), [
+            "crates/a/src/unit_tests.rs",
+            "crates/a/tests/common/mod.rs",
+            "crates/a/tests/fixtures/test_only.json",
+            "crates/a/tests/integration.rs",
+            "crates/b/tests/pure.rs",
+        ])
+
     def test_shipped_test_binaries_are_the_listed_image_builds(self) -> None:
         # Every image build in the artifact graph that compiles a package's
         # unit tests (cargo test without --test/--doc) ships that package's
