@@ -145,6 +145,16 @@ pub(crate) fn rendered_workspace_error_with_reason(
         {
             "host_unavailable"
         }
+        AppError::Precondition(detail)
+            if detail.as_ref() == crate::api::environment_daemon::SETUP_NOT_READY =>
+        {
+            "setup_not_ready"
+        }
+        AppError::Precondition(detail)
+            if detail.as_ref() == crate::api::environment_daemon::SESSION_OUTCOME_UNCERTAIN =>
+        {
+            "session_outcome_uncertain"
+        }
         _ => crate::create_failure_metrics::app_error_reason(error),
     };
     let rendered = RenderedConnectError::from_app_error(error, request_id);

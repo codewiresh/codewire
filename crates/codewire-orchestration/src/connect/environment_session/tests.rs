@@ -307,4 +307,34 @@ fn rendered_workspace_error_with_reason_normalizes_invalid_state() {
         );
         assert_eq!(runtime_reason, "service_unavailable", "{detail}");
     }
+
+    let (setup_err, setup_reason) = rendered_workspace_error_with_reason(
+        &AppError::Precondition(crate::api::environment_daemon::SETUP_NOT_READY.into()),
+        None,
+    );
+    assert_eq!(
+        setup_err.code,
+        codewire_server_core::connect_error::ConnectCode::FailedPrecondition
+    );
+    assert_eq!(setup_reason, "setup_not_ready");
+
+    let (uncertain_err, uncertain_reason) = rendered_workspace_error_with_reason(
+        &AppError::Precondition(crate::api::environment_daemon::SESSION_OUTCOME_UNCERTAIN.into()),
+        None,
+    );
+    assert_eq!(
+        uncertain_err.code,
+        codewire_server_core::connect_error::ConnectCode::FailedPrecondition
+    );
+    assert_eq!(uncertain_reason, "session_outcome_uncertain");
+
+    let (store_err, store_reason) = rendered_workspace_error_with_reason(
+        &AppError::Precondition(crate::api::environment_daemon::SESSION_STORE_REFUSED.into()),
+        None,
+    );
+    assert_eq!(
+        store_err.code,
+        codewire_server_core::connect_error::ConnectCode::FailedPrecondition
+    );
+    assert_eq!(store_reason, "precondition_failed");
 }

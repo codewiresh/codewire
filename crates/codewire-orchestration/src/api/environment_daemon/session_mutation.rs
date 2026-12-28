@@ -11,7 +11,12 @@ use codewire_server_core::org_deletion::{
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
+use tracing::Instrument as _;
 use uuid::Uuid;
+
+pub(crate) const SETUP_NOT_READY: &str = "environment setup is not ready; wait for setup to finish";
+pub(crate) const SESSION_OUTCOME_UNCERTAIN: &str =
+    "the session's outcome is unknown; run `cw ls ENV` to see how it ended, then try again";
 
 // The shared helper bounds dispatch to 60 seconds. Private Launch/Restart allow
 // the 30-second projection rendezvous plus cleanup; Stop/control retain five
@@ -66,29 +71,32 @@ where
     // Spawn before admission: there is no cancellation gap between acquiring
     // the lease and transferring it to the owner. Dropping a JoinHandle detaches
     // it; a vanished HTTP caller cannot cancel or compensate this mutation.
-    tokio::spawn(async move {
-        let operation_pool = pool.clone();
-        let operation_environment_id = environment_id.clone();
-        tokio::time::timeout(
-            owner_timeout,
-            run_environment_runtime_mutation(&pool, &org_id, &environment_id, async move {
-                let (pool, environment_id) = (operation_pool, operation_environment_id);
-                // This is a known local rejection after deletion admission but
-                // before polling the mutating RPC. A running Pod may still be
-                // replaced by its setup owner. Stop remains available then.
-                if acknowledgement.requires_setup_ready() {
-                    let setup = read_setup_admission(&pool, &environment_id);
-                    check_setup_readiness(setup, SETUP_READINESS_TIMEOUT).await?;
-                }
-                let record = dispatch.await.map_err(classify_dispatch_error)?;
-                acknowledgement
-                    .validate(record)
-                    .map_err(OrganizationRuntimeMutationError::ambiguous)
-            }),
-        )
-        .await
-        .map_err(|_| uncertain_outcome())?
-    })
+    tokio::spawn(
+        async move {
+            let operation_pool = pool.clone();
+            let operation_environment_id = environment_id.clone();
+            tokio::time::timeout(
+                owner_timeout,
+                run_environment_runtime_mutation(&pool, &org_id, &environment_id, async move {
+                    let (pool, environment_id) = (operation_pool, operation_environment_id);
+                    // This is a known local rejection after deletion admission but
+                    // before polling the mutating RPC. A running Pod may still be
+                    // replaced by its setup owner. Stop remains available then.
+                    if acknowledgement.requires_setup_ready() {
+                        let setup = read_setup_admission(&pool, &environment_id);
+                        check_setup_readiness(setup, SETUP_READINESS_TIMEOUT).await?;
+                    }
+                    let record = dispatch.await.map_err(classify_dispatch_error)?;
+                    acknowledgement
+                        .validate(record)
+                        .map_err(OrganizationRuntimeMutationError::ambiguous)
+                }),
+            )
+            .await
+            .map_err(|_| uncertain_outcome())?
+        }
+        .in_current_span(),
+    )
     .await
     .map_err(|_| uncertain_outcome())?
 }
@@ -174,9 +182,7 @@ fn require_setup_ready(
     match setup {
         Some(setup) if setup.admits_sessions() => Ok(()),
         _ => Err(OrganizationRuntimeMutationError::Known(
-            AppError::Precondition(
-                "environment setup is not ready; wait for setup to finish".into(),
-            ),
+            AppError::Precondition(SETUP_NOT_READY.into()),
         )),
     }
 }
@@ -184,10 +190,7 @@ fn require_setup_ready(
 fn uncertain_outcome() -> AppError {
     // Not Upstream: the shared Connect renderer adds retry advice to Upstream.
     // Launch/Restart are not idempotent. List/Get must reconcile a lost reply.
-    AppError::Precondition(
-        "the session's outcome is unknown; run `cw ls ENV` to see how it ended, then try again"
-            .into(),
-    )
+    AppError::Precondition(SESSION_OUTCOME_UNCERTAIN.into())
 }
 
 fn classify_dispatch_error(error: tonic::Status) -> OrganizationRuntimeMutationError {

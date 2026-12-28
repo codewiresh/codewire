@@ -64,6 +64,7 @@ pub(crate) use metrics::{MetricsWindowChoice, open_environment_metrics_stream};
 pub(crate) use session_client::session_client_for_target;
 #[cfg(test)]
 pub(crate) use session_mutation::setup_admits_sessions;
+pub(crate) use session_mutation::{SESSION_OUTCOME_UNCERTAIN, SETUP_NOT_READY};
 
 const DAEMON_REPAIR_TIMEOUT: Duration = Duration::from_secs(120);
 
