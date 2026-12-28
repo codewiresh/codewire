@@ -559,6 +559,17 @@ grep -Fq 'scripts/ci/images/install-image-scan-tools.sh' <<<"$scan_job" ||
   fail 'the support image parallel scan does not bootstrap syft/grype once before fanning out'
 grep -Fq 'IMAGE_SCAN_PREWARMED_GRYPE_DB=' <<<"$scan_job" ||
   fail 'the support image parallel scan does not share a pre-warmed disk-backed Grype DB'
+# shellcheck disable=SC2016
+grep -Fq 'SQLITE_TMPDIR="$prewarm_tmp"' <<<"$scan_job" ||
+  fail 'the support image parallel scan does not run Grype DB pre-warm with disk-backed SQLITE_TMPDIR'
+grep -Fq 'GRYPE_DB_VALIDATE_BY_HASH_ON_START=true' <<<"$scan_job" &&
+  grep -Fq 'GRYPE_DB_VALIDATE_AGE=true' <<<"$scan_job" &&
+  grep -Fq 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' <<<"$scan_job" &&
+  grep -Fq 'grype db status' <<<"$scan_job" ||
+  fail 'the support image parallel scan does not validate hash and 120h age on the pre-warmed Grype DB'
+# shellcheck disable=SC2016
+grep -Fq 'ln -s "$prewarm_db" "$supplychain_cache_root/grype/db"' <<<"$scan_job" ||
+  fail 'the support image parallel scan does not redirect /opt/supplychain/cache/grype/db to the pre-warmed disk-backed DB before fanning out'
 grep -Fq 'name: support-os-scan-findings-' <<<"$scan_job" ||
   fail 'the support image scan does not upload findings JSON/SBOM artifacts'
 grep -Fq 'name: Enforce support image OS-package vulnerability gate' <<<"$scan_job" ||

@@ -490,20 +490,50 @@ jobs:
           # Warm the shared disk-backed Grype vulnerability database once before
           # fanning out so each parallel scan hardlinks the ~4 GB DB into its
           # own isolated XDG cache instead of racing on concurrent DB downloads.
+          # Also point the runner's fixed /opt/supplychain/cache/grype/db path
+          # at the disk-backed pre-warmed DB because /usr/local/bin/supplychain
+          # forces XDG_CACHE_HOME=/opt/supplychain/cache.
           scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
+          prewarm_db="$scratch_root/os-scan-grype-db"
           prewarm_tmp="$scratch_root/os-scan-prewarm-tmp"
-          mkdir -p "$scratch_root/os-scan-grype-db" "$prewarm_tmp"
+          mkdir -p "$prewarm_db" "$prewarm_tmp"
           scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
-          trap 'rm -rf -- "$scan_work" "$prewarm_tmp" "$scratch_root/os-scan-grype-db"' EXIT
+          supplychain_cache_root="${IMAGE_SCAN_SUPPLYCHAIN_CACHE_DIR:-/opt/supplychain/cache}"
+          supplychain_grype_db_link=""
+          cleanup_scan() {
+            if [[ -n "$supplychain_grype_db_link" && -L "$supplychain_grype_db_link" ]]; then
+              rm -f -- "$supplychain_grype_db_link"
+            fi
+            rm -rf -- "$scan_work" "$prewarm_tmp" "$prewarm_db"
+          }
+          trap cleanup_scan EXIT
           prewarmed=false
           if TMPDIR="$prewarm_tmp" \
             SQLITE_TMPDIR="$prewarm_tmp" \
             GRYPE_CHECK_FOR_APP_UPDATE=false \
-            GRYPE_DB_CACHE_DIR="$scratch_root/os-scan-grype-db" \
+            GRYPE_DB_CACHE_DIR="$prewarm_db" \
             GRYPE_DB_AUTO_UPDATE=true \
             GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
-            grype db update >/dev/null 2>&1; then
+            GRYPE_DB_VALIDATE_AGE=true \
+            GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
+            grype db update >/dev/null 2>&1 && \
+            TMPDIR="$prewarm_tmp" \
+            SQLITE_TMPDIR="$prewarm_tmp" \
+            GRYPE_CHECK_FOR_APP_UPDATE=false \
+            GRYPE_DB_CACHE_DIR="$prewarm_db" \
+            GRYPE_DB_AUTO_UPDATE=false \
+            GRYPE_DB_REQUIRE_UPDATE_CHECK=false \
+            GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
+            GRYPE_DB_VALIDATE_AGE=true \
+            GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
+            grype db status >/dev/null 2>&1; then
             prewarmed=true
+            if [[ -d "$supplychain_cache_root" && ! -L "$supplychain_cache_root" && -w "$supplychain_cache_root" && ! -L "$supplychain_cache_root/grype" ]]; then
+              mkdir -p "$supplychain_cache_root/grype"
+              rm -rf -- "$supplychain_cache_root/grype/db"
+              ln -s "$prewarm_db" "$supplychain_cache_root/grype/db"
+              supplychain_grype_db_link="$supplychain_cache_root/grype/db"
+            fi
           else
             echo "::warning::Grype DB pre-warm failed; parallel scans will populate isolated per-scan DB caches" >&2
           fi

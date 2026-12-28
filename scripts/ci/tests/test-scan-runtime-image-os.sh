@@ -30,6 +30,9 @@ cat >"$work/bin/supplychain" <<'STUB'
 if [[ "$1" == version ]]; then echo "supplychain ${STUB_VERSION:-${EXPECTED_SUPPLYCHAIN:-ee0abebcd79661e59b02a22688d929dffa4b9506}}"; exit 0; fi
 printf '%s\n' "$*" >"$STUB_CALL"
 env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=|TMPDIR=|SQLITE_TMPDIR=|XDG_CACHE_HOME=)' | sort >"$STUB_ENV"
+if [[ -n "${STUB_FORCE_XDG_CACHE_HOME:-}" ]]; then
+  export XDG_CACHE_HOME="$STUB_FORCE_XDG_CACHE_HOME"
+fi
 if [[ -n "${STUB_REQUIRE_SEEDED_DB:-}" ]]; then
   [[ -f "${XDG_CACHE_HOME:-}/grype/db/6/metadata.json" && -f "${XDG_CACHE_HOME:-}/grype/db/6/vulnerability.db" ]] || {
     echo "missing seeded Grype DB under XDG_CACHE_HOME=${XDG_CACHE_HOME:-}" >&2
@@ -642,4 +645,27 @@ fi
 [[ ! -e "$work/temp/os-scan-metal-worker-pass.json" ]] ||
   fail "pass receipt remained after missing-DB failure in non-prewarmed mode"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, OpenVEX expiry, parallel DB isolation, and DB reuse passed'
+# 12. When the sealed supplychain wrapper forces XDG_CACHE_HOME to its fixed
+# cache root (e.g. /opt/supplychain/cache), a non-prewarmed single-image scan
+# redirects <cache_root>/grype/db to its disk-backed $scan_grype_db_cache so
+# supplychain image hydrates once onto disk, follow-up grype calls reuse that
+# validated DB without re-downloading, and the symlink is removed on EXIT.
+fake_sc_cache="$work/fake-supplychain-cache"
+mkdir -p "$fake_sc_cache"
+grype_sc_calls="$work/grype-sc-redirect-calls.log"
+: >"$grype_sc_calls"
+IMAGE_SCAN_SUPPLYCHAIN_CACHE_DIR="$fake_sc_cache" \
+  STUB_FORCE_XDG_CACHE_HOME="$fake_sc_cache" \
+  STUB_POPULATE_DB=1 STUB_EXPECT_REUSED_DB=true STUB_REQUIRE_PRESENT_DB=true \
+  STUB_GRYPE_CALLS="$grype_sc_calls" STUB_SBOM_SOURCE="$work/mixed.spdx.json" \
+  STUB_HAS_FIXABLE=0 STUB_HAS_NON_OS=1 STUB_EXIT=3 IMAGE_SCAN_TODAY=2026-12-06 \
+  scan metal-worker "$digest" >"$work/sc-redirect.out" 2>"$work/sc-redirect.err" ||
+  fail "single-image scan did not redirect forced supplychain cache root to disk-backed DB: $(<"$work/sc-redirect.err")"
+[[ "$(wc -l <"$grype_sc_calls")" -eq 2 ]] ||
+  fail "expected 2 follow-up grype calls reusing redirected DB, got: $(<"$grype_sc_calls")"
+[[ ! -e "$fake_sc_cache/grype/db" && ! -L "$fake_sc_cache/grype/db" ]] ||
+  fail "redirect symlink at $fake_sc_cache/grype/db was not cleaned up on EXIT"
+[[ -f "$work/temp/os-scan-metal-worker-pass.json" ]] ||
+  fail "pass receipt missing after redirected supplychain cache scan"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, OpenVEX expiry, parallel DB isolation, DB reuse, and supplychain cache redirect passed'

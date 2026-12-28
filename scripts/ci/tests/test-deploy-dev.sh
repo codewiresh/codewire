@@ -669,6 +669,17 @@ grep -Fq 'sign-runtime-image-set.sh --os-scan-pass' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not sign passing OS-package scan attestations"
 grep -Fq 'runtime-os-scan-findings-' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not upload OS-package scan findings artifacts"
+# shellcheck disable=SC2016
+grep -Fq 'SQLITE_TMPDIR="$prewarm_tmp"' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not run Grype DB pre-warm with disk-backed SQLITE_TMPDIR"
+grep -Fq 'GRYPE_DB_VALIDATE_BY_HASH_ON_START=true' <<<"$scan_job" &&
+  grep -Fq 'GRYPE_DB_VALIDATE_AGE=true' <<<"$scan_job" &&
+  grep -Fq 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' <<<"$scan_job" &&
+  grep -Fq 'grype db status' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not validate hash and 120h age on the pre-warmed Grype DB"
+# shellcheck disable=SC2016
+grep -Fq 'ln -s "$prewarm_db" "$supplychain_cache_root/grype/db"' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not redirect /opt/supplychain/cache/grype/db to the single pre-warmed disk-backed DB before fanning out"
 grep -Fq 'name: Enforce the runtime images OS-package vulnerability gate' <<<"$scan_job" ||
   fail "scan-runtime-images-os is missing its blocking OS-package vulnerability gate step"
 runtime_gate_block="$(awk '/^      - name: / { capture = ($0 ~ /Enforce the runtime images OS-package vulnerability gate/) } capture { print }' <<<"$scan_job")"

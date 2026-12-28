@@ -98,7 +98,15 @@ scan_xdg_cache="$work/xdg-cache"
 scan_grype_db_cache="$scan_xdg_cache/grype/db"
 mkdir -m 0700 "$scan_tmpdir" "$scan_xdg_cache"
 mkdir -p "$scan_grype_db_cache"
-trap 'rm -rf -- "$work"' EXIT
+supplychain_cache_root="${IMAGE_SCAN_SUPPLYCHAIN_CACHE_DIR:-/opt/supplychain/cache}"
+supplychain_grype_db_link=""
+cleanup_scan_work() {
+  if [[ -n "$supplychain_grype_db_link" && -L "$supplychain_grype_db_link" ]]; then
+    rm -f -- "$supplychain_grype_db_link"
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup_scan_work EXIT
 export TMPDIR="$scan_tmpdir" SQLITE_TMPDIR="$scan_tmpdir"
 printf 'ignore: []\n' >"$work/grype.yaml"
 
@@ -108,12 +116,12 @@ if [[ -e "$grype_db_cache" && -L "$grype_db_cache" ]]; then
 fi
 
 # supplychain image strips caller GRYPE_* env vars and forces grype to auto-update
-# into $XDG_CACHE_HOME/grype/db. Give every scan its own disk-backed XDG_CACHE_HOME
-# so parallel scans never race on a shared Grype DB directory (such as
-# /opt/supplychain/cache/grype/db). When the caller pre-warmed the shared DB
-# once before fanning out (IMAGE_SCAN_PREWARMED_GRYPE_DB=true), seed this
-# scan's isolated cache from it so grype's update check finds a current DB
-# without re-downloading.
+# into $XDG_CACHE_HOME/grype/db. On CI runners, /usr/local/bin/supplychain also
+# forces XDG_CACHE_HOME=/opt/supplychain/cache (a small tmpfs). Give every scan
+# its own disk-backed XDG_CACHE_HOME, seed it from the caller's pre-warmed DB
+# when IMAGE_SCAN_PREWARMED_GRYPE_DB=true, and for non-prewarmed single-image
+# scans redirect /opt/supplychain/cache/grype/db to $scan_grype_db_cache so
+# supplychain image hydrates onto disk once and follow-up grype calls reuse it.
 grype_auto_update=true
 grype_require_update_check=true
 if [[ "${IMAGE_SCAN_PREWARMED_GRYPE_DB:-false}" == "true" ]]; then
@@ -134,6 +142,11 @@ if [[ "${IMAGE_SCAN_PREWARMED_GRYPE_DB:-false}" == "true" ]]; then
       done < <(find "$scan_grype_db_cache" -type f ! -name 'vulnerability.db' -print0)
     fi
   fi
+elif [[ -d "$supplychain_cache_root" && ! -L "$supplychain_cache_root" && -w "$supplychain_cache_root" && ! -L "$supplychain_cache_root/grype" && ! -L "$supplychain_cache_root/grype/db" ]]; then
+  mkdir -p "$supplychain_cache_root/grype"
+  rm -rf -- "$supplychain_cache_root/grype/db"
+  ln -s "$scan_grype_db_cache" "$supplychain_cache_root/grype/db"
+  supplychain_grype_db_link="$supplychain_cache_root/grype/db"
 fi
 
 export XDG_CACHE_HOME="$scan_xdg_cache" \
