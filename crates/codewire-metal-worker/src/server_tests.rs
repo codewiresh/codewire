@@ -1173,3 +1173,67 @@ async fn exec_tunnel_refuses_confidential_vm_and_routes_standard_vm() {
         "expected confidential refusal message, got: {body_text}"
     );
 }
+
+#[tokio::test]
+async fn vsock_handshake_msg_peek_preserves_immediate_banner_and_handles_fragments() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+
+    // 1. Single write containing both the handshake reply and an immediate SSH
+    //    banner leaves the entire banner unread on the socket.
+    let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+    server
+        .write_all(b"OK 40002\nSSH-2.0-Codewire\r\n")
+        .await
+        .expect("write combined handshake + banner");
+    let line = super::read_vsock_handshake_line(&mut client)
+        .await
+        .expect("read combined handshake");
+    assert_eq!(line, b"OK 40002");
+    let mut banner = [0_u8; 18];
+    client.read_exact(&mut banner).await.expect("read banner");
+    assert_eq!(&banner, b"SSH-2.0-Codewire\r\n");
+
+    // 2. Fragmented writes trickle across multiple sends without losing trailing
+    //    payload bytes or stalling.
+    let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+    let writer = tokio::spawn(async move {
+        server.write_all(b"OK ").await.expect("part 1");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        server.write_all(b"40003").await.expect("part 2");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        server.write_all(b"\npayload-after").await.expect("part 3");
+    });
+    let line = super::read_vsock_handshake_line(&mut client)
+        .await
+        .expect("read fragmented handshake");
+    writer.await.expect("writer task");
+    assert_eq!(line, b"OK 40003");
+    let mut rest = [0_u8; 13];
+    client.read_exact(&mut rest).await.expect("read rest");
+    assert_eq!(&rest, b"payload-after");
+
+    // 3. Oversized line without newline is rejected fail-closed.
+    let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+    let oversized = vec![b'A'; super::MAX_VSOCK_HANDSHAKE_LINE_BYTES + 8];
+    server.write_all(&oversized).await.expect("write oversized");
+    let err = super::read_vsock_handshake_line(&mut client)
+        .await
+        .expect_err("oversized handshake must fail");
+    assert!(
+        err.to_string().contains("exceeded maximum length"),
+        "unexpected oversized error: {err}"
+    );
+
+    // 4. Premature EOF before newline is rejected cleanly.
+    let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+    server.write_all(b"OK 400").await.expect("write partial");
+    drop(server);
+    let err = super::read_vsock_handshake_line(&mut client)
+        .await
+        .expect_err("premature EOF must fail");
+    assert!(
+        err.to_string().contains("closed before handshake"),
+        "unexpected EOF error: {err}"
+    );
+}

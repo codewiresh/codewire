@@ -20,6 +20,7 @@ aes-gcm = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 codewire-confinement = { workspace = true }
 codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }

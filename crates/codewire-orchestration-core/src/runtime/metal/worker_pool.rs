@@ -1,16 +1,17 @@
 //! Persistent multiplexed HTTP/2 worker connection pool and push-based
-//! capacity watcher for [`super::MetalDriver`] (#8837).
+//! capacity watcher for [`super::MetalDriver`] (#8837, #9042).
 //!
-//! For TLS/mTLS endpoints (`https://`), each orchestration pod maintains ONE
-//! persistent mTLS HTTP/2 connection per configured `cw-metal-worker` node
-//! (100 workers = 100 idle connections) shared across control RPCs, multiplexed
-//! H2 vsock stream tunnels (`POST /v1/vms/{id}/tunnel/{target}`), and the
-//! push-based capacity watch stream (`GET /v1/capacity/watch`). Plaintext
-//! `http://` endpoints (local tests) keep `Auto` for HTTP/1.1 mock control
-//! compatibility and `h2c` prior knowledge for H2 tunnels.
+//! Each orchestration pod shards its persistent mTLS HTTP/2 connections per
+//! `cw-metal-worker` node by traffic class:
+//! - 1 dedicated low-latency control/interactive lane (control RPCs, capacity
+//!   watch stream, and interactive `exec` tunnels) so interactive terminals
+//!   never suffer head-of-line blocking behind bulk transfers.
+//! - 4 sharded bulk H2 lanes (`cw cp`, daemon file/port-forward streams, and
+//!   SSH tunnels) distributed round-robin across independent TCP+mTLS H2
+//!   connections.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use codewire_metal_worker::types::NodeCapacity;
@@ -26,16 +27,42 @@ const WATCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const WATCH_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const WATCH_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_NDJSON_LINE_BYTES: usize = 512 * 1024;
+/// Number of independent bulk HTTP/2 connections per worker for `cw cp`,
+/// port-forwarding, daemon bulk streams, and SSH tunnels.
+pub(super) const BULK_H2_LANE_COUNT: usize = 4;
+
+/// Traffic class used to route multiplexed H2 tunnels onto isolated HTTP/2
+/// connections per worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TunnelTrafficClass {
+    /// Low-latency lane shared with capacity watch for interactive exec/terminal.
+    Interactive,
+    /// Sharded bulk lanes for `cw cp`, daemon bulk streams, port-forward, and SSH.
+    Bulk,
+}
+
+impl TunnelTrafficClass {
+    pub(super) fn for_target(target: &str) -> Self {
+        match target {
+            "exec" => Self::Interactive,
+            _ => Self::Bulk,
+        }
+    }
+}
 
 /// Persistent multiplexed H2 worker pool and background capacity watcher
 /// lifecycle guard owned by [`super::MetalDriver`].
 pub(super) struct MetalWorkerPool {
-    /// Control-plane client. For `https://` endpoints, shares the exact same
-    /// underlying persistent mTLS HTTP/2 connection pool as `h2_tunnel_client`.
+    /// Control-plane client with bounded `request_timeout`.
     control_client: reqwest::Client,
-    /// HTTP/2-multiplexed streaming client (no whole-request body timeout) for
-    /// `POST /v1/vms/{id}/tunnel/{target}` and `GET /v1/capacity/watch`.
-    h2_tunnel_client: reqwest::Client,
+    /// Dedicated low-latency HTTP/2 streaming client (no whole-request body
+    /// timeout) for `/v1/capacity/watch` and interactive `exec` tunnels.
+    interactive_h2_client: reqwest::Client,
+    /// Independent bulk HTTP/2 streaming clients (`BULK_H2_LANE_COUNT` lanes)
+    /// so concurrent bulk transfers stripe across multiple TCP+mTLS H2
+    /// connections without HoL-blocking interactive traffic.
+    bulk_h2_clients: Vec<reqwest::Client>,
+    bulk_lane_cursor: AtomicUsize,
     /// Legacy HTTP/1.1-only client kept strictly for rolling-upgrade fallback
     /// to `GET /v1/vms/{id}/connect/{target}`.
     legacy_upgrade_client: reqwest::Client,
@@ -54,29 +81,36 @@ impl MetalWorkerPool {
                 .iter()
                 .all(|ep| ep.base_url.starts_with("http://"));
 
-        // Control RPCs carry a bounded `config.request_timeout` while H2
-        // tunnels and `/v1/capacity/watch` streams use no whole-request body
-        // timeout. Both maintain persistent multiplexed mTLS HTTP/2
-        // connections per worker (with `h2c` prior knowledge for plaintext
-        // local test tunnels).
+        // Control RPCs carry a bounded `config.request_timeout`, while the
+        // dedicated interactive H2 lane and sharded bulk H2 lanes use no
+        // whole-request body timeout.
         let control_client =
             tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
-        let h2_tunnel_client = tls::build_metal_h2_tunnel_http_client(
+        let interactive_h2_client = tls::build_metal_interactive_h2_http_client(
             config.request_timeout,
             all_plaintext,
             config.tls.as_ref(),
         )?;
+        let mut bulk_h2_clients = Vec::with_capacity(BULK_H2_LANE_COUNT);
+        for _ in 0..BULK_H2_LANE_COUNT {
+            bulk_h2_clients.push(tls::build_metal_bulk_h2_http_client(
+                config.request_timeout,
+                all_plaintext,
+                config.tls.as_ref(),
+            )?);
+        }
 
         let legacy_upgrade_client =
             tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut watcher_handles = Vec::new();
 
-        // Pre-warm each worker's persistent H2 connections and subscribe to
-        // push-based capacity heartbeats whenever constructed inside a Tokio runtime.
+        // Pre-warm each worker's control and interactive H2 connections and
+        // subscribe to push-based capacity heartbeats whenever constructed
+        // inside a Tokio runtime.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             for (idx, ep) in config.endpoints.iter().enumerate() {
-                let watch_client = h2_tunnel_client.clone();
+                let watch_client = interactive_h2_client.clone();
                 let prewarm_control_client = control_client.clone();
                 let base_url = ep.base_url.trim_end_matches('/').to_owned();
                 let node_name = ep.node_name.clone();
@@ -109,7 +143,9 @@ impl MetalWorkerPool {
 
         Ok(Self {
             control_client,
-            h2_tunnel_client,
+            interactive_h2_client,
+            bulk_h2_clients,
+            bulk_lane_cursor: AtomicUsize::new(0),
             legacy_upgrade_client,
             shutdown,
             watcher_handles,
@@ -120,8 +156,15 @@ impl MetalWorkerPool {
         &self.control_client
     }
 
-    pub(super) fn h2_tunnel_client(&self) -> &reqwest::Client {
-        &self.h2_tunnel_client
+    pub(super) fn h2_tunnel_client(&self, traffic_class: TunnelTrafficClass) -> &reqwest::Client {
+        match traffic_class {
+            TunnelTrafficClass::Interactive => &self.interactive_h2_client,
+            TunnelTrafficClass::Bulk => {
+                let lane = self.bulk_lane_cursor.fetch_add(1, Ordering::Relaxed)
+                    % self.bulk_h2_clients.len();
+                &self.bulk_h2_clients[lane]
+            }
+        }
     }
 
     pub(super) fn legacy_upgrade_client(&self) -> &reqwest::Client {

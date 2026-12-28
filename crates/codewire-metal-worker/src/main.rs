@@ -793,16 +793,24 @@ async fn async_main() -> anyhow::Result<()> {
             (Some((files, true)), Some(authorizer)) => {
                 let tls_listener = PeerTlsListener::new(listener, files)
                     .context("initialize mTLS control API listener")?;
-                serve_control_listener(tls_listener, build_mtls_router(state, authorizer), shutdown)
-                    .await
-                    .context("serve cw-metal-worker mTLS control API")
+                serve_control_listener(
+                    NoDelayTlsListener(tls_listener),
+                    build_mtls_router(state, authorizer),
+                    shutdown,
+                )
+                .await
+                .context("serve cw-metal-worker mTLS control API")
             }
             (Some((files, false)), _) => {
                 let tls_listener = TlsListener::new(listener, files)
                     .context("initialize TLS control API listener")?;
-                serve_control_listener(tls_listener, build_router(state), shutdown)
-                    .await
-                    .context("serve cw-metal-worker TLS control API")
+                serve_control_listener(
+                    NoDelayTlsListener(tls_listener),
+                    build_router(state),
+                    shutdown,
+                )
+                .await
+                .context("serve cw-metal-worker TLS control API")
             }
             (None, _) => {
                 serve_control_listener(NoDelayTcpListener(listener), build_router(state), shutdown)
@@ -834,6 +842,43 @@ impl axum::serve::Listener for NoDelayTcpListener {
             <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.0).await;
         // Best-effort latency optimization; failure only keeps kernel default pacing.
         let _ = stream.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// Ensures `TCP_NODELAY` is enabled on every TLS/mTLS connection accepted by
+/// `PeerTlsListener` or `TlsListener` so interactive H2 tunnel frames never
+/// wait on Nagle/delayed-ACK interactions.
+struct NoDelayTlsListener<L>(L);
+
+impl axum::serve::Listener for NoDelayTlsListener<PeerTlsListener> {
+    type Io = <PeerTlsListener as axum::serve::Listener>::Io;
+    type Addr = <PeerTlsListener as axum::serve::Listener>::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = self.0.accept().await;
+        // Best-effort latency optimization; failure only keeps kernel default pacing.
+        let _ = stream.get_ref().0.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+impl axum::serve::Listener for NoDelayTlsListener<TlsListener> {
+    type Io = <TlsListener as axum::serve::Listener>::Io;
+    type Addr = <TlsListener as axum::serve::Listener>::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = self.0.accept().await;
+        // Best-effort latency optimization; failure only keeps kernel default pacing.
+        let _ = stream.get_ref().0.set_nodelay(true);
         (stream, addr)
     }
 
@@ -1214,6 +1259,62 @@ mod tests {
         .err()
         .expect("control chars in r2 auth token must fail closed");
         assert!(bad_token.to_string().contains(CW_METAL_R2_AUTH_TOKEN_ENV));
+    }
+
+    #[tokio::test]
+    async fn no_delay_tls_listener_sets_tcp_nodelay_on_accepted_mtls_connections() {
+        use std::time::Duration;
+
+        use axum::serve::Listener as _;
+        use codewire_tls::PeerTlsListener;
+        use codewire_tls::test_support::SyntheticPki;
+
+        use super::NoDelayTlsListener;
+
+        let pki = SyntheticPki::new("localhost");
+        let (client_cert, client_key) = pki.client_identity("codewire-orchestration");
+        let server_files = pki
+            .files
+            .clone()
+            .with_client_roots(pki.roots.clone())
+            .expect("attach client roots");
+        server_files.validate().await.expect("validate server TLS");
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = tcp.local_addr().expect("local_addr").port();
+        let peer_listener = PeerTlsListener::new(tcp, server_files).expect("PeerTlsListener");
+        let mut listener = NoDelayTlsListener(peer_listener);
+
+        let mut combined = std::fs::read(&client_cert).expect("read cert");
+        if !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&std::fs::read(&client_key).expect("read key"));
+        let ca_pem = std::fs::read(&pki.roots).expect("read ca");
+        let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).expect("ca cert"))
+            .identity(reqwest::Identity::from_pem(&combined).expect("client identity"))
+            .build()
+            .expect("reqwest client");
+
+        let connect_task = tokio::spawn(async move {
+            let _ = client
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await;
+        });
+
+        let (stream, _peer) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept timeout");
+        assert!(
+            stream.get_ref().0.nodelay().expect("query TCP_NODELAY"),
+            "NoDelayTlsListener must enable TCP_NODELAY on accepted mTLS sockets"
+        );
+        connect_task.abort();
     }
 
     #[test]

@@ -192,7 +192,7 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
         .expect("claim VM");
     let vm_id = created.claim.name;
     let vsock_path = dir.path().join("vms").join(&vm_id).join("vsock.sock");
-    let vsock_server = spawn_mock_vsock(vsock_path, 4);
+    let vsock_server = spawn_mock_vsock(vsock_path, 9);
 
     let accepts_before_tunnels = tcp_accepts.load(Ordering::SeqCst);
     assert_eq!(
@@ -201,31 +201,73 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
         "fresh single-worker create must not issue pre-POST GET /v1/vms/{{vm_id}}"
     );
 
-    // 1. Open three tunnels simultaneously (2 daemon + 1 ssh) while keeping
-    //    earlier tunnels open and actively streaming to prove true HTTP/2
-    //    multiplexing over a single persistent TCP connection.
+    // 1. Open three concurrent interactive `exec` tunnels: all three must
+    //    multiplex over the single dedicated low-latency interactive H2
+    //    connection without opening additional TCP connections.
+    let mut e0 = driver
+        .exec_daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open initial interactive H2 exec tunnel");
+    let accepts_after_interactive = tcp_accepts.load(Ordering::SeqCst);
+    assert!(
+        accepts_after_interactive - accepts_before_tunnels <= 1,
+        "first interactive tunnel must reuse the pre-warmed interactive H2 connection or open at most 1"
+    );
+    let mut e1 = driver
+        .exec_daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open second concurrent interactive H2 exec tunnel");
+    let mut e2 = driver
+        .exec_daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open third concurrent interactive H2 exec tunnel");
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        accepts_after_interactive,
+        "3 simultaneous interactive exec tunnels must multiplex on 1 dedicated interactive H2 TCP connection"
+    );
+
+    e0.write_all(b"e0").await.expect("write e0");
+    e1.write_all(b"e1").await.expect("write e1");
+    e2.write_all(b"e2").await.expect("write e2");
+    for (stream, expected) in [
+        (&mut e0, b"daemon:e0".as_slice()),
+        (&mut e1, b"daemon:e1".as_slice()),
+        (&mut e2, b"daemon:e2".as_slice()),
+    ] {
+        let mut reply = [0_u8; 32];
+        let n = stream.read(&mut reply).await.expect("read exec reply");
+        assert_eq!(&reply[..n], expected);
+    }
+    drop(e0);
+    drop(e1);
+    drop(e2);
+
+    // 2. Open bulk tunnels (`daemon` + `ssh`): they shard across the bounded
+    //    `BULK_H2_LANE_COUNT` bulk H2 connections (isolated from the
+    //    interactive lane) and reuse those pooled bulk lanes once all lanes
+    //    are warm.
     let mut d0 = driver
         .daemon_stream(&placement, "env-pool")
         .await
-        .expect("open initial H2 tunnel");
-    let accepts_after_first = tcp_accepts.load(Ordering::SeqCst);
-    assert!(
-        accepts_after_first - accepts_before_tunnels <= 1,
-        "first tunnel must reuse the pre-warmed H2 connection or open at most 1 H2 TCP connection"
-    );
-
+        .expect("open bulk daemon tunnel 0");
     let mut d1 = driver
         .daemon_stream(&placement, "env-pool")
         .await
-        .expect("open second concurrent H2 daemon tunnel");
+        .expect("open bulk daemon tunnel 1");
     let mut s1 = driver
         .ssh_stream(&placement, "env-pool")
         .await
-        .expect("open third concurrent H2 ssh tunnel");
+        .expect("open bulk ssh tunnel 2");
+    let mut d2 = driver
+        .daemon_stream(&placement, "env-pool")
+        .await
+        .expect("open bulk daemon tunnel 3");
+    let accepts_after_bulk_lanes = tcp_accepts.load(Ordering::SeqCst);
     assert_eq!(
-        tcp_accepts.load(Ordering::SeqCst),
-        accepts_after_first,
-        "3 simultaneous daemon+ssh tunnels must multiplex on 1 H2 TCP connection"
+        accepts_after_bulk_lanes - accepts_after_interactive,
+        crate::runtime::metal::worker_pool::BULK_H2_LANE_COUNT,
+        "bulk tunnels must shard across BULK_H2_LANE_COUNT dedicated bulk H2 connections"
     );
 
     let mut banner = [0_u8; 18];
@@ -235,6 +277,7 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
     d0.write_all(b"warm").await.expect("write d0");
     d1.write_all(b"first").await.expect("write d1");
     s1.write_all(b"ssh-1").await.expect("write s1");
+    d2.write_all(b"third").await.expect("write d2");
 
     let mut d0_reply = [0_u8; 32];
     let n = d0.read(&mut d0_reply).await.expect("read d0");
@@ -247,29 +290,44 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
     let mut s1_reply = [0_u8; 5];
     s1.read_exact(&mut s1_reply).await.expect("read s1");
     assert_eq!(&s1_reply, b"ssh-1");
+
+    let mut d2_reply = [0_u8; 32];
+    let n = d2.read(&mut d2_reply).await.expect("read d2");
+    assert_eq!(&d2_reply[..n], b"daemon:third");
     drop(d0);
     drop(d1);
     drop(s1);
+    drop(d2);
 
-    // 2. Open a fourth tunnel sequentially to verify the pooled H2 connection
-    //    remains reusable after prior streams close.
+    // 3. Subsequent bulk and interactive tunnels reuse the existing pooled H2
+    //    connections with zero new TCP accepts.
     {
-        let mut d2 = driver
+        let mut d3 = driver
             .daemon_stream(&placement, "env-pool")
             .await
-            .expect("open sequential pooled H2 tunnel");
-        d2.write_all(b"second").await.expect("write payload");
+            .expect("open reused bulk H2 tunnel");
+        d3.write_all(b"reused-bulk").await.expect("write payload");
         let mut reply = [0_u8; 32];
-        let n = d2.read(&mut reply).await.expect("read reply");
-        assert_eq!(&reply[..n], b"daemon:second");
+        let n = d3.read(&mut reply).await.expect("read reply");
+        assert_eq!(&reply[..n], b"daemon:reused-bulk");
+    }
+    {
+        let mut e3 = driver
+            .exec_daemon_stream(&placement, "env-pool")
+            .await
+            .expect("open reused interactive H2 tunnel");
+        e3.write_all(b"reused-exec").await.expect("write payload");
+        let mut reply = [0_u8; 32];
+        let n = e3.read(&mut reply).await.expect("read reply");
+        assert_eq!(&reply[..n], b"daemon:reused-exec");
     }
 
     vsock_server.await.expect("vsock server");
 
     assert_eq!(
         tcp_accepts.load(Ordering::SeqCst),
-        accepts_after_first,
-        "all 4 concurrent+sequential tunnels must multiplex over a single persistent H2 TCP connection"
+        accepts_after_bulk_lanes,
+        "subsequent bulk and interactive tunnels must reuse pooled H2 lanes without new TCP accepts"
     );
     assert_eq!(
         vm_gets.load(Ordering::SeqCst),
@@ -1338,4 +1396,74 @@ async fn exec_daemon_stream_falls_back_on_400_unsupported_exec_and_fails_closed_
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn direct_h2_tunnel_stream_adapter_handles_partial_reads_half_close_and_large_writes() {
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+    use futures::channel::mpsc;
+
+    let (upload_tx, mut upload_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let download_chunks: Vec<Result<Bytes, reqwest::Error>> = vec![
+        Ok(Bytes::new()),
+        Ok(Bytes::from_static(b"hello-world")),
+        Ok(Bytes::from_static(b"!12345")),
+    ];
+    let download_stream = Box::pin(futures_util::stream::iter(download_chunks));
+    let mut stream = super::H2TunnelStream::new(upload_tx, download_stream);
+
+    // Partial reads slice the incoming Bytes chunk without dropping remainder bytes.
+    let mut part = [0_u8; 5];
+    stream.read_exact(&mut part).await.expect("read part 1");
+    assert_eq!(&part, b"hello");
+    stream.read_exact(&mut part).await.expect("read part 2");
+    assert_eq!(&part, b"-worl");
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).await.expect("read tail");
+    assert_eq!(&tail, b"d!12345");
+
+    // Large write (> 256 KiB) streams cleanly through the adaptive slab.
+    let payload = vec![0xCD_u8; 300 * 1024];
+    let reader_task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while let Some(item) = upload_rx.next().await {
+            let chunk = item.expect("upload chunk ok");
+            received.extend_from_slice(&chunk);
+        }
+        received
+    });
+
+    stream.write_all(&payload).await.expect("write 300 KiB");
+    stream.flush().await.expect("flush");
+    stream.shutdown().await.expect("half-close shutdown");
+
+    let received = reader_task.await.expect("reader task");
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+
+    // Writing after shutdown returns BrokenPipe.
+    let err = stream
+        .write_all(b"after-close")
+        .await
+        .expect_err("write after shutdown must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn tunnel_traffic_class_isolates_exec_from_bulk_targets() {
+    use crate::runtime::metal::worker_pool::TunnelTrafficClass;
+
+    assert_eq!(
+        TunnelTrafficClass::for_target("exec"),
+        TunnelTrafficClass::Interactive
+    );
+    assert_eq!(
+        TunnelTrafficClass::for_target("daemon"),
+        TunnelTrafficClass::Bulk
+    );
+    assert_eq!(
+        TunnelTrafficClass::for_target("ssh"),
+        TunnelTrafficClass::Bulk
+    );
 }

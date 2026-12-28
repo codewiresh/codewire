@@ -22,12 +22,17 @@ const READY_POLL_INITIAL: Duration = Duration::from_millis(10);
 const READY_POLL_MAX: Duration = Duration::from_millis(100);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-// Match the 16 MiB / 32 MiB HTTP/2 receive windows configured on
+// Bulk H2 lanes match the 16 MiB / 32 MiB HTTP/2 receive windows configured on
 // `cw-metal-worker`, `codewire-daemon`, and `codewire-server-core` so bulk
 // transfers (`cw cp`) over multiplexed H2 vsock tunnels never stall on hyper's
 // default 64 KiB stream window (#8109).
 const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+// Dedicated low-latency interactive H2 lane (capacity watch + exec/terminal)
+// uses smaller bounded windows so interactive traffic stays isolated from bulk
+// transfers with minimal per-connection memory.
+const INTERACTIVE_HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const INTERACTIVE_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 const HTTP2_MAX_FRAME_SIZE_BYTES: u32 = 256 * 1024;
 
 /// Optional TLS/mTLS material for `MetalDriver` -> `cw-metal-worker` calls.
@@ -86,13 +91,18 @@ pub(super) fn build_metal_http_client(
     timeout: Duration,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    build_metal_http_client_inner(Some(timeout), timeout, HttpProtocolMode::Auto, tls)
+    build_metal_http_client_inner(
+        Some(timeout),
+        timeout,
+        HttpProtocolMode::Auto,
+        Http2WindowProfile::Interactive,
+        tls,
+    )
 }
 
-/// Build an HTTP/2-pooled `reqwest::Client` for multiplexed guest vsock stream
-/// tunnels (`POST /v1/vms/{vm_id}/tunnel/{target}`) with bounded connect
-/// timeout, HTTP/2 keep-alive pings, and no whole-request body timeout.
-pub(super) fn build_metal_h2_tunnel_http_client(
+/// Build an HTTP/2-pooled `reqwest::Client` for the dedicated low-latency
+/// interactive lane (capacity watch + interactive exec/terminal tunnels).
+pub(super) fn build_metal_interactive_h2_http_client(
     connect_timeout: Duration,
     http2_prior_knowledge: bool,
     tls: Option<&MetalTlsConfig>,
@@ -102,7 +112,29 @@ pub(super) fn build_metal_h2_tunnel_http_client(
     } else {
         HttpProtocolMode::Auto
     };
-    build_metal_http_client_inner(None, connect_timeout, mode, tls)
+    build_metal_http_client_inner(
+        None,
+        connect_timeout,
+        mode,
+        Http2WindowProfile::Interactive,
+        tls,
+    )
+}
+
+/// Build an HTTP/2-pooled `reqwest::Client` for one bulk data lane (`cw cp`,
+/// daemon file/port-forward streams, and SSH tunnels) with large H2 windows
+/// and no whole-request body timeout.
+pub(super) fn build_metal_bulk_h2_http_client(
+    connect_timeout: Duration,
+    http2_prior_knowledge: bool,
+    tls: Option<&MetalTlsConfig>,
+) -> anyhow::Result<reqwest::Client> {
+    let mode = if http2_prior_knowledge {
+        HttpProtocolMode::Http2PriorKnowledge
+    } else {
+        HttpProtocolMode::Auto
+    };
+    build_metal_http_client_inner(None, connect_timeout, mode, Http2WindowProfile::Bulk, tls)
 }
 
 /// Build an HTTP/1.1-only `reqwest::Client` for legacy `Upgrade` stream
@@ -112,7 +144,13 @@ pub(super) fn build_metal_tunnel_http_client(
     connect_timeout: Duration,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    build_metal_http_client_inner(None, connect_timeout, HttpProtocolMode::Http1Only, tls)
+    build_metal_http_client_inner(
+        None,
+        connect_timeout,
+        HttpProtocolMode::Http1Only,
+        Http2WindowProfile::Bulk,
+        tls,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,13 +160,32 @@ enum HttpProtocolMode {
     Http2PriorKnowledge,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Http2WindowProfile {
+    Interactive,
+    Bulk,
+}
+
 fn build_metal_http_client_inner(
     request_timeout: Option<Duration>,
     connect_timeout: Duration,
     protocol_mode: HttpProtocolMode,
+    window_profile: Http2WindowProfile,
     tls: Option<&MetalTlsConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    let (stream_window, conn_window) = match window_profile {
+        Http2WindowProfile::Interactive => (
+            INTERACTIVE_HTTP2_INITIAL_STREAM_WINDOW_BYTES,
+            INTERACTIVE_HTTP2_INITIAL_CONNECTION_WINDOW_BYTES,
+        ),
+        Http2WindowProfile::Bulk => (
+            HTTP2_INITIAL_STREAM_WINDOW_BYTES,
+            HTTP2_INITIAL_CONNECTION_WINDOW_BYTES,
+        ),
+    };
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .tcp_nodelay(true);
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
     }
@@ -136,8 +193,8 @@ fn build_metal_http_client_inner(
         HttpProtocolMode::Auto => {
             builder = builder
                 .http2_adaptive_window(false)
-                .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
-                .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
+                .http2_initial_stream_window_size(Some(stream_window))
+                .http2_initial_connection_window_size(Some(conn_window))
                 .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES))
                 .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
                 .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
@@ -150,8 +207,8 @@ fn build_metal_http_client_inner(
             builder = builder
                 .http2_prior_knowledge()
                 .http2_adaptive_window(false)
-                .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
-                .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
+                .http2_initial_stream_window_size(Some(stream_window))
+                .http2_initial_connection_window_size(Some(conn_window))
                 .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES))
                 .http2_keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
                 .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)

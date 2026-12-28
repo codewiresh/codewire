@@ -9,22 +9,28 @@
 //! older worker (`405`/`501`, or a non-JSON route `404` when the worker lacks
 //! the `/tunnel/{target}` route during a rolling upgrade).
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use anyhow::{Context as _, bail};
+use bytes::{Buf as _, Bytes};
+use codewire_metal_worker::tunnel_slab::AdaptiveBytesSlab;
 use codewire_metal_worker::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
-use futures_util::StreamExt as _;
+use futures::SinkExt as _;
+use futures::channel::mpsc;
+use futures_util::Stream;
 use reqwest::StatusCode;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::MetalDriver;
+use super::worker_pool::TunnelTrafficClass;
 use crate::runtime::RuntimeStream;
 
-// Bounded 4 MiB upload queue (16 * 256 KiB) + 4 MiB duplex pipe so 16 MiB
-// pipelined file downloads and uploads stream without pipe stalls or 16 KiB frame churn.
-const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 16;
-const H2_TUNNEL_DUPLEX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const H2_TUNNEL_CHUNK_BYTES: usize = 256 * 1024;
+// Bounded in-flight upload chunk queue between `H2TunnelStream` and hyper's H2
+// request body stream. Idle and interactive tunnels hold only an 8 KiB slab
+// and 0 bytes of download buffer; bulk transfers ramp adaptively up to 256 KiB.
+const H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY: usize = 4;
 /// Maximum time `open_vm_tunnel` waits for an in-flight live-migration cutover
 /// (~50–150 ms pause) to commit on the target worker (#8109 M2 Option 1).
 const MIGRATION_CUTOVER_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -261,14 +267,14 @@ impl MetalDriver {
         // Retry once on connection-level transport error so a stale pooled
         // HTTP/2 connection (e.g. after worker restart or GOAWAY) reconnects
         // cleanly without surfacing a transient failure to the caller.
+        let traffic_class = TunnelTrafficClass::for_target(target);
         for attempt in 0..2 {
-            let (req_tx, req_rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(
-                H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY,
-            );
-            let body = reqwest::Body::wrap_stream(ReceiverStream::new(req_rx));
+            let (req_tx, req_rx) =
+                mpsc::channel::<Result<Bytes, io::Error>>(H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY);
+            let body = reqwest::Body::wrap_stream(req_rx);
             let send_fut = self
                 .worker_pool
-                .h2_tunnel_client()
+                .h2_tunnel_client(traffic_class)
                 .post(&url)
                 .bearer_auth(&self.config.auth_token)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -381,50 +387,124 @@ fn is_reconnectable_h2_error(err: &reqwest::Error) -> bool {
 }
 
 fn bridge_h2_tunnel_stream(
-    req_tx: mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+    req_tx: mpsc::Sender<Result<Bytes, io::Error>>,
     resp: reqwest::Response,
 ) -> RuntimeStream {
-    let (client_half, bridge_half) = tokio::io::duplex(H2_TUNNEL_DUPLEX_BUFFER_BYTES);
-    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_half);
-    let mut resp_stream = resp.bytes_stream();
+    RuntimeStream::from_stream(H2TunnelStream::new(req_tx, Box::pin(resp.bytes_stream())))
+}
 
-    tokio::spawn(async move {
-        let upload = async move {
-            loop {
-                let mut buf = Vec::with_capacity(H2_TUNNEL_CHUNK_BYTES);
-                match bridge_read.read_buf(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let chunk = axum::body::Bytes::from(buf);
-                        if req_tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
+/// Direct `AsyncRead`/`AsyncWrite` adapter over a full-duplex HTTP/2 tunnel
+/// stream. Eliminates the intermediate `tokio::io::duplex` buffer and bridge
+/// task, using an [`AdaptiveBytesSlab`] (8 KiB -> 256 KiB) for uploads and
+/// zero-copy `Bytes` slicing for downloads.
+struct H2TunnelStream {
+    upload_tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    upload_slab: AdaptiveBytesSlab,
+    download_stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    download_remainder: Bytes,
+}
+
+impl H2TunnelStream {
+    fn new(
+        upload_tx: mpsc::Sender<Result<Bytes, io::Error>>,
+        download_stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    ) -> Self {
+        Self {
+            upload_tx,
+            upload_slab: AdaptiveBytesSlab::new(),
+            download_stream,
+            download_remainder: Bytes::new(),
+        }
+    }
+}
+
+impl AsyncRead for H2TunnelStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if !self.download_remainder.is_empty() {
+                let to_copy = self.download_remainder.len().min(buf.remaining());
+                buf.put_slice(&self.download_remainder[..to_copy]);
+                self.download_remainder.advance(to_copy);
+                return Poll::Ready(Ok(()));
+            }
+
+            match self.download_stream.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
                     }
-                    Err(_) => break,
+                    let to_copy = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..to_copy]);
+                    if to_copy < chunk.len() {
+                        self.download_remainder = chunk.slice(to_copy..);
+                    }
+                    return Poll::Ready(Ok(()));
                 }
             }
-            drop(req_tx);
-        };
+        }
+    }
+}
 
-        let download = async move {
-            while let Some(item) = resp_stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        if !chunk.is_empty() && bridge_write.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+impl AsyncWrite for H2TunnelStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.upload_tx.poll_ready_unpin(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "metal H2 tunnel upload stream closed",
+                )));
             }
-            // Best-effort EOF propagation to caller; caller may already have dropped its half.
-            let _ = bridge_write.shutdown().await;
-        };
+            Poll::Ready(Ok(())) => {}
+        }
 
-        tokio::join!(upload, download);
-    });
+        let chunk = self.upload_slab.copy_chunk(buf);
+        let written = chunk.len();
+        if self.upload_tx.start_send_unpin(Ok(chunk)).is_err() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "metal H2 tunnel upload stream closed",
+            )));
+        }
+        Poll::Ready(Ok(written))
+    }
 
-    RuntimeStream::from_stream(client_half)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.upload_tx.poll_flush_unpin(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "metal H2 tunnel upload stream closed",
+            ))),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.upload_tx.poll_close_unpin(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(_)) => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 #[cfg(test)]

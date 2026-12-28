@@ -1036,30 +1036,7 @@ async fn open_hybrid_vsock(target: &VmVsockTarget, port: u32) -> Result<UnixStre
             .write_all(req.as_bytes())
             .await
             .map_err(|err| WorkerError::Vmm(format!("write vsock CONNECT {port}: {err}")))?;
-        // Read byte-by-byte until '\n' so any immediate guest banner (e.g. SSH
-        // version string) stays unread on the socket for bidirectional copy.
-        let mut line = Vec::with_capacity(32);
-        let mut byte = [0_u8; 1];
-        loop {
-            let n = stream
-                .read(&mut byte)
-                .await
-                .map_err(|err| WorkerError::Vmm(format!("read vsock handshake: {err}")))?;
-            if n == 0 {
-                return Err(WorkerError::Vmm(
-                    "VM vsock socket closed before handshake completed".into(),
-                ));
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            if line.len() >= MAX_VSOCK_HANDSHAKE_LINE_BYTES {
-                return Err(WorkerError::Vmm(
-                    "VM vsock handshake response exceeded maximum length".into(),
-                ));
-            }
-            line.push(byte[0]);
-        }
+        let line = read_vsock_handshake_line(&mut stream).await?;
         let reply = String::from_utf8_lossy(&line);
         if !reply.starts_with("OK ") {
             return Err(WorkerError::Vmm(format!(
@@ -1071,6 +1048,94 @@ async fn open_hybrid_vsock(target: &VmVsockTarget, port: u32) -> Result<UnixStre
     tokio::time::timeout(VSOCK_HANDSHAKE_TIMEOUT, connect_fut)
         .await
         .map_err(|_| WorkerError::Vmm(format!("timed out connecting VM vsock port {port}")))?
+}
+
+/// Read the hybrid-vsock `"OK <port>\n"` handshake line without consuming any
+/// subsequent guest banner bytes (e.g. `SSH-2.0-...`) that may already be
+/// queued in the socket buffer.
+///
+/// On Linux, peeks with `MSG_PEEK | MSG_DONTWAIT` and drains exact byte counts
+/// via `read_exact` (2 syscalls in the common case instead of 1 `read()` per
+/// byte). Any pre-newline fragment is drained immediately so `readable().await`
+/// never busy-spins on fragmented writes.
+#[cfg(target_os = "linux")]
+async fn read_vsock_handshake_line(stream: &mut UnixStream) -> Result<Vec<u8>, WorkerError> {
+    let mut line = Vec::with_capacity(32);
+    let mut peek_buf = [0_u8; MAX_VSOCK_HANDSHAKE_LINE_BYTES + 1];
+    loop {
+        stream
+            .readable()
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("wait vsock handshake readable: {err}")))?;
+        let peeked = match stream.try_io(tokio::io::Interest::READABLE, || {
+            crate::fs_guard::peek_unix_stream_nonblocking(stream, &mut peek_buf)
+        }) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) => {
+                return Err(WorkerError::Vmm(format!("peek vsock handshake: {err}")));
+            }
+        };
+        if peeked == 0 {
+            return Err(WorkerError::Vmm(
+                "VM vsock socket closed before handshake completed".into(),
+            ));
+        }
+
+        let remaining_budget = MAX_VSOCK_HANDSHAKE_LINE_BYTES - line.len();
+        if let Some(nl_pos) = peek_buf[..peeked].iter().position(|&b| b == b'\n') {
+            if nl_pos > remaining_budget {
+                return Err(WorkerError::Vmm(
+                    "VM vsock handshake response exceeded maximum length".into(),
+                ));
+            }
+            line.extend_from_slice(&peek_buf[..nl_pos]);
+            let consume_len = nl_pos + 1;
+            stream
+                .read_exact(&mut peek_buf[..consume_len])
+                .await
+                .map_err(|err| WorkerError::Vmm(format!("read vsock handshake: {err}")))?;
+            return Ok(line);
+        }
+
+        if peeked > remaining_budget {
+            return Err(WorkerError::Vmm(
+                "VM vsock handshake response exceeded maximum length".into(),
+            ));
+        }
+        // Drain the pre-newline fragment so epoll sleeps until more bytes arrive.
+        stream
+            .read_exact(&mut peek_buf[..peeked])
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("read vsock handshake: {err}")))?;
+        line.extend_from_slice(&peek_buf[..peeked]);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn read_vsock_handshake_line(stream: &mut UnixStream) -> Result<Vec<u8>, WorkerError> {
+    let mut line = Vec::with_capacity(32);
+    let mut byte = [0_u8; 1];
+    loop {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("read vsock handshake: {err}")))?;
+        if n == 0 {
+            return Err(WorkerError::Vmm(
+                "VM vsock socket closed before handshake completed".into(),
+            ));
+        }
+        if byte[0] == b'\n' {
+            return Ok(line);
+        }
+        if line.len() >= MAX_VSOCK_HANDSHAKE_LINE_BYTES {
+            return Err(WorkerError::Vmm(
+                "VM vsock handshake response exceeded maximum length".into(),
+            ));
+        }
+        line.push(byte[0]);
+    }
 }
 
 async fn resolve_and_open_vm_vsock(
@@ -1230,27 +1295,29 @@ async fn tunnel_vm_h2(
         let _ = vsock_write.shutdown().await;
     });
 
-    // Pump guest -> orchestration reads concurrently into a bounded 4 MiB
-    // (16 * 256 KiB) read-ahead channel so vsock reads overlap with hyper
-    // flushing HTTP/2 DATA frames rather than stalling between polls.
-    const H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY: usize = 16;
-    const H2_TUNNEL_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+    // Pump guest -> orchestration reads concurrently through a reusable
+    // adaptive BytesMut slab (8 KiB -> 256 KiB) and a compact bounded channel
+    // so idle/interactive tunnels stay under 128 KiB while bulk downloads ramp
+    // up without per-read heap allocations.
+    const H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY: usize = 4;
     let (download_tx, download_rx) = tokio::sync::mpsc::channel::<
         Result<axum::body::Bytes, std::io::Error>,
     >(H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let mut reader = vsock_read;
+        let mut slab = crate::tunnel_slab::AdaptiveBytesSlab::new();
         loop {
-            let mut buf = Vec::with_capacity(H2_TUNNEL_DOWNLOAD_CHUNK_BYTES);
-            match reader.read_buf(&mut buf).await {
+            let buf = slab.prepare_read_buf();
+            match reader.read_buf(buf).await {
                 Ok(0) => break,
                 Ok(_) => {
-                    let chunk = axum::body::Bytes::from(buf);
+                    let chunk = slab.finish_read();
                     if download_tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
                 }
                 Err(err) => {
+                    // Best-effort error delivery; receiver may already have dropped.
                     let _ = download_tx.send(Err(err)).await;
                     break;
                 }
