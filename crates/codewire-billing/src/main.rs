@@ -165,24 +165,39 @@ async fn main() -> anyhow::Result<()> {
         codewire_billing::metering::start_loops(deps, &loops);
     }
 
+    // Native NVMe Postgres orchestration_jobs billing worker (D3B Phase 4, #8840):
+    // always runs so org/account deletion billing phases work with zero Temporal
+    // dependency when CODEWIRE_TEMPORAL_DISABLED=1 and stay backward-compatible
+    // when Temporal is enabled.
+    let _billing_jobs_handle = codewire_billing::deletion_jobs::spawn_billing_jobs_worker(
+        pool.clone(),
+        StripeHandle::from_env(),
+        worker_email.clone(),
+    );
+
     // Temporal billing worker (#38): runs OrgTeardownWorkflow on the
     // codewire-billing queue so org deletion can cancel Stripe
-    // subscriptions cross-service. Non-fatal: the spawn loop retries
-    // internally if Temporal is unreachable at startup.
-    match std::env::var("TEMPORAL_HOST_PORT") {
-        Ok(host_port) if !host_port.is_empty() => {
-            let namespace =
-                std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_string());
-            codewire_billing::temporal::spawn_org_teardown_worker(
-                pool.clone(),
-                StripeHandle::from_env(),
-                worker_email,
-                host_port,
-                namespace,
-            );
-        }
-        _ => {
-            tracing::info!("TEMPORAL_HOST_PORT unset; org-teardown worker disabled");
+    // subscriptions cross-service. Skipped when CODEWIRE_TEMPORAL_DISABLED=1.
+    if codewire_billing::deletion_jobs::temporal_disabled() {
+        tracing::info!(
+            "Temporal disabled (CODEWIRE_TEMPORAL_DISABLED=1); billing deletion jobs running on NVMe Postgres orchestration_jobs"
+        );
+    } else {
+        match std::env::var("TEMPORAL_HOST_PORT") {
+            Ok(host_port) if !host_port.is_empty() => {
+                let namespace =
+                    std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_string());
+                codewire_billing::temporal::spawn_org_teardown_worker(
+                    pool.clone(),
+                    StripeHandle::from_env(),
+                    worker_email,
+                    host_port,
+                    namespace,
+                );
+            }
+            _ => {
+                tracing::info!("TEMPORAL_HOST_PORT unset; org-teardown worker disabled");
+            }
         }
     }
 

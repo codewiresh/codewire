@@ -14,6 +14,7 @@
 //!   propagation and `environment_lifecycle_journal` transition records.
 //! - Level-triggered reconciliation for stranded operations and expired leases.
 
+pub mod deletion_steps;
 pub mod dispatch;
 pub mod executor;
 pub mod lifecycle_steps;
@@ -157,9 +158,42 @@ pub enum JobKind {
     NodeDrain,
     DestroyGc,
     SevSnpBoot,
+    EnvironmentResize,
+    RetrySetup,
+    RestartSources,
+    OrganizationDeletion,
+    AccountDeletion,
+    OrgBillingTeardown,
+    AccountStripeCleanup,
+    AccountDeletedMail,
 }
 
 impl JobKind {
+    /// Job kinds owned and executed by `codewire-orchestration-worker`.
+    /// Billing-owned kinds (`org_billing_teardown`, `account_stripe_cleanup`,
+    /// `account_deleted_mail`) are claimed exclusively by `codewire-billing`.
+    pub const ORCHESTRATION_WORKER_KINDS: &'static [&'static str] = &[
+        "snapshot_capture",
+        "snapshot_delete",
+        "checkpoint_capture",
+        "checkpoint_delete",
+        "fork_capture",
+        "fork_delete",
+        "checkpoint_restore",
+        "live_migration",
+        "r2_hibernate",
+        "r2_uffd_wake",
+        "cold_oci_pull",
+        "node_drain",
+        "destroy_gc",
+        "sev_snp_boot",
+        "environment_resize",
+        "retry_setup",
+        "restart_sources",
+        "organization_deletion",
+        "account_deletion",
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SnapshotCapture => "snapshot_capture",
@@ -176,6 +210,14 @@ impl JobKind {
             Self::NodeDrain => "node_drain",
             Self::DestroyGc => "destroy_gc",
             Self::SevSnpBoot => "sev_snp_boot",
+            Self::EnvironmentResize => "environment_resize",
+            Self::RetrySetup => "retry_setup",
+            Self::RestartSources => "restart_sources",
+            Self::OrganizationDeletion => "organization_deletion",
+            Self::AccountDeletion => "account_deletion",
+            Self::OrgBillingTeardown => "org_billing_teardown",
+            Self::AccountStripeCleanup => "account_stripe_cleanup",
+            Self::AccountDeletedMail => "account_deleted_mail",
         }
     }
 
@@ -195,6 +237,14 @@ impl JobKind {
             "node_drain" => Some(Self::NodeDrain),
             "destroy_gc" => Some(Self::DestroyGc),
             "sev_snp_boot" => Some(Self::SevSnpBoot),
+            "environment_resize" => Some(Self::EnvironmentResize),
+            "retry_setup" => Some(Self::RetrySetup),
+            "restart_sources" => Some(Self::RestartSources),
+            "organization_deletion" => Some(Self::OrganizationDeletion),
+            "account_deletion" => Some(Self::AccountDeletion),
+            "org_billing_teardown" => Some(Self::OrgBillingTeardown),
+            "account_stripe_cleanup" => Some(Self::AccountStripeCleanup),
+            "account_deleted_mail" => Some(Self::AccountDeletedMail),
             _ => None,
         }
     }
@@ -209,13 +259,21 @@ impl JobKind {
                 JobStep::DeleteObjects
             }
             Self::CheckpointRestore => JobStep::ExecuteRestore,
+            Self::OrganizationDeletion => JobStep::DestroyEnvironments,
+            Self::AccountDeletion => JobStep::AwaitOrganizations,
             Self::LiveMigration
             | Self::R2Hibernate
             | Self::R2UffdWake
             | Self::ColdOciPull
             | Self::NodeDrain
             | Self::DestroyGc
-            | Self::SevSnpBoot => JobStep::Execute,
+            | Self::SevSnpBoot
+            | Self::EnvironmentResize
+            | Self::RetrySetup
+            | Self::RestartSources
+            | Self::OrgBillingTeardown
+            | Self::AccountStripeCleanup
+            | Self::AccountDeletedMail => JobStep::Execute,
         }
     }
 }
@@ -270,6 +328,13 @@ pub enum JobStep {
     Execute,
     Verify,
     Finalize,
+    DestroyEnvironments,
+    AwaitBillingFinalized,
+    TeardownTenantSecrets,
+    ReconcileControlPlane,
+    AwaitOrganizations,
+    AwaitStripeCleanup,
+    AwaitDeletedMail,
 }
 
 impl JobStep {
@@ -287,6 +352,13 @@ impl JobStep {
             Self::Execute => "execute",
             Self::Verify => "verify",
             Self::Finalize => "finalize",
+            Self::DestroyEnvironments => "destroy_environments",
+            Self::AwaitBillingFinalized => "await_billing_finalized",
+            Self::TeardownTenantSecrets => "teardown_tenant_secrets",
+            Self::ReconcileControlPlane => "reconcile_control_plane",
+            Self::AwaitOrganizations => "await_organizations",
+            Self::AwaitStripeCleanup => "await_stripe_cleanup",
+            Self::AwaitDeletedMail => "await_deleted_mail",
         }
     }
 
@@ -304,6 +376,13 @@ impl JobStep {
             "execute" => Some(Self::Execute),
             "verify" => Some(Self::Verify),
             "finalize" => Some(Self::Finalize),
+            "destroy_environments" => Some(Self::DestroyEnvironments),
+            "await_billing_finalized" => Some(Self::AwaitBillingFinalized),
+            "teardown_tenant_secrets" => Some(Self::TeardownTenantSecrets),
+            "reconcile_control_plane" => Some(Self::ReconcileControlPlane),
+            "await_organizations" => Some(Self::AwaitOrganizations),
+            "await_stripe_cleanup" => Some(Self::AwaitStripeCleanup),
+            "await_deleted_mail" => Some(Self::AwaitDeletedMail),
             _ => None,
         }
     }

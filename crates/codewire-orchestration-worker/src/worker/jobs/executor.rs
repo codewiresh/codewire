@@ -54,6 +54,9 @@ pub(super) enum StepOutcome {
     /// `next_step` (breaking out of the inline loop so `attempts` and
     /// `run_after` bound retries).
     RetryAt { next_step: JobStep, error: String },
+    /// Wait for an asynchronous cross-service job or subordinate operation
+    /// without consuming a retry attempt.
+    Defer { delay: Duration, reason: String },
     /// Non-retryable terminal error.
     FailTerminal(String),
 }
@@ -231,6 +234,18 @@ pub async fn execute_job(
                     .await;
                     break;
                 }
+                StepOutcome::Defer { delay, reason } => {
+                    tracing::debug!(
+                        job_id = %job.id,
+                        kind = %kind.as_str(),
+                        step = %step.as_str(),
+                        delay_secs = delay.as_secs(),
+                        reason = %reason,
+                        "orchestration_jobs: deferring step without consuming attempt"
+                    );
+                    let _ = store::defer_job(&ctx.pool, lease, delay).await;
+                    break;
+                }
                 StepOutcome::FailTerminal(err_msg) => {
                     tracing::warn!(
                         job_id = %job.id,
@@ -304,6 +319,23 @@ async fn run_step(
         JobKind::ColdOciPull | JobKind::SevSnpBoot => {
             super::lifecycle_steps::run_boot_step(ctx, kind, step, job).await
         }
+        JobKind::EnvironmentResize => super::lifecycle_steps::run_resize_step(ctx, step, job).await,
+        JobKind::RetrySetup => super::lifecycle_steps::run_retry_setup_step(ctx, step, job).await,
+        JobKind::RestartSources => {
+            super::lifecycle_steps::run_restart_sources_step(ctx, step, job).await
+        }
+        JobKind::OrganizationDeletion => {
+            super::deletion_steps::run_organization_deletion_step(ctx, step, job).await
+        }
+        JobKind::AccountDeletion => {
+            super::deletion_steps::run_account_deletion_step(ctx, step, job).await
+        }
+        JobKind::OrgBillingTeardown
+        | JobKind::AccountStripeCleanup
+        | JobKind::AccountDeletedMail => StepOutcome::FailTerminal(format!(
+            "billing job kind '{}' must be executed by codewire-billing",
+            kind.as_str()
+        )),
     }
 }
 

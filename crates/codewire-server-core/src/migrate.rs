@@ -171,6 +171,7 @@ mod tests {
     mod oidc_consumed_refresh_tokens;
     mod oidc_user_tokens;
     mod orchestration_jobs;
+    mod orchestration_jobs_phase4;
     mod org_host_spread_node_name;
     mod org_invitation_emails;
     mod org_nested_kvm_opt_in;
@@ -232,9 +233,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0173.
+    // (which equals the 41-migration history it replaced), 0002 to 0174.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "f4e5b6c63be3529114a04bb1e543bee2c622b1bd9b43fa4fb464a772f20525fe";
+        "6fe9bce48110cb4505ae34333de43864e437bc0efd96d65c16001b979f27f505";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -602,6 +603,8 @@ mod tests {
     const APPLIED_SNAPSHOT_STORAGE_RATE_DEFAULT_CHECKSUM: &str = "51445eefd6eda6f6be8257598fcca5c65bc789fbc2ca4408734df65dbec6fcd532c2a69fb3c045f2c16a722f97ed01e9";
     // SHA-384 of 0173_hosted_snapshots_r2_disk_backup.sql (#8109).
     const APPLIED_HOSTED_SNAPSHOTS_R2_DISK_BACKUP_CHECKSUM: &str = "c9d3e1ea4222c389cbb32c7c3fdafb27901c685d8f85ba6edaefbcd384323e62e60b17dfb4a3491a72a0ee25092f3005";
+    // SHA-384 of 0174_orchestration_jobs_phase4_kinds.sql (#8840).
+    const APPLIED_ORCHESTRATION_JOBS_PHASE4_KINDS_CHECKSUM: &str = "8dfee7836b7eb966cd744240212000af5151fa27891d1268a7da52b2ce21a6bec824765704873fb1eb739a756a2138e7";
 
     // Applying the full embedded migration history from an empty database can
     // exceed the 5s production `MIGRATION_LOCK_TIMEOUT` on loaded CI runners,
@@ -1863,6 +1866,7 @@ mod tests {
             (171, APPLIED_ORCHESTRATION_JOBS_CHECKSUM),
             (172, APPLIED_SNAPSHOT_STORAGE_RATE_DEFAULT_CHECKSUM),
             (173, APPLIED_HOSTED_SNAPSHOTS_R2_DISK_BACKUP_CHECKSUM),
+            (174, APPLIED_ORCHESTRATION_JOBS_PHASE4_KINDS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -2032,8 +2036,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 173
-                    && first.iter().map(|migration| migration.0).eq(1..=173)
+                first.len() == 174
+                    && first.iter().map(|migration| migration.0).eq(1..=174)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

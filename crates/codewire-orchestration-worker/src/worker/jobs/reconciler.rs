@@ -158,6 +158,37 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
         enqueue_stranded(&ctx.pool, JobKind::SevSnpBoot, stranded_sev).await;
     }
 
+    // When Temporal is disabled, also sweep stranded resizes and source restarts.
+    if super::temporal_disabled() {
+        let stranded_resizes: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'resized'
+                AND e.state = 'resizing'
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::EnvironmentResize, stranded_resizes).await;
+
+        let stranded_source_restarts: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+              WHERE e.desired_state = 'started'
+                AND e.state = 'stopping'
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::RestartSources, stranded_source_restarts).await;
+    }
+
     Ok(())
 }
 

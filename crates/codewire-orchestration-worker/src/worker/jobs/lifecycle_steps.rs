@@ -14,7 +14,7 @@ use super::{JobKind, JobStep, OrchestrationJobRow};
 use crate::worker::activity_authority::{ActivityAuthority, is_authority_lost};
 use crate::worker::setup::SetupAfterCreate;
 use crate::worker::setup_lease::SetupActivityIdentity;
-use crate::worker::{JobPayload, WorkerContext, create, lifecycle, setup};
+use crate::worker::{JobPayload, WorkerContext, create, host_lifecycle, lifecycle, resize, setup};
 
 #[derive(Debug, Clone, FromRow)]
 pub(super) struct EnvStateRow {
@@ -539,6 +539,373 @@ async fn run_boot_finalize(
             op_kind,
             error = %format!("{err:#}"),
             "orchestration_jobs: failed to release boot finalize generation claim"
+        );
+    }
+    outcome
+}
+
+/// Native persisted step state machine for `JobKind::EnvironmentResize`.
+pub(super) async fn run_resize_step(
+    ctx: &WorkerContext,
+    step: JobStep,
+    job: &OrchestrationJobRow,
+) -> StepOutcome {
+    let environment_id = job.subject_id.as_str();
+    match step {
+        JobStep::Execute => run_resize_execute(ctx, job, environment_id).await,
+        other => StepOutcome::FailTerminal(format!(
+            "unexpected step '{}' for environment_resize",
+            other.as_str()
+        )),
+    }
+}
+
+async fn run_resize_execute(
+    ctx: &WorkerContext,
+    job: &OrchestrationJobRow,
+    environment_id: &str,
+) -> StepOutcome {
+    let needs_resize = load_env_state(&ctx.pool, environment_id)
+        .await
+        .is_some_and(|row| row.desired_state == "resized" && row.state == "resizing");
+    if !needs_resize {
+        return StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "already_settled": true }),
+        };
+    }
+
+    let authority = match ActivityAuthority::claim_inline_resizing(&ctx.pool, environment_id).await
+    {
+        Ok(Some(authority)) => authority,
+        Ok(None) => {
+            let still_pending = load_env_state(&ctx.pool, environment_id)
+                .await
+                .is_some_and(|row| row.desired_state == "resized" && row.state == "resizing");
+            if !still_pending {
+                return StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "already_settled": true }),
+                };
+            }
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(
+                    "generation currently claimed by another operation; retrying environment_resize"
+                        .to_owned(),
+                );
+            }
+            return match ctx.trigger_environment(environment_id, "resize").await {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            };
+        }
+        Err(err) => return StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    let outcome = match host_lifecycle::is_host(&ctx.pool, environment_id).await {
+        Ok(true) => match host_lifecycle::unsupported(&ctx.pool, &authority, "Resize").await {
+            Ok(()) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "host_unsupported": true }),
+            },
+            Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "authority_lost": true }),
+            },
+            Err(err) => StepOutcome::Retry(format!("{err:#}")),
+        },
+        Ok(false) => {
+            let final_attempt = job.attempts >= job.max_attempts;
+            match resize::run_environment_resize(ctx, environment_id, &authority, final_attempt)
+                .await
+            {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "resized_native": true }),
+                },
+                Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "authority_lost": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            }
+        }
+        Err(err) => StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    if let Err(err) = authority.mark_inline_op_done("resize").await {
+        tracing::warn!(
+            environment_id,
+            error = %format!("{err:#}"),
+            "orchestration_jobs: failed to release resize generation claim"
+        );
+    }
+    outcome
+}
+
+/// Native persisted step state machine for `JobKind::RetrySetup`.
+pub(super) async fn run_retry_setup_step(
+    ctx: &WorkerContext,
+    step: JobStep,
+    job: &OrchestrationJobRow,
+) -> StepOutcome {
+    let environment_id = job.subject_id.as_str();
+    match step {
+        JobStep::Execute => run_retry_setup_execute(ctx, job, environment_id).await,
+        other => StepOutcome::FailTerminal(format!(
+            "unexpected step '{}' for retry_setup",
+            other.as_str()
+        )),
+    }
+}
+
+async fn run_retry_setup_execute(
+    ctx: &WorkerContext,
+    job: &OrchestrationJobRow,
+    environment_id: &str,
+) -> StepOutcome {
+    let needs_setup = load_env_state(&ctx.pool, environment_id)
+        .await
+        .is_some_and(|row| {
+            row.desired_state == "started" && matches!(row.state.as_str(), "running" | "creating")
+        });
+    if !needs_setup {
+        return StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "already_settled": true }),
+        };
+    }
+
+    let authority = match ActivityAuthority::claim_inline_setup(&ctx.pool, environment_id).await {
+        Ok(Some(authority)) => authority,
+        Ok(None) => {
+            let still_pending =
+                load_env_state(&ctx.pool, environment_id)
+                    .await
+                    .is_some_and(|row| {
+                        row.desired_state == "started"
+                            && matches!(row.state.as_str(), "running" | "creating")
+                    });
+            if !still_pending {
+                return StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "already_settled": true }),
+                };
+            }
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(
+                    "generation currently claimed by another operation; retrying retry_setup"
+                        .to_owned(),
+                );
+            }
+            return match ctx.trigger_environment(environment_id, "retry_setup").await {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            };
+        }
+        Err(err) => return StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    let outcome = match host_lifecycle::is_host(&ctx.pool, environment_id).await {
+        Ok(true) => match host_lifecycle::setup(&ctx.pool, &authority).await {
+            Ok(()) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "host_setup_native": true }),
+            },
+            Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                checkpoint: serde_json::json!({ "authority_lost": true }),
+            },
+            Err(err) => StepOutcome::Retry(format!("{err:#}")),
+        },
+        Ok(false) => {
+            let setup_identity = match SetupActivityIdentity::new(
+                authority.operation_generation(),
+                format!("job:{}:retry_setup", job.id),
+                u32::try_from(job.attempts.max(1)).unwrap_or(1),
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = authority.mark_inline_op_done("retry_setup").await;
+                    return StepOutcome::FailTerminal(format!(
+                        "build retry_setup identity: {err:#}"
+                    ));
+                }
+            };
+            let setup_payload = JobPayload {
+                environment_id: environment_id.to_owned(),
+                action: "environment.setup".to_owned(),
+                ..Default::default()
+            };
+            match setup::handle_environment_setup_native(
+                ctx,
+                &setup_payload,
+                &authority,
+                setup_identity,
+            )
+            .await
+            {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "setup_retried_native": true }),
+                },
+                Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "authority_lost": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            }
+        }
+        Err(err) => StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    if let Err(err) = authority.mark_inline_op_done("retry_setup").await {
+        tracing::warn!(
+            environment_id,
+            error = %format!("{err:#}"),
+            "orchestration_jobs: failed to release retry_setup generation claim"
+        );
+    }
+    outcome
+}
+
+/// Native persisted step state machine for `JobKind::RestartSources`.
+pub(super) async fn run_restart_sources_step(
+    ctx: &WorkerContext,
+    step: JobStep,
+    job: &OrchestrationJobRow,
+) -> StepOutcome {
+    let environment_id = job.subject_id.as_str();
+    match step {
+        JobStep::Execute => run_restart_sources_execute(ctx, job, environment_id).await,
+        JobStep::Verify => run_r2_uffd_wake_verify(ctx, environment_id).await,
+        other => StepOutcome::FailTerminal(format!(
+            "unexpected step '{}' for restart_sources",
+            other.as_str()
+        )),
+    }
+}
+
+async fn run_restart_sources_execute(
+    ctx: &WorkerContext,
+    job: &OrchestrationJobRow,
+    environment_id: &str,
+) -> StepOutcome {
+    let Some(env_row) = load_env_state(&ctx.pool, environment_id).await else {
+        return StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "already_settled": true, "environment_missing": true }),
+        };
+    };
+    let needs_restart = env_row.desired_state == "started"
+        && matches!(env_row.state.as_str(), "stopping" | "stopped" | "starting");
+    if !needs_restart {
+        return StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "already_settled": true }),
+        };
+    }
+
+    let claimed = ActivityAuthority::claim_inline_restart_sources(&ctx.pool, environment_id).await;
+    let authority = match claimed {
+        Ok(Some(authority)) => authority,
+        Ok(None) => {
+            let still_pending =
+                load_env_state(&ctx.pool, environment_id)
+                    .await
+                    .is_some_and(|row| {
+                        row.desired_state == "started"
+                            && matches!(row.state.as_str(), "stopping" | "stopped" | "starting")
+                    });
+            if !still_pending {
+                return StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "already_settled": true }),
+                };
+            }
+            if ctx.temporal_trigger.is_none() {
+                return StepOutcome::Retry(
+                    "generation currently claimed by another operation; retrying restart_sources"
+                        .to_owned(),
+                );
+            }
+            return match ctx
+                .trigger_environment(environment_id, "restart_sources")
+                .await
+            {
+                Ok(()) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "dispatched_temporal_fallback": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            };
+        }
+        Err(err) => return StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    let outcome = match host_lifecycle::is_host(&ctx.pool, environment_id).await {
+        Ok(true) => {
+            let scope = host_lifecycle::OperationScope {
+                workflow_run_id: format!("job:{}:restart_sources", job.id),
+                scheduled_at_unix_nanos: i64::try_from(
+                    job.created_at.unix_timestamp_nanos().max(0),
+                )
+                .unwrap_or(i64::MAX),
+            };
+            match host_lifecycle::restart_sources(&ctx.pool, &authority, &scope).await {
+                Ok(()) => StepOutcome::Advance {
+                    next_step: JobStep::Verify,
+                    checkpoint: serde_json::json!({ "host_sources_restarted": true }),
+                },
+                Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "authority_lost": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            }
+        }
+        Ok(false) => {
+            let setup_identity = match SetupActivityIdentity::new(
+                authority.operation_generation(),
+                format!("job:{}:restart_sources", job.id),
+                u32::try_from(job.attempts.max(1)).unwrap_or(1),
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = authority.mark_inline_op_done("restart_sources").await;
+                    return StepOutcome::FailTerminal(format!(
+                        "build restart_sources identity: {err:#}"
+                    ));
+                }
+            };
+            let payload = JobPayload {
+                environment_id: environment_id.to_owned(),
+                action: "environment.restart_sources".to_owned(),
+                ..Default::default()
+            };
+            let run_result = if env_row.state == "stopping" {
+                lifecycle::handle_environment_restart_sources_native(
+                    ctx,
+                    &payload,
+                    &authority,
+                    setup_identity,
+                )
+                .await
+            } else {
+                lifecycle::handle_environment_start_native(
+                    ctx,
+                    &payload,
+                    &authority,
+                    setup_identity,
+                )
+                .await
+            };
+            match run_result {
+                Ok(()) => StepOutcome::Advance {
+                    next_step: JobStep::Verify,
+                    checkpoint: serde_json::json!({ "sources_restarted_native": true }),
+                },
+                Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+                    checkpoint: serde_json::json!({ "authority_lost": true }),
+                },
+                Err(err) => StepOutcome::Retry(format!("{err:#}")),
+            }
+        }
+        Err(err) => StepOutcome::Retry(format!("{err:#}")),
+    };
+
+    if let Err(err) = authority.mark_inline_op_done("restart_sources").await {
+        tracing::warn!(
+            environment_id,
+            error = %format!("{err:#}"),
+            "orchestration_jobs: failed to release restart_sources generation claim"
         );
     }
     outcome

@@ -8,7 +8,7 @@ use std::time::Duration;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    EnqueueJobRequest, EnqueueOutcome, JobListFilter, JobState, JobStep,
+    EnqueueJobRequest, EnqueueOutcome, JobKind, JobListFilter, JobState, JobStep,
     ORCHESTRATION_JOBS_CHANNEL, OrchestrationJobRow,
 };
 
@@ -87,7 +87,9 @@ pub async fn enqueue_job(
     Ok(outcome)
 }
 
-/// Claim the next eligible job using `SELECT ... FOR UPDATE SKIP LOCKED`.
+/// Claim the next eligible orchestration job using
+/// `SELECT ... FOR UPDATE SKIP LOCKED`, restricted to kinds owned by
+/// `codewire-orchestration-worker` (never stealing billing-owned jobs).
 ///
 /// Picks either a `pending` job whose `run_after <= now()` or a `running` job
 /// whose `lease_expires_at <= now()` (crashed worker reclaim), transitions it
@@ -98,12 +100,30 @@ pub async fn claim_next_job(
     lease_owner: &str,
     lease_ttl: Duration,
 ) -> Result<Option<OrchestrationJobRow>, sqlx::Error> {
+    claim_next_job_for_kinds(
+        pool,
+        lease_owner,
+        lease_ttl,
+        JobKind::ORCHESTRATION_WORKER_KINDS,
+    )
+    .await
+}
+
+/// Claim the next eligible job matching `kinds` using
+/// `SELECT ... FOR UPDATE SKIP LOCKED`.
+pub async fn claim_next_job_for_kinds(
+    pool: &PgPool,
+    lease_owner: &str,
+    lease_ttl: Duration,
+    kinds: &[&str],
+) -> Result<Option<OrchestrationJobRow>, sqlx::Error> {
     let lease_secs = lease_ttl.as_secs_f64().max(1.0);
     sqlx::query_as::<_, OrchestrationJobRow>(sqlx::AssertSqlSafe(format!(
         "WITH next_job AS (
              SELECT id
                FROM public.orchestration_jobs
-              WHERE attempts < max_attempts
+              WHERE kind = ANY($3)
+                AND attempts < max_attempts
                 AND (
                     (state = 'pending' AND run_after <= now())
                     OR (state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= now())
@@ -124,6 +144,7 @@ pub async fn claim_next_job(
     )))
     .bind(lease_owner)
     .bind(lease_secs)
+    .bind(kinds)
     .fetch_optional(pool)
     .await
 }
@@ -407,6 +428,56 @@ pub async fn release_lease_for_drain(
         .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Defer a running job back to `pending` after `delay` without consuming a
+/// retry attempt. Used when a step is waiting on an asynchronous cross-service
+/// job (e.g. billing teardown) or subordinate deletion operations.
+pub async fn defer_job(
+    pool: &PgPool,
+    lease: JobLeaseRef<'_>,
+    delay: Duration,
+) -> Result<bool, sqlx::Error> {
+    let delay_secs = delay.as_secs_f64().max(0.1);
+    let result = sqlx::query(
+        "UPDATE public.orchestration_jobs
+            SET state = 'pending',
+                run_after = now() + make_interval(secs => $3),
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                attempts = GREATEST(attempts - 1, 0),
+                updated_at = now()
+          WHERE id = $1
+            AND state = 'running'
+            AND lease_owner = $2",
+    )
+    .bind(lease.job_id)
+    .bind(lease.lease_owner)
+    .bind(delay_secs)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Inspect the latest job state and error for `(kind, subject_id)`.
+pub async fn latest_job_state(
+    pool: &PgPool,
+    kind: JobKind,
+    subject_id: &str,
+) -> Result<Option<(JobState, Option<String>)>, sqlx::Error> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, last_error
+           FROM public.orchestration_jobs
+          WHERE kind = $1
+            AND subject_id = $2
+          ORDER BY created_at DESC
+          LIMIT 1",
+    )
+    .bind(kind.as_str())
+    .bind(subject_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(state, err)| JobState::parse(&state).map(|parsed| (parsed, err))))
 }
 
 /// Reclaim expired `running` job leases by moving them back to `pending` (or

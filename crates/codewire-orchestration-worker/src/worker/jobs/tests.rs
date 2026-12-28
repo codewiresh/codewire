@@ -146,10 +146,35 @@ fn resolve_native_job_kind_maps_supported_actions_and_rejects_unmigrated() {
         Some(JobKind::SevSnpBoot)
     );
 
+    assert_eq!(
+        resolve_native_job_kind("resize", "resizing", "resized", "standard").unwrap(),
+        Some(JobKind::EnvironmentResize)
+    );
+    assert_eq!(
+        resolve_native_job_kind("retry_setup", "running", "started", "standard").unwrap(),
+        Some(JobKind::RetrySetup)
+    );
+    assert_eq!(
+        resolve_native_job_kind("restart_sources", "stopping", "started", "standard").unwrap(),
+        Some(JobKind::RestartSources)
+    );
+
     // Reconcile resolves based on desired_state + state + isolation_tier.
     assert_eq!(
         resolve_native_job_kind("reconcile", "destroying", "destroyed", "standard").unwrap(),
         Some(JobKind::DestroyGc)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "resizing", "resized", "standard").unwrap(),
+        Some(JobKind::EnvironmentResize)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "stopping", "started", "standard").unwrap(),
+        Some(JobKind::RestartSources)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "restoring", "started", "standard").unwrap(),
+        Some(JobKind::CheckpointRestore)
     );
     assert_eq!(
         resolve_native_job_kind("reconcile", "running", "stopped", "standard").unwrap(),
@@ -176,13 +201,11 @@ fn resolve_native_job_kind_maps_supported_actions_and_rejects_unmigrated() {
         None
     );
 
-    // Unmigrated actions fail closed when Temporal is disabled.
-    for action in ["resize", "retry_setup", "restart_sources", "unknown"] {
-        assert!(
-            resolve_native_job_kind(action, "running", "started", "standard").is_err(),
-            "expected action '{action}' to fail closed without Temporal"
-        );
-    }
+    // Unknown actions still fail closed when Temporal is disabled.
+    assert!(
+        resolve_native_job_kind("unknown", "running", "started", "standard").is_err(),
+        "expected unknown action to fail closed without Temporal"
+    );
 }
 
 #[test]
@@ -1231,6 +1254,193 @@ async fn verify_retry_at_execute_bounds_attempts_and_cannot_spin_infinitely() ->
             Some(JobState::Failed),
             "job must terminate in Failed once attempts reach max_attempts"
         );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn phase4_resize_retry_setup_and_restart_sources_dispatch_and_fencing() -> anyhow::Result<()>
+{
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        // 1. Resize dispatch + inline authority fencing + Temporal handoff guard.
+        let s1 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_resize) =
+            insert_test_environment(&pool, &s1, "resizing", "resized", "standard").await?;
+        let resize_outcome =
+            super::dispatch::enqueue_environment_action_job(&pool, &env_resize, "resize").await?;
+        assert!(matches!(
+            resize_outcome,
+            Some(EnqueueOutcome::Enqueued { .. })
+        ));
+        // Duplicate active dispatch is single-flight idempotent.
+        assert_eq!(
+            super::dispatch::enqueue_environment_action_job(&pool, &env_resize, "resize").await?,
+            Some(EnqueueOutcome::AlreadyActive)
+        );
+        let claimed = store::claim_next_job(&pool, "worker-p4", Duration::from_secs(30))
+            .await?
+            .expect("should claim environment_resize job");
+        assert_eq!(claimed.parsed_kind(), Some(JobKind::EnvironmentResize));
+        assert_eq!(claimed.subject_id, env_resize);
+
+        let resize_auth = ActivityAuthority::claim_inline_resizing(&pool, &env_resize)
+            .await?
+            .expect("should claim generation 1 for resize");
+        assert!(
+            ActivityAuthority::claim_inline_resizing(&pool, &env_resize)
+                .await?
+                .is_none(),
+            "active inline resize claim must block concurrent worker"
+        );
+        resize_auth.mark_inline_op_done("resize").await?;
+        sqlx::query(
+            "UPDATE environment_operation_generation_claims
+                SET workflow_run_id = 'temporal-live-resize-run'
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&env_resize)
+        .execute(&pool)
+        .await?;
+        assert!(
+            ActivityAuthority::claim_inline_resizing(&pool, &env_resize)
+                .await?
+                .is_none(),
+            "live Temporal workflow claim must prevent inline resize takeover"
+        );
+
+        // 2. RetrySetup dispatch + inline authority fencing.
+        let s2 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_setup) =
+            insert_test_environment(&pool, &s2, "running", "started", "standard").await?;
+        let setup_outcome =
+            super::dispatch::enqueue_environment_action_job(&pool, &env_setup, "retry_setup")
+                .await?;
+        assert!(matches!(
+            setup_outcome,
+            Some(EnqueueOutcome::Enqueued { .. })
+        ));
+        let setup_job = store::claim_next_job(&pool, "worker-p4", Duration::from_secs(30))
+            .await?
+            .expect("should claim retry_setup job");
+        assert_eq!(setup_job.parsed_kind(), Some(JobKind::RetrySetup));
+
+        let setup_auth = ActivityAuthority::claim_inline_setup(&pool, &env_setup)
+            .await?
+            .expect("should claim generation 1 for retry_setup");
+        assert!(
+            ActivityAuthority::claim_inline_setup(&pool, &env_setup)
+                .await?
+                .is_none()
+        );
+        setup_auth.mark_inline_op_done("retry_setup").await?;
+
+        // 3. RestartSources dispatch + reconcile resolution + inline authority fencing.
+        let s3 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_sources) =
+            insert_test_environment(&pool, &s3, "stopping", "started", "standard").await?;
+        let sources_outcome =
+            super::dispatch::enqueue_environment_action_job(&pool, &env_sources, "reconcile")
+                .await?;
+        assert!(matches!(
+            sources_outcome,
+            Some(EnqueueOutcome::Enqueued { .. })
+        ));
+        let sources_job = store::claim_next_job(&pool, "worker-p4", Duration::from_secs(30))
+            .await?
+            .expect("should claim restart_sources job via reconcile");
+        assert_eq!(sources_job.parsed_kind(), Some(JobKind::RestartSources));
+
+        let sources_auth = ActivityAuthority::claim_inline_restart_sources(&pool, &env_sources)
+            .await?
+            .expect("should claim generation 1 for restart_sources");
+        assert!(
+            ActivityAuthority::claim_inline_restart_sources(&pool, &env_sources)
+                .await?
+                .is_none()
+        );
+        sources_auth.mark_inline_op_done("restart_sources").await?;
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn phase4_billing_kind_isolation_and_defer_without_burning_attempts() -> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        // Billing-owned jobs must NEVER be claimed by orchestration worker's claim_next_job.
+        for kind in [
+            JobKind::OrgBillingTeardown,
+            JobKind::AccountStripeCleanup,
+            JobKind::AccountDeletedMail,
+        ] {
+            let req = EnqueueJobRequest::new(kind, format!("op-{}", kind.as_str()));
+            let EnqueueOutcome::Enqueued { .. } = store::enqueue_job(&pool, &req).await? else {
+                anyhow::bail!("expected billing job enqueue");
+            };
+        }
+        assert!(
+            store::claim_next_job(&pool, "orch-worker-1", Duration::from_secs(30))
+                .await?
+                .is_none(),
+            "orchestration worker must never steal billing-owned jobs"
+        );
+
+        // Orchestration-owned OrganizationDeletion and AccountDeletion ARE claimed,
+        // and defer_job returns them to pending without burning retry attempts.
+        let org_req = EnqueueJobRequest::new(JobKind::OrganizationDeletion, "org-del-op-1")
+            .with_generation(1)
+            .with_payload_field("operation_id", serde_json::json!("org-del-op-1"))
+            .with_payload_field("organization_id", serde_json::json!("org-1"))
+            .with_payload_field("generation", serde_json::json!(1));
+        let EnqueueOutcome::Enqueued { job_id } = store::enqueue_job(&pool, &org_req).await? else {
+            anyhow::bail!("expected organization_deletion enqueue");
+        };
+        let claimed = store::claim_next_job(&pool, "orch-worker-1", Duration::from_secs(30))
+            .await?
+            .expect("should claim organization_deletion");
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.parsed_kind(), Some(JobKind::OrganizationDeletion));
+        assert_eq!(claimed.parsed_step(), Some(JobStep::DestroyEnvironments));
+        assert_eq!(claimed.attempts, 1);
+
+        let lease = store::JobLeaseRef {
+            job_id: &job_id,
+            lease_owner: "orch-worker-1",
+            kind: JobKind::OrganizationDeletion.as_str(),
+            environment_id: None,
+        };
+        assert!(store::defer_job(&pool, lease, Duration::from_secs(2)).await?);
+        let (state, attempts): (String, i32) =
+            sqlx::query_as("SELECT state, attempts FROM public.orchestration_jobs WHERE id = $1")
+                .bind(&job_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(state, "pending");
+        assert_eq!(attempts, 0, "defer_job must not consume a retry attempt");
+
+        // AccountDeletion starts at AwaitOrganizations.
+        let acct_req = EnqueueJobRequest::new(JobKind::AccountDeletion, "acct-del-op-1")
+            .with_payload_field("operation_id", serde_json::json!("acct-del-op-1"));
+        store::enqueue_job(&pool, &acct_req).await?;
+        let acct_claimed = store::claim_next_job(&pool, "orch-worker-1", Duration::from_secs(30))
+            .await?
+            .expect("should claim account_deletion");
+        assert_eq!(acct_claimed.parsed_kind(), Some(JobKind::AccountDeletion));
+        assert_eq!(
+            acct_claimed.parsed_step(),
+            Some(JobStep::AwaitOrganizations)
+        );
+
         Ok(())
     }
     .await;

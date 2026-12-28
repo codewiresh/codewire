@@ -592,7 +592,35 @@ pub async fn handle_environment_restart_sources(
     setup_identity: super::setup_lease::SetupActivityIdentity,
     activity_ctx: ActivityContext,
 ) -> anyhow::Result<()> {
-    if activity_ctx.is_cancelled() {
+    handle_environment_restart_sources_opt(
+        ctx,
+        payload,
+        authority,
+        setup_identity,
+        Some(activity_ctx),
+    )
+    .await
+}
+
+/// Runs `handle_environment_restart_sources` without a Temporal
+/// `ActivityContext` for native `orchestration_jobs` (`restart_sources`).
+pub async fn handle_environment_restart_sources_native(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: super::setup_lease::SetupActivityIdentity,
+) -> anyhow::Result<()> {
+    handle_environment_restart_sources_opt(ctx, payload, authority, setup_identity, None).await
+}
+
+async fn handle_environment_restart_sources_opt(
+    ctx: &WorkerContext,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    setup_identity: super::setup_lease::SetupActivityIdentity,
+    activity_ctx: Option<ActivityContext>,
+) -> anyhow::Result<()> {
+    if activity_ctx.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(super::setup::SetupActivityCancelled.into());
     }
     authority.ensure().await?;
@@ -607,15 +635,15 @@ pub async fn handle_environment_restart_sources(
     }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
         let svc = Service::for_activity(ctx.pool.clone(), authority.clone());
-        await_reconcile_or_cancel(
-            &activity_ctx,
+        await_reconcile_or_cancel_opt(
+            activity_ctx.as_ref(),
             Box::pin(direct::stop_direct_environment(
                 ctx, &env, &backend, authority, &svc,
             )),
         )
         .await?;
         authority.ensure_for_states(&["stopped"]).await?;
-        return Box::pin(handle_environment_start(
+        return Box::pin(handle_environment_start_opt(
             ctx,
             payload,
             authority,
@@ -626,16 +654,16 @@ pub async fn handle_environment_restart_sources(
     }
     let runtime = ctx.require_runtime()?;
     let claim = workspace_claim(&env, &backend);
-    let previous = await_reconcile_or_cancel(
-        &activity_ctx,
+    let previous = await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority.run_while_authoritative_for_states(
             STOP_MUTATION_STATES,
             runtime.members(&claim.placement, &env.id, &backend.pod_name),
         ),
     )
     .await?;
-    await_reconcile_or_cancel(
-        &activity_ctx,
+    await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority.run_external_mutation(STOP_MUTATION_STATES, runtime.scale_down(&claim)),
     )
     .await?;
@@ -643,16 +671,16 @@ pub async fn handle_environment_restart_sources(
     // state=stopping (and grants revoked) until the exact old UIDs are gone and
     // the environment has no replacement Pod. A timeout/error retains durable
     // restart intent for the normal reconciler; it must not reset setup history.
-    await_reconcile_or_cancel(
-        &activity_ctx,
+    await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority.run_while_authoritative_for_states(
             STOP_MUTATION_STATES,
             runtime.wait_scaled_down(&claim, &backend.pod_name, &previous, DELETED_TIMEOUT),
         ),
     )
     .await?;
-    await_reconcile_or_cancel(
-        &activity_ctx,
+    await_reconcile_or_cancel_opt(
+        activity_ctx.as_ref(),
         authority.run_external_mutation(
             STOP_MUTATION_STATES,
             runtime.delete_access(&claim.placement, &env.id),
@@ -660,7 +688,7 @@ pub async fn handle_environment_restart_sources(
     )
     .await?;
     let svc = Service::for_activity(ctx.pool.clone(), authority.clone());
-    if activity_ctx.is_cancelled() {
+    if activity_ctx.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(super::setup::SetupActivityCancelled.into());
     }
     authority.ensure_for_states(STOP_MUTATION_STATES).await?;
@@ -686,7 +714,7 @@ pub async fn handle_environment_restart_sources(
         )
         .await?;
     authority.ensure_for_states(&["stopped"]).await?;
-    handle_environment_start(ctx, payload, authority, setup_identity, activity_ctx).await
+    handle_environment_start_opt(ctx, payload, authority, setup_identity, activity_ctx).await
 }
 
 fn source_restart_pending(state: &str, desired: &str) -> bool {

@@ -15,6 +15,7 @@ pub mod connect;
 pub mod credit;
 pub mod credit_changes;
 pub mod credit_purchase;
+pub mod deletion_jobs;
 pub mod email;
 pub mod google_ads;
 pub mod metering;

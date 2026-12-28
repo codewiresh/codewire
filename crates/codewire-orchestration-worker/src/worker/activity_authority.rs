@@ -461,6 +461,57 @@ impl ActivityAuthority {
         .await
     }
 
+    /// Claims an inline generation fence for a native `environment_resize` job
+    /// (`desired_state = 'resized'`, `state = 'resizing'`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_resizing(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(pool, environment_id, "resize", "resized", &["resizing"])
+            .await
+    }
+
+    /// Claims an inline generation fence for a native `retry_setup` job
+    /// (`desired_state = 'started'`, `state IN ('running', 'creating')`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_setup(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            "retry_setup",
+            "started",
+            &["running", "creating"],
+        )
+        .await
+    }
+
+    /// Claims an inline generation fence for a native `restart_sources` job
+    /// (`desired_state = 'started'`, `state IN ('stopping', 'stopped', 'starting')`).
+    ///
+    /// Returns `Ok(None)` without mutating anything when a live Temporal
+    /// workflow (or another active inline op) currently holds the generation.
+    pub async fn claim_inline_restart_sources(
+        pool: &PgPool,
+        environment_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent(
+            pool,
+            environment_id,
+            "restart_sources",
+            "started",
+            &["stopping", "stopped", "starting"],
+        )
+        .await
+    }
+
     async fn claim_inline_for_intent(
         pool: &PgPool,
         environment_id: &str,

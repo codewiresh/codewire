@@ -1,8 +1,9 @@
-//! Native `orchestration_jobs` lifecycle action dispatch (D3B Phase 3, #8840).
+//! Native `orchestration_jobs` lifecycle action dispatch (D3B Phase 3–4, #8840).
 //!
 //! Routes environment lifecycle commands (`create`, `start`, `stop`, `destroy`,
-//! `restore`, `reconcile`) directly into `public.orchestration_jobs` when
-//! Temporal is disabled (`CODEWIRE_TEMPORAL_DISABLED=1`).
+//! `restore`, `resize`, `retry_setup`, `restart_sources`, `reconcile`) directly
+//! into `public.orchestration_jobs` when Temporal is disabled
+//! (`CODEWIRE_TEMPORAL_DISABLED=1`).
 
 use async_trait::async_trait;
 use codewire_orchestration_core::cell_control::{CellCommandExecutor, CellControlError};
@@ -36,18 +37,21 @@ pub(crate) fn resolve_native_job_kind(
         "stop" => Ok(Some(JobKind::R2Hibernate)),
         "start" => Ok(Some(JobKind::R2UffdWake)),
         "restore" => Ok(Some(JobKind::CheckpointRestore)),
+        "resize" => Ok(Some(JobKind::EnvironmentResize)),
+        "retry_setup" => Ok(Some(JobKind::RetrySetup)),
+        "restart_sources" => Ok(Some(JobKind::RestartSources)),
         "create" => Ok(Some(boot_kind)),
         "reconcile" => match desired_state {
             "destroyed" => Ok(Some(JobKind::DestroyGc)),
+            "resized" => Ok(Some(JobKind::EnvironmentResize)),
             "stopped" if state != "stopped" => Ok(Some(JobKind::R2Hibernate)),
             "started" if matches!(state, "pending" | "creating") => Ok(Some(boot_kind)),
+            "started" if state == "stopping" => Ok(Some(JobKind::RestartSources)),
+            "started" if state == "restoring" => Ok(Some(JobKind::CheckpointRestore)),
             "started" if matches!(state, "stopped" | "starting") => Ok(Some(JobKind::R2UffdWake)),
             _ => Ok(None),
         },
-        other => anyhow::bail!(
-            "lifecycle action '{other}' is not supported without Temporal; \
-             enable Temporal or migrate '{other}' to orchestration_jobs"
-        ),
+        other => anyhow::bail!("unknown lifecycle action '{other}' for orchestration_jobs"),
     }
 }
 
@@ -66,6 +70,9 @@ pub async fn enqueue_environment_action_job(
         "stop" => Some(JobKind::R2Hibernate),
         "start" => Some(JobKind::R2UffdWake),
         "restore" => Some(JobKind::CheckpointRestore),
+        "resize" => Some(JobKind::EnvironmentResize),
+        "retry_setup" => Some(JobKind::RetrySetup),
+        "restart_sources" => Some(JobKind::RestartSources),
         "create" | "reconcile" => {
             let row = sqlx::query_as::<_, EnvironmentDispatchRow>(
                 "SELECT state, desired_state, isolation_tier

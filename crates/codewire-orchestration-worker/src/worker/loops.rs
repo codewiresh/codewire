@@ -1136,29 +1136,44 @@ async fn reconcile_pending_organization_deletions(ctx: &WorkerContext) {
             continue;
         }
 
-        let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() else {
-            tracing::warn!(
-                operation_id = operation.id,
-                organization_id = operation.organization_id,
-                generation = operation.generation,
-                "reconciler: organization deletion workflow skipped because Temporal is disabled"
-            );
-            continue;
-        };
-        let input = super::organization_deletion::OrganizationDeletionWorkflowInput {
-            operation_id: operation.id.clone(),
-            organization_id: operation.organization_id.clone(),
-            generation: operation.generation,
-        };
-        if let Err(error) = temporal_trigger.trigger_organization_deletion(input).await {
-            tracing::warn!(
-                operation_id = operation.id,
-                organization_id = operation.organization_id,
-                generation = operation.generation,
-                error = %error,
-                "reconciler: organization deletion workflow start remains pending"
-            );
-            continue;
+        if let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() {
+            let input = super::organization_deletion::OrganizationDeletionWorkflowInput {
+                operation_id: operation.id.clone(),
+                organization_id: operation.organization_id.clone(),
+                generation: operation.generation,
+            };
+            if let Err(error) = temporal_trigger.trigger_organization_deletion(input).await {
+                tracing::warn!(
+                    operation_id = operation.id,
+                    organization_id = operation.organization_id,
+                    generation = operation.generation,
+                    error = %error,
+                    "reconciler: organization deletion workflow start remains pending"
+                );
+                continue;
+            }
+        } else {
+            let req = super::jobs::EnqueueJobRequest::new(
+                super::jobs::JobKind::OrganizationDeletion,
+                &operation.id,
+            )
+            .with_generation(operation.generation)
+            .with_payload_field("operation_id", serde_json::json!(operation.id))
+            .with_payload_field(
+                "organization_id",
+                serde_json::json!(operation.organization_id),
+            )
+            .with_payload_field("generation", serde_json::json!(operation.generation));
+            if let Err(error) = super::jobs::store::enqueue_job(&ctx.pool, &req).await {
+                tracing::warn!(
+                    operation_id = operation.id,
+                    organization_id = operation.organization_id,
+                    generation = operation.generation,
+                    error = %error,
+                    "reconciler: native organization deletion job enqueue remains pending"
+                );
+                continue;
+            }
         }
 
         match mark_organization_deletion_started(&ctx.pool, &operation.id, operation.generation)
@@ -1207,23 +1222,32 @@ async fn reconcile_pending_account_deletions(ctx: &WorkerContext) {
             );
             continue;
         }
-        let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() else {
-            tracing::warn!(
-                operation_id = operation.id,
-                "reconciler: account deletion workflow skipped because Temporal is disabled"
-            );
-            continue;
-        };
-        let input = AccountDeletionWorkflowInput {
-            operation_id: operation.id.clone(),
-        };
-        if let Err(error) = temporal_trigger.trigger_account_deletion(input).await {
-            tracing::warn!(
-                operation_id = operation.id,
-                error = %error,
-                "reconciler: account deletion workflow start remains pending"
-            );
-            continue;
+        if let Some(temporal_trigger) = ctx.temporal_trigger.as_deref() {
+            let input = AccountDeletionWorkflowInput {
+                operation_id: operation.id.clone(),
+            };
+            if let Err(error) = temporal_trigger.trigger_account_deletion(input).await {
+                tracing::warn!(
+                    operation_id = operation.id,
+                    error = %error,
+                    "reconciler: account deletion workflow start remains pending"
+                );
+                continue;
+            }
+        } else {
+            let req = super::jobs::EnqueueJobRequest::new(
+                super::jobs::JobKind::AccountDeletion,
+                &operation.id,
+            )
+            .with_payload_field("operation_id", serde_json::json!(operation.id));
+            if let Err(error) = super::jobs::store::enqueue_job(&ctx.pool, &req).await {
+                tracing::warn!(
+                    operation_id = operation.id,
+                    error = %error,
+                    "reconciler: native account deletion job enqueue remains pending"
+                );
+                continue;
+            }
         }
         match mark_account_deletion_started(&ctx.pool, &operation.id).await {
             Ok(()) => tracing::info!(
