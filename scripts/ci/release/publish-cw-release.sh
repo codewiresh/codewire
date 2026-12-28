@@ -35,6 +35,8 @@ Optional:
   GITHUB_MIRROR_REPOSITORY (default: codewiresh/codewire)
   GH_MIRROR_TOKEN_FILE (private GitHub App installation-token file)
   CW_REQUIRE_GITHUB_MIRROR=1 (require GitHub mirror publication)
+  PUBLISH_CW_RELEASE_ATTEMPTS (default: 5; transient retry attempts, 1-99)
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS (default: 5; base retry delay, 0-999)
 EOF
 }
 
@@ -124,18 +126,75 @@ json.dump(
 PY
 }
 
+# curl_with_retry METHOD URL OUT [CURL_ARGS...]: run curl with bounded retries
+# on transient DNS/transport errors (matching fetch-pinned.sh) and HTTP
+# 408/429/5xx. Never logs curl arguments, auth headers, or config paths.
+curl_with_retry() {
+  local method="$1"
+  local url="$2"
+  local out="$3"
+  shift 3
+  local attempt=1
+  local curl_rc http_code reason wait_seconds
+
+  while :; do
+    : >"$out"
+    curl_rc=0
+    http_code="$(curl --connect-timeout 20 -sS -o "$out" -w '%{http_code}' \
+      -X "$method" "$@" "$url")" || curl_rc=$?
+    reason=''
+    if [ "$curl_rc" -eq 0 ]; then
+      case "$http_code" in
+        408|429|5[0-9][0-9])
+          reason="HTTP $http_code"
+          ;;
+        *)
+          printf '%s' "$http_code"
+          return 0
+          ;;
+      esac
+    else
+      case "$curl_rc" in
+        # Name resolution, connect, partial file, timeout, TLS connect, empty
+        # reply, send and receive failures, HTTP/2 stream errors.
+        5|6|7|16|18|28|35|52|55|56|92)
+          reason="curl exit $curl_rc"
+          ;;
+        *)
+          echo "publish-cw-release: $method $url failed with curl exit $curl_rc" >&2
+          return "$curl_rc"
+          ;;
+      esac
+    fi
+
+    if [ "$attempt" -ge "$retry_attempts" ]; then
+      echo "publish-cw-release: $method $url failed after $retry_attempts attempts ($reason)" >&2
+      if [ "$curl_rc" -eq 0 ]; then
+        printf '%s' "$http_code"
+        return 0
+      fi
+      return "$curl_rc"
+    fi
+
+    wait_seconds=$((retry_delay * attempt))
+    attempt=$((attempt + 1))
+    echo "publish-cw-release: transient failure on $method $url ($reason); retrying in ${wait_seconds}s (attempt $attempt/$retry_attempts)" >&2
+    if [ "$wait_seconds" -gt 0 ]; then
+      sleep "$wait_seconds"
+    fi
+  done
+}
+
 api_status() {
   local method="$1"
   local url="$2"
   local token="$3"
   local out="$4"
   shift 4
-  curl -sS -o "$out" -w '%{http_code}' \
-    -X "$method" \
+  curl_with_retry "$method" "$url" "$out" \
     -H "Authorization: token $token" \
     -H "Accept: application/json" \
-    "$@" \
-    "$url"
+    "$@"
 }
 
 github_status() {
@@ -143,10 +202,9 @@ github_status() {
   local url="$2"
   local out="$3"
   shift 3
-  curl --config "$github_auth_config" -sS -o "$out" -w '%{http_code}' \
-    -X "$method" \
-    "$@" \
-    "$url"
+  curl_with_retry "$method" "$url" "$out" \
+    --config "$github_auth_config" \
+    "$@"
 }
 
 validate_mirror_identity() {
@@ -256,7 +314,16 @@ ensure_gitea_release() {
       status="$(api_status POST "$api/repos/$repo/releases" "$GITEA_TOKEN" "$release_json" \
         -H "Content-Type: application/json" \
         --data-binary "@$tmp/create.json")"
-      [ "$status" = "201" ] || die "create Gitea release failed with HTTP $status: $(cat "$release_json")"
+      if [ "$status" = "409" ]; then
+        cp "$release_json" "$tmp/create-error.json"
+        if [ "$(api_status GET "$api/repos/$repo/releases/tags/$tag" "$GITEA_TOKEN" "$release_json")" = "200" ]; then
+          status="200"
+        else
+          cp "$tmp/create-error.json" "$release_json"
+        fi
+      fi
+      [ "$status" = "201" ] || [ "$status" = "200" ] \
+        || die "create Gitea release failed with HTTP $status: $(cat "$release_json")"
       ;;
     *)
       die "lookup Gitea release failed with HTTP $status: $(cat "$release_json")"
@@ -286,6 +353,19 @@ ensure_gitea_release() {
     [ "$check_only" -eq 0 ] || continue
     status="$(api_status POST "$api/repos/$repo/releases/$release_id/assets?name=$name" "$GITEA_TOKEN" "$tmp/upload.json" \
       -F "attachment=@$path")"
+    if [ "$status" = "409" ] || [ "$status" = "422" ]; then
+      if [ "$(api_status GET "$api/repos/$repo/releases/$release_id/assets" "$GITEA_TOKEN" "$assets_json")" = "200" ]; then
+        existing="$(asset_lookup "$assets_json" "$name" browser_download_url)"
+        if [ -n "$existing" ]; then
+          local download_status
+          download_status="$(api_status GET "$existing" "$GITEA_TOKEN" "$tmp/published" -L)"
+          [ "$download_status" = "200" ] || die "download Gitea asset $name failed with HTTP $download_status"
+          cmp -s "$tmp/published" "$path" || changed_asset Gitea "$name"
+          echo "publish-cw-release: Gitea asset $name is already published, unchanged"
+          continue
+        fi
+      fi
+    fi
     [ "$status" = "201" ] || die "upload Gitea asset $name failed with HTTP $status: $(cat "$tmp/upload.json")"
   done
 
@@ -337,9 +417,10 @@ check_public_github_release() {
   local repo="${GITHUB_MIRROR_REPOSITORY:-codewiresh/codewire}"
   local tmp status
   tmp="$(mktemp -d)"
-  status="$(curl -sS -o "$tmp/release.json" -w '%{http_code}' \
-    -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/$repo/releases/tags/$tag")"
+  status="$(curl_with_retry GET \
+    "https://api.github.com/repos/$repo/releases/tags/$tag" \
+    "$tmp/release.json" \
+    -H "Accept: application/vnd.github+json")"
   case "$status" in
     200)
       ;;
@@ -364,7 +445,7 @@ PY
     name="$(basename "$path")"
     existing="$(asset_lookup "$tmp/assets.json" "$name" browser_download_url)"
     [ -n "$existing" ] || continue
-    status="$(curl -sS -L -o "$tmp/published" -w '%{http_code}' "$existing")"
+    status="$(curl_with_retry GET "$existing" "$tmp/published" -L)"
     [ "$status" = "200" ] || die "download the public GitHub asset $name failed with HTTP $status"
     cmp -s "$tmp/published" "$path" || changed_asset GitHub "$name"
     echo "publish-cw-release: GitHub asset $name is already published, unchanged"
@@ -396,7 +477,16 @@ ensure_github_release() {
       status="$(github_status POST "https://api.github.com/repos/$repo/releases" "$release_json" \
         -H "Content-Type: application/json" \
         --data-binary "@$tmp/create.json")"
-      [ "$status" = "201" ] || die "create GitHub release failed with HTTP $status: $(cat "$release_json")"
+      if [ "$status" = "422" ]; then
+        cp "$release_json" "$tmp/create-error.json"
+        if [ "$(github_status GET "https://api.github.com/repos/$repo/releases/tags/$tag" "$release_json")" = "200" ]; then
+          status="200"
+        else
+          cp "$tmp/create-error.json" "$release_json"
+        fi
+      fi
+      [ "$status" = "201" ] || [ "$status" = "200" ] \
+        || die "create GitHub release failed with HTTP $status: $(cat "$release_json")"
       ;;
     *)
       die "lookup GitHub release failed with HTTP $status: $(cat "$release_json")"
@@ -426,6 +516,20 @@ ensure_github_release() {
     status="$(github_status POST "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=$name" "$tmp/upload.json" \
       -H "Content-Type: application/octet-stream" \
       --data-binary "@$path")"
+    if [ "$status" = "422" ]; then
+      if [ "$(github_status GET "https://api.github.com/repos/$repo/releases/$release_id/assets" "$assets_json")" = "200" ]; then
+        existing="$(asset_lookup "$assets_json" "$name" id)"
+        if [ -n "$existing" ]; then
+          local download_status
+          download_status="$(github_status GET "https://api.github.com/repos/$repo/releases/assets/$existing" "$tmp/published" \
+            -H "Accept: application/octet-stream" -L)"
+          [ "$download_status" = "200" ] || die "download GitHub asset $name failed with HTTP $download_status"
+          cmp -s "$tmp/published" "$path" || changed_asset GitHub "$name"
+          echo "publish-cw-release: GitHub asset $name is already published, unchanged"
+          continue
+        fi
+      fi
+    fi
     [ "$status" = "201" ] || die "upload GitHub asset $name failed with HTTP $status: $(cat "$tmp/upload.json")"
   done
 
@@ -449,6 +553,13 @@ asset_dir="${2:-}"
 [ -n "${GITEA_TOKEN:-}" ] || die "GITEA_TOKEN is required"
 [ -n "${GITHUB_SERVER_URL:-}" ] || die "GITHUB_SERVER_URL is required"
 [ -n "${GITHUB_REPOSITORY:-}" ] || die "GITHUB_REPOSITORY is required"
+
+retry_attempts="${PUBLISH_CW_RELEASE_ATTEMPTS:-5}"
+retry_delay="${PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS:-5}"
+[[ "$retry_attempts" =~ ^[1-9][0-9]?$ ]] \
+  || die "PUBLISH_CW_RELEASE_ATTEMPTS must be 1-99"
+[[ "$retry_delay" =~ ^[0-9]{1,3}$ ]] \
+  || die "PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS must be 0-999"
 
 if [ "$check_only" -eq 1 ]; then
   ensure_gitea_release "$tag" "$asset_dir"

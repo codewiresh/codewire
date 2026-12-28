@@ -59,6 +59,9 @@ while [ "$#" -gt 0 ]; do
       method="$2"
       shift 2
       ;;
+    --connect-timeout)
+      shift 2
+      ;;
     --data-binary)
       data="$2"
       shift 2
@@ -77,6 +80,42 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$url" ]
 [ -z "${FIXTURE_CURL_LOG:-}" ] || printf '%s %s\n' "$method" "$url" >>"$FIXTURE_CURL_LOG"
+if [ -n "${FIXTURE_CURL_FAULTS:-}" ] && [ -s "$FIXTURE_CURL_FAULTS" ]; then
+  matched_fault=''
+  remaining_faults="$(mktemp)"
+  while IFS= read -r fault_line; do
+    if [ -z "$matched_fault" ]; then
+      fault_pattern="${fault_line%%|*}"
+      # shellcheck disable=SC2254 # Pattern comes from the test fault queue.
+      case "$method $url" in
+        $fault_pattern)
+          matched_fault="$fault_line"
+          continue
+          ;;
+      esac
+    fi
+    printf '%s\n' "$fault_line" >>"$remaining_faults"
+  done <"$FIXTURE_CURL_FAULTS"
+  mv "$remaining_faults" "$FIXTURE_CURL_FAULTS"
+  if [ -n "$matched_fault" ]; then
+    rest="${matched_fault#*|}"
+    fault_rc="${rest%%|*}"
+    rest="${rest#*|}"
+    fault_http="${rest%%|*}"
+    fault_body="${rest#*|}"
+    if [ "$fault_rc" != 0 ]; then
+      printf '%s\n' "${fault_body:-curl: ($fault_rc) synthetic failure}" >&2
+      exit "$fault_rc"
+    fi
+    if [ -n "$output" ]; then
+      printf '%s' "$fault_body" >"$output"
+      printf '%s' "$fault_http"
+    else
+      printf '%s' "$fault_body"
+    fi
+    exit 0
+  fi
+fi
 # Assets already published: FIXTURE_GITEA_PUBLISHED and FIXTURE_GITHUB_PUBLISHED
 # name directories holding them; a published release never deletes one.
 listing() { # DIR URL_PREFIX
@@ -452,5 +491,159 @@ expect_failure wrong-tag-object 'does not match canonical tag object' \
   tag cccccccccccccccccccccccccccccccccccccccc commit "$expected_target"
 expect_failure wrong-tag-target 'does not peel to exact release source' \
   tag "$expected_object" commit dddddddddddddddddddddddddddddddddddddddd
+
+# --- transient DNS/network/5xx retries and 4xx fail-fast (#8928) -----------
+assert_no_secrets_leaked() {
+  local log_file="$1"
+  local label="$2"
+  for secret in 'fixture-gitea' 'ghs_fixture.github-installation~token+0123' 'curl.conf'; do
+    if grep -Fq "$secret" "$log_file"; then
+      printf 'publish release test failed: %s leaked %s\n' "$label" "$secret" >&2
+      exit 1
+    fi
+  done
+}
+
+# Transient curl exit 6 (DNS resolution failure) on Gitea lookup recovers
+# within the retry bound and never leaks tokens or config paths.
+cat >"$TMP/dns-recover.faults" <<'FAULTS'
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: git.example.invalid
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: git.example.invalid
+FAULTS
+publish_case dns-recover \
+  FIXTURE_CURL_FAULTS="$TMP/dns-recover.faults" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets" ||
+  { echo "publish release test failed: transient curl exit 6 did not recover: $(cat "$TMP/dns-recover.out")" >&2; exit 1; }
+[ "$(grep -c '^GET https://git.example.invalid/api/v1/repos/codewire/codewire/releases/tags/v9.9.9$' "$TMP/dns-recover.curl")" = 3 ] ||
+  { echo "publish release test failed: expected 3 attempts for DNS recovery: $(cat "$TMP/dns-recover.curl")" >&2; exit 1; }
+grep -Fq 'transient failure on GET https://git.example.invalid/api/v1/repos/codewire/codewire/releases/tags/v9.9.9 (curl exit 6); retrying in 0s (attempt 2/5)' "$TMP/dns-recover.out" ||
+  { echo "publish release test failed: DNS retry log missing: $(cat "$TMP/dns-recover.out")" >&2; exit 1; }
+assert_no_secrets_leaked "$TMP/dns-recover.out" 'dns-recover'
+
+# Exhausted transient curl exit 6 fails after the configured attempt bound.
+cat >"$TMP/dns-exhausted.faults" <<'FAULTS'
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: git.example.invalid
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: git.example.invalid
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: git.example.invalid
+FAULTS
+exhausted_rc=0
+publish_case dns-exhausted \
+  FIXTURE_CURL_FAULTS="$TMP/dns-exhausted.faults" \
+  PUBLISH_CW_RELEASE_ATTEMPTS=3 \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets" || exhausted_rc=$?
+[ "$exhausted_rc" = 6 ] ||
+  { echo "publish release test failed: exhausted curl exit 6 returned $exhausted_rc: $(cat "$TMP/dns-exhausted.out")" >&2; exit 1; }
+[ "$(grep -c '^GET https://git.example.invalid/api/v1/repos/codewire/codewire/releases/tags/v9.9.9$' "$TMP/dns-exhausted.curl")" = 3 ] ||
+  { echo "publish release test failed: exhausted curl exit 6 did not stop at 3 attempts" >&2; exit 1; }
+grep -Fq 'failed after 3 attempts (curl exit 6)' "$TMP/dns-exhausted.out" ||
+  { echo "publish release test failed: exhaustion message missing: $(cat "$TMP/dns-exhausted.out")" >&2; exit 1; }
+assert_no_secrets_leaked "$TMP/dns-exhausted.out" 'dns-exhausted'
+
+# Transient HTTP 429 and 503 on GitHub API and public check recover.
+cat >"$TMP/http-retry.faults" <<'FAULTS'
+GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9|0|429|{"message":"rate limited"}
+GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9|0|503|{"message":"unavailable"}
+FAULTS
+publish_case http-retry \
+  FIXTURE_CURL_FAULTS="$TMP/http-retry.faults" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets" ||
+  { echo "publish release test failed: HTTP 429/503 did not recover: $(cat "$TMP/http-retry.out")" >&2; exit 1; }
+[ "$(grep -c '^GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9$' "$TMP/http-retry.curl")" = 3 ] ||
+  { echo "publish release test failed: expected 3 GitHub lookup attempts" >&2; exit 1; }
+grep -Fq '(HTTP 429)' "$TMP/http-retry.out" && grep -Fq '(HTTP 503)' "$TMP/http-retry.out" ||
+  { echo "publish release test failed: HTTP 429/503 retry logs missing: $(cat "$TMP/http-retry.out")" >&2; exit 1; }
+assert_no_secrets_leaked "$TMP/http-retry.out" 'http-retry'
+
+cat >"$TMP/check-retry.faults" <<'FAULTS'
+GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9|6|000|curl: (6) Could not resolve host: api.github.com
+FAULTS
+publish_case check-retry \
+  FIXTURE_CURL_FAULTS="$TMP/check-retry.faults" \
+  FIXTURE_GITEA_PUBLISHED="$TMP/same" \
+  FIXTURE_GITHUB_PUBLISHED="$TMP/same" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- --check-unchanged v9.9.9 "$TMP/assets" ||
+  { echo "publish release test failed: --check-unchanged did not recover from curl exit 6: $(cat "$TMP/check-retry.out")" >&2; exit 1; }
+[ "$(grep -c '^GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9$' "$TMP/check-retry.curl")" = 2 ] ||
+  { echo "publish release test failed: --check-unchanged did not retry public GitHub lookup" >&2; exit 1; }
+
+# 4xx auth/validation errors and non-transient curl errors fail fast without retry.
+cat >"$TMP/gitea-401.faults" <<'FAULTS'
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|0|401|{"message":"unauthorized"}
+FAULTS
+if publish_case gitea-401 \
+    FIXTURE_CURL_FAULTS="$TMP/gitea-401.faults" \
+    PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+    -- v9.9.9 "$TMP/assets"; then
+  echo 'publish release test failed: HTTP 401 unexpectedly passed' >&2
+  exit 1
+fi
+[ "$(grep -c '^GET https://git.example.invalid/api/v1/repos/codewire/codewire/releases/tags/v9.9.9$' "$TMP/gitea-401.curl")" = 1 ] ||
+  { echo "publish release test failed: HTTP 401 was retried: $(cat "$TMP/gitea-401.curl")" >&2; exit 1; }
+grep -Fq 'lookup Gitea release failed with HTTP 401' "$TMP/gitea-401.out" ||
+  { echo "publish release test failed: HTTP 401 error missing: $(cat "$TMP/gitea-401.out")" >&2; exit 1; }
+assert_no_secrets_leaked "$TMP/gitea-401.out" 'gitea-401'
+
+cat >"$TMP/github-403.faults" <<'FAULTS'
+GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9|0|403|{"message":"forbidden"}
+FAULTS
+if publish_case github-403 \
+    FIXTURE_CURL_FAULTS="$TMP/github-403.faults" \
+    PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+    -- v9.9.9 "$TMP/assets"; then
+  echo 'publish release test failed: HTTP 403 unexpectedly passed' >&2
+  exit 1
+fi
+[ "$(grep -c '^GET https://api.github.com/repos/codewiresh/codewire/releases/tags/v9.9.9$' "$TMP/github-403.curl")" = 1 ] ||
+  { echo "publish release test failed: HTTP 403 was retried: $(cat "$TMP/github-403.curl")" >&2; exit 1; }
+grep -Fq 'lookup GitHub release failed with HTTP 403' "$TMP/github-403.out" ||
+  { echo "publish release test failed: HTTP 403 error missing: $(cat "$TMP/github-403.out")" >&2; exit 1; }
+assert_no_secrets_leaked "$TMP/github-403.out" 'github-403'
+
+cat >"$TMP/curl-3.faults" <<'FAULTS'
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|3|000|curl: (3) URL rejected
+FAULTS
+non_transient_rc=0
+publish_case curl-3 \
+  FIXTURE_CURL_FAULTS="$TMP/curl-3.faults" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets" || non_transient_rc=$?
+[ "$non_transient_rc" = 3 ] ||
+  { echo "publish release test failed: non-transient curl exit 3 returned $non_transient_rc" >&2; exit 1; }
+[ "$(grep -c '^GET https://git.example.invalid/api/v1/repos/codewire/codewire/releases/tags/v9.9.9$' "$TMP/curl-3.curl")" = 1 ] ||
+  { echo "publish release test failed: non-transient curl exit 3 was retried" >&2; exit 1; }
+
+# Idempotent POST recovery: a create or upload that succeeded server-side
+# before a transient failure recovers cleanly on 409/422.
+cat >"$TMP/create-idempotent.faults" <<'FAULTS'
+GET */api/v1/repos/codewire/codewire/releases/tags/v9.9.9|0|404|{}
+POST */api/v1/repos/codewire/codewire/releases|0|503|{"message":"bad gateway"}
+POST */api/v1/repos/codewire/codewire/releases|0|409|{"message":"already exists"}
+FAULTS
+(cd "$TMP/source" && publish_case create-idempotent \
+  FIXTURE_CURL_FAULTS="$TMP/create-idempotent.faults" \
+  CW_RELEASE_TAG_OBJECT_SHA="$bare_object" \
+  FIXTURE_REF_SHA="$bare_object" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets") ||
+  { echo "publish release test failed: idempotent Gitea create recovery failed: $(cat "$TMP/create-idempotent.out")" >&2; exit 1; }
+[ "$(grep -c '^POST https://git.example.invalid/api/v1/repos/codewire/codewire/releases$' "$TMP/create-idempotent.curl")" = 2 ] ||
+  { echo "publish release test failed: expected 2 Gitea create attempts" >&2; exit 1; }
+
+cat >"$TMP/upload-idempotent.faults" <<'FAULTS'
+GET https://api.github.com/repos/codewiresh/codewire/releases/2/assets|0|200|[]
+POST https://uploads.github.com/repos/codewiresh/codewire/releases/2/assets?name=*|0|422|{"message":"already_exists"}
+FAULTS
+publish_case upload-idempotent \
+  FIXTURE_CURL_FAULTS="$TMP/upload-idempotent.faults" \
+  FIXTURE_GITHUB_PUBLISHED="$TMP/same" \
+  PUBLISH_CW_RELEASE_RETRY_DELAY_SECONDS=0 \
+  -- v9.9.9 "$TMP/assets" ||
+  { echo "publish release test failed: idempotent GitHub asset upload recovery failed: $(cat "$TMP/upload-idempotent.out")" >&2; exit 1; }
+grep -Fq 'publish-cw-release: GitHub asset cw-v9.9.9-x86_64-unknown-linux-musl is already published, unchanged' "$TMP/upload-idempotent.out" ||
+  { echo "publish release test failed: idempotent GitHub asset recovery did not verify unchanged bytes" >&2; exit 1; }
 
 echo 'publish cw release tests passed'
