@@ -390,12 +390,12 @@ fn bridge_h2_tunnel_stream(
 
     tokio::spawn(async move {
         let upload = async move {
-            let mut buf = vec![0_u8; H2_TUNNEL_CHUNK_BYTES];
             loop {
-                match bridge_read.read(&mut buf).await {
+                let mut buf = Vec::with_capacity(H2_TUNNEL_CHUNK_BYTES);
+                match bridge_read.read_buf(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                    Ok(_) => {
+                        let chunk = axum::body::Bytes::from(buf);
                         if req_tx.send(Ok(chunk)).await.is_err() {
                             break;
                         }

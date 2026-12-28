@@ -3489,6 +3489,7 @@ mod tests {
         type AttachSessionStream = ReceiverStream<Result<v1::SessionAttachMessage, Status>>;
         type CredentialBridgeStream =
             ReceiverStream<Result<bridge_v1::CredentialBridgeGuestMessage, Status>>;
+        type ReadStreamStream = ReceiverStream<Result<v1::ReadResponse, Status>>;
 
         async fn get_capabilities(
             &self,
@@ -3696,6 +3697,13 @@ mod tests {
             &self,
             _request: Request<v1::ReadRequest>,
         ) -> Result<Response<v1::ReadResponse>, Status> {
+            Err(Status::unimplemented("not used by SSH bridge tests"))
+        }
+
+        async fn read_stream(
+            &self,
+            _request: Request<v1::ReadRequest>,
+        ) -> Result<Response<Self::ReadStreamStream>, Status> {
             Err(Status::unimplemented("not used by SSH bridge tests"))
         }
 

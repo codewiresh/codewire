@@ -71,6 +71,14 @@ macro_rules! stub_daemon_service {
                 ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
             type StreamMetricsStream =
                 ReceiverStream<Result<daemon_v1::StreamMetricsResponse, Status>>;
+            type ReadStreamStream = ReceiverStream<Result<daemon_v1::ReadResponse, Status>>;
+
+            async fn read_stream(
+                &self,
+                _request: Request<daemon_v1::ReadRequest>,
+            ) -> Result<Response<Self::ReadStreamStream>, Status> {
+                Err(Status::unimplemented("fixture unused read stream RPC"))
+            }
 
             async fn identity_bridge(
                 &self,

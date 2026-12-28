@@ -618,6 +618,14 @@ async fn byom_host_vm_mesh_peer_discovery_managed_messaging_and_self_inbox_over_
                 type IdentityBridgeStream =
                     ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
                 type StreamMetricsStream = ReceiverStream<Result<daemon_v1::StreamMetricsResponse, Status>>;
+                type ReadStreamStream = ReceiverStream<Result<daemon_v1::ReadResponse, Status>>;
+
+                async fn read_stream(
+                    &self,
+                    _request: Request<daemon_v1::ReadRequest>,
+                ) -> Result<Response<Self::ReadStreamStream>, Status> {
+                    Err(Status::unimplemented("fixture unused read stream RPC"))
+                }
 
                 async fn get_capabilities(
                     &self,

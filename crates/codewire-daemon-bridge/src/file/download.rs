@@ -25,8 +25,11 @@ pub(super) const DOWNLOAD_FIRST_READ_BYTES: i64 = 256 * 1024;
 pub(super) const DOWNLOAD_READ_BYTES: i64 = 1024 * 1024;
 // Bound in-flight read-ahead memory to 16 MiB per active download stream
 // (further bounded replica-wide by `StreamWindowBudget`) to saturate high-BDP
-// links across HTTP/2 streams.
+// links across HTTP/2 streams when falling back to unary `Read` RPCs.
 pub(super) const DOWNLOAD_READ_AHEAD: usize = 16;
+// Replica-wide budget reservation held while a single-stream `ReadStream`
+// download is active (2 MiB: one active chunk + one queued chunk).
+const DOWNLOAD_STREAM_BUDGET_BYTES: usize = 2 * DOWNLOAD_CHUNK_BYTES;
 
 /// Next read-ahead concurrency target during progressive slow-start (`1 -> 2 ->
 /// 4 -> 8 -> DOWNLOAD_READ_AHEAD`). Starting at 1 prevents 16 concurrent 1 MiB
@@ -78,6 +81,41 @@ impl Drop for ReadAheadQueue {
     }
 }
 
+enum StreamOutcome {
+    Completed,
+    Unimplemented,
+}
+
+async fn send_download_chunks(
+    tx: &mpsc::Sender<Result<proto::DownloadFileResponse, connectrpc::ConnectError>>,
+    data: Vec<u8>,
+) -> bool {
+    if data.len() <= DOWNLOAD_CHUNK_BYTES {
+        return tx
+            .send(Ok(proto::DownloadFileResponse {
+                payload: Some(proto::download_file_response::Payload::Chunk(data)),
+                ..Default::default()
+            }))
+            .await
+            .is_ok();
+    }
+    for chunk in data.chunks(DOWNLOAD_CHUNK_BYTES) {
+        if tx
+            .send(Ok(proto::DownloadFileResponse {
+                payload: Some(proto::download_file_response::Payload::Chunk(
+                    chunk.to_vec(),
+                )),
+                ..Default::default()
+            }))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn relay_download<B: FileBackend>(
     daemon: DaemonClient,
@@ -100,6 +138,147 @@ pub(super) async fn relay_download<B: FileBackend>(
         return;
     }
 
+    if size <= 0 {
+        return;
+    }
+
+    match relay_download_stream(
+        &daemon,
+        &path,
+        size,
+        &backend,
+        &budget,
+        request_id.as_deref(),
+        &tx,
+    )
+    .await
+    {
+        StreamOutcome::Completed => {}
+        StreamOutcome::Unimplemented => {
+            relay_download_unary(daemon, path, size, backend, budget, request_id, tx).await;
+        }
+    }
+}
+
+async fn relay_download_stream<B: FileBackend>(
+    daemon: &DaemonClient,
+    path: &str,
+    size: i64,
+    backend: &B,
+    budget: &StreamWindowBudget,
+    request_id: Option<&str>,
+    tx: &mpsc::Sender<Result<proto::DownloadFileResponse, connectrpc::ConnectError>>,
+) -> StreamOutcome {
+    let permit_bytes = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(DOWNLOAD_STREAM_BUDGET_BYTES);
+    // Reserve bounded replica window capacity for the active stream while
+    // still allowing forward progress when the replica budget is saturated.
+    let _permit = budget.try_acquire(permit_bytes);
+
+    let mut stream = match daemon
+        .read_file_stream(v1::ReadRequest {
+            path: path.to_owned(),
+            offset: 0,
+            length: size,
+        })
+        .await
+    {
+        Ok(stream) => stream,
+        Err(DaemonClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+            return StreamOutcome::Unimplemented;
+        }
+        Err(error) => {
+            let _ = tx.send(Err(backend.daemon_error(error, request_id))).await;
+            return StreamOutcome::Completed;
+        }
+    };
+
+    let mut delivered = 0_i64;
+    loop {
+        match stream.message().await {
+            Ok(Some(response)) => {
+                let data = response.data;
+                if data.is_empty() {
+                    let _ = tx
+                        .send(Err(backend.daemon_error(
+                            DaemonClientError::InvalidFrame(
+                                "file read ended before the advertised size",
+                            ),
+                            request_id,
+                        )))
+                        .await;
+                    return StreamOutcome::Completed;
+                }
+                let Ok(read_len) = i64::try_from(data.len()) else {
+                    let _ = tx
+                        .send(Err(backend.daemon_error(
+                            DaemonClientError::InvalidFrame("file read length"),
+                            request_id,
+                        )))
+                        .await;
+                    return StreamOutcome::Completed;
+                };
+                let Some(next_delivered) = delivered.checked_add(read_len) else {
+                    let _ = tx
+                        .send(Err(backend.daemon_error(
+                            DaemonClientError::InvalidFrame("file read offset"),
+                            request_id,
+                        )))
+                        .await;
+                    return StreamOutcome::Completed;
+                };
+                if next_delivered > size {
+                    let _ = tx
+                        .send(Err(backend.daemon_error(
+                            DaemonClientError::InvalidFrame("file read length"),
+                            request_id,
+                        )))
+                        .await;
+                    return StreamOutcome::Completed;
+                }
+                delivered = next_delivered;
+                if !send_download_chunks(tx, data).await {
+                    return StreamOutcome::Completed;
+                }
+            }
+            Ok(None) => {
+                if delivered < size {
+                    let _ = tx
+                        .send(Err(backend.daemon_error(
+                            DaemonClientError::InvalidFrame(
+                                "file read ended before the advertised size",
+                            ),
+                            request_id,
+                        )))
+                        .await;
+                }
+                return StreamOutcome::Completed;
+            }
+            Err(status) if delivered == 0 && status.code() == tonic::Code::Unimplemented => {
+                return StreamOutcome::Unimplemented;
+            }
+            Err(status) => {
+                let _ = tx
+                    .send(Err(
+                        backend.daemon_error(DaemonClientError::Status(status), request_id)
+                    ))
+                    .await;
+                return StreamOutcome::Completed;
+            }
+        }
+    }
+}
+
+async fn relay_download_unary<B: FileBackend>(
+    daemon: DaemonClient,
+    path: String,
+    size: i64,
+    backend: B,
+    budget: StreamWindowBudget,
+    request_id: Option<String>,
+    tx: mpsc::Sender<Result<proto::DownloadFileResponse, connectrpc::ConnectError>>,
+) {
     let mut queue = ReadAheadQueue::new();
     let mut next_offset = 0_i64;
     let mut delivered = 0_i64;
@@ -219,34 +398,9 @@ pub(super) async fn relay_download<B: FileBackend>(
         target_in_flight = next_read_ahead_target(target_in_flight);
         spawn_reads(&mut queue, &mut next_offset, target_in_flight);
 
-        if data.len() <= DOWNLOAD_CHUNK_BYTES {
-            if tx
-                .send(Ok(proto::DownloadFileResponse {
-                    payload: Some(proto::download_file_response::Payload::Chunk(data)),
-                    ..Default::default()
-                }))
-                .await
-                .is_err()
-            {
-                queue.abort_all();
-                return;
-            }
-        } else {
-            for chunk in data.chunks(DOWNLOAD_CHUNK_BYTES) {
-                if tx
-                    .send(Ok(proto::DownloadFileResponse {
-                        payload: Some(proto::download_file_response::Payload::Chunk(
-                            chunk.to_vec(),
-                        )),
-                        ..Default::default()
-                    }))
-                    .await
-                    .is_err()
-                {
-                    queue.abort_all();
-                    return;
-                }
-            }
+        if !send_download_chunks(&tx, data).await {
+            queue.abort_all();
+            return;
         }
     }
 }

@@ -396,6 +396,7 @@ impl DaemonService for DaemonServiceImpl {
     type ForwardUnixStream = ReceiverStream<Result<v1::ForwardTcpMessage, Status>>;
     type AttachSessionStream = ReceiverStream<Result<v1::SessionAttachMessage, Status>>;
     type StreamMetricsStream = ReceiverStream<Result<v1::StreamMetricsResponse, Status>>;
+    type ReadStreamStream = ReceiverStream<Result<v1::ReadResponse, Status>>;
     type CredentialBridgeStream = codewire_credential_bridge::CredentialBridgeOutput;
     #[cfg(unix)]
     type IdentityBridgeStream = crate::identity_bridge::IdentityBridgeOutput;
@@ -1077,6 +1078,29 @@ impl DaemonService for DaemonServiceImpl {
             .map_err(status_from_file_error)?
         };
         Ok(Response::new(v1::ReadResponse { data }))
+    }
+
+    async fn read_stream(
+        &self,
+        request: Request<v1::ReadRequest>,
+    ) -> Result<Response<Self::ReadStreamStream>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        self.require_non_confidential_control_plane(&request)?;
+        let request = request.into_inner();
+        let config = self.config.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            files::as_workload_user(&config, || {
+                files::open_for_read(&config, &request.path, request.offset, request.length)
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(format!("file read stream task failed: {error}")))?
+        .map_err(status_from_file_error)?;
+        Ok(Response::new(files::read_stream::spawn_read_stream(
+            opened,
+            status_from_file_error,
+        )))
     }
 
     async fn write(

@@ -449,6 +449,17 @@ impl DaemonClient {
             .data)
     }
 
+    pub async fn read_file_stream(
+        &self,
+        request: v1::ReadRequest,
+    ) -> Result<Streaming<v1::ReadResponse>, DaemonClientError> {
+        let mut client = self.inner.clone();
+        Ok(client
+            .read_stream(self.authorized(request))
+            .await?
+            .into_inner())
+    }
+
     pub async fn write_file(&self, request: v1::WriteRequest) -> Result<i64, DaemonClientError> {
         let mut client = self.inner.clone();
         Ok(client

@@ -126,6 +126,7 @@ service DaemonService {
   rpc Stat(StatRequest) returns (StatResponse);
   rpc OpenFile(OpenFileRequest) returns (OperationStatus);
   rpc Read(ReadRequest) returns (ReadResponse);
+  rpc ReadStream(ReadRequest) returns (stream ReadResponse);
   rpc Write(WriteRequest) returns (WriteResponse);
   rpc Mkdir(MkdirRequest) returns (OperationStatus);
   rpc Remove(RemoveRequest) returns (OperationStatus);

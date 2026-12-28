@@ -1240,12 +1240,12 @@ async fn tunnel_vm_h2(
     >(H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let mut reader = vsock_read;
-        let mut buf = vec![0_u8; H2_TUNNEL_DOWNLOAD_CHUNK_BYTES];
         loop {
-            match reader.read(&mut buf).await {
+            let mut buf = Vec::with_capacity(H2_TUNNEL_DOWNLOAD_CHUNK_BYTES);
+            match reader.read_buf(&mut buf).await {
                 Ok(0) => break,
-                Ok(n) => {
-                    let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                Ok(_) => {
+                    let chunk = axum::body::Bytes::from(buf);
                     if download_tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }

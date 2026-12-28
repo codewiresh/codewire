@@ -477,6 +477,7 @@ impl DaemonService for VirtualDaemonRpc {
     type CredentialBridgeStream = CredentialBridgeOutput;
     type IdentityBridgeStream =
         ReceiverStream<Result<daemon_v1::IdentityBridgeGuestMessage, Status>>;
+    type ReadStreamStream = ReceiverStream<Result<daemon_v1::ReadResponse, Status>>;
 
     async fn credential_bridge(
         &self,
@@ -745,6 +746,13 @@ impl DaemonService for VirtualDaemonRpc {
         &self,
         _request: Request<daemon_v1::ReadRequest>,
     ) -> Result<Response<daemon_v1::ReadResponse>, Status> {
+        Err(Status::unimplemented("virtual proxy daemon"))
+    }
+
+    async fn read_stream(
+        &self,
+        _request: Request<daemon_v1::ReadRequest>,
+    ) -> Result<Response<Self::ReadStreamStream>, Status> {
         Err(Status::unimplemented("virtual proxy daemon"))
     }
 

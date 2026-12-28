@@ -15,12 +15,14 @@ use prost_types::Timestamp;
 
 use crate::config::{Config, clean_path};
 
+pub mod read_stream;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    declared_mounts, list, mkdir, open_file, read, readlink, remove, remove_path, rename, set_stat,
-    stat, write,
+    declared_mounts, list, mkdir, open_file, open_for_read, read, readlink, remove, remove_path,
+    rename, set_stat, stat, write,
 };
 
 /// Where a local VM's state disk is mounted, and the directory on it that backs
@@ -303,6 +305,40 @@ pub fn open_file(
     let file = open.open(target)?;
     drop(file);
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_for_read(
+    config: &Config,
+    path: &str,
+    offset: i64,
+    length: i64,
+) -> Result<read_stream::OpenedRead> {
+    let target = resolve_confined_path(config, path, false)?;
+    if offset < 0 {
+        return Err(FileError::InvalidOffset);
+    }
+    if length < 0 {
+        return Err(FileError::InvalidLength);
+    }
+    let file = File::open(target)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Err(FileError::IsDirectory);
+    }
+    let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
+    let available = metadata.len().saturating_sub(offset_u64);
+    let to_read = if length > 0 {
+        let len_u64 = u64::try_from(length).map_err(|_| FileError::InvalidLength)?;
+        len_u64.min(available)
+    } else {
+        available
+    };
+    Ok(read_stream::OpenedRead {
+        file,
+        offset: offset_u64,
+        to_read,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

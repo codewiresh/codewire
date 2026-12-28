@@ -795,6 +795,16 @@ macro_rules! stub_guest_daemon {
             type StreamMetricsStream = ReceiverStream<
                 Result<codewire_daemon_proto::daemon::v1::StreamMetricsResponse, Status>,
             >;
+            type ReadStreamStream = ReceiverStream<
+                Result<codewire_daemon_proto::daemon::v1::ReadResponse, Status>,
+            >;
+
+            async fn read_stream(
+                &self,
+                _request: TonicRequest<codewire_daemon_proto::daemon::v1::ReadRequest>,
+            ) -> Result<TonicResponse<Self::ReadStreamStream>, Status> {
+                Err(Status::unimplemented("fixture unused read stream RPC"))
+            }
 
             async fn get_capabilities(
                 &self,

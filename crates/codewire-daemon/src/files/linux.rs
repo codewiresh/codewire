@@ -965,14 +965,19 @@ pub fn open_file(
 /// read of a very large file cannot over-reserve memory upfront.
 const READ_PREALLOC_CAP_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec<u8>> {
+pub fn open_for_read(
+    config: &Config,
+    path: &str,
+    offset: i64,
+    length: i64,
+) -> Result<super::read_stream::OpenedRead> {
     if offset < 0 {
         return Err(FileError::InvalidOffset);
     }
     if length < 0 {
         return Err(FileError::InvalidLength);
     }
-    let (_target, mut file) =
+    let (_target, file) =
         open_confined_target(config, path, OFlags::RDONLY, Mode::empty(), true, false)?;
     let size = file.metadata()?.len();
     let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
@@ -983,6 +988,23 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
     } else {
         available
     };
+    if let Some(len) = std::num::NonZeroU64::new(to_read) {
+        // Best-effort sequential readahead hint; failure keeps default kernel pacing.
+        let _ = rustix::fs::fadvise(&file, offset_u64, Some(len), rustix::fs::Advice::Sequential);
+    }
+    Ok(super::read_stream::OpenedRead {
+        file,
+        offset: offset_u64,
+        to_read,
+    })
+}
+
+pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec<u8>> {
+    let super::read_stream::OpenedRead {
+        mut file,
+        offset: offset_u64,
+        to_read,
+    } = open_for_read(config, path, offset, length)?;
     if to_read == 0 {
         return Ok(Vec::new());
     }
