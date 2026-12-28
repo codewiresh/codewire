@@ -2414,6 +2414,9 @@ if [ "$event_selected" = false ]; then
       scripts/docs/record-readme-walkthrough.sh|\
       scripts/runtime/dev/make-dev-acceptance-unlimited.sh|\
       scripts/runtime/dev/grant-dev-walk-org-credit.sh|\
+      scripts/runtime/smoke.sh|\
+      scripts/runtime/smoke/*.sh|\
+      scripts/runtime/tests/test-unified-smoke.sh|\
       scripts/runtime/dev/smoke-dev.sh|\
       scripts/runtime/dev/smoke-dev-dind-storage.sh|\
       scripts/runtime/dev/docker-store-guest.sh|\

@@ -518,6 +518,30 @@ expect_tailnet_direct_udp() {
   [[ "$EXPECTED_TAILNET_PATH_TRANSPORT" == "direct_udp" ]]
 }
 
+smoke_dev_maybe_delegate_unified() {
+  local arg delegate=0
+  local -a forwarded=()
+  for arg in "$@"; do
+    case "$arg" in
+      --unified)
+        delegate=1
+        ;;
+      --env|--runtime|--phase|--parallel|--max-parallel|--n1-cw-bin|--canary-snapshot-name|--refresh-canary|--image-a|--image-b)
+        delegate=1
+        forwarded+=("$arg")
+        ;;
+      *)
+        forwarded+=("$arg")
+        ;;
+    esac
+  done
+  if [[ "$delegate" == "1" ]]; then
+    exec "$ROOT/scripts/runtime/smoke.sh" --env dev "${forwarded[@]}"
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then smoke_dev_maybe_delegate_unified "$@"; fi
+
 while (($# > 0)); do
   case "$1" in
     --name)
