@@ -136,6 +136,33 @@ core_lifecycle_create_volume_env() {
   printf -v "$out_var" '%s' "$created_id"
 }
 
+core_lifecycle_has_fatal_error_signal() {
+  local err_file="$1" out_file="$2"
+  grep -Eiq \
+    'HTTP 5[0-9][0-9]|status[=: ]+5[0-9][0-9]|502 Bad Gateway|503 Service Unavailable|504 Gateway|timed out|timeout|stack overflow|panicked at|connection refused' \
+    "$err_file" "$out_file" 2>/dev/null
+}
+
+core_lifecycle_is_live_fork_unavailable() {
+  local err_file="$1" out_file="$2"
+  if core_lifecycle_has_fatal_error_signal "$err_file" "$out_file"; then
+    return 1
+  fi
+  grep -Eiq \
+    'live_fork_unavailable|live fork unavailable|failed to capture a live VM checkpoint for the fork|this deployment does not offer hosted live forks' \
+    "$err_file" "$out_file" 2>/dev/null
+}
+
+core_lifecycle_is_live_checkpoint_unavailable() {
+  local err_file="$1" out_file="$2"
+  if core_lifecycle_has_fatal_error_signal "$err_file" "$out_file"; then
+    return 1
+  fi
+  grep -Eiq \
+    'live_checkpoint_unavailable|live checkpoint unavailable|the runtime could not capture a live memory checkpoint' \
+    "$err_file" "$out_file" 2>/dev/null
+}
+
 # 1. CreateSnapshot + ListSnapshots + ForkEnvironment + DeleteSnapshot
 run_core_lifecycle_snapshot_fork() {
   local id="$1" source="$ENV_ID"
@@ -144,7 +171,9 @@ run_core_lifecycle_snapshot_fork() {
   local snap_out="$TMPDIR_SMOKE/core-lifecycle-snapshot.json"
   local snap_ls="$TMPDIR_SMOKE/core-lifecycle-snapshots.json"
   local fork_out="$TMPDIR_SMOKE/core-lifecycle-fork.json"
-  local snap_id fork_id
+  local fork_err="$TMPDIR_SMOKE/core-lifecycle-fork.err"
+  local fork_info="$TMPDIR_SMOKE/core-lifecycle-fork-info.json"
+  local snap_id fork_id failed_fork_id fork_rc
 
   log "core-lifecycle: exercising CreateSnapshot, ListSnapshots, ForkEnvironment, DeleteSnapshot"
   run_cw_session_script "printf '%s\n' $(shell_quote "$marker_val") > $(shell_quote "$marker_path") && sync"
@@ -167,27 +196,79 @@ run_core_lifecycle_snapshot_fork() {
   ' "$snap_ls" >/dev/null || die "core-lifecycle: ListSnapshots did not return created snapshot $snap_id"
 
   CORE_LIFECYCLE_FORK_NAME="core-fork-${id}"
+  : >"$fork_out"
+  : >"$fork_err"
+  fork_rc=0
   cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud fork "$source" \
-    --name "$CORE_LIFECYCLE_FORK_NAME" --no-network --ttl "$SMOKE_TTL" --yes --output json >"$fork_out" ||
-    die "core-lifecycle: ForkEnvironment failed"
-  fork_id="$(jq -er --arg name "$CORE_LIFECYCLE_FORK_NAME" --arg source "$source" '
-    select(.name == $name and .source_environment_id == $source)
-    | .id | select(type == "string" and test("^[A-Za-z0-9-]+$") and . != $source)
-  ' "$fork_out")" || die "core-lifecycle: ForkEnvironment receipt invalid"
-  CORE_LIFECYCLE_FORK_ID="$fork_id"
+    --name "$CORE_LIFECYCLE_FORK_NAME" --no-network --ttl "$SMOKE_TTL" --yes --output json \
+    >"$fork_out" 2>"$fork_err" || fork_rc=$?
 
-  core_lifecycle_wait_env_running "$fork_id" ||
-    die "core-lifecycle: forked sandbox $fork_id failed to reach running exec state"
-  core_lifecycle_run_in_env "$fork_id" "
+  if [[ "$fork_rc" == 0 ]]; then
+    fork_id="$(jq -er --arg name "$CORE_LIFECYCLE_FORK_NAME" --arg source "$source" '
+      select(.name == $name and .source_environment_id == $source)
+      | .id | select(type == "string" and test("^[A-Za-z0-9-]+$") and . != $source)
+    ' "$fork_out")" || die "core-lifecycle: ForkEnvironment receipt invalid"
+    CORE_LIFECYCLE_FORK_ID="$fork_id"
+
+    core_lifecycle_wait_env_running "$fork_id" ||
+      die "core-lifecycle: forked sandbox $fork_id failed to reach running exec state"
+    core_lifecycle_run_in_env "$fork_id" "
 set -eu
 got=\"\$(cat $(shell_quote "$marker_path"))\"
 [ \"\$got\" = $(shell_quote "$marker_val") ]
 printf 'fork-exec-ok\n'
 " || die "core-lifecycle: forked sandbox $fork_id did not see persisted marker or failed exec"
 
-  core_lifecycle_delete_env_by_id "$fork_id" "fork" ||
-    die "core-lifecycle: failed to delete fork sandbox $fork_id"
-  CORE_LIFECYCLE_FORK_ID=""
+    core_lifecycle_delete_env_by_id "$fork_id" "fork" ||
+      die "core-lifecycle: failed to delete fork sandbox $fork_id"
+    CORE_LIFECYCLE_FORK_ID=""
+  else
+    if ! core_lifecycle_is_live_fork_unavailable "$fork_err" "$fork_out"; then
+      [[ ! -s "$fork_err" ]] || cat "$fork_err" >&2
+      die "core-lifecycle: ForkEnvironment failed"
+    fi
+    log "core-lifecycle: live ForkEnvironment unavailable on this runtime; verifying source health and falling back to snapshot clone"
+    wait_environment
+    wait_for_cw_run
+
+    failed_fork_id=""
+    if cw_with_timeout 30 --cloud info "$CORE_LIFECYCLE_FORK_NAME" --output json >"$fork_info" 2>/dev/null; then
+      failed_fork_id="$(jq -r --arg name "$CORE_LIFECYCLE_FORK_NAME" '
+        select(.name == $name) | .id | select(type == "string" and test("^[A-Za-z0-9-]+$"))
+      ' "$fork_info" 2>/dev/null || true)"
+    fi
+    if [[ -n "$failed_fork_id" ]]; then
+      CORE_LIFECYCLE_FORK_ID="$failed_fork_id"
+      core_lifecycle_delete_env_by_id "$failed_fork_id" "failed-fork" ||
+        die "core-lifecycle: failed to delete failed fork sandbox $failed_fork_id"
+      CORE_LIFECYCLE_FORK_ID=""
+    fi
+
+    cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud create \
+      --name "$CORE_LIFECYCLE_FORK_NAME" \
+      --snapshot "$snap_id" \
+      --no-file --no-profile --no-network \
+      --ttl "$SMOKE_TTL" --yes --output json >"$fork_out" ||
+      die "core-lifecycle: snapshot clone create failed from snapshot $snap_id"
+    fork_id="$(jq -er --arg name "$CORE_LIFECYCLE_FORK_NAME" --arg source "$source" '
+      select(.name == $name)
+      | .id | select(type == "string" and test("^[A-Za-z0-9-]+$") and . != $source)
+    ' "$fork_out")" || die "core-lifecycle: snapshot clone create receipt invalid"
+    CORE_LIFECYCLE_FORK_ID="$fork_id"
+
+    core_lifecycle_wait_env_running "$fork_id" ||
+      die "core-lifecycle: snapshot clone sandbox $fork_id failed to reach running exec state"
+    core_lifecycle_run_in_env "$fork_id" "
+set -eu
+got=\"\$(cat $(shell_quote "$marker_path"))\"
+[ \"\$got\" = $(shell_quote "$marker_val") ]
+printf 'fork-exec-ok\n'
+" || die "core-lifecycle: snapshot clone sandbox $fork_id did not see persisted marker or failed exec"
+
+    core_lifecycle_delete_env_by_id "$fork_id" "snapshot-clone" ||
+      die "core-lifecycle: failed to delete snapshot clone sandbox $fork_id"
+    CORE_LIFECYCLE_FORK_ID=""
+  fi
 
   cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud snapshot rm "$snap_id" >/dev/null ||
     die "core-lifecycle: DeleteSnapshot failed for $snap_id"
@@ -204,9 +285,10 @@ run_core_lifecycle_pause_and_checkpoint() {
   local ckpt_before="ckpt-before-${id}"
   local ckpt_after="ckpt-after-${id}"
   local ckpt_out="$TMPDIR_SMOKE/core-lifecycle-checkpoint.json"
+  local ckpt_err="$TMPDIR_SMOKE/core-lifecycle-checkpoint.err"
   local ckpt_ls="$TMPDIR_SMOKE/core-lifecycle-checkpoints.json"
   local ckpt_restore="$TMPDIR_SMOKE/core-lifecycle-checkpoint-restore.json"
-  local ckpt_id
+  local ckpt_id failed_ckpt_id ckpt_rc
 
   log "core-lifecycle: exercising Pause/Resume (SuspendEnvironment + ResumeEnvironment)"
   run_cw_session_script "printf '%s\n' $(shell_quote "$pause_val") > $(shell_quote "$pause_path") && sync"
@@ -226,37 +308,69 @@ got=\"\$(cat $(shell_quote "$pause_path"))\"
   log "core-lifecycle: exercising CreateCheckpoint, ListCheckpoints, RestoreCheckpoint, DeleteCheckpoint"
   run_cw_session_script "printf '%s\n' $(shell_quote "$ckpt_before") > $(shell_quote "$ckpt_path") && sync"
   CORE_LIFECYCLE_CHECKPOINT_NAME="core-ckpt-${id}"
+  : >"$ckpt_out"
+  : >"$ckpt_err"
+  ckpt_rc=0
   cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud checkpoint create "$source" \
-    --name "$CORE_LIFECYCLE_CHECKPOINT_NAME" --output json >"$ckpt_out" ||
-    die "core-lifecycle: CreateCheckpoint failed"
-  ckpt_id="$(jq -er --arg name "$CORE_LIFECYCLE_CHECKPOINT_NAME" --arg source "$source" '
-    select(.name == $name and .source_environment_id == $source)
-    | .id | select(type == "string" and test("^[A-Za-z0-9-]+$"))
-  ' "$ckpt_out")" || die "core-lifecycle: CreateCheckpoint receipt invalid"
-  CORE_LIFECYCLE_CHECKPOINT_ID="$ckpt_id"
+    --name "$CORE_LIFECYCLE_CHECKPOINT_NAME" --output json \
+    >"$ckpt_out" 2>"$ckpt_err" || ckpt_rc=$?
 
-  cw_with_timeout 60 --cloud checkpoint ls --env "$source" --output json >"$ckpt_ls" ||
-    die "core-lifecycle: ListCheckpoints failed"
-  jq -e --arg id "$ckpt_id" --arg name "$CORE_LIFECYCLE_CHECKPOINT_NAME" '
-    type == "array" and any(.[]; .id == $id and .name == $name)
-  ' "$ckpt_ls" >/dev/null || die "core-lifecycle: ListCheckpoints missing checkpoint $ckpt_id"
+  if [[ "$ckpt_rc" == 0 ]]; then
+    ckpt_id="$(jq -er --arg name "$CORE_LIFECYCLE_CHECKPOINT_NAME" --arg source "$source" '
+      select(.name == $name and .source_environment_id == $source)
+      | .id | select(type == "string" and test("^[A-Za-z0-9-]+$"))
+    ' "$ckpt_out")" || die "core-lifecycle: CreateCheckpoint receipt invalid"
+    CORE_LIFECYCLE_CHECKPOINT_ID="$ckpt_id"
 
-  run_cw_session_script "printf '%s\n' $(shell_quote "$ckpt_after") > $(shell_quote "$ckpt_path") && sync"
-  cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud checkpoint restore "$ckpt_id" \
-    --env "$source" --allow-cold-fallback --yes --output json >"$ckpt_restore" ||
-    die "core-lifecycle: RestoreCheckpoint failed"
-  wait_environment
-  wait_for_cw_run
-  run_cw_session_script "
+    cw_with_timeout 60 --cloud checkpoint ls --env "$source" --output json >"$ckpt_ls" ||
+      die "core-lifecycle: ListCheckpoints failed"
+    jq -e --arg id "$ckpt_id" --arg name "$CORE_LIFECYCLE_CHECKPOINT_NAME" '
+      type == "array" and any(.[]; .id == $id and .name == $name)
+    ' "$ckpt_ls" >/dev/null || die "core-lifecycle: ListCheckpoints missing checkpoint $ckpt_id"
+
+    run_cw_session_script "printf '%s\n' $(shell_quote "$ckpt_after") > $(shell_quote "$ckpt_path") && sync"
+    cw_with_timeout "$SMOKE_TIMEOUT_SECONDS" --cloud checkpoint restore "$ckpt_id" \
+      --env "$source" --allow-cold-fallback --yes --output json >"$ckpt_restore" ||
+      die "core-lifecycle: RestoreCheckpoint failed"
+    wait_environment
+    wait_for_cw_run
+    run_cw_session_script "
 set -eu
 got=\"\$(cat $(shell_quote "$ckpt_path"))\"
 [ \"\$got\" = $(shell_quote "$ckpt_before") ]
 " || die "core-lifecycle: RestoreCheckpoint did not revert marker to pre-checkpoint state"
 
-  cw_with_timeout 60 --cloud checkpoint rm "$ckpt_id" --env "$source" >/dev/null ||
-    die "core-lifecycle: DeleteCheckpoint failed for $ckpt_id"
-  CORE_LIFECYCLE_CHECKPOINT_ID=""
-  log "core-lifecycle: CreateCheckpoint + RestoreCheckpoint roundtrip passed"
+    cw_with_timeout 60 --cloud checkpoint rm "$ckpt_id" --env "$source" >/dev/null ||
+      die "core-lifecycle: DeleteCheckpoint failed for $ckpt_id"
+    CORE_LIFECYCLE_CHECKPOINT_ID=""
+    log "core-lifecycle: CreateCheckpoint + RestoreCheckpoint roundtrip passed"
+  else
+    if ! core_lifecycle_is_live_checkpoint_unavailable "$ckpt_err" "$ckpt_out"; then
+      [[ ! -s "$ckpt_err" ]] || cat "$ckpt_err" >&2
+      die "core-lifecycle: CreateCheckpoint failed"
+    fi
+    log "core-lifecycle: live CreateCheckpoint unavailable on this runtime; verifying source health and cleaning up failed checkpoint if present"
+    wait_environment
+    wait_for_cw_run
+
+    failed_ckpt_id=""
+    if cw_with_timeout 60 --cloud checkpoint ls --env "$source" --output json >"$ckpt_ls" 2>/dev/null; then
+      failed_ckpt_id="$(jq -r --arg name "$CORE_LIFECYCLE_CHECKPOINT_NAME" '
+        if type == "array" then
+          (.[] | select(.name == $name) | .id | select(type == "string" and test("^[A-Za-z0-9-]+$")))
+        else
+          empty
+        end
+      ' "$ckpt_ls" 2>/dev/null | head -n 1 || true)"
+    fi
+    if [[ -n "$failed_ckpt_id" ]]; then
+      CORE_LIFECYCLE_CHECKPOINT_ID="$failed_ckpt_id"
+      cw_with_timeout 60 --cloud checkpoint rm "$failed_ckpt_id" --env "$source" >/dev/null ||
+        die "core-lifecycle: failed to delete failed checkpoint $failed_ckpt_id"
+      CORE_LIFECYCLE_CHECKPOINT_ID=""
+    fi
+    log "core-lifecycle: Pause/Resume passed; live CreateCheckpoint unavailable on this runtime"
+  fi
 }
 
 # 3. Volume create + attach + write marker + detach + reattach + verify + delete

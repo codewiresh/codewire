@@ -145,7 +145,11 @@ run_journey_case() {
       printf 'cw:%s:%s\n' "$cmd" "$*" >>"$CALL_LOG"
       case "$cmd" in
         info)
-          printf '{"id":"%s","org_id":"org-test-123"}\n' "$1"
+          if [[ "$1" == "core-fork-0000000000004000" && "$FAIL_AT" == "live_unavailable" ]]; then
+            printf '{"id":"failed-fork-1","name":"core-fork-0000000000004000","state":"error","error_code":"live_fork_unavailable"}\n'
+          else
+            printf '{"id":"%s","org_id":"org-test-123"}\n' "$1"
+          fi
           ;;
         snapshot)
           local sub="$1"; shift
@@ -162,7 +166,18 @@ run_journey_case() {
           esac
           ;;
         fork)
-          if [[ "$FAIL_AT" == "fork" ]]; then return 1; fi
+          if [[ "$FAIL_AT" == "fork" ]]; then
+            printf 'error: HTTP 503 Service Unavailable\n' >&2
+            return 1
+          fi
+          if [[ "$FAIL_AT" == "live_unavailable" ]]; then
+            printf 'error: fork core-fork-0000000000004000 failed (error): failed to capture a live VM checkpoint for the fork\n' >&2
+            return 1
+          fi
+          if [[ "$FAIL_AT" == "fork_503_masked" ]]; then
+            printf 'error: HTTP 503 Service Unavailable: live_fork_unavailable\n' >&2
+            return 1
+          fi
           printf '{"id":"fork-1","name":"core-fork-0000000000004000","source_environment_id":"%s"}\n' "$1"
           ;;
         suspend|resume)
@@ -172,10 +187,22 @@ run_journey_case() {
           local sub="$1"; shift
           case "$sub" in
             create)
+              if [[ "$FAIL_AT" == "live_unavailable" ]]; then
+                printf 'error: VM checkpoint core-ckpt-0000000000004000 was not kept: the runtime could not capture a live memory checkpoint\n' >&2
+                return 1
+              fi
+              if [[ "$FAIL_AT" == "ckpt_503" ]]; then
+                printf 'error: HTTP 503 Service Unavailable\n' >&2
+                return 1
+              fi
               printf '{"id":"ckpt-1","name":"core-ckpt-0000000000004000","source_environment_id":"%s"}\n' "$1"
               ;;
             ls)
-              printf '[{"id":"ckpt-1","name":"core-ckpt-0000000000004000"}]\n'
+              if [[ "$FAIL_AT" == "live_unavailable" ]]; then
+                printf '[{"id":"failed-ckpt-1","name":"core-ckpt-0000000000004000","state":"failed","failure_code":"live_checkpoint_unavailable"}]\n'
+              else
+                printf '[{"id":"ckpt-1","name":"core-ckpt-0000000000004000"}]\n'
+              fi
               ;;
             restore)
               if [[ "$FAIL_AT" == "checkpoint_restore" ]]; then return 1; fi
@@ -196,7 +223,11 @@ run_journey_case() {
           fi
           ;;
         create)
-          printf '{"id":"oci-1","name":"core-oci-0000000000004000"}\n'
+          if [[ "$*" == *"--snapshot snap-1"* ]]; then
+            printf '{"id":"clone-1","name":"core-fork-0000000000004000"}\n'
+          else
+            printf '{"id":"oci-1","name":"core-oci-0000000000004000"}\n'
+          fi
           ;;
         rm)
           return 0
@@ -319,4 +350,34 @@ grep -Fq 'cw:snapshot:rm snap-1' "$TMP/fail-fork-wait-die/calls.log" ||
 grep -Fq 'exit_env_id:00000000-0000-4000-8000-0000000000aa' "$TMP/fail-fork-wait-die/calls.log" ||
   fail "EXIT cleanup did not restore primary ENV_ID after child wait_environment die"
 
-echo 'test-core-lifecycle-journey: OK (7 cases)'
+# 8. Clean live_fork_unavailable + live_checkpoint_unavailable fall back cleanly and verify health + snapshot clone.
+run_journey_case live-unavailable live_unavailable ||
+  fail "live_unavailable fallback case failed: $(cat "$TMP/live-unavailable/err")"
+for expected in \
+  'cw:rm:--yes failed-fork-1' \
+  'cw:create:--name core-fork-0000000000004000 --snapshot snap-1 --no-file --no-profile --no-network --ttl 1h --yes --output json' \
+  'wait_env:clone-1' \
+  'exec:clone-1' \
+  'cw:rm:--yes clone-1' \
+  'cw:snapshot:rm snap-1' \
+  'cw:suspend:' \
+  'cw:resume:' \
+  'cw:checkpoint:ls --env 00000000-0000-4000-8000-0000000000aa --output json' \
+  'cw:checkpoint:rm failed-ckpt-1 --env 00000000-0000-4000-8000-0000000000aa'; do
+  grep -Fq "$expected" "$TMP/live-unavailable/calls.log" ||
+    fail "live_unavailable case missing expected call '$expected'"
+done
+
+# 9. 503 error mentioning live_fork_unavailable must still fail hard.
+if run_journey_case fail-fork-503-masked fork_503_masked; then
+  fail "expected 503-masked fork failure to fail hard"
+fi
+grep -Fq 'cw:snapshot:rm snap-1' "$TMP/fail-fork-503-masked/calls.log" ||
+  fail "EXIT cleanup did not remove snapshot snap-1 after 503-masked fork failure"
+
+# 10. 503 error on checkpoint create must still fail hard.
+if run_journey_case fail-ckpt-503 ckpt_503; then
+  fail "expected 503 checkpoint create failure to fail hard"
+fi
+
+echo 'test-core-lifecycle-journey: OK (10 cases)'
