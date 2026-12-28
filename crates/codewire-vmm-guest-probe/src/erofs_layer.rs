@@ -324,13 +324,14 @@ where
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let mut file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::File::open(path).await?;
     let size_bytes = file.metadata().await?.len();
     let header = key
         .encode_layer_header(layer_key_hex, size_bytes)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     stream.write_all(&header).await?;
-    let copied = tokio::io::copy(&mut file, stream).await?;
+    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, file);
+    let copied = tokio::io::copy_buf(&mut reader, stream).await?;
     if copied != size_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,

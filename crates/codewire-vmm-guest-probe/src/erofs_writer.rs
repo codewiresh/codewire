@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
@@ -61,6 +61,7 @@ const S_IFREG: u16 = 0o100_000;
 const S_IFLNK: u16 = 0o120_000;
 
 const EROFS_READ_BUFFER_BYTES: usize = 256 * 1024;
+const EROFS_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
@@ -187,7 +188,7 @@ impl Node {
 /// Builds a single uncompressed EROFS v1 image from one or more verified OCI
 /// layers (single layer or flattened upper-layer group).
 pub struct ErofsLayerBuilder {
-    file: File,
+    file: BufWriter<File>,
     next_data_blk: u32,
     root: Node,
     regulars: Vec<RegularData>,
@@ -214,12 +215,13 @@ impl ErofsLayerBuilder {
         max_image_uncompressed_bytes: u64,
         max_image_entries: u64,
     ) -> Result<Self, ErofsBuildError> {
-        let mut file = File::options()
+        let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(output_path)?;
+        let mut file = BufWriter::with_capacity(EROFS_WRITE_BUFFER_BYTES, file);
         // Reserve block 0 for the superblock (written in `finish()`).
         let zero_block = [0_u8; EROFS_BLKSIZE];
         file.write_all(&zero_block)?;
@@ -388,14 +390,23 @@ impl ErofsLayerBuilder {
             .checked_add(meta_blocks)
             .ok_or(ErofsBuildError::ImageTooLarge)?;
 
-        // 5. Write the 128-byte EROFS v1 superblock at offset 1024 in block 0.
+        // 5. Flush buffered data blocks to guest page cache and write the
+        //    128-byte EROFS v1 superblock at offset 1024 in block 0.
+        //    Skip `sync_all()` because `.tmp-erofs-layer-*.erofs` is a
+        //    disposable temporary file immediately streamed over vsock and
+        //    unlinked; the host's `ErofsUploadReceiver` fsyncs the persisted
+        //    cache blob.
+        let mut file = self
+            .file
+            .into_inner()
+            .map_err(|err| ErofsBuildError::Io(err.into_error()))?;
         let sb = encode_superblock(total_inos, total_blocks, meta_blkaddr, 0);
-        self.file.seek(SeekFrom::Start(EROFS_SUPER_OFFSET))?;
-        self.file.write_all(&sb)?;
-        self.file.sync_all()?;
+        file.seek(SeekFrom::Start(EROFS_SUPER_OFFSET))?;
+        file.write_all(&sb)?;
+        file.flush()?;
 
         let total_bytes = u64::from(total_blocks) * EROFS_BLOCK_SIZE;
-        debug_assert_eq!(self.file.metadata()?.len(), total_bytes);
+        debug_assert_eq!(file.metadata()?.len(), total_bytes);
         Ok(total_bytes)
     }
 
@@ -699,7 +710,7 @@ fn count_regular_links(node: &Node, regulars: &mut [RegularData]) {
 
 fn write_symlink_blocks(
     node: &mut Node,
-    file: &mut File,
+    file: &mut impl Write,
     next_data_blk: &mut u32,
 ) -> Result<(), ErofsBuildError> {
     match &mut node.kind {
@@ -821,7 +832,7 @@ fn assign_nids(
 fn write_dir_blocks(
     node: &mut Node,
     parent_nid: u64,
-    file: &mut File,
+    file: &mut impl Write,
     next_data_blk: &mut u32,
 ) -> Result<(), ErofsBuildError> {
     let self_nid = node.nid;
