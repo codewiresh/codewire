@@ -190,13 +190,20 @@ export class WindowedHttp2SessionManager extends Http2SessionManager {
   ): Promise<http2.ClientHttp2Stream> {
     const stream = await super.request(method, path, headers, options);
     const session = stream.session;
-    if (session && !session.closed && !session.destroyed && !this.sizedSessions.has(session)) {
-      this.sizedSessions.add(session);
+    if (
+      session &&
+      !session.closed &&
+      !session.destroyed &&
+      !session.connecting &&
+      !this.sizedSessions.has(session)
+    ) {
       try {
         session.setLocalWindowSize(this.connectionWindowBytes);
+        this.sizedSessions.add(session);
       } catch {
-        // Session closed between the guard and setLocalWindowSize; the stream
-        // itself surfaces the transport error to the caller.
+        // Leave the session unmarked so a subsequent request can retry if
+        // the underlying HTTP/2 handle was not ready yet; a closed session
+        // surfaces its own transport error to the caller.
       }
     }
     return stream;

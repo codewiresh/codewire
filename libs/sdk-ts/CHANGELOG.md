@@ -2,6 +2,17 @@
 
 All notable changes to `@codewire/sdk` are documented here.
 
+## 0.2.5
+
+### Added
+- Expose `client.volumes` (`VolumeService`) for independent persistent volumes (#8834).
+- Support `allowPublicUdp` on network policies (#8809) and shared cache scope options (#8391).
+
+### Fixed
+- Configure 16 MiB per-stream and 32 MiB connection-level HTTP/2 receive windows, 256 KiB max frame size, and 64 MiB session memory ceiling in `WindowedHttp2SessionManager`, and retry `setLocalWindowSize` if an initial attempt fails transiently instead of pinning the session to Node's 64 KiB default (#8813, #8827, #8109).
+- Pre-allocate `Files.download` buffers from the advertised file size to avoid intermediate chunk copies (#8827).
+- Reduce readiness poll sleep and skip redundant post-create status polls (#8982).
+
 ## 0.2.4
 
 ### Fixed

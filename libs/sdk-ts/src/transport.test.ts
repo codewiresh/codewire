@@ -984,6 +984,76 @@ export async function runTransportTests(): Promise<void> {
     await new Promise<void>((resolve) => h2Server.close(() => resolve()));
   }
 
+  // 9b. WindowedHttp2SessionManager retries setLocalWindowSize on the next
+  //     request if the first attempt fails transiently instead of permanently
+  //     marking the session as sized at Node's 64 KiB default.
+  {
+    let setCalls = 0;
+    let appliedWindow = 0;
+    const retryServer = http2.createServer();
+    retryServer.on("stream", (stream: http2.ServerHttp2Stream) => {
+      stream.respond({ ":status": 200 });
+      stream.end("ok");
+    });
+    await new Promise<void>((resolve) => retryServer.listen(0, "127.0.0.1", resolve));
+    const retryPort = (retryServer.address() as AddressInfo).port;
+    const retryManager = new WindowedHttp2SessionManager(`http://127.0.0.1:${retryPort}`);
+    try {
+      // Force the first request's setLocalWindowSize call to fail transiently.
+      const origProtoSet = http2.connect(`http://127.0.0.1:${retryPort}`);
+      const sessionProto = Object.getPrototypeOf(origProtoSet) as http2.ClientHttp2Session;
+      origProtoSet.destroy();
+      const origSetLocalWindowSize = sessionProto.setLocalWindowSize;
+      sessionProto.setLocalWindowSize = function patchedSetLocalWindowSize(
+        this: http2.ClientHttp2Session,
+        size: number,
+      ) {
+        setCalls += 1;
+        if (setCalls === 1) {
+          throw new TypeError("transient handle not ready");
+        }
+        appliedWindow = size;
+        return origSetLocalWindowSize.call(this, size);
+      };
+      try {
+        const req1 = await retryManager.request("GET", "/first", {}, {});
+        req1.on("error", () => {});
+        req1.end();
+        for await (const _chunk of req1) {
+          // drain
+        }
+        assert.equal(setCalls, 1, "first request should attempt setLocalWindowSize");
+        assert.equal(appliedWindow, 0, "first failed attempt should not record applied window");
+
+        const req2 = await retryManager.request("GET", "/second", {}, {});
+        req2.on("error", () => {});
+        req2.end();
+        for await (const _chunk of req2) {
+          // drain
+        }
+        assert.equal(setCalls, 2, "second request must retry setLocalWindowSize after failure");
+        assert.equal(
+          appliedWindow,
+          SHARED_H2_CONNECTION_WINDOW_BYTES,
+          "second request should apply 32 MiB connection window",
+        );
+
+        const req3 = await retryManager.request("GET", "/third", {}, {});
+        req3.on("error", () => {});
+        req3.end();
+        for await (const _chunk of req3) {
+          // drain
+        }
+        assert.equal(setCalls, 2, "third request should not re-apply once succeeded");
+      } finally {
+        sessionProto.setLocalWindowSize = origSetLocalWindowSize;
+      }
+    } finally {
+      retryManager.abort();
+      await new Promise<void>((resolve) => retryServer.close(() => resolve()));
+    }
+  }
+
   // 10. Files.download pre-allocates from advertised info.size and handles
   //     exact-size, truncated, oversized, and info-less streams without losing bytes.
   {
