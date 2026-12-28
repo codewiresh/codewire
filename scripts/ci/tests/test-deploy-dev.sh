@@ -79,6 +79,91 @@ grep -Fq "if: \${{ always() }}" <<<"$selection_job" ||
   fail "untrusted deployed-source candidate is not cleaned up unconditionally"
 grep -Fq "rm -f -- \"\$RUNNER_TEMP/codewire-deployed-source-candidate.json\"" \
   <<<"$selection_job" || fail "untrusted deployed-source candidate cleanup is missing"
+
+# Invalid or unavailable Dev release metadata must fail fast in deploy-selection
+# before any image build runs, because publish-runtime-images unconditionally
+# requires require-dev-descent.sh to read valid Dev release metadata.
+python3 - "$WORKFLOW" <<'PY' || fail "deploy-selection does not fail fast on invalid Dev release metadata"
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+jobs = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]
+selection = jobs["deploy-selection"]
+resolve_step = next(
+    (s for s in selection["steps"] if s.get("name") == "Resolve untrusted deployed Dev source"),
+    None,
+)
+assert resolve_step is not None and "run" in resolve_step, "resolve step missing"
+resolve_script = resolve_step["run"]
+
+# Downstream delivery jobs must not run when deploy-selection fails.
+for name in ("dev-delivery-turn", "build-service-images", "build-daemon-image", "publish-runtime-images"):
+    job = jobs[name]
+    assert "deploy-selection" in job["needs"], (name, job["needs"])
+    assert "always()" not in str(job.get("if", "")), (name, job.get("if"))
+for name in (
+    "build-egress-image",
+    "build-kvm-device-plugin-image",
+    "build-metal-worker-image",
+    "build-trustee-custody-image",
+    "build-pod-runtime-image",
+    "prepare-workspace-disk-inputs",
+):
+    job = jobs[name]
+    assert "needs.deploy-selection.result == 'success'" in str(job.get("if", "")), (name, job.get("if"))
+
+head_sha = "1" * 40
+dev_sha = "2" * 40
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    stub_dir = work / "scripts" / "ci" / "deploy"
+    stub_dir.mkdir(parents=True)
+    runner_temp = work / "runner-temp"
+    runner_temp.mkdir()
+    stub = stub_dir / "resolve-deployed-source.sh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf "%s\\n" "$FAKE_CANDIDATE_JSON" >"$1"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    def run_step(candidate_json: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["RUNNER_TEMP"] = str(runner_temp)
+        env["GITHUB_SHA"] = head_sha
+        env["FAKE_CANDIDATE_JSON"] = candidate_json
+        return subprocess.run(
+            ["bash", "-c", resolve_script],
+            cwd=work,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    for reason in ("manifest_invalid", "api_http_500", "oidc_unavailable"):
+        res = run_step(f'{{"retrieval":{{"valid":false,"reasons":["{reason}"]}},"source":{{}}}}')
+        assert res.returncode != 0, f"{reason} should fail deploy-selection"
+        assert "::error::" in res.stderr and reason in res.stderr, (reason, res.stderr)
+
+    zero_sha = run_step(
+        f'{{"retrieval":{{"valid":true,"reasons":[]}},"source":{{"repository":"codewire/codewire","sha":"{"0" * 40}"}}}}'
+    )
+    assert zero_sha.returncode != 0, "all-zero source sha should fail deploy-selection"
+
+    valid = run_step(
+        f'{{"retrieval":{{"valid":true,"reasons":[]}},"source":{{"repository":"codewire/codewire","sha":"{dev_sha}"}}}}'
+    )
+    assert valid.returncode == 0, f"valid candidate should pass deploy-selection: {valid.stderr}"
+PY
 # Reruns are no recovery path and red CI is fixed forward (#2892): the
 # superseded-delivery stop, its 45-minute rule and the ancestor delivery are
 # gone, and with them the stale claim that deliveries queue one at a time.

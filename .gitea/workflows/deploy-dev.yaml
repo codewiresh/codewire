@@ -81,6 +81,19 @@ jobs:
           set -euo pipefail
           candidate="$RUNNER_TEMP/codewire-deployed-source-candidate.json"
           scripts/ci/deploy/resolve-deployed-source.sh "$candidate" "$GITHUB_SHA"
+          # Publish unconditionally requires require-dev-descent.sh to read a
+          # valid Dev release source before signing; fail fast here instead of
+          # building runtime images that can never be signed.
+          if ! jq -e '
+            .retrieval.valid == true
+            and (.source.sha | type == "string")
+            and (.source.sha | test("^[0-9a-f]{40}$"))
+            and .source.sha != "0000000000000000000000000000000000000000"
+          ' "$candidate" >/dev/null 2>&1; then
+            reasons="$(jq -r '(.retrieval.reasons // []) | join(", ")' "$candidate" 2>/dev/null || echo 'candidate_unreadable')"
+            echo "::error::cannot read valid Dev release metadata (${reasons:-unknown}); refusing to build images that publish cannot sign" >&2
+            exit 1
+          fi
 
       - name: Plan and select atomic Dev deployment
         id: select
