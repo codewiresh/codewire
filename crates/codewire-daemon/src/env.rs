@@ -803,6 +803,7 @@ pub fn is_internal_environment_name(name: &str) -> bool {
         name,
         DAEMON_AUTH_TOKEN_ENV
             | MANAGED_CREDENTIAL_CLIENTS_ENV
+            | codewire_daemon_proto::WORKSPACE_POD_UID_ENV
             | codewire_daemon_proto::HOSTED_ROOT_EXEC_TOKEN_FD_ENV
             | codewire_daemon_proto::HOSTED_ROOT_EXEC_DEFAULT_ROOT_ENV
             | "CODEWIRE_HOSTED_PLATFORM_DIAL_FD"
@@ -2243,6 +2244,49 @@ mod tests {
         ] {
             assert!(!rendered.contains(marker));
         }
+    }
+
+    #[test]
+    fn build_process_env_never_projects_workspace_pod_uid() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().to_path_buf();
+        fs::create_dir_all(home.join(".codewire")).expect("env dir");
+        fs::write(
+            home.join(".codewire/environment.json"),
+            br#"{"CODEWIRE_POD_UID":"persisted-uid","PERSISTED":"ok"}"#,
+        )
+        .expect("environment file");
+
+        let config = test_config(home);
+        let env = build_process_env_in(
+            &config,
+            &["CODEWIRE_POD_UID=request-uid".into()],
+            "",
+            [
+                (
+                    codewire_daemon_proto::WORKSPACE_POD_UID_ENV.into(),
+                    "333143fc-01f6-4a03-9585-657150b494b9".into(),
+                ),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ],
+        )
+        .unwrap();
+        let values = env_map(&env.entries);
+        assert!(
+            !values.contains_key(codewire_daemon_proto::WORKSPACE_POD_UID_ENV),
+            "CODEWIRE_POD_UID must never leak into guest shell environments"
+        );
+        assert_eq!(values.get("PERSISTED").map(String::as_str), Some("ok"));
+
+        let projected = projected_sandbox_env_in(
+            &config,
+            [(
+                codewire_daemon_proto::WORKSPACE_POD_UID_ENV.into(),
+                "333143fc-01f6-4a03-9585-657150b494b9".into(),
+            )],
+        )
+        .unwrap();
+        assert!(!projected.contains_key(codewire_daemon_proto::WORKSPACE_POD_UID_ENV));
     }
 
     #[test]

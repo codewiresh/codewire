@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1436,6 +1436,62 @@ fn validate_supervisor_ready(
     Ok((checked_api, checked_vsock, vsock_root))
 }
 
+/// Removes the per-VM `/tmp/cw-<uid>` socket root directory synchronously
+/// after the supervisor has exited and before its UID slot is released.
+///
+/// Only runs when effective root (where each VM owns an exclusive UID slot);
+/// non-root runs share the caller's UID across tests and processes.
+fn cleanup_uid_socket_root(owner_uid: u32) {
+    if !crate::fs_guard::is_effective_root() {
+        return;
+    }
+    cleanup_uid_socket_root_in(&std::env::temp_dir(), owner_uid);
+}
+
+fn cleanup_uid_socket_root_in(temp_dir: &Path, owner_uid: u32) {
+    let path = temp_dir.join(format!("cw-{owner_uid}"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                owner_uid,
+                error = %err,
+                "failed to inspect per-UID socket root during teardown"
+            );
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        tracing::warn!(
+            path = %path.display(),
+            owner_uid,
+            "refusing to remove non-directory or symlink at per-UID socket root"
+        );
+        return;
+    }
+    if meta.uid() != owner_uid {
+        tracing::warn!(
+            path = %path.display(),
+            owner_uid,
+            actual_uid = meta.uid(),
+            "refusing to remove per-UID socket root with unexpected owner"
+        );
+        return;
+    }
+    if let Err(err) = fs::remove_dir_all(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            path = %path.display(),
+            owner_uid,
+            error = %err,
+            "failed to remove per-UID socket root during teardown"
+        );
+    }
+}
+
 /// [`VmmBackend`] booting full Codewire hosted guests (`cw-daemon` + `sshd` +
 /// `cw-egress` broker) inside per-VM unprivileged supervisor subprocesses.
 pub struct HostedGuestVmmBackend {
@@ -1928,12 +1984,12 @@ impl HostedGuestVmmBackend {
             })
             .await
             .clone();
-        config.hotplug_volumes_dir = if self.dm_thin.is_none() {
-            let dir = self.state_root.join("volumes");
-            dir.is_dir().then_some(dir)
-        } else {
-            None
-        };
+        // Persistent volumes bypass warm-standby and golden-restore fast paths
+        // (#8994) and attach via `--disk` on ColdBoot, where Cloud Hypervisor
+        // admits each attached disk file directly. Leaving `hotplug_volumes_dir`
+        // unset avoids exposing the shared `<state_root>/volumes` directory in
+        // per-VM Landlock rules.
+        config.hotplug_volumes_dir = None;
         config
     }
 
@@ -3563,6 +3619,7 @@ impl HostedGuestVmmBackend {
                 for standby in evicted {
                     stop_supervisor_child(standby.child).await;
                     let _ = fs::remove_dir_all(&standby.engine_root);
+                    cleanup_uid_socket_root(standby.uid);
                 }
             });
         }
@@ -3603,6 +3660,7 @@ impl HostedGuestVmmBackend {
             );
             stop_supervisor_child(standby.child).await;
             let _ = fs::remove_dir_all(&standby.engine_root);
+            cleanup_uid_socket_root(standby.uid);
         }
     }
 
@@ -3781,6 +3839,7 @@ impl HostedGuestVmmBackend {
                     } else {
                         stop_supervisor_child(standby.child).await;
                         let _ = fs::remove_dir_all(&standby.engine_root);
+                        cleanup_uid_socket_root(standby.uid);
                         in_flight_guard.release_now();
                     }
                 }
@@ -4053,6 +4112,7 @@ impl HostedGuestVmmBackend {
                     "discarded exited warm-pool standby VM before claim"
                 );
                 let _ = fs::remove_dir_all(&standby.engine_root);
+                cleanup_uid_socket_root(standby.uid);
                 continue;
             }
             live = Some(standby);
@@ -4109,11 +4169,13 @@ impl HostedGuestVmmBackend {
         if let Err(err) = standby.stdin.write_all(line.as_bytes()).await {
             stop_supervisor_child(standby.child).await;
             let _ = fs::remove_dir_all(&standby.engine_root);
+            cleanup_uid_socket_root(standby.uid);
             return Err(WorkerError::Vmm(format!("write activate command: {err}")));
         }
         if let Err(err) = standby.stdin.flush().await {
             stop_supervisor_child(standby.child).await;
             let _ = fs::remove_dir_all(&standby.engine_root);
+            cleanup_uid_socket_root(standby.uid);
             return Err(WorkerError::Vmm(format!("flush activate stdin: {err}")));
         }
 
@@ -4127,6 +4189,7 @@ impl HostedGuestVmmBackend {
             Ok(None) => {
                 let status = standby.child.wait().await.ok();
                 let _ = fs::remove_dir_all(&standby.engine_root);
+                cleanup_uid_socket_root(standby.uid);
                 return Err(WorkerError::Vmm(format!(
                     "warm standby for {} exited before ready (status: {status:?})",
                     spec.vm_id
@@ -4136,6 +4199,7 @@ impl HostedGuestVmmBackend {
             Err(err) => {
                 stop_supervisor_child(standby.child).await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
+                cleanup_uid_socket_root(standby.uid);
                 return Err(err);
             }
         };
@@ -4160,6 +4224,7 @@ impl HostedGuestVmmBackend {
             HostedSupervisorReply::Error { message } => {
                 let _ = standby.child.wait().await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
+                cleanup_uid_socket_root(standby.uid);
                 Err(WorkerError::Vmm(format!(
                     "activate warm standby for {}: {message}",
                     spec.vm_id
@@ -4168,6 +4233,7 @@ impl HostedGuestVmmBackend {
             _ => {
                 stop_supervisor_child(standby.child).await;
                 let _ = fs::remove_dir_all(&standby.engine_root);
+                cleanup_uid_socket_root(standby.uid);
                 Err(WorkerError::Vmm(format!(
                     "unexpected reply activating {}",
                     spec.vm_id
@@ -5063,6 +5129,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             // resumes with the VM's persisted workspace state disk intact.
             stop_supervisor_child_with_timeout(active.child, timeout).await;
             active.live.finish_reader().await;
+            cleanup_uid_socket_root(active.owner_uid);
             tracing::info!(
                 vm_id = %vm_id,
                 hibernate_armed,
@@ -5086,6 +5153,10 @@ impl VmmBackend for HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        let owner_uid = active
+            .as_ref()
+            .map(|a| a.owner_uid)
+            .or_else(|| tracked_root.as_ref().map(|(_, uid)| *uid));
         if let Some(active) = active {
             // If persistent volumes are attached, cleanly sync and unmount them
             // inside the guest before issuing `vm.shutdown` so immediate
@@ -5109,6 +5180,12 @@ impl VmmBackend for HostedGuestVmmBackend {
             .await;
             stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
+        }
+        // Remove `/tmp/cw-<uid>` synchronously after the supervisor exits and
+        // before `destroy` returns so the UID slot is never recycled with a
+        // residual socket directory.
+        if let Some(owner_uid) = owner_uid {
+            cleanup_uid_socket_root(owner_uid);
         }
         self.runtime_logs.remove(vm_id);
         // Atomically move the VM's engine_root into `<state_root>/trash/<uuid>`
@@ -5294,13 +5371,14 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     fn cleanup_restored_volume_root(&self, vm_id: &str) {
-        if let Some((root, _)) = self
+        if let Some((root, owner_uid)) = self
             .engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id)
         {
             let _ = fs::remove_dir_all(&root);
+            cleanup_uid_socket_root(owner_uid);
         }
     }
 
@@ -5481,11 +5559,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         let evicted_count = u32::try_from(victims.len()).unwrap_or(u32::MAX);
         for standby in victims {
             let engine_root = standby.engine_root;
+            let owner_uid = standby.uid;
             let child = standby.child;
             crate::vmm_teardown::spawn_background_teardown(async move {
                 stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = fs::remove_dir_all(&engine_root);
+                    cleanup_uid_socket_root(owner_uid);
                 })
                 .await;
             });
@@ -7909,6 +7989,59 @@ mod tests {
             .map(|t| (t.shape, t.nested_kvm))
             .collect();
         assert_eq!(registered_cap1, vec![(shape_2c, false)]);
+    }
+
+    #[tokio::test]
+    async fn config_for_supervisor_omits_shared_volumes_landlock_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes_dir = dir.path().join("volumes");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        let preseed_cfg = OciPreseedConfig::from_lookup(|_| None);
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
+
+        let cfg = backend.config_for_supervisor().await;
+        assert!(
+            cfg.hotplug_volumes_dir.is_none(),
+            "supervisor config must not expose shared volumes dir in Landlock rules"
+        );
+    }
+
+    #[test]
+    fn cleanup_uid_socket_root_removes_owned_dir_and_refuses_symlinks_and_wrong_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = crate::fs_guard::current_euid();
+
+        // Owned directory (even with nested files) is removed cleanly.
+        let owned = dir.path().join(format!("cw-{uid}"));
+        fs::create_dir_all(owned.join("abcd1234/vms")).unwrap();
+        fs::write(owned.join("abcd1234/vms/stale"), b"x").unwrap();
+        cleanup_uid_socket_root_in(dir.path(), uid);
+        assert!(!owned.exists(), "owned /tmp/cw-<uid> dir must be removed");
+
+        // Missing directory is a clean no-op.
+        cleanup_uid_socket_root_in(dir.path(), uid);
+
+        // Symlink at cw-<uid> must never be followed or removed.
+        let target = dir.path().join("outside-target");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &owned).unwrap();
+        cleanup_uid_socket_root_in(dir.path(), uid);
+        assert!(target.exists(), "symlink target must remain intact");
+        assert!(
+            fs::symlink_metadata(&owned).is_ok(),
+            "symlink at cw-<uid> must not be removed"
+        );
+        fs::remove_file(&owned).unwrap();
+
+        // Directory with mismatched owner UID must not be removed.
+        let other_uid = uid.saturating_add(1);
+        let wrong_owner_dir = dir.path().join(format!("cw-{other_uid}"));
+        fs::create_dir_all(&wrong_owner_dir).unwrap();
+        cleanup_uid_socket_root_in(dir.path(), other_uid);
+        assert!(
+            wrong_owner_dir.exists(),
+            "directory owned by a different UID must not be removed"
+        );
     }
 }
 

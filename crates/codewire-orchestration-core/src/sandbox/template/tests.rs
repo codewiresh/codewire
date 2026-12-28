@@ -596,10 +596,9 @@ mod tests {
         use codewire_access::{ManagedCredentialClientPlacement, ManagedCredentialClients};
         // The measured anchors (B2c) are public: orchestration's issuing CA
         // and the environment's own ID, pinned by its measured Kata policy.
-        const CHILD_VISIBLE: [&str; 8] = [
+        const CHILD_VISIBLE: [&str; 7] = [
             "CODEWIRE_MEASURED_BINDING_ROOTS",
             "CODEWIRE_MEASURED_ENVIRONMENT_ID",
-            "CODEWIRE_POD_UID",
             "CODEWIRE_WORKSPACE_BINDING_URL",
             "CODEWIRE_WORKSPACE_SHIM_ADDR",
             "DOCKER_HOST",
@@ -607,8 +606,10 @@ mod tests {
             "USER",
         ];
         // No workspace renders a daemon token or a client selection (B2c):
-        // the bound daemon receives both from its binding.
-        const DAEMON_ONLY: [&str; 0] = [];
+        // the bound daemon receives both from its binding. `CODEWIRE_POD_UID`
+        // is daemon-only so restored/claimed guests never expose a stale
+        // golden-snapshot Pod UID to user shells.
+        const DAEMON_ONLY: [&str; 1] = ["CODEWIRE_POD_UID"];
         let all = ManagedCredentialClients::from_profile_slots([
             "codex",
             "openai",
