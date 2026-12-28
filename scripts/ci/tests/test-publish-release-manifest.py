@@ -376,6 +376,96 @@ class ReleaseManifestTests(unittest.TestCase):
             self.assertNotEqual(dup.returncode, 0)
             self.assertIn("duplicate JSON key", dup.stderr)
 
+    def test_workspace_not_applicable_os_scan_allowed_while_runtime_requires_pass(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cw-manifest-ws-osscan-", dir=TMP_BASE) as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _, head_sha, head_tree, fps = _init_git_repo(repo)
+            registry = "registry.example.invalid"
+
+            comps = _sample_components(registry, head_sha, fps)
+            comps["workspace"]["osScan"] = {
+                "status": "not-applicable",
+                "scanner": "none",
+                "dbBuilt": None,
+            }
+            comp_file = tmp / "components.json"
+            comp_file.write_text(json.dumps(comps), encoding="utf-8")
+            manifest_file = tmp / "manifest.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(MANIFEST_SCRIPT),
+                    "generate",
+                    "--source-sha",
+                    head_sha,
+                    "--source-tree",
+                    head_tree,
+                    "--main-ci-run",
+                    "888",
+                    "--registry",
+                    registry,
+                    "--components-json",
+                    str(comp_file),
+                    "--output",
+                    str(manifest_file),
+                ],
+                check=True,
+            )
+
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(MANIFEST_SCRIPT),
+                    "validate",
+                    "--manifest",
+                    str(manifest_file),
+                    "--expected-registry",
+                    registry,
+                    "--expected-source-sha",
+                    head_sha,
+                    "--expected-scanner",
+                    EXPECTED_SCANNER,
+                    "--repo",
+                    str(repo),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # Malformed workspace not-applicable (non-none scanner) must fail closed.
+            doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+            bad_ws = copy.deepcopy(doc)
+            bad_ws["images"]["workspace"]["osScan"]["scanner"] = EXPECTED_SCANNER
+            bad_ws_file = tmp / "bad-ws.json"
+            bad_ws_file.write_text(json.dumps(bad_ws), encoding="utf-8")
+            bad_ws_res = subprocess.run(
+                [sys.executable, str(MANIFEST_SCRIPT), "validate", "--manifest", str(bad_ws_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_ws_res.returncode, 0)
+
+            # Runtime images must still strictly require status=pass.
+            bad_rt = copy.deepcopy(doc)
+            bad_rt["images"]["dashboard"]["osScan"] = {
+                "status": "not-applicable",
+                "scanner": "none",
+                "dbBuilt": None,
+            }
+            bad_rt_file = tmp / "bad-rt.json"
+            bad_rt_file.write_text(json.dumps(bad_rt), encoding="utf-8")
+            bad_rt_res = subprocess.run(
+                [sys.executable, str(MANIFEST_SCRIPT), "validate", "--manifest", str(bad_rt_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_rt_res.returncode, 0)
+
     def test_publish_and_verify_end_to_end_with_tamper_rejection(self) -> None:
         registry = FakeOciRegistry()
         registry.start()

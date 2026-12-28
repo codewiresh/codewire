@@ -59,6 +59,7 @@ class FamilySpec:
     cosign_family: str
     os_scan_required: bool
     uses_support_key: bool = False
+    os_scan_optional: bool = False
 
 
 FAMILY_SPECS: dict[str, FamilySpec] = {
@@ -78,7 +79,14 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
     "trustee-custody": FamilySpec(
         "trustee-custody", "codewire/trustee-custody", "trustee-custody", True
     ),
-    "workspace": FamilySpec("workspace", "codewire/workspace", "workspace", True, True),
+    "workspace": FamilySpec(
+        "workspace",
+        "codewire/workspace",
+        "workspace",
+        os_scan_required=False,
+        uses_support_key=True,
+        os_scan_optional=True,
+    ),
     "workspace-disk": FamilySpec(
         "workspace-disk", "codewire/workspace-disk", "workspace-disk", False
     ),
@@ -319,7 +327,7 @@ def verify_cosign_os_scan(
     env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Verify the dev.codewire.os-scan=pass signature and pinned scanner revision."""
-    if not spec.os_scan_required:
+    if not spec.os_scan_required and not spec.os_scan_optional:
         return {"status": "not-applicable", "scanner": "none", "dbBuilt": None}, None
 
     run_env = (os.environ.copy() if env is None else env.copy())
@@ -344,12 +352,19 @@ def verify_cosign_os_scan(
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, check=False)
     if proc.returncode != 0:
+        if spec.os_scan_optional:
+            # support-images.yaml scans workspace in its credential-free
+            # scan-support-images job without attaching a Cosign os-scan=pass
+            # attestation; accept absence while still rejecting stale attestations.
+            return {"status": "not-applicable", "scanner": "none", "dbBuilt": None}, None
         return None, f"missing_os_scan_signature: {(proc.stderr or proc.stdout).strip()[:200]}"
     try:
         entries = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         return None, f"os_scan_invalid_json: {exc}"
     if not isinstance(entries, list) or not entries:
+        if spec.os_scan_optional:
+            return {"status": "not-applicable", "scanner": "none", "dbBuilt": None}, None
         return None, "os_scan_empty_signatures"
 
     for entry in entries:

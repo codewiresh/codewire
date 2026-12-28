@@ -235,6 +235,11 @@ def validate_manifest(
                 raise ManifestError(
                     f"{where}.osScan must be status=not-applicable, scanner=none, dbBuilt=null"
                 )
+        elif component == "workspace" and os_scan["status"] == "not-applicable":
+            if os_scan["scanner"] != "none" or os_scan["dbBuilt"] is not None:
+                raise ManifestError(
+                    f"{where}.osScan with status=not-applicable must have scanner=none, dbBuilt=null"
+                )
         else:
             if os_scan["status"] != "pass":
                 raise ManifestError(f"{where}.osScan.status must be 'pass'")

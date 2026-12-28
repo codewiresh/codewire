@@ -318,6 +318,107 @@ class VerifyFpReuseTests(unittest.TestCase):
             self.assertTrue(disk_out["reusable"])
             self.assertEqual(disk_out["osScan"]["status"], "not-applicable")
 
+    def test_workspace_optional_os_scan_behavior(self) -> None:
+        """workspace is scanned credential-free in support-images.yaml without a
+        Cosign os-scan=pass signature: absent attestation records not-applicable,
+        valid attestation records pass, and stale attestation fails closed.
+        """
+        with tempfile.TemporaryDirectory(prefix="cw-reuse-ws-", dir=TMP_BASE) as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            base_sha, head_sha, _ = _init_git_repo(repo)
+            digest = "sha256:" + "5" * 64
+            main_sig = [
+                {
+                    "optional": {
+                        "dev.codewire.image-family": "workspace",
+                        "dev.codewire.verified": "main-ci",
+                        "dev.codewire.source-sha": base_sha,
+                    }
+                }
+            ]
+
+            # 1. Missing os-scan=pass signature -> reusable with not-applicable.
+            no_scan = self._run_check(
+                tmp,
+                repo=repo,
+                family="workspace",
+                head_sha=head_sha,
+                tag_stdout=digest,
+                main_sig_entries=main_sig,
+                os_scan_rc=1,
+                strict=True,
+            )
+            self.assertEqual(no_scan.returncode, 0, no_scan.stderr)
+            no_scan_out = json.loads(no_scan.stdout)
+            self.assertTrue(no_scan_out["reusable"])
+            self.assertEqual(
+                no_scan_out["osScan"],
+                {"status": "not-applicable", "scanner": "none", "dbBuilt": None},
+            )
+
+            # 2. Valid os-scan=pass signature -> reusable with pass metadata.
+            with_scan = self._run_check(
+                tmp,
+                repo=repo,
+                family="workspace",
+                head_sha=head_sha,
+                tag_stdout=digest,
+                main_sig_entries=main_sig,
+                os_scan_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "workspace",
+                            "dev.codewire.os-scan": "pass",
+                            "dev.codewire.os-scan-scanner": EXPECTED_SCANNER,
+                            "dev.codewire.os-scan-db-built": "2026-12-28T02:00:00Z",
+                        }
+                    }
+                ],
+                strict=True,
+            )
+            self.assertEqual(with_scan.returncode, 0, with_scan.stderr)
+            with_scan_out = json.loads(with_scan.stdout)
+            self.assertTrue(with_scan_out["reusable"])
+            self.assertEqual(with_scan_out["osScan"]["status"], "pass")
+
+            # 3. Stale os-scan=pass signature -> still fails closed.
+            stale_scan = self._run_check(
+                tmp,
+                repo=repo,
+                family="workspace",
+                head_sha=head_sha,
+                tag_stdout=digest,
+                main_sig_entries=main_sig,
+                os_scan_entries=[
+                    {
+                        "optional": {
+                            "dev.codewire.image-family": "workspace",
+                            "dev.codewire.os-scan": "pass",
+                            "dev.codewire.os-scan-scanner": "9" * 40,
+                            "dev.codewire.os-scan-db-built": "2026-12-28T02:00:00Z",
+                        }
+                    }
+                ],
+                strict=True,
+            )
+            self.assertEqual(stale_scan.returncode, 1)
+            self.assertEqual(json.loads(stale_scan.stdout)["reason"], "stale_os_scan")
+
+            # 4. Missing main-ci Cosign signature -> still fails closed.
+            no_main = self._run_check(
+                tmp,
+                repo=repo,
+                family="workspace",
+                head_sha=head_sha,
+                tag_stdout=digest,
+                main_sig_rc=1,
+                os_scan_rc=1,
+                strict=True,
+            )
+            self.assertEqual(no_main.returncode, 1)
+            self.assertEqual(json.loads(no_main.stdout)["reason"], "cosign_mismatch")
+
     def test_fail_closed_on_missing_tag_cosign_ancestor_and_stale_scanner(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cw-reuse-fail-", dir=TMP_BASE) as tmp_str:
             tmp = Path(tmp_str)
