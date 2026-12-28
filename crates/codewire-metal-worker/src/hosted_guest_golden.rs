@@ -23,6 +23,28 @@ pub const CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV: &str = "CW_METAL_OCI_IMAGE_C
 pub(crate) const DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES: usize = 32;
 pub(crate) const MAX_OCI_IMAGE_CACHE_MAX_ENTRIES: usize = 128;
 
+/// Maximum number of opaque `.erofs` layer blobs retained in
+/// `<state_root>/erofs-layer-cache` before unreferenced LRU blobs are evicted.
+pub const CW_METAL_EROFS_CACHE_MAX_ENTRIES_ENV: &str = "CW_METAL_EROFS_CACHE_MAX_ENTRIES";
+
+/// Maximum total bytes retained in `<state_root>/erofs-layer-cache` before
+/// unreferenced LRU blobs are evicted (default `32 GiB`, clamped `64 MiB..=512 GiB`).
+pub const CW_METAL_EROFS_CACHE_MAX_BYTES_ENV: &str = "CW_METAL_EROFS_CACHE_MAX_BYTES";
+pub(crate) const MIN_EROFS_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_EROFS_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024 * 1024;
+
+/// Parse a bounded u64 byte ceiling from an optional env string.
+pub(crate) fn parse_bounded_cache_bytes(
+    raw: Option<&str>,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
 /// Parse `CW_METAL_AUTO_GOLDEN_SNAPSHOT`: enabled by default so custom OCI
 /// images and default shapes get sub-500ms CoW golden restores with 0 idle RAM,
 /// unless explicitly disabled (`0`, `false`, `no`, `off`).

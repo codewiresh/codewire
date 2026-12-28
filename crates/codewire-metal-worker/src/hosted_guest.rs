@@ -34,7 +34,7 @@ use codewire_local_vmm::pod_runtime::metal_guest::{
     compute_golden_snapshot_key_for_image_with_nested_kvm, execute_metal_oci_pull_on_warm_vm,
     metal_hosted_state_disk_exists, pre_admit_metal_hosted_runtime_with_pvh_cache,
     prune_stale_golden_snapshots, pull_metal_oci_image, resolve_metal_oci_mirror_addr,
-    seed_empty_state_disk_from_template, stage_custom_oci_image_disk,
+    seed_empty_state_disk_from_template, stage_custom_oci_image_disk, stage_erofs_layer_disks,
     stage_golden_snapshot_with_sealed_handle, verify_sealed_golden_snapshot_handle,
 };
 use serde::{Deserialize, Serialize};
@@ -46,11 +46,12 @@ use tokio::sync::Notify;
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::hosted_guest_golden::{
-    BoundedLruKeys, CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV,
-    CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV, DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
-    DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES,
-    MAX_OCI_IMAGE_CACHE_MAX_ENTRIES, SealedGoldenHandleCache, parse_auto_golden_snapshot_enabled,
-    parse_bounded_cache_max,
+    BoundedLruKeys, CW_METAL_EROFS_CACHE_MAX_BYTES_ENV, CW_METAL_EROFS_CACHE_MAX_ENTRIES_ENV,
+    CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV, CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV,
+    DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES, DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
+    MAX_EROFS_CACHE_MAX_BYTES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES, MAX_OCI_IMAGE_CACHE_MAX_ENTRIES,
+    MIN_EROFS_CACHE_MAX_BYTES, SealedGoldenHandleCache, parse_auto_golden_snapshot_enabled,
+    parse_bounded_cache_bytes, parse_bounded_cache_max,
 };
 use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
@@ -928,6 +929,8 @@ struct OciImageCacheState {
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
     lru: Mutex<BoundedLruKeys>,
+    erofs_max_entries: usize,
+    erofs_max_bytes: u64,
     next_seq: AtomicU64,
 }
 
@@ -939,8 +942,16 @@ impl OciImageCacheState {
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
             lru: Mutex::new(BoundedLruKeys::new(max_entries)),
+            erofs_max_entries: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
+            erofs_max_bytes: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
             next_seq: AtomicU64::new(0),
         }
+    }
+
+    fn with_erofs_limits(mut self, max_entries: usize, max_bytes: u64) -> Self {
+        self.erofs_max_entries = max_entries.max(1);
+        self.erofs_max_bytes = max_bytes;
+        self
     }
 
     fn key_for(normalized_ref: &str) -> String {
@@ -1006,6 +1017,26 @@ impl OciImageCacheState {
             .pin(key.to_owned());
     }
 
+    fn collect_referenced_erofs_layers(&self) -> std::collections::BTreeSet<String> {
+        let mut referenced = std::collections::BTreeSet::new();
+        let Ok(entries) = fs::read_dir(&self.cache_root) else {
+            return referenced;
+        };
+        for entry in entries.flatten() {
+            let record_path = entry.path().join("record.json");
+            let Ok(raw) = fs::read(&record_path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<CustomImageDiskRecord>(&raw) else {
+                continue;
+            };
+            for layer_key in record.erofs_layers {
+                referenced.insert(layer_key);
+            }
+        }
+        referenced
+    }
+
     fn record_and_evict(&self, key: &str) -> Vec<String> {
         let protected: HashSet<String> = self
             .in_flight
@@ -1023,6 +1054,22 @@ impl OciImageCacheState {
             let dir = self.dir_for_key(evicted_key);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&dir);
+        }
+        let referenced_layers = self.collect_referenced_erofs_layers();
+        let stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache(
+            &self.erofs_layer_cache_dir(),
+            &referenced_layers,
+            self.erofs_max_entries,
+            self.erofs_max_bytes,
+        );
+        if stats.evicted_entries > 0 {
+            tracing::info!(
+                evicted_entries = stats.evicted_entries,
+                evicted_bytes = stats.evicted_bytes,
+                retained_entries = stats.retained_entries,
+                retained_bytes = stats.retained_bytes,
+                "evicted unreferenced EROFS layer blobs from shared cache"
+            );
         }
         evicted
     }
@@ -1135,24 +1182,32 @@ fn seal_golden_snapshot_dir_for_publish(
 }
 
 fn stage_cached_oci_image_into_engine_root(
-    cache_dir: &Path,
+    cached: &CachedOciImage,
     engine_root: &Path,
     uid: u32,
     gid: u32,
-) -> Result<PathBuf, WorkerError> {
-    let (custom_dir, created_paths) =
-        stage_custom_oci_image_disk(cache_dir, engine_root).map_err(|err| {
+) -> Result<(PathBuf, Vec<PathBuf>), WorkerError> {
+    let (custom_dir, mut created_paths) =
+        stage_custom_oci_image_disk(&cached.cache_dir, engine_root).map_err(|err| {
             WorkerError::Vmm(format!(
                 "stage cached OCI image {} -> {}: {err}",
-                cache_dir.display(),
+                cached.cache_dir.display(),
                 engine_root.display()
             ))
         })?;
+    let (staged_erofs_layers, erofs_created) =
+        stage_erofs_layer_disks(&cached.erofs_layer_disks, engine_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "stage cached EROFS layers into {}: {err}",
+                engine_root.display()
+            ))
+        })?;
+    created_paths.extend(erofs_created);
     for path in &created_paths {
         crate::fs_guard::chown_no_follow_if_root(path, uid, gid)
             .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", path.display())))?;
     }
-    Ok(custom_dir)
+    Ok((custom_dir, staged_erofs_layers))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1608,12 +1663,28 @@ impl HostedGuestVmmBackend {
             DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
             MAX_OCI_IMAGE_CACHE_MAX_ENTRIES,
         );
+        let erofs_cache_max_entries = parse_bounded_cache_max(
+            std::env::var(CW_METAL_EROFS_CACHE_MAX_ENTRIES_ENV)
+                .ok()
+                .as_deref(),
+            codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
+            codewire_local_vmm::erofs_cache::MAX_EROFS_CACHE_ENTRIES_CAP,
+        );
+        let erofs_cache_max_bytes = parse_bounded_cache_bytes(
+            std::env::var(CW_METAL_EROFS_CACHE_MAX_BYTES_ENV)
+                .ok()
+                .as_deref(),
+            codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
+            MIN_EROFS_CACHE_MAX_BYTES,
+            MAX_EROFS_CACHE_MAX_BYTES,
+        );
         let oci_image_cache = OciImageCacheState::new(
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),
             base_uid.saturating_add(OCI_PULL_UID_OFFSET),
             oci_cache_max_entries,
-        );
+        )
+        .with_erofs_limits(erofs_cache_max_entries, erofs_cache_max_bytes);
         let warm_pull_vm = WarmPullVmState::new(parse_warm_pull_vm_enabled(
             std::env::var(CW_METAL_WARM_PULL_VM_ENABLED_ENV)
                 .ok()
@@ -1996,25 +2067,21 @@ impl HostedGuestVmmBackend {
         let capture_lv_name = dm_thin_capture.as_ref().map(|v| v.lv_name.clone());
         let custom_image = match custom {
             Some(cached) => {
-                let staged_dir = match stage_cached_oci_image_into_engine_root(
-                    &cached.cache_dir,
-                    &engine_root,
-                    uid,
-                    gid,
-                ) {
-                    Ok(dir) => dir,
-                    Err(err) => {
-                        if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
-                            let _ = pool.remove_lv(lv);
+                let (staged_dir, staged_erofs_layers) =
+                    match stage_cached_oci_image_into_engine_root(cached, &engine_root, uid, gid) {
+                        Ok(staged) => staged,
+                        Err(err) => {
+                            if let (Some(pool), Some(lv)) = (&self.dm_thin, &capture_lv_name) {
+                                let _ = pool.remove_lv(lv);
+                            }
+                            let _ = fs::remove_dir_all(&engine_root);
+                            return Err(err);
                         }
-                        let _ = fs::remove_dir_all(&engine_root);
-                        return Err(err);
-                    }
-                };
+                    };
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
-                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
+                    erofs_layer_disks: staged_erofs_layers,
                 })
             }
             None => None,
@@ -3139,15 +3206,15 @@ impl HostedGuestVmmBackend {
 
         let custom_image = match custom {
             Some(cached) => match stage_cached_oci_image_into_engine_root(
-                &cached.cache_dir,
+                cached,
                 &engine_root,
                 spec.uid_slot.uid,
                 spec.uid_slot.gid,
             ) {
-                Ok(staged_dir) => Some(MetalCustomOciImage {
+                Ok((staged_dir, staged_erofs_layers)) => Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
-                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
+                    erofs_layer_disks: staged_erofs_layers,
                 }),
                 Err(err) => {
                     let _ = fs::remove_dir_all(&engine_root);
@@ -3816,22 +3883,19 @@ impl HostedGuestVmmBackend {
         self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)?;
 
         let custom_image = match custom {
-            Some(cached) => match stage_cached_oci_image_into_engine_root(
-                &cached.cache_dir,
-                &engine_root,
-                uid,
-                gid,
-            ) {
-                Ok(staged_dir) => Some(MetalCustomOciImage {
-                    image_ref: cached.image_ref.clone(),
-                    image_disk_dir: staged_dir,
-                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
-                }),
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return Err(err);
+            Some(cached) => {
+                match stage_cached_oci_image_into_engine_root(cached, &engine_root, uid, gid) {
+                    Ok((staged_dir, staged_erofs_layers)) => Some(MetalCustomOciImage {
+                        image_ref: cached.image_ref.clone(),
+                        image_disk_dir: staged_dir,
+                        erofs_layer_disks: staged_erofs_layers,
+                    }),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&engine_root);
+                        return Err(err);
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -4755,8 +4819,8 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
         let custom_image = match &cached_oci {
             Some(cached) => {
-                let staged_dir = stage_cached_oci_image_into_engine_root(
-                    &cached.cache_dir,
+                let (staged_dir, staged_erofs_layers) = stage_cached_oci_image_into_engine_root(
+                    cached,
                     &engine_root,
                     cold_boot_uid,
                     cold_boot_gid,
@@ -4764,7 +4828,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 Some(MetalCustomOciImage {
                     image_ref: cached.image_ref.clone(),
                     image_disk_dir: staged_dir,
-                    erofs_layer_disks: cached.erofs_layer_disks.clone(),
+                    erofs_layer_disks: staged_erofs_layers,
                 })
             }
             None => None,
@@ -6785,6 +6849,76 @@ mod tests {
         assert!(!cache.dir_for_key("key-1").exists());
         assert!(cache.dir_for_key("key-2").exists());
         assert!(cache.dir_for_key("key-3").exists());
+    }
+
+    #[test]
+    fn oci_image_cache_eviction_prunes_orphaned_erofs_layers_while_keeping_shared_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = OciImageCacheState::new(
+            dir.path().join("oci-images"),
+            dir.path().join("oci-images-staging"),
+            230_000,
+            2,
+        )
+        .with_erofs_limits(3, 64 * 1024);
+        let erofs_dir = cache.erofs_layer_cache_dir();
+        fs::create_dir_all(&erofs_dir).unwrap();
+
+        let shared_base = "a".repeat(64);
+        let unique_1 = "1".repeat(64);
+        let unique_2 = "2".repeat(64);
+        let unique_3 = "3".repeat(64);
+        for digest in [&shared_base, &unique_1, &unique_2, &unique_3] {
+            let p = erofs_dir.join(format!("{digest}.erofs"));
+            fs::write(&p, vec![0x55_u8; 4096]).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        let write_img = |key: &str, image_ref: &str, layers: Vec<String>| {
+            let entry_dir = cache.dir_for_key(key);
+            fs::create_dir_all(&entry_dir).unwrap();
+            fs::write(entry_dir.join("image.raw"), b"img").unwrap();
+            let rec = CustomImageDiskRecord {
+                format_version: codewire_local_vmm::image_disk::IMAGE_DISK_FORMAT_VERSION,
+                image_reference: image_ref.to_owned(),
+                build_id: format!("build-{key}"),
+                disk_bytes: 4096,
+                erofs_layers: layers,
+            };
+            fs::write(
+                entry_dir.join("record.json"),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        };
+
+        write_img(
+            "img-1",
+            "docker.io/library/app1:latest",
+            vec![shared_base.clone(), unique_1.clone()],
+        );
+        write_img(
+            "img-2",
+            "docker.io/library/app2:latest",
+            vec![shared_base.clone(), unique_2.clone()],
+        );
+        write_img(
+            "img-3",
+            "docker.io/library/app3:latest",
+            vec![shared_base.clone(), unique_3.clone()],
+        );
+
+        assert!(cache.record_and_evict("img-1").is_empty());
+        assert!(cache.record_and_evict("img-2").is_empty());
+        let evicted = cache.record_and_evict("img-3");
+        assert_eq!(evicted, vec!["img-1".to_owned()]);
+
+        // `img-1`'s orphaned unique layer is evicted to satisfy erofs_max_entries=3,
+        // while `shared_base`, `unique_2`, and `unique_3` remain protected.
+        assert!(!erofs_dir.join(format!("{unique_1}.erofs")).exists());
+        assert!(erofs_dir.join(format!("{shared_base}.erofs")).is_file());
+        assert!(erofs_dir.join(format!("{unique_2}.erofs")).is_file());
+        assert!(erofs_dir.join(format!("{unique_3}.erofs")).is_file());
     }
 
     #[test]

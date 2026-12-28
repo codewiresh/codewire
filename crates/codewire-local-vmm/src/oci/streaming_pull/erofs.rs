@@ -137,6 +137,11 @@ pub(super) async fn pull_and_convert_erofs_layers(
     let mut download_indices = Vec::new();
     let mut download_senders = Vec::new();
     let mut uncached_groups = Vec::new();
+    // Deduplicate identical uncached groups within a single image (e.g.
+    // repeated empty layers with identical diff_id) so we download, convert,
+    // and upload each unique EROFS blob only once while keeping every slot in
+    // `ordered_keys`.
+    let mut planned_uncached_keys: BTreeSet<(String, bool)> = BTreeSet::new();
 
     for (group_idx, range) in groups.iter().enumerate() {
         let mut group_diff_ids = Vec::with_capacity(range.len());
@@ -147,6 +152,11 @@ pub(super) async fn pull_and_convert_erofs_layers(
         ordered_keys.push(group_key.clone());
 
         if options.cached_layers.contains(&group_key) {
+            cache_hits += 1;
+            continue;
+        }
+        let preserve_lower_whiteouts = group_idx > 0;
+        if !planned_uncached_keys.insert((group_key.clone(), preserve_lower_whiteouts)) {
             cache_hits += 1;
             continue;
         }
@@ -170,7 +180,7 @@ pub(super) async fn pull_and_convert_erofs_layers(
         uncached_groups.push(PlannedErofsGroup {
             group_idx,
             group_key,
-            preserve_lower_whiteouts: group_idx > 0,
+            preserve_lower_whiteouts,
             layers,
         });
     }
@@ -871,5 +881,192 @@ mod tests {
         );
         assert!(image_dir2.path().join("rootfs.complete").is_file());
         assert_no_temp_erofs_files(image_dir2.path());
+    }
+
+    async fn mount_test_image(
+        server: &MockServer,
+        repo: &str,
+        layers: &[(&[u8], Option<u64>)],
+    ) -> Vec<Sha256Value> {
+        let mut diff_ids = Vec::new();
+        let mut diff_values = Vec::new();
+        let mut layer_descs = Vec::new();
+        let mut mounted_digests = BTreeSet::new();
+        for (raw, expect_hits) in layers {
+            let diff_val = Sha256Value::calculate(raw);
+            diff_values.push(diff_val);
+            diff_ids.push(format!("sha256:{diff_val}"));
+            let gz = gzip(raw);
+            let comp_sha = format!("sha256:{}", Sha256Value::calculate(&gz));
+            if mounted_digests.insert(comp_sha.clone()) {
+                let mut mock = Mock::given(method("GET"))
+                    .and(path(format!("/v2/library/{repo}/blobs/{comp_sha}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("content-length", gz.len().to_string())
+                            .set_body_bytes(gz.clone()),
+                    );
+                if let Some(expected) = expect_hits {
+                    mock = mock.expect(*expected);
+                }
+                mock.mount(server).await;
+            }
+            layer_descs.push(json!({
+                "mediaType": OCI_LAYER_GZIP,
+                "digest": comp_sha,
+                "size": gz.len(),
+            }));
+        }
+        let config_bytes = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids },
+            "config": { "Cmd": ["/bin/sh"] },
+        }))
+        .unwrap();
+        let config_sha = format!("sha256:{}", Sha256Value::calculate(&config_bytes));
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/library/{repo}/blobs/{config_sha}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", config_bytes.len().to_string())
+                    .set_body_bytes(config_bytes.clone()),
+            )
+            .mount(server)
+            .await;
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": config_sha,
+                "size": config_bytes.len(),
+            },
+            "layers": layer_descs,
+        }))
+        .unwrap();
+        let manifest_sha = format!("sha256:{}", Sha256Value::calculate(&manifest_bytes));
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/library/{repo}/manifests/latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_MANIFEST)
+                    .insert_header("docker-content-digest", manifest_sha)
+                    .set_body_bytes(manifest_bytes),
+            )
+            .mount(server)
+            .await;
+        diff_values
+    }
+
+    #[tokio::test]
+    async fn cross_image_shared_base_layers_hit_cache_with_zero_downloads_and_dedup_duplicates() {
+        let server = MockServer::start().await;
+        let base = Url::parse(&server.uri()).unwrap();
+
+        let base0 = tar_entries(&[("etc/os-release", b"ubuntu-24.04")]);
+        let base1 = tar_entries(&[("usr/bin/common", b"shared-runtime")]);
+        let app_a = tar_entries(&[("app/main.py", b"print('a')")]);
+        let app_b = tar_entries(&[("app/main.js", b"console.log('b')")]);
+        let dup_layer = tar_entries(&[("etc/marker", b"same")]);
+
+        // Image A: cold pull downloads all 3 layers (base0, base1, app_a).
+        let diffs_a = mount_test_image(
+            &server,
+            "img-a",
+            &[(&base0, Some(1)), (&base1, Some(1)), (&app_a, Some(1))],
+        )
+        .await;
+
+        let work = tempfile::tempdir().unwrap();
+        let sock_a = work.path().join("vsock-a.sock_7787");
+        let shared_cache = work.path().join("erofs-cache");
+        let key_a =
+            ErofsUploadKey::derive("pull-key-a-1234567890", uuid::Uuid::new_v4(), 1).unwrap();
+        let receiver_a = ErofsUploadReceiver::bind(
+            sock_a.clone(),
+            key_a.clone(),
+            shared_cache.clone(),
+            BTreeSet::new(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let client = PullClient::for_test(
+            base,
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+        )
+        .unwrap();
+        let img_a_dir = tempfile::tempdir().unwrap();
+        let opts_a = ErofsPullOptions {
+            upload_key: key_a,
+            cached_layers: BTreeSet::new(),
+            target: ErofsUploadTarget::UnixSocket(sock_a),
+        };
+        client
+            .pull_and_unpack_with_erofs("img-a:latest", img_a_dir.path(), [0x11; 16], Some(&opts_a))
+            .await
+            .unwrap();
+        let manifest_a = receiver_a.finish().await.unwrap().unwrap();
+        assert_eq!(manifest_a.len(), 3);
+
+        // Image B shares base0 + base1 (must incur 0 registry blob downloads)
+        // and repeats dup_layer twice (must download + upload dup_layer only once).
+        let diffs_b = mount_test_image(
+            &server,
+            "img-b",
+            &[
+                (&base0, Some(0)),
+                (&base1, Some(0)),
+                (&dup_layer, Some(1)),
+                (&app_b, Some(1)),
+                (&dup_layer, Some(1)),
+            ],
+        )
+        .await;
+
+        let cached_hints: BTreeSet<String> =
+            crate::erofs_cache::list_cached_erofs_layers(&shared_cache, 256)
+                .into_iter()
+                .collect();
+        let sock_b = work.path().join("vsock-b.sock_7787");
+        let key_b =
+            ErofsUploadKey::derive("pull-key-b-1234567890", uuid::Uuid::new_v4(), 1).unwrap();
+        let receiver_b = ErofsUploadReceiver::bind(
+            sock_b.clone(),
+            key_b.clone(),
+            shared_cache.clone(),
+            cached_hints.clone(),
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let img_b_dir = tempfile::tempdir().unwrap();
+        let opts_b = ErofsPullOptions {
+            upload_key: key_b,
+            cached_layers: cached_hints,
+            target: ErofsUploadTarget::UnixSocket(sock_b),
+        };
+        client
+            .pull_and_unpack_with_erofs("img-b:latest", img_b_dir.path(), [0x22; 16], Some(&opts_b))
+            .await
+            .unwrap();
+        let manifest_b = receiver_b.finish().await.unwrap().unwrap();
+        let expected_b: Vec<String> = diffs_b
+            .iter()
+            .map(|d| erofs_layer_cache_key(&[*d]).to_string())
+            .collect();
+        assert_eq!(manifest_b, expected_b);
+        assert_eq!(
+            manifest_b[0],
+            erofs_layer_cache_key(&[diffs_a[0]]).to_string()
+        );
+        assert_eq!(
+            manifest_b[1],
+            erofs_layer_cache_key(&[diffs_a[1]]).to_string()
+        );
+        assert_eq!(manifest_b[2], manifest_b[4]);
+        for digest in &manifest_b {
+            assert!(admit_erofs_layer_file(&shared_cache.join(format!("{digest}.erofs"))).is_ok());
+        }
     }
 }

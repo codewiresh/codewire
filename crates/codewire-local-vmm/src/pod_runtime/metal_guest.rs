@@ -1703,6 +1703,53 @@ pub fn stage_custom_oci_image_disk(
     Ok((custom_dir, created_paths))
 }
 
+/// Stage up to `MAX_EROFS_LAYER_DISKS` sealed `.erofs` layer disks into
+/// `<engine_root>/image-disks/erofs-layers/<index>.erofs`.
+///
+/// Hardlinks `0o444` root-owned blobs directly (zero-copy, zero-fsync, shared
+/// host page cache, and safe against concurrent eviction of the shared cache
+/// directory) and omits hardlinked paths from `created_paths` so the caller
+/// never `chown`s the shared root-owned inode. Using per-slot filenames also
+/// gives duplicate-layer OCI images distinct disk paths for Cloud Hypervisor.
+/// Falls back to unsynced CoW reflink/copy + `0o400` on cross-device or
+/// legacy `0o400` blobs.
+pub fn stage_erofs_layer_disks(
+    layer_disks: &[PathBuf],
+    engine_root: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), PodRuntimeError> {
+    if layer_disks.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if layer_disks.len() > codewire_vmm_guest_probe::erofs_layer::MAX_EROFS_LAYER_DISKS {
+        return Err(PodRuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many EROFS layer disks",
+        )));
+    }
+    let image_disks_dir = ensure_private_dir(&engine_root.join("image-disks"))?;
+    let layers_dir = ensure_private_dir(&image_disks_dir.join("erofs-layers"))?;
+    let mut created_paths = vec![image_disks_dir, layers_dir.clone()];
+    let mut staged_paths = Vec::with_capacity(layer_disks.len());
+    for (idx, src_path) in layer_disks.iter().enumerate() {
+        let dst_path = layers_dir.join(format!("{idx}.erofs"));
+        if dst_path.exists() {
+            staged_paths.push(dst_path);
+            continue;
+        }
+        if is_sealed_shared_ro_file(src_path) && fs::hard_link(src_path, &dst_path).is_ok() {
+            staged_paths.push(dst_path);
+            continue;
+        }
+        let src = File::open(src_path)?;
+        let (_target, _mode) =
+            crate::fs_clone::clone_or_copy_unsynced(&src, &dst_path, |_| Ok(()))?;
+        fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
+        created_paths.push(dst_path.clone());
+        staged_paths.push(dst_path);
+    }
+    Ok((staged_paths, created_paths))
+}
+
 /// Path to `<engine_root>/vms/<POD_VM_ID>/disks/state.raw`.
 pub fn metal_hosted_state_disk_path(engine_root: &Path) -> PathBuf {
     engine_root
@@ -2611,6 +2658,46 @@ mod tests {
             !created_oci.contains(&dst_image) && !created_oci.contains(&dst_record),
             "hardlinked shared RO files must not be returned for per-VM chown"
         );
+
+        // Verify per-VM EROFS layer staging hardlinks sealed 0o444 blobs,
+        // gives duplicate layers distinct slot paths, survives cache eviction,
+        // and enforces the 8-layer cap.
+        let erofs_cache = dir.path().join("erofs-layer-cache");
+        fs::create_dir_all(&erofs_cache).unwrap();
+        let layer_a = erofs_cache.join(format!("{}.erofs", "a".repeat(64)));
+        let layer_b = erofs_cache.join(format!("{}.erofs", "b".repeat(64)));
+        fs::write(&layer_a, vec![0xaa_u8; 4096]).unwrap();
+        fs::write(&layer_b, vec![0xbb_u8; 4096]).unwrap();
+        fs::set_permissions(&layer_a, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&layer_b, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let (staged_layers, created_layers) = stage_erofs_layer_disks(
+            &[layer_a.clone(), layer_b.clone(), layer_a.clone()],
+            &engine_root,
+        )
+        .unwrap();
+        assert_eq!(staged_layers.len(), 3);
+        assert_ne!(staged_layers[0], staged_layers[2]);
+        assert_eq!(
+            fs::metadata(&layer_a).unwrap().ino(),
+            fs::metadata(&staged_layers[0]).unwrap().ino()
+        );
+        assert_eq!(
+            fs::metadata(&layer_a).unwrap().ino(),
+            fs::metadata(&staged_layers[2]).unwrap().ino()
+        );
+        assert_eq!(fs::metadata(&layer_a).unwrap().nlink(), 3);
+        assert!(
+            staged_layers.iter().all(|p| !created_layers.contains(p)),
+            "hardlinked shared RO EROFS layers must not be returned for per-VM chown"
+        );
+        // Unlinking from shared cache while staged leaves VM hardlinks intact.
+        fs::remove_file(&layer_a).unwrap();
+        assert_eq!(fs::read(&staged_layers[0]).unwrap(), vec![0xaa_u8; 4096]);
+        assert_eq!(fs::read(&staged_layers[2]).unwrap(), vec![0xaa_u8; 4096]);
+        // Exceeding MAX_EROFS_LAYER_DISKS is rejected.
+        let nine_layers = vec![layer_b; 9];
+        assert!(stage_erofs_layer_disks(&nine_layers, &engine_root).is_err());
 
         let golden_dir = dir.path().join("golden");
         fs::create_dir_all(golden_dir.join("vmm")).unwrap();

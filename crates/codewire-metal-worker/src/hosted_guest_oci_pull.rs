@@ -111,6 +111,7 @@ pub(crate) fn promote_staged_erofs_layers(
         let dst = shared_erofs_cache_dir.join(&filename);
         if dst.exists() {
             let _ = fs::remove_file(&src);
+            codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
         } else {
             fs::rename(&src, &dst).map_err(|err| {
                 WorkerError::Vmm(format!(
@@ -119,6 +120,7 @@ pub(crate) fn promote_staged_erofs_layers(
                     dst.display()
                 ))
             })?;
+            codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
             promoted += 1;
         }
     }

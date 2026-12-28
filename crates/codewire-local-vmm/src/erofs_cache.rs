@@ -8,16 +8,18 @@
 //!   into Phase-2 guests via `virtio-blk` (`readonly=on,direct=off`, host page
 //!   cache).
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::erofs_layer::{
     EROFS_BLOCK_SIZE, EROFS_LAYER_HEADER_LEN, EROFS_UPLOAD_ACK_ERR, EROFS_UPLOAD_ACK_OK,
-    EROFS_UPLOAD_LAYER_MAGIC, EROFS_UPLOAD_MANIFEST_MAGIC, ErofsUploadKey, MAX_EROFS_LAYER_DISKS,
-    is_valid_layer_digest,
+    EROFS_UPLOAD_LAYER_MAGIC, EROFS_UPLOAD_MANIFEST_MAGIC, ErofsUploadKey,
+    MAX_CACHED_EROFS_LAYERS_HINT, MAX_EROFS_LAYER_DISKS, is_valid_layer_digest,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -31,17 +33,39 @@ use crate::image_disk::ImageDiskError;
 /// opaque `<digest>.erofs` blobs ready for host cache promotion.
 pub const STAGED_EROFS_LAYERS_DIR: &str = "erofs-layers";
 
-/// List up to `limit` valid cached `<digest>.erofs` layer keys in `cache_dir`.
-/// Never follows symlinks or parses file contents.
-pub fn list_cached_erofs_layers(cache_dir: &Path, limit: usize) -> Vec<String> {
+/// Default maximum number of `.erofs` layer blobs retained in the shared
+/// host cache before unreferenced LRU blobs are evicted.
+pub const DEFAULT_MAX_EROFS_CACHE_ENTRIES: usize = MAX_CACHED_EROFS_LAYERS_HINT;
+
+/// Hard upper bound on configurable `.erofs` cache entry count.
+pub const MAX_EROFS_CACHE_ENTRIES_CAP: usize = 1024;
+
+/// Default maximum total bytes retained in the shared host `.erofs` layer
+/// cache (32 GiB) before unreferenced LRU blobs are evicted.
+pub const DEFAULT_MAX_EROFS_CACHE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Summary returned by [`evict_erofs_layer_cache`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ErofsEvictionStats {
+    pub evicted_entries: usize,
+    pub evicted_bytes: u64,
+    pub retained_entries: usize,
+    pub retained_bytes: u64,
+}
+
+struct CachedErofsEntry {
+    digest: String,
+    path: PathBuf,
+    size_bytes: u64,
+    mtime: SystemTime,
+}
+
+fn scan_cached_erofs_entries(cache_dir: &Path) -> Vec<CachedErofsEntry> {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return Vec::new();
     };
-    let mut keys = Vec::new();
+    let mut found = Vec::new();
     for entry in entries.flatten() {
-        if keys.len() >= limit {
-            break;
-        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -53,18 +77,58 @@ pub fn list_cached_erofs_layers(cache_dir: &Path, limit: usize) -> Vec<String> {
             continue;
         }
         let path = entry.path();
-        if admit_erofs_layer_file(&path).is_ok() {
-            keys.push(digest.to_owned());
+        if let Ok((size_bytes, mtime)) = admit_erofs_layer_file_meta(&path) {
+            found.push(CachedErofsEntry {
+                digest: digest.to_owned(),
+                path,
+                size_bytes,
+                mtime,
+            });
         }
     }
+    found
+}
+
+/// List up to `limit` valid cached `<digest>.erofs` layer keys in `cache_dir`,
+/// prioritizing the most-recently-used entries by mtime so hot shared base
+/// layers stay in the Phase-1 hint set even when the cache holds more than
+/// `limit` entries. Never follows symlinks or parses file contents.
+pub fn list_cached_erofs_layers(cache_dir: &Path, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut entries = scan_cached_erofs_entries(cache_dir);
+    entries.sort_by(|a, b| {
+        Reverse(a.mtime)
+            .cmp(&Reverse(b.mtime))
+            .then_with(|| a.digest.cmp(&b.digest))
+    });
+    entries.truncate(limit);
+    let mut keys: Vec<String> = entries.into_iter().map(|e| e.digest).collect();
     keys.sort();
     keys
 }
 
-/// Admit an opaque read-only `.erofs` layer file without parsing it.
-/// Fails closed on symlinks, non-regular files, writable permissions, empty
-/// files, or non-4 KiB-aligned sizes.
-pub fn admit_erofs_layer_file(path: &Path) -> Result<u64, ImageDiskError> {
+/// Best-effort mtime refresh on an admitted opaque `.erofs` layer file without
+/// following symlinks or opening for write. Keeps hot shared base layers at
+/// the front of the LRU across cross-image hits.
+pub fn touch_erofs_layer_file(path: &Path) {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return;
+    };
+    if let Ok(meta) = file.metadata()
+        && meta.file_type().is_file()
+    {
+        // Best-effort: fails with EPERM when called by a non-owner UID.
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn admit_erofs_layer_file_meta(path: &Path) -> Result<(u64, SystemTime), ImageDiskError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -87,11 +151,19 @@ pub fn admit_erofs_layer_file(path: &Path) -> Result<u64, ImageDiskError> {
             "EROFS layer size must be a positive multiple of 4096 bytes".to_owned(),
         ));
     }
-    Ok(len)
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+    Ok((len, mtime))
+}
+
+/// Admit an opaque read-only `.erofs` layer file without parsing it.
+/// Fails closed on symlinks, non-regular files, writable permissions, empty
+/// files, or non-4 KiB-aligned sizes.
+pub fn admit_erofs_layer_file(path: &Path) -> Result<u64, ImageDiskError> {
+    admit_erofs_layer_file_meta(path).map(|(len, _)| len)
 }
 
 /// Resolve and admit the ordered `<= 8` `.erofs` layer disk paths for a custom
-/// OCI image from `cache_dir`.
+/// OCI image from `cache_dir`, refreshing mtime on each hit for LRU ordering.
 pub fn admit_erofs_layer_disks(
     cache_dir: &Path,
     layer_keys: &[String],
@@ -108,9 +180,65 @@ pub fn admit_erofs_layer_disks(
         }
         let path = cache_dir.join(format!("{key}.erofs"));
         admit_erofs_layer_file(&path)?;
+        touch_erofs_layer_file(&path);
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Enforce entry-count and byte-budget bounds on `cache_dir` by evicting the
+/// oldest-mtime unreferenced `.erofs` layer blobs first.
+///
+/// Layer digests in `protected_keys` (referenced by currently cached OCI
+/// images) are never evicted even when total cache size exceeds the limits.
+/// Unreferenced blobs are kept warm while within `(max_entries, max_bytes)` so
+/// shared base layers continue serving cross-image hits after image eviction.
+/// Never follows symlinks or parses `.erofs` contents.
+pub fn evict_erofs_layer_cache(
+    cache_dir: &Path,
+    protected_keys: &BTreeSet<String>,
+    max_entries: usize,
+    max_bytes: u64,
+) -> ErofsEvictionStats {
+    let entries = scan_cached_erofs_entries(cache_dir);
+    let mut total_entries = entries.len();
+    let mut total_bytes: u64 = entries
+        .iter()
+        .fold(0_u64, |acc, e| acc.saturating_add(e.size_bytes));
+
+    let mut evictable: Vec<CachedErofsEntry> = entries
+        .into_iter()
+        .filter(|e| !protected_keys.contains(&e.digest))
+        .collect();
+    evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.digest.cmp(&b.digest)));
+
+    let mut evicted_entries = 0_usize;
+    let mut evicted_bytes = 0_u64;
+    for entry in evictable {
+        if total_entries <= max_entries && total_bytes <= max_bytes {
+            break;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_entries = total_entries.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+                evicted_entries += 1;
+                evicted_bytes = evicted_bytes.saturating_add(entry.size_bytes);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                total_entries = total_entries.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+            }
+            Err(_) => {}
+        }
+    }
+
+    ErofsEvictionStats {
+        evicted_entries,
+        evicted_bytes,
+        retained_entries: total_entries,
+        retained_bytes: total_bytes,
+    }
 }
 
 /// Background host-side receiver for opaque `.erofs` layer blobs uploaded by a
@@ -441,5 +569,107 @@ mod tests {
         );
         assert!(!staging2.join(format!("{d2}.erofs")).exists());
         let _ = receiver2.finish().await.unwrap();
+    }
+
+    fn write_sealed_opaque_layer(dir: &Path, label: &str, blocks: usize, age_secs: u64) -> String {
+        let digest = erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())]).to_string();
+        let path = dir.join(format!("{digest}.erofs"));
+        // Opaque non-EROFS bytes prove the host never parses `.erofs` contents.
+        fs::write(&path, vec![0x5a_u8; blocks * 4096]).unwrap();
+        let ts = SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        fs::File::open(&path).unwrap().set_modified(ts).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        digest
+    }
+
+    #[test]
+    fn list_cached_erofs_layers_ranks_mru_ignores_invalid_entries_and_touch_promotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("erofs-layer-cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let oldest = write_sealed_opaque_layer(&cache, "oldest", 1, 500);
+        let d2 = write_sealed_opaque_layer(&cache, "d2", 1, 400);
+        let d3 = write_sealed_opaque_layer(&cache, "d3", 1, 300);
+        let d4 = write_sealed_opaque_layer(&cache, "d4", 1, 200);
+        let newest = write_sealed_opaque_layer(&cache, "newest", 1, 100);
+
+        // Invalid entries must be ignored fail-closed without parsing.
+        let bad_writable = cache.join(format!("{}.erofs", "1".repeat(64)));
+        fs::write(&bad_writable, vec![0x11_u8; 4096]).unwrap();
+        fs::set_permissions(&bad_writable, fs::Permissions::from_mode(0o644)).unwrap();
+        let bad_unaligned = cache.join(format!("{}.erofs", "2".repeat(64)));
+        fs::write(&bad_unaligned, vec![0x22_u8; 1024]).unwrap();
+        fs::set_permissions(&bad_unaligned, fs::Permissions::from_mode(0o444)).unwrap();
+        let bad_symlink = cache.join(format!("{}.erofs", "3".repeat(64)));
+        std::os::unix::fs::symlink(cache.join(format!("{newest}.erofs")), &bad_symlink).unwrap();
+        fs::write(cache.join("not-a-digest.erofs"), vec![0x33_u8; 4096]).unwrap();
+
+        let top3 = list_cached_erofs_layers(&cache, 3);
+        let mut expected = vec![d3.clone(), d4.clone(), newest.clone()];
+        expected.sort();
+        assert_eq!(top3, expected);
+        assert!(!top3.contains(&oldest));
+        assert!(!top3.contains(&d2));
+
+        // Admitting the oldest layer refreshes its mtime so it promotes into the top 3.
+        let admitted = admit_erofs_layer_disks(&cache, std::slice::from_ref(&oldest)).unwrap();
+        assert_eq!(admitted, vec![cache.join(format!("{oldest}.erofs"))]);
+        let top3_after = list_cached_erofs_layers(&cache, 3);
+        assert!(top3_after.contains(&oldest));
+        assert!(top3_after.contains(&newest));
+        assert!(top3_after.contains(&d4));
+        assert!(!top3_after.contains(&d3));
+
+        // More than MAX_EROFS_LAYER_DISKS is rejected fail-closed.
+        let nine = vec![newest; MAX_EROFS_LAYER_DISKS + 1];
+        assert!(admit_erofs_layer_disks(&cache, &nine).is_err());
+    }
+
+    #[test]
+    fn evict_erofs_layer_cache_enforces_entry_and_byte_bounds_and_protects_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("erofs-layer-cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let k_oldest_protected = write_sealed_opaque_layer(&cache, "prot", 2, 500); // 8 KiB
+        let k_old_orphan = write_sealed_opaque_layer(&cache, "orphan-old", 2, 400); // 8 KiB
+        let k_mid_orphan = write_sealed_opaque_layer(&cache, "orphan-mid", 2, 300); // 8 KiB
+        let k_new_orphan = write_sealed_opaque_layer(&cache, "orphan-new", 2, 100); // 8 KiB
+
+        let protected = BTreeSet::from([k_oldest_protected.clone()]);
+
+        // Within both bounds: nothing evicted (unreferenced layers stay warm).
+        let noop = evict_erofs_layer_cache(&cache, &protected, 4, 32 * 1024);
+        assert_eq!(noop.evicted_entries, 0);
+        assert_eq!(noop.retained_entries, 4);
+        assert_eq!(noop.retained_bytes, 32 * 1024);
+
+        // Entry cap = 3 evicts the oldest *unreferenced* blob, keeping protected oldest.
+        let by_entries = evict_erofs_layer_cache(&cache, &protected, 3, 64 * 1024);
+        assert_eq!(by_entries.evicted_entries, 1);
+        assert_eq!(by_entries.evicted_bytes, 8192);
+        assert_eq!(by_entries.retained_entries, 3);
+        assert!(cache.join(format!("{k_oldest_protected}.erofs")).is_file());
+        assert!(!cache.join(format!("{k_old_orphan}.erofs")).exists());
+        assert!(cache.join(format!("{k_mid_orphan}.erofs")).is_file());
+        assert!(cache.join(format!("{k_new_orphan}.erofs")).is_file());
+
+        // Byte cap = 16 KiB evicts the next oldest unreferenced blob (`k_mid_orphan`).
+        let by_bytes = evict_erofs_layer_cache(&cache, &protected, 10, 16 * 1024);
+        assert_eq!(by_bytes.evicted_entries, 1);
+        assert_eq!(by_bytes.evicted_bytes, 8192);
+        assert_eq!(by_bytes.retained_entries, 2);
+        assert_eq!(by_bytes.retained_bytes, 16 * 1024);
+        assert!(!cache.join(format!("{k_mid_orphan}.erofs")).exists());
+        assert!(cache.join(format!("{k_oldest_protected}.erofs")).is_file());
+        assert!(cache.join(format!("{k_new_orphan}.erofs")).is_file());
+
+        // Even with cap = 0, protected referenced layers are never evicted.
+        let zero_cap = evict_erofs_layer_cache(&cache, &protected, 0, 0);
+        assert_eq!(zero_cap.evicted_entries, 1);
+        assert_eq!(zero_cap.retained_entries, 1);
+        assert!(cache.join(format!("{k_oldest_protected}.erofs")).is_file());
+        assert!(!cache.join(format!("{k_new_orphan}.erofs")).exists());
     }
 }
