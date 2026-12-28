@@ -422,6 +422,58 @@ grep -Fq 'codewire-support-signing.pub' "$ws_pin_step" ||
   fail 'workspace image pin proof step does not load protected-base codewire-support-signing.pub'
 grep -Fq 'verify-offline' "$ws_pin_step" ||
   fail 'workspace image pin proof step does not invoke workspace-image-pin.py verify-offline'
+grep -Fq -- '--head-sha' "$ws_pin_step" ||
+  fail 'workspace image pin proof step does not pass --head-sha for merge-base comparison'
+
+# Protected-base CLI flag guard: on merge-queue batch pushes, Forgejo runs the
+# candidate source-approval.yml against workspace-image-pin.py from protected
+# base (origin/main). Verify every flag source-approval.yml passes to
+# verify-offline is accepted by workspace-image-pin.py (and by origin/main's
+# copy when origin/main is available), so cross-base flag drift fails fast here
+# instead of bouncing a merge-queue batch.
+python3 -I - "$ws_pin_step" "$ROOT/scripts/ci/images/workspace-image-pin.py" "$ROOT" "$FIXTURE/base-repo/scripts/ci/images/workspace-image-pin.py" <<'PY' ||
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+step_path, tool_path, repo_root, base_tmp = (
+    Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
+)
+step_text = step_path.read_text(encoding="utf-8")
+passed_flags = sorted(set(re.findall(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]+)", step_text)))
+assert passed_flags, "extracted no CLI flags from workspace image pin proof step"
+
+
+def check_tool_accepts(script: Path, label: str) -> None:
+    help_proc = subprocess.run(
+        [sys.executable, "-I", "-B", str(script), "verify-offline", "--help"],
+        capture_output=True, text=True, check=False,
+    )
+    assert help_proc.returncode == 0, f"{label} verify-offline --help failed: {help_proc.stderr}"
+    accepted = set(re.findall(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]+)", help_proc.stdout))
+    missing = [flag for flag in passed_flags if flag not in accepted]
+    assert not missing, (
+        f"source-approval.yml passes unsupported flag(s) {missing} to {label} "
+        "workspace-image-pin.py verify-offline; land the flag in workspace-image-pin.py "
+        "on main first before wiring it in source-approval.yml"
+    )
+
+
+check_tool_accepts(tool_path, "working-tree")
+
+# When origin/main is available in the repo, verify protected base also accepts
+# every flag so a single-PR workflow+flag change cannot bounce the merge queue.
+base_blob = subprocess.run(
+    ["git", "-C", str(repo_root), "show", "origin/main:scripts/ci/images/workspace-image-pin.py"],
+    capture_output=True, text=True, check=False,
+)
+if base_blob.returncode == 0 and base_blob.stdout:
+    base_tmp.parent.mkdir(parents=True, exist_ok=True)
+    base_tmp.write_text(base_blob.stdout, encoding="utf-8")
+    check_tool_accepts(base_tmp, "origin/main")
+PY
+  fail 'protected-base workspace-image-pin.py CLI flag guard failed'
 
 egress_pin_step="$FIXTURE/egress-pin-step.sh"
 awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ { found = 1; next }
@@ -603,12 +655,16 @@ def run_step(
     cand_text: str | None,
     cand_bundle: bytes | None,
     *,
+    base_text: str | None = None,
     base_bundle: bytes | None = None,
     cand_pub: Path | None = None,
     symlink_cand_pin: bool = False,
     symlink_cand_bundle: bool = False,
     symlink_tool: bool = False,
     symlink_pub: bool = False,
+    history_src: Path | None = None,
+    base_sha_env: str | None = None,
+    head_sha_env: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     ws = root / name
     if ws.exists():
@@ -619,9 +675,11 @@ def run_step(
     (ws / "candidate/crates/codewire-workspace-image/src").mkdir(parents=True)
     (ws / "candidate/scripts/ci/images").mkdir(parents=True)
     (ws / "candidate/scripts/ci/trust").mkdir(parents=True)
-    shutil.copytree(history, ws / ".content-scan")
+    shutil.copytree(history_src or history, ws / ".content-scan")
 
-    (ws / ".source-approval-base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+    (ws / ".source-approval-base" / mod.PIN).write_text(
+        base_pin_text if base_text is None else base_text, encoding="utf-8",
+    )
     if base_bundle is not None:
         (ws / ".source-approval-base" / mod.PIN_BUNDLE).write_bytes(base_bundle)
     tool_dst = ws / ".source-approval-base/scripts/ci/images/workspace-image-pin.py"
@@ -654,7 +712,9 @@ def run_step(
 
     env = dict(os.environ)
     env["GITHUB_WORKSPACE"] = str(ws)
-    env["BASE_SHA"] = base_sha
+    env["BASE_SHA"] = base_sha_env or base_sha
+    if head_sha_env is not None:
+        env["HEAD_SHA"] = head_sha_env
     return subprocess.run(
         ["bash", "-euo", "pipefail", str(step_path)],
         cwd=ws, env=env, capture_output=True, text=True,
@@ -719,6 +779,46 @@ res = run_step("symlink-tool", valid_cand_text, valid_cand_bundle, symlink_tool=
 assert res.returncode == 65, f"symlinked base tool exited {res.returncode}, expected 65"
 res = run_step("symlink-pub", valid_cand_text, valid_cand_bundle, symlink_pub=True)
 assert res.returncode == 65, f"symlinked base pubkey exited {res.returncode}, expected 65"
+
+# Stale-base PR after pin-bot rotates main: unrelated PR passes, while any PR
+# that modifies pin.rs or pin.sigstore.json still fails closed.
+stale_history = root / "stale-history"
+shutil.copytree(history, stale_history)
+(stale_history / "crates/codewire-workspace-image/src").mkdir(parents=True, exist_ok=True)
+(stale_history / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+(stale_history / mod.PIN_BUNDLE).write_bytes(base_bundle_bytes)
+old_main = commit_all(stale_history, "main with old pin")
+git(stale_history, "checkout", "-q", "-b", "unrelated-pr", old_main)
+(stale_history / "README.md").write_text("unrelated\n", encoding="utf-8")
+unrelated_head = commit_all(stale_history, "docs: unrelated")
+git(stale_history, "checkout", "-q", "main")
+(stale_history / mod.PIN).write_text(valid_cand_text, encoding="utf-8")
+(stale_history / mod.PIN_BUNDLE).write_bytes(valid_cand_bundle)
+rotated_main = commit_all(stale_history, "chore: rotate workspace pin")
+
+res = run_step(
+    "stale-base-unrelated",
+    base_pin_text,
+    base_bundle_bytes,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_src=stale_history,
+    base_sha_env=rotated_main,
+    head_sha_env=unrelated_head,
+)
+assert res.returncode == 0 and "unchanged from base" in res.stdout, f"{res.stdout}{res.stderr}"
+
+res = run_step(
+    "stale-base-tampered",
+    render_pin(stale_history, OTHER_DIGEST, base_sha, [OLD_DIGEST]),
+    sign_sigstore_bundle(base_priv, base_pub, OTHER_DIGEST, base_sha),
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_src=stale_history,
+    base_sha_env=rotated_main,
+    head_sha_env=unrelated_head,
+)
+assert res.returncode != 0 and "previous digest did not rotate cleanly from base" in res.stderr, res.stderr
 PY
   fail 'workspace image pin offline proof cases failed'
 

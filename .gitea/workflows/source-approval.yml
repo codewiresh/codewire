@@ -186,14 +186,14 @@ jobs:
           }
           fetch_scan_refs --depth=50
           need_unshallow=false
-          if ! git -c core.hooksPath=/dev/null merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1; then
+          mb="$(git -c core.hooksPath=/dev/null merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true)"
+          if [[ -z "$mb" ]]; then
             need_unshallow=true
-          fi
-          # A changed workspace image pin verifies SOURCE_SHA ancestry against
-          # BASE_SHA; unshallow BASE_SHA when the pin file changed.
-          base_pin="$GITHUB_WORKSPACE/.source-approval-base/crates/codewire-workspace-image/src/pin.rs"
-          cand_pin="$GITHUB_WORKSPACE/candidate/crates/codewire-workspace-image/src/pin.rs"
-          if [ -f "$base_pin" ] && [ -f "$cand_pin" ] && ! cmp -s "$base_pin" "$cand_pin"; then
+          elif ! git -c core.hooksPath=/dev/null diff --quiet "$mb" "$HEAD_SHA" -- \
+            crates/codewire-workspace-image/src/pin.rs \
+            crates/codewire-workspace-image/pin.sigstore.json; then
+            # A changed workspace image pin verifies SOURCE_SHA ancestry against
+            # BASE_SHA; unshallow BASE_SHA when the PR modified the pin or bundle.
             need_unshallow=true
           fi
           if [ "$need_unshallow" = true ]; then
@@ -368,6 +368,7 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
         run: |
           set -euo pipefail
           base="$GITHUB_WORKSPACE/.source-approval-base"
@@ -383,6 +384,9 @@ jobs:
           history_args=()
           if [[ -d "$GITHUB_WORKSPACE/.content-scan" && -n "${BASE_SHA:-}" ]]; then
             history_args=(--history "$GITHUB_WORKSPACE/.content-scan" --base-sha "$BASE_SHA")
+            if [[ -n "${HEAD_SHA:-}" ]]; then
+              history_args+=(--head-sha "$HEAD_SHA")
+            fi
           fi
           python3 -I -B "$tool" verify-offline \
             --base "$base" \
