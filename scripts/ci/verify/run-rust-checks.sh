@@ -41,6 +41,7 @@ features_target="${RUST_CHECKS_FEATURES_TARGET_DIR:-$CARGO_TARGET_DIR/features-c
 darwin_target="${RUST_CHECKS_DARWIN_TARGET_DIR:-$CARGO_TARGET_DIR/darwin}"
 cw_darwin_target="${RUST_CHECKS_CW_DARWIN_TARGET_DIR:-$CARGO_TARGET_DIR/cw-darwin}"
 desktop_target="${CODEWIRE_DESKTOP_CHECK_TARGET_DIR:-$CARGO_TARGET_DIR/desktop}"
+orchestration_stack_target="${RUST_CHECKS_ORCHESTRATION_STACK_TARGET_DIR:-$CARGO_TARGET_DIR/orchestration-stack}"
 readonly ARTIFACT_DESKTOP_SELECTION='|valid:v3|rust_pkg_codewire_desktop|complete|'
 logs="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rust-checks.XXXXXX")"
 names=()
@@ -100,6 +101,15 @@ if [ "${CW_PACKAGE_SELECTED:-}" = true ]; then
   phase 'cw Darwin cross-check' env CARGO_TARGET_DIR="$cw_darwin_target" \
     CARGO_ZIGBUILD_CACHE_DIR="$cw_darwin_target" \
     scripts/ci/verify/check-darwin-cross.sh --cli
+fi
+
+if selected rust_pkg_codewire_orchestration \
+    || selected rust_pkg_codewire_orchestration_worker \
+    || selected rust_pkg_codewire_server_core \
+    || selected rust_workspace \
+    || selected contracts_proto; then
+  phase 'orchestration stack frames' env CARGO_TARGET_DIR="$orchestration_stack_target" \
+    python3 -I -B scripts/ci/verify/check-orchestration-stack-frames.py --build
 fi
 
 joined="$(printf '%s, ' "${names[@]}")"

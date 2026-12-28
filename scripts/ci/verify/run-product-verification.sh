@@ -1070,6 +1070,7 @@ run_ci_script_tests() {
   scripts/ci/tests/test-build-runner-measure.sh
   scripts/ci/tests/test-bound-cargo-jobs.sh
   scripts/ci/tests/test-run-rust-checks.sh
+  python3 -I -B scripts/ci/tests/test-check-orchestration-stack-frames.py
   scripts/ci/tests/test-fetch-test-archive-extract.sh
   scripts/ci/tests/test-place-build-source.sh
   python3 -B scripts/ci/tests/test-last-scheduled-run.py

@@ -1127,7 +1127,8 @@ run_paths_case bound_cargo_jobs_fixture pull_request refs/pull/3102/head false \
 run_paths_case build_once_fixtures pull_request refs/pull/3494/head false \
   'policy security security_js' \
   scripts/ci/tests/test-build-once.sh scripts/ci/tests/test-heavy-unit-rustc.sh \
-  scripts/ci/tests/test-run-rust-checks.sh
+  scripts/ci/tests/test-run-rust-checks.sh \
+  scripts/ci/tests/test-check-orchestration-stack-frames.py
 # A test job's merged source and its fixture select Policy, which runs them (#5146).
 run_paths_case merged_source_placement pull_request refs/pull/5228/head false \
   'policy security security_js' \
@@ -1143,6 +1144,9 @@ run_paths_case build_once_builder pull_request refs/pull/3356/head false \
 run_paths_case rust_checks_script pull_request refs/pull/3451/head false \
   'policy rust rust_workspace security security_js' \
   scripts/ci/verify/run-rust-checks.sh
+run_paths_case orchestration_stack_gate_script pull_request refs/pull/8966/head false \
+  'policy rust rust_pkg_codewire_orchestration security security_js' \
+  scripts/ci/verify/check-orchestration-stack-frames.py
 run_paths_case build_once_jobserver pull_request refs/pull/3452/head false \
   'confidential_script_tests deploy go_consumer_interop go_support policy release rust rust_workspace security security_js' \
   scripts/ci/setup/jobserver.py

@@ -2673,6 +2673,13 @@ if [ "$event_selected" = false ]; then
         select_token security
         recognized=true
         ;;
+      scripts/ci/verify/check-orchestration-stack-frames.py)
+        select_token policy
+        select_token rust
+        select_token rust_pkg_codewire_orchestration
+        select_token security
+        recognized=true
+        ;;
       scripts/ci/setup/cpu-share.sh|scripts/ci/setup/slice-nextest-archive.py)
         # A metal guest's share of the host sizes the Rust builds, the test
         # threads and the database lanes, and slice-nextest-archive.py produces
@@ -2692,7 +2699,8 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-build-once.sh|\
       scripts/ci/tests/test-heavy-unit-rustc.sh|\
       scripts/ci/tests/test-place-build-source.sh|\
-      scripts/ci/tests/test-run-rust-checks.sh)
+      scripts/ci/tests/test-run-rust-checks.sh|\
+      scripts/ci/tests/test-check-orchestration-stack-frames.py)
         select_token policy
         select_token security
         recognized=true
