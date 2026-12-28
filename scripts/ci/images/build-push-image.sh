@@ -23,6 +23,7 @@ require_existing_source_image="${REQUIRE_EXISTING_SOURCE_IMAGE:-0}"
 sccache_mode="${CODEWIRE_SCCACHE_MODE:-disabled}"
 layer_cache_mode="${CODEWIRE_BUILDKIT_CACHE_MODE:-local}"
 build_runtime_set="${CODEWIRE_BUILD_RUNTIME_SET:-0}"
+runtime_proto_primer="${CODEWIRE_RUNTIME_PROTO_PRIMER:-1}"
 
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 # Harbor is the only registry: publication targets the codewire/ project and
@@ -132,6 +133,14 @@ case "$build_runtime_set" in
   0|1) ;;
   *)
     echo 'CODEWIRE_BUILD_RUNTIME_SET must be 0 or 1' >&2
+    exit 2
+    ;;
+esac
+
+case "$runtime_proto_primer" in
+  0|1) ;;
+  *)
+    echo 'CODEWIRE_RUNTIME_PROTO_PRIMER must be 0 or 1' >&2
     exit 2
     ;;
 esac
@@ -1036,7 +1045,7 @@ if [ "$build_runtime_set" = 1 ]; then
       esac
     done
 
-    if [ "$proto_consumers_missing" -ge 2 ]; then
+    if [ "$runtime_proto_primer" = 1 ] && [ "$proto_consumers_missing" -ge 2 ]; then
       if [ "$has_missing_mesh" = 1 ]; then
         primer_target=mesh
       elif [ "$has_missing_dashboard" = 1 ]; then

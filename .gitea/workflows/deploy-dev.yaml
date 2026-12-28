@@ -68,6 +68,7 @@ jobs:
       metal_worker_image_fingerprint: ${{ steps.select.outputs.metal_worker_image_fingerprint }}
       trustee_custody_image_fingerprint: ${{ steps.select.outputs.trustee_custody_image_fingerprint }}
       workspace_disk_image_fingerprint: ${{ steps.select.outputs.workspace_disk_image_fingerprint }}
+      proto_primer_needed: ${{ steps.select.outputs.proto_primer_needed }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -116,6 +117,23 @@ jobs:
             --plan "$plan" \
             --head "$GITHUB_SHA" \
             --head-tree "$(git rev-parse "$GITHUB_SHA^{tree}")"
+          # Only prime codewire-proto serially in build-service-images (#8397)
+          # when baseline validation failed or codewire-proto / toolchain inputs
+          # changed since the deployed baseline. When unchanged, codewire-proto
+          # hits warm sccache and all missing service targets can Bake together.
+          proto_primer_needed=true
+          if jq -e '.baseline.validation.valid == true and ((.baseline.validation.reasons // []) | length == 0)' "$plan" >/dev/null 2>&1; then
+            baseline_commit="$(jq -r '.baseline.baseline_commit // empty' "$plan")"
+            if [[ "$baseline_commit" =~ ^[0-9a-f]{40}$ ]] \
+                && git cat-file -e "$baseline_commit^{commit}" 2>/dev/null \
+                && diff_paths="$(git diff --name-only "$baseline_commit..$GITHUB_SHA" -- \
+                  proto crates/codewire-proto Cargo.toml Cargo.lock rust-toolchain.toml \
+                  deployments/docker/rust-base.Dockerfile scripts/ci/images/run-rust-build.sh 2>/dev/null)" \
+                && [ -z "$diff_paths" ]; then
+              proto_primer_needed=false
+            fi
+          fi
+          echo "proto_primer_needed=$proto_primer_needed" >>"$GITHUB_OUTPUT"
 
       - name: Remove untrusted deployed-source candidate
         if: ${{ always() }}
@@ -209,6 +227,7 @@ jobs:
           CODEWIRE_IMAGE_STATE_DERP: ${{ needs.deploy-selection.outputs.derp_image_state }}
           CODEWIRE_IMAGE_STATE_SERVICES: ${{ needs.deploy-selection.outputs.services_image_state }}
           CODEWIRE_IMAGE_STATE_MESH: ${{ needs.deploy-selection.outputs.mesh_image_state }}
+          CODEWIRE_RUNTIME_PROTO_PRIMER: ${{ needs.deploy-selection.outputs.proto_primer_needed == 'false' && '0' || '1' }}
         run: scripts/ci/images/build-push-runtime-images.sh services
 
       - name: Remove the protected R2 compiler-cache credential
@@ -1037,16 +1056,18 @@ jobs:
   # deployments/k8s/metal-worker/kustomization.yaml decides what a deployment
   # runs. Its fingerprint is the metal-worker crate's own closure and its
   # Dockerfile, so it builds rarely, and only on the run that holds the
-  # delivery turn, so a deferred or replaced commit never builds. It consumes
-  # nothing from publish-runtime-images, so it starts in parallel right after
-  # dev-delivery-turn.
+  # delivery turn, so a deferred or replaced commit never builds. Wait for
+  # publish-runtime-images (as build-kvm-device-plugin-image and
+  # build-trustee-custody-image do) so it does not compete with
+  # build-service-images and build-daemon-image for the trusted BuildKit
+  # builder's two parallel slots.
   build-metal-worker-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the metal-worker image
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn]
+    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.metal_worker_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.metal-worker_candidate_ref }}

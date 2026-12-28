@@ -335,6 +335,7 @@ run_protected_build() {
     CODEWIRE_PROVENANCE_BUILDER_ID="$PROVENANCE_BUILDER_ID" \
     CODEWIRE_SCCACHE_MODE="${CODEWIRE_SCCACHE_MODE:-local}" \
     CODEWIRE_BUILD_RUNTIME_SET="$build_runtime_set" \
+    CODEWIRE_RUNTIME_PROTO_PRIMER="${CODEWIRE_RUNTIME_PROTO_PRIMER:-1}" \
     scripts/ci/images/build-push-image.sh "$image_name" "$dockerfile" "$context"
 }
 

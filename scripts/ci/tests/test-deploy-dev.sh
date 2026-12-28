@@ -250,6 +250,12 @@ for half in "$service_job" "$daemon_job"; do
   grep -Fxq "      CODEWIRE_IN_JOB_BUILD: \${{ vars.CODEWIRE_IN_JOB_BUILD_SHA == github.sha && '1' || '0' }}" <<<"$half" ||
     fail "a runtime image build lacks the owner's exact-commit recovery switch"
 done
+# shellcheck disable=SC2016 # Match the literal workflow expression.
+grep -Fxq "          CODEWIRE_RUNTIME_PROTO_PRIMER: \${{ needs.deploy-selection.outputs.proto_primer_needed == 'false' && '0' || '1' }}" <<<"$service_job" ||
+  fail 'build-service-images does not wire proto_primer_needed to CODEWIRE_RUNTIME_PROTO_PRIMER'
+# shellcheck disable=SC2016 # Match the literal workflow expression.
+grep -Fq '      proto_primer_needed: ${{ steps.select.outputs.proto_primer_needed }}' "$WORKFLOW" ||
+  fail 'deploy-selection does not export proto_primer_needed'
 publish_job="$(sed -n '/^  publish-runtime-images:/,/^  # The public GHCR mirror is best effort/p' "$WORKFLOW")"
 mirror_job="$(sed -n '/^  mirror-runtime-images-ghcr:/,/^  # The OS-package scan of each published runtime digest/p' "$WORKFLOW")"
 scan_job="$(sed -n '/^  scan-runtime-images-os:/,/^  # cw-egress is built and signed here/p' "$WORKFLOW")"
@@ -935,12 +941,12 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
 # The parallel bare-metal Talos worker image (cw-metal-worker, #8109) is built
 # and signed on the run that holds the delivery turn, never delivered, and
-# signed only after main CI's verdict, as the build reported it. Because it
-# consumes nothing from publish-runtime-images, it starts in parallel right
-# after dev-delivery-turn.
+# signed only after main CI's verdict, as the build reported it. It waits for
+# publish-runtime-images so it does not compete with the runtime image builds
+# for the trusted BuildKit builder's two parallel slots.
 [[ -n "$metal_worker_build_job" && -n "$metal_worker_sign_job" ]] || fail 'the metal-worker build or sign job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$metal_worker_build_job" ||
-  fail 'the metal-worker build does not start right after deploy-selection and dev-delivery-turn'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not wait for publish-runtime-images'
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$metal_worker_build_job" ||
   fail 'the metal-worker build runs on a commit that does not hold the delivery turn'
 grep -Fq "scripts/ci/images/metal-worker-image-tag.sh exists" <<<"$metal_worker_build_job" ||

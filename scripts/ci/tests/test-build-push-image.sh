@@ -1545,6 +1545,28 @@ grep -Eq ' buildx bake .* dashboard ?$' <<<"$two_consumer_primer" ||
 grep -Eq ' buildx bake .* services ?$' <<<"$two_consumer_remainder" ||
   fail 'dashboard+services runtime set did not bake services after priming dashboard'
 
+# When codewire-proto inputs are unchanged (CODEWIRE_RUNTIME_PROTO_PRIMER=0),
+# all missing service targets bake together in one invocation instead of
+# paying a serial primer round-trip.
+for family in dashboard services mesh derp; do
+  awk -F '\t' \
+    -v reference="registry.example.invalid/codewire/${family}:$source_sha" \
+    '$1 != reference' "$FAKE_MANIFESTS" >"$FAKE_MANIFESTS.tmp"
+  mv "$FAKE_MANIFESTS.tmp" "$FAKE_MANIFESTS"
+done
+unprimed_builds_before="$(build_invocation_count)"
+(
+  cd "$source_fixture"
+  CODEWIRE_BUILD_RUNTIME_SET=1 \
+  CODEWIRE_RUNTIME_PROTO_PRIMER=0 \
+    "$BUILDER" services deployments/docker/services.Dockerfile .
+)
+[[ "$(build_invocation_count)" -eq $((unprimed_builds_before + 1)) ]] ||
+  fail 'unprimed runtime set did not issue exactly one Bake invocation'
+unprimed_call="$(grep -E ' buildx bake ' "$FAKE_DOCKER_CALLS" | tail -1)"
+grep -Eq ' buildx bake .* dashboard services mesh derp ?$' <<<"$unprimed_call" ||
+  fail 'unprimed runtime set did not bake all four missing service targets together'
+
 awk -F '\t' \
   -v reference="registry.example.invalid/codewire/mesh:$source_sha" \
   '$1 != reference' "$FAKE_MANIFESTS" >"$FAKE_MANIFESTS.tmp"
