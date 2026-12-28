@@ -5,14 +5,16 @@ Recorded-response tests of scripts/ci/select/fail-fast-watch.py and the
 ci.yaml jobs that run it. On a pull request nothing new starts after a failure:
 each costly job asks at its start, is stopped only for a check whose latest
 attempt ended in failure, and can never cancel or rerun anything. On a push to
-main the chain of watcher jobs acts. It cancels the run only after another job has
-ended in failure (never from inside a failing job, so that job keeps its
-result and log, #3126), counts only each job's latest attempt, and stops
-quietly when every check finished. On a push to main a test job's first
-failure is rerun once at once, and anything else stops the run; before the
-rerun the watcher prints the failed attempt's failure lines, bounded, and a
-failed log fetch still reruns. Nothing needs a watcher, and each link hands
-over to the next only at its deadline.
+main or a merge-queue batch (`refs/heads/mq/*`) the chain of watcher jobs acts.
+It cancels the run only after another job has ended in failure (never from
+inside a failing job, so that job keeps its result and log, #3126), defers
+cancellation while Build test archives is running, counts only each job's latest
+attempt, and stops quietly when every check finished. On a push to main a test
+job's first failure is rerun once at once, and anything else stops the run; on
+refs/heads/mq/* it is cancel-only. Before the rerun on main the watcher prints
+the failed attempt's failure lines, bounded, and a failed log fetch still
+reruns. Nothing needs a watcher, and each link hands over to the next only at
+its deadline.
 """
 
 from __future__ import annotations
@@ -108,7 +110,7 @@ class Clock:
 
 
 class WatchTests(unittest.TestCase):
-    def watch(self, api: FakeForgejo, deadline: float = 600, main: bool = False):
+    def watch(self, api: FakeForgejo, deadline: float = 600, main: bool = False, mq: bool = False):
         lines: list[str] = []
         clock = Clock()
 
@@ -116,7 +118,7 @@ class WatchTests(unittest.TestCase):
             lines.append(line)
             api.events.append(("log", line))
 
-        result = watcher.watch(api, RUN, main=main, poll_seconds=20, deadline_seconds=deadline,
+        result = watcher.watch(api, RUN, main=main, mq=mq, poll_seconds=20, deadline_seconds=deadline,
                                sleep=clock.sleep, clock=clock, log=log)
         return result, "\n".join(lines)
 
@@ -299,15 +301,87 @@ class WatchTests(unittest.TestCase):
         result, _ = self.watch(api)
         self.assertEqual((result, api.posts), ("cancelled", [f"/actions/runs/{RUN}/cancel"]))
 
-    def test_only_pull_request_and_main_push_runs_are_watched_and_it_never_fails(self) -> None:
+    def test_on_mq_a_retryable_job_failure_cancels_without_rerunning(self) -> None:
+        api = FakeForgejo([base(rust="failure")])
+        result, log = self.watch(api, mq=True)
+        self.assertEqual((result, api.posts), ("cancelled", [f"/actions/runs/{RUN}/cancel"]))
+        self.assertIn("stopping this merge-queue run at its first failure: Rust / transport packages failed", log)
+
+    def test_cancel_is_deferred_while_build_test_archives_is_running(self) -> None:
+        cancel = f"/actions/runs/{RUN}/cancel"
+        for label, kwargs, failed_polls, done_poll in (
+            (
+                "mq waits for build to finish before cancelling",
+                {"mq": True},
+                [
+                    base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "running")]),
+                    base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "running")]),
+                ],
+                base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "success")]),
+            ),
+            (
+                "main policy failure waits for build to finish before cancelling",
+                {"main": True},
+                [
+                    base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "running")]),
+                ],
+                base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "failure")]),
+            ),
+        ):
+            with self.subTest(case=label):
+                api = FakeForgejo([*failed_polls, done_poll])
+                result, log = self.watch(api, **kwargs)
+                self.assertEqual((result, api.posts), ("cancelled", [cancel]))
+                self.assertEqual(api.served, len(failed_polls) + 1)
+                self.assertIn("deferring cancel while Build test archives is still running", log)
+                self.assertEqual(log.count("deferring cancel while Build test archives is still running"), 1)
+
+        # A waiting (not-started) Build test archives has not started compiling,
+        # so cancellation proceeds immediately.
+        api = FakeForgejo([base(policy="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "waiting")])])
+        result, log = self.watch(api, mq=True)
+        self.assertEqual((result, api.posts), ("cancelled", [cancel]))
+        self.assertEqual(api.served, 1)
+        self.assertNotIn("deferring cancel", log)
+
+    def test_on_main_a_refused_rerun_defers_cancel_while_build_test_archives_is_running(self) -> None:
+        cancel = f"/actions/runs/{RUN}/cancel"
+        while_building = base(rust="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "running")])
+        after_build = base(rust="failure", more=[job(6, watcher.BUILD_ARCHIVE_JOB, "success")])
+        api = FakeForgejo([while_building, while_building, after_build], rerun_status=409)
+        result, log = self.watch(api, main=True)
+        self.assertEqual((result, api.posts), ("cancelled", ["/actions/jobs/3/rerun", cancel]))
+        self.assertEqual(api.served, 3)
+        self.assertIn("deferring cancel while Build test archives is still running", log)
+
+    def test_only_pull_request_main_and_mq_push_runs_are_watched_and_it_never_fails(self) -> None:
         for environ in ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature", "GITHUB_RUN_ID": "77"},
+                        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/mq/", "GITHUB_RUN_ID": "77"},
+                        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/mq/bad/branch", "GITHUB_RUN_ID": "77"},
                         {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77"},
                         {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_RUN_ID": "x"},
                         {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_RUN_ID": "77"},
-                        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77"}):
+                        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77"},
+                        {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/mq/1798421533098", "GITHUB_RUN_ID": "77"}):
             with self.subTest(environ), mock.patch.dict(os.environ, environ, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(watcher.main(), 0)
+
+        # Verify main() passes main=False, mq=True for refs/heads/mq/* and
+        # main=True, mq=False for refs/heads/main.
+        for ref, expected_main, expected_mq in (
+            ("refs/heads/main", True, False),
+            ("refs/heads/mq/1798421533098", False, True),
+        ):
+            env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": ref, "GITHUB_RUN_ID": str(RUN)}
+            with self.subTest(ref=ref), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(watcher.verdicts.ForgejoAPI, "from_environ", return_value=object()), \
+                    mock.patch.object(watcher, "watch", return_value="finished") as mocked_watch, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(watcher.main(), 0)
+                mocked_watch.assert_called_once()
+                _, kwargs = mocked_watch.call_args
+                self.assertEqual((kwargs["main"], kwargs["mq"]), (expected_main, expected_mq))
 
     def test_a_link_hands_over_only_at_its_deadline(self) -> None:
         import tempfile
@@ -440,13 +514,16 @@ class WorkflowTests(unittest.TestCase):
         ids = ["fail-fast", *(f"fail-fast-{link}" for link in range(2, watcher.WATCH_LINKS + 1))]
         return [(job_id, self.jobs[job_id]) for job_id in ids]
 
-    def test_the_watcher_chain_watches_main_alone_and_nothing_needs_it(self) -> None:
+    def test_the_watcher_chain_watches_main_and_mq_and_nothing_needs_it(self) -> None:
         links = self.links()
         self.assertEqual({job_["name"] for _, job_ in links}, watcher.WATCHER_JOBS)
         previous = None
         for job_id, job_ in links:
             self.assertEqual(job_["needs"], ["verification-selection"] + ([previous] if previous else []))
-            self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", job_["if"])
+            self.assertIn(
+                "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/'))",
+                job_["if"],
+            )
             # A pull request's run has no watcher: its jobs ask at their start.
             self.assertNotIn("pull_request", job_["if"])
             if previous:
@@ -463,6 +540,15 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(watchers & set(needs), name)
         # The end-of-run retry job is gone: the watcher reruns at once instead.
         self.assertNotIn("retry-failed-once", self.jobs)
+
+    def test_database_run_step_has_bounded_timeout(self) -> None:
+        database = self.jobs["database"]
+        run_steps = [step for step in database["steps"] if step.get("name") == "Run Database"]
+        self.assertEqual(len(run_steps), 1)
+        step_timeout = run_steps[0].get("timeout-minutes")
+        self.assertIsInstance(step_timeout, int)
+        self.assertGreater(step_timeout, 0)
+        self.assertLess(step_timeout, database["timeout-minutes"])
 
     AT_START = "Stop if a check of this run has already failed"
     # The jobs that cost a build machine, a test runner or a Kind runner.
@@ -516,6 +602,7 @@ class WorkflowTests(unittest.TestCase):
     def test_the_jobs_it_ignores_are_ci_yamls_own(self) -> None:
         names = {job_["name"] for job_ in self.jobs.values()}
         self.assertTrue(watcher.NOT_CHECKS <= names, watcher.NOT_CHECKS - names)
+        self.assertIn(watcher.BUILD_ARCHIVE_JOB, names)
 
     def test_contracts_and_standard_get_main_s_one_rerun_and_policy_does_not(self) -> None:
         # Contracts left Standard for its own job (infra#1534); as part of

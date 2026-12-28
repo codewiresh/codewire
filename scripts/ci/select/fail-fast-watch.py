@@ -14,13 +14,17 @@ everything." A pull request's and a main push's run both stop, in two ways.
   started, a build already running was never stopped by the cancel, and a
   watcher that died turned one green run red (infra#1534, codewire#3013).
   Work already running when a check fails runs to its end.
-- A main push run is watched by this script as a job of the run that nothing
-  needs: it polls the run's jobs and acts on the first failure. It first gives
-  a test job that failed on its first attempt one
-  immediate rerun, in the same run (a flake must not cost main a whole cycle;
-  runs 21922 and 22110). Policy, a job's second failure and any other job
-  cancel the run. Rerunning restarts Required verification and Dev delivery
-  after the job, so the tip still reaches Dev when the rerun passes.
+- A main push run or merge-queue push run (`refs/heads/mq/*`) is watched by
+  this script as a job of the run that nothing needs: it polls the run's jobs
+  and acts on the first failure. On main, it first gives a test job that failed
+  on its first attempt one immediate rerun, in the same run (a flake must not
+  cost main a whole cycle; runs 21922 and 22110); Policy, a job's second
+  failure and any other job cancel the run. On `refs/heads/mq/*`, fail-fast is
+  cancel-only (no auto-rerun). Cancelling is always deferred while `Build test
+  archives` is running so a build runner is never stopped mid-compile and
+  cannot corrupt the warm build folder. Rerunning on main restarts Required
+  verification and Dev delivery after the job, so the tip still reaches Dev
+  when the rerun passes.
 
 The failed job stays visibly "failure" with its full log (#3126): Forgejo's
 run cancel stops only jobs that have not finished, and the watcher cancels
@@ -57,6 +61,10 @@ from typing import Callable
 
 HERE = Path(__file__).resolve().parent
 WATCHER_JOB = "Stop at the first failed job"
+# Cancelling a run while the build runner is compiling can corrupt the warm
+# rlib/cache folder; defer cancellation until this job is no longer running.
+BUILD_ARCHIVE_JOB = "Build test archives"
+MQ_REF_RE = re.compile(r"^refs/heads/mq/[0-9A-Za-z._-]+$")
 # A light runner stops any task after 25 minutes, so one watcher job covers
 # only DEADLINE_SECONDS of a run. ci.yaml chains WATCH_LINKS of them, each
 # starting when the one before reaches its deadline: 4 x 22 minutes covers
@@ -193,6 +201,7 @@ def watch(
     run_id: int,
     *,
     main: bool = False,
+    mq: bool = False,
     poll_seconds: float = POLL_SECONDS,
     deadline_seconds: float = DEADLINE_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
@@ -204,6 +213,9 @@ def watch(
     # Reruns this watcher asked for; until Forgejo shows the new attempt, the
     # old failed attempt is neither rerun again nor a reason to stop.
     requested: set[str] = set()
+    # Jobs whose rerun was refused while Build test archives was still running.
+    force_stop: set[str] = set()
+    deferred_for: tuple[str, ...] | None = None
     while True:
         try:
             checks = latest_attempts(verdicts.jobs_of(api, run_id))
@@ -214,29 +226,46 @@ def watch(
         if states is not None:
             failed = sorted(name for name, (_, _, state) in states.items() if state == "failure")
             retry = [name for name in failed
-                     if main and RETRYABLE_RE.fullmatch(name) and states[name][0] == 1]
+                     if main and not mq and RETRYABLE_RE.fullmatch(name) and states[name][0] == 1
+                     and name not in force_stop]
             stop = [name for name in failed if name not in retry]
             retry = [name for name in retry if name not in requested]
+            build_running = BUILD_ARCHIVE_JOB in states and states[BUILD_ARCHIVE_JOB][2] == "running"
             if stop:
-                # Said before the cancel, which also stops this job.
-                kind = "pull request" if not main else "main"
-                log(f"stopping this {kind} run at its first failure: {', '.join(stop)} failed; the jobs "
-                    f"still running are cancelled, and the failed job keeps its result and log")
-                status = api.post(f"/actions/runs/{run_id}/cancel")
-                if status in (200, 202, 204):
-                    return "cancelled"
-                log(f"::warning::Forgejo refused to cancel run {run_id} (HTTP {status}); the run continues")
-                return "refused"
-            for name in retry:
-                requested.add(name)
-                keep_evidence(api, name, states[name][1]['id'], log)
-                log(f"rerunning {name} once at once, as a possible flake; a second failure stops the run")
-                status = api.post(f"/actions/jobs/{states[name][1]['id']}/rerun")
-                if status not in (200, 201, 202, 204):
-                    log(f"::warning::Forgejo refused to rerun {name} (HTTP {status}); stopping the run")
-                    if api.post(f"/actions/runs/{run_id}/cancel") in (200, 202, 204):
+                if build_running:
+                    key = tuple(stop)
+                    if deferred_for != key:
+                        log(f"deferring cancel while {BUILD_ARCHIVE_JOB} is still running "
+                            f"({', '.join(stop)} failed); cancelling once it finishes")
+                        deferred_for = key
+                else:
+                    # Said before the cancel, which also stops this job.
+                    kind = "main" if main else ("merge-queue" if mq else "pull request")
+                    log(f"stopping this {kind} run at its first failure: {', '.join(stop)} failed; the jobs "
+                        f"still running are cancelled, and the failed job keeps its result and log")
+                    status = api.post(f"/actions/runs/{run_id}/cancel")
+                    if status in (200, 202, 204):
                         return "cancelled"
+                    log(f"::warning::Forgejo refused to cancel run {run_id} (HTTP {status}); the run continues")
                     return "refused"
+            else:
+                deferred_for = None
+                for name in retry:
+                    requested.add(name)
+                    keep_evidence(api, name, states[name][1]['id'], log)
+                    log(f"rerunning {name} once at once, as a possible flake; a second failure stops the run")
+                    status = api.post(f"/actions/jobs/{states[name][1]['id']}/rerun")
+                    if status not in (200, 201, 202, 204):
+                        if build_running:
+                            force_stop.add(name)
+                            log(f"::warning::Forgejo refused to rerun {name} (HTTP {status}); deferring "
+                                f"cancel while {BUILD_ARCHIVE_JOB} is still running")
+                            deferred_for = (name,)
+                            break
+                        log(f"::warning::Forgejo refused to rerun {name} (HTTP {status}); stopping the run")
+                        if api.post(f"/actions/runs/{run_id}/cancel") in (200, 202, 204):
+                            return "cancelled"
+                        return "refused"
             if not failed and states and all(state in ("success", "skipped", "cancelled")
                                              for _, _, state in states.values()):
                 log("every check finished without a failure; nothing to stop")
@@ -329,8 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     event, ref = environ.get("GITHUB_EVENT_NAME"), environ.get("GITHUB_REF")
     on_main = event == "push" and ref == "refs/heads/main"
-    if event != "pull_request" and not on_main:
-        print("only pull request and main push runs are watched")
+    on_mq = event == "push" and isinstance(ref, str) and bool(MQ_REF_RE.fullmatch(ref))
+    if event != "pull_request" and not on_main and not on_mq:
+        print("only pull request, main push and merge-queue push runs are watched")
         handover("finished", environ)
         return 0
     run_id = environ.get("GITHUB_RUN_ID", "")
@@ -344,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::warning::the Forgejo API is unusable ({exc}); not watching")
         handover("finished", environ)
         return 0
-    handover(watch(api, int(run_id), main=on_main, log=say), environ)
+    handover(watch(api, int(run_id), main=on_main, mq=on_mq, log=say), environ)
     return 0
 
 

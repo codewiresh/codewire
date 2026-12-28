@@ -1997,6 +1997,7 @@ jobs:
 
       - name: Run Database
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && contains(needs.verification-selection.outputs.selection, '|database|') }}
+        timeout-minutes: 15
         env:
           RUST_DATABASE_ARCHIVES: ${{ steps.database-archives.outputs.ready == 'true' && format('{0}/database-archives', runner.temp) || '' }}
           RUST_TEST_NEXTEST: ${{ runner.temp }}/nextest/cargo-nextest
@@ -2982,12 +2983,15 @@ jobs:
   # cancelling until 2026-11-16: on 2026-11-15 the watchers held 6,450
   # slot-minutes of the light runner to save about 110 job-minutes, all of it
   # work that had not started (infra#1534, codewire#3013).
-  # On a push to main this watcher, which nothing needs, still acts on the
-  # first failure: a test job that failed on its first attempt is rerun once
-  # at once, and any other failure cancels the run. Forgejo's run cancel stops
-  # only unfinished jobs, so the failed one keeps its result and log (#3126,
+  # On a push to main or a merge-queue batch (refs/heads/mq/*) this watcher,
+  # which nothing needs, acts on the first failure: on main a test job that
+  # failed on its first attempt is rerun once at once and any other failure
+  # cancels the run; on refs/heads/mq/* it is cancel-only (no auto-rerun).
+  # Cancelling is deferred while Build test archives is running so a build
+  # runner is never stopped mid-compile. Forgejo's run cancel stops only
+  # unfinished jobs, so the failed one keeps its result and log (#3126,
   # #3119 A17), and Required verification ends cancelled, which still blocks
-  # Dev delivery. A light runner stops a task after
+  # Dev delivery and merge-queue admission. A light runner stops a task after
   # 25 minutes, so the watch is a chain of links of 22 minutes each, every
   # link starting when the one before reaches its deadline: 88 minutes in all.
   fail-fast:
@@ -2998,7 +3002,7 @@ jobs:
     # quietly at 22 minutes (fail-fast-watch.py DEADLINE_SECONDS).
     timeout-minutes: 24
     needs: [verification-selection]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.result == 'success' }}
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/')) && needs.verification-selection.result == 'success' }}
     outputs:
       continue: ${{ steps.watch.outputs.continue }}
     steps:
@@ -3020,7 +3024,7 @@ jobs:
     # quietly at 22 minutes (fail-fast-watch.py DEADLINE_SECONDS).
     timeout-minutes: 24
     needs: [verification-selection, fail-fast]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.result == 'success' && needs.fail-fast.outputs.continue == 'true' }}
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/')) && needs.verification-selection.result == 'success' && needs.fail-fast.outputs.continue == 'true' }}
     outputs:
       continue: ${{ steps.watch.outputs.continue }}
     steps:
@@ -3042,7 +3046,7 @@ jobs:
     # quietly at 22 minutes (fail-fast-watch.py DEADLINE_SECONDS).
     timeout-minutes: 24
     needs: [verification-selection, fail-fast-2]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.result == 'success' && needs.fail-fast-2.outputs.continue == 'true' }}
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/')) && needs.verification-selection.result == 'success' && needs.fail-fast-2.outputs.continue == 'true' }}
     outputs:
       continue: ${{ steps.watch.outputs.continue }}
     steps:
@@ -3064,7 +3068,7 @@ jobs:
     # quietly at 22 minutes (fail-fast-watch.py DEADLINE_SECONDS).
     timeout-minutes: 24
     needs: [verification-selection, fail-fast-3]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verification-selection.result == 'success' && needs.fail-fast-3.outputs.continue == 'true' }}
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/mq/')) && needs.verification-selection.result == 'success' && needs.fail-fast-3.outputs.continue == 'true' }}
     outputs:
       continue: ${{ steps.watch.outputs.continue }}
     steps:
