@@ -35,7 +35,7 @@ Commands:
                                    offline cryptographic proof of a Sigstore
                                    v0.3 DSSE bundle against the support key
   verify-offline --base DIR --candidate DIR --public-key PATH
-                 [--history DIR --base-sha SHA]
+                 [--history DIR --base-sha SHA [--head-sha SHA]]
                                    offline protected-base proof of a candidate
                                    pin and its Sigstore bundle as data
   fetch-bundle --digest D --source-sha S --public-key PATH --output PATH
@@ -517,6 +517,54 @@ def verify_sigstore_bundle(
     return bundle
 
 
+def unique_merge_base(root: Path, base_sha: str, head_sha: str) -> str | None:
+    """Return the unique merge-base commit of `base_sha` and `head_sha`, or None."""
+    result = run_bounded(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "merge-base", "--all", base_sha, head_sha],
+        60,
+    )
+    if result.returncode != 0:
+        return None
+    bases = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(bases) != 1 or not SHA_RE.match(bases[0]):
+        return None
+    return bases[0]
+
+
+def git_regular_blob(root: Path, commit: str, rel: str, max_bytes: int) -> tuple[bool, bytes | None]:
+    """Read `rel` at `commit` as raw bytes when absent or a regular file blob."""
+    ls = run_bounded(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "ls-tree", "-z", commit, "--", rel],
+        60,
+    )
+    if ls.returncode != 0:
+        return False, None
+    entries = [entry for entry in ls.stdout.split("\0") if entry]
+    if not entries:
+        return True, None
+    if len(entries) != 1 or "\t" not in entries[0]:
+        return False, None
+    meta, path = entries[0].split("\t", 1)
+    parts = meta.split(" ")
+    if len(parts) != 3 or path != rel:
+        return False, None
+    mode, obj_type, oid = parts
+    if mode not in ("100644", "100755") or obj_type != "blob" or not SHA_RE.match(oid):
+        return False, None
+    try:
+        blob = subprocess.run(
+            ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "cat-file", "blob", oid],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None
+    if blob.returncode != 0 or len(blob.stdout) > max_bytes:
+        return False, None
+    return True, blob.stdout
+
+
 def verify_offline(
     base: Path,
     candidate: Path,
@@ -524,6 +572,7 @@ def verify_offline(
     *,
     history: Path | None = None,
     base_sha: str | None = None,
+    head_sha: str | None = None,
 ) -> tuple[bool, dict | None]:
     """Prove a candidate workspace pin and its Sigstore bundle offline from protected base."""
     base_pin_bytes = tree_regular_file(base, PIN)
@@ -532,6 +581,27 @@ def verify_offline(
     cand_bundle_bytes = tree_regular_file(candidate, PIN_BUNDLE, MAX_BUNDLE_BYTES)
     if cand_pin_bytes == base_pin_bytes and cand_bundle_bytes == base_bundle_bytes:
         return False, None
+
+    # A pull request branched from an earlier main commit carries that
+    # merge-base's pin and bundle when pin-bot rotates main in the meantime.
+    # If the candidate's pin and bundle are byte-identical to the unique
+    # merge-base of BASE_SHA and HEAD_SHA (a trusted ancestor of protected
+    # base), the PR did not modify them and merging it preserves main's pin.
+    if (
+        history is not None
+        and history.is_dir()
+        and not history.is_symlink()
+        and isinstance(base_sha, str)
+        and bool(SHA_RE.match(base_sha))
+        and isinstance(head_sha, str)
+        and bool(SHA_RE.match(head_sha))
+    ):
+        mb = unique_merge_base(history, base_sha, head_sha)
+        if mb is not None and mb != base_sha:
+            pin_ok, mb_pin_bytes = git_regular_blob(history, mb, PIN, MAX_PIN_BYTES)
+            bundle_ok, mb_bundle_bytes = git_regular_blob(history, mb, PIN_BUNDLE, MAX_BUNDLE_BYTES)
+            if pin_ok and bundle_ok and cand_pin_bytes == mb_pin_bytes and cand_bundle_bytes == mb_bundle_bytes:
+                return False, None
 
     # A pull request that changes the workspace pin may not also change the
     # trust key that proves it.
@@ -803,6 +873,7 @@ def main(argv: list[str] | None = None) -> int:
     offline_parser.add_argument("--public-key", required=True)
     offline_parser.add_argument("--history")
     offline_parser.add_argument("--base-sha")
+    offline_parser.add_argument("--head-sha")
     fetch_parser = commands.add_parser("fetch-bundle")
     fetch_parser.add_argument("--digest", required=True)
     fetch_parser.add_argument("--source-sha", required=True)
@@ -901,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.public_key),
                 history=Path(args.history) if args.history else None,
                 base_sha=args.base_sha,
+                head_sha=args.head_sha,
             )
             if not proved or cand_pin is None:
                 print("workspace image pin: unchanged from base; nothing to prove")

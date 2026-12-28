@@ -421,11 +421,15 @@ def run_offline(
     cand_text: str | None,
     cand_bundle: bytes | None,
     *,
+    base_text: str | None = None,
     base_bundle: bytes | None = None,
     cand_pub: Path | None = None,
     symlink_cand_pin: bool = False,
     symlink_cand_bundle: bool = False,
     pass_history: bool = True,
+    history_dir: Path | None = None,
+    base_sha_arg: str | None = None,
+    head_sha_arg: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     ws = work_dir / f"offline-{name}"
     if ws.exists():
@@ -434,7 +438,7 @@ def run_offline(
     (ws / "base/scripts/ci/trust").mkdir(parents=True)
     (ws / "cand/crates/codewire-workspace-image/src").mkdir(parents=True)
     (ws / "cand/scripts/ci/trust").mkdir(parents=True)
-    (ws / "base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+    (ws / "base" / mod.PIN).write_text(base_pin_text if base_text is None else base_text, encoding="utf-8")
     if base_bundle is not None:
         (ws / "base" / mod.PIN_BUNDLE).write_bytes(base_bundle)
     shutil.copy2(pub, ws / "base" / mod.SUPPORT_PUBLIC_KEY)
@@ -456,7 +460,9 @@ def run_offline(
         "--public-key", str(ws / "base" / mod.SUPPORT_PUBLIC_KEY),
     ]
     if pass_history:
-        cmd.extend(["--history", str(history), "--base-sha", base_sha])
+        cmd.extend(["--history", str(history_dir or history), "--base-sha", base_sha_arg or base_sha])
+        if head_sha_arg is not None:
+            cmd.extend(["--head-sha", head_sha_arg])
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -530,6 +536,129 @@ assert r.returncode != 0 and "missing or a symlink" in r.stderr, r.stderr
 
 r = run_offline("missing-history", valid_cand_text, valid_cand_bundle, pass_history=False)
 assert r.returncode != 0 and "protected base git history and BASE_SHA are required" in r.stderr, r.stderr
+
+# 6. Stale-base PR after pin-bot rotation on main:
+#    - Unrelated PR branched before pin-bot rotated main PASSES because its pin
+#      and bundle are byte-identical to its unique merge-base on main.
+#    - Any PR that modifies pin.rs or pin.sigstore.json (tampered, deleted, or
+#      rotated against stale base instead of moved main) FAILS closed.
+#    - Valid pin rotation from moved main + Cosign bundle PASSES.
+#    - Release/main `check --release` behaviour is unchanged.
+stale_hist = work_dir / "stale-base-history"
+shutil.copytree(history, stale_hist)
+(stale_hist / "crates/codewire-workspace-image/src").mkdir(parents=True, exist_ok=True)
+(stale_hist / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+(stale_hist / mod.PIN_BUNDLE).write_bytes(base_bundle_bytes)
+old_main_sha = commit_all(stale_hist, "main before pin-bot rotation")
+
+# Unrelated PR branched from old_main_sha (does not touch pin.rs or bundle).
+git_run(stale_hist, "checkout", "-q", "-b", "unrelated-pr", old_main_sha)
+(stale_hist / "README.md").write_text("unrelated PR change\n", encoding="utf-8")
+unrelated_pr_head = commit_all(stale_hist, "docs: unrelated change")
+
+# Pin-bot rotates main to NEW_DIGEST.
+git_run(stale_hist, "checkout", "-q", "main")
+(stale_hist / mod.PIN).write_text(valid_cand_text, encoding="utf-8")
+(stale_hist / mod.PIN_BUNDLE).write_bytes(valid_cand_bundle)
+rotated_main_sha = commit_all(stale_hist, "chore: rotate workspace image pin")
+
+# Unrelated PR with stale base PASSES when --head-sha is supplied.
+r = run_offline(
+    "stale-base-unrelated-pass",
+    base_pin_text,
+    base_bundle_bytes,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+    head_sha_arg=unrelated_pr_head,
+)
+assert r.returncode == 0 and "unchanged from base" in r.stdout, f"{r.stdout}{r.stderr}"
+
+# Without --head-sha, stale candidate still fails closed.
+r = run_offline(
+    "stale-base-no-head-sha-fail",
+    base_pin_text,
+    base_bundle_bytes,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+)
+assert r.returncode != 0 and "previous digest did not rotate cleanly from base" in r.stderr, r.stderr
+
+# Stale-base PR that tampers with pin.rs FAILS closed.
+r = run_offline(
+    "stale-base-tampered-pin-fail",
+    base_pin_text.replace("pub const DIGEST", "pub const  DIGEST"),
+    base_bundle_bytes,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+    head_sha_arg=unrelated_pr_head,
+)
+assert r.returncode != 0, "tampered pin on stale base unexpectedly passed"
+
+# Stale-base PR that deletes pin.sigstore.json FAILS closed.
+r = run_offline(
+    "stale-base-deleted-bundle-fail",
+    base_pin_text,
+    None,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+    head_sha_arg=unrelated_pr_head,
+)
+assert r.returncode != 0 and "pin.sigstore.json is missing" in r.stderr, r.stderr
+
+# Stale-base PR that rotates from old_main_sha (instead of rotated_main_sha) FAILS closed.
+stale_rot_text = render_pin(stale_hist, OTHER_DIGEST, base_sha, [OLD_DIGEST])
+stale_rot_bundle = sign_bundle_opts(priv, pub, OTHER_DIGEST, base_sha)
+r = run_offline(
+    "stale-base-bad-rotation-fail",
+    stale_rot_text,
+    stale_rot_bundle,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+    head_sha_arg=unrelated_pr_head,
+)
+assert r.returncode != 0 and "previous digest did not rotate cleanly from base" in r.stderr, r.stderr
+
+# Fresh PR modifying pin.rs with valid rotation from rotated_main_sha + Cosign PASSES.
+next_rot_text = render_pin(stale_hist, OTHER_DIGEST, rotated_main_sha, [NEW_DIGEST, OLD_DIGEST])
+next_rot_bundle = sign_bundle_opts(priv, pub, OTHER_DIGEST, rotated_main_sha)
+git_run(stale_hist, "checkout", "-q", "-b", "pin-update-pr", rotated_main_sha)
+(stale_hist / mod.PIN).write_text(next_rot_text, encoding="utf-8")
+(stale_hist / mod.PIN_BUNDLE).write_bytes(next_rot_bundle)
+pin_pr_head = commit_all(stale_hist, "chore: next workspace image pin")
+r = run_offline(
+    "fresh-pin-pr-valid-pass",
+    next_rot_text,
+    next_rot_bundle,
+    base_text=valid_cand_text,
+    base_bundle=valid_cand_bundle,
+    history_dir=stale_hist,
+    base_sha_arg=rotated_main_sha,
+    head_sha_arg=pin_pr_head,
+)
+assert r.returncode == 0 and f"proved {OTHER_DIGEST}" in r.stdout, f"{r.stdout}{r.stderr}"
+
+# Release/main `check --release` behaviour is unchanged: passes on fresh rotated_main_sha,
+# fails on old_main_sha whose pin lags the workspace definition.
+r_rel_ok = subprocess.run(
+    [sys.executable, str(tool_path), "--root", str(stale_hist), "check", "--release", "--commit", rotated_main_sha],
+    capture_output=True, text=True,
+)
+assert r_rel_ok.returncode == 0 and "fresh" in r_rel_ok.stdout, f"{r_rel_ok.stdout}{r_rel_ok.stderr}"
+r_rel_stale = subprocess.run(
+    [sys.executable, str(tool_path), "--root", str(stale_hist), "check", "--release", "--commit", old_main_sha],
+    capture_output=True, text=True,
+)
+assert r_rel_stale.returncode != 0 and "differs from the published pin" in r_rel_stale.stderr, f"{r_rel_stale.stdout}{r_rel_stale.stderr}"
 PY
   fail 'offline Sigstore bundle verification and fetch-bundle tests failed'
 
