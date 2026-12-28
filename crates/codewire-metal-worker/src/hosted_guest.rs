@@ -129,8 +129,10 @@ pub const CW_METAL_WARM_POOL_MAX_MEMORY_PERCENT_ENV: &str = "CW_METAL_WARM_POOL_
 /// CRNG reset on activate) to eliminate both kernel+initrd and pre-systemd
 /// boot tax with 0 idle RAM.
 pub const CW_METAL_AUTO_GOLDEN_SNAPSHOT_ENV: &str = "CW_METAL_AUTO_GOLDEN_SNAPSHOT";
-/// Maximum number of recently used custom OCI images that keep 1 pre-booted
-/// zero-secret warm standby (LRU-evicted, default `1`, max `4`, `0` disables).
+/// Maximum number of recently used custom OCI images (plus pre-seeded OCI
+/// golden warm targets) that keep 1 pre-booted zero-secret warm standby
+/// (LRU-evicted, default `4` or the configured pre-seed target count when
+/// higher, max `16`, `0` disables).
 pub const CW_METAL_OCI_WARM_STANDBY_MAX_ENV: &str = "CW_METAL_OCI_WARM_STANDBY_MAX";
 /// Idle TTL in seconds before an unused OCI warm standby is automatically
 /// torn down back to 0 RAM (default `300`, max `3600`).
@@ -139,8 +141,8 @@ pub const CW_METAL_OCI_WARM_STANDBY_TTL_SECS_ENV: &str = "CW_METAL_OCI_WARM_STAN
 /// Maximum total standby VMs allowed per worker node (bounded further by
 /// `WarmPoolMemoryCap`, `WorkerMemoryBudget`, and live RSS/PSI guardrails).
 const MAX_WARM_POOL_TOTAL: usize = 64;
-const DEFAULT_OCI_WARM_STANDBY_MAX: usize = 1;
-const MAX_OCI_WARM_STANDBY_MAX: usize = 4;
+const DEFAULT_OCI_WARM_STANDBY_MAX: usize = 4;
+const MAX_OCI_WARM_STANDBY_MAX: usize = 16;
 const DEFAULT_OCI_WARM_STANDBY_TTL_SECS: u64 = 300;
 const MAX_OCI_WARM_STANDBY_TTL_SECS: u64 = 3600;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for warm-pool standby slots.
@@ -612,6 +614,22 @@ pub struct WarmPoolShape {
 pub struct WarmPoolTarget {
     pub count: usize,
     pub shape: WarmPoolShape,
+}
+
+/// Resolve the effective OCI warm-standby LRU capacity. When
+/// [`CW_METAL_OCI_WARM_STANDBY_MAX_ENV`] is unset (or unparseable), defaults to
+/// at least [`DEFAULT_OCI_WARM_STANDBY_MAX`] and expands to cover all
+/// configured pre-seed golden targets (bounded by [`MAX_OCI_WARM_STANDBY_MAX`])
+/// so configured pre-seed targets do not skip with `warm_targets_skipped_lru_full`.
+/// Explicit numeric overrides (including `0` to disable) are always honored.
+fn resolve_oci_warm_standby_max(raw_env: Option<&str>, required_preseed_targets: usize) -> usize {
+    let default_cap = DEFAULT_OCI_WARM_STANDBY_MAX.max(required_preseed_targets);
+    raw_env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default_cap)
+        .min(MAX_OCI_WARM_STANDBY_MAX)
 }
 
 /// Parse `CW_METAL_WARM_POOL_SHAPES` (`count:vcpus:memory_mib:disk_gib,...`).
@@ -1557,6 +1575,8 @@ impl HostedGuestVmmBackend {
                 "CW_METAL_CPU_BURST_MAX_VCPUS is ignored for warm-pool and golden-snapshot shapes; enforcing exact requested vCPUs"
             );
         }
+        let oci_preseed =
+            OciPreseedState::new(OciPreseedConfig::from_lookup(|key| std::env::var(key).ok()));
         let warm_pool = match std::env::var(CW_METAL_WARM_POOL_SHAPES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => {
                 let targets = parse_warm_pool_shapes(raw.trim())?;
@@ -1606,11 +1626,15 @@ impl HostedGuestVmmBackend {
                         }
                         Err(_) => crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
                     };
-                    let oci_lru_max = std::env::var(CW_METAL_OCI_WARM_STANDBY_MAX_ENV)
-                        .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(DEFAULT_OCI_WARM_STANDBY_MAX)
-                        .min(MAX_OCI_WARM_STANDBY_MAX);
+                    let required_preseed_warm_targets = oci_preseed
+                        .config
+                        .expected_golden_warm_target_count(&targets);
+                    let oci_lru_max = resolve_oci_warm_standby_max(
+                        std::env::var(CW_METAL_OCI_WARM_STANDBY_MAX_ENV)
+                            .ok()
+                            .as_deref(),
+                        required_preseed_warm_targets,
+                    );
                     let oci_lru_ttl_secs = std::env::var(CW_METAL_OCI_WARM_STANDBY_TTL_SECS_ENV)
                         .ok()
                         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1636,11 +1660,17 @@ impl HostedGuestVmmBackend {
             }
             _ => None,
         };
+        let required_preseed_golden = oci_preseed.config.expected_golden_warm_target_count(
+            warm_pool
+                .as_ref()
+                .map(|pool| pool.targets.as_slice())
+                .unwrap_or(&[]),
+        );
         let golden_max_entries = parse_bounded_cache_max(
             std::env::var(CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV)
                 .ok()
                 .as_deref(),
-            DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+            DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES.max(required_preseed_golden),
             MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES,
         );
         let golden_snapshots = parse_auto_golden_snapshot_enabled(
@@ -1690,8 +1720,6 @@ impl HostedGuestVmmBackend {
                 .ok()
                 .as_deref(),
         ));
-        let oci_preseed =
-            OciPreseedState::new(OciPreseedConfig::from_lookup(|key| std::env::var(key).ok()));
         Ok(Some(Self {
             state_root,
             config,
@@ -2743,8 +2771,8 @@ impl HostedGuestVmmBackend {
         let nested_variants = self.oci_preseed.config.nested_kvm_variants();
         let mut projected_extra_warm_mib = 0_u32;
 
-        for &nested_kvm in nested_variants {
-            for &shape in &shapes {
+        for &shape in &shapes {
+            for &nested_kvm in nested_variants {
                 if let Some(golden) = &self.golden_snapshots
                     && let Ok(key) = compute_golden_snapshot_key_for_image_with_nested_kvm(
                         &self.config,
@@ -7353,17 +7381,28 @@ mod tests {
             memory_mib: 8192,
             disk_gib: 120,
         };
+        let targets = vec![
+            WarmPoolTarget {
+                count: 2,
+                shape: shape_1c,
+            },
+            WarmPoolTarget {
+                count: 2,
+                shape: shape_2c,
+            },
+        ];
+        let preseed_cfg =
+            crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|k| match k {
+                crate::hosted_guest_oci_preseed::CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV => {
+                    Some("true".to_owned())
+                }
+                _ => None,
+            });
+        let required = preseed_cfg.expected_golden_warm_target_count(&targets);
+        let default_lru_max = resolve_oci_warm_standby_max(None, required);
+        assert_eq!(default_lru_max, 4);
         let pool = WarmPoolState {
-            targets: vec![
-                WarmPoolTarget {
-                    count: 2,
-                    shape: shape_1c,
-                },
-                WarmPoolTarget {
-                    count: 2,
-                    shape: shape_2c,
-                },
-            ],
+            targets,
             memory_cap: crate::memory_budget::WarmPoolMemoryCap {
                 max_memory_mib: Some(16_384),
                 max_memory_percent: Some(75),
@@ -7373,7 +7412,7 @@ mod tests {
             in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
             in_flight_standby: Mutex::new(None),
             in_flight_done: Notify::new(),
-            oci_lru_max: 4,
+            oci_lru_max: default_lru_max,
             oci_lru_ttl: Duration::from_secs(600),
             oci_targets: Mutex::new(VecDeque::new()),
             paused: std::sync::atomic::AtomicBool::new(false),
@@ -7388,13 +7427,6 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
         )
         .with_cow_working_set_mib(crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB);
-        let preseed_cfg =
-            crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|k| match k {
-                crate::hosted_guest_oci_preseed::CW_METAL_OCI_PRESEED_GOLDEN_NESTED_KVM_ENV => {
-                    Some("true".to_owned())
-                }
-                _ => None,
-            });
         let backend = make_preseed_test_backend(dir.path(), preseed_cfg, Some(pool), Some(budget));
 
         let ubuntu = make_cached_oci_image(
@@ -7403,11 +7435,30 @@ mod tests {
             "ubuntu-build-2404",
         );
         let outcome = backend.enqueue_preseeded_golden_and_warm_target(&ubuntu);
-        // 2 shapes (1c/1G, 2c/8G) x 2 nested_kvm variants (false, true) = 4 golden + 4 warm targets.
+        // 2 shapes (2c/8G first, 1c/1G second) x 2 nested_kvm variants (false, true) = 4 golden + 4 warm targets.
         assert_eq!(outcome.golden_enqueued, 4);
         assert_eq!(outcome.warm_targets_registered, 4);
         assert_eq!(outcome.warm_targets_deferred_admission, 0);
         assert_eq!(outcome.warm_targets_skipped_lru_full, 0);
+        let registered: Vec<(WarmPoolShape, bool)> = backend
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .oci_targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| (t.shape, t.nested_kvm))
+            .collect();
+        assert_eq!(
+            registered,
+            vec![
+                (shape_2c, false),
+                (shape_2c, true),
+                (shape_1c, false),
+                (shape_1c, true),
+            ]
+        );
 
         // Verify golden queue carries disjoint keys for nested_kvm=false and nested_kvm=true.
         let golden = backend.golden_snapshots.as_ref().unwrap();
@@ -7653,6 +7704,164 @@ mod tests {
             .try_restore_golden_snapshot(&spec, "claim-1", "tok-d", "tok-e", None, None, None, None)
             .await;
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn resolve_oci_warm_standby_max_covers_configured_preseed_targets_and_honors_overrides() {
+        // Unset env defaults to at least DEFAULT_OCI_WARM_STANDBY_MAX (4).
+        assert_eq!(
+            resolve_oci_warm_standby_max(None, 0),
+            DEFAULT_OCI_WARM_STANDBY_MAX
+        );
+        assert_eq!(
+            resolve_oci_warm_standby_max(None, 2),
+            DEFAULT_OCI_WARM_STANDBY_MAX
+        );
+        assert_eq!(resolve_oci_warm_standby_max(None, 4), 4);
+        // Larger configured pre-seed target sets expand automatically up to MAX_OCI_WARM_STANDBY_MAX.
+        assert_eq!(resolve_oci_warm_standby_max(None, 10), 10);
+        assert_eq!(
+            resolve_oci_warm_standby_max(None, 99),
+            MAX_OCI_WARM_STANDBY_MAX
+        );
+        // Explicit env overrides (including 0 to disable) are always honored.
+        assert_eq!(resolve_oci_warm_standby_max(Some("0"), 4), 0);
+        assert_eq!(resolve_oci_warm_standby_max(Some("1"), 4), 1);
+        assert_eq!(resolve_oci_warm_standby_max(Some("8"), 2), 8);
+        assert_eq!(
+            resolve_oci_warm_standby_max(Some("99"), 2),
+            MAX_OCI_WARM_STANDBY_MAX
+        );
+    }
+
+    #[test]
+    fn preseed_default_lru_warms_standard_2c8g_and_1c1g_without_skipping_and_prioritizes_2c8g() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape_1c = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+        };
+        let shape_2c = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        // Match Dev/Prod CW_METAL_WARM_POOL_SHAPES order where 1c/1024MiB precedes 2c/8192MiB.
+        let targets = vec![
+            WarmPoolTarget {
+                count: 5,
+                shape: shape_1c,
+            },
+            WarmPoolTarget {
+                count: 5,
+                shape: shape_2c,
+            },
+        ];
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let required = preseed_cfg.expected_golden_warm_target_count(&targets);
+        let default_lru_max = resolve_oci_warm_standby_max(None, required);
+        assert!(default_lru_max >= 2);
+
+        let pool = WarmPoolState {
+            targets: targets.clone(),
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: Some(32_768),
+                max_memory_percent: Some(75),
+            },
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: default_lru_max,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        };
+        let budget = crate::memory_budget::WorkerMemoryBudget::new(
+            65_536,
+            1024,
+            128,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .with_cow_working_set_mib(crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB);
+        let backend =
+            make_preseed_test_backend(dir.path(), preseed_cfg.clone(), Some(pool), Some(budget));
+
+        let ubuntu = make_cached_oci_image(
+            dir.path(),
+            "docker.io/library/ubuntu:24.04",
+            "ubuntu-build-2404",
+        );
+        let outcome = backend.enqueue_preseeded_golden_and_warm_target(&ubuntu);
+        assert_eq!(outcome.golden_enqueued, 2);
+        assert_eq!(outcome.warm_targets_registered, 2);
+        assert_eq!(outcome.warm_targets_skipped_lru_full, 0);
+        assert_eq!(outcome.warm_targets_deferred_admission, 0);
+
+        // Verify 2c/8192MiB was registered first, followed by 1c/1024MiB.
+        let registered: Vec<(WarmPoolShape, bool)> = backend
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .oci_targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| (t.shape, t.nested_kvm))
+            .collect();
+        assert_eq!(registered, vec![(shape_2c, false), (shape_1c, false)]);
+
+        // When explicitly capped to oci_lru_max == 1, the standard 2c/8192MiB
+        // shape wins instead of 1c/1024MiB.
+        let dir2 = tempfile::tempdir().unwrap();
+        let pool_cap1 = WarmPoolState {
+            targets,
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: Some(32_768),
+                max_memory_percent: Some(75),
+            },
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standby: Mutex::new(None),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 1,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_base: 210_000,
+            next_seq: AtomicU64::new(0),
+        };
+        let budget2 = crate::memory_budget::WorkerMemoryBudget::new(
+            65_536,
+            1024,
+            128,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .with_cow_working_set_mib(crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB);
+        let backend_cap1 =
+            make_preseed_test_backend(dir2.path(), preseed_cfg, Some(pool_cap1), Some(budget2));
+        let outcome_cap1 = backend_cap1.enqueue_preseeded_golden_and_warm_target(&ubuntu);
+        assert_eq!(outcome_cap1.golden_enqueued, 2);
+        assert_eq!(outcome_cap1.warm_targets_registered, 1);
+        assert_eq!(outcome_cap1.warm_targets_skipped_lru_full, 1);
+        let registered_cap1: Vec<(WarmPoolShape, bool)> = backend_cap1
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .oci_targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| (t.shape, t.nested_kvm))
+            .collect();
+        assert_eq!(registered_cap1, vec![(shape_2c, false)]);
     }
 }
 

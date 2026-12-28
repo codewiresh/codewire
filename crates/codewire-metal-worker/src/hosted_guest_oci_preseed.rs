@@ -41,18 +41,20 @@ pub const DEFAULT_OCI_PRESEED_GOLDEN_IMAGES: [&str; 1] = ["ubuntu:24.04"];
 
 /// Default shapes considered for automatic golden snapshot + warm-pool target
 /// registration on pre-seeded OCI images when
-/// [`CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV`] is unset. When a warm pool is
-/// configured, this list is intersected with the node's configured warm-pool
-/// shapes (falling back to the first warm-pool shape if none intersect).
+/// [`CW_METAL_OCI_PRESEED_GOLDEN_SHAPES_ENV`] is unset. Ordered with the
+/// standard 2 vCPU / 8192 MiB sandbox shape first so constrained LRU/memory
+/// budgets always prioritize the default shape. When a warm pool is configured,
+/// this list is intersected with the node's configured warm-pool shapes
+/// (falling back to the first warm-pool shape if none intersect).
 pub const DEFAULT_OCI_PRESEED_GOLDEN_SHAPES: [WarmPoolShape; 2] = [
-    WarmPoolShape {
-        vcpus: 1,
-        memory_mib: 1024,
-        disk_gib: 120,
-    },
     WarmPoolShape {
         vcpus: 2,
         memory_mib: 8192,
+        disk_gib: 120,
+    },
+    WarmPoolShape {
+        vcpus: 1,
+        memory_mib: 1024,
         disk_gib: 120,
     },
 ];
@@ -179,7 +181,7 @@ impl OciPreseedConfig {
             return override_shapes.clone();
         }
         if warm_pool_targets.is_empty() {
-            return vec![DEFAULT_OCI_PRESEED_GOLDEN_SHAPES[1]];
+            return vec![DEFAULT_OCI_PRESEED_GOLDEN_SHAPES[0]];
         }
         let configured: HashSet<WarmPoolShape> =
             warm_pool_targets.iter().map(|t| t.shape).collect();
@@ -192,6 +194,25 @@ impl OciPreseedConfig {
         } else {
             vec![warm_pool_targets[0].shape]
         }
+    }
+
+    /// Total number of `(image, shape, nested_kvm)` golden/warm targets this
+    /// pre-seed config expects to register for the given warm-pool targets.
+    pub(crate) fn expected_golden_warm_target_count(
+        &self,
+        warm_pool_targets: &[WarmPoolTarget],
+    ) -> usize {
+        if self.images.is_empty() || self.golden_images.is_empty() {
+            return 0;
+        }
+        let active_golden_images = self
+            .images
+            .iter()
+            .filter(|img| self.should_golden_preseed(img))
+            .count();
+        active_golden_images
+            .saturating_mul(self.resolve_golden_shapes(warm_pool_targets).len())
+            .saturating_mul(self.nested_kvm_variants().len())
     }
 
     pub(crate) fn resolve_credentials(&self) -> Option<(Uuid, String)> {
@@ -656,13 +677,40 @@ mod tests {
 
     #[test]
     fn golden_preseed_config_parses_images_shapes_and_nested_kvm_variants() {
+        let shape_2c = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8192,
+            disk_gib: 120,
+        };
+        let shape_1c = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 120,
+        };
         let default_cfg = OciPreseedConfig::from_lookup(|_| None);
         assert!(default_cfg.should_golden_preseed("docker.io/library/ubuntu:24.04"));
         assert!(!default_cfg.should_golden_preseed("docker.io/library/alpine:latest"));
         assert_eq!(default_cfg.nested_kvm_variants(), &[false]);
+        assert_eq!(default_cfg.resolve_golden_shapes(&[]), vec![shape_2c]);
+        // Even when 1c/1024MiB appears first in CW_METAL_WARM_POOL_SHAPES,
+        // 2c/8192MiB is prioritized first.
+        let dev_targets = vec![
+            WarmPoolTarget {
+                count: 5,
+                shape: shape_1c,
+            },
+            WarmPoolTarget {
+                count: 5,
+                shape: shape_2c,
+            },
+        ];
         assert_eq!(
-            default_cfg.resolve_golden_shapes(&[]),
-            vec![DEFAULT_OCI_PRESEED_GOLDEN_SHAPES[1]]
+            default_cfg.resolve_golden_shapes(&dev_targets),
+            vec![shape_2c, shape_1c]
+        );
+        assert_eq!(
+            default_cfg.expected_golden_warm_target_count(&dev_targets),
+            2
         );
 
         let all_cfg = OciPreseedConfig::from_lookup(|k| match k {
@@ -677,11 +725,7 @@ mod tests {
         assert_eq!(
             all_cfg.resolve_golden_shapes(&[]),
             vec![
-                WarmPoolShape {
-                    vcpus: 2,
-                    memory_mib: 8192,
-                    disk_gib: 120,
-                },
+                shape_2c,
                 WarmPoolShape {
                     vcpus: 4,
                     memory_mib: 4096,
@@ -689,11 +733,17 @@ mod tests {
                 },
             ]
         );
+        // 5 preseed images x 2 shapes x 2 nested_kvm variants = 20.
+        assert_eq!(all_cfg.expected_golden_warm_target_count(&dev_targets), 20);
 
         let disabled_cfg = OciPreseedConfig::from_lookup(|k| match k {
             CW_METAL_OCI_PRESEED_GOLDEN_IMAGES_ENV => Some("off".to_owned()),
             _ => None,
         });
         assert!(!disabled_cfg.should_golden_preseed("docker.io/library/ubuntu:24.04"));
+        assert_eq!(
+            disabled_cfg.expected_golden_warm_target_count(&dev_targets),
+            0
+        );
     }
 }
