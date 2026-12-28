@@ -145,19 +145,21 @@ jobs:
           # - the tag's own signature, by the release tagger's account:
           #   verify-release-tag-ref.sh, above;
           # - the workspace image the release ships: the pin check;
-          # - main CI and the dry run of the exact commit, and Kind while
-          #   RELEASE_REQUIRES_KIND in the receipt says so (waived, owner,
-          #   2026-10-25, #3013): the receipt's source evidence;
+          # - main CI of the exact commit, and Kind while RELEASE_REQUIRES_KIND
+          #   in the receipt says so (waived, owner, 2026-10-25, #3013):
+          #   --source-evidence --server-only. Server releases ship only Linux
+          #   container images; cli-release.yaml enforces cw-release-dry-run.yaml
+          #   separately;
           # - Dev acceptance: promote-prod, which dispatch-deploy-prod.sh waits
           #   for and cli-release requires.
           python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$source_sha"
           receipt="$(PREFLIGHT_RELEASE_TAG_REF="refs/tags/${selected_tag}" \
             PREFLIGHT_RELEASE_TAG_OBJECT_SHA="$remote_object_sha" \
             PREFLIGHT_PUSH_REMOTE_NAME=origin \
-            scripts/ci/receipts/verify-release-tag-receipt.sh --source-evidence)"
+            scripts/ci/receipts/verify-release-tag-receipt.sh --source-evidence --server-only)"
           printf '%s\n' "$receipt"
           grep -Fxq 'release_tag_receipt=accepted' <<<"$receipt"
-          grep -Fxq 'release_tag_scope=source-evidence' <<<"$receipt"
+          grep -Fxq 'release_tag_scope=source-evidence-server-only' <<<"$receipt"
           printf 'release_tag=%s\n' "$selected_tag" >> "$GITHUB_OUTPUT"
           printf 'source_sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           printf 'tag_object_sha=%s\n' "$remote_object_sha" >> "$GITHUB_OUTPUT"

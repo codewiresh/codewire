@@ -12,9 +12,12 @@
 # it checks only local facts and release selection reverifies the rest (#2892).
 # --source-evidence proves the source evidence alone: main CI on the exact
 # commit, not superseded, verifying something, and the dry run (and Kind, while
-# required) of that commit. Release selection composes it with the proofs it has elsewhere
-# (#2892): verify-release-tag-ref.sh proves the signature, and promote-prod
-# proves Dev acceptance.
+# required) of that commit. --source-evidence --server-only proves main CI (and
+# Kind, while required) without requiring cw-release-dry-run.yaml, because
+# deploy-prod.yaml ships only Linux server images while cli-release.yaml retains
+# the full --source-evidence CLI dry-run gate. Release selection composes it
+# with the proofs it has elsewhere (#2892): verify-release-tag-ref.sh proves
+# the signature, and promote-prod proves Dev acceptance.
 set -euo pipefail
 
 # Whether a release needs a green Kind run of the exact commit: the one switch.
@@ -27,14 +30,16 @@ set -euo pipefail
 RELEASE_REQUIRES_KIND=false
 
 scope=full
-case "$*" in
-  '') ;;
-  --source-evidence) scope=source-evidence ;;
-  *)
-    printf 'usage: verify-release-tag-receipt.sh [--source-evidence]\n' >&2
-    exit 2
-    ;;
-esac
+if [ "$#" -eq 0 ]; then
+  :
+elif [ "$#" -eq 1 ] && [ "$1" = '--source-evidence' ]; then
+  scope=source-evidence
+elif [ "$#" -eq 2 ] && [ "$1" = '--source-evidence' ] && [ "$2" = '--server-only' ]; then
+  scope=source-evidence-server-only
+else
+  printf 'usage: verify-release-tag-receipt.sh [--source-evidence [--server-only]]\n' >&2
+  exit 2
+fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -531,84 +536,91 @@ for raw in out.split(b"\0"):
 PY
 }
 
-mac_walk_missing=false
-dry_run_verified_sha=''
-dry_runs_json="$tmp/dry-runs.json"
-list_runs "$source_repo" "head_sha=$tag_commit&workflow_id=cw-release-dry-run.yaml" "$dry_runs_json" \
-  || fallback 'exact-commit-dry-runs-unavailable'
-jq -e '.schema_version == 1 and (.runs | type == "array")' \
-  "$dry_runs_json" >/dev/null 2>&1 || fallback 'exact-commit-dry-runs-unavailable'
-dispatched_runs cw-release-dry-run.yaml "$tmp/dry-dispatches.json" >"$tmp/dry-dispatched" \
-  || fallback 'exact-commit-dry-runs-unavailable'
-while read -r candidate; do
-  [[ "$candidate" =~ ^[1-9][0-9]*$ ]] || continue
-  candidate_view="$tmp/dry-view-$candidate.json"
-  view_run "$source_repo" "$candidate" "$candidate_view" || continue
-  jq -e --argjson id "$candidate" '
-      .schema_version == 1
-      and .run.id == $id
-      and .run.workflow == "cw-release-dry-run.yaml"
-      and .run.status == "success"
-      and ([.jobs[] | select(.name == "Assemble and verify the unsigned four-target delivery")]
-        | length == 1 and .[0].status == "success")
-    ' "$candidate_view" >/dev/null 2>&1 || continue
-  verified_source "$candidate_view" 'Refuse anything but protected main' || continue
-  dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
-  dry_run_id="$candidate"
-  dry_run_verified_sha="$tag_commit"
-  break
-done < <(candidates "$dry_runs_json" cw-release-dry-run.yaml "$tmp/dry-dispatched")
-if [ -z "$dry_run_id" ] && prepare_dry_run_ancestor_inputs; then
-  ancestor_dry_runs_json="$tmp/ancestor-dry-runs.json"
-  if list_runs "$source_repo" 'workflow_id=cw-release-dry-run.yaml&status=success' "$ancestor_dry_runs_json" \
-      && jq -e '.schema_version == 1 and (.runs | type == "array")' "$ancestor_dry_runs_json" >/dev/null 2>&1; then
-    while read -r candidate; do
-      [[ "$candidate" =~ ^[1-9][0-9]*$ ]] || continue
-      candidate_view="$tmp/dry-view-$candidate.json"
-      view_run "$source_repo" "$candidate" "$candidate_view" || continue
-      jq -e --argjson id "$candidate" '
-          .schema_version == 1
-          and .run.id == $id
-          and .run.workflow == "cw-release-dry-run.yaml"
-          and .run.ref == "main"
-          and .run.status == "success"
-          and ([.jobs[] | select(.name == "Assemble and verify the unsigned four-target delivery")]
-            | length == 1 and .[0].status == "success")
-        ' "$candidate_view" >/dev/null 2>&1 || continue
-      verified_commit="$(dry_run_verified_commit "$candidate_view")" || continue
-      [ "$verified_commit" != "$tag_commit" ] || continue
-      git cat-file -e "${verified_commit}^{commit}" 2>/dev/null || continue
-      git merge-base --is-ancestor "$verified_commit" "$tag_commit" 2>/dev/null || continue
-      dry_run_inputs_unchanged "$verified_commit" "$tag_commit" || continue
-      dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
-      dry_run_id="$candidate"
-      dry_run_verified_sha="$verified_commit"
-      break
-    done < <(jq -r '
-        [.runs[]
-          | select(.workflow == "cw-release-dry-run.yaml" and .ref == "main" and .status == "success"
-              and (.id | type == "number" and . > 0))
-          | .id]
-        | sort | reverse | .[]
-      ' "$ancestor_dry_runs_json")
+if [ "$scope" = source-evidence-server-only ]; then
+  dry_run_evidence='CLI dry run deferred to cli-release'
+else
+  mac_walk_missing=false
+  dry_run_verified_sha=''
+  dry_runs_json="$tmp/dry-runs.json"
+  list_runs "$source_repo" "head_sha=$tag_commit&workflow_id=cw-release-dry-run.yaml" "$dry_runs_json" \
+    || fallback 'exact-commit-dry-runs-unavailable'
+  jq -e '.schema_version == 1 and (.runs | type == "array")' \
+    "$dry_runs_json" >/dev/null 2>&1 || fallback 'exact-commit-dry-runs-unavailable'
+  dispatched_runs cw-release-dry-run.yaml "$tmp/dry-dispatches.json" >"$tmp/dry-dispatched" \
+    || fallback 'exact-commit-dry-runs-unavailable'
+  while read -r candidate; do
+    [[ "$candidate" =~ ^[1-9][0-9]*$ ]] || continue
+    candidate_view="$tmp/dry-view-$candidate.json"
+    view_run "$source_repo" "$candidate" "$candidate_view" || continue
+    jq -e --argjson id "$candidate" '
+        .schema_version == 1
+        and .run.id == $id
+        and .run.workflow == "cw-release-dry-run.yaml"
+        and .run.status == "success"
+        and ([.jobs[] | select(.name == "Assemble and verify the unsigned four-target delivery")]
+          | length == 1 and .[0].status == "success")
+      ' "$candidate_view" >/dev/null 2>&1 || continue
+    verified_source "$candidate_view" 'Refuse anything but protected main' || continue
+    dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
+    dry_run_id="$candidate"
+    dry_run_verified_sha="$tag_commit"
+    break
+  done < <(candidates "$dry_runs_json" cw-release-dry-run.yaml "$tmp/dry-dispatched")
+  if [ -z "$dry_run_id" ] && prepare_dry_run_ancestor_inputs; then
+    ancestor_dry_runs_json="$tmp/ancestor-dry-runs.json"
+    if list_runs "$source_repo" 'workflow_id=cw-release-dry-run.yaml&status=success' "$ancestor_dry_runs_json" \
+        && jq -e '.schema_version == 1 and (.runs | type == "array")' "$ancestor_dry_runs_json" >/dev/null 2>&1; then
+      while read -r candidate; do
+        [[ "$candidate" =~ ^[1-9][0-9]*$ ]] || continue
+        candidate_view="$tmp/dry-view-$candidate.json"
+        view_run "$source_repo" "$candidate" "$candidate_view" || continue
+        jq -e --argjson id "$candidate" '
+            .schema_version == 1
+            and .run.id == $id
+            and .run.workflow == "cw-release-dry-run.yaml"
+            and .run.ref == "main"
+            and .run.status == "success"
+            and ([.jobs[] | select(.name == "Assemble and verify the unsigned four-target delivery")]
+              | length == 1 and .[0].status == "success")
+          ' "$candidate_view" >/dev/null 2>&1 || continue
+        verified_commit="$(dry_run_verified_commit "$candidate_view")" || continue
+        [ "$verified_commit" != "$tag_commit" ] || continue
+        git cat-file -e "${verified_commit}^{commit}" 2>/dev/null || continue
+        git merge-base --is-ancestor "$verified_commit" "$tag_commit" 2>/dev/null || continue
+        dry_run_inputs_unchanged "$verified_commit" "$tag_commit" || continue
+        dry_run_verified_assembly_and_walk "$candidate" "$candidate_view" || continue
+        dry_run_id="$candidate"
+        dry_run_verified_sha="$verified_commit"
+        break
+      done < <(jq -r '
+          [.runs[]
+            | select(.workflow == "cw-release-dry-run.yaml" and .ref == "main" and .status == "success"
+                and (.id | type == "number" and . > 0))
+            | .id]
+          | sort | reverse | .[]
+        ' "$ancestor_dry_runs_json")
+    fi
   fi
-fi
-if [ -z "$dry_run_id" ]; then
-  [ "$mac_walk_missing" = false ] || fallback 'exact-commit-dry-run-mac-walk-not-walked'
-  fallback 'exact-commit-dry-run-not-verified'
-fi
-dry_run_evidence="dry run $dry_run_id"
-if [ "$dry_run_verified_sha" != "$tag_commit" ]; then
-  dry_run_evidence="dry run $dry_run_id (unchanged CLI/runtime inputs since $dry_run_verified_sha)"
+  if [ -z "$dry_run_id" ]; then
+    [ "$mac_walk_missing" = false ] || fallback 'exact-commit-dry-run-mac-walk-not-walked'
+    fallback 'exact-commit-dry-run-not-verified'
+  fi
+  dry_run_evidence="dry run $dry_run_id"
+  if [ "$dry_run_verified_sha" != "$tag_commit" ]; then
+    dry_run_evidence="dry run $dry_run_id (unchanged CLI/runtime inputs since $dry_run_verified_sha)"
+  fi
 fi
 
 # The source evidence is complete here.
-if [ "$scope" = source-evidence ]; then
+if [ "$scope" = source-evidence ] || [ "$scope" = source-evidence-server-only ]; then
   receipt='accepted'
   if [ "$tag_commit" = "$main_sha" ]; then
     reason='tag-at-exact-green-main-source-evidence'
   else
     reason='tag-on-main-at-exact-green-commit-source-evidence'
+  fi
+  if [ "$scope" = source-evidence-server-only ]; then
+    reason="${reason}-server-only"
   fi
   printf 'release-tag source evidence: %s peels to %s on canonical main %s (CI run %s; %s; %s)\n' \
     "$tag_ref" "$tag_commit" "$main_sha" "$run_id" "$kind_evidence" "$dry_run_evidence"

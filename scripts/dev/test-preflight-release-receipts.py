@@ -319,6 +319,7 @@ class TestPreflightReleaseReceipts(unittest.TestCase):
         main_sha: str | None = None,
         pin_tool: Path | None = None,
         pair_tool: Path | None = None,
+        extra_args: list[str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         state_file = self.tmp / "state.json"
         state_file.write_text(json.dumps(state), encoding="utf-8")
@@ -341,6 +342,7 @@ class TestPreflightReleaseReceipts(unittest.TestCase):
                 str(pin_tool or self.pin_ok),
                 "--support-pair-tool",
                 str(pair_tool or self.pair_ok),
+                *(extra_args or []),
             ],
             env=env,
             capture_output=True,
@@ -490,6 +492,30 @@ class TestPreflightReleaseReceipts(unittest.TestCase):
         res = self._run(state, commit=self.c3, pair_tool=pair_reject_c2)
         self.assertEqual(res.returncode, 1)
         self.assertIn(f"newest main commit with all required receipts green: {self.c1}", res.stderr)
+
+    def test_server_only_passes_without_dry_run(self) -> None:
+        state: dict = {"runs": [], "views": {}, "logs": {}}
+        _add_green_ci(state, 8001, self.c3)
+        _add_dev_smoke(state, 8002, self.c3, self.c3)
+
+        res = self._run(state, commit=self.c3, extra_args=["--server-only"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("release-tag receipts: OK (server-only)", res.stdout)
+        self.assertIn("cw-release-dry-run.yaml: deferred to cli-release.yaml", res.stdout)
+
+    def test_server_only_refuses_failed_dev_smoke_and_suggests_without_dry_run(self) -> None:
+        state: dict = {"runs": [], "views": {}, "logs": {}}
+        _add_green_ci(state, 8101, self.c2)
+        _add_dev_smoke(state, 8102, self.c2, self.c2)
+
+        _add_green_ci(state, 8111, self.c3)
+        _add_dev_smoke(state, 8112, self.c3, self.c3, run_status="failure", reported_status="failure")
+
+        res = self._run(state, commit=self.c3, extra_args=["--server-only"])
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("[FAILED    ] dev-deployment-smoke-receipt.yaml: run 8112 reported failure", res.stderr)
+        self.assertNotIn("cw-release-dry-run.yaml", res.stderr)
+        self.assertIn(f"newest main commit with all required receipts green: {self.c2}", res.stderr)
 
     def test_fail_closed_when_fj_errors(self) -> None:
         res = self._run({"fail_all": True, "runs": [], "views": {}, "logs": {}}, commit=self.c3)

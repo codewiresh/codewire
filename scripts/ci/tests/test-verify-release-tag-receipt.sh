@@ -590,6 +590,10 @@ run_case() {
   local output tag_object tag_commit
   tag_object="$(git -C "$repo" rev-parse "refs/tags/$tag")"
   tag_commit="$(git -C "$repo" rev-parse "refs/tags/$tag^{commit}")"
+  local -a case_args=()
+  if [ -n "${CASE_ARGS:-}" ]; then
+    read -r -a case_args <<<"$CASE_ARGS"
+  fi
   output="$(cd "$repo" && env \
     PATH="$mock_bin:$PATH" \
     REAL_GIT="$real_git" \
@@ -604,7 +608,7 @@ run_case() {
     GITEA_TOKEN="${CASE_TOKEN-$token_canary}" \
     FIXTURE_TOKEN="$token_canary" \
     FIXTURE_CURL_ARGV_LOG="$curl_argv_log" \
-    "${CASE_CHECK:-$CHECK}" ${CASE_ARGS:+"$CASE_ARGS"} 2>&1)" || fail "$name checker returned failure"
+    "${CASE_CHECK:-$CHECK}" "${case_args[@]}" 2>&1)" || fail "$name checker returned failure"
   case_output="$output"
   if grep -Eq '(tea|fj) must not be used' <<<"$output"; then
     printf '%s\n' "$output" >&2
@@ -745,7 +749,7 @@ source_case() { # NAME MODE TAG EXPECTED REASON
   CASE_ARGS=--source-evidence run_case "$@"
   grep -Fxq release_tag_scope=source-evidence <<<"$case_output" \
     || fail "$1 did not report the source-evidence scope"
-  grep -Fq '/repos/codewire/deploy/' "$curl_argv_log" && fail "$1 read the deploy runs"
+  grep -Fq 'workflow_id=promote-dev.yaml' "$curl_argv_log" && fail "$1 read the deploy runs"
   grep -Fxq release_tag_dev_acceptance_run= <<<"$case_output" \
     || fail "$1 reported a Dev acceptance run"
 }
@@ -778,6 +782,38 @@ source_case source_line_other source_line_other v1.2.2 fallback exact-commit-kin
 source_case source_head_wrong source_head_wrong v1.2.2 fallback exact-commit-kind-not-verified
 source_case source_head_not_descendant source_head_not_descendant v1.2.3 fallback exact-commit-kind-not-verified
 source_case source_dry_line_missing source_dry_line_missing v1.2.2 fallback exact-commit-dry-run-not-verified
+# --source-evidence --server-only proves main CI (and Kind while required)
+# without requiring cw-release-dry-run.yaml: deploy-prod.yaml ships only Linux
+# server images, while cli-release.yaml retains the full --source-evidence gate.
+server_only_case() { # NAME MODE TAG EXPECTED REASON
+  : >"$curl_argv_log"
+  CASE_ARGS='--source-evidence --server-only' run_case "$@"
+  grep -Fxq release_tag_scope=source-evidence-server-only <<<"$case_output" \
+    || fail "$1 did not report the source-evidence-server-only scope"
+  grep -Fq 'workflow_id=promote-dev.yaml' "$curl_argv_log" && fail "$1 read the deploy runs"
+  grep -Fq 'workflow_id=cw-release-dry-run.yaml' "$curl_argv_log" \
+    && fail "$1 read cw-release-dry-run.yaml runs"
+  grep -Fxq release_tag_dry_run= <<<"$case_output" \
+    || fail "$1 reported a dry run"
+  grep -Fxq release_tag_dev_acceptance_run= <<<"$case_output" \
+    || fail "$1 reported a Dev acceptance run"
+}
+server_only_case server_only_at_main success v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_ancestor success v1.2.2 accepted tag-on-main-at-exact-green-commit-source-evidence-server-only
+server_only_case server_only_no_dry_run no_dry_run v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+grep -Fq 'CLI dry run deferred to cli-release' <<<"$case_output" \
+  || fail 'server-only acceptance message did not state that CLI dry run is deferred'
+server_only_case server_only_mac_walk_skipped mac_walk_skipped v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_dry_runs_unavailable dry_runs_unavailable v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_dry_run_superseded dry_run_superseded v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_without_keyring bad_signature v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_without_dev failed_dev v1.2.3 accepted tag-at-exact-green-main-source-evidence-server-only
+server_only_case server_only_failed_ci failed_ci v1.2.3 fallback exact-main-ci-not-successful
+server_only_case server_only_failed_required failed_required v1.2.3 fallback required-verification-not-successful
+server_only_case server_only_superseded superseded v1.2.2 fallback exact-main-ci-superseded
+server_only_case server_only_no_kind no_kind_run v1.2.3 fallback exact-commit-kind-not-verified
+server_only_case server_only_not_on_main success v1.2.4 fallback release-tag-not-on-canonical-main
+
 # The full receipt still refuses what only the source evidence leaves out.
 run_case full_without_keyring bad_signature v1.2.3 fallback release-tag-signature-invalid
 run_case full_without_dev failed_dev v1.2.3 fallback exact-source-dev-acceptance-not-successful
@@ -827,14 +863,26 @@ CASE_ARGS=--source-evidence waived_case waived_source_dispatch source_dispatch v
 grep -Fxq release_tag_dry_run=932 <<<"$case_output" || fail 'the Kind-waived dispatch receipt does not report dry run 932'
 CASE_ARGS=--source-evidence waived_case waived_source_dry_line_missing source_dry_line_missing v1.2.2 \
   fallback exact-commit-dry-run-not-verified
+CASE_ARGS='--source-evidence --server-only' waived_case waived_server_only_no_dry_run no_dry_run v1.2.3 \
+  accepted tag-at-exact-green-main-source-evidence-server-only
+grep -Fq '(CI run 701; Kind waived; CLI dry run deferred to cli-release)' <<<"$case_output" \
+  || fail 'the Kind-waived server-only receipt message did not match'
+CASE_ARGS='--source-evidence --server-only' waived_case waived_server_only_failed_ci failed_ci v1.2.3 \
+  fallback exact-main-ci-not-successful
 # Any value but true or false refuses rather than waiving.
 CASE_CHECK="$CHECK_SWITCH_INVALID" run_case switch_invalid success v1.2.3 fallback release-kind-switch-invalid
 # Any other argument is a usage error.
-for argument in --source --full source-evidence; do
+for argument in --source --full source-evidence --server-only; do
   if (cd "$repo" && "$CHECK" "$argument" >/dev/null 2>&1); then
     fail "the receipt accepted the argument $argument"
   fi
 done
+if (cd "$repo" && "$CHECK" --server-only --source-evidence >/dev/null 2>&1); then
+  fail 'the receipt accepted reversed --server-only --source-evidence'
+fi
+if (cd "$repo" && "$CHECK" --source-evidence --server-only --extra >/dev/null 2>&1); then
+  fail 'the receipt accepted extra arguments after --server-only'
+fi
 
 if grep -qF "tags: ['v*']" "$ROOT/.gitea/workflows/ci.yaml"; then
   fail 'generic CI still runs redundantly for release tags'

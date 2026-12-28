@@ -310,10 +310,12 @@ if [ -n "${PREFLIGHT_RELEASE_TAG_REF:-}" ]; then
   "$REPO_ROOT/scripts/ci/release/verify-release-support-pair.sh" "$release_commit" ||
     fail 'release commit has no published support pair; tag a commit support-images published'
   # Fail fast locally if Forgejo is missing any exact-commit receipt
-  # deploy-prod.yaml requires (ci.yaml, dev-deployment-smoke-receipt.yaml,
-  # cw-release-dry-run.yaml), and suggest the newest green main commit.
+  # deploy-prod.yaml requires (ci.yaml and dev-deployment-smoke-receipt.yaml;
+  # cw-release-dry-run.yaml is gated on cli-release.yaml), and suggest the
+  # newest green main commit.
   printf '==> release tag Forgejo receipts\n'
   python3 "$REPO_ROOT/scripts/dev/preflight-release-receipts.py" \
+    --server-only \
     --commit "$release_commit" \
     --main "$release_main" \
     --remote "$release_remote" ||

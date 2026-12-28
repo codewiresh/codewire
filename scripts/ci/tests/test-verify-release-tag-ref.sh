@@ -635,16 +635,27 @@ assert_composed_selection() {
 import sys
 
 text = open(sys.argv[1]).read()
+kind = sys.argv[2]
 start = text.index("      - name: Select exact canonical release source\n")
 step = text[start:text.index("\n\n", start)]
+if kind == "deploy":
+    receipt_call = "scripts/ci/receipts/verify-release-tag-receipt.sh --source-evidence --server-only)\"\n"
+    receipt_scope = "grep -Fxq 'release_tag_scope=source-evidence-server-only' <<<\"$receipt\"\n"
+elif kind == "cli":
+    receipt_call = "scripts/ci/receipts/verify-release-tag-receipt.sh --source-evidence)\"\n"
+    receipt_scope = "grep -Fxq 'release_tag_scope=source-evidence' <<<\"$receipt\"\n"
+    if "--server-only" in step:
+        sys.exit("cli-release must not bypass the CLI dry-run gate with --server-only")
+else:
+    sys.exit(f"unexpected selection kind: {kind}")
 order = [
     "scripts/ci/release/verify-release-tag-ref.sh \\\n",
     'python3 scripts/ci/images/workspace-image-pin.py check --release --commit "$source_sha"\n',
     'PREFLIGHT_RELEASE_TAG_REF="refs/tags/${selected_tag}" \\\n',
     'PREFLIGHT_RELEASE_TAG_OBJECT_SHA="$remote_object_sha" \\\n',
-    "scripts/ci/receipts/verify-release-tag-receipt.sh --source-evidence)\"\n",
+    receipt_call,
     "grep -Fxq 'release_tag_receipt=accepted' <<<\"$receipt\"\n",
-    "grep -Fxq 'release_tag_scope=source-evidence' <<<\"$receipt\"\n",
+    receipt_scope,
 ]
 # cli-release's selection no longer waits for Production: its signing jobs
 # do (wait-for-production-accepted.sh, test-cli-release-workflow.py, #4492).
@@ -782,11 +793,19 @@ for mutation in "s|    - cron: '\*/5 \* \* \* \*'|    - cron: '0 * * * *'|" \
     exit 1
   fi
 done
-for mutation in 's/--source-evidence)"/)"/' "/release_tag_scope=source-evidence/d" \
-    '/workspace-image-pin.py check --release/d'; do
+for mutation in 's/--source-evidence)"/)"/' 's/--source-evidence)"/--source-evidence --server-only)"/' \
+    "/release_tag_scope=source-evidence/d" '/workspace-image-pin.py check --release/d'; do
   sed "$mutation" "$cli_workflow" >"$fixture/composed-cli-release.yaml"
   if assert_composed_selection "$fixture/composed-cli-release.yaml" cli 2>/dev/null; then
-    printf 'release workflow fixture accepted selection without: %s\n' "$mutation" >&2
+    printf 'release workflow fixture accepted CLI selection mutation: %s\n' "$mutation" >&2
+    exit 1
+  fi
+done
+for mutation in 's/--source-evidence --server-only)"/--source-evidence)"/' 's/--source-evidence --server-only)"/)"/' \
+    "/release_tag_scope=source-evidence-server-only/d" '/workspace-image-pin.py check --release/d'; do
+  sed "$mutation" "$deploy_workflow" >"$fixture/composed-deploy-prod.yaml"
+  if assert_composed_selection "$fixture/composed-deploy-prod.yaml" deploy 2>/dev/null; then
+    printf 'release workflow fixture accepted deploy-prod selection mutation: %s\n' "$mutation" >&2
     exit 1
   fi
 done

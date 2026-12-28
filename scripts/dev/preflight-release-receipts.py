@@ -775,6 +775,7 @@ class ReceiptVerifier:
         max_commits: int,
         workspace_pin_tool: Path | None,
         support_pair_tool: Path | None,
+        require_dry_run: bool = True,
     ) -> str | None:
         green_ci_heads = {
             str(r.get("head_sha"))
@@ -790,10 +791,11 @@ class ReceiptVerifier:
                 continue
             if candidate not in green_ci_heads:
                 continue
-            # Check dry run first: it is the rarest receipt and its run list is
-            # already cached from checking the tagged commit, avoiding wasted
-            # ci.yaml and dev-smoke log fetches on commits that lack a Mac walk.
-            if not self.check_dry_run(candidate, allow_head_fallback=False).ok:
+            # Check dry run first when required: it is the rarest receipt and
+            # its run list is already cached from checking the tagged commit,
+            # avoiding wasted ci.yaml and dev-smoke log fetches on commits that
+            # lack a Mac walk.
+            if require_dry_run and not self.check_dry_run(candidate, allow_head_fallback=False).ok:
                 continue
             if not self.check_dev_smoke(candidate).ok:
                 continue
@@ -857,6 +859,11 @@ def main(argv: list[str] | None = None) -> int:
         default=30,
         help="Maximum recent first-parent main commits to scan for a green fallback (default: 30)",
     )
+    parser.add_argument(
+        "--server-only",
+        action="store_true",
+        help="Check server release receipts only (ci.yaml + dev-deployment-smoke-receipt.yaml; defer cw-release-dry-run.yaml to cli-release.yaml)",
+    )
     args = parser.parse_args(argv)
 
     if not SHA_RE.match(args.commit):
@@ -885,12 +892,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ci_status = verifier.check_ci(args.commit)
         dev_status = verifier.check_dev_smoke(args.commit)
-        dry_status = verifier.check_dry_run(args.commit)
+        dry_status = None if args.server_only else verifier.check_dry_run(args.commit)
     except ForgejoError as exc:
         print(f"preflight: cannot verify Forgejo release-tag receipts: {exc}", file=sys.stderr)
         return 1
 
-    if ci_status.ok and dev_status.ok and dry_status.ok:
+    if args.server_only:
+        if ci_status.ok and dev_status.ok:
+            print(
+                f"release-tag receipts: OK (server-only) for {args.commit[:12]} "
+                f"(ci.yaml: {ci_status.detail}; "
+                f"dev-deployment-smoke-receipt.yaml: {dev_status.detail}; "
+                "cw-release-dry-run.yaml: deferred to cli-release.yaml)"
+            )
+            return 0
+    elif ci_status.ok and dev_status.ok and dry_status is not None and dry_status.ok:
         print(
             f"release-tag receipts: OK for {args.commit[:12]} "
             f"(ci.yaml: {ci_status.detail}; "
@@ -904,11 +920,13 @@ def main(argv: list[str] | None = None) -> int:
         f"that deploy-prod.yaml requires:",
         file=sys.stderr,
     )
-    for name, st in (
+    reported: list[tuple[str, ReceiptStatus]] = [
         ("ci.yaml", ci_status),
         ("dev-deployment-smoke-receipt.yaml", dev_status),
-        ("cw-release-dry-run.yaml", dry_status),
-    ):
+    ]
+    if dry_status is not None:
+        reported.append(("cw-release-dry-run.yaml", dry_status))
+    for name, st in reported:
         print(f"  [{_status_tag(st):10s}] {name}: {st.detail}", file=sys.stderr)
 
     try:
@@ -918,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
             max_commits=args.max_main_commits,
             workspace_pin_tool=workspace_pin_tool,
             support_pair_tool=support_pair_tool,
+            require_dry_run=not args.server_only,
         )
     except ForgejoError:
         green_sha = None
