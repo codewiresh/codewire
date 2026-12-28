@@ -320,6 +320,10 @@ struct ProcessMonitor {
     /// process outside the session that still holds them (#5635).
     #[cfg(unix)]
     output_pipes: Vec<u64>,
+    #[cfg(unix)]
+    stdout_pipe: Option<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
+    stderr_pipe: Option<std::os::fd::OwnedFd>,
 }
 
 struct PtyProcessMonitor {
@@ -2959,7 +2963,11 @@ impl SessionEngine {
         let monitor_handle = handle.clone();
 
         #[cfg(unix)]
-        let output_pipes = output_pipe_inodes(&stdout, &stderr);
+        let (output_pipes, stdout_pipe, stderr_pipe) = (
+            output_pipe_inodes(&stdout, &stderr),
+            std::os::fd::AsFd::as_fd(&stdout).try_clone_to_owned().ok(),
+            std::os::fd::AsFd::as_fd(&stderr).try_clone_to_owned().ok(),
+        );
         let stdout_task = tokio::spawn(capture_output(
             self.inner.root.clone(),
             handle.clone(),
@@ -2994,6 +3002,10 @@ impl SessionEngine {
                 stderr_task,
                 #[cfg(unix)]
                 output_pipes,
+                #[cfg(unix)]
+                stdout_pipe,
+                #[cfg(unix)]
+                stderr_pipe,
             })
             .await;
         });
@@ -3966,6 +3978,10 @@ async fn monitor_process(monitor: ProcessMonitor) {
         stderr_task,
         #[cfg(unix)]
             output_pipes: _,
+        #[cfg(unix)]
+            stdout_pipe: _,
+        #[cfg(unix)]
+            stderr_pipe: _,
     } = monitor;
     let completion = loop {
         tokio::select! {
@@ -4056,6 +4072,8 @@ async fn monitor_host_process(monitor: ProcessMonitor) {
         stdout_task,
         stderr_task,
         output_pipes,
+        stdout_pipe,
+        stderr_pipe,
     } = monitor;
     // Declare the group after Child: cancellation signals while Child is owned.
     let mut group = host_group.expect("session process group is owned");
@@ -4093,16 +4111,16 @@ async fn monitor_host_process(monitor: ProcessMonitor) {
         }
     };
     drop(stdin);
+    let confirmed = completion.confirmed();
     let (stdout, stderr) = tokio::join!(
-        bounded_output_join(stdout_task, group.cleanup(), host),
-        bounded_output_join(stderr_task, group.cleanup(), host)
+        bounded_output_join(stdout_task, group.cleanup(), host, confirmed, stdout_pipe),
+        bounded_output_join(stderr_task, group.cleanup(), host, confirmed, stderr_pipe)
     );
     // Every process of the session itself is gone once its end is confirmed,
     // so output still open then is held by a process that left the session
     // on purpose, which is not the session's (#5490): it keeps running, and
     // the session ends as it would without it (#5635). Unconfirmed, a held
     // drain stays unknown.
-    let confirmed = completion.confirmed();
     let held = [&stdout, &stderr]
         .into_iter()
         .any(|joined| matches!(joined, OutputJoin::Held));
@@ -4350,9 +4368,15 @@ async fn monitor_host_pty_process(monitor: HostPtyProcessMonitor) {
     };
     // A PTY's reader stops when the session ends; one still stopping when the
     // budget runs out is unknown only while the session's end is (#5635).
-    let output_error = bounded_output_join(output_task, group.cleanup(), host)
-        .await
-        .error(host, completion.confirmed());
+    let output_error = bounded_output_join(
+        output_task,
+        group.cleanup(),
+        host,
+        completion.confirmed(),
+        None,
+    )
+    .await
+    .error(host, completion.confirmed());
     let note = ended_note(&ended);
     record_ended_note(
         &inner,

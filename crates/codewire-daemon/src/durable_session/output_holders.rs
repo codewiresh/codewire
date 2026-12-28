@@ -49,22 +49,49 @@ impl super::ProcessCompletion {
 }
 
 #[cfg(unix)]
+fn pipe_writers_closed(pipe: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` inspects one valid descriptor owned by `pipe`.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && (poll.revents & libc::POLLHUP) != 0
+}
+
+#[cfg(unix)]
 pub(super) async fn bounded_output_join(
     mut task: JoinHandle<Result<(), SessionError>>,
     budget: &crate::confirm::CheckBudget,
     host: bool,
+    confirmed: bool,
+    pipe: Option<std::os::fd::OwnedFd>,
 ) -> OutputJoin {
     let owner = if host { "host" } else { "session" };
-    match crate::confirm::await_spending(budget, &mut task).await {
-        Some(Ok(Ok(()))) => OutputJoin::Drained,
-        Some(Ok(Err(error))) => OutputJoin::Failed(error.to_string()),
-        Some(Err(error)) => OutputJoin::Failed(format!("{owner} output task failed: {error}")),
-        None => {
-            task.abort();
-            let _ = task.await;
-            OutputJoin::Held
-        }
+    let finish = |result: Result<Result<(), SessionError>, tokio::task::JoinError>| match result {
+        Ok(Ok(())) => OutputJoin::Drained,
+        Ok(Err(error)) => OutputJoin::Failed(error.to_string()),
+        Err(error) => OutputJoin::Failed(format!("{owner} output task failed: {error}")),
+    };
+    if let Some(result) = crate::confirm::await_spending(budget, &mut task).await {
+        return finish(result);
     }
+    // Once the session's end is confirmed and every write end of the pipe is
+    // already closed, no external process holds it open: the reader is only
+    // finishing persistence of finite buffered output (e.g. fsync under disk
+    // contention). Let it finish instead of aborting and falsely reporting a
+    // held pipe.
+    if confirmed && pipe.as_ref().is_some_and(pipe_writers_closed) {
+        drop(pipe);
+        return finish(task.await);
+    }
+    drop(pipe);
+    task.abort();
+    let _ = task.await;
+    OutputJoin::Held
 }
 
 /// The inodes of a session's stdout and stderr pipes, by which
@@ -207,5 +234,91 @@ fn listed(processes: &[EndedProcess]) -> String {
     match processes.len() {
         0..=3 => named,
         count => format!("{named} and {} more", count - 3),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::confirm::CheckBudget;
+
+    #[tokio::test]
+    async fn closed_pipe_drains_past_cleanup_budget_when_confirmed() {
+        let (mut reader, mut writer) = std::io::pipe().expect("create pipe");
+        writer.write_all(b"buffered").expect("write pipe");
+        drop(writer);
+        let probe = reader
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("clone pipe read fd");
+
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut buf).expect("drain pipe");
+            assert_eq!(buf, b"buffered");
+            Ok(())
+        });
+
+        let outcome = bounded_output_join(
+            task,
+            &CheckBudget::new(Duration::from_millis(10)),
+            false,
+            true,
+            Some(probe),
+        )
+        .await;
+        assert!(matches!(outcome, OutputJoin::Drained));
+    }
+
+    #[tokio::test]
+    async fn open_pipe_aborts_at_cleanup_budget_as_held() {
+        let (_reader, _writer) = std::io::pipe().expect("create pipe");
+        let probe = _reader
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("clone pipe read fd");
+
+        let task =
+            tokio::spawn(async move { std::future::pending::<Result<(), SessionError>>().await });
+
+        let outcome = bounded_output_join(
+            task,
+            &CheckBudget::new(Duration::from_millis(20)),
+            false,
+            true,
+            Some(probe),
+        )
+        .await;
+        assert!(matches!(outcome, OutputJoin::Held));
+    }
+
+    #[tokio::test]
+    async fn closed_pipe_still_times_out_when_unconfirmed() {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(writer);
+        let probe = reader
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("clone pipe read fd");
+
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        });
+
+        let outcome = bounded_output_join(
+            task,
+            &CheckBudget::new(Duration::from_millis(10)),
+            false,
+            false,
+            Some(probe),
+        )
+        .await;
+        assert!(matches!(outcome, OutputJoin::Held));
     }
 }
