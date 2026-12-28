@@ -34,10 +34,12 @@ CORE_LIFECYCLE_VOL_ENV_B_NAME=""
 CORE_LIFECYCLE_OCI_ENV_ID=""
 CORE_LIFECYCLE_OCI_NAME=""
 CORE_LIFECYCLE_ACTIVE=0
+CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS=""
 
 core_lifecycle_connect_rpc() {
   local service="$1" method="$2" payload_file="$3" out_file="$4"
   local url status token="${CODEWIRE_API_KEY:-}"
+  CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS=""
   [[ -n "$token" ]] || die "core-lifecycle RPC ${service}/${method} requires CODEWIRE_API_KEY"
   url="${CODEWIRE_SERVER_URL%/}/${service}/${method}"
   status="$(
@@ -52,6 +54,7 @@ core_lifecycle_connect_rpc() {
         --write-out '%{http_code}' \
         "$url"
   )" || return 1
+  CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="$status"
   [[ "$status" == 200 ]]
 }
 
@@ -100,17 +103,53 @@ core_lifecycle_wait_volume_available() {
     core_lifecycle_volume_is_available
 }
 
+core_lifecycle_isolation_tier_enum() {
+  local tier="${1:-standard}"
+  case "$tier" in
+    standard | ISOLATION_TIER_STANDARD)
+      printf 'ISOLATION_TIER_STANDARD'
+      ;;
+    confidential | ISOLATION_TIER_CONFIDENTIAL)
+      printf 'ISOLATION_TIER_CONFIDENTIAL'
+      ;;
+    gvisor | ISOLATION_TIER_GVISOR)
+      printf 'ISOLATION_TIER_GVISOR'
+      ;;
+    *)
+      die "core-lifecycle: unsupported SMOKE_ISOLATION_TIER '$tier'"
+      ;;
+  esac
+}
+
+core_lifecycle_is_volumes_require_metal_v2() {
+  local resp_file="$1" http_status="${2:-}"
+  if [[ -n "$http_status" && "$http_status" != 412 ]]; then
+    return 1
+  fi
+  if core_lifecycle_has_fatal_error_signal "$resp_file" "$resp_file"; then
+    return 1
+  fi
+  jq -e '
+    (.code // "") == "failed_precondition"
+    and (
+      ((.message // "") | ascii_downcase | contains("volumes_require_metal_v2") or contains("persistent volumes require the metal-v2 runtime"))
+      or ((.details // []) | any(.[]; tostring | ascii_downcase | contains("volumes_require_metal_v2")))
+    )
+  ' "$resp_file" >/dev/null 2>&1
+}
+
 core_lifecycle_create_volume_env() {
-  local name="$1" mount_path="$2" out_var="$3"
+  local name="$1" mount_path="$2" out_var="$3" allow_metal_v2_gate="${4:-0}"
   local payload="$TMPDIR_SMOKE/core-lifecycle-vol-env-${name}.req.json"
   local resp="$TMPDIR_SMOKE/core-lifecycle-vol-env-${name}.resp.json"
-  local created_id
+  local tier_enum created_id rpc_rc=0 rpc_status="" rpc_body=""
 
+  tier_enum="$(core_lifecycle_isolation_tier_enum "$SMOKE_ISOLATION_TIER")"
   jq -n \
     --arg org "$CORE_LIFECYCLE_ORG_ID" \
     --arg name "$name" \
     --arg image "$SMOKE_IMAGE" \
-    --arg tier "$SMOKE_ISOLATION_TIER" \
+    --arg tier "$tier_enum" \
     --arg vol "$CORE_LIFECYCLE_VOLUME_ID" \
     --arg mount "$mount_path" \
     --argjson cpu "$SMOKE_CPU" \
@@ -119,16 +158,31 @@ core_lifecycle_create_volume_env() {
     '{
       orgId: $org,
       name: $name,
-      image: $image,
       isolationTier: $tier,
-      cpuMillicores: $cpu,
-      memoryMb: $mem,
-      diskGb: $disk,
+      projectSpec: {
+        schemaVersion: 1,
+        image: $image,
+        resources: {
+          cpuMillicores: $cpu,
+          memoryMib: $mem,
+          diskGib: $disk
+        }
+      },
       ttlSeconds: 3600,
       volumes: [{volumeId: $vol, mountPath: $mount, readOnly: false}]
     }' >"$payload"
-  core_lifecycle_connect_rpc codewire.v1.EnvironmentService CreateEnvironment "$payload" "$resp" ||
-    die "core-lifecycle: CreateEnvironment with volume $CORE_LIFECYCLE_VOLUME_ID failed for $name"
+  : >"$resp"
+  core_lifecycle_connect_rpc codewire.v1.EnvironmentService CreateEnvironment "$payload" "$resp" || rpc_rc=$?
+  if [[ "$rpc_rc" != 0 ]]; then
+    rpc_status="${CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS:-}"
+    if [[ "$allow_metal_v2_gate" == 1 ]] && core_lifecycle_is_volumes_require_metal_v2 "$resp" "$rpc_status"; then
+      return 2
+    fi
+    if [[ -s "$resp" ]]; then
+      rpc_body="$(tr '\r\n' ' ' <"$resp" | cut -c1-300)"
+    fi
+    die "core-lifecycle: CreateEnvironment with volume $CORE_LIFECYCLE_VOLUME_ID failed for $name (http=${rpc_status:-unknown}, body=${rpc_body:-empty})"
+  fi
   created_id="$(jq -er --arg name "$name" '
     (.environment // .) | select(.name == $name) | .id
     | select(type == "string" and test("^[A-Za-z0-9-]+$"))
@@ -384,7 +438,7 @@ run_core_lifecycle_volume() {
   local create_resp="$TMPDIR_SMOKE/core-lifecycle-vol-create.resp.json"
   local del_req="$TMPDIR_SMOKE/core-lifecycle-vol-del.req.json"
   local del_resp="$TMPDIR_SMOKE/core-lifecycle-vol-del.resp.json"
-  local vol_id
+  local vol_id vol_create_rc=0
 
   require_uint SMOKE_CORE_LIFECYCLE_VOLUME_SIZE_GIB "$size_gib"
   log "core-lifecycle: exercising persistent volume create, attach, detach, reattach, delete"
@@ -399,44 +453,54 @@ run_core_lifecycle_volume() {
   CORE_LIFECYCLE_VOLUME_ID="$vol_id"
 
   CORE_LIFECYCLE_VOL_ENV_A_NAME="core-vol-a-${id}"
-  core_lifecycle_create_volume_env "$CORE_LIFECYCLE_VOL_ENV_A_NAME" "$mount_path" CORE_LIFECYCLE_VOL_ENV_A_ID
-  core_lifecycle_wait_env_running "$CORE_LIFECYCLE_VOL_ENV_A_ID" ||
-    die "core-lifecycle: volume writer sandbox $CORE_LIFECYCLE_VOL_ENV_A_ID failed to start"
-  core_lifecycle_run_in_env "$CORE_LIFECYCLE_VOL_ENV_A_ID" "
+  core_lifecycle_create_volume_env "$CORE_LIFECYCLE_VOL_ENV_A_NAME" "$mount_path" CORE_LIFECYCLE_VOL_ENV_A_ID 1 || vol_create_rc=$?
+  if [[ "$vol_create_rc" == 2 ]]; then
+    log "core-lifecycle: persistent volume attach requires metal-v2 on this runtime; verifying volume available and deleting"
+    core_lifecycle_wait_volume_available ||
+      die "core-lifecycle: volume $vol_id not available after runtime gate refusal"
+  else
+    core_lifecycle_wait_env_running "$CORE_LIFECYCLE_VOL_ENV_A_ID" ||
+      die "core-lifecycle: volume writer sandbox $CORE_LIFECYCLE_VOL_ENV_A_ID failed to start"
+    core_lifecycle_run_in_env "$CORE_LIFECYCLE_VOL_ENV_A_ID" "
 set -eu
 test -d $(shell_quote "$mount_path")
 printf '%s\n' $(shell_quote "$marker_val") > $(shell_quote "$marker_path")
 sync
 " || die "core-lifecycle: failed to write marker to attached volume in $CORE_LIFECYCLE_VOL_ENV_A_ID"
 
-  core_lifecycle_delete_env_by_id "$CORE_LIFECYCLE_VOL_ENV_A_ID" "volume-writer" ||
-    die "core-lifecycle: failed to delete volume writer sandbox $CORE_LIFECYCLE_VOL_ENV_A_ID"
-  CORE_LIFECYCLE_VOL_ENV_A_ID=""
-  core_lifecycle_wait_volume_available ||
-    die "core-lifecycle: volume $vol_id did not return to available after detach"
+    core_lifecycle_delete_env_by_id "$CORE_LIFECYCLE_VOL_ENV_A_ID" "volume-writer" ||
+      die "core-lifecycle: failed to delete volume writer sandbox $CORE_LIFECYCLE_VOL_ENV_A_ID"
+    CORE_LIFECYCLE_VOL_ENV_A_ID=""
+    core_lifecycle_wait_volume_available ||
+      die "core-lifecycle: volume $vol_id did not return to available after detach"
 
-  CORE_LIFECYCLE_VOL_ENV_B_NAME="core-vol-b-${id}"
-  core_lifecycle_create_volume_env "$CORE_LIFECYCLE_VOL_ENV_B_NAME" "$mount_path" CORE_LIFECYCLE_VOL_ENV_B_ID
-  core_lifecycle_wait_env_running "$CORE_LIFECYCLE_VOL_ENV_B_ID" ||
-    die "core-lifecycle: volume reader sandbox $CORE_LIFECYCLE_VOL_ENV_B_ID failed to start"
-  core_lifecycle_run_in_env "$CORE_LIFECYCLE_VOL_ENV_B_ID" "
+    CORE_LIFECYCLE_VOL_ENV_B_NAME="core-vol-b-${id}"
+    core_lifecycle_create_volume_env "$CORE_LIFECYCLE_VOL_ENV_B_NAME" "$mount_path" CORE_LIFECYCLE_VOL_ENV_B_ID
+    core_lifecycle_wait_env_running "$CORE_LIFECYCLE_VOL_ENV_B_ID" ||
+      die "core-lifecycle: volume reader sandbox $CORE_LIFECYCLE_VOL_ENV_B_ID failed to start"
+    core_lifecycle_run_in_env "$CORE_LIFECYCLE_VOL_ENV_B_ID" "
 set -eu
 got=\"\$(cat $(shell_quote "$marker_path"))\"
 [ \"\$got\" = $(shell_quote "$marker_val") ]
 " || die "core-lifecycle: volume marker missing or mismatched after reattach to $CORE_LIFECYCLE_VOL_ENV_B_ID"
 
-  core_lifecycle_delete_env_by_id "$CORE_LIFECYCLE_VOL_ENV_B_ID" "volume-reader" ||
-    die "core-lifecycle: failed to delete volume reader sandbox $CORE_LIFECYCLE_VOL_ENV_B_ID"
-  CORE_LIFECYCLE_VOL_ENV_B_ID=""
-  core_lifecycle_wait_volume_available ||
-    die "core-lifecycle: volume $vol_id did not return to available before DeleteVolume"
+    core_lifecycle_delete_env_by_id "$CORE_LIFECYCLE_VOL_ENV_B_ID" "volume-reader" ||
+      die "core-lifecycle: failed to delete volume reader sandbox $CORE_LIFECYCLE_VOL_ENV_B_ID"
+    CORE_LIFECYCLE_VOL_ENV_B_ID=""
+    core_lifecycle_wait_volume_available ||
+      die "core-lifecycle: volume $vol_id did not return to available before DeleteVolume"
+  fi
 
   jq -n --arg org "$CORE_LIFECYCLE_ORG_ID" --arg vol "$vol_id" \
     '{orgId: $org, volumeId: $vol}' >"$del_req"
   core_lifecycle_connect_rpc codewire.v1.VolumeService DeleteVolume "$del_req" "$del_resp" ||
     die "core-lifecycle: DeleteVolume failed for $vol_id"
   CORE_LIFECYCLE_VOLUME_ID=""
-  log "core-lifecycle: persistent volume create/attach/detach/reattach/delete passed"
+  if [[ "$vol_create_rc" == 2 ]]; then
+    log "core-lifecycle: persistent volume create/get/runtime-gate/delete passed"
+  else
+    log "core-lifecycle: persistent volume create/attach/detach/reattach/delete passed"
+  fi
 }
 
 # 4. FileService upload + StatFile + ListFiles + download roundtrip

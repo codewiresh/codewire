@@ -79,7 +79,8 @@ run_journey_case() {
       SMOKE_TIMEOUT_SECONDS="30" \
       SMOKE_CORE_LIFECYCLE_OCI_IMAGE="ubuntu:24.04" \
       SMOKE_CORE_LIFECYCLE_VOLUME_SIZE_GIB="1" \
-      SMOKE_CORE_LIFECYCLE_VOLUME_MOUNT_PATH="/mnt/smoke-vol"
+      SMOKE_CORE_LIFECYCLE_VOLUME_MOUNT_PATH="/mnt/smoke-vol" \
+      CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS=""
     FAIL_AT="$fail_at"
     CALL_LOG="$log_file"
     GUEST_FS="$case_dir/guest-fs"
@@ -238,7 +239,7 @@ run_journey_case() {
       esac
     }
 
-    # shellcheck disable=SC2329 # Invoked by sourced core-lifecycle-journey.sh.
+    # shellcheck disable=SC2329,SC2034 # Invoked by sourced core-lifecycle-journey.sh; sets shared RPC status.
     core_lifecycle_connect_rpc() {
       local service="$1" method="$2" payload_file="$3" out_file="$4"
       printf 'rpc:%s/%s\n' "$service" "$method" >>"$CALL_LOG"
@@ -253,12 +254,57 @@ run_journey_case() {
           printf '{}\n' >"$out_file"
           ;;
         codewire.v1.EnvironmentService/CreateEnvironment)
+          # Validate canonical CreateEnvironmentRequest proto shape (no removed top-level fields).
+          jq -e '
+            (.orgId == "org-test-123")
+            and (.isolationTier == "ISOLATION_TIER_STANDARD")
+            and (.projectSpec.schemaVersion == 1)
+            and (.projectSpec.image == "workspace")
+            and (.projectSpec.resources.cpuMillicores == 2000)
+            and (.projectSpec.resources.memoryMib == 4096)
+            and (.projectSpec.resources.diskGib == 10)
+            and (has("image") | not)
+            and (has("cpuMillicores") | not)
+            and (has("memoryMb") | not)
+            and (has("diskGb") | not)
+            and ((.volumes | length) == 1)
+            and (.volumes[0].volumeId == "vol-1")
+            and (.volumes[0].mountPath == "/mnt/smoke-vol")
+            and (.volumes[0].readOnly == false)
+          ' "$payload_file" >/dev/null || {
+            CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="400"
+            printf '{"code":"invalid_argument","message":"invalid CreateEnvironmentRequest payload"}\n' >"$out_file"
+            return 1
+          }
           local env_name
           env_name="$(jq -r '.name' "$payload_file")"
           if [[ "$env_name" == *"-a-"* ]]; then
+            case "$FAIL_AT" in
+              vol_require_metal_v2)
+                CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="412"
+                printf '{"code":"failed_precondition","message":"volumes_require_metal_v2: persistent volumes require the metal-v2 runtime"}\n' >"$out_file"
+                return 1
+                ;;
+              vol_500)
+                CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="500"
+                printf '{"code":"internal","message":"HTTP 500 internal server error: volumes_require_metal_v2"}\n' >"$out_file"
+                return 1
+                ;;
+              vol_400_invalid)
+                CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="400"
+                printf '{"code":"invalid_argument","message":"unknown field image"}\n' >"$out_file"
+                return 1
+                ;;
+            esac
+            CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="200"
             printf '{"environment":{"id":"vol-env-a","name":"%s"}}\n' "$env_name" >"$out_file"
           else
-            if [[ "$FAIL_AT" == "vol_reattach" ]]; then return 1; fi
+            if [[ "$FAIL_AT" == "vol_reattach" ]]; then
+              CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="500"
+              printf '{"code":"internal","message":"reattach failed"}\n' >"$out_file"
+              return 1
+            fi
+            CORE_LIFECYCLE_LAST_RPC_HTTP_STATUS="200"
             printf '{"environment":{"id":"vol-env-b","name":"%s"}}\n' "$env_name" >"$out_file"
           fi
           ;;
@@ -380,4 +426,36 @@ if run_journey_case fail-ckpt-503 ckpt_503; then
   fail "expected 503 checkpoint create failure to fail hard"
 fi
 
-echo 'test-core-lifecycle-journey: OK (10 cases)'
+# 11. Clean 412 failed_precondition volumes_require_metal_v2 skips attach/reattach and still runs GetVolume + DeleteVolume.
+run_journey_case vol-require-metal-v2 vol_require_metal_v2 ||
+  fail "vol_require_metal_v2 case failed: $(cat "$TMP/vol-require-metal-v2/err")"
+for expected in \
+  'rpc:codewire.v1.VolumeService/CreateVolume' \
+  'rpc:codewire.v1.EnvironmentService/CreateEnvironment' \
+  'rpc:codewire.v1.VolumeService/GetVolume' \
+  'rpc:codewire.v1.VolumeService/DeleteVolume' \
+  'rpc:codewire.v1.FileService/StatFile' \
+  'cw:create:--name core-oci-0000000000004000 --image ubuntu:24.04'; do
+  grep -Fq "$expected" "$TMP/vol-require-metal-v2/calls.log" ||
+    fail "vol_require_metal_v2 case missing expected call '$expected'"
+done
+if grep -Fq 'cw:rm:--yes vol-env-a' "$TMP/vol-require-metal-v2/calls.log" ||
+  grep -Fq 'cw:rm:--yes vol-env-b' "$TMP/vol-require-metal-v2/calls.log"; then
+  fail "vol_require_metal_v2 case unexpectedly attached volume environments"
+fi
+
+# 12. 500 error mentioning volumes_require_metal_v2 must fail closed and delete created volume on EXIT.
+if run_journey_case fail-vol-500 vol_500; then
+  fail "expected 500 volume create error to fail closed"
+fi
+grep -Fq 'rpc:codewire.v1.VolumeService/DeleteVolume' "$TMP/fail-vol-500/calls.log" ||
+  fail "EXIT cleanup did not DeleteVolume after 500 volume create failure"
+
+# 13. 400 invalid_argument on volume CreateEnvironment must fail closed and delete created volume on EXIT.
+if run_journey_case fail-vol-400 vol_400_invalid; then
+  fail "expected 400 invalid_argument volume create error to fail closed"
+fi
+grep -Fq 'rpc:codewire.v1.VolumeService/DeleteVolume' "$TMP/fail-vol-400/calls.log" ||
+  fail "EXIT cleanup did not DeleteVolume after 400 invalid_argument volume create failure"
+
+echo 'test-core-lifecycle-journey: OK (13 cases)'
