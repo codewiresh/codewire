@@ -1,0 +1,66 @@
+version: 1
+image: workspace
+working_directory: /workspace
+
+# Pinned Android 15 CI toolchain (JDK 17, Android SDK cmdline-tools 11076708,
+# API 35 platform, build-tools 35.0.0, x86_64 google_apis system image).
+# Requires an organization with nested KVM enabled so /dev/kvm is exposed.
+cpu: "4"
+memory: 16Gi
+disk: 60Gi
+
+environment:
+  ANDROID_SDK_ROOT: /home/codewire/android-sdk
+  ANDROID_HOME: /home/codewire/android-sdk
+  ANDROID_AVD_HOME: /home/codewire/.android/avd
+  GRADLE_USER_HOME: /workspace/.gradle
+  ANDROID_CMDLINE_TOOLS_REV: "11076708"
+  ANDROID_API_LEVEL: "35"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+  ANDROID_AVD_NAME: android35_ci
+  ANDROID_SYSTEM_IMAGE: "system-images;android-35;google_apis;x86_64"
+
+install_command: |
+  set -euo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq openjdk-17-jdk-headless unzip curl ca-certificates \
+    libpulse0 libgl1 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 libxcb-cursor0
+
+  mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools" "$ANDROID_AVD_HOME" "$GRADLE_USER_HOME"
+  if [ ! -x "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+    curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_REV}_latest.zip" \
+      -o /tmp/cmdline-tools.zip
+    unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_SDK_ROOT/cmdline-tools"
+    mv "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"
+    rm -f /tmp/cmdline-tools.zip
+  fi
+
+  export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+  yes | sdkmanager --licenses >/dev/null || true
+  sdkmanager --install \
+    "platform-tools" \
+    "emulator" \
+    "platforms;android-${ANDROID_API_LEVEL}" \
+    "build-tools;${ANDROID_BUILD_TOOLS}" \
+    "$ANDROID_SYSTEM_IMAGE"
+
+  if [ ! -d "$ANDROID_AVD_HOME/${ANDROID_AVD_NAME}.avd" ]; then
+    echo "no" | avdmanager create avd --force \
+      -n "$ANDROID_AVD_NAME" \
+      -k "$ANDROID_SYSTEM_IMAGE" \
+      --device "pixel_6"
+  fi
+
+startup_script: |
+  set -euo pipefail
+  mkdir -p "$GRADLE_USER_HOME" "$ANDROID_AVD_HOME"
+  if ! grep -q 'ANDROID_SDK_ROOT' "$HOME/.profile" 2>/dev/null; then
+    cat <<'PROFILE' >> "$HOME/.profile"
+  export ANDROID_SDK_ROOT=/home/codewire/android-sdk
+  export ANDROID_HOME=/home/codewire/android-sdk
+  export ANDROID_AVD_HOME=/home/codewire/.android/avd
+  export GRADLE_USER_HOME=/workspace/.gradle
+  export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+  PROFILE
+  fi

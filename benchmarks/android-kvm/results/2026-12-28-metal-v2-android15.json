@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-28T21:23:00Z",
+  "environment": {
+    "runtime": "metal-v2",
+    "image": "workspace",
+    "guest_user": "codewire",
+    "guest_uid": 1000,
+    "host_cpu": "AMD EPYC 7C13 64-Core Processor",
+    "virtualization": "AMD-V (svm)",
+    "cmdline_nested_kvm": "codewire.nested_kvm=1",
+    "jdk": "openjdk 17.0.21",
+    "android_cmdline_tools_rev": "11076708",
+    "android_emulator_version": "37.3.10 (build_id 16970787)",
+    "adb_version": "37.0.3-16887417",
+    "avd_name": "android35_ci",
+    "system_image": "system-images;android-35;google_apis;x86_64",
+    "device_profile": "pixel_6",
+    "android_release": "15",
+    "android_sdk_int": "35"
+  },
+  "shape": {
+    "vcpus": 4,
+    "memory_gib": 16,
+    "disk_gib": 60,
+    "usd_per_hour": 0.126
+  },
+  "devices": {
+    "dev_kvm_exists": true,
+    "dev_kvm_mode": "0666",
+    "dev_vhost_net_exists": false,
+    "dev_vhost_net_required": false
+  },
+  "accel_check": {
+    "exit_code": 0,
+    "usable": true,
+    "code": 0,
+    "summary": "KVM (version 12) is installed and usable."
+  },
+  "trials": [
+    {
+      "label": "accel-on-warm",
+      "avd": "android35_ci",
+      "accel": "on",
+      "wipe_data": false,
+      "force_tcg": false,
+      "status": "ok",
+      "boot_completed_s": 45.18,
+      "time_to_first_interaction_s": 67.81,
+      "full_test_duration_s": 74.74,
+      "settings_frame_delta_ratio": 1.0,
+      "cost_usd": 0.00262
+    },
+    {
+      "label": "accel-on-cold-run-1",
+      "avd": "android35_ci",
+      "accel": "on",
+      "wipe_data": true,
+      "force_tcg": false,
+      "status": "ok",
+      "boot_completed_s": 79.91,
+      "time_to_first_interaction_s": 121.06,
+      "full_test_duration_s": 126.37,
+      "settings_frame_delta_ratio": 0.1542,
+      "scroll_frame_delta_ratio": 0.8475,
+      "cost_usd": 0.00442
+    },
+    {
+      "label": "accel-on-cold-run-2",
+      "avd": "android35_ci",
+      "accel": "on",
+      "wipe_data": true,
+      "force_tcg": false,
+      "status": "ok",
+      "boot_completed_s": 80.92,
+      "time_to_first_interaction_s": 92.09,
+      "full_test_duration_s": 96.82,
+      "settings_frame_delta_ratio": 1.0,
+      "scroll_frame_delta_ratio": 1.0,
+      "cost_usd": 0.00339
+    },
+    {
+      "label": "accel-off-default",
+      "avd": "android35_ci",
+      "accel": "off",
+      "wipe_data": true,
+      "force_tcg": false,
+      "status": "refused",
+      "exit_code": 1,
+      "reason": "Software CPU emulation (-accel off) is not supported without ANDROID_I_WANT_MY_TCG=yes",
+      "duration_s": 1.0,
+      "cost_usd": 0.00004
+    },
+    {
+      "label": "accel-off-tcg-forced",
+      "avd": "android35_ci",
+      "accel": "off",
+      "wipe_data": true,
+      "force_tcg": true,
+      "status": "timeout",
+      "duration_s": 600.0,
+      "cost_usd": 0.021
+    }
+  ],
+  "persistence_checks": {
+    "disk_snapshot_create_s": 17,
+    "two_pr_snapshot_clone_wall_s": 4,
+    "live_checkpoint_on_nested_kvm": "refused (This sandbox cannot capture a live VM checkpoint)",
+    "live_fork_on_nested_kvm": "refused (This sandbox cannot capture a live VM fork)"
+  },
+  "concurrent_pr_isolation": {
+    "passed": true,
+    "pr1_action": "killed running AVD, deleted and recreated android35_ci, mutated /workspace/.gradle/caches/marker.txt",
+    "pr2_boot_completed_s": 45.71,
+    "pr2_time_to_first_interaction_s": 68.9,
+    "pr2_full_test_duration_s": 68.91,
+    "pr2_settings_frame_delta_ratio": 1.0,
+    "pr2_gradle_marker_intact": true
+  }
+}

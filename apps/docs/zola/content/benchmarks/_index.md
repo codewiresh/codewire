@@ -116,6 +116,26 @@ done
 cw --cloud snapshot rm bench-warm
 ```
 
+## 3. Android 15 Emulator nested KVM benchmark (`-accel on` vs `-accel off`) {#android-15-emulator-nested-kvm-benchmark}
+
+Measured on a `4 vCPU / 16 GiB RAM / 60 GiB disk` (`$0.126/hr`) cloud sandbox with nested KVM enabled (`codewire.nested_kvm=1`, `/dev/kvm` mode `0666`), running as the default `codewire` user (UID 1000) with Android Emulator `37.3.10` (build `16970787`), `system-images;android-35;google_apis;x86_64`, and the `pixel_6` profile (`1080×2400`, SwiftShader indirect GPU). Each passing run boots to `sys.boot_completed=1`, launches `android.settings.SETTINGS`, and asserts a rendered screen frame delta via `adb exec-out screencap -p`:
+
+| Mode | Status | Boot completed | Time to first interaction | Full test duration | Settings frame delta | Compute cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `-accel on` (warm userdata) | **Pass** | **45.18 s** | **67.81 s** | **74.74 s** | **100.0%** | **$0.00262** |
+| `-accel on` (cold `-wipe-data`, run 1) | **Pass** | **79.91 s** | **121.06 s** | **126.37 s** | **15.4%** | **$0.00442** |
+| `-accel on` (cold `-wipe-data`, run 2) | **Pass** | **80.92 s** | **92.09 s** | **96.82 s** | **100.0%** | **$0.00339** |
+| `-accel off` (default) | Refused (`rc=1`) | — | — | — | — | — |
+| `-accel off` (`ANDROID_I_WANT_MY_TCG=yes`) | Timeout (`>600 s`) | `>600 s` | never reached | `>600 s` | — | `>$0.02100` |
+
+Key observations:
+
+- **`emulator -accel-check` passes as `codewire` (UID 1000):** `KVM (version 12) is installed and usable.` (exit code `0`).
+- **`/dev/vhost-net` is optional:** `/dev/vhost-net` is not exposed in the guest and is not needed; the Android Emulator uses userspace SLIRP networking cleanly with zero `/dev/vhost-net` errors.
+- **Concurrent two-PR snapshot isolation:** capturing a warm disk snapshot took `17 s` and cloning two concurrent PR sandboxes from it took `4 s` wall-clock (`3.2 s` and `3.3 s`). Killing, deleting, and recreating the AVD while mutating `/workspace/.gradle` in PR 1 left PR 2 unaffected (`45.71 s` boot, `68.90 s` to Settings with `100.0%` frame delta, warm Gradle cache intact).
+
+See the [Android CI preset recipe and state persistence matrix](@/environments/presets.md#android-ci-preset-nested-kvm) and the reproducible harness in [`benchmarks/android-kvm/`](https://github.com/codewiresh/codewire/tree/main/benchmarks/android-kvm).
+
 ## Methodology notes
 
 - **Warm-pool hit vs cold OCI pull:** the default `workspace` image is served from warm pools so hosted `standard` microVMs boot in under a second when capacity is warm. Custom third-party OCI images incur an image pull on first use unless you capture a [warm snapshot](@/environments/presets.md#warm-builds-with-snapshots).
