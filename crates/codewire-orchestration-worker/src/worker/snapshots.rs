@@ -203,8 +203,9 @@ async fn lock_capturing_for_update(
     .await?)
 }
 
-/// Whether `environment_id`'s live bound Pod/VM is eligible for a live memory
-/// checkpoint without leaking unintercepted credentials (#4002):
+/// Whether `environment_id`'s live bound Pod/VM is eligible for live VM
+/// memory+disk capture (snapshots, checkpoints, and live forks) without
+/// leaking unintercepted credentials (#4002):
 /// - `interception = true` on any runtime (credentials stay behind the TLS
 ///   front door), or
 /// - a plain non-confidential `metal-v2` sandbox with `interception = false`,
@@ -215,10 +216,13 @@ async fn lock_capturing_for_update(
 ///
 /// Fails closed (`false`) if unbound, released, undecided, confidential, or
 /// carrying any non-intercepted credential or secret material.
-pub(super) async fn source_live_interception(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub async fn source_live_capture_eligible<'e, E>(
+    executor: E,
     environment_id: &str,
-) -> anyhow::Result<bool> {
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let empty_clients = codewire_access::ManagedCredentialClients::default().encode();
     let eligible: Option<bool> = sqlx::query_scalar(
         "SELECT (
@@ -249,9 +253,16 @@ pub(super) async fn source_live_interception(
     )
     .bind(environment_id)
     .bind(empty_clients)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(executor)
     .await?;
     Ok(eligible.unwrap_or(false))
+}
+
+pub(super) async fn source_live_interception(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(source_live_capture_eligible(&mut **tx, environment_id).await?)
 }
 
 /// Run one create while the capture is open, bounded because a lock is held.

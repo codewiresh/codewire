@@ -2370,6 +2370,219 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_fork_admission_allows_plain_metal_v2_and_fails_closed_with_secrets() {
+        use crate::api::forks::{ForkEnvironmentBody, admit_fork_environment};
+        use codewire_server_core::auth::AuthUser;
+        use codewire_server_core::credit_enforcement::CreditEnforcement;
+
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let org = format!("org-mv2-fork-{suffix}");
+        let creator = format!("usr-mv2-fork-{suffix}");
+        let source_env_id = uuid::Uuid::new_v4().to_string();
+        let ws_img = format!("registry.example/ws@sha256:{}", "6".repeat(64));
+        let empty_clients = codewire_access::ManagedCredentialClients::default().encode();
+
+        sqlx::query("INSERT INTO users (id, email, name) VALUES ($1, $2, 'Creator')")
+            .bind(&creator)
+            .bind(format!("creator-{suffix}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, slug, name, created_by) VALUES ($1, $2, 'MV2 Fork Test', $3)",
+        )
+        .bind(&org)
+        .bind(format!("mv2-fork-{suffix}"))
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&org)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let source_spec = serde_json::json!({
+            "schema_version": 1,
+            "working_directory": "/workspace",
+            "image": ws_img,
+        });
+        sqlx::query(
+            "INSERT INTO environments
+               (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+                runtime_profile, cpu_millicores, memory_mb, disk_gb, idle_stop_seconds,
+                idle_suspend_seconds, idle_hibernate_seconds, project_spec)
+             VALUES ($1, $2, $3, 'mv2-live-source', 'sandbox', 'running', 'started', 'standard',
+                     'metal-v2', 4000, 4096, 120, 3600, 600, 1800, $4)",
+        )
+        .bind(&source_env_id)
+        .bind(&org)
+        .bind(&creator)
+        .bind(&source_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let pod_uid = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sandbox_workspace_bindings
+               (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                operation_generation, managed_credential_clients, credential_scope,
+                interception, bound_secrets)
+             VALUES ($1, $2, 'metal-v2', $3, $4, $5, 1, $6, 'pod', false, '[]'::jsonb)",
+        )
+        .bind(&pod_uid)
+        .bind(&source_env_id)
+        .bind(format!("sandbox-{source_env_id}"))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&empty_clients)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend
+               (environment_id, namespace, sandbox_claim_name, sandbox_claim_uid, pod_name,
+                pod_uid, bound_at)
+             VALUES ($1, 'metal-v2', $2, 'claim-uid-mv2', $2, $3, now())",
+        )
+        .bind(&source_env_id)
+        .bind(format!("sandbox-{source_env_id}"))
+        .bind(&pod_uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let creator_user = AuthUser {
+            user_id: creator.clone(),
+            org_id: Some(org.clone()),
+            is_admin: false,
+            via_api_key: false,
+        };
+        let req = ForkEnvironmentBody {
+            source_environment_id: source_env_id.clone(),
+            ..Default::default()
+        };
+
+        // 1. Plain non-confidential metal-v2 sandbox with interception=false,
+        //    v1:none clients, and bound_secrets=[] admits live fork.
+        let (target_env, _fork_capture_id, source_name) =
+            admit_fork_environment(&pool, CreditEnforcement::Off, &creator_user, &org, &req)
+                .await
+                .expect("plain metal-v2 sandbox must admit live fork");
+        assert_eq!(source_name, "mv2-live-source");
+        assert_eq!(target_env.state, "pending");
+
+        // 2. Non-intercepted metal-v2 sandbox with bound_secrets must fail closed.
+        //    Insert a fresh environment and binding because `bound_secrets` is write-once.
+        let secret_env_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO environments
+               (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+                runtime_profile, cpu_millicores, memory_mb, disk_gb, idle_stop_seconds,
+                idle_suspend_seconds, idle_hibernate_seconds, project_spec)
+             VALUES ($1, $2, $3, 'mv2-secret-source', 'sandbox', 'running', 'started', 'standard',
+                     'metal-v2', 4000, 4096, 120, 3600, 600, 1800, $4)",
+        )
+        .bind(&secret_env_id)
+        .bind(&org)
+        .bind(&creator)
+        .bind(&source_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let secret_pod_uid = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sandbox_workspace_bindings
+               (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                operation_generation, managed_credential_clients, credential_scope,
+                interception, bound_secrets)
+             VALUES ($1, $2, 'metal-v2', $3, $4, $5, 1, $6, 'pod', false, '[\"secret-1\"]'::jsonb)",
+        )
+        .bind(&secret_pod_uid)
+        .bind(&secret_env_id)
+        .bind(format!("sandbox-{secret_env_id}"))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&empty_clients)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend
+               (environment_id, namespace, sandbox_claim_name, sandbox_claim_uid, pod_name,
+                pod_uid, bound_at)
+             VALUES ($1, 'metal-v2', $2, 'claim-uid-mv2-secret', $2, $3, now())",
+        )
+        .bind(&secret_env_id)
+        .bind(format!("sandbox-{secret_env_id}"))
+        .bind(&secret_pod_uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let secret_req = ForkEnvironmentBody {
+            source_environment_id: secret_env_id.clone(),
+            ..Default::default()
+        };
+        let err = admit_fork_environment(
+            &pool,
+            CreditEnforcement::Off,
+            &creator_user,
+            &org,
+            &secret_req,
+        )
+        .await
+        .expect_err("non-intercepted metal-v2 with bound_secrets must fail closed");
+        assert!(format!("{err:?}").contains("forks_unavailable"));
+
+        // Clean up in FK order.
+        sqlx::query("DELETE FROM environment_fork_captures WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sandbox_environment_backend WHERE environment_id = ANY($1)")
+            .bind(vec![source_env_id, secret_env_id])
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM org_members WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&creator)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn snapshot_quota_and_unlimited_rate_card_helpers() {
         assert!(!snapshot_quota_exceeded(MAX_SNAPSHOTS_PER_ORG - 1, false));

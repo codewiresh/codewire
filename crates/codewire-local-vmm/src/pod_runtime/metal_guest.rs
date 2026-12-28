@@ -1104,10 +1104,10 @@ pub async fn boot_metal_hosted_vm_with_records(
     }
 
     let StartedMetalVm {
-        runner: _runner,
+        runner,
         mut running,
         log_forwarder,
-        boot,
+        mut boot,
         runner_init_ms,
         prepare_ms,
         prepare_timings,
@@ -1127,6 +1127,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         },
     )
     .await?;
+    boot.runner = Some(runner);
 
     // Overlap host network worker startup with hosted settings + tokens
     // handover (guest PID 1 binds the hosted control vsock listener before

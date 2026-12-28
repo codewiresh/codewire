@@ -243,16 +243,11 @@ fn main() -> anyhow::Result<()> {
     {
         use std::io::Write as _;
 
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build single-threaded supervisor Tokio runtime")?
-            .block_on(codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin());
+        let result = run_supervisor_runtime_and_detach(
+            codewire_metal_worker::hosted_guest::run_hosted_supervisor_from_stdin(),
+        )?;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        // Exit explicitly after vm.stop() / hibernate completes so Tokio's
-        // runtime Drop never blocks waiting on `tokio::io::stdin()`'s
-        // spawn_blocking reader thread until the parent's SIGKILL timeout (#8109).
         match result {
             Ok(()) => std::process::exit(0),
             Err(err) => {
@@ -268,6 +263,23 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("build Tokio runtime")?
         .block_on(async_main())
+}
+
+#[cfg(feature = "hosted-guest")]
+fn run_supervisor_runtime_and_detach<F, T>(fut: F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build single-threaded supervisor Tokio runtime")?;
+    let result = runtime.block_on(fut);
+    // Detach without blocking on `tokio::io::stdin()`'s spawn_blocking reader
+    // thread so vm.stop() / hibernate exits immediately instead of waiting
+    // until the parent's SIGKILL timeout (#8109).
+    runtime.shutdown_background();
+    Ok(result)
 }
 
 async fn async_main() -> anyhow::Result<()> {
@@ -1222,5 +1234,29 @@ mod tests {
             "Debug output must redact r2_auth_token: {rendered}"
         );
         assert!(rendered.contains("r2_auth_token: Some(\"[REDACTED]\")"));
+    }
+
+    #[cfg(feature = "hosted-guest")]
+    #[test]
+    fn supervisor_runtime_detaches_without_blocking_on_open_stdin_reader() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let out = super::run_supervisor_runtime_and_detach(async move {
+            // Simulate `tokio::io::stdin()`'s blocking reader thread that stays
+            // blocked until the parent closes the pipe or sends SIGKILL.
+            let _stdin_reader = tokio::task::spawn_blocking(move || {
+                let _ = rx.recv();
+            });
+            tokio::task::yield_now().await;
+            42_u32
+        })
+        .expect("run supervisor runtime");
+        let elapsed = started.elapsed();
+        assert_eq!(out, 42);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "supervisor runtime must detach immediately after block_on instead of blocking on spawn_blocking stdin reader (elapsed={elapsed:?})"
+        );
+        drop(tx);
     }
 }

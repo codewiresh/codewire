@@ -266,24 +266,12 @@ pub(crate) fn check_checkpoint_source(env: &EnvSummary) -> AppResult<()> {
     Ok(())
 }
 
-/// Fail fast when the source Sandbox's live bound Pod does not run with
-/// credential interception enabled (`interception = true`). The worker
-/// re-verifies this under the row lock before capturing.
+/// Fail fast when the source Sandbox's live bound Pod/VM is not eligible for
+/// live VM capture (either credential interception enabled, or a plain
+/// non-confidential `metal-v2` sandbox with zero credentials/secrets). The
+/// worker re-verifies this under the row lock before capturing.
 async fn check_source_interception(pool: &PgPool, environment_id: &str) -> AppResult<()> {
-    let interception: Option<Option<bool>> = sqlx::query_scalar(
-        "SELECT w.interception
-           FROM sandbox_workspace_bindings w
-           JOIN sandbox_environment_backend b
-             ON b.environment_id = w.environment_id
-            AND b.pod_uid = w.pod_uid
-          WHERE w.environment_id = $1
-            AND w.released_at IS NULL
-            AND b.bound_at IS NOT NULL",
-    )
-    .bind(environment_id)
-    .fetch_optional(pool)
-    .await?;
-    if matches!(interception, Some(Some(true))) {
+    if crate::worker::snapshots::source_live_capture_eligible(pool, environment_id).await? {
         return Ok(());
     }
     Err(coded(

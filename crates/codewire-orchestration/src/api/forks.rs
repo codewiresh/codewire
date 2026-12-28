@@ -294,20 +294,9 @@ async fn load_and_check_fork_source_in(
             "environment must be running to fork it; use a snapshot for a stopped environment",
         ));
     }
-    let interception: Option<Option<bool>> = sqlx::query_scalar(
-        "SELECT w.interception
-           FROM sandbox_workspace_bindings w
-           JOIN sandbox_environment_backend b
-             ON b.environment_id = w.environment_id
-            AND b.pod_uid = w.pod_uid
-          WHERE w.environment_id = $1
-            AND w.released_at IS NULL
-            AND b.bound_at IS NOT NULL",
-    )
-    .bind(source_environment_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if !matches!(interception, Some(Some(true))) {
+    if !crate::worker::snapshots::source_live_capture_eligible(&mut **tx, source_environment_id)
+        .await?
+    {
         return Err(coded(
             StatusCode::BAD_REQUEST,
             "forks_unavailable",
