@@ -206,10 +206,14 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         let fallback_tx = egress_activation_tx.clone();
         // Only bind `inline-bind.sock` on pre-booted non-confidential standbys
         // carrying an immutable Ed25519 inline-binding pubkey so cold-boot
-        // unbound daemons hold zero listening sockets before binding.
-        let inline_socket_dir = (preboot_standby && inline_binding_pubkey.is_some())
-            .then_some(paths.state_directory.as_path());
-        bind_with_check_and_pause(
+        // unbound daemons hold zero listening sockets before binding. Kept
+        // bound across `bind_with_check_and_pause` so paused warm standbys and
+        // post-systemd golden snapshots accept guest PID 1's push immediately on
+        // wake without `ECONNREFUSED` or `inline-bind-ack.json` polling.
+        let inline_socket = (!measured && preboot_standby && inline_binding_pubkey.is_some())
+            .then(|| hosted_binding::InlineBindSocket::bind(&paths.state_directory))
+            .flatten();
+        let bound_and_check = bind_with_check_and_pause(
             || {
                 let fallback_tx = fallback_tx.clone();
                 hosted_binding::bind_until_accepted_with_inline(
@@ -217,7 +221,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
                     &config,
                     inline_binding_pubkey.as_deref(),
                     preboot_standby,
-                    inline_socket_dir,
+                    inline_socket.as_ref(),
                     || prepare_bind_host_key(&paths, &client),
                     move || {
                         let _ = fallback_tx.send(hosted_egress::EgressActivation::Fallback);
@@ -229,7 +233,9 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             WARM_RESUME_BIND_GRACE,
             pause_unbound,
         )
-        .await?
+        .await?;
+        drop(inline_socket);
+        bound_and_check
     };
     #[cfg(not(target_os = "linux"))]
     let (bound, check, inline_bound) = {

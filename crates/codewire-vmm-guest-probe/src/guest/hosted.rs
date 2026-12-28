@@ -814,7 +814,7 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
         }
     };
     if let Some((inline, binding_token)) = inline_push {
-        let ack = if applied {
+        let ack = if applied && !state.is_confidential() {
             if state.has_owner() {
                 deliver_inline_binding_and_wait_ack(&state.layout.run_dir, &inline, &binding_token)
                     .await
@@ -901,6 +901,7 @@ async fn serve_resume_and_bind(
             .context("join atomic resume-and-bind task")?
     };
     if applied
+        && !state.is_confidential()
         && state.has_owner()
         && let Some((inline, binding_token)) = inline_push
     {
@@ -1019,6 +1020,11 @@ async fn push_inline_binding_over_socket(
     if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
         return None;
     }
+    // Fail closed if the socket is group- or world-accessible so the binding
+    // token is never written to a non-private socket.
+    if (stat.st_mode & 0o077) != 0 {
+        return None;
+    }
     let socket_path = PathBuf::from(format!(
         "/proc/self/fd/{}/{}",
         daemon_dir.as_raw_fd(),
@@ -1032,7 +1038,7 @@ async fn push_inline_binding_over_socket(
         binding_token: binding_token.to_owned(),
         inline_binding: inline.clone(),
     };
-    let payload = serde_json::to_vec(&push).ok()?;
+    let payload = zeroize::Zeroizing::new(serde_json::to_vec(&push).ok()?);
     let len = u32::try_from(payload.len()).ok()?;
     let generation = u64::try_from(inline.operation_generation).unwrap_or(0);
     let environment_id = inline.environment_id.as_str();
@@ -1199,7 +1205,16 @@ fn write_settings(layout: &HostedLayout, settings: &HostedSettings) -> Result<()
         environment_with_volume_file_roots(&settings.environment, &settings.volume_mounts);
     let environment =
         serde_json::to_vec(&resolved_env).context("encode the hosted daemon's environment")?;
-    write_durable(&layout.environment, &environment, 0o400)?;
+    let staged = layout.environment.with_file_name(format!(
+        ".{}",
+        layout
+            .environment
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("environment.json")
+    ));
+    write_atomic_tmpfs(&staged, &environment, 0o400)?;
+    fs::rename(&staged, &layout.environment).context("publish the hosted daemon's environment")?;
     write_roots(layout, settings)
 }
 
@@ -1223,7 +1238,7 @@ fn write_roots(layout: &HostedLayout, settings: &HostedSettings) -> Result<()> {
         }
         for (name, contents) in files {
             let staged = directory.join(format!(".{name}"));
-            write_durable(&staged, contents.as_bytes(), 0o444)?;
+            write_atomic_tmpfs(&staged, contents.as_bytes(), 0o444)?;
             fs::rename(&staged, directory.join(name))
                 .context("publish a hosted trust roots file")?;
         }
@@ -1250,7 +1265,7 @@ fn write_restore_settings(
     })
     .context("encode hosted restore settings")?;
     let staged = layout.restore_dir.join(format!(".{RESTORE_SETTINGS_NAME}"));
-    write_durable(&staged, &bytes, 0o400)?;
+    write_atomic_tmpfs(&staged, &bytes, 0o400)?;
     lchown(&staged, uid, gid)?;
     fs::rename(&staged, layout.restore_dir.join(RESTORE_SETTINGS_NAME))
         .context("publish hosted restore settings")
@@ -1432,18 +1447,26 @@ fn write_tokens(
 /// barriers; callers atomically rename the staged file over its target (#8109).
 fn write_atomic_tmpfs(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
+    remove_if_present(path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(mode)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("create tmpfs staged file {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("write tmpfs staged file {}", path.display()))?;
+    let operation = (|| {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .with_context(|| format!("set mode on tmpfs staged file {}", path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write tmpfs staged file {}", path.display()))
+    })();
+    if let Err(error) = operation {
+        let _ = remove_if_present(path);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -3506,6 +3529,7 @@ mod tests {
     async fn inline_binding_unix_socket_handover_pushes_binding_and_receives_ack_and_rejects_symlink()
      {
         use crate::hosted_control::{InlineBindSocketPush, SignedInlineBinding};
+        use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let root = tempfile::tempdir().unwrap();
@@ -3514,6 +3538,7 @@ mod tests {
         fs::create_dir_all(&daemon_dir).unwrap();
         let socket_path = daemon_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let binding_tok = "cwmv2.bind.sock-test.secret";
         let inline = SignedInlineBinding {
@@ -3580,6 +3605,19 @@ mod tests {
             Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForSocketTest")
         );
 
+        // Group- and world-accessible inline-bind.sock must be refused fail-closed.
+        for bad_mode in [0o640_u32, 0o660_u32, 0o666_u32] {
+            let _ = fs::remove_file(&socket_path);
+            let _bad_listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+            fs::set_permissions(&socket_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                push_inline_binding_over_socket(&run_dir, &inline, binding_tok)
+                    .await
+                    .is_none(),
+                "inline-bind.sock with mode {bad_mode:04o} must be refused fail-closed"
+            );
+        }
+
         // Symlinked socket inside /codewire/run/daemon must be refused fail-closed.
         let outside_sock = root.path().join("outside.sock");
         let _outside_listener = tokio::net::UnixListener::bind(&outside_sock).unwrap();
@@ -3591,6 +3629,119 @@ mod tests {
                 .is_none(),
             "symlinked inline-bind.sock must be refused fail-closed"
         );
+    }
+
+    #[test]
+    fn tmpfs_settings_roots_and_restore_settings_publish_exact_modes_without_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = HostedLayout {
+            environment: root.path().join("environment.json"),
+            binding_roots: root.path().join("binding-roots"),
+            coordinator_roots: root.path().join("coordinator-roots"),
+            binding_token_dir: root.path().join("binding-token"),
+            credential_token_dir: root.path().join("credential-token"),
+            egress_token_dir: root.path().join("egress-token"),
+            run_dir: root.path().join("run"),
+            restore_dir: root.path().join("restore"),
+            attestation_dir: root.path().join("attestation"),
+        };
+        let mut settings = HostedSettings::default();
+        settings.environment.insert(
+            codewire_daemon_proto::WORKSPACE_POD_UID_ENV.to_owned(),
+            "pod-tmpfs-1".to_owned(),
+        );
+        settings
+            .binding_tls_roots
+            .insert("ca.crt".to_owned(), "CERT-PEM".to_owned());
+        write_settings(&layout, &settings).unwrap();
+
+        let env_mode = fs::symlink_metadata(&layout.environment)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let root_mode = fs::symlink_metadata(layout.binding_roots.join("ca.crt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(env_mode, 0o400);
+        assert_eq!(root_mode, 0o444);
+
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        write_restore_settings(&layout, 7, &settings.environment, uid, gid).unwrap();
+        let restore_path = layout.restore_dir.join(RESTORE_SETTINGS_NAME);
+        let restore_mode = fs::symlink_metadata(&restore_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(restore_mode, 0o400);
+        // Re-writing over existing 0o400 files succeeds cleanly.
+        write_restore_settings(&layout, 8, &settings.environment, uid, gid).unwrap();
+        let parsed: RestoreSettingsFile =
+            serde_json::from_slice(&fs::read(&restore_path).unwrap()).unwrap();
+        assert_eq!(parsed.restore_generation, 8);
+    }
+
+    #[test]
+    fn confidential_sev_snp_refuses_inline_binding_tokens() {
+        use crate::hosted_control::SignedInlineBinding;
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = HostedLayout {
+            environment: root.path().join("environment.json"),
+            binding_roots: root.path().join("binding-roots"),
+            coordinator_roots: root.path().join("coordinator-roots"),
+            binding_token_dir: root.path().join("binding-token"),
+            credential_token_dir: root.path().join("credential-token"),
+            egress_token_dir: root.path().join("egress-token"),
+            run_dir: root.path().join("run"),
+            restore_dir: root.path().join("restore"),
+            attestation_dir: root.path().join("attestation"),
+        };
+        let state = HostedState::new(
+            layout,
+            false,
+            None,
+            None,
+            Some(zeroize::Zeroizing::new("attested-kbs-token".into())),
+        );
+        state
+            .accept(HostedMessage::Settings(HostedSettings::default()))
+            .unwrap();
+        let inline = SignedInlineBinding {
+            environment_id: "env-conf-1".to_owned(),
+            pod_uid: "pod-conf-1".to_owned(),
+            operation_generation: 1,
+            daemon_credential: "cred-conf-1".to_owned(),
+            projection_selection_sha256: "a".repeat(64),
+            managed_credential_clients: String::new(),
+            working_directory: "/workspace".to_owned(),
+            server_url: "https://api.example.test".to_owned(),
+            interception: false,
+            has_defaults: false,
+            defaults_environment: std::collections::BTreeMap::new(),
+            git_email: None,
+            git_name: None,
+            migration_epoch: 1,
+            binding_token_sha256: binding_token_sha256_hex("attested-kbs-token"),
+            issued_at_unix_secs: 1_700_000_000,
+            expires_at_unix_secs: 1_700_000_060,
+            signature_hex: "cd".repeat(64),
+        };
+        let err = state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: String::new(),
+                credential: None,
+                egress: None,
+                inline_binding: Some(Box::new(inline)),
+            }))
+            .expect_err("confidential SEV-SNP must refuse inline_binding");
+        assert!(err.to_string().contains("confidential SEV-SNP"));
     }
 
     #[test]

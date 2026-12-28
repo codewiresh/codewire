@@ -1811,7 +1811,23 @@ async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ac
         .unwrap(),
     );
 
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // SAFETY: `geteuid()` has no preconditions and returns the current process effective UID.
+    let current_uid = unsafe { libc::geteuid() };
+    let inline_socket = InlineBindSocket::bind_with_expected_peer_uid(&state_dir, current_uid)
+        .expect("InlineBindSocket::bind must succeed");
     let socket_path = state_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
+    let socket_mode = std::fs::symlink_metadata(&socket_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        socket_mode, 0o600,
+        "inline-bind.sock must be created with owner-only 0o600 permissions"
+    );
+
     let pusher_socket_path = socket_path.clone();
     let push_payload = serde_json::to_vec(&InlineBindSocketPush {
         binding_token: tenant_token.to_owned(),
@@ -1819,12 +1835,9 @@ async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ac
     })
     .unwrap();
     let pusher = tokio::spawn(async move {
-        let mut stream = loop {
-            match tokio::net::UnixStream::connect(&pusher_socket_path).await {
-                Ok(s) => break s,
-                Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
-            }
-        };
+        let mut stream = tokio::net::UnixStream::connect(&pusher_socket_path)
+            .await
+            .expect("inline-bind.sock is already bound before claim");
         stream
             .write_all(&u32::try_from(push_payload.len()).unwrap().to_be_bytes())
             .await
@@ -1849,7 +1862,7 @@ async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ac
             &cfg,
             Some(&pubkey_hex),
             true,
-            Some(&state_dir),
+            Some(&inline_socket),
             move || {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 Some(PendingHostKey::generate())
@@ -1859,12 +1872,13 @@ async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ac
     )
     .await
     .expect("unix socket push must wake bind_until_accepted_with_inline immediately");
+    drop(inline_socket);
     assert!(result.from_inline);
     assert_eq!(result.adopted_pod_uid.as_deref(), Some(POD));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         !socket_path.exists(),
-        "listener socket must be unlinked after handover"
+        "listener socket must be unlinked on InlineBindSocket drop"
     );
 
     let mut ack_stream = result
@@ -1880,4 +1894,273 @@ async fn bind_until_accepted_with_inline_accepts_unix_socket_push_and_returns_ac
 
     let received = pusher.await.unwrap();
     assert_eq!(received, ack_bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inline_bind_socket_delivers_immediately_when_token_and_push_arrive_across_pause() {
+    use codewire_vmm_guest_probe::hosted_control::{
+        InlineBindSocketPush, SignedInlineBinding, binding_token_sha256_hex,
+    };
+    use codewire_workspace_access::daemon_access::PendingHostKey;
+    use tokio::io::AsyncWriteExt as _;
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x66_u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let tenant_token = "tenant-paused-warm-token";
+    let mut inline = SignedInlineBinding {
+        environment_id: ENVIRONMENT.to_owned(),
+        pod_uid: POD.to_owned(),
+        operation_generation: 3,
+        daemon_credential: SYNTHETIC_CREDENTIAL.to_owned(),
+        projection_selection_sha256: String::new(),
+        managed_credential_clients: "v1:none".to_owned(),
+        working_directory: "/workspace".to_owned(),
+        server_url: "https://codewire.test".to_owned(),
+        interception: false,
+        has_defaults: false,
+        defaults_environment: std::collections::BTreeMap::new(),
+        git_email: None,
+        git_name: None,
+        migration_epoch: 1,
+        binding_token_sha256: binding_token_sha256_hex(tenant_token),
+        issued_at_unix_secs: now - 5,
+        expires_at_unix_secs: now + 120,
+        signature_hex: String::new(),
+    };
+    use ed25519_dalek::Signer as _;
+    let sig = signing_key.sign(&inline.canonical_signing_bytes());
+    inline.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_dir = dir.path().join("tokens");
+    let state_dir = dir.path().join("daemon");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let token_path = token_dir.join("token");
+    let roots_path = dir.path().join("roots.pem");
+    let pki = SyntheticPki::new("localhost");
+    std::fs::copy(&pki.roots, &roots_path).unwrap();
+    let values = [
+        (
+            WORKSPACE_BINDING_URL_ENV,
+            "https://binding.internal:8087".to_owned(),
+        ),
+        (WORKSPACE_POD_UID_ENV, OTHER_POD.to_owned()),
+    ];
+    let HostedDaemonMode::Binding(cfg) = HostedDaemonMode::from_lookup(|name| {
+        values
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| OsString::from(v))
+    })
+    .unwrap() else {
+        panic!("binding mode expected");
+    };
+    let cfg = cfg
+        .with_token_path(&token_path)
+        .with_tls_roots_file(&roots_path);
+    let client = Arc::new(
+        BindingClient::new(
+            cfg.binding_url(),
+            BindingRoots::Mounted(&roots_path),
+            cfg.token_path(),
+            timing(),
+        )
+        .unwrap(),
+    );
+
+    // SAFETY: `geteuid()` has no preconditions.
+    let current_uid = unsafe { libc::geteuid() };
+    let inline_socket = InlineBindSocket::bind_with_expected_peer_uid(&state_dir, current_uid)
+        .expect("bind inline socket");
+
+    // Simulate a paused warm standby / post-systemd golden snapshot: PID 1
+    // writes `token` + `inline-binding.json` AND connects to `inline-bind.sock`
+    // BEFORE `bind_until_accepted_with_inline` re-enters on resume.
+    std::fs::write(&token_path, tenant_token).unwrap();
+    let push_payload = serde_json::to_vec(&InlineBindSocketPush {
+        binding_token: tenant_token.to_owned(),
+        inline_binding: inline,
+    })
+    .unwrap();
+    let socket_path = state_dir.join(codewire_daemon_proto::INLINE_BIND_SOCKET_NAME);
+    let mut client_stream = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("connect must queue in kernel while daemon is paused");
+    client_stream
+        .write_all(&u32::try_from(push_payload.len()).unwrap().to_be_bytes())
+        .await
+        .unwrap();
+    client_stream.write_all(&push_payload).await.unwrap();
+    client_stream.shutdown().await.unwrap();
+
+    // When `bind_until_accepted_with_inline` runs on wake, `try_accept` must
+    // prefer the queued socket push over the token file and return `ack_stream`.
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        bind_until_accepted_with_inline(
+            &client,
+            &cfg,
+            Some(&pubkey_hex),
+            true,
+            Some(&inline_socket),
+            || Some(PendingHostKey::generate()),
+            || {},
+        ),
+    )
+    .await
+    .expect("queued socket push must bind immediately without polling");
+    assert!(result.from_inline);
+    assert!(
+        result.ack_stream.is_some(),
+        "queued socket push must win over file polling and return ack_stream"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inline_bind_socket_rejects_unauthorized_peer_uid_stalled_peer_and_measured_sev_snp() {
+    use codewire_vmm_guest_probe::hosted_control::{
+        InlineBindSocketPush, SignedInlineBinding, binding_token_sha256_hex,
+    };
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use tokio::io::AsyncWriteExt as _;
+
+    let signing_key = SigningKey::from_bytes(&[0x77_u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let tenant_token = "tenant-auth-test-token";
+    let mut inline = SignedInlineBinding {
+        environment_id: ENVIRONMENT.to_owned(),
+        pod_uid: POD.to_owned(),
+        operation_generation: 1,
+        daemon_credential: SYNTHETIC_CREDENTIAL.to_owned(),
+        projection_selection_sha256: String::new(),
+        managed_credential_clients: "v1:none".to_owned(),
+        working_directory: "/workspace".to_owned(),
+        server_url: "https://codewire.test".to_owned(),
+        interception: false,
+        has_defaults: false,
+        defaults_environment: std::collections::BTreeMap::new(),
+        git_email: None,
+        git_name: None,
+        migration_epoch: 1,
+        binding_token_sha256: binding_token_sha256_hex(tenant_token),
+        issued_at_unix_secs: now - 5,
+        expires_at_unix_secs: now + 120,
+        signature_hex: String::new(),
+    };
+    let sig = signing_key.sign(&inline.canonical_signing_bytes());
+    inline.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let push_payload = serde_json::to_vec(&InlineBindSocketPush {
+        binding_token: tenant_token.to_owned(),
+        inline_binding: inline,
+    })
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let roots_path = dir.path().join("roots.pem");
+    let pki = SyntheticPki::new("localhost");
+    std::fs::copy(&pki.roots, &roots_path).unwrap();
+    let values = [
+        (
+            WORKSPACE_BINDING_URL_ENV,
+            "https://binding.internal:8087".to_owned(),
+        ),
+        (WORKSPACE_POD_UID_ENV, POD.to_owned()),
+    ];
+    let HostedDaemonMode::Binding(cfg) = HostedDaemonMode::from_lookup(|name| {
+        values
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| OsString::from(v))
+    })
+    .unwrap() else {
+        panic!("binding mode expected");
+    };
+    let cfg = cfg.with_tls_roots_file(&roots_path);
+
+    // 1. Mismatched peer UID must fail closed with `unauthorized_peer_uid`.
+    // SAFETY: `geteuid()` has no preconditions.
+    let current_uid = unsafe { libc::geteuid() };
+    let wrong_expected_uid = current_uid.wrapping_add(1);
+    let (mut client_a, server_a) = tokio::net::UnixStream::pair().unwrap();
+    client_a
+        .write_all(&u32::try_from(push_payload.len()).unwrap().to_be_bytes())
+        .await
+        .unwrap();
+    client_a.write_all(&push_payload).await.unwrap();
+    client_a.shutdown().await.unwrap();
+    let Err(err) = read_inline_binding_from_socket_stream(
+        server_a,
+        wrong_expected_uid,
+        &cfg,
+        Some(&pubkey_hex),
+        true,
+        now,
+    )
+    .await
+    else {
+        panic!("mismatched SO_PEERCRED UID must fail closed");
+    };
+    assert_eq!(err, "unauthorized_peer_uid");
+
+    // 2. Stalled peer sending 0 bytes must time out cleanly rather than hang.
+    let (_stalled_client, server_b) = tokio::net::UnixStream::pair().unwrap();
+    let Err(err) = read_inline_binding_from_socket_stream(
+        server_b,
+        current_uid,
+        &cfg,
+        Some(&pubkey_hex),
+        true,
+        now,
+    )
+    .await
+    else {
+        panic!("stalled peer must time out fail-closed");
+    };
+    assert_eq!(err, "socket_read_timeout");
+
+    // 3. Confidential SEV-SNP (`measured`) config must refuse inline socket push.
+    let fixture = fixture(vec![]).await;
+    let measured_pem = std::fs::read_to_string(fixture.config.tls_roots_file()).unwrap();
+    let measured_cfg = measured_config(&fixture, &measured_pem, ENVIRONMENT, &roots_path);
+    let (mut client_c, server_c) = tokio::net::UnixStream::pair().unwrap();
+    client_c
+        .write_all(&u32::try_from(push_payload.len()).unwrap().to_be_bytes())
+        .await
+        .unwrap();
+    client_c.write_all(&push_payload).await.unwrap();
+    client_c.shutdown().await.unwrap();
+    let Err(err) = read_inline_binding_from_socket_stream(
+        server_c,
+        current_uid,
+        &measured_cfg,
+        Some(&pubkey_hex),
+        true,
+        now,
+    )
+    .await
+    else {
+        panic!("measured SEV-SNP daemon must refuse inline socket push");
+    };
+    assert_eq!(err, "confidential_forbidden");
 }
