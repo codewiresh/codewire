@@ -2148,6 +2148,7 @@ jobs:
                   f"{disk_res['builtFromSha']} != {head_sha}"
               )
           # Extract dm-verity metadata from the verified workspace-disk OCI manifest/config
+          # and derive image_disk_id from the paired workspace image's linux/amd64 manifest
           # without pulling the multi-GiB disk layer onto the light runner.
           rec_proc = subprocess.run(
               [
@@ -2155,6 +2156,7 @@ jobs:
                   "disk-metadata",
                   "--registry", registry,
                   "--digest", disk_res["digest"],
+                  "--workspace-digest", ws_res["digest"],
                   "--docker-config", os.environ["DOCKER_CONFIG"],
               ],
               capture_output=True, text=True, check=False,
@@ -2166,6 +2168,10 @@ jobs:
               )
           record = json.loads(rec_proc.stdout)
 
+          # In diskMetadata / SANDBOX_RUNTIME_CONFIG_JSON, verityRootHash carries the
+          # 64-hex image_disk_id (CW_METAL_IMAGE_DISK_ID / CODEWIRE_IMAGE_DISK_ID),
+          # veritySalt carries build_id / dm-verity salt, and dmVerityRootHash carries
+          # the Linux dm-verity Merkle root hash.
           components["workspace-disk"] = {
               "repository": disk_res["repository"],
               "digest": disk_res["digest"],
@@ -2174,7 +2180,7 @@ jobs:
               "osScan": disk_res["osScan"],
               "diskMetadata": {
                   "workspaceImage": f"{ws_res['repository']}@{ws_res['digest']}",
-                  "verityRootHash": record["verity_root_hash"],
+                  "verityRootHash": record["image_disk_id"],
                   "veritySalt": record["verity_salt"],
                   "dmVerityRootHash": record["verity_root_hash"],
                   "dmVerityDataBlocks": int(record["verity_data_blocks"]),

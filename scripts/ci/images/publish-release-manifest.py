@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import urllib.error
@@ -60,6 +61,12 @@ EXPECTED_OS_SCAN_SUPPLYCHAIN = "47a53e3035dbbd040f3249bd2ac858617a7c8fd7"
 WORKSPACE_DISK_VERITY_ROOT_HASH_KEY = "sh.codewire.workspace-disk.verity-root-hash"
 WORKSPACE_DISK_VERITY_SALT_KEY = "sh.codewire.workspace-disk.verity-salt"
 WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY = "sh.codewire.workspace-disk.verity-data-blocks"
+IMAGE_DISK_DOMAIN = b"codewire-local-image-disk-v1\0"
+IMAGE_DISK_FORMAT_VERSION = 1
+SETUP_ARCHITECTURE_BYTES: dict[str, int] = {
+    "amd64": 1,
+    "arm64": 2,
+}
 
 REQUIRED_COMPONENTS: tuple[str, ...] = (
     "dashboard",
@@ -289,9 +296,16 @@ def validate_manifest(
             "images.workspace-disk.diskMetadata.workspaceImage "
             f"{disk_meta['workspaceImage']!r} must equal {expected_workspace_ref!r}"
         )
-    _require_hex(disk_meta["verityRootHash"], HEX64_RE, "diskMetadata.verityRootHash")
+    verity_root = _require_hex(disk_meta["verityRootHash"], HEX64_RE, "diskMetadata.verityRootHash")
     _require_hex(disk_meta["veritySalt"], HEX32_RE, "diskMetadata.veritySalt")
-    _require_hex(disk_meta["dmVerityRootHash"], HEX64_RE, "diskMetadata.dmVerityRootHash")
+    dm_verity_root = _require_hex(
+        disk_meta["dmVerityRootHash"], HEX64_RE, "diskMetadata.dmVerityRootHash"
+    )
+    if verity_root == dm_verity_root:
+        raise ManifestError(
+            "images.workspace-disk.diskMetadata.verityRootHash (image_disk_id) "
+            "must not equal dmVerityRootHash (dm-verity Merkle root)"
+        )
     _require_positive_int(disk_meta["dmVerityDataBlocks"], "diskMetadata.dmVerityDataBlocks")
 
     return root
@@ -706,13 +720,58 @@ class OciRegistryClient:
             )
         return raw
 
+    def fetch_workspace_manifest_sha256(
+        self, repository: str, digest: str, *, architecture: str = "amd64"
+    ) -> str:
+        """Resolve the runnable linux/<architecture> manifest sha256 hex for a workspace image."""
+        if architecture not in SETUP_ARCHITECTURE_BYTES:
+            raise ManifestError(f"unsupported workspace-disk architecture: {architecture!r}")
+        top_doc = self._fetch_verified_manifest(repository, digest)
+        manifests = top_doc.get("manifests")
+        if isinstance(manifests, list):
+            for entry in manifests:
+                if not isinstance(entry, dict):
+                    continue
+                ann = entry.get("annotations")
+                if (
+                    isinstance(ann, dict)
+                    and ann.get("vnd.docker.reference.type") == "attestation-manifest"
+                ):
+                    continue
+                platform = entry.get("platform")
+                if (
+                    isinstance(platform, dict)
+                    and platform.get("os") == "linux"
+                    and platform.get("architecture") == architecture
+                ):
+                    child_digest = entry.get("digest")
+                    if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(child_digest):
+                        raise ManifestError(
+                            f"OCI index {repository}@{digest} has invalid linux/{architecture} "
+                            f"child manifest digest: {child_digest!r}"
+                        )
+                    return child_digest.removeprefix("sha256:")
+            raise ManifestError(
+                f"OCI index {repository}@{digest} contains no runnable linux/{architecture} manifest"
+            )
+        return digest.removeprefix("sha256:")
+
     def fetch_workspace_disk_metadata(
-        self, repository: str, digest: str
+        self,
+        repository: str,
+        digest: str,
+        *,
+        workspace_repository: str | None = None,
+        workspace_digest: str | None = None,
+        architecture: str = "amd64",
     ) -> dict[str, Any]:
         """Extract dm-verity metadata from a workspace-disk OCI index/manifest/config.
 
         Verifies sha256 digest integrity of every fetched manifest and config blob
-        without pulling the multi-GiB disk layer.
+        without pulling the multi-GiB disk layer. When ``workspace_digest`` is
+        given, also derives the deterministic ``image_disk_id`` from the verified
+        ``linux/<architecture>`` workspace manifest digest (matching
+        ``codewire_vmm_guest_probe::image_disk::image_disk_id``).
         """
         top_doc = self._fetch_verified_manifest(repository, digest)
         sources: list[tuple[str, dict[str, Any]]] = []
@@ -744,7 +803,7 @@ class OciRegistryClient:
                     for e in runnable
                     if isinstance(e.get("platform"), dict)
                     and e["platform"].get("os") == "linux"
-                    and e["platform"].get("architecture") == "amd64"
+                    and e["platform"].get("architecture") == architecture
                 ),
                 runnable[0],
             )
@@ -800,7 +859,16 @@ class OciRegistryClient:
                     f"{repository}@{digest} dm-verity metadata mismatch between "
                     f"{first_where} and {other_where}"
                 )
-        return first_meta
+        result = dict(first_meta)
+        if workspace_digest is not None:
+            ws_repo = workspace_repository or COMPONENT_REPOS["workspace"]
+            manifest_sha256 = self.fetch_workspace_manifest_sha256(
+                ws_repo, workspace_digest, architecture=architecture
+            )
+            result["image_disk_id"] = derive_image_disk_id(
+                manifest_sha256, architecture=architecture
+            )
+        return result
 
 
 def verify_manifest_cosign_signature(
@@ -945,6 +1013,23 @@ def verify_all_components(
                     f"component {component} signed source {res['builtFromSha']} "
                     f"!= manifest builtFromSha {entry['builtFromSha']}"
                 )
+
+
+def derive_image_disk_id(manifest_sha256: str, *, architecture: str = "amd64") -> str:
+    """Derive the deterministic 64-hex image_disk_id matching codewire-vmm-guest-probe."""
+    arch_byte = SETUP_ARCHITECTURE_BYTES.get(architecture)
+    if arch_byte is None:
+        raise ManifestError(f"unsupported workspace-disk architecture: {architecture!r}")
+    if not HEX64_RE.fullmatch(manifest_sha256):
+        raise ManifestError(
+            f"workspace manifest sha256 must be 64 lowercase hex, got {manifest_sha256!r}"
+        )
+    digest = hashlib.sha256()
+    digest.update(IMAGE_DISK_DOMAIN)
+    digest.update(struct.pack("<I", IMAGE_DISK_FORMAT_VERSION))
+    digest.update(bytes([arch_byte]))
+    digest.update(bytes.fromhex(manifest_sha256))
+    return digest.hexdigest()
 
 
 def _extract_verity_mapping(mapping: Any, where: str) -> dict[str, Any] | None:
@@ -1175,7 +1260,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_disk_metadata(args: argparse.Namespace) -> int:
     client = _client_from_args(args)
-    meta = client.fetch_workspace_disk_metadata(args.repository, args.digest)
+    meta = client.fetch_workspace_disk_metadata(
+        args.repository,
+        args.digest,
+        workspace_repository=args.workspace_repository,
+        workspace_digest=args.workspace_digest,
+        architecture=args.architecture,
+    )
     print(json.dumps(meta, indent=2))
     return 0
 
@@ -1236,6 +1327,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     disk.add_argument("--docker-config", default=None)
     disk.add_argument("--repository", default=COMPONENT_REPOS["workspace-disk"])
     disk.add_argument("--digest", required=True, help="Immutable sha256:<64-hex> digest")
+    disk.add_argument("--workspace-repository", default=COMPONENT_REPOS["workspace"])
+    disk.add_argument(
+        "--workspace-digest",
+        default=None,
+        help="Immutable sha256:<64-hex> digest of the paired workspace image to derive image_disk_id",
+    )
+    disk.add_argument(
+        "--architecture",
+        default="amd64",
+        choices=tuple(SETUP_ARCHITECTURE_BYTES),
+        help="Target workspace-disk architecture (default: amd64)",
+    )
 
     return parser.parse_args(argv)
 

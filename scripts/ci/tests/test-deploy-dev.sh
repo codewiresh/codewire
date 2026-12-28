@@ -1094,9 +1094,17 @@ done
 
 # publish-release-manifest runs on CODEWIRE_CI_RUNNER_TRUSTED_LIGHT and must
 # extract workspace-disk dm-verity metadata from its verified OCI manifest/config
-# rather than invoking `docker create` on the FROM-scratch multi-GiB disk image.
+# and derive image_disk_id from the paired workspace manifest rather than
+# invoking `docker create` on the FROM-scratch multi-GiB disk image or
+# conflating verityRootHash (image_disk_id) with dmVerityRootHash.
 grep -Fq '"disk-metadata"' <<<"$manifest_publish_job" ||
   fail 'publish-release-manifest does not extract workspace-disk metadata via disk-metadata'
+grep -Fq '"--workspace-digest", ws_res["digest"]' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not pass --workspace-digest to disk-metadata'
+grep -Fq '"verityRootHash": record["image_disk_id"]' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest must populate diskMetadata.verityRootHash from record["image_disk_id"]'
+grep -Fq '"dmVerityRootHash": record["verity_root_hash"]' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest must populate diskMetadata.dmVerityRootHash from record["verity_root_hash"]'
 if grep -Fq '"docker", "create", disk_res' <<<"$manifest_publish_job"; then
   fail 'publish-release-manifest must not run docker create on workspace-disk'
 fi

@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -973,8 +974,154 @@ class ReleaseManifestTests(unittest.TestCase):
             registry.tamper_manifest_header = False
             self.assertNotEqual(bad_hdr.returncode, 0)
             self.assertIn("Docker-Content-Digest", bad_hdr.stderr)
+
+            # 8. Deriving image_disk_id from a paired multi-arch workspace OCI index
+            #    matches codewire_vmm_guest_probe::image_disk::image_disk_id exactly.
+            ws_amd64_hex = "d1da341f0684ac544607c89b576912de13177929dadc0404f28e0f9b047eb266"
+            expected_image_disk_id = (
+                "5864e6e36811ca9dce86f63dbce9a4a668be465eef9656b05ef0039d71b43d46"
+            )
+            ws_index_doc = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": f"sha256:{ws_amd64_hex}",
+                        "size": 11336,
+                        "platform": {"architecture": "amd64", "os": "linux"},
+                    },
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": "sha256:" + "5" * 64,
+                        "size": 11336,
+                        "platform": {"architecture": "arm64", "os": "linux"},
+                    },
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": "sha256:" + "6" * 64,
+                        "size": 839,
+                        "annotations": {
+                            "vnd.docker.reference.digest": f"sha256:{ws_amd64_hex}",
+                            "vnd.docker.reference.type": "attestation-manifest",
+                        },
+                        "platform": {"architecture": "unknown", "os": "unknown"},
+                    },
+                ],
+            }
+            ws_index_digest, _ = put_manifest(ws_index_doc)
+
+            def run_disk_meta_with_ws(digest: str, ws_digest: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(MANIFEST_SCRIPT),
+                        "disk-metadata",
+                        "--registry",
+                        registry.host,
+                        "--scheme",
+                        "http",
+                        "--digest",
+                        digest,
+                        "--workspace-digest",
+                        ws_digest,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            ok_ws = run_disk_meta_with_ws(index_digest, ws_index_digest)
+            self.assertEqual(ok_ws.returncode, 0, ok_ws.stderr)
+            self.assertEqual(
+                json.loads(ok_ws.stdout),
+                {
+                    "verity_root_hash": root_hash,
+                    "verity_salt": salt,
+                    "verity_data_blocks": 2296833,
+                    "image_disk_id": expected_image_disk_id,
+                },
+            )
+
+            # 9. Single-arch workspace manifest derives image_disk_id from its own digest.
+            ws_single_digest, _ = put_manifest(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "config": {
+                        "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": cfg_digest,
+                        "size": cfg_size,
+                    },
+                    "layers": [],
+                }
+            )
+            ok_ws_single = run_disk_meta_with_ws(index_digest, ws_single_digest)
+            self.assertEqual(ok_ws_single.returncode, 0, ok_ws_single.stderr)
+            expected_single_id = hashlib.sha256(
+                b"codewire-local-image-disk-v1\x00"
+                + struct.pack("<I", 1)
+                + bytes([1])
+                + bytes.fromhex(ws_single_digest.removeprefix("sha256:"))
+            ).hexdigest()
+            self.assertEqual(
+                json.loads(ok_ws_single.stdout)["image_disk_id"],
+                expected_single_id,
+            )
+
+            # 10. Workspace OCI index missing linux/amd64 fails closed.
+            ws_arm_only_digest, _ = put_manifest(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                            "digest": "sha256:" + "5" * 64,
+                            "size": 11336,
+                            "platform": {"architecture": "arm64", "os": "linux"},
+                        }
+                    ],
+                }
+            )
+            bad_ws_arch = run_disk_meta_with_ws(index_digest, ws_arm_only_digest)
+            self.assertNotEqual(bad_ws_arch.returncode, 0)
+            self.assertIn("no runnable linux/amd64 manifest", bad_ws_arch.stderr)
         finally:
             registry.stop()
+
+    def test_validate_manifest_rejects_verity_root_hash_equal_to_dm_verity_root_hash(self) -> None:
+        with tempfile.TemporaryDirectory(dir=TMP_BASE) as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            _, sha, tree, fps = _init_git_repo(repo)
+            components = _sample_components("registry.example.test", sha, fps)
+            dm_hash = components["workspace-disk"]["diskMetadata"]["dmVerityRootHash"]
+            components["workspace-disk"]["diskMetadata"]["verityRootHash"] = dm_hash
+            comp_path = tmp / "components.json"
+            comp_path.write_text(json.dumps(components), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(MANIFEST_SCRIPT),
+                    "generate",
+                    "--source-sha",
+                    sha,
+                    "--source-tree",
+                    tree,
+                    "--main-ci-run",
+                    "100",
+                    "--registry",
+                    "registry.example.test",
+                    "--components-json",
+                    str(comp_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("must not equal dmVerityRootHash", proc.stderr)
 
 
 if __name__ == "__main__":
