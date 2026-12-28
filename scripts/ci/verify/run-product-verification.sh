@@ -1442,6 +1442,8 @@ run_contracts_proto() {
   check_pids+=("$!")
   (python3 scripts/checks/repo_checks.py proto-package-boundaries --self-test) &
   check_pids+=("$!")
+  (python3 -B scripts/runtime/tests/verify-smoke-rpc-proto.py) &
+  check_pids+=("$!")
   (PYTHONPATH=libs/gen-python .venv-proto/bin/python - <<'PY'
 import py_compile
 from pathlib import Path
@@ -1794,6 +1796,8 @@ run_dev_smoke_script_tests() {
   scripts/runtime/tests/test-smoke-dev-rollout-under-load.sh
   scripts/runtime/tests/test-smoke-metal-v2-release.sh
   scripts/runtime/tests/test-run-prerelease-soak-suite.sh
+  python3 -B scripts/runtime/tests/verify-smoke-rpc-proto.py
+  python3 -B scripts/runtime/tests/test-verify-smoke-rpc-proto.py
 STEPS
 }
 

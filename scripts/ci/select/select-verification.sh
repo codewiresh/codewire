@@ -2421,6 +2421,8 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-docker-store-journey.sh|\
       scripts/runtime/dev/core-lifecycle-journey.sh|\
       scripts/runtime/tests/test-core-lifecycle-journey.sh|\
+      scripts/runtime/tests/verify-smoke-rpc-proto.py|\
+      scripts/runtime/tests/test-verify-smoke-rpc-proto.py|\
       scripts/runtime/tests/test-dind-storage-probe.sh|\
       scripts/runtime/dev/provider-ssh-smoke.sh|\
       scripts/runtime/dev/provider-codex-smoke.sh|\

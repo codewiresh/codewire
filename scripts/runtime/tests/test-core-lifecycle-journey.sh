@@ -243,6 +243,8 @@ run_journey_case() {
     core_lifecycle_connect_rpc() {
       local service="$1" method="$2" payload_file="$3" out_file="$4"
       printf 'rpc:%s/%s\n' "$service" "$method" >>"$CALL_LOG"
+      jq -nc --arg rpc "${service}/${method}" --slurpfile payload "$payload_file" \
+        '{rpc: $rpc, payload: ($payload[0] // {})}' >>"$case_dir/rpc-payloads.jsonl"
       case "${service}/${method}" in
         codewire.v1.VolumeService/CreateVolume)
           printf '{"volume":{"id":"vol-1","name":"core-vol-0000000000004000","state":"VOLUME_STATE_AVAILABLE"}}\n' >"$out_file"
@@ -358,6 +360,9 @@ for expected in \
   grep -Fq "$expected" "$TMP/happy/calls.log" ||
     fail "happy path missing expected call '$expected'"
 done
+python3 -B "$ROOT/scripts/runtime/tests/verify-smoke-rpc-proto.py" \
+  --validate-jsonl "$TMP/happy/rpc-payloads.jsonl" >/dev/null ||
+  fail "captured happy-path Connect RPC payloads failed proto verification"
 
 # 3. Mid-journey fork failure still deletes created snapshot on EXIT.
 if run_journey_case fail-fork fork; then
