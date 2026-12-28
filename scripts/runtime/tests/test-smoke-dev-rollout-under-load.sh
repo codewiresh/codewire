@@ -12,6 +12,20 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 pass() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
+assert_summary() {
+  local label="$1" summary_file="$2" log_file="$3" expr="$4"
+  if [[ ! -f "$summary_file" ]]; then
+    local log_out="(missing $log_file)"
+    [[ -f "$log_file" ]] && log_out="$(cat "$log_file")"
+    fail "${label} summary missing (${summary_file}); output:"$'\n'"${log_out}"
+  fi
+  if ! jq -e "$expr" "$summary_file" >/dev/null; then
+    local log_out=""
+    [[ -f "$log_file" ]] && log_out=$'\n'"output:"$'\n'"$(cat "$log_file")"
+    fail "${label} summary mismatch: $(cat "$summary_file")${log_out}"
+  fi
+}
+
 make_fakes() {
   local dir="$1"
   cat >"$dir/cw" <<'EOF'
@@ -184,7 +198,7 @@ if FAKE_CW_STATE_DIR="$t4" FAKE_ROLLOUT_SLEEP_S=1 FAKE_ERROR_STATE_DURING_ROLLOU
     --summary-json "$summary4" >"$t4/out.log" 2>&1; then
   fail "t4 should have failed on 'error' state during rollout"
 fi
-jq -e '.ok == false and .error_state_count >= 1' "$summary4" >/dev/null || fail "t4 summary mismatch: $(cat "$summary4")"
+assert_summary "t4" "$summary4" "$t4/out.log" '.ok == false and .error_state_count >= 1'
 pass "catches 'error' state during rollout restart"
 
 # Test 5: "buffer's worker closed unexpectedly" during rollout fails and reconciles leftover exact-name sandboxes.
@@ -204,7 +218,7 @@ if FAKE_CW_STATE_DIR="$t5" FAKE_ROLLOUT_SLEEP_S=1 FAKE_WORKER_CLOSED_DURING_ROLL
     --summary-json "$summary5" >"$t5/out.log" 2>&1; then
   fail "t5 should have failed on buffer's worker closed unexpectedly"
 fi
-jq -e '.ok == false and .worker_closed_count >= 1' "$summary5" >/dev/null || fail "t5 summary mismatch: $(cat "$summary5")"
+assert_summary "t5" "$summary5" "$t5/out.log" '.ok == false and .worker_closed_count >= 1'
 ! grep -Fxq "env-unrelated" "$t5/deleted_envs.log" || fail "t5 deleted unrelated env!"
 pass "catches buffer's worker closed unexpectedly and reconciles cleanup"
 

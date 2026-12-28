@@ -285,9 +285,6 @@ worker_loop() {
   local tracked_file="$WORK_DIR/tracked-${worker_id}.log"
   local deleted_file="$WORK_DIR/deleted-${worker_id}.log"
   local results_file="$WORK_DIR/results-${worker_id}.jsonl"
-  : >"$tracked_file"
-  : >"$deleted_file"
-  : >"$results_file"
 
   while [[ ! -f "$STOP_FILE" ]]; do
     iter=$((iter + 1))
@@ -457,6 +454,9 @@ trap 'exit 130' INT TERM HUP
 
 log "starting $LOAD_CONCURRENCY continuous create worker(s) against $CODEWIRE_SERVER_URL"
 for (( w = 1; w <= LOAD_CONCURRENCY; w++ )); do
+  : >"$WORK_DIR/tracked-${w}.log"
+  : >"$WORK_DIR/deleted-${w}.log"
+  : >"$WORK_DIR/results-${w}.jsonl"
   worker_loop "$w" &
   WORKER_PIDS+=("$!")
 done
@@ -464,7 +464,7 @@ done
 # Wait for pre-rollout baseline creates so load is active before restart.
 pre_deadline=$(( $(date +%s) + CREATE_TIMEOUT_SECONDS + 30 ))
 while true; do
-  pre_count="$(cat "$WORK_DIR"/results-*.jsonl 2>/dev/null | wc -l | tr -d ' ')"
+  pre_count="$({ cat "$WORK_DIR"/results-*.jsonl 2>/dev/null || true; } | wc -l | tr -d ' ')"
   if (( pre_count >= MIN_PRE_ROLLOUT_CREATES )); then
     break
   fi
@@ -500,7 +500,7 @@ WORKER_PIDS=()
 reconcile_leftover_sandboxes || true
 
 # Aggregate results.
-summary_payload="$(cat "$WORK_DIR"/results-*.jsonl 2>/dev/null | jq -s \
+summary_payload="$({ cat "$WORK_DIR"/results-*.jsonl 2>/dev/null || true; } | jq -s \
   --arg run_id "$RUN_ID" \
   --arg server "$CODEWIRE_SERVER_URL" \
   --arg context "$KUBE_CONTEXT" \
