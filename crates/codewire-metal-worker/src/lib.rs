@@ -30,6 +30,8 @@ pub mod hosted_guest_sleep;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_uffd;
 #[cfg(feature = "hosted-guest")]
+pub(crate) mod hosted_guest_volumes;
+#[cfg(feature = "hosted-guest")]
 pub(crate) mod hosted_guest_warm_pool;
 pub mod manager;
 mod manager_captures;

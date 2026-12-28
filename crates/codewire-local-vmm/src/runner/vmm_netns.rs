@@ -56,6 +56,14 @@ impl CloudHypervisorRunner {
         self
     }
 
+    /// Pre-allow a host persistent-volumes directory (`<state_root>/volumes`,
+    /// mode `0711`) in Landlock so warm standbys and restored golden VMs can
+    /// hotplug persistent volumes via `PUT /api/v1/vm.add-disk` (#8109).
+    pub fn with_hotplug_volumes_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.hotplug_volumes_dir = dir;
+        self
+    }
+
     /// Supply a pre-extracted PVH ELF64 `vmlinux` cached by the parent daemon.
     pub fn with_pvh_kernel_path(mut self, path: Option<PathBuf>) -> Self {
         self.pvh_kernel_path = path;

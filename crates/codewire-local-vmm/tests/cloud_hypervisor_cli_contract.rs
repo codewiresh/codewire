@@ -49,6 +49,7 @@ fn base_standard_config() -> CloudHypervisorConfig {
         memory_hotplug_mib: None,
         virtiofs: Vec::new(),
         checkpoint_dir: None,
+        hotplug_volumes_dir: None,
         verbose_kernel_boot: false,
         nested_kvm: false,
         extra_volumes: Vec::new(),

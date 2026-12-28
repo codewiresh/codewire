@@ -93,6 +93,7 @@ mod ssh_known_hosts;
 mod systemd_init;
 pub mod trim;
 mod vm_only;
+pub use volumes::{run_mount_volume_in_ns, run_unmount_volume_in_ns};
 mod volumes;
 mod vsock_isolation;
 mod workload_execution;

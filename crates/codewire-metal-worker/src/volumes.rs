@@ -169,6 +169,22 @@ impl VolumeStore {
         }
     }
 
+    /// Canonical host directory holding file-backed persistent volumes
+    /// (`<state_root>/volumes`, mode `0711`).
+    pub fn volumes_dir(&self) -> &Path {
+        &self.volumes_dir
+    }
+
+    /// Returns `true` when `vm_id` currently holds one or more attached
+    /// persistent volumes.
+    pub fn has_attached_volumes_for_vm(&self, vm_id: &str) -> bool {
+        self.attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|entry| entry.vm_id == vm_id)
+    }
+
     fn raw_volume_path(&self, volume_id: &str) -> Result<PathBuf, WorkerError> {
         validate_volume_id(volume_id)?;
         let path = self.volumes_dir.join(format!("{volume_id}.raw"));

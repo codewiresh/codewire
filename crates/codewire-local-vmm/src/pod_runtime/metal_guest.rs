@@ -105,6 +105,11 @@ pub struct MetalHostedGuestConfig {
     /// `metal-v2` default (#8109 Lever L2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
+    /// Optional host persistent-volumes directory (`<state_root>/volumes`,
+    /// mode `0711`) pre-allowed via Cloud Hypervisor `--landlock-rules` for
+    /// warm `vm.add-disk` hotplug on non-confidential `metal-v2` VMs (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotplug_volumes_dir: Option<PathBuf>,
 }
 
 /// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
@@ -448,6 +453,12 @@ impl MetalHostedVm {
         self.sleep.wake().await
     }
 
+    /// Cleanly syncs and unmounts all persistent volumes inside the guest
+    /// before VMM teardown so immediate reattach never races on ext4 state.
+    pub async fn detach_volumes(&self) -> Result<(), PodRuntimeError> {
+        hosted::detach_volumes(&self.running, Vec::new()).await
+    }
+
     /// Whether the guest daemon has armed hibernate-on-stop.
     pub fn is_hibernate_armed(&self) -> bool {
         self.sleep.is_hibernate_armed()
@@ -616,7 +627,8 @@ async fn boot_standby_with_runner(
         .with_disk_rate_limiter(Some(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
-        ));
+        ))
+        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -820,6 +832,58 @@ pub async fn activate_metal_hosted_standby(
     activate_metal_hosted_standby_with_records(standby, cfg, spec, default_record_sink()).await
 }
 
+/// Hotplugs persistent volumes onto a running warm standby or restored golden
+/// VM via Cloud Hypervisor `PUT /api/v1/vm.add-disk`, rolling back any already
+/// attached disks on error. When the guest is already prebooted
+/// (`is_prebooted == true`), also sends [`HostedMessage::AttachVolumes`] over
+/// vsock so guest PID 1 formats/mounts each disk inside the running workspace
+/// container before claim returns.
+async fn hotplug_attach_extra_volumes(
+    running: &RunningVm,
+    cfg: &MetalHostedGuestConfig,
+    extra_volumes: &[crate::cloud_hypervisor::ExtraVolumeDisk],
+    is_prebooted: bool,
+) -> Result<(), PodRuntimeError> {
+    if extra_volumes.is_empty() {
+        return Ok(());
+    }
+    let volumes_dir = cfg
+        .hotplug_volumes_dir
+        .as_deref()
+        .ok_or(PodRuntimeError::Setting(
+            "hotplug_volumes_dir required for warm volume attach",
+        ))?;
+    let mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount> = extra_volumes
+        .iter()
+        .map(|vol| codewire_vmm_guest_probe::volumes::HostedVolumeMount {
+            serial: vol.serial.clone(),
+            mount_path: vol.mount_path.clone(),
+            read_only: vol.read_only,
+        })
+        .collect();
+    codewire_vmm_guest_probe::volumes::validate_volume_mounts(&mounts)
+        .map_err(|_| PodRuntimeError::Setting("invalid persistent volume mounts"))?;
+
+    let mut added_ids: Vec<String> = Vec::with_capacity(extra_volumes.len());
+    for (idx, vol) in extra_volumes.iter().enumerate() {
+        if let Err(err) = running.api().add_volume_disk(vol, idx, volumes_dir).await {
+            for id in added_ids.iter().rev() {
+                let _ = running.api().remove_device(id).await;
+            }
+            return Err(crate::RunnerError::Api(err).into());
+        }
+        added_ids.push(format!("cw-vol-{idx}"));
+    }
+
+    if is_prebooted && let Err(err) = hosted::attach_volumes(running, mounts).await {
+        for id in added_ids.iter().rev() {
+            let _ = running.api().remove_device(id).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Like [`activate_metal_hosted_standby`], routing host-observed pause and
 /// hibernate record lines to `record_sink`.
 pub async fn activate_metal_hosted_standby_with_records(
@@ -848,6 +912,14 @@ pub async fn activate_metal_hosted_standby_with_records(
 
     let t_hand_over = Instant::now();
     let prebooted = prebooted_claim_uid.is_some();
+    if !spec.extra_volumes.is_empty()
+        && let Err(error) =
+            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, prebooted).await
+    {
+        log_forwarder.abort();
+        let _ = running.stop().await;
+        return Err(error);
+    }
     let tokens_ack = if let Some(expected_uid) = prebooted_claim_uid {
         if spec.inline_binding.is_none() && spec.claim_uid != expected_uid {
             log_forwarder.abort();
@@ -1861,7 +1933,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         .with_disk_rate_limiter(Some(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
-        ));
+        ))
+        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -1959,6 +2032,16 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
     let restore_ms = restore_elapsed.as_millis();
     let network_worker_ms = network_worker_elapsed.as_millis();
+    if !spec.extra_volumes.is_empty() {
+        let is_prebooted = manifest.prebooted_claim_uid.is_some();
+        if let Err(error) =
+            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, is_prebooted).await
+        {
+            log_forwarder.abort();
+            let _ = running.stop().await;
+            return Err(error);
+        }
+    }
     let report = running.restore_report();
     let (admit_ms, vmm_ms, resume_ms, thaw_ms) = report
         .as_ref()
@@ -2079,6 +2162,7 @@ mod tests {
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
         }
     }
 

@@ -271,7 +271,7 @@ impl ConfidentialSnpVmConfig {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: true,
         };
         command.validate_allowlist()?;
@@ -344,7 +344,7 @@ pub fn is_valid_host_data_hex(value: &str) -> bool {
 
 /// Strict allowlist validator for confidential SEV-SNP [`CommandSpec`]s.
 pub(super) fn validate_allowlist(spec: &CommandSpec) -> Result<(), CloudHypervisorConfigError> {
-    if spec.expected_fs_count != 0 || spec.landlock_rule.is_some() {
+    if spec.expected_fs_count != 0 || !spec.landlock_rules.is_empty() {
         return Err(CloudHypervisorConfigError::ForbiddenDevice(
             "--landlock-rules".to_owned(),
         ));

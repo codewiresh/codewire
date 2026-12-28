@@ -31,11 +31,17 @@ pub(crate) enum HostedSupervisorLiveCommand {
     /// Wake a paused VM (`Suspender::wake()`), resuming Cloud Hypervisor and
     /// thawing `/workload` inside the guest.
     Wake,
+    /// Sync and cleanly unmount all persistent volumes inside the guest before
+    /// VMM teardown so immediate reattach observes clean ext4 state (#8109).
+    DetachVolumes,
     /// Permanently destroy the VM, skipping guest ACPI poweroff and
     /// hibernation so Cloud Hypervisor exits cleanly via `vmm.shutdown` /
     /// `SIGTERM` without waiting on guest poweroff or getting `SIGKILL`ed.
     Destroy,
 }
+
+/// Bounded timeout waiting for guest volume sync + unmount during destroy.
+pub(crate) const DETACH_VOLUMES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
 const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -317,6 +323,7 @@ type WakeWaiter = oneshot::Sender<Result<(), String>>;
 pub(crate) struct SupervisorLiveBridge {
     stdin: tokio::sync::Mutex<ChildStdin>,
     wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -331,11 +338,14 @@ impl SupervisorLiveBridge {
         runtime_logs: Arc<RuntimeLogStore>,
     ) -> Arc<Self> {
         let wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
 
         let waiters_bg = Arc::clone(&wake_waiters);
+        let detach_bg = Arc::clone(&detach_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
         let exited_bg = Arc::clone(&exited);
@@ -377,8 +387,23 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(super::hosted_guest::HostedSupervisorReply::VolumesDetached) => {
+                                if let Some(tx) = detach_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::Error { message }) => {
                                 if let Some(tx) = waiters_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Err(message));
+                                } else if let Some(tx) = detach_bg
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .pop_front()
@@ -396,11 +421,16 @@ impl SupervisorLiveBridge {
             while let Some(tx) = pending.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut pending_detach = detach_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = pending_detach.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
         });
 
         Arc::new(Self {
             stdin: tokio::sync::Mutex::new(stdin),
             wake_waiters,
+            detach_waiters,
             may_be_paused,
             hibernate_armed,
             exited,
@@ -462,6 +492,35 @@ impl SupervisorLiveBridge {
                 "timed out waiting for supervisor wake".to_owned(),
             )),
         }
+    }
+
+    /// Best-effort bounded request for the guest to sync and cleanly unmount
+    /// persistent volumes before VMM teardown (#8109).
+    pub(crate) async fn detach_volumes_best_effort(&self, timeout: Duration) {
+        let Ok(mut payload) = serde_json::to_string(&HostedSupervisorLiveCommand::DetachVolumes)
+        else {
+            return;
+        };
+        payload.push('\n');
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            self.detach_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(tx);
+            if stdin.write_all(payload.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                let _ = self
+                    .detach_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return;
+            }
+        }
+        // Best-effort bounded wait: if the guest already exited or predates
+        // `DetachVolumes`, CH shutdown + host-side fsync/detach still run next.
+        let _ = tokio::time::timeout(timeout, rx).await;
     }
 
     /// Sends a best-effort `Destroy` command to the supervisor child so it

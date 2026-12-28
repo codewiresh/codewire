@@ -1269,9 +1269,12 @@ mod tests {
             "__hosted-daemon".to_owned(),
         ];
         let mounted = vec![super::super::volumes::MountedVolume {
+            serial: "CWVOL0".into(),
+            device_path: PathBuf::from("/dev/vde"),
             source_path: "/run/codewire/volumes/CWVOL0".into(),
             mount_path: "/mnt/bench-volume".into(),
             read_only: false,
+            container_mounted: false,
         }];
         let rendered = super::super::volumes::render_container_mounts(&mounted);
         for systemd in [false, true] {

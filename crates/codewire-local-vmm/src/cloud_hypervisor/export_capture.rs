@@ -147,7 +147,7 @@ impl ExportCaptureVmConfig {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: false,
         };
         command.validate_allowlist()?;

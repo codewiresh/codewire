@@ -251,6 +251,13 @@ pub struct CloudHypervisorConfig {
     /// `vms/<id>/checkpoints`, the one directory Landlock lets the VMM write
     /// into, where it writes VM checkpoints (#3046 R4).
     pub checkpoint_dir: Option<PathBuf>,
+    /// Optional host persistent-volumes directory (`<state_root>/volumes`,
+    /// mode `0711` non-listable, per-file DAC owned by the VM's unique UID
+    /// while attached) pre-allowed via `--landlock-rules` so Cloud Hypervisor
+    /// can hotplug persistent volumes via `PUT /api/v1/vm.add-disk` on warm
+    /// standbys and restored golden VMs (#8109). Never set for local or
+    /// confidential SEV-SNP VMs.
+    pub hotplug_volumes_dir: Option<PathBuf>,
     /// When `true`, omit `quiet` from the guest kernel command line to restore
     /// the full kernel boot log for debugging (#4648). Defaults to `false`
     /// because `--serial null` discards serial output.
@@ -477,6 +484,7 @@ impl CloudHypervisorConfig {
             memory_hotplug_mib: None,
             virtiofs: Vec::new(),
             checkpoint_dir: None,
+            hotplug_volumes_dir: None,
             verbose_kernel_boot: false,
             nested_kvm: false,
             extra_volumes: Vec::new(),
@@ -547,6 +555,19 @@ impl CloudHypervisorConfig {
         Ok(self)
     }
 
+    /// Pre-allow `directory` (`<state_root>/volumes`, mode `0711`) in Landlock
+    /// so warm/golden `metal-v2` VMs can hotplug persistent volumes via
+    /// `PUT /api/v1/vm.add-disk` while Linux per-VM UID DAC prevents cross-VM
+    /// volume access (#8109).
+    pub fn with_hotplug_volumes_dir(
+        mut self,
+        directory: Option<PathBuf>,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        self.hotplug_volumes_dir = directory;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Attach validated persistent volume block devices (`CWVOL0..CWVOL3`).
     pub fn with_extra_volumes(
         mut self,
@@ -567,12 +588,17 @@ impl CloudHypervisorConfig {
         Ok(self)
     }
 
-    /// The `--landlock-rules` value for the checkpoint directory.
-    fn landlock_rule(&self) -> Result<Option<String>, CloudHypervisorConfigError> {
-        self.checkpoint_dir
-            .as_deref()
-            .map(|directory| Ok(format!("path={},access=rw", display(directory)?)))
-            .transpose()
+    /// The `--landlock-rules` values for the checkpoint directory and optional
+    /// persistent-volumes hotplug directory.
+    fn landlock_rules(&self) -> Result<Vec<String>, CloudHypervisorConfigError> {
+        let mut rules = Vec::new();
+        if let Some(directory) = self.checkpoint_dir.as_deref() {
+            rules.push(format!("path={},access=rw", display(directory)?));
+        }
+        if let Some(directory) = self.hotplug_volumes_dir.as_deref() {
+            rules.push(format!("path={},access=rw", display(directory)?));
+        }
+        Ok(rules)
     }
 
     pub fn with_virtiofs(
@@ -726,6 +752,19 @@ impl CloudHypervisorConfig {
             > codewire_vmm_guest_probe::erofs_layer::MAX_EROFS_LAYER_DISKS
         {
             return Err(CloudHypervisorConfigError::InvalidDiskLayout);
+        }
+        if let Some(volumes_dir) = &self.hotplug_volumes_dir {
+            let normal_components = volumes_dir
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count();
+            if normal_components < 2
+                || self.checkpoint_dir.as_deref() == Some(volumes_dir.as_path())
+            {
+                return Err(CloudHypervisorConfigError::InvalidFlagValue {
+                    flag: "--landlock-rules",
+                });
+            }
         }
         for path in self.paths() {
             if !is_normal_absolute_path(path) {
@@ -962,8 +1001,8 @@ impl CloudHypervisorConfig {
         // The one broadening: the VMM may write VM checkpoints into its own
         // private checkpoint directory (#3046 R4). Everything it writes there
         // is input to the supervisor, never trusted.
-        let landlock_rule = self.landlock_rule()?;
-        if let Some(rule) = &landlock_rule {
+        let landlock_rules = self.landlock_rules()?;
+        for rule in &landlock_rules {
             push_option(&mut arguments, "--landlock-rules", rule);
         }
 
@@ -981,7 +1020,7 @@ impl CloudHypervisorConfig {
             expected_fs_count: self.virtiofs.len(),
             expected_balloon: self.uses_free_page_reporting(),
             expected_nested_kvm: self.nested_kvm,
-            landlock_rule,
+            landlock_rules,
             confidential_sev_snp: false,
         };
         command.validate_allowlist()?;
@@ -1061,6 +1100,9 @@ impl CloudHypervisorConfig {
         if let Some(directory) = &self.checkpoint_dir {
             paths.push(directory.as_path());
         }
+        if let Some(directory) = &self.hotplug_volumes_dir {
+            paths.push(directory.as_path());
+        }
         paths
     }
 }
@@ -1073,7 +1115,7 @@ pub struct CommandSpec {
     expected_fs_count: usize,
     expected_balloon: bool,
     expected_nested_kvm: bool,
-    landlock_rule: Option<String>,
+    landlock_rules: Vec<String>,
     confidential_sev_snp: bool,
 }
 
@@ -1106,7 +1148,7 @@ impl CommandSpec {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: false,
         }
     }
@@ -1143,7 +1185,7 @@ impl CommandSpec {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: false,
         })
     }
@@ -1157,7 +1199,7 @@ impl CommandSpec {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: false,
         }
     }
@@ -1171,7 +1213,7 @@ impl CommandSpec {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rule: None,
+            landlock_rules: Vec::new(),
             confidential_sev_snp: false,
         }
     }
@@ -1246,8 +1288,11 @@ impl CommandSpec {
                 if flag == "--seccomp" && value != "true" {
                     return Err(CloudHypervisorConfigError::InvalidSeccompValue);
                 }
-                if flag == "--landlock-rules" && self.landlock_rule.as_deref() != Some(value) {
-                    return Err(CloudHypervisorConfigError::ForbiddenDevice(flag.to_owned()));
+                if flag == "--landlock-rules" {
+                    let rule_idx = counts.get("--landlock-rules").copied().unwrap_or(0) - 1;
+                    if self.landlock_rules.get(rule_idx).map(String::as_str) != Some(value) {
+                        return Err(CloudHypervisorConfigError::ForbiddenDevice(flag.to_owned()));
+                    }
                 }
                 index += 1;
             }
@@ -1257,7 +1302,7 @@ impl CommandSpec {
                 "--balloon" => usize::from(self.expected_balloon),
                 "--disk" => self.expected_disk_count,
                 "--fs" => self.expected_fs_count,
-                "--landlock-rules" => usize::from(self.landlock_rule.is_some()),
+                "--landlock-rules" => self.landlock_rules.len(),
                 _ => *expected_count,
             };
             let actual_count = counts.get(required).copied().unwrap_or_default();
@@ -2550,5 +2595,51 @@ mod tests {
             ]),
             Err(CloudHypervisorConfigError::AliasedDiskPaths)
         ));
+    }
+
+    #[test]
+    fn hotplug_volumes_dir_adds_second_landlock_rule_and_rejects_shallow_or_duplicate_paths() {
+        let cmd = config()
+            .with_checkpoint_dir(Some(PathBuf::from("/state/vms/1/checkpoints")))
+            .unwrap()
+            .with_hotplug_volumes_dir(Some(PathBuf::from("/var/lib/cw-metal-worker/volumes")))
+            .unwrap()
+            .command()
+            .unwrap();
+        let rules: Vec<&str> = cmd
+            .arguments
+            .windows(2)
+            .filter_map(|pair| {
+                (pair[0] == "--landlock-rules")
+                    .then(|| pair[1].to_str())
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "path=/state/vms/1/checkpoints,access=rw",
+                "path=/var/lib/cw-metal-worker/volumes,access=rw",
+            ]
+        );
+
+        // Shallow/root paths and duplicates of checkpoint_dir must be rejected.
+        assert!(
+            config()
+                .with_hotplug_volumes_dir(Some(PathBuf::from("/")))
+                .is_err()
+        );
+        assert!(
+            config()
+                .with_hotplug_volumes_dir(Some(PathBuf::from("/volumes")))
+                .is_err()
+        );
+        assert!(
+            config()
+                .with_checkpoint_dir(Some(PathBuf::from("/state/checkpoints")))
+                .unwrap()
+                .with_hotplug_volumes_dir(Some(PathBuf::from("/state/checkpoints")))
+                .is_err()
+        );
     }
 }

@@ -940,6 +940,7 @@ impl CloudHypervisorRunner {
             disks: Default::default(),
             vsock_socket: config.vsock_socket.clone(),
             checkpoint_dir: paths.checkpoints_dir.clone(),
+            hotplug_volumes_dir: config.hotplug_volumes_dir.clone(),
             kernel: config.kernel.clone(),
             initramfs: config.initramfs.clone(),
             // Each direct share's fresh virtiofsd, which Cloud Hypervisor

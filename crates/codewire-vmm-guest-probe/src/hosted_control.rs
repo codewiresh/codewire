@@ -585,6 +585,10 @@ const REPLY_RESUME_DOMAIN: &[u8] = b"codewire-hosted-control-reply-v3\0";
 
 /// Wire message kind for [`HostedMessage::ResumeAndBind`].
 pub const HOSTED_MESSAGE_KIND_RESUME_AND_BIND: u16 = 5;
+/// Wire message kind for [`HostedMessage::AttachVolumes`].
+pub const HOSTED_MESSAGE_KIND_ATTACH_VOLUMES: u16 = 6;
+/// Wire message kind for [`HostedMessage::DetachVolumes`].
+pub const HOSTED_MESSAGE_KIND_DETACH_VOLUMES: u16 = 7;
 const TOKEN_MIN_LEN: usize = 32;
 const TOKEN_MAX_LEN: usize = 512;
 
@@ -688,6 +692,13 @@ pub enum HostedMessage {
     /// collapsing 4 serial vsock RPCs into 1 authenticated round-trip.
     /// Strictly refused in confidential SEV-SNP mode.
     ResumeAndBind(Box<HostedResumeAndBind>),
+    /// Hotplug-mount persistent `virtio-blk` volumes (`CWVOL0..CWVOL3`) into a
+    /// prebooted warm standby or restored golden VM (#8109).
+    /// Strictly refused in confidential SEV-SNP mode.
+    AttachVolumes(crate::volumes::HostedVolumeAttach),
+    /// Sync and cleanly unmount persistent volumes prior to VMM teardown or
+    /// reattach (#8109). Strictly refused in confidential SEV-SNP mode.
+    DetachVolumes(crate::volumes::HostedVolumeDetach),
 }
 
 /// Atomic post-restore resume + settings + tokens + thaw payload (#8841).
@@ -1426,6 +1437,8 @@ impl HostedMessage {
             Self::RestoreSettings(_) => 3,
             Self::OciPull(_) => 4,
             Self::ResumeAndBind(_) => HOSTED_MESSAGE_KIND_RESUME_AND_BIND,
+            Self::AttachVolumes(_) => HOSTED_MESSAGE_KIND_ATTACH_VOLUMES,
+            Self::DetachVolumes(_) => HOSTED_MESSAGE_KIND_DETACH_VOLUMES,
         }
     }
 
@@ -1462,6 +1475,16 @@ impl HostedMessage {
             Self::ResumeAndBind(req) => {
                 req.validate()?;
                 serde_json::to_vec(req)
+            }
+            Self::AttachVolumes(attach) => {
+                crate::volumes::validate_volume_attach(attach)
+                    .map_err(|_| HostedControlError::InvalidContent)?;
+                serde_json::to_vec(attach)
+            }
+            Self::DetachVolumes(detach) => {
+                crate::volumes::validate_volume_detach(detach)
+                    .map_err(|_| HostedControlError::InvalidContent)?;
+                serde_json::to_vec(detach)
             }
         }
         .map_err(|_| HostedControlError::InvalidContent)?;
@@ -1540,6 +1563,12 @@ impl HostedMessage {
             HOSTED_MESSAGE_KIND_RESUME_AND_BIND => Self::ResumeAndBind(Box::new(
                 serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
             )),
+            HOSTED_MESSAGE_KIND_ATTACH_VOLUMES => Self::AttachVolumes(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            ),
+            HOSTED_MESSAGE_KIND_DETACH_VOLUMES => Self::DetachVolumes(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            ),
             _ => return Err(HostedControlError::InvalidFraming),
         };
         match &message {
@@ -1547,6 +1576,10 @@ impl HostedMessage {
             Self::Tokens(tokens) => tokens.validate()?,
             Self::OciPull(pull) => pull.validate()?,
             Self::ResumeAndBind(req) => req.validate()?,
+            Self::AttachVolumes(attach) => crate::volumes::validate_volume_attach(attach)
+                .map_err(|_| HostedControlError::InvalidContent)?,
+            Self::DetachVolumes(detach) => crate::volumes::validate_volume_detach(detach)
+                .map_err(|_| HostedControlError::InvalidContent)?,
         }
         Ok(message)
     }
@@ -2478,6 +2511,44 @@ mod tests {
         assert_eq!(
             HostedMessage::decode(&ps_frame, &key(2), &challenge).unwrap(),
             HostedMessage::ResumeAndBind(Box::new(post_systemd))
+        );
+    }
+
+    #[test]
+    fn attach_and_detach_volumes_round_trip_with_mac_authentication() {
+        let challenge = [0x42_u8; HOSTED_CHALLENGE_LEN];
+        let attach = HostedMessage::AttachVolumes(crate::volumes::HostedVolumeAttach {
+            mounts: vec![crate::volumes::HostedVolumeMount {
+                serial: "CWVOL0".into(),
+                mount_path: "/mnt/data".into(),
+                read_only: false,
+            }],
+        });
+        let frame = attach.encode(&key(1), &challenge).unwrap();
+        assert_eq!(
+            HostedMessage::peek_kind(&frame[..HOSTED_REQUEST_HEADER_LEN]).unwrap(),
+            HOSTED_MESSAGE_KIND_ATTACH_VOLUMES
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(1), &challenge).unwrap(),
+            attach
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(2), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+
+        let detach = HostedMessage::DetachVolumes(crate::volumes::HostedVolumeDetach {
+            serials: vec!["CWVOL0".into()],
+        });
+        let detach_frame = detach.encode(&key(1), &challenge).unwrap();
+        assert_eq!(
+            HostedMessage::peek_kind(&detach_frame[..HOSTED_REQUEST_HEADER_LEN]).unwrap(),
+            HOSTED_MESSAGE_KIND_DETACH_VOLUMES
+        );
+        assert_eq!(
+            HostedMessage::decode(&detach_frame, &key(1), &challenge).unwrap(),
+            detach
         );
     }
 }

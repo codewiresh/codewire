@@ -479,6 +479,34 @@ pub(super) async fn hand_over_with_ack(
     send_tokens_with_ack(running, tokens).await
 }
 
+/// Sends an authenticated [`HostedMessage::AttachVolumes`] request to a
+/// prebooted guest so PID 1 discovers, formats if blank, and mounts the
+/// hotplugged persistent volumes inside the running workspace container (#8109).
+pub(super) async fn attach_volumes(
+    running: &RunningVm,
+    mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount>,
+) -> Result<(), PodRuntimeError> {
+    let msg = HostedMessage::AttachVolumes(codewire_vmm_guest_probe::volumes::HostedVolumeAttach {
+        mounts,
+    });
+    running.send_hosted(&msg).await?;
+    Ok(())
+}
+
+/// Sends an authenticated [`HostedMessage::DetachVolumes`] request to a
+/// running guest so PID 1 flushes and cleanly unmounts persistent volumes
+/// prior to VMM teardown or reattach (#8109).
+pub(super) async fn detach_volumes(
+    running: &RunningVm,
+    serials: Vec<String>,
+) -> Result<(), PodRuntimeError> {
+    let msg = HostedMessage::DetachVolumes(codewire_vmm_guest_probe::volumes::HostedVolumeDetach {
+        serials,
+    });
+    running.send_hosted(&msg).await?;
+    Ok(())
+}
+
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,
 /// `rebind-ok`, `bound`) and guest log forwarding. Opened immediately on both
 /// cold and restored boots without opening Pod TCP ports `7777`/`2222`.

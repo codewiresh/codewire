@@ -2623,7 +2623,6 @@ impl MetalVmManager {
         {
             task.abort();
         }
-        self.volumes.detach_all_for_vm(vm_id);
         self.tap_ebpf.detach_vm(vm_id);
         self.latest_telemetry
             .lock()
@@ -2661,6 +2660,10 @@ impl MetalVmManager {
             // Best-effort VMM termination during destroy.
             let _ = self.vmm.destroy(vm_id, &handle).await;
         }
+        // Detach persistent volumes strictly AFTER VMM exit so Cloud
+        // Hypervisor has released its `lock_granularity=full` file lock and
+        // flushed buffers before immediate reattach (#8109).
+        self.volumes.detach_all_for_vm(vm_id);
         let cgroups = Arc::clone(&self.cgroups);
         let netns = Arc::clone(&self.netns);
         let dm_thin = self.dm_thin.clone();
@@ -2730,19 +2733,21 @@ impl MetalVmManager {
             return Ok(false);
         };
         let is_confidential = managed.confidential.is_some();
+        let has_attached_volumes = self.volumes.has_attached_volumes_for_vm(vm_id);
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
         let uid_slot = managed.uid_slot;
         let phase = managed.record.phase;
         let resources = managed.record.resources;
-        let vmm_handle = managed.vmm.take();
+        let mut vmm_handle = managed.vmm.take();
         let cgroup = managed.cgroup;
         let vm_netns = managed.netns;
         let vm_state_dir = managed.vm_state_dir;
         if is_confidential {
-            if let Some(handle) = vmm_handle {
+            if let Some(handle) = vmm_handle.take() {
                 let _ = self.vmm.destroy(vm_id, &handle).await;
             }
+            self.volumes.detach_all_for_vm(vm_id);
             let cgroups = Arc::clone(&self.cgroups);
             let netns = Arc::clone(&self.netns);
             let dm_thin = self.dm_thin.clone();
@@ -2775,12 +2780,25 @@ impl MetalVmManager {
             return Ok(true);
         }
 
+        // When persistent volumes are attached, wait synchronously for VMM
+        // teardown + clean guest unmount and release the volume lock BEFORE
+        // returning so an immediate reattach on the next `POST /v1/vms` never
+        // races with a still-running Cloud Hypervisor holding the volume lock
+        // (#8109). Cgroup/netns/state-dir cleanup still runs asynchronously.
+        if has_attached_volumes {
+            if let Some(handle) = vmm_handle.take() {
+                let _ = self.vmm.destroy(vm_id, &handle).await;
+            }
+            self.volumes.detach_all_for_vm(vm_id);
+        }
+
         let manager = Arc::clone(self);
         let vm_id_owned = vm_id.to_owned();
         self.teardown_queue.enqueue(async move {
             if let Some(handle) = vmm_handle {
                 let _ = manager.vmm.destroy(&vm_id_owned, &handle).await;
             }
+            manager.volumes.detach_all_for_vm(&vm_id_owned);
             let cgroups = Arc::clone(&manager.cgroups);
             let netns = Arc::clone(&manager.netns);
             let dm_thin = manager.dm_thin.clone();

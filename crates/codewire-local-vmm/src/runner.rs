@@ -340,6 +340,11 @@ pub struct CloudHypervisorRunner {
     state_disk_io_uring: bool,
     #[cfg(target_os = "linux")]
     disk_rate_limiter: Option<crate::cloud_hypervisor::DiskRateLimiter>,
+    /// Optional host persistent-volumes directory (`<state_root>/volumes`,
+    /// mode `0711`) pre-allowed via `--landlock-rules` for `vm.add-disk`
+    /// warm-attach on `metal-v2` standbys and golden restores (#8109).
+    #[cfg(target_os = "linux")]
+    hotplug_volumes_dir: Option<PathBuf>,
     /// Optional pre-extracted PVH ELF64 `vmlinux` path supplied by a trusted
     /// parent daemon (e.g. `cw-metal-worker`) so non-confidential x86_64 Cloud
     /// Hypervisor boots bypass `bzImage` GZIP decompression without per-VM
@@ -403,6 +408,8 @@ impl CloudHypervisorRunner {
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]
             disk_rate_limiter: None,
+            #[cfg(target_os = "linux")]
+            hotplug_volumes_dir: None,
             #[cfg(target_os = "linux")]
             pvh_kernel_path: None,
             #[cfg(target_os = "macos")]
@@ -634,6 +641,7 @@ impl CloudHypervisorRunner {
             .with_state_disk_direct(self.state_disk_direct)?
             .with_state_disk_io_uring(self.state_disk_io_uring)?
             .with_disk_rate_limiter(self.disk_rate_limiter)?
+            .with_hotplug_volumes_dir(self.hotplug_volumes_dir.clone())?
             .with_erofs_layer_disks(request.erofs_layer_disks.clone())?
             .with_extra_volumes(request.extra_volumes.clone())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -5024,6 +5032,8 @@ mod tests {
             state_disk_io_uring: false,
             #[cfg(target_os = "linux")]
             disk_rate_limiter: None,
+            #[cfg(target_os = "linux")]
+            hotplug_volumes_dir: None,
             #[cfg(target_os = "linux")]
             pvh_kernel_path: None,
             #[cfg(target_os = "macos")]

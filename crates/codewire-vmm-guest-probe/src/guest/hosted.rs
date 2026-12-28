@@ -529,6 +529,27 @@ impl HostedState {
             HostedMessage::ResumeAndBind(_) => {
                 anyhow::bail!("atomic resume-and-bind must be handled by the atomic serve path");
             }
+            HostedMessage::AttachVolumes(attach) => {
+                ensure!(
+                    !self.is_confidential(),
+                    "persistent volume hotplug attach is forbidden in confidential SEV-SNP mode"
+                );
+                let (uid, gid) = received.owner.context(
+                    "hotplug volume attach requires workspace ownership to be published",
+                )?;
+                drop(received);
+                super::volumes::hotplug_attach_volumes(&attach.mounts, uid, gid)?;
+                return Ok(());
+            }
+            HostedMessage::DetachVolumes(detach) => {
+                ensure!(
+                    !self.is_confidential(),
+                    "persistent volume detach is forbidden in confidential SEV-SNP mode"
+                );
+                drop(received);
+                super::volumes::hotplug_detach_volumes(&detach.serials)?;
+                return Ok(());
+            }
         }
         self.changed.notify_all();
         Ok(())
@@ -3569,6 +3590,35 @@ mod tests {
                 .await
                 .is_none(),
             "symlinked inline-bind.sock must be refused fail-closed"
+        );
+    }
+
+    #[test]
+    fn attach_and_detach_volumes_are_refused_in_confidential_mode() {
+        let state = HostedState::new(
+            HostedLayout::default(),
+            true,
+            None,
+            None,
+            Some(zeroize::Zeroizing::new("attested-token".into())),
+        );
+        let attach = HostedMessage::AttachVolumes(crate::volumes::HostedVolumeAttach {
+            mounts: vec![crate::volumes::HostedVolumeMount {
+                serial: "CWVOL0".into(),
+                mount_path: "/mnt/data".into(),
+                read_only: false,
+            }],
+        });
+        assert!(
+            state.accept(attach).is_err(),
+            "confidential SEV-SNP must refuse hotplug AttachVolumes"
+        );
+        let detach = HostedMessage::DetachVolumes(crate::volumes::HostedVolumeDetach {
+            serials: Vec::new(),
+        });
+        assert!(
+            state.accept(detach).is_err(),
+            "confidential SEV-SNP must refuse DetachVolumes"
         );
     }
 }

@@ -144,6 +144,9 @@ pub(crate) struct RestoreTarget {
     pub(crate) disks: BTreeMap<&'static str, (RestoreDisk, PathBuf)>,
     pub(crate) vsock_socket: PathBuf,
     pub(crate) checkpoint_dir: PathBuf,
+    /// Optional host persistent-volumes directory pre-allowed in Landlock so
+    /// restored golden VMs can hotplug persistent volumes via `vm.add-disk`.
+    pub(crate) hotplug_volumes_dir: Option<PathBuf>,
     pub(crate) kernel: PathBuf,
     pub(crate) initramfs: PathBuf,
     /// Each direct share's tag and the restoring VM's virtiofsd socket for
@@ -412,21 +415,43 @@ pub(crate) fn admit_and_rewrite(
     }
     vsock.insert("socket".to_owned(), path_value(&target.vsock_socket)?);
 
-    // Exactly one Landlock rule: the restoring VM's own checkpoint directory.
+    // Landlock rules: when `hotplug_volumes_dir` is None, strictly 1 rule
+    // (the checkpoint directory). When `Some`, admits 1 (legacy snapshot) or
+    // 2 rules and rewrites them to `[checkpoint_dir, hotplug_volumes_dir]`.
     let rules = root
         .get_mut("landlock_rules")
         .and_then(Value::as_array_mut)
         .ok_or(RestoreConfigError::Refused("no Landlock rule"))?;
-    let [rule] = rules.as_mut_slice() else {
-        return refuse("it has other Landlock rules");
+    let max_rules = if target.hotplug_volumes_dir.is_some() {
+        2
+    } else {
+        1
     };
-    let rule = rule.as_object_mut().ok_or(RestoreConfigError::Refused(
-        "a Landlock rule is not an object",
-    ))?;
-    if rule.get("access").and_then(Value::as_str) != Some("rw") || rule.len() != 2 {
-        return refuse("its Landlock rule is not the checkpoint directory's");
+    if rules.is_empty() || rules.len() > max_rules {
+        return refuse("it has other Landlock rules");
     }
-    rule.insert("path".to_owned(), path_value(&target.checkpoint_dir)?);
+    for rule in rules.iter() {
+        let obj = rule.as_object().ok_or(RestoreConfigError::Refused(
+            "a Landlock rule is not an object",
+        ))?;
+        if obj.get("access").and_then(Value::as_str) != Some("rw")
+            || obj.len() != 2
+            || !obj.get("path").is_some_and(Value::is_string)
+        {
+            return refuse("its Landlock rule is not a valid rw path rule");
+        }
+    }
+    let mut rewritten_rules = vec![serde_json::json!({
+        "path": path_value(&target.checkpoint_dir)?,
+        "access": "rw",
+    })];
+    if let Some(volumes_dir) = &target.hotplug_volumes_dir {
+        rewritten_rules.push(serde_json::json!({
+            "path": path_value(volumes_dir)?,
+            "access": "rw",
+        }));
+    }
+    *rules = rewritten_rules;
 
     // The pinned kernel and initramfs; no firmware.
     let payload = root
@@ -462,6 +487,9 @@ pub(crate) fn admit_and_rewrite(
         path_text(&target.kernel)?,
         path_text(&target.initramfs)?,
     ]);
+    if let Some(volumes_dir) = &target.hotplug_volumes_dir {
+        allowed.insert(path_text(volumes_dir)?);
+    }
     for (_, path) in target.disks.values() {
         allowed.insert(path_text(path)?);
     }
@@ -543,6 +571,7 @@ mod tests {
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
             checkpoint_dir: "/state/vms/new/checkpoints".into(),
+            hotplug_volumes_dir: None,
             kernel: "/artifacts/kernel".into(),
             initramfs: "/artifacts/initramfs".into(),
             virtiofs: Vec::new(),
@@ -912,6 +941,7 @@ mod tests {
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
             checkpoint_dir: "/state/vms/new/checkpoints".into(),
+            hotplug_volumes_dir: None,
             kernel: "/artifacts/kernel".into(),
             initramfs: "/artifacts/initramfs".into(),
             virtiofs: Vec::new(),
@@ -1105,5 +1135,50 @@ mod tests {
                 "its kernel command line nested KVM setting does not match the restoring VM"
             )
         );
+    }
+
+    #[test]
+    fn rewrite_restore_config_preserves_and_rewrites_optional_hotplug_volumes_landlock_rule() {
+        let mut with_vols = target();
+        with_vols.hotplug_volumes_dir = Some(PathBuf::from("/var/lib/cw-metal-worker/volumes"));
+
+        // Rewriting a 1-rule checkpoint adds the target hotplug_volumes_dir rule.
+        let admitted = admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &with_vols)
+            .expect("restore with hotplug_volumes_dir must succeed");
+        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
+        assert_eq!(
+            rewritten["landlock_rules"],
+            serde_json::json!([
+                { "path": "/state/vms/new/checkpoints", "access": "rw" },
+                { "path": "/var/lib/cw-metal-worker/volumes", "access": "rw" },
+            ])
+        );
+
+        // Rewriting a 2-rule checkpoint also succeeds and rewrites both paths.
+        let mut two_rule_captured = captured();
+        two_rule_captured["landlock_rules"] = serde_json::json!([
+            { "path": "/state/vms/old/checkpoints", "access": "rw" },
+            { "path": "/old/volumes", "access": "rw" },
+        ]);
+        let admitted_two =
+            admit_and_rewrite(&serde_json::to_vec(&two_rule_captured).unwrap(), &with_vols)
+                .expect("2-rule checkpoint restore must succeed");
+        let rewritten_two: Value = serde_json::from_slice(&admitted_two.config_json).unwrap();
+        assert_eq!(rewritten_two["landlock_rules"], rewritten["landlock_rules"]);
+
+        // Restoring a 2-rule checkpoint onto a target with hotplug_volumes_dir = None
+        // must fail closed (never silently accept extra Landlock rules).
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&two_rule_captured).unwrap(), &target()).is_err()
+        );
+
+        // More than 2 rules in captured config must fail closed.
+        let mut three_rules = captured();
+        three_rules["landlock_rules"] = serde_json::json!([
+            { "path": "/state/vms/old/checkpoints", "access": "rw" },
+            { "path": "/old/volumes", "access": "rw" },
+            { "path": "/etc", "access": "rw" },
+        ]);
+        assert!(admit_and_rewrite(&serde_json::to_vec(&three_rules).unwrap(), &with_vols).is_err());
     }
 }

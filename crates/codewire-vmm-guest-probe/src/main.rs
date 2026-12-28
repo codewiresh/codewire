@@ -201,6 +201,55 @@ fn entrypoint() -> anyhow::Result<()> {
             guest::run_docker_namespace_init()
         }
         Some("docker-fixture") => guest::run_docker_fixture(arguments.collect()),
+        Some("mount-volume-in-ns") => {
+            let pid_str = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires init_pid"))?;
+            let device = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires device"))?;
+            let mount_path = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires mount_path"))?;
+            let mode = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("mount-volume-in-ns requires mode (ro|rw)"))?;
+            ensure!(
+                arguments.next().is_none(),
+                "mount-volume-in-ns accepts exactly four arguments"
+            );
+            let init_pid: i32 = pid_str
+                .parse()
+                .context("parse mount-volume-in-ns init_pid")?;
+            let read_only = match mode.as_str() {
+                "ro" => true,
+                "rw" => false,
+                _ => bail!("mount-volume-in-ns mode must be ro or rw"),
+            };
+            guest::run_mount_volume_in_ns(init_pid, &device, &mount_path, read_only)
+        }
+        Some("unmount-volume-in-ns") => {
+            let pid_str = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("unmount-volume-in-ns requires init_pid"))?;
+            let mount_path = arguments
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("unmount-volume-in-ns requires mount_path"))?;
+            ensure!(
+                arguments.next().is_none(),
+                "unmount-volume-in-ns accepts exactly two arguments"
+            );
+            let init_pid: i32 = pid_str
+                .parse()
+                .context("parse unmount-volume-in-ns init_pid")?;
+            guest::run_unmount_volume_in_ns(init_pid, &mount_path)
+        }
         Some("newc") => build_newc(arguments),
         Some("newc-root") => build_guest_root_newc(arguments),
         Some("newc-root-cw") => bail!(

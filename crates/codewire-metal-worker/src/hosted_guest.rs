@@ -282,6 +282,7 @@ pub(crate) enum HostedSupervisorReply {
     },
     HibernateArmed,
     Woke,
+    VolumesDetached,
     Error {
         message: String,
     },
@@ -541,6 +542,22 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                         });
                                     }
                                 },
+                                HostedSupervisorLiveCommand::DetachVolumes => {
+                                    match vm.detach_volumes().await {
+                                        Ok(()) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::VolumesDetached,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::Error {
+                                                    message: err.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 HostedSupervisorLiveCommand::Destroy => {
                                     discard_guest_state = true;
                                     break;
@@ -1254,6 +1271,7 @@ struct ActiveHostedVm {
     vsock_socket: PathBuf,
     owner_uid: u32,
     live: Arc<SupervisorLiveBridge>,
+    has_attached_volumes: bool,
 }
 
 fn verify_supervisor_socket_path(
@@ -1440,6 +1458,7 @@ impl HostedGuestVmmBackend {
             pre_admitted_runtime: None,
             inline_binding_pubkey,
             disk_rate_limiter: Some(disk_rate_limiter),
+            hotplug_volumes_dir: None,
         };
         resolve_metal_oci_mirror_addr(&config)
             .map_err(|err| anyhow!("configure OCI mirror address: {err}"))?;
@@ -1791,6 +1810,12 @@ impl HostedGuestVmmBackend {
             })
             .await
             .clone();
+        config.hotplug_volumes_dir = if self.dm_thin.is_none() {
+            let dir = self.state_root.join("volumes");
+            dir.is_dir().then_some(dir)
+        } else {
+            None
+        };
         config
     }
 
@@ -3024,7 +3049,7 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device,
             nested_kvm: spec.nested_kvm,
-            extra_volumes: Vec::new(),
+            extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
             config: self.config_for_supervisor().await,
@@ -3182,6 +3207,7 @@ impl HostedGuestVmmBackend {
                     vsock_socket,
                     owner_uid: spec.uid_slot.uid,
                     live,
+                    has_attached_volumes: !spec.extra_volumes.is_empty(),
                 },
             );
         tracing::info!(
@@ -3786,7 +3812,7 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device: None,
             nested_kvm: false,
-            extra_volumes: Vec::new(),
+            extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
         };
         let mut line = serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec })
             .map_err(|err| WorkerError::Vmm(format!("encode activate command: {err}")))?;
@@ -4138,6 +4164,7 @@ impl HostedGuestVmmBackend {
                     vsock_socket,
                     owner_uid: cold_boot_uid,
                     live,
+                    has_attached_volumes: false,
                 },
             );
         engine_root_guard.defuse();
@@ -4286,10 +4313,17 @@ impl VmmBackend for HostedGuestVmmBackend {
         // (`self.dm_thin.is_none()`), while content-addressed golden snapshots
         // work on BOTH file-backed (`FICLONE`) and `dm-thin` (O(1) thin
         // snapshot LV clone) nodes.
+        let volumes_dir = self.state_root.join("volumes");
+        let warm_attach_volumes = !spec.extra_volumes.is_empty()
+            && crate::hosted_guest_volumes::can_warm_attach_volumes(
+                spec,
+                &volumes_dir,
+                self.dm_thin.is_some(),
+            );
         if matches!(spec.launch_mode, LaunchMode::ColdBoot)
             && allow_fresh_fast_paths
             && spec.restore_generation.is_none()
-            && spec.extra_volumes.is_empty()
+            && (spec.extra_volumes.is_empty() || warm_attach_volumes)
         {
             if self.dm_thin.is_none() {
                 let shape = WarmPoolShape {
@@ -4306,108 +4340,150 @@ impl VmmBackend for HostedGuestVmmBackend {
                     spec.nested_kvm,
                 );
                 if let Some(standby) = self.take_warm_standby(&warm_key) {
-                    let prebooted_claim_uid = standby.claim_uid.clone();
-                    let activate_claim_uid = select_standby_activate_claim_uid(
-                        prebooted_claim_uid.as_deref(),
-                        claim_uid.as_str(),
-                        effective_inline_binding.is_some(),
-                        on_claim_uid_selected.as_ref(),
-                    );
-                    match self
-                        .activate_standby(
-                            standby,
-                            spec,
-                            activate_claim_uid,
-                            &daemon_token,
-                            &egress_token,
-                            effective_inline_binding.clone(),
-                        )
-                        .await
-                    {
-                        Ok((
-                            child,
-                            stdin,
-                            stdout,
-                            engine_root,
-                            owner_uid,
-                            pid,
-                            api_socket,
-                            vsock_socket,
-                            tokens_ack,
-                        )) => {
-                            let (api_socket, vsock_socket, vsock_root) =
-                                match validate_supervisor_ready(
-                                    &engine_root,
-                                    owner_uid,
-                                    pid,
-                                    &api_socket,
-                                    &vsock_socket,
-                                ) {
-                                    Ok(paths) => paths,
-                                    Err(err) => {
-                                        if let Some(cb) = &on_claim_uid_selected {
-                                            cb(&claim_uid);
-                                        }
-                                        stop_supervisor_child(child).await;
-                                        let _ = fs::remove_dir_all(&engine_root);
-                                        return Err(err);
-                                    }
-                                };
-                            let live = SupervisorLiveBridge::spawn(
-                                spec.vm_id.clone(),
+                    let standby = if warm_attach_volumes {
+                        match crate::hosted_guest_volumes::reown_warm_attach_volumes(
+                            &spec.extra_volumes,
+                            &volumes_dir,
+                            standby.uid,
+                            standby.uid,
+                        ) {
+                            Ok(()) => Some(standby),
+                            Err(err) => {
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "failed to re-own persistent volumes for warm standby; falling back to golden/cold boot"
+                                );
+                                stop_supervisor_child(standby.child).await;
+                                let _ = fs::remove_dir_all(&standby.engine_root);
+                                None
+                            }
+                        }
+                    } else {
+                        Some(standby)
+                    };
+                    if let Some(standby) = standby {
+                        let prebooted_claim_uid = standby.claim_uid.clone();
+                        let activate_claim_uid = select_standby_activate_claim_uid(
+                            prebooted_claim_uid.as_deref(),
+                            claim_uid.as_str(),
+                            effective_inline_binding.is_some(),
+                            on_claim_uid_selected.as_ref(),
+                        );
+                        match self
+                            .activate_standby(
+                                standby,
+                                spec,
+                                activate_claim_uid,
+                                &daemon_token,
+                                &egress_token,
+                                effective_inline_binding.clone(),
+                            )
+                            .await
+                        {
+                            Ok((
+                                child,
                                 stdin,
                                 stdout,
-                                Arc::clone(&self.runtime_logs),
-                            );
-                            let claim_uid_override = finalize_standby_claim_uid_override(
-                                prebooted_claim_uid,
-                                tokens_ack.inline_bound,
-                                on_claim_uid_selected.as_ref(),
-                            );
-                            let effective_claim_uid =
-                                claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
-                            let handle = VmmHandle { pid, api_socket };
-                            self.engine_roots
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(spec.vm_id.clone(), (engine_root, owner_uid));
-                            self.vms
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(
-                                    spec.vm_id.clone(),
-                                    ActiveHostedVm {
-                                        child,
-                                        vmm_pid: pid,
-                                        vsock_root,
-                                        vsock_socket,
-                                        owner_uid,
-                                        live,
-                                    },
-                                );
-                            tracing::info!(
-                                vm_id = %spec.vm_id,
-                                claim_uid = %effective_claim_uid,
-                                inline_bound = tokens_ack.inline_bound,
-                                ?shape,
-                                "claimed pre-booted warm-pool standby VM"
-                            );
-                            return Ok(crate::vmm::VmmLaunchOutcome {
-                                handle,
-                                claim_uid_override,
+                                engine_root,
+                                owner_uid,
+                                pid,
+                                api_socket,
+                                vsock_socket,
                                 tokens_ack,
-                                inline_binding_fallback: capability_fallback,
-                            });
-                        }
-                        Err(err) => {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&claim_uid);
+                            )) => {
+                                let (api_socket, vsock_socket, vsock_root) =
+                                    match validate_supervisor_ready(
+                                        &engine_root,
+                                        owner_uid,
+                                        pid,
+                                        &api_socket,
+                                        &vsock_socket,
+                                    ) {
+                                        Ok(paths) => paths,
+                                        Err(err) => {
+                                            if let Some(cb) = &on_claim_uid_selected {
+                                                cb(&claim_uid);
+                                            }
+                                            if warm_attach_volumes {
+                                                let _ = crate::hosted_guest_volumes::reown_warm_attach_volumes(
+                                                    &spec.extra_volumes,
+                                                    &volumes_dir,
+                                                    spec.uid_slot.uid,
+                                                    spec.uid_slot.gid,
+                                                );
+                                            }
+                                            stop_supervisor_child(child).await;
+                                            let _ = fs::remove_dir_all(&engine_root);
+                                            return Err(err);
+                                        }
+                                    };
+                                let live = SupervisorLiveBridge::spawn(
+                                    spec.vm_id.clone(),
+                                    stdin,
+                                    stdout,
+                                    Arc::clone(&self.runtime_logs),
+                                );
+                                let claim_uid_override = finalize_standby_claim_uid_override(
+                                    prebooted_claim_uid,
+                                    tokens_ack.inline_bound,
+                                    on_claim_uid_selected.as_ref(),
+                                );
+                                let effective_claim_uid =
+                                    claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
+                                let handle = VmmHandle { pid, api_socket };
+                                self.engine_roots
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(spec.vm_id.clone(), (engine_root, owner_uid));
+                                self.vms
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(
+                                        spec.vm_id.clone(),
+                                        ActiveHostedVm {
+                                            child,
+                                            vmm_pid: pid,
+                                            vsock_root,
+                                            vsock_socket,
+                                            owner_uid,
+                                            live,
+                                            has_attached_volumes: warm_attach_volumes,
+                                        },
+                                    );
+                                tracing::info!(
+                                    vm_id = %spec.vm_id,
+                                    claim_uid = %effective_claim_uid,
+                                    inline_bound = tokens_ack.inline_bound,
+                                    warm_volumes = spec.extra_volumes.len(),
+                                    ?shape,
+                                    "claimed pre-booted warm-pool standby VM"
+                                );
+                                return Ok(crate::vmm::VmmLaunchOutcome {
+                                    handle,
+                                    claim_uid_override,
+                                    tokens_ack,
+                                    inline_binding_fallback: capability_fallback,
+                                });
                             }
-                            tracing::warn!(
-                                vm_id = %spec.vm_id,
-                                error = %err,
-                                "warm-pool standby activation failed; falling back to golden/cold boot"
-                            );
+                            Err(err) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
+                                if warm_attach_volumes {
+                                    let _ = crate::hosted_guest_volumes::reown_warm_attach_volumes(
+                                        &spec.extra_volumes,
+                                        &volumes_dir,
+                                        spec.uid_slot.uid,
+                                        spec.uid_slot.gid,
+                                    );
+                                }
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "warm-pool standby activation failed; falling back to golden/cold boot"
+                                );
+                            }
                         }
                     }
                 }
@@ -4653,6 +4729,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 vsock_socket,
                 owner_uid: cold_boot_uid,
                 live,
+                has_attached_volumes: !spec.extra_volumes.is_empty(),
             },
         );
         let cold_boot_fallback = if spec.inline_binding.is_some() && !tokens_ack.inline_bound {
@@ -4774,6 +4851,15 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         if let Some(active) = active {
+            // If persistent volumes are attached, cleanly sync and unmount them
+            // inside the guest before issuing `vm.shutdown` so immediate
+            // reattach observes clean ext4 state (#8109).
+            if active.has_attached_volumes {
+                active
+                    .live
+                    .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+                    .await;
+            }
             // Destroy permanently discards guest state: tell the supervisor to
             // skip guest ACPI poweroff and hibernation, issue a clean Cloud
             // Hypervisor vm.shutdown + vmm.shutdown so KVM fds close in
@@ -5651,6 +5737,7 @@ mod tests {
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
         };
         let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
         let custom_key = compute_golden_snapshot_key_for_image(
@@ -6412,6 +6499,7 @@ mod tests {
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
         };
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
@@ -6553,6 +6641,7 @@ mod tests {
             pre_admitted_runtime: None,
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
         };
         let spec = MetalHostedVmSpec {
             engine_root: PathBuf::from("/var/lib/cw-metal-worker/r/0"),

@@ -56,6 +56,40 @@ struct DiskAdditionProbe<'a> {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct TokenBucketConfig {
+    size: u64,
+    one_time_burst: u64,
+    refill_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RateLimiterConfig {
+    bandwidth: TokenBucketConfig,
+    ops: TokenBucketConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HotplugDiskRequest<'a> {
+    path: &'a Path,
+    readonly: bool,
+    direct: bool,
+    vhost_user: bool,
+    id: String,
+    serial: &'a str,
+    backing_files: bool,
+    sparse: bool,
+    image_type: &'static str,
+    lock_granularity: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limiter_config: Option<RateLimiterConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RemoveDeviceRequest<'a> {
+    id: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct SendMigrationRequest {
     destination_url: String,
     local: bool,
@@ -266,6 +300,56 @@ impl ChApiClient {
         Ok(())
     }
 
+    /// Hotplug a validated persistent volume (`CWVOL0..CWVOL3`) onto a running
+    /// Cloud Hypervisor VM via `PUT /api/v1/vm.add-disk` (#8109).
+    ///
+    /// Fail-closed validation enforces:
+    /// - `index < MAX_VOLUME_MOUNTS` (`cw-vol-{index}`),
+    /// - valid serial (`CWVOL0..CWVOL3`) and container mount path,
+    /// - `volume.path` is an absolute, traversal-free regular non-symlink file
+    ///   strictly contained within `allowed_volumes_dir`,
+    /// - `vhost_user = false`, `backing_files = false`, `image_type = "Raw"`,
+    ///   `sparse = true`, `lock_granularity = "Full"`, and inline rate limiting
+    ///   for writable volumes.
+    pub async fn add_volume_disk(
+        &self,
+        volume: &crate::runner::ExtraVolumeDisk,
+        index: usize,
+        allowed_volumes_dir: &Path,
+    ) -> Result<(), ChApiError> {
+        let body = build_hotplug_volume_disk_body(volume, index, allowed_volumes_dir)?;
+        let response = self
+            .request(Method::Put, Endpoint::VmAddDisk, &body)
+            .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(ChApiError::HttpStatus(response.status));
+        }
+        Ok(())
+    }
+
+    /// Remove a previously hotplugged device by ID via
+    /// `PUT /api/v1/vm.remove-device` (used to roll back partial multi-volume
+    /// hotplug failures).
+    pub async fn remove_device(&self, id: &str) -> Result<(), ChApiError> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ChApiError::EncodeRequest);
+        }
+        let body = serde_json::to_vec(&RemoveDeviceRequest { id })
+            .map_err(|_| ChApiError::EncodeRequest)?;
+        let response = self
+            .request(Method::Put, Endpoint::VmRemoveDevice, &body)
+            .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(ChApiError::HttpStatus(response.status));
+        }
+        Ok(())
+    }
+
     /// Exercise Cloud Hypervisor's native Landlock boundary without exposing
     /// a general-purpose hotplug method. A successful response is always an
     /// error: the requested path is deliberately outside the admitted VM tree.
@@ -418,6 +502,84 @@ fn is_permission_denial(body: &[u8]) -> bool {
         })
 }
 
+/// Validates and serializes a Cloud Hypervisor `PUT /api/v1/vm.add-disk`
+/// payload for a persistent volume, enforcing strict containment under
+/// `allowed_volumes_dir` and rejecting symlinks, traversal, or invalid serials.
+pub(crate) fn build_hotplug_volume_disk_body(
+    volume: &crate::runner::ExtraVolumeDisk,
+    index: usize,
+    allowed_volumes_dir: &Path,
+) -> Result<Vec<u8>, ChApiError> {
+    use std::path::Component;
+
+    if index >= codewire_vmm_guest_probe::volumes::MAX_VOLUME_MOUNTS {
+        return Err(ChApiError::EncodeRequest);
+    }
+    if !codewire_vmm_guest_probe::volumes::is_valid_volume_serial(&volume.serial) {
+        return Err(ChApiError::EncodeRequest);
+    }
+    if codewire_vmm_guest_probe::volumes::validate_volume_mount_path(&volume.mount_path).is_err() {
+        return Err(ChApiError::EncodeRequest);
+    }
+    let has_safe_components = |p: &Path| {
+        p.is_absolute()
+            && !p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::CurDir | Component::Prefix(_)
+                )
+            })
+    };
+    if !has_safe_components(allowed_volumes_dir)
+        || !has_safe_components(&volume.path)
+        || !volume.path.starts_with(allowed_volumes_dir)
+        || volume.path == allowed_volumes_dir
+    {
+        return Err(ChApiError::EncodeRequest);
+    }
+    if crate::artifact::validate_parameter_path(&volume.path).is_err() {
+        return Err(ChApiError::EncodeRequest);
+    }
+    // Fail closed if the volume path is a symlink or non-regular file.
+    if let Ok(meta) = std::fs::symlink_metadata(&volume.path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(ChApiError::EncodeRequest);
+    }
+
+    let rate_limiter_config = if volume.read_only {
+        None
+    } else {
+        Some(RateLimiterConfig {
+            bandwidth: TokenBucketConfig {
+                size: 1_200 * 1024 * 1024,
+                one_time_burst: 1_200 * 1024 * 1024,
+                refill_time: 1_000,
+            },
+            ops: TokenBucketConfig {
+                size: 10_000,
+                one_time_burst: 10_000,
+                refill_time: 1_000,
+            },
+        })
+    };
+
+    serde_json::to_vec(&HotplugDiskRequest {
+        path: &volume.path,
+        readonly: volume.read_only,
+        direct: volume.direct,
+        vhost_user: false,
+        id: format!("cw-vol-{index}"),
+        serial: &volume.serial,
+        backing_files: false,
+        sparse: true,
+        image_type: "Raw",
+        lock_granularity: "Full",
+        rate_limiter_config,
+    })
+    .map_err(|_| ChApiError::EncodeRequest)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Method {
     Get,
@@ -440,6 +602,7 @@ enum Endpoint {
     VmInfo,
     VmShutdown,
     VmAddDisk,
+    VmRemoveDevice,
     VmPause,
     VmResume,
     VmSnapshot,
@@ -455,6 +618,7 @@ impl Endpoint {
             Self::VmInfo => "/api/v1/vm.info",
             Self::VmShutdown => "/api/v1/vm.shutdown",
             Self::VmAddDisk => "/api/v1/vm.add-disk",
+            Self::VmRemoveDevice => "/api/v1/vm.remove-device",
             Self::VmPause => "/api/v1/vm.pause",
             Self::VmResume => "/api/v1/vm.resume",
             Self::VmSnapshot => "/api/v1/vm.snapshot",
@@ -957,5 +1121,135 @@ mod tests {
         // Server dropped conn1; shutdown_vmm must transparently reconnect.
         client.shutdown_vmm().await.unwrap();
         assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn add_volume_disk_sends_validated_put_request_with_rate_limiter() {
+        let (_dir, socket, captured) =
+            fake_api(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+        let vol_root = tempfile::tempdir().unwrap();
+        let volumes_dir = vol_root.path().join("volumes");
+        std::fs::create_dir_all(&volumes_dir).unwrap();
+        let vol_file = volumes_dir.join("vol-1.raw");
+        std::fs::write(&vol_file, b"ext4").unwrap();
+
+        let volume = crate::runner::ExtraVolumeDisk {
+            path: vol_file.clone(),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/data".into(),
+            read_only: false,
+            direct: true,
+        };
+        ChApiClient::new(socket)
+            .unwrap()
+            .add_volume_disk(&volume, 0, &volumes_dir)
+            .await
+            .unwrap();
+
+        let request = captured.lock().await;
+        assert!(request.starts_with(b"PUT /api/v1/vm.add-disk HTTP/1.1\r\n"));
+        let body_start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let body: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
+        assert_eq!(body["path"], vol_file.to_str().unwrap());
+        assert_eq!(body["id"], "cw-vol-0");
+        assert_eq!(body["serial"], "CWVOL0");
+        assert_eq!(body["readonly"], false);
+        assert_eq!(body["direct"], true);
+        assert_eq!(body["vhost_user"], false);
+        assert_eq!(body["backing_files"], false);
+        assert_eq!(body["sparse"], true);
+        assert_eq!(body["image_type"], "Raw");
+        assert_eq!(body["lock_granularity"], "Full");
+        assert!(body.get("rate_limiter_config").is_some());
+
+        // Read-only volume omits rate_limiter_config.
+        let mut ro_vol = volume;
+        ro_vol.read_only = true;
+        let ro_bytes = build_hotplug_volume_disk_body(&ro_vol, 1, &volumes_dir).unwrap();
+        let ro_body: serde_json::Value = serde_json::from_slice(&ro_bytes).unwrap();
+        assert_eq!(ro_body["id"], "cw-vol-1");
+        assert_eq!(ro_body["readonly"], true);
+        assert!(ro_body.get("rate_limiter_config").is_none());
+    }
+
+    #[test]
+    fn add_volume_disk_rejects_escape_symlink_bad_serial_and_bad_index() {
+        let root = tempfile::tempdir().unwrap();
+        let volumes_dir = root.path().join("volumes");
+        std::fs::create_dir_all(&volumes_dir).unwrap();
+        let good_file = volumes_dir.join("vol-a.raw");
+        std::fs::write(&good_file, b"ok").unwrap();
+        let outside_file = root.path().join("outside.raw");
+        std::fs::write(&outside_file, b"no").unwrap();
+        let symlink_file = volumes_dir.join("vol-link.raw");
+        std::os::unix::fs::symlink(&outside_file, &symlink_file).unwrap();
+
+        let make = |path: PathBuf, serial: &str, mount_path: &str| crate::runner::ExtraVolumeDisk {
+            path,
+            serial: serial.into(),
+            mount_path: mount_path.into(),
+            read_only: false,
+            direct: true,
+        };
+
+        assert!(
+            build_hotplug_volume_disk_body(
+                &make(outside_file, "CWVOL0", "/mnt/a"),
+                0,
+                &volumes_dir
+            )
+            .is_err()
+        );
+        assert!(
+            build_hotplug_volume_disk_body(
+                &make(symlink_file, "CWVOL0", "/mnt/a"),
+                0,
+                &volumes_dir
+            )
+            .is_err()
+        );
+        assert!(
+            build_hotplug_volume_disk_body(
+                &make(volumes_dir.join("../outside.raw"), "CWVOL0", "/mnt/a"),
+                0,
+                &volumes_dir
+            )
+            .is_err()
+        );
+        assert!(
+            build_hotplug_volume_disk_body(
+                &make(good_file.clone(), "CWSTATE1", "/mnt/a"),
+                0,
+                &volumes_dir
+            )
+            .is_err()
+        );
+        assert!(
+            build_hotplug_volume_disk_body(
+                &make(good_file.clone(), "CWVOL0", "/etc"),
+                0,
+                &volumes_dir
+            )
+            .is_err()
+        );
+        assert!(
+            build_hotplug_volume_disk_body(&make(good_file, "CWVOL0", "/mnt/a"), 4, &volumes_dir)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_device_sends_put_request_and_rejects_invalid_id() {
+        let (_dir, socket, captured) =
+            fake_api(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+        let client = ChApiClient::new(socket).unwrap();
+        assert!(matches!(
+            client.remove_device("bad/id").await,
+            Err(ChApiError::EncodeRequest)
+        ));
+        client.remove_device("cw-vol-0").await.unwrap();
+        let request = captured.lock().await;
+        assert!(request.starts_with(b"PUT /api/v1/vm.remove-device HTTP/1.1\r\n"));
+        assert!(String::from_utf8_lossy(&request).contains("\"id\":\"cw-vol-0\""));
     }
 }

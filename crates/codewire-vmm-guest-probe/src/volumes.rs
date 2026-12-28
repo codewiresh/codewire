@@ -2,6 +2,9 @@
 //! host control plane, VMM launcher, and guest PID 1.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -51,8 +54,31 @@ pub struct HostedVolumeMount {
     pub read_only: bool,
 }
 
+/// Authenticated control message requesting guest PID 1 to discover, format if
+/// blank, and hotplug-mount persistent `virtio-blk` volumes into the running
+/// workspace container.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedVolumeAttach {
+    pub mounts: Vec<HostedVolumeMount>,
+}
+
+/// Authenticated control message requesting guest PID 1 to sync and cleanly
+/// unmount persistent volumes from the workspace container and host root
+/// before VMM teardown or reattach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedVolumeDetach {
+    /// Specific serials to detach (`CWVOL0..CWVOL3`); empty means detach all
+    /// currently mounted persistent volumes.
+    #[serde(default)]
+    pub serials: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VolumeMountError {
+    #[error("at least one volume must be specified for hotplug attach")]
+    EmptyAttach,
     #[error("at most {MAX_VOLUME_MOUNTS} volumes may be attached to one sandbox")]
     TooManyVolumes,
     #[error("invalid volume disk serial {0:?}")]
@@ -63,6 +89,71 @@ pub enum VolumeMountError {
     InvalidMountPath { path: String, reason: &'static str },
     #[error("overlapping volume mount paths {first:?} and {second:?}")]
     OverlappingMountPaths { first: String, second: String },
+}
+
+/// Validates a hotplug volume attach payload (non-empty, bounded, valid serials
+/// and non-overlapping safe mount paths).
+pub fn validate_volume_attach(attach: &HostedVolumeAttach) -> Result<(), VolumeMountError> {
+    if attach.mounts.is_empty() {
+        return Err(VolumeMountError::EmptyAttach);
+    }
+    validate_volume_mounts(&attach.mounts)
+}
+
+/// Validates a hotplug volume detach payload (bounded, unique valid serials;
+/// empty means detach all mounted volumes).
+pub fn validate_volume_detach(detach: &HostedVolumeDetach) -> Result<(), VolumeMountError> {
+    if detach.serials.len() > MAX_VOLUME_MOUNTS {
+        return Err(VolumeMountError::TooManyVolumes);
+    }
+    let mut seen = BTreeSet::new();
+    for serial in &detach.serials {
+        if !is_valid_volume_serial(serial) {
+            return Err(VolumeMountError::InvalidSerial(serial.clone()));
+        }
+        if !seen.insert(serial.as_str()) {
+            return Err(VolumeMountError::DuplicateSerial(serial.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Walks `mount_path` component-by-component beneath `root`, verifying that no
+/// existing component is a symlink or non-directory, and creating missing
+/// directories with mode `0755`.
+pub fn ensure_symlink_free_mount_target(
+    root: &Path,
+    mount_path: &str,
+) -> Result<PathBuf, VolumeMountError> {
+    validate_volume_mount_path(mount_path)?;
+    let mut current = root.to_path_buf();
+    for segment in mount_path[1..].split('/') {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(VolumeMountError::InvalidMountPath {
+                        path: mount_path.to_owned(),
+                        reason: "mount target or ancestor is a symlink or non-directory",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|_| VolumeMountError::InvalidMountPath {
+                    path: mount_path.to_owned(),
+                    reason: "failed to create mount target directory",
+                })?;
+                let _ = fs::set_permissions(&current, fs::Permissions::from_mode(0o755));
+            }
+            Err(_) => {
+                return Err(VolumeMountError::InvalidMountPath {
+                    path: mount_path.to_owned(),
+                    reason: "failed to inspect mount target directory",
+                });
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// Returns `true` when `serial` is one of the reserved `CWVOL0..CWVOL3` names.
@@ -273,5 +364,69 @@ mod tests {
             validate_volume_mounts(&too_many),
             Err(VolumeMountError::TooManyVolumes)
         ));
+    }
+
+    #[test]
+    fn validate_volume_attach_and_detach_enforce_bounds_and_serials() {
+        assert!(matches!(
+            validate_volume_attach(&HostedVolumeAttach { mounts: Vec::new() }),
+            Err(VolumeMountError::EmptyAttach)
+        ));
+        assert!(
+            validate_volume_attach(&HostedVolumeAttach {
+                mounts: vec![HostedVolumeMount {
+                    serial: "CWVOL0".into(),
+                    mount_path: "/mnt/data".into(),
+                    read_only: false,
+                }],
+            })
+            .is_ok()
+        );
+
+        // Empty detach means detach all mounted volumes.
+        assert!(
+            validate_volume_detach(&HostedVolumeDetach {
+                serials: Vec::new(),
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_volume_detach(&HostedVolumeDetach {
+                serials: vec!["CWVOL0".into(), "CWVOL1".into()],
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_volume_detach(&HostedVolumeDetach {
+                serials: vec!["CWSTATE1".into()],
+            }),
+            Err(VolumeMountError::InvalidSerial(_))
+        ));
+        assert!(matches!(
+            validate_volume_detach(&HostedVolumeDetach {
+                serials: vec!["CWVOL0".into(), "CWVOL0".into()],
+            }),
+            Err(VolumeMountError::DuplicateSerial(_))
+        ));
+    }
+
+    #[test]
+    fn ensure_symlink_free_mount_target_creates_nested_dirs_and_rejects_symlinks_and_files() {
+        let root = tempfile::tempdir().unwrap();
+        let target = ensure_symlink_free_mount_target(root.path(), "/mnt/data/sub").unwrap();
+        assert_eq!(target, root.path().join("mnt/data/sub"));
+        assert!(target.is_dir());
+
+        // Existing regular file at mount target is rejected.
+        let file_path = root.path().join("mnt/regular");
+        fs::write(&file_path, b"not-a-dir").unwrap();
+        assert!(ensure_symlink_free_mount_target(root.path(), "/mnt/regular").is_err());
+
+        // Symlink ancestor or target is rejected (prevents container mount escape).
+        let real_etc = root.path().join("real-etc");
+        fs::create_dir_all(&real_etc).unwrap();
+        std::os::unix::fs::symlink(&real_etc, root.path().join("mnt/escape")).unwrap();
+        assert!(ensure_symlink_free_mount_target(root.path(), "/mnt/escape").is_err());
+        assert!(ensure_symlink_free_mount_target(root.path(), "/mnt/escape/sub").is_err());
     }
 }
