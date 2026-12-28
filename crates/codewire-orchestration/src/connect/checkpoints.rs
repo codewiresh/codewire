@@ -41,13 +41,13 @@ impl CheckpointService for CheckpointConnectService {
     ) -> ServiceResult<CreateCheckpointResponse> {
         let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let row = create_checkpoint_core(
+        let row = Box::pin(create_checkpoint_core(
             &self.state,
             &user,
             request.org_id,
             request.environment_id,
             request.name,
-        )
+        ))
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         let taken = crate::audit::What::Lifecycle(crate::audit::Lifecycle::CheckpointTaken {
@@ -126,7 +126,7 @@ impl CheckpointService for CheckpointConnectService {
     ) -> ServiceResult<RestoreCheckpointResponse> {
         let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let op = restore_checkpoint_core(
+        let op = Box::pin(restore_checkpoint_core(
             &self.state,
             &user,
             request.org_id,
@@ -134,7 +134,7 @@ impl CheckpointService for CheckpointConnectService {
             request.checkpoint_id,
             request.confirm_discard_state,
             request.allow_cold_fallback,
-        )
+        ))
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(RestoreCheckpointResponse {

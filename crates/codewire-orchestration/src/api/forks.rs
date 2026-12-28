@@ -747,7 +747,7 @@ pub async fn fork_environment_core(
             if environment.cell_id == owned_state.local_cell_id.as_str()
                 && let Some(wctx) = owned_state.inline_worker.as_deref()
             {
-                match crate::worker::metal_inline_ops::fork_local_metal_core(
+                match Box::pin(crate::worker::metal_inline_ops::fork_local_metal_core(
                     wctx,
                     &owned_org_id,
                     &owned_runtime_profile,
@@ -755,7 +755,7 @@ pub async fn fork_environment_core(
                     &fork_capture_id,
                     &environment.id,
                     crate::worker::metal_inline_ops::INLINE_FORK_TIMEOUT,
-                )
+                ))
                 .await
                 {
                     crate::worker::metal_inline_ops::InlineForkOutcome::Completed => {

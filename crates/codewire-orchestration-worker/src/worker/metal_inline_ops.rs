@@ -439,8 +439,11 @@ pub async fn capture_local_snapshot_core(
     let deadline = started + timeout;
 
     let t_raw = Instant::now();
-    let raw_outcome =
-        tokio::time::timeout_at(deadline, snapshots::capture_raw(wctx, snapshot_id)).await;
+    let raw_outcome = tokio::time::timeout_at(
+        deadline,
+        Box::pin(snapshots::capture_raw(wctx, snapshot_id)),
+    )
+    .await;
     let capture_raw_ms = u64::try_from(t_raw.elapsed().as_millis()).unwrap_or(u64::MAX);
     match raw_outcome {
         Ok(Ok(Some(failure_code))) => {
@@ -490,7 +493,12 @@ pub async fn capture_local_snapshot_core(
     // Non-direct-kept path (e.g. stopped VM): finish clearing + keep inline
     // within the remaining budget so callers never pay Temporal scheduling lag.
     let t_clearing = Instant::now();
-    match tokio::time::timeout_at(deadline, snapshots::run_clearing(wctx, snapshot_id)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        Box::pin(snapshots::run_clearing(wctx, snapshot_id)),
+    )
+    .await
+    {
         Ok(Ok(Some(failure_code))) => {
             if snapshots::abandon_capture(wctx, snapshot_id, &failure_code)
                 .await
@@ -562,7 +570,12 @@ pub async fn capture_local_checkpoint_core(
     let started = Instant::now();
     let deadline = started + timeout;
 
-    match tokio::time::timeout_at(deadline, checkpoints::capture_raw(wctx, checkpoint_id)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        Box::pin(checkpoints::capture_raw(wctx, checkpoint_id)),
+    )
+    .await
+    {
         Ok(Ok(Some(failure_code))) => {
             if checkpoints::abandon_capture(wctx, checkpoint_id, &failure_code)
                 .await
@@ -596,7 +609,12 @@ pub async fn capture_local_checkpoint_core(
         return InlineCaptureOutcome::Completed;
     }
 
-    match tokio::time::timeout_at(deadline, checkpoints::run_clearing(wctx, checkpoint_id)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        Box::pin(checkpoints::run_clearing(wctx, checkpoint_id)),
+    )
+    .await
+    {
         Ok(Ok(Some(failure_code))) => {
             if checkpoints::abandon_capture(wctx, checkpoint_id, &failure_code)
                 .await
@@ -644,7 +662,12 @@ pub async fn fork_local_metal_core(
     let accepted_at = std::time::Instant::now();
     let deadline = Instant::now() + timeout;
 
-    match tokio::time::timeout_at(deadline, forks::capture_raw(wctx, fork_capture_id)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        Box::pin(forks::capture_raw(wctx, fork_capture_id)),
+    )
+    .await
+    {
         Ok(Ok(Some(failure_code))) => {
             if forks::abandon_capture(wctx, fork_capture_id, &failure_code)
                 .await
@@ -707,7 +730,9 @@ pub async fn fork_local_metal_core(
 
     let restored = tokio::time::timeout_at(
         deadline,
-        try_metal_v2_inline_snapshot_restore(wctx, &payload, &authority, inline_ctx),
+        Box::pin(try_metal_v2_inline_snapshot_restore(
+            wctx, &payload, &authority, inline_ctx,
+        )),
     )
     .await;
 
@@ -796,7 +821,12 @@ pub async fn restore_local_metal_checkpoint_core(
     let started = Instant::now();
     let result = tokio::time::timeout(
         timeout,
-        restore::execute_environment_restore(wctx, environment_id, &authority, true),
+        Box::pin(restore::execute_environment_restore(
+            wctx,
+            environment_id,
+            &authority,
+            true,
+        )),
     )
     .await;
 

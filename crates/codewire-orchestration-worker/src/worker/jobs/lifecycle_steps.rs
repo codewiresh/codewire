@@ -110,7 +110,11 @@ async fn run_r2_hibernate_execute(ctx: &WorkerContext, environment_id: &str) -> 
         action: "stop".to_owned(),
         ..Default::default()
     };
-    let outcome = match lifecycle::handle_environment_stop(ctx, &payload, &authority).await {
+    let outcome = match Box::pin(lifecycle::handle_environment_stop(
+        ctx, &payload, &authority,
+    ))
+    .await
+    {
         Ok(()) => StepOutcome::Advance {
             next_step: JobStep::Verify,
             checkpoint: serde_json::json!({ "stopped_native": true }),
@@ -252,19 +256,23 @@ async fn run_r2_uffd_wake_execute(
         action: "start".to_owned(),
         ..Default::default()
     };
-    let outcome =
-        match lifecycle::handle_environment_start_native(ctx, &payload, &authority, setup_identity)
-            .await
-        {
-            Ok(()) => StepOutcome::Advance {
-                next_step: JobStep::Verify,
-                checkpoint: serde_json::json!({ "woken_native": true }),
-            },
-            Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
-                checkpoint: serde_json::json!({ "authority_lost": true }),
-            },
-            Err(err) => StepOutcome::Retry(format!("{err:#}")),
-        };
+    let outcome = match Box::pin(lifecycle::handle_environment_start_native(
+        ctx,
+        &payload,
+        &authority,
+        setup_identity,
+    ))
+    .await
+    {
+        Ok(()) => StepOutcome::Advance {
+            next_step: JobStep::Verify,
+            checkpoint: serde_json::json!({ "woken_native": true }),
+        },
+        Err(err) if is_authority_lost(&err) => StepOutcome::Complete {
+            checkpoint: serde_json::json!({ "authority_lost": true }),
+        },
+        Err(err) => StepOutcome::Retry(format!("{err:#}")),
+    };
 
     if let Err(err) = authority.mark_inline_op_done("wake").await {
         tracing::warn!(
@@ -388,11 +396,11 @@ async fn run_boot_execute(ctx: &WorkerContext, op_kind: &str, environment_id: &s
         action: "environment.create".to_owned(),
         ..Default::default()
     };
-    let outcome = match create::handle_environment_create_before_setup(
+    let outcome = match Box::pin(create::handle_environment_create_before_setup(
         ctx,
         &create_payload,
         &authority,
-    )
+    ))
     .await
     {
         Ok(Some(handover)) => {
@@ -410,12 +418,12 @@ async fn run_boot_execute(ctx: &WorkerContext, op_kind: &str, environment_id: &s
                     action: "environment.setup".to_owned(),
                     ..Default::default()
                 };
-                match setup::handle_environment_setup_after_create_inline(
+                match Box::pin(setup::handle_environment_setup_after_create_inline(
                     ctx,
                     &setup_payload,
                     &authority,
                     &handover,
-                )
+                ))
                 .await
                 {
                     Ok(SetupAfterCreate::Ran) => StepOutcome::Complete {
@@ -513,12 +521,12 @@ async fn run_boot_finalize(
         action: "environment.setup".to_owned(),
         ..Default::default()
     };
-    let outcome = match setup::handle_environment_setup_native(
+    let outcome = match Box::pin(setup::handle_environment_setup_native(
         ctx,
         &setup_payload,
         &authority,
         setup_identity,
-    )
+    ))
     .await
     {
         Ok(()) => StepOutcome::Complete {
@@ -614,8 +622,13 @@ async fn run_resize_execute(
         },
         Ok(false) => {
             let final_attempt = job.attempts >= job.max_attempts;
-            match resize::run_environment_resize(ctx, environment_id, &authority, final_attempt)
-                .await
+            match Box::pin(resize::run_environment_resize(
+                ctx,
+                environment_id,
+                &authority,
+                final_attempt,
+            ))
+            .await
             {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "resized_native": true }),
@@ -731,12 +744,12 @@ async fn run_retry_setup_execute(
                 action: "environment.setup".to_owned(),
                 ..Default::default()
             };
-            match setup::handle_environment_setup_native(
+            match Box::pin(setup::handle_environment_setup_native(
                 ctx,
                 &setup_payload,
                 &authority,
                 setup_identity,
-            )
+            ))
             .await
             {
                 Ok(()) => StepOutcome::Complete {
@@ -871,20 +884,20 @@ async fn run_restart_sources_execute(
                 ..Default::default()
             };
             let run_result = if env_row.state == "stopping" {
-                lifecycle::handle_environment_restart_sources_native(
+                Box::pin(lifecycle::handle_environment_restart_sources_native(
                     ctx,
                     &payload,
                     &authority,
                     setup_identity,
-                )
+                ))
                 .await
             } else {
-                lifecycle::handle_environment_start_native(
+                Box::pin(lifecycle::handle_environment_start_native(
                     ctx,
                     &payload,
                     &authority,
                     setup_identity,
-                )
+                ))
                 .await
             };
             match run_result {

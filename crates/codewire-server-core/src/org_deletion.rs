@@ -699,27 +699,32 @@ impl From<AppError> for OrganizationRuntimeMutationError {
 /// that task: the operation still completes and its own outcome releases the
 /// lease or retains `resolution_required` evidence, so cancellation can never
 /// strand an `active` lease that blocks external cleanup.
-pub async fn run_organization_runtime_mutation<T, F>(
+pub fn run_organization_runtime_mutation<T, F>(
     pool: &PgPool,
     organization_id: &str,
     operation: F,
-) -> Result<T, AppError>
+) -> impl Future<Output = Result<T, AppError>> + Send + 'static + use<T, F>
 where
     F: Future<Output = Result<T, OrganizationRuntimeMutationError>> + Send + 'static,
     T: Send + 'static,
 {
     let pool = pool.clone();
     let organization_id = organization_id.to_owned();
-    run_owned_runtime_mutation(async move {
-        let lease = acquire_organization_mutation_lease(
-            &pool,
-            &organization_id,
-            OrganizationMutationClass::EnvironmentRuntimeDispatch,
-        )
-        .await?;
-        finish_organization_runtime_mutation(&pool, lease, operation).await
-    })
-    .await
+    // Heap-allocate before entering the async state machine so large caller
+    // futures are never multiplied across timeout/catch_unwind/spawn layers.
+    let operation = Box::pin(operation);
+    async move {
+        let owner = Box::pin(async move {
+            let lease = acquire_organization_mutation_lease(
+                &pool,
+                &organization_id,
+                OrganizationMutationClass::EnvironmentRuntimeDispatch,
+            )
+            .await?;
+            finish_organization_runtime_mutation(&pool, lease, operation).await
+        });
+        run_owned_runtime_mutation(owner).await
+    }
 }
 
 /// Admit an environment-scoped runtime mutation in the same organization-row
@@ -729,12 +734,12 @@ where
 /// outcome is known.
 /// Like [`run_organization_runtime_mutation`], the outcome is owned by a task
 /// that survives the caller, so the lease always reaches a settled state.
-pub async fn run_environment_runtime_mutation<T, F>(
+pub fn run_environment_runtime_mutation<T, F>(
     pool: &PgPool,
     organization_id: &str,
     environment_id: &str,
     operation: F,
-) -> Result<T, AppError>
+) -> impl Future<Output = Result<T, AppError>> + Send + 'static + use<T, F>
 where
     F: Future<Output = Result<T, OrganizationRuntimeMutationError>> + Send + 'static,
     T: Send + 'static,
@@ -742,13 +747,19 @@ where
     let pool = pool.clone();
     let organization_id = organization_id.to_owned();
     let environment_id = environment_id.to_owned();
-    run_owned_runtime_mutation(async move {
-        let lease =
-            acquire_environment_runtime_mutation_lease(&pool, &organization_id, &environment_id)
-                .await?;
-        finish_organization_runtime_mutation(&pool, lease, operation).await
-    })
-    .await
+    let operation = Box::pin(operation);
+    async move {
+        let owner = Box::pin(async move {
+            let lease = acquire_environment_runtime_mutation_lease(
+                &pool,
+                &organization_id,
+                &environment_id,
+            )
+            .await?;
+            finish_organization_runtime_mutation(&pool, lease, operation).await
+        });
+        run_owned_runtime_mutation(owner).await
+    }
 }
 
 /// How an admitted environment runtime mutation settles its lease once its
@@ -789,12 +800,12 @@ impl<T> RuntimeMutationOutcome<T> {
 /// `environment_runtime_dispatch_panicked`. When the caller is gone, the value
 /// is dropped with the owner task's output after settlement, which closes any
 /// resource it holds.
-pub async fn run_environment_runtime_mutation_with_outcome<T, F>(
+pub fn run_environment_runtime_mutation_with_outcome<T, F>(
     pool: &PgPool,
     organization_id: &str,
     environment_id: &str,
     operation: F,
-) -> Result<T, AppError>
+) -> impl Future<Output = Result<T, AppError>> + Send + 'static + use<T, F>
 where
     F: Future<Output = RuntimeMutationOutcome<T>> + Send + 'static,
     T: Send + 'static,
@@ -802,13 +813,19 @@ where
     let pool = pool.clone();
     let organization_id = organization_id.to_owned();
     let environment_id = environment_id.to_owned();
-    run_owned_runtime_mutation(async move {
-        let lease =
-            acquire_environment_runtime_mutation_lease(&pool, &organization_id, &environment_id)
-                .await?;
-        settle_runtime_mutation(&pool, lease, operation).await
-    })
-    .await
+    let operation = Box::pin(operation);
+    async move {
+        let owner = Box::pin(async move {
+            let lease = acquire_environment_runtime_mutation_lease(
+                &pool,
+                &organization_id,
+                &environment_id,
+            )
+            .await?;
+            settle_runtime_mutation(&pool, lease, operation).await
+        });
+        run_owned_runtime_mutation(owner).await
+    }
 }
 
 /// Spawn before admission so there is no cancellation gap between committing
@@ -819,7 +836,7 @@ where
     F: Future<Output = Result<T, AppError>> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::spawn(owner.in_current_span())
+    tokio::spawn(Box::pin(owner).in_current_span())
         .await
         .map_err(|error| {
             AppError::Internal(anyhow::anyhow!(

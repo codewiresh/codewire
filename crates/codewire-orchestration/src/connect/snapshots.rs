@@ -37,13 +37,13 @@ impl SnapshotService for SnapshotConnectService {
     ) -> ServiceResult<CreateSnapshotResponse> {
         let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let row = create_snapshot_core(
+        let row = Box::pin(create_snapshot_core(
             &self.state,
             &user,
             request.org_id,
             request.environment_id,
             request.name,
-        )
+        ))
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         let taken = crate::audit::What::Lifecycle(crate::audit::Lifecycle::SnapshotTaken {

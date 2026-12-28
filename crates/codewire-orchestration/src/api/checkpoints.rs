@@ -376,13 +376,15 @@ pub async fn create_checkpoint_core(
             .await?;
             tracing::Span::current().record("checkpoint_id", row.id.as_str());
             if let Some(wctx) = owned_state.inline_worker.as_deref()
-                && crate::worker::metal_inline_ops::capture_local_checkpoint_core(
-                    wctx,
-                    &owned_org_id,
-                    &owned_runtime_profile,
-                    &owned_isolation_tier,
-                    &row.id,
-                    crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                && Box::pin(
+                    crate::worker::metal_inline_ops::capture_local_checkpoint_core(
+                        wctx,
+                        &owned_org_id,
+                        &owned_runtime_profile,
+                        &owned_isolation_tier,
+                        &row.id,
+                        crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                    ),
                 )
                 .await
                     == crate::worker::metal_inline_ops::InlineCaptureOutcome::Completed
@@ -978,13 +980,15 @@ pub async fn restore_checkpoint_core(
             .await?;
             tracing::Span::current().record("operation_id", op.id.as_str());
             if let Some(wctx) = owned_state.inline_worker.as_deref()
-                && crate::worker::metal_inline_ops::restore_local_metal_checkpoint_core(
-                    wctx,
-                    &owned_org_id,
-                    &owned_runtime_profile,
-                    &owned_isolation_tier,
-                    &owned_environment_id,
-                    crate::worker::metal_inline_ops::INLINE_CHECKPOINT_RESTORE_TIMEOUT,
+                && Box::pin(
+                    crate::worker::metal_inline_ops::restore_local_metal_checkpoint_core(
+                        wctx,
+                        &owned_org_id,
+                        &owned_runtime_profile,
+                        &owned_isolation_tier,
+                        &owned_environment_id,
+                        crate::worker::metal_inline_ops::INLINE_CHECKPOINT_RESTORE_TIMEOUT,
+                    ),
                 )
                 .await
                     == crate::worker::metal_inline_ops::InlineRestoreOutcome::Completed

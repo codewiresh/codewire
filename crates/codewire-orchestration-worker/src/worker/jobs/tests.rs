@@ -17,6 +17,23 @@ use super::{
 use crate::worker::activity_authority::ActivityAuthority;
 
 #[test]
+fn execute_job_future_stays_within_2_mib_worker_budget() {
+    fn future_size_of_4<A, B, C, D, F, Fut>(_: F) -> usize
+    where
+        F: FnOnce(A, B, C, D) -> Fut,
+        Fut: std::future::Future,
+    {
+        std::mem::size_of::<Fut>()
+    }
+
+    let size = future_size_of_4(super::executor::execute_job);
+    assert!(
+        size <= 16 * 1024,
+        "execute_job future grew to {size} bytes; box heavy step state machines"
+    );
+}
+
+#[test]
 fn job_kind_round_trips_all_variants() {
     let all = [
         JobKind::SnapshotCapture,

@@ -98,11 +98,11 @@ impl OrganizationMutationLeaseHandle {
 /// any error, timeout, rollback, or dropped caller), the owner task still
 /// releases the lease or records `resolution_required` exactly as
 /// [`super::run_organization_runtime_mutation`] does.
-pub async fn run_organization_runtime_mutation_with_lease<T, F, Fut>(
+pub fn run_organization_runtime_mutation_with_lease<T, F, Fut>(
     pool: &PgPool,
     organization_id: &str,
     operation: F,
-) -> Result<T, AppError>
+) -> impl Future<Output = Result<T, AppError>> + Send + 'static + use<T, F, Fut>
 where
     F: FnOnce(Arc<OrganizationMutationLeaseHandle>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, OrganizationRuntimeMutationError>> + Send + 'static,
@@ -110,23 +110,20 @@ where
 {
     let pool = pool.clone();
     let organization_id = organization_id.to_owned();
-    run_owned_runtime_mutation(async move {
-        let lease = acquire_organization_mutation_lease(
-            &pool,
-            &organization_id,
-            OrganizationMutationClass::EnvironmentRuntimeDispatch,
-        )
-        .await?;
-        let handle = Arc::new(OrganizationMutationLeaseHandle::new(lease.id.clone()));
-        finish_organization_runtime_mutation_with_handle(
-            &pool,
-            lease.id,
-            Arc::clone(&handle),
-            operation(handle),
-        )
-        .await
-    })
-    .await
+    async move {
+        let owner = Box::pin(async move {
+            let lease = acquire_organization_mutation_lease(
+                &pool,
+                &organization_id,
+                OrganizationMutationClass::EnvironmentRuntimeDispatch,
+            )
+            .await?;
+            let handle = Arc::new(OrganizationMutationLeaseHandle::new(lease.id.clone()));
+            let op = Box::pin(operation(Arc::clone(&handle)));
+            finish_organization_runtime_mutation_with_handle(&pool, lease.id, handle, op).await
+        });
+        run_owned_runtime_mutation(owner).await
+    }
 }
 
 /// Like [`run_organization_runtime_mutation_with_lease`], but lets the
@@ -139,28 +136,25 @@ where
 /// still completes and settles any lease once [`OrganizationMutationLeaseHandle::mark_admitted`]
 /// has been called. If the operation fails before admitting a lease, settlement
 /// is a zero-query no-op.
-pub async fn run_deferred_organization_runtime_mutation_with_lease<T, F, Fut>(
+pub fn run_deferred_organization_runtime_mutation_with_lease<T, F, Fut>(
     pool: &PgPool,
     operation: F,
-) -> Result<T, AppError>
+) -> impl Future<Output = Result<T, AppError>> + Send + 'static + use<T, F, Fut>
 where
     F: FnOnce(Arc<OrganizationMutationLeaseHandle>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<T, OrganizationRuntimeMutationError>> + Send + 'static,
     T: Send + 'static,
 {
     let pool = pool.clone();
-    run_owned_runtime_mutation(async move {
-        let handle = Arc::new(OrganizationMutationLeaseHandle::new_deferred());
-        let lease_id = handle.lease_id().to_owned();
-        finish_organization_runtime_mutation_with_handle(
-            &pool,
-            lease_id,
-            Arc::clone(&handle),
-            operation(handle),
-        )
-        .await
-    })
-    .await
+    async move {
+        let owner = Box::pin(async move {
+            let handle = Arc::new(OrganizationMutationLeaseHandle::new_deferred());
+            let lease_id = handle.lease_id().to_owned();
+            let op = Box::pin(operation(Arc::clone(&handle)));
+            finish_organization_runtime_mutation_with_handle(&pool, lease_id, handle, op).await
+        });
+        run_owned_runtime_mutation(owner).await
+    }
 }
 
 async fn finish_organization_runtime_mutation_with_handle<T, F>(

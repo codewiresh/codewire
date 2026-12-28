@@ -70,7 +70,7 @@ pub fn spawn_orchestration_job_worker(
                         let task_drain = drain.clone();
                         let task_wakeup = Arc::clone(&wakeup);
                         active_tasks.spawn(async move {
-                            execute_job(task_ctx, job, &task_owner, task_drain).await;
+                            Box::pin(execute_job(task_ctx, job, &task_owner, task_drain)).await;
                             drop(permit);
                             // Re-check queue immediately when a permit frees up.
                             task_wakeup.notify_one();

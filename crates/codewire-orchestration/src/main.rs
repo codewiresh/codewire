@@ -642,12 +642,28 @@ fn identity_serving(
     Ok((Some(discovery), Some(Arc::new(minting))))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    if codewire_orchestration::identity::rotate_requested(std::env::args().skip(1))? {
-        return codewire_orchestration::identity::rotate_command().await;
-    }
-    serve_orchestration().await
+/// Stack size for `tokio-rt-worker` threads. Async handlers are boxed to stay
+/// well inside Tokio's 2 MiB default, and 8 MiB (matching Linux's default main
+/// thread stack; virtual address space only committed as pages are touched)
+/// provides headroom for deeply nested Connect/Axum/SQLx/kube call stacks.
+const ORCHESTRATION_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn build_orchestration_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(ORCHESTRATION_WORKER_STACK_BYTES)
+        .build()
+        .context("build orchestration Tokio runtime")
+}
+
+fn main() -> anyhow::Result<()> {
+    let runtime = build_orchestration_runtime()?;
+    runtime.block_on(async {
+        if codewire_orchestration::identity::rotate_requested(std::env::args().skip(1))? {
+            return codewire_orchestration::identity::rotate_command().await;
+        }
+        serve_orchestration().await
+    })
 }
 
 async fn serve_orchestration() -> anyhow::Result<()> {
@@ -1961,5 +1977,13 @@ mod tests {
             enabled.task_queue,
             codewire_orchestration::temporal::DEFAULT_TASK_QUEUE
         );
+    }
+
+    #[test]
+    fn orchestration_runtime_uses_explicit_8_mib_worker_stack() {
+        assert_eq!(ORCHESTRATION_WORKER_STACK_BYTES, 8 * 1024 * 1024);
+        let rt = build_orchestration_runtime().expect("build orchestration runtime");
+        let ok = rt.block_on(async { tokio::spawn(async { true }).await.expect("join") });
+        assert!(ok);
     }
 }

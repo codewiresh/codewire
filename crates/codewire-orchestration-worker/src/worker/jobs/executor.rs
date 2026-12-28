@@ -134,7 +134,9 @@ pub async fn execute_job(
                 job_kind = %kind.as_str(),
                 step = %step.as_str(),
             );
-            let outcome = run_step(&ctx, kind, step, &job).instrument(step_span).await;
+            let outcome = Box::pin(run_step(&ctx, kind, step, &job))
+                .instrument(step_span)
+                .await;
 
             match outcome {
                 StepOutcome::Advance {
@@ -304,31 +306,58 @@ async fn run_step(
     step: JobStep,
     job: &OrchestrationJobRow,
 ) -> StepOutcome {
+    // Heap-allocate each step state machine so `run_step` never folds all 16
+    // job variants' async frames onto `tokio-rt-worker` stacks.
     match kind {
-        JobKind::SnapshotCapture => run_snapshot_capture_step(ctx, step, job).await,
+        JobKind::SnapshotCapture => Box::pin(run_snapshot_capture_step(ctx, step, job)).await,
         JobKind::SnapshotDelete => run_snapshot_delete_step(ctx, &job.subject_id).await,
-        JobKind::CheckpointCapture => run_checkpoint_capture_step(ctx, step, job).await,
+        JobKind::CheckpointCapture => Box::pin(run_checkpoint_capture_step(ctx, step, job)).await,
         JobKind::CheckpointDelete => run_checkpoint_delete_step(ctx, &job.subject_id).await,
-        JobKind::ForkCapture => run_fork_capture_step(ctx, step, job).await,
+        JobKind::ForkCapture => Box::pin(run_fork_capture_step(ctx, step, job)).await,
         JobKind::ForkDelete => run_fork_delete_step(ctx, &job.subject_id).await,
-        JobKind::CheckpointRestore => run_checkpoint_restore_step(ctx, step, job).await,
-        JobKind::DestroyGc => run_destroy_gc_step(ctx, step, job).await,
-        JobKind::LiveMigration | JobKind::NodeDrain => run_migration_step(ctx, kind, job).await,
-        JobKind::R2Hibernate => super::lifecycle_steps::run_r2_hibernate_step(ctx, step, job).await,
-        JobKind::R2UffdWake => super::lifecycle_steps::run_r2_uffd_wake_step(ctx, step, job).await,
-        JobKind::ColdOciPull | JobKind::SevSnpBoot => {
-            super::lifecycle_steps::run_boot_step(ctx, kind, step, job).await
+        JobKind::CheckpointRestore => Box::pin(run_checkpoint_restore_step(ctx, step, job)).await,
+        JobKind::DestroyGc => Box::pin(run_destroy_gc_step(ctx, step, job)).await,
+        JobKind::LiveMigration | JobKind::NodeDrain => {
+            Box::pin(run_migration_step(ctx, kind, job)).await
         }
-        JobKind::EnvironmentResize => super::lifecycle_steps::run_resize_step(ctx, step, job).await,
-        JobKind::RetrySetup => super::lifecycle_steps::run_retry_setup_step(ctx, step, job).await,
+        JobKind::R2Hibernate => {
+            Box::pin(super::lifecycle_steps::run_r2_hibernate_step(
+                ctx, step, job,
+            ))
+            .await
+        }
+        JobKind::R2UffdWake => {
+            Box::pin(super::lifecycle_steps::run_r2_uffd_wake_step(
+                ctx, step, job,
+            ))
+            .await
+        }
+        JobKind::ColdOciPull | JobKind::SevSnpBoot => {
+            Box::pin(super::lifecycle_steps::run_boot_step(ctx, kind, step, job)).await
+        }
+        JobKind::EnvironmentResize => {
+            Box::pin(super::lifecycle_steps::run_resize_step(ctx, step, job)).await
+        }
+        JobKind::RetrySetup => {
+            Box::pin(super::lifecycle_steps::run_retry_setup_step(ctx, step, job)).await
+        }
         JobKind::RestartSources => {
-            super::lifecycle_steps::run_restart_sources_step(ctx, step, job).await
+            Box::pin(super::lifecycle_steps::run_restart_sources_step(
+                ctx, step, job,
+            ))
+            .await
         }
         JobKind::OrganizationDeletion => {
-            super::deletion_steps::run_organization_deletion_step(ctx, step, job).await
+            Box::pin(super::deletion_steps::run_organization_deletion_step(
+                ctx, step, job,
+            ))
+            .await
         }
         JobKind::AccountDeletion => {
-            super::deletion_steps::run_account_deletion_step(ctx, step, job).await
+            Box::pin(super::deletion_steps::run_account_deletion_step(
+                ctx, step, job,
+            ))
+            .await
         }
         JobKind::OrgBillingTeardown
         | JobKind::AccountStripeCleanup
@@ -346,7 +375,7 @@ async fn run_snapshot_capture_step(
 ) -> StepOutcome {
     let snapshot_id = job.subject_id.as_str();
     match step {
-        JobStep::CaptureRaw => match snapshots::capture_raw(ctx, snapshot_id).await {
+        JobStep::CaptureRaw => match Box::pin(snapshots::capture_raw(ctx, snapshot_id)).await {
             Ok(Some(failure_code)) => StepOutcome::Advance {
                 next_step: JobStep::Abandon,
                 checkpoint: serde_json::json!({ "failure_code": failure_code }),
@@ -662,7 +691,13 @@ async fn run_checkpoint_restore_step(
 
     let outcome = match step {
         JobStep::ExecuteRestore => {
-            match restore::execute_environment_restore(ctx, environment_id, &authority, true).await
+            match Box::pin(restore::execute_environment_restore(
+                ctx,
+                environment_id,
+                &authority,
+                true,
+            ))
+            .await
             {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "restored": true }),

@@ -323,13 +323,15 @@ pub async fn create_snapshot_core(
                 && let Some(wctx) = owned_state.inline_worker.as_deref()
             {
                 let t_inline = std::time::Instant::now();
-                let outcome = crate::worker::metal_inline_ops::capture_local_snapshot_core(
-                    wctx,
-                    &owned_org_id,
-                    &owned_runtime_profile,
-                    &owned_isolation_tier,
-                    &row.id,
-                    crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                let outcome = Box::pin(
+                    crate::worker::metal_inline_ops::capture_local_snapshot_core(
+                        wctx,
+                        &owned_org_id,
+                        &owned_runtime_profile,
+                        &owned_isolation_tier,
+                        &row.id,
+                        crate::worker::metal_inline_ops::INLINE_CAPTURE_TIMEOUT,
+                    ),
                 )
                 .await;
                 let inline_capture_ms =
