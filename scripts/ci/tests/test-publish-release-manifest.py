@@ -781,6 +781,201 @@ class ReleaseManifestTests(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("failed lineage check", bad.stderr)
 
+    def test_disk_metadata_extraction_from_oci_index_and_manifest_fail_closed(self) -> None:
+        registry = FakeOciRegistry()
+        registry.start()
+        try:
+            root_hash = "a" * 64
+            salt = "b" * 32
+            data_blocks = "2296833"
+
+            def put_blob(payload: bytes) -> tuple[str, int]:
+                digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+                registry.blobs[digest] = payload
+                return digest, len(payload)
+
+            def put_manifest(doc: dict) -> tuple[str, int]:
+                raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+                digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                registry.manifests[digest] = raw
+                return digest, len(raw)
+
+            verity_kv = {
+                "sh.codewire.workspace-disk.verity-root-hash": root_hash,
+                "sh.codewire.workspace-disk.verity-salt": salt,
+                "sh.codewire.workspace-disk.verity-data-blocks": data_blocks,
+            }
+
+            # 1. Realistic BuildKit OCI index (linux/amd64 + attestation-manifest) with
+            #    both index annotations and image config labels, and a huge unstored layer.
+            cfg_bytes = json.dumps(
+                {
+                    "architecture": "amd64",
+                    "os": "linux",
+                    "config": {"Labels": dict(verity_kv)},
+                }
+            ).encode("utf-8")
+            cfg_digest, cfg_size = put_blob(cfg_bytes)
+            child_manifest = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": cfg_digest,
+                    "size": cfg_size,
+                },
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                        "digest": "sha256:" + "9" * 64,
+                        "size": 7 * 1024 * 1024 * 1024,
+                    }
+                ],
+                "annotations": dict(verity_kv),
+            }
+            child_digest, child_size = put_manifest(child_manifest)
+            index_doc = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": child_digest,
+                        "size": child_size,
+                        "platform": {"architecture": "amd64", "os": "linux"},
+                    },
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": "sha256:" + "8" * 64,
+                        "size": 800,
+                        "annotations": {
+                            "vnd.docker.reference.digest": child_digest,
+                            "vnd.docker.reference.type": "attestation-manifest",
+                        },
+                        "platform": {"architecture": "unknown", "os": "unknown"},
+                    },
+                ],
+                "annotations": dict(verity_kv),
+            }
+            index_digest, _ = put_manifest(index_doc)
+
+            def run_disk_meta(digest: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(MANIFEST_SCRIPT),
+                        "disk-metadata",
+                        "--registry",
+                        registry.host,
+                        "--scheme",
+                        "http",
+                        "--digest",
+                        digest,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            ok = run_disk_meta(index_digest)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(
+                json.loads(ok.stdout),
+                {
+                    "verity_root_hash": root_hash,
+                    "verity_salt": salt,
+                    "verity_data_blocks": 2296833,
+                },
+            )
+
+            # 2. Single-manifest image with config labels only (no annotations).
+            single_manifest = {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": cfg_digest,
+                    "size": cfg_size,
+                },
+                "layers": [],
+            }
+            single_digest, _ = put_manifest(single_manifest)
+            ok_single = run_disk_meta(single_digest)
+            self.assertEqual(ok_single.returncode, 0, ok_single.stderr)
+            self.assertEqual(json.loads(ok_single.stdout)["verity_data_blocks"], 2296833)
+
+            # 3. Mismatch between index annotations and config labels fails closed.
+            mismatch_index = copy.deepcopy(index_doc)
+            mismatch_index["annotations"]["sh.codewire.workspace-disk.verity-salt"] = "f" * 32
+            mismatch_digest, _ = put_manifest(mismatch_index)
+            bad_mismatch = run_disk_meta(mismatch_digest)
+            self.assertNotEqual(bad_mismatch.returncode, 0)
+            self.assertIn("mismatch", bad_mismatch.stderr)
+
+            # 4. Missing verity metadata in both annotations and config labels fails closed.
+            empty_cfg_digest, empty_cfg_size = put_blob(
+                json.dumps({"config": {"Labels": {}}}).encode("utf-8")
+            )
+            missing_digest, _ = put_manifest(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "config": {
+                        "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": empty_cfg_digest,
+                        "size": empty_cfg_size,
+                    },
+                    "layers": [],
+                }
+            )
+            bad_missing = run_disk_meta(missing_digest)
+            self.assertNotEqual(bad_missing.returncode, 0)
+            self.assertIn("missing workspace-disk dm-verity metadata", bad_missing.stderr)
+
+            # 5. Incomplete verity metadata fails closed.
+            partial_cfg_digest, partial_cfg_size = put_blob(
+                json.dumps(
+                    {
+                        "config": {
+                            "Labels": {
+                                "sh.codewire.workspace-disk.verity-root-hash": root_hash,
+                            }
+                        }
+                    }
+                ).encode("utf-8")
+            )
+            partial_digest, _ = put_manifest(
+                {
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "config": {
+                        "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": partial_cfg_digest,
+                        "size": partial_cfg_size,
+                    },
+                    "layers": [],
+                }
+            )
+            bad_partial = run_disk_meta(partial_digest)
+            self.assertNotEqual(bad_partial.returncode, 0)
+            self.assertIn("incomplete workspace-disk verity metadata", bad_partial.stderr)
+
+            # 6. Tampered config blob bytes fail digest verification.
+            registry.tamper_blob_bytes = True
+            bad_blob = run_disk_meta(index_digest)
+            registry.tamper_blob_bytes = False
+            self.assertNotEqual(bad_blob.returncode, 0)
+            self.assertIn("digest", bad_blob.stderr)
+
+            # 7. Tampered Docker-Content-Digest header fails closed.
+            registry.tamper_manifest_header = True
+            bad_hdr = run_disk_meta(index_digest)
+            registry.tamper_manifest_header = False
+            self.assertNotEqual(bad_hdr.returncode, 0)
+            self.assertIn("Docker-Content-Digest", bad_hdr.stderr)
+        finally:
+            registry.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

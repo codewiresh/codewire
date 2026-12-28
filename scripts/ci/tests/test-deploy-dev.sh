@@ -1081,4 +1081,13 @@ for env_expr in \
     fail "publish-release-manifest is missing $env_expr"
 done
 
+# publish-release-manifest runs on CODEWIRE_CI_RUNNER_TRUSTED_LIGHT and must
+# extract workspace-disk dm-verity metadata from its verified OCI manifest/config
+# rather than invoking `docker create` on the FROM-scratch multi-GiB disk image.
+grep -Fq '"disk-metadata"' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not extract workspace-disk metadata via disk-metadata'
+if grep -Fq '"docker", "create", disk_res' <<<"$manifest_publish_job"; then
+  fail 'publish-release-manifest must not run docker create on workspace-disk'
+fi
+
 printf '[test-deploy-dev] SHA-only dispatch contract passed\n'

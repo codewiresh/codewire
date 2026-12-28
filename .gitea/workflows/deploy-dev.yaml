@@ -2107,14 +2107,24 @@ jobs:
                   f"built-in-run workspace-disk signed digest {disk_built_digest} has builtFromSha "
                   f"{disk_res['builtFromSha']} != {head_sha}"
               )
-          # Extract record.json metadata from the verified workspace-disk image.
-          cid = subprocess.run(["docker", "create", disk_res["ref"]], capture_output=True, text=True, check=True).stdout.strip()
-          try:
-              rec_path = out_path.parent / "disk-record.json"
-              subprocess.run(["docker", "cp", f"{cid}:/record.json", str(rec_path)], check=True)
-              record = json.loads(rec_path.read_text(encoding="utf-8"))
-          finally:
-              subprocess.run(["docker", "rm", "-f", cid], capture_output=True, check=False)
+          # Extract dm-verity metadata from the verified workspace-disk OCI manifest/config
+          # without pulling the multi-GiB disk layer onto the light runner.
+          rec_proc = subprocess.run(
+              [
+                  sys.executable, "-I", "-B", "scripts/ci/images/publish-release-manifest.py",
+                  "disk-metadata",
+                  "--registry", registry,
+                  "--digest", disk_res["digest"],
+                  "--docker-config", os.environ["DOCKER_CONFIG"],
+              ],
+              capture_output=True, text=True, check=False,
+          )
+          if rec_proc.returncode != 0:
+              raise SystemExit(
+                  f"failed to extract workspace-disk metadata for {disk_res['ref']}: "
+                  f"{rec_proc.stdout}\n{rec_proc.stderr}"
+              )
+          record = json.loads(rec_proc.stdout)
 
           components["workspace-disk"] = {
               "repository": disk_res["repository"],

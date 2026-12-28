@@ -41,11 +41,25 @@ ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_VERSION = 2
 SOURCE_REPOSITORY = "codewire/codewire"
 OCI_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
+OCI_INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
+DOCKER_MANIFEST_LIST_MEDIA_TYPE = "application/vnd.docker.distribution.manifest.list.v2+json"
+DOCKER_MANIFEST_MEDIA_TYPE = "application/vnd.docker.distribution.manifest.v2+json"
+OCI_IMAGE_ACCEPT = ", ".join(
+    (
+        OCI_INDEX_MEDIA_TYPE,
+        OCI_MANIFEST_MEDIA_TYPE,
+        DOCKER_MANIFEST_LIST_MEDIA_TYPE,
+        DOCKER_MANIFEST_MEDIA_TYPE,
+    )
+)
 OCI_EMPTY_CONFIG_MEDIA_TYPE = "application/vnd.oci.empty.v1+json"
 RELEASE_MANIFEST_MEDIA_TYPE = "application/vnd.codewire.release-manifest.v1+json"
 EMPTY_CONFIG_BYTES = b"{}"
 EMPTY_CONFIG_DIGEST = "sha256:" + hashlib.sha256(EMPTY_CONFIG_BYTES).hexdigest()
 EXPECTED_OS_SCAN_SUPPLYCHAIN = "47a53e3035dbbd040f3249bd2ac858617a7c8fd7"
+WORKSPACE_DISK_VERITY_ROOT_HASH_KEY = "sh.codewire.workspace-disk.verity-root-hash"
+WORKSPACE_DISK_VERITY_SALT_KEY = "sh.codewire.workspace-disk.verity-salt"
+WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY = "sh.codewire.workspace-disk.verity-data-blocks"
 
 REQUIRED_COMPONENTS: tuple[str, ...] = (
     "dashboard",
@@ -80,6 +94,7 @@ HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 REGISTRY_RE = re.compile(r"^[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?$")
 RFC3339_UTC_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|\+00:00)$"
@@ -632,6 +647,161 @@ class OciRegistryClient:
         validated = validate_manifest(parsed, expected_registry=self.registry)
         return computed_digest, validated, payload_bytes
 
+    def _fetch_verified_manifest(self, repository: str, digest: str) -> dict[str, Any]:
+        if not DIGEST_RE.fullmatch(digest):
+            raise ManifestError(f"manifest digest must be sha256:<64-hex>, got {digest!r}")
+        status, headers, raw = self._request(
+            "GET",
+            f"/v2/{repository}/manifests/{digest}",
+            headers={"Accept": OCI_IMAGE_ACCEPT},
+        )
+        if status != 200:
+            raise ManifestError(
+                f"failed to fetch {repository}@{digest} (HTTP {status}): {raw[:200]!r}"
+            )
+        computed_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if computed_digest != digest:
+            raise ManifestError(
+                f"fetched manifest digest {computed_digest} does not match requested {digest}"
+            )
+        header_digest = headers.get("docker-content-digest")
+        if header_digest is not None and header_digest != computed_digest:
+            raise ManifestError(
+                f"Docker-Content-Digest {header_digest!r} does not match body {computed_digest!r}"
+            )
+        parsed = _parse_json_strict(raw, f"OCI manifest {repository}@{digest}")
+        if not isinstance(parsed, dict):
+            raise ManifestError(f"OCI manifest {repository}@{digest} must be a JSON object")
+        return parsed
+
+    def _fetch_verified_blob(
+        self, repository: str, digest: str, *, expected_size: int | None = None
+    ) -> bytes:
+        if not DIGEST_RE.fullmatch(digest):
+            raise ManifestError(f"blob digest must be sha256:<64-hex>, got {digest!r}")
+        if expected_size is not None:
+            if type(expected_size) is not int or expected_size <= 0:
+                raise ManifestError(f"invalid OCI blob size for {digest}: {expected_size!r}")
+            if expected_size > MAX_MANIFEST_BYTES:
+                raise ManifestError(
+                    f"OCI blob {digest} size {expected_size} exceeds limit ({MAX_MANIFEST_BYTES} bytes)"
+                )
+        status, _, raw = self._request("GET", f"/v2/{repository}/blobs/{digest}")
+        if status != 200:
+            raise ManifestError(
+                f"failed to fetch blob {repository}@{digest} (HTTP {status}): {raw[:200]!r}"
+            )
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise ManifestError(
+                f"OCI blob {digest} exceeds limit ({MAX_MANIFEST_BYTES} bytes)"
+            )
+        if expected_size is not None and len(raw) != expected_size:
+            raise ManifestError(
+                f"OCI blob {digest} size {len(raw)} != declared {expected_size}"
+            )
+        actual_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if actual_digest != digest:
+            raise ManifestError(
+                f"OCI blob {digest} digest {actual_digest} != declared {digest}"
+            )
+        return raw
+
+    def fetch_workspace_disk_metadata(
+        self, repository: str, digest: str
+    ) -> dict[str, Any]:
+        """Extract dm-verity metadata from a workspace-disk OCI index/manifest/config.
+
+        Verifies sha256 digest integrity of every fetched manifest and config blob
+        without pulling the multi-GiB disk layer.
+        """
+        top_doc = self._fetch_verified_manifest(repository, digest)
+        sources: list[tuple[str, dict[str, Any]]] = []
+
+        manifests = top_doc.get("manifests")
+        if isinstance(manifests, list):
+            top_meta = _extract_verity_mapping(top_doc.get("annotations"), "OCI index annotations")
+            if top_meta is not None:
+                sources.append(("OCI index annotations", top_meta))
+
+            runnable: list[dict[str, Any]] = []
+            for entry in manifests:
+                if not isinstance(entry, dict):
+                    continue
+                ann = entry.get("annotations")
+                if isinstance(ann, dict) and ann.get("vnd.docker.reference.type") == "attestation-manifest":
+                    continue
+                platform = entry.get("platform")
+                if isinstance(platform, dict) and platform.get("os") == "unknown":
+                    continue
+                runnable.append(entry)
+            if not runnable:
+                raise ManifestError(
+                    f"OCI index {repository}@{digest} contains no runnable image manifest"
+                )
+            chosen = next(
+                (
+                    e
+                    for e in runnable
+                    if isinstance(e.get("platform"), dict)
+                    and e["platform"].get("os") == "linux"
+                    and e["platform"].get("architecture") == "amd64"
+                ),
+                runnable[0],
+            )
+            child_digest = chosen.get("digest")
+            if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(child_digest):
+                raise ManifestError(
+                    f"OCI index {repository}@{digest} has invalid child manifest digest: {child_digest!r}"
+                )
+            image_manifest = self._fetch_verified_manifest(repository, child_digest)
+            child_meta = _extract_verity_mapping(
+                image_manifest.get("annotations"), "image manifest annotations"
+            )
+            if child_meta is not None:
+                sources.append(("image manifest annotations", child_meta))
+        else:
+            top_meta = _extract_verity_mapping(
+                top_doc.get("annotations"), "image manifest annotations"
+            )
+            if top_meta is not None:
+                sources.append(("image manifest annotations", top_meta))
+            image_manifest = top_doc
+
+        config_desc = image_manifest.get("config")
+        if not isinstance(config_desc, dict):
+            raise ManifestError(f"OCI manifest {repository}@{digest} is missing config descriptor")
+        config_digest = config_desc.get("digest")
+        config_size = config_desc.get("size")
+        if not isinstance(config_digest, str) or not DIGEST_RE.fullmatch(config_digest):
+            raise ManifestError(
+                f"OCI manifest {repository}@{digest} has invalid config digest: {config_digest!r}"
+            )
+        config_bytes = self._fetch_verified_blob(
+            repository, config_digest, expected_size=config_size
+        )
+        config_doc = _parse_json_strict(config_bytes, f"OCI config {repository}@{config_digest}")
+        if not isinstance(config_doc, dict):
+            raise ManifestError(f"OCI config {repository}@{config_digest} must be a JSON object")
+        inner_config = config_doc.get("config")
+        labels = inner_config.get("Labels") if isinstance(inner_config, dict) else None
+        config_meta = _extract_verity_mapping(labels, "image config labels")
+        if config_meta is not None:
+            sources.append(("image config labels", config_meta))
+
+        if not sources:
+            raise ManifestError(
+                f"{repository}@{digest} is missing workspace-disk dm-verity metadata "
+                f"in OCI annotations and image config labels"
+            )
+        first_where, first_meta = sources[0]
+        for other_where, other_meta in sources[1:]:
+            if other_meta != first_meta:
+                raise ManifestError(
+                    f"{repository}@{digest} dm-verity metadata mismatch between "
+                    f"{first_where} and {other_where}"
+                )
+        return first_meta
+
 
 def verify_manifest_cosign_signature(
     ref: str,
@@ -775,6 +945,51 @@ def verify_all_components(
                     f"component {component} signed source {res['builtFromSha']} "
                     f"!= manifest builtFromSha {entry['builtFromSha']}"
                 )
+
+
+def _extract_verity_mapping(mapping: Any, where: str) -> dict[str, Any] | None:
+    """Validate and extract workspace-disk dm-verity fields from an annotation/label dict."""
+    if not isinstance(mapping, dict):
+        return None
+    keys = (
+        WORKSPACE_DISK_VERITY_ROOT_HASH_KEY,
+        WORKSPACE_DISK_VERITY_SALT_KEY,
+        WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY,
+    )
+    present = [k for k in keys if k in mapping and mapping[k] not in (None, "")]
+    if not present:
+        return None
+    missing = [k for k in keys if k not in present]
+    if missing:
+        raise ManifestError(
+            f"{where} has incomplete workspace-disk verity metadata; missing: {', '.join(missing)}"
+        )
+    root_hash = _require_hex(
+        mapping[WORKSPACE_DISK_VERITY_ROOT_HASH_KEY],
+        HEX64_RE,
+        f"{where}.{WORKSPACE_DISK_VERITY_ROOT_HASH_KEY}",
+    )
+    salt = _require_hex(
+        mapping[WORKSPACE_DISK_VERITY_SALT_KEY],
+        HEX32_RE,
+        f"{where}.{WORKSPACE_DISK_VERITY_SALT_KEY}",
+    )
+    blocks_raw = mapping[WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY]
+    if not isinstance(blocks_raw, str) or INT_STR_RE.fullmatch(blocks_raw) is None:
+        raise ManifestError(
+            f"{where}.{WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY} must be a positive integer string, "
+            f"got {blocks_raw!r}"
+        )
+    data_blocks = int(blocks_raw)
+    if data_blocks < 2:
+        raise ManifestError(
+            f"{where}.{WORKSPACE_DISK_VERITY_DATA_BLOCKS_KEY} must be >= 2, got {data_blocks}"
+        )
+    return {
+        "verity_root_hash": root_hash,
+        "verity_salt": salt,
+        "verity_data_blocks": data_blocks,
+    }
 
 
 def _client_from_args(args: argparse.Namespace) -> OciRegistryClient:
@@ -958,6 +1173,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_disk_metadata(args: argparse.Namespace) -> int:
+    client = _client_from_args(args)
+    meta = client.fetch_workspace_disk_metadata(args.repository, args.digest)
+    print(json.dumps(meta, indent=2))
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1005,6 +1227,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ver.add_argument("--verify-components", action="store_true")
     ver.add_argument("--skip-manifest-signature", action="store_true")
 
+    disk = sub.add_parser(
+        "disk-metadata",
+        help="Extract verified workspace-disk dm-verity metadata from OCI manifest/config",
+    )
+    disk.add_argument("--registry", default="")
+    disk.add_argument("--scheme", default=None)
+    disk.add_argument("--docker-config", default=None)
+    disk.add_argument("--repository", default=COMPONENT_REPOS["workspace-disk"])
+    disk.add_argument("--digest", required=True, help="Immutable sha256:<64-hex> digest")
+
     return parser.parse_args(argv)
 
 
@@ -1019,6 +1251,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_publish(args)
         if args.command == "verify":
             return cmd_verify(args)
+        if args.command == "disk-metadata":
+            return cmd_disk_metadata(args)
         raise ManifestError(f"unknown command: {args.command}")
     except (ManifestError, OSError) as exc:
         print(f"publish-release-manifest: ERROR: {exc}", file=sys.stderr)
