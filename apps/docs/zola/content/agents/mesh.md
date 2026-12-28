@@ -1,12 +1,21 @@
 ---
 title: Mesh networks & your own machines
 description: Connect cloud sandboxes, local VMs, and your own Linux machines on one private Mesh network for service-to-service traffic and remote cw --member agents.
-updated: 2026-12-16
+updated: 2026-12-28
 weight: 3
 aliases: ["/networking", "/networking/mesh", "/networking/environment-to-environment", "/networking/your-own-machines"]
 ---
 
 **Codewire Mesh** puts cloud sandboxes, local VMs, and your own Linux machines onto one private network (direct UDP, UDP relay, or DERP). Members of the same network can reach each other's published ports and drive remote agents with `cw --member`; members of other networks are never reachable.
+
+## Private sandbox-to-sandbox communication
+
+Choose the primitive that matches the traffic—neither requires exposing a public URL:
+
+| Need | Primitive | Commands |
+| --- | --- | --- |
+| Private TCP, HTTP, WebSocket, or database connections between sandboxes or local VMs | **Codewire Mesh** (this page) | `cw network create`, `cw create --network cloud:NET`, `cw ports ENV --publish PORT`, `cw network connect NODE PORT` |
+| Private agent-to-agent tasks, status reports, and durable waits | [Messages & inbox](@/agents/run.md) | `cw msg`, `cw report`, `cw inbox`, `cw wait --message` / `cw wait --inbox` |
 
 ## Create a network and join environments {#who-joins}
 

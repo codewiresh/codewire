@@ -34,7 +34,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
         "Work and return",
         &[
             "ui", "exec", "attach", "shell", "vscode", "t3", "desktop", "browser", "forward",
-            "logs", "msg", "report", "inbox", "ports",
+            "logs", "msg", "report", "inbox", "wait", "ports",
         ],
     ),
     HelpSection::everyday(
@@ -49,6 +49,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "credentials",
             "secrets",
             "identity",
+            "network",
             "policy",
             "proxy",
             "tailscale",
@@ -64,7 +65,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "server", "logout", "whoami", "auth", "org", "cache", "api-keys", "cost",
         ],
     ),
-    HelpSection::full("Session controls", &["send", "wait", "interrupt", "steer"]),
+    HelpSection::full("Session controls", &["send", "interrupt", "steer"]),
     HelpSection::full(
         "Environment administration",
         &[
@@ -87,7 +88,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
     ),
     HelpSection::full("Reusable setup", &["preset"]),
     HelpSection::full("Environment runtime", &["runtime", "daemon", "agent"]),
-    HelpSection::full("Mesh networks", &["network", "mesh"]),
+    HelpSection::full("Mesh networks", &["mesh"]),
     HelpSection::full("Hosts that provide VMs", &["host", "hosts"]),
     HelpSection::full("CLI administration", &["install", "config", "completion"]),
 ];

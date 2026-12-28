@@ -418,7 +418,7 @@ enum Command {
     )]
     Send(SendArgs),
     #[command(
-        about = "Wait for a session, managed message(s), or unread inbox report",
+        about = "Wait for a session, private agent message (`cw msg`), or inbox report",
         long_about = "Wait for a session to finish, printing its output:\n  cw wait ENV --session SESSION\n  cw wait --session SESSION        (in the selected environment)\n\nWait for a managed message's result (or the first of several with --any):\n  cw wait --message MESSAGE_ID\n  cw wait --any --message ID1 --message ID2\n\nLevel-triggered wait for unread inbox reports (never mutates ack cursor):\n  cw wait --inbox [ENV] [--all] [--status blocked]"
     )]
     Wait(WaitArgs),
@@ -434,7 +434,7 @@ enum Command {
     Restart(SessionScopeArgs),
     #[cfg(unix)]
     #[command(
-        about = "Send text or a named key to a session: typed into its terminal, or a managed message",
+        about = "Send private text, a key, or a durable agent message (pair with `cw wait`)",
         long_about = "Send text or a named key to a session:\n  cw msg ENV TEXT                    (its one running session)\n  cw msg ENV --session SESSION TEXT\n  cw msg --session SESSION TEXT      (in the selected environment)\n  cw msg ENV --session SESSION --key down\n\nThe words after the environment are the text; quotes are optional. With several running sessions and no --session, cw asks at a terminal and otherwise names them. A terminal session receives the text and Enter through its terminal input, and cw reports the write, not what the program did with it. With --key (enter, escape, tab, up, down, left, right, ctrl-c), cw writes that single key to a terminal session with no Enter appended. A managed agent conversation (started with `cw run --agent`) receives a durable message; cw prints its ID and state, and `cw wait --message ID` waits for its result."
     )]
     Msg(AgentMessageArgs),
@@ -449,13 +449,13 @@ enum Command {
     Interrupt(SessionSelectorArgs),
     #[cfg(unix)]
     #[command(
-        about = "Show an environment's inbox or a managed conversation's messages",
+        about = "Read private agent messages and status reports (pair with `cw wait --inbox`)",
         long_about = "Show unread reports and managed conversation messages in one environment:\n  cw inbox [ENV] --unread --all [--status blocked] [--from worker-b]\n  cw inbox [ENV] --ack MESSAGE_ID\n  cw inbox [ENV] --ack-all\n  cw inbox ENV --session SESSION\n\nReading with --unread never mutates the ack cursor; acknowledge explicitly with --ack or --ack-all."
     )]
     Inbox(InboxArgs),
     #[cfg(unix)]
     #[command(
-        about = "Push a passive status report into a coordinator's inbox",
+        about = "Send a private status report to a coordinator's inbox (pair with `cw wait`)",
         long_about = "Push a passive status report into a coordinator's environment mailbox without interrupting its active turn or typing into its terminal:\n  cw report PEER --status done --meta pr=7712 \"PR ready for review\"\n  cw report --status blocked \"Waiting on CI runner\"\n\nFails fast with `target_offline` when the coordinator environment is not running; retry safely with the same `--request-id`."
     )]
     Report(ReportArgs),
@@ -556,8 +556,8 @@ What to do next:
     Checkpoint(CheckpointArgs),
     #[command(
         alias = "networks",
-        about = "Manage Mesh networks for environments and nodes",
-        long_about = "Manage Mesh networks for environments and nodes.\n\nChoose the Mesh with the global --cloud (Codewire Cloud Mesh, your platform's hosted Mesh) or --local (the local Mesh service from `cw mesh up`), or one endpoint with --mesh-url. Without them, the selected network's Mesh is used, else the one Mesh available. Every result names the Mesh, its endpoint and the organization."
+        about = "Private Mesh networks for sandbox-to-sandbox TCP/HTTP and nodes",
+        long_about = "Manage private Mesh networks for environments and nodes, enabling sandbox-to-sandbox TCP/HTTP traffic (`cw network connect NODE PORT`) without public exposure.\n\nChoose the Mesh with the global --cloud (Codewire Cloud Mesh, your platform's hosted Mesh) or --local (the local Mesh service from `cw mesh up`), or one endpoint with --mesh-url. Without them, the selected network's Mesh is used, else the one Mesh available. Every result names the Mesh, its endpoint and the organization."
     )]
     Network {
         #[command(subcommand)]

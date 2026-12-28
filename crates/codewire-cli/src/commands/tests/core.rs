@@ -2298,12 +2298,64 @@ fn top_level_help_groups_every_visible_command_once() {
     let everyday = crate::cli_command().render_help().to_string();
     assert!(everyday.contains("`cw help --all` lists every command"));
     let everyday_rows = help_rows(&everyday);
-    for name in ["identity", "tailscale"] {
+    for name in [
+        "identity",
+        "tailscale",
+        "network",
+        "wait",
+        "msg",
+        "inbox",
+        "report",
+    ] {
         assert!(
             everyday_rows.iter().any(|(_, row)| row == name),
             "{name} should appear in everyday `cw --help`"
         );
     }
+}
+
+#[test]
+fn everyday_help_surfaces_private_sandbox_communication_primitives() {
+    let everyday = crate::cli_command().render_help().to_string();
+    assert!(
+        !everyday.contains('\x1b'),
+        "plain rendered help must not contain ANSI escapes"
+    );
+    let row_for = |name: &str| {
+        everyday
+            .lines()
+            .find(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(&format!("{name} "))
+                    || trimmed.starts_with(&format!("{name}, "))
+            })
+            .unwrap_or_else(|| panic!("expected `{name}` row in everyday `cw --help`:\n{everyday}"))
+    };
+    let network = row_for("network");
+    assert!(
+        network.contains("Private Mesh networks") && network.contains("sandbox-to-sandbox"),
+        "{network}"
+    );
+    let wait = row_for("wait");
+    assert!(
+        wait.contains("`cw msg`") && wait.contains("inbox report"),
+        "{wait}"
+    );
+    let msg = row_for("msg");
+    assert!(
+        msg.contains("private") && msg.contains("`cw wait`"),
+        "{msg}"
+    );
+    let inbox = row_for("inbox");
+    assert!(
+        inbox.contains("private") && inbox.contains("`cw wait --inbox`"),
+        "{inbox}"
+    );
+    let report = row_for("report");
+    assert!(
+        report.contains("private") && report.contains("`cw wait`"),
+        "{report}"
+    );
 }
 
 #[test]

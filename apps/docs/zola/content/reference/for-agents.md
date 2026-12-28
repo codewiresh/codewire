@@ -1,7 +1,7 @@
 ---
 title: Documentation for agents
 description: Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text.
-updated: 2026-12-21
+updated: 2026-12-28
 weight: 9
 ---
 
@@ -50,6 +50,30 @@ cw ls --output json        # machine output that never prompts
 
 See [Conventions](@/reference/cli/configuration.md) for JSON output and how secret
 values are read.
+
+## Private sandbox-to-sandbox communication
+
+Sandboxes and local VMs can communicate privately with zero public exposure
+using two built-in primitives:
+
+| Use case | Primitive | Commands | Exposure |
+| --- | --- | --- | --- |
+| Private TCP, HTTP, WebSocket, or database traffic between sandboxes or local VMs | [Codewire Mesh](@/agents/mesh.md) | `cw network create`, `cw create --network cloud:NET`, `cw ports ENV --publish PORT`, `cw network connect NODE PORT` | Private to members of the same Mesh |
+| Private agent-to-agent messages, status handoffs, and durable waits | [Messages & inbox](@/agents/run.md) | `cw msg`, `cw report`, `cw inbox`, `cw wait --message` / `cw wait --inbox` | Private to your organization control plane |
+
+```sh
+# Private service-to-service TCP/HTTP over Mesh (no public preview URL)
+cw --cloud network create team --org ORG_ID
+cw --cloud create --name api --image workspace --network cloud:team
+cw ports api --publish 8000 --access creator
+printf 'GET / HTTP/1.0\r\n\r\n' | cw network connect api 8000
+
+# Private agent-to-agent messaging and durable handoffs
+cw msg worker --session impl 'Run the integration suite.' --output json
+cw wait --message "$MESSAGE_ID" --timeout 10m
+cw report coordinator --status done 'Integration suite passed.'
+cw wait --inbox coordinator --timeout 10m
+```
 
 ## Self-serve onboarding and free tier
 

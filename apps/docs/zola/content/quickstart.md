@@ -1,7 +1,7 @@
 ---
 title: Quickstart
 description: Install cw, create a cloud sandbox or local VM, run a Vite app inside it, and open it in your browser.
-updated: 2026-12-10
+updated: 2026-12-28
 weight: 5
 aliases: ["/getting-started", "/getting-started/install", "/getting-started/local-vm", "/getting-started/hosted-sandbox", "/reference/faq"]
 ---
@@ -115,6 +115,15 @@ cw inbox hello --session review
 ```
 
 See [Agents & skills](@/agents/_index.md) for lead/worker orchestration and steering.
+
+### Private sandbox-to-sandbox communication
+
+To connect multiple sandboxes privately without exposing public endpoints:
+
+| Need | Primitive | Commands |
+| --- | --- | --- |
+| Private TCP, HTTP, WebSocket, or database traffic between sandboxes or local VMs | [Codewire Mesh](@/agents/mesh.md) | `cw network create`, `cw create --network cloud:NET`, `cw network connect NODE PORT` |
+| Private agent-to-agent tasks, status reports, and durable waits | [Messages & inbox](@/agents/run.md) | `cw msg`, `cw report`, `cw inbox`, `cw wait` |
 
 ## 6. Stop or remove
 
