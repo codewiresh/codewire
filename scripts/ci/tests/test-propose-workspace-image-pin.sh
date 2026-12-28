@@ -174,8 +174,8 @@ chmod +x "$work/bin/skopeo-runner"
 printf '{"%s": ["%s"]}\n' "$NEW" "$published" >"$work/registry-bundles.json"
 python3 - "$repo/scripts/ci/images/workspace-image-pin.py" \
   "$work/support.key" "$repo/scripts/ci/trust/codewire-support-signing.pub" \
-  "$work/registry-bundles.json" "$work/registry-port" <<'PY' &
-import base64, hashlib, http.server, importlib.util, json, socketserver, subprocess, sys
+  "$work/registry-bundles.json" "$work/registry-port" 2>"$work/registry.stderr" <<'PY' &
+import base64, hashlib, http.server, importlib.util, json, os, socketserver, subprocess, sys
 from pathlib import Path
 
 tool_path, priv_path, pub_path, state_path, port_path = (Path(a) for a in sys.argv[1:6])
@@ -278,16 +278,30 @@ class Server(socketserver.TCPServer):
 
 
 srv = Server(("127.0.0.1", 0), Handler)
-port_path.write_text(str(srv.server_address[1]), encoding="utf-8")
+port_tmp = port_path.with_suffix(".tmp")
+port_tmp.write_text(f"{srv.server_address[1]}\n", encoding="utf-8")
+os.replace(port_tmp, port_path)
 srv.serve_forever()
 PY
 registry_pid=$!
-for _ in $(seq 1 100); do
-  [[ -s "$work/registry-port" ]] && break
+registry_port=''
+for ((attempt = 0; attempt < 600; attempt++)); do
+  if [[ -s "$work/registry-port" ]]; then
+    registry_port="$(<"$work/registry-port")"
+    [[ "$registry_port" =~ ^[0-9]+$ ]] && break
+    registry_port=''
+  fi
+  kill -0 "$registry_pid" 2>/dev/null || break
   sleep 0.05
 done
-[[ -s "$work/registry-port" ]] || fail 'synthetic OCI bundle registry did not start'
-BUNDLE_REGISTRY_URL="http://127.0.0.1:$(<"$work/registry-port")"
+if [[ -z "$registry_port" ]]; then
+  [[ -s "$work/registry.stderr" ]] && cat "$work/registry.stderr" >&2
+  if ! kill -0 "$registry_pid" 2>/dev/null; then
+    fail 'synthetic OCI bundle registry exited before writing port file'
+  fi
+  fail 'synthetic OCI bundle registry did not start'
+fi
+BUNDLE_REGISTRY_URL="http://127.0.0.1:${registry_port}"
 readonly BUNDLE_REGISTRY_URL
 
 # propose REF [NAME=VALUE...]: run the proposal for REF with extra environment.

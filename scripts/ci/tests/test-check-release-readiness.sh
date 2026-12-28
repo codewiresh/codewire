@@ -65,6 +65,32 @@ fail_test() {
   exit 1
 }
 
+wait_for_port_file() {
+  local pid="$1" port_file="$2" log_file="$3" label="$4"
+  local attempt port=''
+  for ((attempt = 0; attempt < 600; attempt++)); do
+    if [[ -s "$port_file" ]]; then
+      port="$(<"$port_file")"
+      if [[ "$port" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$port"
+        return 0
+      fi
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ -s "$log_file" ]]; then
+    printf 'test-check-release-readiness: %s stderr:\n' "$label" >&2
+    cat "$log_file" >&2
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    fail_test "$label exited before writing port file"
+  fi
+  fail_test "timed out waiting for $label port file"
+}
+
 # 1. Dry-run precheck passes on main commit with fresh pin without calling
 #    verify-release-support-pair.sh (offline/local checks only; untrusted-light
 #    runners have no ghcr.io:443 egress).
@@ -127,9 +153,10 @@ printf "WITH pinned(version,checksum) AS (VALUES (1,'%s'))\n" "$mig1_sha" \
 
 port_file="$tmp/port"
 mode_file="$tmp/mock-mode"
+server_log="$tmp/mock-forgejo.stderr"
 printf 'held\n' >"$mode_file"
-python3 - "$port_file" "$mode_file" "$main_sha" <<'PY' &
-import http.server, json, sys, urllib.parse
+python3 - "$port_file" "$mode_file" "$main_sha" 2>"$server_log" <<'PY' &
+import http.server, json, os, sys, urllib.parse
 port_file, mode_file, sha = sys.argv[1], sys.argv[2], sys.argv[3]
 other_sha = "7" * 40
 class H(http.server.BaseHTTPRequestHandler):
@@ -214,13 +241,15 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-with open(port_file, "w") as f: f.write(str(srv.server_address[1]))
+port_tmp = f"{port_file}.tmp"
+with open(port_tmp, "w") as f:
+    f.write(f"{srv.server_address[1]}\n")
+os.replace(port_tmp, port_file)
 srv.serve_forever()
 PY
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
-for _ in $(seq 1 50); do [[ -s "$port_file" ]] && break; sleep 0.1; done
-port="$(cat "$port_file")"
+port="$(wait_for_port_file "$server_pid" "$port_file" "$server_log" 'mock Forgejo API')"
 
 run_full_mode() {
   local mode="$1"
@@ -284,9 +313,10 @@ run_full_mode page_full_old >/dev/null \
 # 22-28. Production/Dev reliability canary health gate (#7979).
 prom_port_file="$tmp/prom-port"
 prom_mode_file="$tmp/prom-mode"
+prom_log="$tmp/mock-prom.stderr"
 printf 'healthy\n' >"$prom_mode_file"
-python3 - "$prom_port_file" "$prom_mode_file" <<'PY' &
-import http.server, json, sys, urllib.parse
+python3 - "$prom_port_file" "$prom_mode_file" 2>"$prom_log" <<'PY' &
+import http.server, json, os, sys, urllib.parse
 port_file, mode_file = sys.argv[1], sys.argv[2]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -338,13 +368,15 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-with open(port_file, "w") as f: f.write(str(srv.server_address[1]))
+port_tmp = f"{port_file}.tmp"
+with open(port_tmp, "w") as f:
+    f.write(f"{srv.server_address[1]}\n")
+os.replace(port_tmp, port_file)
 srv.serve_forever()
 PY
 prom_pid=$!
 trap 'kill "$server_pid" "$prom_pid" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
-for _ in $(seq 1 50); do [[ -s "$prom_port_file" ]] && break; sleep 0.1; done
-prom_port="$(cat "$prom_port_file")"
+prom_port="$(wait_for_port_file "$prom_pid" "$prom_port_file" "$prom_log" 'mock Prometheus API')"
 
 run_canary_mode() {
   local pmode="$1"
