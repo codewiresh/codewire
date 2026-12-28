@@ -72,15 +72,18 @@ cat >"$repo/scripts/dev/kind/test-selected.sh" <<'SH'
 map_token() {
   case "$token" in
     rust_pkg_demo) want demo ;;
+    rust_pkg_codewire_metal_worker) want codewire-metal-worker ;;
+    rust_pkg_codewire_local_vmm) want codewire-local-vmm ;;
     rust_pkg_* | transport_pkg_*) ;;
   esac
 }
 SH
 chmod 755 "$repo/scripts/dev/kind/test-selected.sh"
 
+mkdir -p "$repo/crates/codewire-metal-worker/src" "$repo/crates/codewire-local-vmm/src"
 cat >"$repo/Cargo.toml" <<'EOF'
 [workspace]
-members = ["crates/demo"]
+members = ["crates/demo", "crates/codewire-metal-worker", "crates/codewire-local-vmm"]
 EOF
 cat >"$repo/crates/demo/Cargo.toml" <<'EOF'
 [package]
@@ -88,11 +91,30 @@ name = "demo"
 version = "0.0.0"
 EOF
 printf '// demo\n' >"$repo/crates/demo/src/lib.rs"
+cat >"$repo/crates/codewire-metal-worker/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-metal-worker"
+version = "0.0.0"
+EOF
+printf '// metal-worker\n' >"$repo/crates/codewire-metal-worker/src/lib.rs"
+cat >"$repo/crates/codewire-local-vmm/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-local-vmm"
+version = "0.0.0"
+EOF
+printf '// local-vmm\n' >"$repo/crates/codewire-local-vmm/src/lib.rs"
 printf '# notes\n' >"$repo/docs/notes.md"
 
 cat >"$work/bin/cargo" <<'SH'
 #!/usr/bin/env bash
+printf 'cargo %s\n' "$*" >>"${FIXTURE_WORK:?}/cargo-calls"
 [ "${1:-}" = metadata ] && printf '{"packages":[]}\n'
+if [ -e "${FIXTURE_WORK}/fail-metal-worker-all-features" ] \
+  && [[ " $* " == *" -p codewire-metal-worker "* ]] \
+  && [[ " $* " == *" --all-features "* ]]; then
+  echo 'error[E0308]: mismatched types under --all-features' >&2
+  exit 1
+fi
 exit 0
 SH
 chmod 755 "$work/bin/cargo"
@@ -100,12 +122,13 @@ chmod 755 "$work/bin/cargo"
 push_check() {
   printf '%s\n' "$@" >"$work/changed"
   : >"$work/calls"
+  : >"$work/cargo-calls"
   (
     cd "$work" &&
     FIXTURE_WORK="$work" \
     CARGO_TARGET_DIR="$work/target" \
     PATH="$work/bin:$PATH" \
-    "$repo/scripts/dev/preflight-push.sh" "$work/changed" HEAD "$work/ran"
+    "$repo/scripts/dev/preflight-push.sh" "$work/changed" "${PUSH_CHECK_BASE:-HEAD}" "$work/ran"
   ) >"$work/out" 2>&1
 }
 
@@ -176,4 +199,75 @@ for path in docs/notes.md scripts/dev/other.sh; do
   fi
 done
 
-printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, and select-verification gate cleanly on changed paths and skip unrelated edits\n'
+# 6. Metal-worker and local-vmm changes schedule --all-features clippy on codewire-metal-worker.
+push_check crates/demo/src/lib.rs || { cat "$work/out" >&2; fail 'demo change failed'; }
+if grep -Fq 'rust-clippy-metal-worker-all-features' "$work/out"; then
+  fail 'unrelated crate change scheduled rust-clippy-metal-worker-all-features'
+fi
+
+for path in crates/codewire-metal-worker/src/lib.rs crates/codewire-local-vmm/src/lib.rs; do
+  push_check "$path" || { cat "$work/out" >&2; fail "$path fast push failed"; }
+  grep -Fq 'rust-clippy-metal-worker-all-features' "$work/out" ||
+    { cat "$work/out" >&2; fail "$path did not list rust-clippy-metal-worker-all-features"; }
+
+  PREFLIGHT_PUSH_COMPILES=1 push_check "$path" ||
+    { cat "$work/out" >&2; fail "$path compiled push failed"; }
+  grep -qx rust-clippy-metal-worker-all-features "$work/ran" ||
+    fail "$path did not run rust-clippy-metal-worker-all-features"
+  grep -Fq 'cargo clippy --locked -p codewire-metal-worker --all-targets --all-features -- -D warnings' "$work/cargo-calls" ||
+    { cat "$work/cargo-calls" >&2; fail "$path did not invoke metal-worker --all-features clippy"; }
+done
+
+touch "$work/fail-metal-worker-all-features"
+if PREFLIGHT_PUSH_COMPILES=1 push_check crates/codewire-metal-worker/src/lib.rs; then
+  fail 'failing metal-worker --all-features clippy passed push check'
+fi
+grep -Fq 'push check rust-clippy-metal-worker-all-features FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'failing metal-worker clippy did not fail as rust-clippy-metal-worker-all-features'; }
+rm "$work/fail-metal-worker-all-features"
+
+# 7. Public-mirror content check scans merge-base..HEAD when check-mirror-content.sh is present.
+mkdir -p "$repo/scripts/ci/release"
+install -m 755 "$ROOT/scripts/ci/release/check-mirror-content.sh" \
+  "$repo/scripts/ci/release/check-mirror-content.sh"
+install -m 644 "$ROOT/scripts/ci/release/public-content-patterns.txt" \
+  "$repo/scripts/ci/release/public-content-patterns.txt"
+
+git_fixture() {
+  git -C "$repo" -c user.name=fixture -c user.email=fixture@example.invalid \
+    -c commit.gpgsign=false "$@"
+}
+git_fixture init -q
+git_fixture add -A
+git_fixture commit -q -m 'base commit'
+base_sha="$(git -C "$repo" rev-parse HEAD)"
+
+printf '# clean change\n' >>"$repo/docs/notes.md"
+git_fixture add docs/notes.md
+git_fixture commit -q -m 'clean change'
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" push_check docs/notes.md ||
+  { cat "$work/out" >&2; fail 'clean commit failed mirror-content check'; }
+grep -qx mirror-content "$work/ran" || fail 'clean commit did not run mirror-content'
+
+# Match a tracked public-content pattern without embedding the literal in this test.
+printf '%s%s\n' 'Reviewed-o' 'n: https://example.invalid/pr/1' >>"$repo/docs/notes.md"
+git_fixture add docs/notes.md
+git_fixture commit -q -m 'add blocked tracked literal'
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" push_check docs/notes.md; then
+  fail 'commit with blocked tracked literal passed mirror-content check'
+fi
+grep -Fq 'push check mirror-content FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'blocked tracked literal did not fail as mirror-content'; }
+
+git_fixture reset -q --hard "$base_sha"
+printf 'synthetic-private-registry.internal/image\n' >>"$repo/docs/notes.md"
+git_fixture add docs/notes.md
+git_fixture commit -q -m 'add private registry literal'
+if MIRROR_PRIVATE_CONTENT_PATTERNS='synthetic-private-registry\.internal' \
+  PUSH_CHECK_BASE="$base_sha" push_check docs/notes.md; then
+  fail 'commit matching MIRROR_PRIVATE_CONTENT_PATTERNS passed mirror-content check'
+fi
+grep -Fq 'push check mirror-content FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'private pattern match did not fail as mirror-content'; }
+
+printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, and mirror-content gate cleanly\n'

@@ -93,6 +93,7 @@ database_lanes_changed=false
 kind_suite_rows_changed=false
 workspace_hack_changed=false
 select_verification_changed=false
+metal_worker_all_features_changed=false
 darwin_cfg_paths=()
 
 while IFS= read -r path; do
@@ -167,6 +168,11 @@ while IFS= read -r path; do
       ;;
   esac
   case "$path" in
+    crates/codewire-metal-worker/* | crates/codewire-local-vmm/*)
+      metal_worker_all_features_changed=true
+      ;;
+  esac
+  case "$path" in
     crates/codewire-cli/src/*.rs | crates/codewire-local-vmm/src/*.rs)
       [ -f "$path" ] && grep -q 'target_os' "$path" && darwin_cfg_paths+=("$path") || true
       ;;
@@ -233,6 +239,10 @@ if [ "$rust_workspace" = true ]; then
   compile_step rust-clippy-workspace cargo clippy --locked --workspace --all-targets -- -D warnings
 elif [ "${#packages[@]}" -gt 0 ]; then
   compile_step rust-clippy cargo clippy --locked "${packages[@]}" --all-targets -- -D warnings
+fi
+if [ "$metal_worker_all_features_changed" = true ]; then
+  compile_step rust-clippy-metal-worker-all-features \
+    cargo clippy --locked -p codewire-metal-worker --all-targets --all-features -- -D warnings
 fi
 if [ "${#lib_packages[@]}" -gt 0 ]; then
   compile_step rust-unit-tests-lib cargo test --locked "${lib_packages[@]}" --lib
@@ -368,6 +378,23 @@ if [ "$workspace_hack_changed" = true ]; then
 fi
 if [ "${#existing_files[@]}" -gt 0 ]; then
   step public-address-literals python3 scripts/checks/repo_checks.py public-address-literals --files "${existing_files[@]}"
+fi
+mirror_content_check() {
+  local base_sha="$1" head_sha="$2"
+  if [ -n "${MIRROR_PRIVATE_CONTENT_PATTERNS:-}" ]; then
+    "$ROOT/scripts/ci/release/check-mirror-content.sh" --pull-request --no-gitleaks "$base_sha" "$head_sha"
+  else
+    CI='' GITHUB_ACTIONS='' MIRROR_CONTENT_LOCAL_TEST=1 \
+      "$ROOT/scripts/ci/release/check-mirror-content.sh" --pull-request --no-gitleaks "$base_sha" "$head_sha"
+  fi
+}
+if [ -x "$ROOT/scripts/ci/release/check-mirror-content.sh" ]; then
+  mirror_base_sha="$(git rev-parse --verify "${BASE}^{commit}" 2>/dev/null || true)"
+  mirror_head_sha="$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)"
+  if [[ "$mirror_base_sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$mirror_head_sha" =~ ^[0-9a-f]{40}$ ]] \
+    && git merge-base "$mirror_base_sha" "$mirror_head_sha" >/dev/null 2>&1; then
+    step mirror-content mirror_content_check "$mirror_base_sha" "$mirror_head_sha"
+  fi
 fi
 if [ "$select_verification_changed" = true ]; then
   step select-verification scripts/ci/tests/test-select-verification.sh
