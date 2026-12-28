@@ -555,3 +555,77 @@ async fn valkey_user_and_org_pair_enforces_both_buckets_in_one_round_trip() {
         "each 4-bucket check must use exactly one Valkey EVAL round-trip"
     );
 }
+
+#[tokio::test]
+async fn valkey_cancelled_call_drops_socket_instead_of_desyncing_next_caller() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_slow = Arc::new(tokio::sync::Notify::new());
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let connections = Arc::new(AtomicUsize::new(0));
+
+    let seen_bg = Arc::clone(&seen_slow);
+    let release_bg = Arc::clone(&release_slow);
+    let connections_bg = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            connections_bg.fetch_add(1, Ordering::SeqCst);
+            let seen_slow = Arc::clone(&seen_bg);
+            let release_slow = Arc::clone(&release_bg);
+            tokio::spawn(async move {
+                let (read_half, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                while let Some(args) = read_resp_command(&mut reader).await {
+                    let key = args.get(3).map(String::as_str).unwrap_or_default();
+                    let reply: &[u8] = if key.ends_with("slow-user") {
+                        seen_slow.notify_one();
+                        release_slow.notified().await;
+                        b"*2\r\n:99\r\n:60000\r\n"
+                    } else {
+                        b"*2\r\n:1\r\n:60000\r\n"
+                    };
+                    if writer.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ep = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let client = Arc::new(ValkeyRateLimiter::with_options(
+        ep,
+        1,
+        Duration::from_secs(2),
+    ));
+
+    // Warm the single pooled slot.
+    let d0 = client.take(&SANDBOX_CREATE, "warm-user", 10).await.unwrap();
+    assert_eq!(d0.count, 1);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // Abort a call mid-flight after the server has received EVAL.
+    let client_a = Arc::clone(&client);
+    let handle = tokio::spawn(async move { client_a.take(&SANDBOX_CREATE, "slow-user", 10).await });
+    seen_slow.notified().await;
+    handle.abort();
+    let _ = handle.await;
+
+    // Release the server so it writes count=99 onto the abandoned socket.
+    release_slow.notify_one();
+
+    // Next caller must reconnect on a fresh socket and receive count=1, never 99.
+    let d_next = client.take(&SANDBOX_CREATE, "next-user", 10).await.unwrap();
+    assert_eq!(d_next.count, 1);
+    assert!(d_next.allowed);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "cancelled run_pooled must drop the socket so the next caller reconnects"
+    );
+
+    server.abort();
+}

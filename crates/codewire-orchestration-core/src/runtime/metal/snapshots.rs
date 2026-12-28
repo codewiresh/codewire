@@ -117,7 +117,16 @@ impl MetalDriver {
             if let Ok(Some((idx, rec))) = self.find_vm(&vm_id).await
                 && rec.phase != VmPhase::Terminated
             {
-                return Some((idx, rec));
+                if rec.environment_id == environment_id {
+                    return Some((idx, rec));
+                }
+                tracing::warn!(
+                    environment_id,
+                    vm_id = %rec.vm_id,
+                    actual_environment_id = %rec.environment_id,
+                    "cached metal vm environment_id mismatch; evicting route and falling back"
+                );
+                self.route_cache.invalidate_env(environment_id);
             }
             self.forget_env_vm(&vm_id);
         }
@@ -126,6 +135,7 @@ impl MetalDriver {
         let mut stopped_default: Option<(usize, VmRecord)> = None;
         if let Ok(Some((idx, rec))) = self.find_vm(&default_vm_id).await
             && rec.phase != VmPhase::Terminated
+            && rec.environment_id == environment_id
         {
             if rec.phase != VmPhase::Stopped {
                 self.record_env_vm(environment_id, &rec.vm_id);

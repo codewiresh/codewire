@@ -772,6 +772,7 @@ struct ApiKeyAuthRow {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct CachedApiKeyAuth {
+    key_hash: String,
     id: String,
     name: String,
     user_id: String,
@@ -782,8 +783,9 @@ struct CachedApiKeyAuth {
 }
 
 impl CachedApiKeyAuth {
-    fn from_row(row: &ApiKeyAuthRow) -> Self {
+    fn from_row(row: &ApiKeyAuthRow, key_hash: String) -> Self {
         Self {
+            key_hash,
             id: row.id.clone(),
             name: row.name.clone(),
             user_id: row.user_id.clone(),
@@ -863,10 +865,13 @@ pub async fn authenticate_api_key_with_cache(
         && let Some(cached) = cache
             .get_json::<CachedApiKeyAuth>(crate::hot_cache::NS_AUTH_API_KEY, &cache_key)
             .await
-        && !cached.is_expired(now_unix)
     {
-        touch_api_key_last_used_best_effort(pool, &cached.id);
-        return cached.into_authentication();
+        if cached.key_hash != hex {
+            tracing::warn!("valkey hot cache api key hash mismatch; failing closed to postgres");
+        } else if !cached.is_expired(now_unix) {
+            touch_api_key_last_used_best_effort(pool, &cached.id);
+            return cached.into_authentication();
+        }
     }
 
     // Use the indexed prefix plus full hash. `disabled_at` is a timestamp,
@@ -901,7 +906,7 @@ pub async fn authenticate_api_key_with_cache(
     .map_err(AppError::from)?;
 
     let row = row.ok_or(AppError::Unauthorized)?;
-    let cached = CachedApiKeyAuth::from_row(&row);
+    let cached = CachedApiKeyAuth::from_row(&row, hex);
     let ttl = cached.cache_ttl_secs(now_unix);
     if let Some(cache) = cache
         && ttl > 0

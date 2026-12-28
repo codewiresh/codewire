@@ -240,8 +240,11 @@ pub(crate) fn apply_limit_overrides(
     }
 }
 
+const GLOBAL_OVERRIDES_SCOPE: &str = "global";
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CachedOrgEntitlements {
+    org_id: String,
     org_active: bool,
     gvisor_environments_enabled: bool,
     sub_plan: Option<String>,
@@ -260,8 +263,9 @@ struct CachedOrgEntitlements {
     org_override_starts_per_minute: Option<i32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CachedTripleOverrides {
+    scope: String,
     creates_per_minute: Option<i32>,
     creates_per_hour: Option<i32>,
     starts_per_minute: Option<i32>,
@@ -367,7 +371,17 @@ async fn resolve_sandbox_rate_policy_with_cache(
                 serde_json::from_str::<CachedTripleOverrides>(global_raw),
             )
         {
-            return Ok(ent.resolve_rate_policy(user_ov, global_ov));
+            if ent.org_id == org_id
+                && user_ov.scope == user_id
+                && global_ov.scope == GLOBAL_OVERRIDES_SCOPE
+            {
+                return Ok(ent.resolve_rate_policy(user_ov, global_ov));
+            }
+            tracing::warn!(
+                org_id,
+                user_id,
+                "valkey hot cache rate policy key mismatch; failing closed to postgres"
+            );
         }
     }
     let row: Option<OrgRateLimitRow> = sqlx::query_as(concat!(
@@ -571,18 +585,29 @@ pub(super) async fn load_create_org_admission_context_with_cache(
             .await
         && let [
             Some(ent_raw),
-            Some(member_role),
+            Some(member_raw),
             Some(user_raw),
             Some(global_raw),
         ] = values.as_slice()
-        && !member_role.is_empty()
-        && let (Ok(ent), Ok(user_ov), Ok(global_ov)) = (
+        && let (Ok(ent), Ok(member), Ok(user_ov), Ok(global_ov)) = (
             serde_json::from_str::<CachedOrgEntitlements>(ent_raw),
+            serde_json::from_str::<codewire_server_core::hot_cache::CachedOrgMember>(member_raw),
             serde_json::from_str::<CachedTripleOverrides>(user_raw),
             serde_json::from_str::<CachedTripleOverrides>(global_raw),
         )
     {
-        return Ok(ent.into_admission_context(user_ov, global_ov));
+        if ent.org_id == org_id
+            && member.matches(org_id, &user.user_id)
+            && user_ov.scope == user.user_id
+            && global_ov.scope == GLOBAL_OVERRIDES_SCOPE
+        {
+            return Ok(ent.into_admission_context(user_ov, global_ov));
+        }
+        tracing::warn!(
+            org_id,
+            user_id = %user.user_id,
+            "valkey hot cache org admission key mismatch; failing closed to postgres"
+        );
     }
     let row: Option<CreateOrgAdmissionRow> = sqlx::query_as(concat!(
         r#"SELECT m.role AS member_role,
@@ -662,6 +687,7 @@ pub(super) async fn load_create_org_admission_context_with_cache(
         ));
     };
     let entitlements = CachedOrgEntitlements {
+        org_id: org_id.to_owned(),
         org_active: row.org_active,
         gvisor_environments_enabled: row.gvisor_environments_enabled,
         sub_plan: row.sub_plan,
@@ -690,11 +716,13 @@ pub(super) async fn load_create_org_admission_context_with_cache(
         org_override_starts_per_minute: row.org_override_starts_per_minute,
     };
     let user_overrides = CachedTripleOverrides {
+        scope: user.user_id.clone(),
         creates_per_minute: row.user_override_creates_per_minute,
         creates_per_hour: row.user_override_creates_per_hour,
         starts_per_minute: row.user_override_starts_per_minute,
     };
     let global_overrides = CachedTripleOverrides {
+        scope: GLOBAL_OVERRIDES_SCOPE.to_owned(),
         creates_per_minute: row.global_creates_per_minute,
         creates_per_hour: row.global_creates_per_hour,
         starts_per_minute: row.global_starts_per_minute,
@@ -712,9 +740,13 @@ pub(super) async fn load_create_org_admission_context_with_cache(
             )
             .await;
         cache
-            .set_raw(
+            .set_json(
                 &member_key,
-                &row.member_role,
+                &codewire_server_core::hot_cache::CachedOrgMember {
+                    org_id: org_id.to_owned(),
+                    user_id: user.user_id.clone(),
+                    role: row.member_role,
+                },
                 codewire_server_core::hot_cache::ORG_MEMBER_TTL_SECS,
             )
             .await;

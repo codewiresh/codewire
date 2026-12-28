@@ -416,6 +416,7 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
     // 1. Seed valid API key metadata in Valkey -> cache hit authenticates without Postgres.
     let future_exp = time::OffsetDateTime::now_utc().unix_timestamp() + 300;
     let cached_json = serde_json::json!({
+        "key_hash": hex,
         "id": "key-1",
         "name": "ci-key",
         "user_id": "user-1",
@@ -436,6 +437,49 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
     assert!(auth.user.via_api_key);
     assert!(!auth.user.is_admin);
 
+    // 1b. Cached API key with mismatched key_hash is rejected and fails closed to Postgres.
+    let mismatched_json = serde_json::json!({
+        "key_hash": "0".repeat(64),
+        "id": "key-other",
+        "name": "other-tenant-key",
+        "user_id": "user-other",
+        "org_id": "org-other",
+        "scopes": ["environments:write"],
+        "permissions": null,
+        "expires_at_unix": future_exp,
+    });
+    cache
+        .set_json(&key, &mismatched_json, AUTH_API_KEY_TTL_SECS)
+        .await;
+    let err = crate::auth::authenticate_api_key_with_cache(&closed_pool, raw_token, Some(&cache))
+        .await
+        .expect_err("mismatched key_hash must be rejected and fall back to Postgres");
+    assert!(
+        !matches!(err, crate::AppError::Unauthorized),
+        "expected DB fallback error from closed pool, got {err:?}"
+    );
+
+    // 1c. Legacy cached API key missing key_hash fails decode and falls back to Postgres.
+    let missing_hash_json = serde_json::json!({
+        "id": "key-1",
+        "name": "ci-key",
+        "user_id": "user-1",
+        "org_id": "org-a",
+        "scopes": ["environments:write"],
+        "permissions": null,
+        "expires_at_unix": future_exp,
+    });
+    cache
+        .set_json(&key, &missing_hash_json, AUTH_API_KEY_TTL_SECS)
+        .await;
+    let err = crate::auth::authenticate_api_key_with_cache(&closed_pool, raw_token, Some(&cache))
+        .await
+        .expect_err("entry missing key_hash must be rejected and fall back to Postgres");
+    assert!(
+        !matches!(err, crate::AppError::Unauthorized),
+        "expected DB fallback error from closed pool, got {err:?}"
+    );
+
     // 2. Explicit invalidation (revoke/delete) forces miss-to-DB fallback immediately.
     cache.del(NS_AUTH_API_KEY, &key).await;
     let err = crate::auth::authenticate_api_key_with_cache(&closed_pool, raw_token, Some(&cache))
@@ -448,6 +492,7 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
 
     // 3. Expired cached key is rejected on read and falls back to Postgres.
     let expired_json = serde_json::json!({
+        "key_hash": hex,
         "id": "key-1",
         "name": "ci-key",
         "user_id": "user-1",
@@ -467,10 +512,18 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
         "expected DB fallback error from closed pool, got {err:?}"
     );
 
-    // 4. Org membership cache hit + strict cross-org tenant isolation.
+    // 4. Org membership cache hit + strict cross-org tenant isolation + key binding.
     let member_key = org_member_key("org-a", "user-1");
     cache
-        .set_raw(&member_key, "admin", ORG_MEMBER_TTL_SECS)
+        .set_json(
+            &member_key,
+            &CachedOrgMember {
+                org_id: "org-a".into(),
+                user_id: "user-1".into(),
+                role: "admin".into(),
+            },
+            ORG_MEMBER_TTL_SECS,
+        )
         .await;
     let same_org_user = crate::auth::AuthUser {
         user_id: "user-1".into(),
@@ -483,6 +536,24 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
             .await
             .expect("cached org membership hit"),
         Some("admin".to_owned())
+    );
+    // Mismatched org_id/user_id inside CachedOrgMember fails closed to Postgres.
+    cache
+        .set_json(
+            &member_key,
+            &CachedOrgMember {
+                org_id: "org-other".into(),
+                user_id: "user-1".into(),
+                role: "owner".into(),
+            },
+            ORG_MEMBER_TTL_SECS,
+        )
+        .await;
+    assert!(
+        crate::org::user_org_role_with_cache(&closed_pool, &same_org_user, "org-a", Some(&cache))
+            .await
+            .is_err(),
+        "mismatched CachedOrgMember org_id must fail closed to Postgres"
     );
     let other_org_user = crate::auth::AuthUser {
         user_id: "user-1".into(),
@@ -497,13 +568,38 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
         None
     );
 
-    // 5. Org active stream admission hit + invalidation.
+    // 5. Org active stream admission hit + key binding + invalidation.
     let active_key = org_active_key("org-a");
-    cache.set_raw(&active_key, "1", ORG_ACTIVE_TTL_SECS).await;
+    cache
+        .set_json(
+            &active_key,
+            &CachedOrgActive {
+                org_id: "org-a".into(),
+                active: true,
+            },
+            ORG_ACTIVE_TTL_SECS,
+        )
+        .await;
     assert!(
         crate::org::org_admits_streams_with_cache(&closed_pool, "org-a", Some(&cache))
             .await
             .expect("cached org_active hit")
+    );
+    cache
+        .set_json(
+            &active_key,
+            &CachedOrgActive {
+                org_id: "org-other".into(),
+                active: true,
+            },
+            ORG_ACTIVE_TTL_SECS,
+        )
+        .await;
+    assert!(
+        crate::org::org_admits_streams_with_cache(&closed_pool, "org-a", Some(&cache))
+            .await
+            .is_err(),
+        "mismatched CachedOrgActive org_id must fail closed to Postgres"
     );
     cache.del(NS_ORG_ACTIVE, &active_key).await;
     assert!(
@@ -532,4 +628,80 @@ async fn auth_api_key_and_org_membership_cache_hit_invalidation_isolation_and_fa
         .is_err(),
         "unreachable Valkey must fail open to Postgres"
     );
+}
+
+#[tokio::test]
+async fn cancelled_round_trip_drops_socket_instead_of_desyncing_next_caller() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let connections = Arc::new(AtomicUsize::new(0));
+
+    let seen_a_bg = Arc::clone(&seen_a);
+    let release_a_bg = Arc::clone(&release_a);
+    let connections_bg = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            connections_bg.fetch_add(1, Ordering::SeqCst);
+            let seen_a = Arc::clone(&seen_a_bg);
+            let release_a = Arc::clone(&release_a_bg);
+            tokio::spawn(async move {
+                let (read_half, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                while let Ok(Some(args)) = read_resp_command(&mut reader).await {
+                    let key = args.get(1).map(String::as_str).unwrap_or_default();
+                    let reply = match key {
+                        "key-a" => {
+                            seen_a.notify_one();
+                            release_a.notified().await;
+                            encode_bulk(Some("value-a"))
+                        }
+                        "key-b" => encode_bulk(Some("value-b")),
+                        _ => encode_bulk(None),
+                    };
+                    if writer.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ep = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let cache = Arc::new(ValkeyHotCache::with_options(
+        ep,
+        1,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    ));
+
+    // Warm the single pooled slot so we test cancelling on an established socket.
+    assert_eq!(cache.get_raw(NS_AUTH_API_KEY, "warm").await, None);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // Start caller A, wait until the server has received GET key-a, then abort
+    // caller A mid-flight before the server sends value-a.
+    let cache_a = Arc::clone(&cache);
+    let handle_a = tokio::spawn(async move { cache_a.get_raw(NS_AUTH_API_KEY, "key-a").await });
+    seen_a.notified().await;
+    handle_a.abort();
+    let _ = handle_a.await;
+
+    // Release the server so it attempts to write value-a onto the old socket.
+    release_a.notify_one();
+
+    // Caller B must open a fresh socket and receive value-b, never value-a.
+    let got_b = cache.get_raw(NS_AUTH_API_KEY, "key-b").await;
+    assert_eq!(got_b.as_deref(), Some("value-b"));
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "cancelled round_trip must drop the socket so the next caller reconnects"
+    );
+
+    server.abort();
 }

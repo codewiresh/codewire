@@ -67,33 +67,64 @@ const OUTCOME_BYPASS: &str = "bypass";
 /// Build the Valkey key for an API key's SHA-256 hex digest.
 /// Never pass a raw bearer token; only the SHA-256 hex digest belongs here.
 pub fn auth_api_key_key(sha256_hex: &str) -> String {
-    format!("cw:hot:auth:apikey:v1:{sha256_hex}")
+    format!("cw:hot:auth:apikey:v2:{sha256_hex}")
 }
 
 /// Build the Valkey key for a user's role in an organization.
 pub fn org_member_key(org_id: &str, user_id: &str) -> String {
-    format!("cw:hot:org:member:v1:{org_id}:{user_id}")
+    format!("cw:hot:org:member:v2:{org_id}:{user_id}")
 }
 
 /// Build the Valkey key for an organization's entitlements, plan limits,
 /// quotas, and feature flags.
 pub fn org_entitlements_key(org_id: &str) -> String {
-    format!("cw:hot:org:entitlements:v1:{org_id}")
+    format!("cw:hot:org:entitlements:v2:{org_id}")
 }
 
 /// Build the Valkey key for an organization's active/stream-admission flag.
 pub fn org_active_key(org_id: &str) -> String {
-    format!("cw:hot:org:active:v1:{org_id}")
+    format!("cw:hot:org:active:v2:{org_id}")
 }
 
 /// Build the Valkey key for a user's `rate_limit_overrides` tuple.
 pub fn user_rate_limit_overrides_key(user_id: &str) -> String {
-    format!("cw:hot:rl:user:v1:{user_id}")
+    format!("cw:hot:rl:user:v2:{user_id}")
 }
 
 /// Build the Valkey key for global `rate_limit_settings`.
 pub fn global_rate_limit_overrides_key() -> &'static str {
-    "cw:hot:rl:global:v1"
+    "cw:hot:rl:global:v2"
+}
+
+/// Cached organization membership role bound to its lookup key so a stale or
+/// mismatched cache reply cannot cross tenant or user boundaries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedOrgMember {
+    pub org_id: String,
+    pub user_id: String,
+    pub role: String,
+}
+
+impl CachedOrgMember {
+    /// Returns true only when this entry belongs to `(org_id, user_id)` and
+    /// carries a non-empty role.
+    pub fn matches(&self, org_id: &str, user_id: &str) -> bool {
+        self.org_id == org_id && self.user_id == user_id && !self.role.is_empty()
+    }
+}
+
+/// Cached organization active/stream-admission state bound to its `org_id`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedOrgActive {
+    pub org_id: String,
+    pub active: bool,
+}
+
+impl CachedOrgActive {
+    /// Returns true only when this entry belongs to `org_id` and is active.
+    pub fn admits(&self, org_id: &str) -> bool {
+        self.org_id == org_id && self.active
+    }
 }
 
 /// Build the Valkey key for a Metal V2 worker node's capacity snapshot.
@@ -429,24 +460,27 @@ impl ValkeyHotCache {
         let slot_idx = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let mut guard = self.slots[slot_idx].lock().await;
         for attempt in 0..2 {
-            let reused = guard.is_some();
-            if guard.is_none() {
-                match self.connect().await {
-                    Ok(conn) => *guard = Some(conn),
+            // Take ownership before any I/O await so dropping/cancelling this
+            // future closes the socket instead of returning a half-read
+            // connection to the pool.
+            let (mut conn, reused) = match guard.take() {
+                Some(conn) => (conn, true),
+                None => match self.connect().await {
+                    Ok(conn) => (conn, false),
                     Err(err) => {
                         self.record_failure();
                         return Err(err);
                     }
-                }
-            }
-            let conn = guard.as_mut().expect("connection slot initialized above");
-            match tokio::time::timeout(self.io_timeout, send_and_read(conn, cmd)).await {
+                },
+            };
+            match tokio::time::timeout(self.io_timeout, send_and_read(&mut conn, cmd)).await {
                 Ok(Ok(reply)) => {
+                    *guard = Some(conn);
                     self.record_success();
                     return Ok(reply);
                 }
                 Ok(Err(err)) => {
-                    *guard = None;
+                    drop(conn);
                     if reused && attempt == 0 && err.is_retryable_on_reused_conn() {
                         continue;
                     }
@@ -454,7 +488,7 @@ impl ValkeyHotCache {
                     return Err(err);
                 }
                 Err(_) => {
-                    *guard = None;
+                    drop(conn);
                     self.record_failure();
                     return Err(HotCacheError::Timeout);
                 }

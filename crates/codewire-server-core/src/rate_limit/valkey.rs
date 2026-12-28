@@ -512,23 +512,22 @@ impl ValkeyRateLimiter {
         let slot = &self.slots[idx];
         let mut guard = slot.lock().await;
 
+        // Take ownership before any I/O await so dropping/cancelling this
+        // future closes the socket instead of returning a half-read connection
+        // to the pool.
+        let taken = guard.take();
         let result = tokio::time::timeout(self.io_timeout, async {
-            let reused = guard.is_some();
-            if guard.is_none() {
-                *guard = Some(PooledConn::connect(&self.endpoint).await?);
-            }
-            let conn = guard
-                .as_mut()
-                .ok_or_else(|| ValkeyRateLimitError::Protocol("missing connection".to_owned()))?;
-            match op(conn).await {
-                Ok(val) => Ok(val),
+            let (mut conn, reused) = match taken {
+                Some(conn) => (conn, true),
+                None => (PooledConn::connect(&self.endpoint).await?, false),
+            };
+            match op(&mut conn).await {
+                Ok(val) => Ok((conn, val)),
                 Err(err) if reused && err.is_retryable_on_reused_conn() => {
-                    *guard = None;
-                    *guard = Some(PooledConn::connect(&self.endpoint).await?);
-                    let fresh = guard.as_mut().ok_or_else(|| {
-                        ValkeyRateLimitError::Protocol("missing connection".to_owned())
-                    })?;
-                    op(fresh).await
+                    drop(conn);
+                    let mut fresh = PooledConn::connect(&self.endpoint).await?;
+                    let val = op(&mut fresh).await?;
+                    Ok((fresh, val))
                 }
                 Err(err) => Err(err),
             }
@@ -536,15 +535,12 @@ impl ValkeyRateLimiter {
         .await;
 
         match result {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => {
-                *guard = None;
-                Err(err)
+            Ok(Ok((conn, val))) => {
+                *guard = Some(conn);
+                Ok(val)
             }
-            Err(_) => {
-                *guard = None;
-                Err(ValkeyRateLimitError::Timeout)
-            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(ValkeyRateLimitError::Timeout),
         }
     }
 

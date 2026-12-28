@@ -318,6 +318,7 @@ impl MetalScheduler {
                 for (idx, raw) in raw_values.into_iter().enumerate() {
                     if let Some(json) = raw
                         && let Ok(cap) = serde_json::from_str::<NodeCapacity>(&json)
+                        && cap.node_name == config.endpoints[idx].node_name
                     {
                         cached_by_idx[idx] = Some(cap);
                     }

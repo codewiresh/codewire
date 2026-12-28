@@ -615,6 +615,7 @@ async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open()
     };
 
     let entitlements = CachedOrgEntitlements {
+        org_id: org_id.into(),
         org_active: true,
         gvisor_environments_enabled: true,
         sub_plan: Some("pro".into()),
@@ -643,11 +644,15 @@ async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open()
         org_override_starts_per_minute: None,
     };
     let user_ov = CachedTripleOverrides {
+        scope: user_id.into(),
         creates_per_minute: Some(150),
         creates_per_hour: None,
         starts_per_minute: None,
     };
-    let global_ov = CachedTripleOverrides::default();
+    let global_ov = CachedTripleOverrides {
+        scope: GLOBAL_OVERRIDES_SCOPE.into(),
+        ..CachedTripleOverrides::default()
+    };
 
     let ent_key = codewire_server_core::hot_cache::org_entitlements_key(org_id);
     let member_key = codewire_server_core::hot_cache::org_member_key(org_id, user_id);
@@ -655,7 +660,17 @@ async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open()
     let global_rl_key = codewire_server_core::hot_cache::global_rate_limit_overrides_key();
 
     cache.set_json(&ent_key, &entitlements, 15).await;
-    cache.set_raw(&member_key, "owner", 15).await;
+    cache
+        .set_json(
+            &member_key,
+            &codewire_server_core::hot_cache::CachedOrgMember {
+                org_id: org_id.into(),
+                user_id: user_id.into(),
+                role: "owner".into(),
+            },
+            15,
+        )
+        .await;
     cache.set_json(&user_rl_key, &user_ov, 15).await;
     cache.set_json(global_rl_key, &global_ov, 15).await;
 
@@ -701,6 +716,37 @@ async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open()
             ..
         }
     ));
+
+    // 2b. Mismatched org_id in cached entitlements fails closed to Postgres.
+    let mut wrong_ent = entitlements.clone();
+    wrong_ent.org_id = "org-other".into();
+    cache.set_json(&ent_key, &wrong_ent, 15).await;
+    assert!(
+        load_create_org_admission_context_with_cache(&closed_pool, &user, org_id, Some(&cache))
+            .await
+            .is_err(),
+        "mismatched CachedOrgEntitlements org_id must fail closed to Postgres"
+    );
+    cache.set_json(&ent_key, &entitlements, 15).await;
+
+    // 2c. Mismatched user_id in cached org membership fails closed to Postgres.
+    cache
+        .set_json(
+            &member_key,
+            &codewire_server_core::hot_cache::CachedOrgMember {
+                org_id: org_id.into(),
+                user_id: "user-other".into(),
+                role: "owner".into(),
+            },
+            15,
+        )
+        .await;
+    assert!(
+        load_create_org_admission_context_with_cache(&closed_pool, &user, org_id, Some(&cache))
+            .await
+            .is_err(),
+        "mismatched CachedOrgMember user_id must fail closed to Postgres"
+    );
 
     // 3. Explicit invalidation of org entitlements forces immediate DB fallback.
     cache

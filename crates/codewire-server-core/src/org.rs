@@ -44,10 +44,18 @@ pub async fn org_admits_streams_with_cache(
 ) -> Result<bool, sqlx::Error> {
     let key = crate::hot_cache::org_active_key(org_id);
     if let Some(cache) = cache
-        && let Some(raw) = cache.get_raw(crate::hot_cache::NS_ORG_ACTIVE, &key).await
-        && raw == "1"
+        && let Some(cached) = cache
+            .get_json::<crate::hot_cache::CachedOrgActive>(crate::hot_cache::NS_ORG_ACTIVE, &key)
+            .await
     {
-        return Ok(true);
+        if cached.org_id != org_id {
+            tracing::warn!(
+                org_id,
+                "valkey hot cache org_active key mismatch; failing closed to postgres"
+            );
+        } else if cached.admits(org_id) {
+            return Ok(true);
+        }
     }
     let active: Option<bool> =
         sqlx::query_scalar("SELECT deletion_state = 'active' FROM organizations WHERE id = $1")
@@ -57,7 +65,14 @@ pub async fn org_admits_streams_with_cache(
     let admits = active == Some(true);
     if admits && let Some(cache) = cache {
         cache
-            .set_raw(&key, "1", crate::hot_cache::ORG_ACTIVE_TTL_SECS)
+            .set_json(
+                &key,
+                &crate::hot_cache::CachedOrgActive {
+                    org_id: org_id.to_owned(),
+                    active: true,
+                },
+                crate::hot_cache::ORG_ACTIVE_TTL_SECS,
+            )
             .await;
     }
     Ok(admits)
@@ -100,10 +115,18 @@ pub async fn user_org_role_with_cache(
 
     let key = crate::hot_cache::org_member_key(org_id, &user.user_id);
     if let Some(cache) = cache
-        && let Some(role) = cache.get_raw(crate::hot_cache::NS_ORG_MEMBER, &key).await
-        && !role.is_empty()
+        && let Some(cached) = cache
+            .get_json::<crate::hot_cache::CachedOrgMember>(crate::hot_cache::NS_ORG_MEMBER, &key)
+            .await
     {
-        return Ok(Some(role));
+        if cached.matches(org_id, &user.user_id) {
+            return Ok(Some(cached.role));
+        }
+        tracing::warn!(
+            org_id,
+            user_id = %user.user_id,
+            "valkey hot cache org membership key mismatch; failing closed to postgres"
+        );
     }
 
     let role: Option<String> =
@@ -116,7 +139,15 @@ pub async fn user_org_role_with_cache(
 
     if let (Some(cache), Some(role_val)) = (cache, role.as_deref()) {
         cache
-            .set_raw(&key, role_val, crate::hot_cache::ORG_MEMBER_TTL_SECS)
+            .set_json(
+                &key,
+                &crate::hot_cache::CachedOrgMember {
+                    org_id: org_id.to_owned(),
+                    user_id: user.user_id.clone(),
+                    role: role_val.to_owned(),
+                },
+                crate::hot_cache::ORG_MEMBER_TTL_SECS,
+            )
             .await;
     }
 

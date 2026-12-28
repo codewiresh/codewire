@@ -107,11 +107,11 @@ async fn cross_replica_valkey_route_cache_resolves_and_invalidates_in_o1() {
         if store
             .lock()
             .unwrap()
-            .contains_key("cw:metal:route:env:env-1")
+            .contains_key("cw:metal:route:env:v2:env-1")
             && store
                 .lock()
                 .unwrap()
-                .contains_key("cw:metal:route:vm:sandbox-env-1")
+                .contains_key("cw:metal:route:vm:v2:sandbox-env-1")
         {
             break;
         }
@@ -137,7 +137,7 @@ async fn cross_replica_valkey_route_cache_resolves_and_invalidates_in_o1() {
         if !store
             .lock()
             .unwrap()
-            .contains_key("cw:metal:route:vm:sandbox-env-1")
+            .contains_key("cw:metal:route:vm:v2:sandbox-env-1")
         {
             break;
         }
@@ -149,8 +149,102 @@ async fn cross_replica_valkey_route_cache_resolves_and_invalidates_in_o1() {
         !store
             .lock()
             .unwrap()
-            .contains_key("cw:metal:route:vm:sandbox-env-1")
+            .contains_key("cw:metal:route:vm:v2:sandbox-env-1")
     );
+}
+
+#[tokio::test]
+async fn route_cache_rejects_mismatched_env_or_vm_key_binding() {
+    let (port, store) = spawn_mock_valkey().await;
+    let ep = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let cache = MetalRouteCache::new(Some(ep));
+
+    // Poison Valkey with another tenant's env_id / vm_id payload under env-target / vm-target.
+    store.lock().unwrap().insert(
+        "cw:metal:route:env:v2:env-target".into(),
+        encode_env_route("env-other", "sandbox-env-other", "metal-ams-9"),
+    );
+    store.lock().unwrap().insert(
+        "cw:metal:route:vm:v2:sandbox-target".into(),
+        encode_vm_route("sandbox-other", "metal-ams-9"),
+    );
+
+    assert_eq!(
+        cache.lookup_env("env-target").await,
+        None,
+        "mismatched env_id in route payload must fail closed"
+    );
+    assert_eq!(
+        cache.lookup_vm("sandbox-target").await,
+        None,
+        "mismatched vm_id in route payload must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn valkey_route_client_cancelled_round_trip_drops_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let connections = Arc::new(AtomicUsize::new(0));
+
+    let seen_bg = Arc::clone(&seen_a);
+    let release_bg = Arc::clone(&release_a);
+    let conns_bg = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            conns_bg.fetch_add(1, Ordering::SeqCst);
+            let seen_a = Arc::clone(&seen_bg);
+            let release_a = Arc::clone(&release_bg);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                while let Some(args) = read_resp_command(&mut reader).await {
+                    let key = args.get(1).map(String::as_str).unwrap_or_default();
+                    let reply = match key {
+                        "key-a" => {
+                            seen_a.notify_one();
+                            release_a.notified().await;
+                            "$7\r\nvalue-a\r\n"
+                        }
+                        "key-b" => "$7\r\nvalue-b\r\n",
+                        _ => "$-1\r\n",
+                    };
+                    if w.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let ep = ValkeyEndpoint::parse(&format!("valkey://127.0.0.1:{port}"), None).unwrap();
+    let client = Arc::new(ValkeyRouteClient::with_pool_size(ep, 1));
+
+    // Warm the single pooled slot.
+    assert_eq!(client.get("warm").await, None);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    // Cancel caller A mid-flight after server receives GET key-a.
+    let client_a = Arc::clone(&client);
+    let handle = tokio::spawn(async move { client_a.get("key-a").await });
+    seen_a.notified().await;
+    handle.abort();
+    let _ = handle.await;
+    release_a.notify_one();
+
+    // Caller B must reconnect on a fresh socket and receive value-b, never value-a.
+    assert_eq!(client.get("key-b").await.as_deref(), Some("value-b"));
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "cancelled route cache round_trip must drop the socket"
+    );
+
+    server.abort();
 }
 
 #[tokio::test]

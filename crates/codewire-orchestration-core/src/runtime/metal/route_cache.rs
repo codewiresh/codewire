@@ -32,8 +32,8 @@ const ROUTE_CACHE_VALKEY_TTL_SECS: u64 = 3_600;
 const ROUTE_CACHE_VALKEY_IO_TIMEOUT: Duration = Duration::from_millis(150);
 const ROUTE_CACHE_VALKEY_POOL_SIZE: usize = 4;
 const ROUTE_CACHE_BG_WRITE_CONCURRENCY: usize = 64;
-const KEY_PREFIX_VM: &str = "cw:metal:route:vm:";
-const KEY_PREFIX_ENV: &str = "cw:metal:route:env:";
+const KEY_PREFIX_VM: &str = "cw:metal:route:vm:v2:";
+const KEY_PREFIX_ENV: &str = "cw:metal:route:env:v2:";
 
 #[derive(Clone, Debug)]
 struct LocalVmEntry {
@@ -115,7 +115,10 @@ impl MetalRouteCache {
                 },
             );
         }
-        self.spawn_valkey_set(format!("{KEY_PREFIX_VM}{vm_id}"), node_name.to_owned());
+        self.spawn_valkey_set(
+            format!("{KEY_PREFIX_VM}{vm_id}"),
+            encode_vm_route(vm_id, node_name),
+        );
     }
 
     /// Record `env_id -> (vm_id, node_name)` and `vm_id -> node_name` in memory
@@ -146,9 +149,12 @@ impl MetalRouteCache {
         }
         self.spawn_valkey_set(
             format!("{KEY_PREFIX_ENV}{env_id}"),
-            encode_env_route(vm_id, node_name),
+            encode_env_route(env_id, vm_id, node_name),
         );
-        self.spawn_valkey_set(format!("{KEY_PREFIX_VM}{vm_id}"), node_name.to_owned());
+        self.spawn_valkey_set(
+            format!("{KEY_PREFIX_VM}{vm_id}"),
+            encode_vm_route(vm_id, node_name),
+        );
     }
 
     /// Synchronous in-memory lookup for `vm_id -> node_name`.
@@ -182,21 +188,25 @@ impl MetalRouteCache {
             return Some(node);
         }
         let valkey = self.valkey.as_ref()?;
-        let node = valkey.get(&format!("{KEY_PREFIX_VM}{vm_id}")).await?;
-        if !node.is_empty() {
-            let now = Instant::now();
-            let mut maps = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-            maps.trim_if_needed(now);
-            maps.vm_to_node.insert(
-                vm_id.to_owned(),
-                LocalVmEntry {
-                    node_name: node.clone(),
-                    recorded_at: now,
-                },
+        let raw = valkey.get(&format!("{KEY_PREFIX_VM}{vm_id}")).await?;
+        let Some(node) = decode_vm_route(&raw, vm_id) else {
+            tracing::warn!(
+                vm_id,
+                "metal-v2 route cache vm entry key mismatch or malformed; ignoring"
             );
-            return Some(node);
-        }
-        None
+            return None;
+        };
+        let now = Instant::now();
+        let mut maps = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        maps.trim_if_needed(now);
+        maps.vm_to_node.insert(
+            vm_id.to_owned(),
+            LocalVmEntry {
+                node_name: node.clone(),
+                recorded_at: now,
+            },
+        );
+        Some(node)
     }
 
     /// Lookup `env_id -> (vm_id, node_name)`, checking local memory first then
@@ -207,7 +217,13 @@ impl MetalRouteCache {
         }
         let valkey = self.valkey.as_ref()?;
         let raw = valkey.get(&format!("{KEY_PREFIX_ENV}{env_id}")).await?;
-        let (vm_id, node_name) = decode_env_route(&raw)?;
+        let Some((vm_id, node_name)) = decode_env_route(&raw, env_id) else {
+            tracing::warn!(
+                env_id,
+                "metal-v2 route cache env entry key mismatch or malformed; ignoring"
+            );
+            return None;
+        };
         let now = Instant::now();
         {
             let mut maps = self.local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -312,13 +328,32 @@ pub(super) fn endpoint_index_by_node_name(
     endpoints.iter().position(|ep| ep.node_name == trimmed)
 }
 
-fn encode_env_route(vm_id: &str, node_name: &str) -> String {
+fn encode_vm_route(vm_id: &str, node_name: &str) -> String {
     format!("{vm_id}\t{node_name}")
 }
 
-fn decode_env_route(raw: &str) -> Option<(String, String)> {
-    let (vm_id, node_name) = raw.split_once('\t')?;
-    if vm_id.is_empty() || node_name.is_empty() {
+fn decode_vm_route(raw: &str, expected_vm_id: &str) -> Option<String> {
+    let (stored_vm_id, node_name) = raw.split_once('\t')?;
+    if stored_vm_id != expected_vm_id || node_name.is_empty() || node_name.contains('\t') {
+        return None;
+    }
+    Some(node_name.to_owned())
+}
+
+fn encode_env_route(env_id: &str, vm_id: &str, node_name: &str) -> String {
+    format!("{env_id}\t{vm_id}\t{node_name}")
+}
+
+fn decode_env_route(raw: &str, expected_env_id: &str) -> Option<(String, String)> {
+    let mut parts = raw.split('\t');
+    let stored_env_id = parts.next()?;
+    let vm_id = parts.next()?;
+    let node_name = parts.next()?;
+    if parts.next().is_some()
+        || stored_env_id != expected_env_id
+        || vm_id.is_empty()
+        || node_name.is_empty()
+    {
         return None;
     }
     Some((vm_id.to_owned(), node_name.to_owned()))
@@ -360,9 +395,12 @@ struct ValkeyRouteClient {
 
 impl ValkeyRouteClient {
     fn new(endpoint: ValkeyEndpoint) -> Self {
-        let slots = (0..ROUTE_CACHE_VALKEY_POOL_SIZE)
-            .map(|_| tokio::sync::Mutex::new(None))
-            .collect();
+        Self::with_pool_size(endpoint, ROUTE_CACHE_VALKEY_POOL_SIZE)
+    }
+
+    fn with_pool_size(endpoint: ValkeyEndpoint, pool_size: usize) -> Self {
+        let count = pool_size.max(1);
+        let slots = (0..count).map(|_| tokio::sync::Mutex::new(None)).collect();
         Self {
             endpoint,
             slots,
@@ -404,24 +442,29 @@ impl ValkeyRouteClient {
             % self.slots.len();
         let mut guard = self.slots[slot_idx].lock().await;
         for attempt in 0..2 {
-            let reused = guard.is_some();
-            if guard.is_none() {
-                *guard = Some(self.connect().await?);
-            }
-            let conn = guard.as_mut().expect("connection slot initialized above");
-            match tokio::time::timeout(ROUTE_CACHE_VALKEY_IO_TIMEOUT, send_and_read(conn, cmd))
+            // Take ownership before any I/O await so dropping/cancelling this
+            // future closes the socket instead of returning a half-read
+            // connection to the pool.
+            let (mut conn, reused) = match guard.take() {
+                Some(conn) => (conn, true),
+                None => (self.connect().await?, false),
+            };
+            match tokio::time::timeout(ROUTE_CACHE_VALKEY_IO_TIMEOUT, send_and_read(&mut conn, cmd))
                 .await
             {
-                Ok(Ok(reply)) => return Ok(reply),
+                Ok(Ok(reply)) => {
+                    *guard = Some(conn);
+                    return Ok(reply);
+                }
                 Ok(Err(err)) => {
-                    *guard = None;
+                    drop(conn);
                     if reused && attempt == 0 {
                         continue;
                     }
                     return Err(err);
                 }
                 Err(_) => {
-                    *guard = None;
+                    drop(conn);
                     return Err("valkey route cache timeout".to_owned());
                 }
             }
