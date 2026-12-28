@@ -664,6 +664,20 @@ impl crate::egress::interception_ca::InterceptionCaSource for Cas {
     }
 }
 
+struct FailingCas(crate::egress::interception_ca::CaUnavailable);
+
+#[async_trait::async_trait]
+impl crate::egress::interception_ca::InterceptionCaSource for FailingCas {
+    async fn ensure(
+        &self,
+        pod_uid: &str,
+        pod_name: &str,
+    ) -> Result<Vec<u8>, crate::egress::interception_ca::CaUnavailable> {
+        assert_eq!((pod_uid, pod_name), (GUEST_UID, GUEST));
+        Err(self.0)
+    }
+}
+
 /// Admit, with interception on or off and `cas` as the CA source.
 async fn admit_intercepting(interception: bool, cas: &Arc<Cas>) -> (StatusCode, Value) {
     let cluster = Cluster::healthy();
@@ -703,6 +717,31 @@ async fn an_intercepting_guest_whose_ca_cannot_be_had_is_refused_never_admitted_
     let (status, body) = admit_intercepting(true, &cas).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.get("caCertificateDer").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn denied_or_rate_limited_interception_ca_returns_non_5xx_error() {
+    for (err, expected_status, expected_code) in [
+        (
+            crate::egress::interception_ca::CaUnavailable::Denied,
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        ),
+        (
+            crate::egress::interception_ca::CaUnavailable::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "resource_exhausted",
+        ),
+    ] {
+        let cluster = Cluster::healthy();
+        let mut state = state(&cluster, Arc::new(Unbound), None);
+        state.interception = true;
+        state.interception_cas = Some(Arc::new(FailingCas(err)));
+        let app = codewire_server_core::connect::connect_router(egress_router(Arc::new(state)));
+        let (status, body) = call_app(app, "Admit", admit_body()).await;
+        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(body["code"], expected_code, "{body}");
+    }
 }
 
 #[tokio::test]

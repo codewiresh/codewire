@@ -48,6 +48,10 @@ pub enum CaUnavailable {
     Token,
     #[error("the credential service could not be reached")]
     Connect,
+    #[error("the credential service denied the interception CA")]
+    Denied,
+    #[error("interception CA requests are rate-limited")]
+    RateLimited,
     #[error("the credential service refused or failed the request")]
     Refused,
     #[error("the credential service's certificate is empty or too large")]
@@ -136,6 +140,19 @@ fn is_transport_retryable(status: &tonic::Status) -> bool {
     )
 }
 
+fn classify_ensure_status(status: &tonic::Status, generation: u64) -> EnsureAttemptError {
+    if is_transport_retryable(status) {
+        return EnsureAttemptError::RetryableStatus { generation };
+    }
+    match status.code() {
+        tonic::Code::PermissionDenied | tonic::Code::NotFound | tonic::Code::FailedPrecondition => {
+            EnsureAttemptError::Denied
+        }
+        tonic::Code::ResourceExhausted => EnsureAttemptError::RateLimited,
+        _ => EnsureAttemptError::Refused,
+    }
+}
+
 fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
@@ -149,9 +166,12 @@ fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
     base + Duration::from_millis(jitter_ms)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnsureAttemptError {
     Connect,
     RetryableStatus { generation: u64 },
+    Denied,
+    RateLimited,
     Refused,
 }
 
@@ -170,6 +190,8 @@ where
     loop {
         match attempt_op().await {
             Ok(der) => return Ok(der),
+            Err(EnsureAttemptError::Denied) => return Err(CaUnavailable::Denied),
+            Err(EnsureAttemptError::RateLimited) => return Err(CaUnavailable::RateLimited),
             Err(EnsureAttemptError::Refused) => return Err(CaUnavailable::Refused),
             Err(EnsureAttemptError::Connect) => {
                 if attempt >= base_delays.len() {
@@ -211,16 +233,48 @@ impl InterceptionCaSource for RelayInterceptionCas {
             || {
                 let bearer = bearer.clone();
                 async move {
-                    let (generation, channel) = self
-                        .channel()
-                        .await
-                        .map_err(|_| EnsureAttemptError::Connect)?;
+                    let (generation, channel) = match self.channel().await {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            tracing::warn!(
+                                pod_uid,
+                                pod_name,
+                                "failed to connect to credential service for interception CA"
+                            );
+                            return Err(EnsureAttemptError::Connect);
+                        }
+                    };
                     match Self::send_ensure(channel, pod_uid, pod_name, bearer).await {
                         Ok(der) => Ok(der),
-                        Err(status) if is_transport_retryable(&status) => {
-                            Err(EnsureAttemptError::RetryableStatus { generation })
+                        Err(status) => {
+                            let classified = classify_ensure_status(&status, generation);
+                            match classified {
+                                EnsureAttemptError::Denied => tracing::info!(
+                                    pod_uid,
+                                    pod_name,
+                                    grpc_code = ?status.code(),
+                                    grpc_message = %status.message(),
+                                    "credential service denied interception CA"
+                                ),
+                                EnsureAttemptError::RateLimited => tracing::warn!(
+                                    pod_uid,
+                                    pod_name,
+                                    grpc_code = ?status.code(),
+                                    grpc_message = %status.message(),
+                                    "credential service rate-limited interception CA"
+                                ),
+                                EnsureAttemptError::RetryableStatus { .. }
+                                | EnsureAttemptError::Refused
+                                | EnsureAttemptError::Connect => tracing::warn!(
+                                    pod_uid,
+                                    pod_name,
+                                    grpc_code = ?status.code(),
+                                    grpc_message = %status.message(),
+                                    "credential service failed interception CA request"
+                                ),
+                            }
+                            Err(classified)
                         }
-                        Err(_) => Err(EnsureAttemptError::Refused),
                     }
                 }
             },
@@ -409,5 +463,67 @@ mod tests {
             status_resets.load(Ordering::SeqCst),
             1 + ENSURE_RETRY_BASE_DELAYS.len()
         );
+    }
+
+    #[test]
+    fn grpc_status_classification_separates_denial_rate_limit_and_upstream_failure() {
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::permission_denied("denied"), 1),
+            EnsureAttemptError::Denied
+        );
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::not_found("gone"), 1),
+            EnsureAttemptError::Denied
+        );
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::failed_precondition("terminating"), 1),
+            EnsureAttemptError::Denied
+        );
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::resource_exhausted("rate limited"), 1),
+            EnsureAttemptError::RateLimited
+        );
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::unavailable("down"), 7),
+            EnsureAttemptError::RetryableStatus { generation: 7 }
+        );
+        assert_eq!(
+            classify_ensure_status(&tonic::Status::unauthenticated("bad token"), 1),
+            EnsureAttemptError::Refused
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_and_rate_limited_fail_immediately_without_retry_or_reset() {
+        for (attempt_err, expected) in [
+            (EnsureAttemptError::Denied, CaUnavailable::Denied),
+            (EnsureAttemptError::RateLimited, CaUnavailable::RateLimited),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let resets = Arc::new(AtomicUsize::new(0));
+            let started = tokio::time::Instant::now();
+            let result = retry_ensure_with(
+                &ENSURE_RETRY_BASE_DELAYS,
+                {
+                    let attempts = Arc::clone(&attempts);
+                    move || {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        async move { Err(attempt_err) }
+                    }
+                },
+                {
+                    let resets = Arc::clone(&resets);
+                    move |_| {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                        async {}
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result, Err(expected));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(resets.load(Ordering::SeqCst), 0);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
     }
 }

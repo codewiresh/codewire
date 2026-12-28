@@ -408,19 +408,19 @@ impl Session {
         )
     }
 
-    /// A replaced session just goes. A drained one ends UNAVAILABLE, which
-    /// cw-egress opens again after its first backoff, on a replica that has
-    /// the epochs: this one's relays left when the drain began (#6099). The
-    /// status waits behind any answer still queued, as a frame would, since
-    /// a clean end would only reopen within 2 s.
+    /// A replaced session just goes. A drained one ends cleanly (dropping
+    /// `self.output` after any already-buffered response frames flush) so
+    /// routine orchestration rollouts produce zero `FrontDoorSession` 503
+    /// spikes; cw-egress treats the clean EOF as `SessionEnd::Clean` and
+    /// reconnects with jitter (`random_below(2s)` for healthy sessions,
+    /// exponential backoff otherwise) to a live replica after `preStop` has
+    /// removed this Pod from Endpoints.
     async fn stopped(&self) {
         if self.draining.is_cancelled() {
             tracing::info!(
                 event = "front_door_session_drained",
-                "a front-door session ended for this replica's drain"
+                "a front-door session ended cleanly for this replica's drain"
             );
-            let status = Status::unavailable("this orchestration replica is draining");
-            let _ = tokio::time::timeout(STALL, self.output.send(Err(status))).await;
         }
     }
 

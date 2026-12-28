@@ -639,7 +639,7 @@ fn replica(front_doors: &Arc<FrontDoorEpochs>, draining: &CancellationToken) -> 
 }
 
 /// A rollout (#6099): the old replica's drain moves the relays, so its
-/// session ends UNAVAILABLE at once and lets go of its upstream, and the
+/// session ends cleanly (zero 503 error) and lets go of its upstream, and the
 /// session cw-egress opens again is served by the next replica.
 #[tokio::test]
 async fn a_front_door_request_is_served_across_a_drain() {
@@ -661,7 +661,10 @@ async fn a_front_door_request_is_served_across_a_drain() {
 
     old_draining.cancel();
     let end = bounded(before.next()).await.unwrap();
-    assert_eq!(end["error"]["code"], "unavailable", "{end}");
+    assert!(
+        end.get("error").is_none(),
+        "expected clean drain end, got {end}"
+    );
     bounded(old.ended.cancelled()).await;
 
     let new_epochs = Arc::new(FrontDoorEpochs::default());
@@ -712,7 +715,10 @@ async fn a_request_waiting_between_epochs_is_answered_when_the_drain_begins() {
         "{message:?}"
     );
     let end = live.next().await.unwrap();
-    assert_eq!(end["error"]["code"], "unavailable", "{end}");
+    assert!(
+        end.get("error").is_none(),
+        "expected clean drain end, got {end}"
+    );
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 

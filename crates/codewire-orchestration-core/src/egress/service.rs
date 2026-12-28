@@ -889,7 +889,13 @@ impl EgressServiceState {
         source
             .ensure(&guest.uid, &guest.name)
             .await
-            .map_err(|error| unavailable("get the interception CA", error))
+            .map_err(|error| match error {
+                crate::egress::interception_ca::CaUnavailable::Denied => denied(),
+                crate::egress::interception_ca::CaUnavailable::RateLimited => {
+                    ConnectError::resource_exhausted("interception CA requests are rate-limited")
+                }
+                other => unavailable("get the interception CA", other),
+            })
     }
 
     /// Orchestration's own record of whether `guest` is bound, and to what.

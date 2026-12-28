@@ -116,6 +116,11 @@ impl Interception {
         }
         let now = Instant::now();
         if !self.callers.admit(&caller, now) || !self.pods.admit(&pod_uid, now) {
+            tracing::warn!(
+                caller = %caller,
+                pod_uid = %pod_uid,
+                "interception CA request rate-limited"
+            );
             return Err(Status::resource_exhausted(
                 "interception CA requests are rate-limited",
             ));
@@ -124,7 +129,23 @@ impl Interception {
             .cas
             .ensure(&request.pod_uid, &request.pod_name)
             .await
-            .map_err(|error| error.status())?;
+            .map_err(|error| {
+                match error {
+                    InterceptionCaError::Unavailable => tracing::warn!(
+                        pod_uid = %pod_uid,
+                        error = %error,
+                        "interception CA unavailable"
+                    ),
+                    InterceptionCaError::Denied | InterceptionCaError::InvalidKey => {
+                        tracing::debug!(
+                            pod_uid = %pod_uid,
+                            error = %error,
+                            "interception CA refused"
+                        );
+                    }
+                }
+                error.status()
+            })?;
         Ok(EnsureInterceptionCaResponse { ca_certificate_der })
     }
 

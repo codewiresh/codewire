@@ -992,16 +992,8 @@ impl OciImageCacheState {
 
     fn load_ready(&self, key: &str, normalized_ref: &str) -> Option<CachedOciImage> {
         let dir = self.dir_for_key(key);
-        let record_path = dir.join("record.json");
-        let disk_path = dir.join("image.raw");
-        if !record_path.is_file() || !disk_path.is_file() {
-            return None;
-        }
-        let raw = fs::read(&record_path).ok()?;
-        let record: CustomImageDiskRecord = serde_json::from_slice(&raw).ok()?;
-        if record.build_id.trim().is_empty() {
-            return None;
-        }
+        let admitted = codewire_local_vmm::image_disk::admit_custom(&dir, None).ok()?;
+        let record = admitted.record;
         let parsed_rec = RegistryReference::parse_normalized(&record.image_reference).ok()?;
         let parsed_req = RegistryReference::parse_normalized(normalized_ref).ok()?;
         if parsed_rec != parsed_req {
@@ -3124,19 +3116,19 @@ impl HostedGuestVmmBackend {
                     })?
                 };
                 let final_dir = self.oci_image_cache.dir_for_key(key);
-                if final_dir.exists() && !replace_existing {
-                    if let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref) {
-                        return Ok(existing);
-                    }
-                } else {
-                    swap_oci_cache_dir(
-                        &self.oci_image_cache.staging_root,
-                        &target_dir,
-                        &final_dir,
-                        key,
-                        seq,
-                    )?;
+                if final_dir.exists()
+                    && !replace_existing
+                    && let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref)
+                {
+                    return Ok(existing);
                 }
+                swap_oci_cache_dir(
+                    &self.oci_image_cache.staging_root,
+                    &target_dir,
+                    &final_dir,
+                    key,
+                    seq,
+                )?;
                 tracing::info!(
                     image = %sealed_record.image_reference,
                     build_id = %sealed_record.build_id,
@@ -7062,6 +7054,61 @@ mod tests {
         assert!(!cache.dir_for_key("key-1").exists());
         assert!(cache.dir_for_key("key-2").exists());
         assert!(cache.dir_for_key("key-3").exists());
+    }
+
+    #[test]
+    fn oci_image_cache_load_ready_rejects_unsealed_or_truncated_image_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = OciImageCacheState::new(
+            dir.path().join("oci-images"),
+            dir.path().join("oci-images-staging"),
+            230_000,
+            4,
+        );
+        let key = OciImageCacheState::key_for("docker.io/library/ubuntu:24.04");
+        let entry_dir = cache.dir_for_key(&key);
+        fs::create_dir_all(&entry_dir).unwrap();
+        let disk_path = entry_dir.join("image.raw");
+        let record_path = entry_dir.join("record.json");
+        let record = CustomImageDiskRecord {
+            format_version: codewire_local_vmm::image_disk::IMAGE_DISK_FORMAT_VERSION,
+            build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            image_reference: "docker.io/library/ubuntu:24.04".to_owned(),
+            disk_bytes: 4096,
+            erofs_layers: Vec::new(),
+        };
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Writable image.raw must be rejected so startup never stages an unsealed disk.
+        fs::write(&disk_path, vec![0x11_u8; 4096]).unwrap();
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            cache
+                .load_ready(&key, "docker.io/library/ubuntu:24.04")
+                .is_none(),
+            "writable image.raw must not be admitted as ready"
+        );
+
+        // Truncated read-only image.raw must also be rejected.
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&disk_path, vec![0x11_u8; 1024]).unwrap();
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            cache
+                .load_ready(&key, "docker.io/library/ubuntu:24.04")
+                .is_none(),
+            "size-mismatched image.raw must not be admitted as ready"
+        );
+
+        // Properly sealed 0o444 image.raw matching record.disk_bytes is admitted.
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&disk_path, vec![0x11_u8; 4096]).unwrap();
+        fs::set_permissions(&disk_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let loaded = cache
+            .load_ready(&key, "docker.io/library/ubuntu:24.04")
+            .expect("sealed 0o444 cache entry must load");
+        assert_eq!(loaded.build_id, "0123456789abcdef0123456789abcdef");
     }
 
     #[test]

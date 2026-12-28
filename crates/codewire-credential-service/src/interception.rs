@@ -640,14 +640,24 @@ async fn check_intercepted_pod<R: PodReader, M: MetalVmReader>(
                 });
             }
             MetalVmRead::NotFound => false,
-            MetalVmRead::Unavailable => true,
+            MetalVmRead::Unavailable => {
+                tracing::warn!(
+                    pod_uid,
+                    pod_name,
+                    "metal-v2 VM lookup unavailable during interception CA check"
+                );
+                true
+            }
         };
         return match pods.check(pod_uid, pod_name).await {
             Ok(checked) => Ok(checked),
             Err(PodRefusal::NotFoundOrOtherUid) if metal_unavailable => {
                 Err(InterceptionCaError::Unavailable)
             }
-            Err(refusal) => Err(pod_refusal(refusal)),
+            Err(refusal) => {
+                log_pod_refusal(pod_uid, pod_name, refusal);
+                Err(pod_refusal(refusal))
+            }
         };
     }
 
@@ -660,10 +670,46 @@ async fn check_intercepted_pod<R: PodReader, M: MetalVmReader>(
                 name,
                 restoring: false,
             }),
-            MetalVmRead::NotFound => Err(InterceptionCaError::Denied),
-            MetalVmRead::Unavailable => Err(InterceptionCaError::Unavailable),
+            MetalVmRead::NotFound => {
+                tracing::debug!(
+                    pod_uid,
+                    pod_name,
+                    "interception CA denied: pod not found in Kubernetes or metal-v2"
+                );
+                Err(InterceptionCaError::Denied)
+            }
+            MetalVmRead::Unavailable => {
+                tracing::warn!(
+                    pod_uid,
+                    pod_name,
+                    "metal-v2 VM lookup unavailable after Kubernetes pod not found"
+                );
+                Err(InterceptionCaError::Unavailable)
+            }
         },
-        Err(refusal) => Err(pod_refusal(refusal)),
+        Err(refusal) => {
+            log_pod_refusal(pod_uid, pod_name, refusal);
+            Err(pod_refusal(refusal))
+        }
+    }
+}
+
+fn log_pod_refusal(pod_uid: &str, pod_name: &str, refusal: PodRefusal) {
+    match refusal {
+        PodRefusal::Unavailable => tracing::warn!(
+            pod_uid,
+            pod_name,
+            reason = %refusal,
+            "interception CA check failed: upstream Kubernetes API unavailable"
+        ),
+        PodRefusal::NotFoundOrOtherUid | PodRefusal::NotBrokerMode | PodRefusal::Terminating => {
+            tracing::debug!(
+                pod_uid,
+                pod_name,
+                reason = %refusal,
+                "interception CA denied for pod"
+            );
+        }
     }
 }
 
@@ -681,7 +727,15 @@ impl<R: PodReader + 'static, M: MetalVmReader + 'static> InterceptionCas
             .store
             .ensure_interception_ca_opened(checked.intercepted())
             .await
-            .map_err(store_error)?;
+            .map_err(|err| {
+                tracing::warn!(
+                    pod_uid,
+                    pod_name,
+                    error = %err,
+                    "credential store failed to ensure interception CA"
+                );
+                store_error(err)
+            })?;
         if let Some((environment_id, ca)) = ensured.opened {
             self.cache.insert(
                 pod_uid.to_owned(),

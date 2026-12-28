@@ -1805,11 +1805,24 @@ fn move_or_clone_file(src: &Path, dst: &Path, mode: u32) -> Result<(), PodRuntim
     Ok(())
 }
 
+fn is_sealed_shared_ro_metadata(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let owner_ok = if euid == 0 {
+        meta.uid() == 0
+    } else {
+        meta.uid() == 0 || meta.uid() == euid
+    };
+    meta.file_type().is_file() && owner_ok && (meta.mode() & 0o7777) == 0o444
+}
+
 /// Returns `true` when `path` is a regular file sealed read-only and
 /// world-readable (`0o444`, no write bits) so it can be hardlinked directly
 /// into a per-VM `engine_root` without cloning, fsync, or per-VM `chown`.
 fn is_sealed_shared_ro_file(path: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
@@ -1821,41 +1834,68 @@ fn is_sealed_shared_ro_file(path: &Path) -> bool {
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    let owner_ok = if euid == 0 {
-        meta.uid() == 0
-    } else {
-        meta.uid() == 0 || meta.uid() == euid
-    };
-    meta.file_type().is_file() && owner_ok && (meta.mode() & 0o7777) == 0o444
+    is_sealed_shared_ro_metadata(&meta)
 }
 
 /// Stage a cached sealed custom OCI image disk (`image.raw` + `record.json`)
 /// into `<engine_root>/image-disks/custom/`.
 ///
-/// When the sealed source files are `0o444` read-only, hardlinks them directly
-/// (zero clone, zero fsync, shared kernel page cache) and omits them from
-/// `created_paths` so the caller never `chown`s the shared root-owned inode.
-/// Falls back to unsynced CoW reflink/copy + `0o400` on cross-device or
-/// legacy `0o400` caches (#8109).
+/// Pins `cache_dir` once via an open directory descriptor (`O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`) and resolves both `image.raw` and `record.json`
+/// relative to that pinned descriptor so a concurrent cache-directory swap
+/// during node startup or refresh can never mix `image.raw` and `record.json`
+/// from different builds. When the sealed source files are `0o444` read-only,
+/// hardlinks them directly (zero clone, zero fsync, shared kernel page cache)
+/// and omits them from `created_paths` so the caller never `chown`s the shared
+/// root-owned inode. Falls back to unsynced CoW reflink/copy + `0o400` on
+/// cross-device or legacy `0o400` caches (#8109).
 pub fn stage_custom_oci_image_disk(
     cache_dir: &Path,
     engine_root: &Path,
 ) -> Result<(PathBuf, Vec<PathBuf>), PodRuntimeError> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let cache_dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(cache_dir)?;
     let image_disks_dir = ensure_private_dir(&engine_root.join("image-disks"))?;
     let custom_dir = ensure_private_dir(&image_disks_dir.join("custom"))?;
+    let custom_dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&custom_dir)?;
     let mut created_paths = vec![image_disks_dir, custom_dir.clone()];
     for file_name in ["image.raw", "record.json"] {
-        let src_path = cache_dir.join(file_name);
         let dst_path = custom_dir.join(file_name);
         if dst_path.exists() {
             continue;
         }
-        if is_sealed_shared_ro_file(&src_path) && fs::hard_link(&src_path, &dst_path).is_ok() {
+        let src_fd = rustix::fs::openat(
+            cache_dir_fd.as_fd(),
+            file_name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let src = File::from(src_fd);
+        let meta = src.metadata()?;
+        if is_sealed_shared_ro_metadata(&meta)
+            && rustix::fs::linkat(
+                cache_dir_fd.as_fd(),
+                file_name,
+                custom_dir_fd.as_fd(),
+                file_name,
+                rustix::fs::AtFlags::empty(),
+            )
+            .is_ok()
+        {
             continue;
         }
-        let src = File::open(&src_path)?;
         let (_target, _mode) =
             crate::fs_clone::clone_or_copy_unsynced(&src, &dst_path, |_| Ok(()))?;
         fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o400))?;
@@ -2833,6 +2873,16 @@ mod tests {
         assert!(
             !created_oci.contains(&dst_image) && !created_oci.contains(&dst_record),
             "hardlinked shared RO files must not be returned for per-VM chown"
+        );
+
+        // Symlinked cache_dir must be refused fail-closed via O_NOFOLLOW.
+        let symlink_cache = dir.path().join("oci-cache-link");
+        std::os::unix::fs::symlink(&oci_cache, &symlink_cache).unwrap();
+        let engine_root_sym = dir.path().join("engine-sym");
+        fs::create_dir_all(&engine_root_sym).unwrap();
+        assert!(
+            stage_custom_oci_image_disk(&symlink_cache, &engine_root_sym).is_err(),
+            "symlinked OCI cache_dir must be rejected"
         );
 
         // Verify per-VM EROFS layer staging hardlinks sealed 0o444 blobs,
