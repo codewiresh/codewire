@@ -73,17 +73,39 @@ root="$QUEUE_PR_CALLER"
 # refs/remotes/origin/main move under a concurrent fetch: the pull request's
 # head and main go into refs of this run's own, removed on exit.
 refs="refs/queue-pr/$$"
+merge_err="$(mktemp "${TMPDIR:-/tmp}/queue-pr-merge-err.XXXXXX")"
 cleanup() {
   git -C "$root" update-ref -d "$refs/head" 2>/dev/null || true
   git -C "$root" update-ref -d "$refs/main" 2>/dev/null || true
+  rm -f -- "$merge_err"
   [[ -z "$copy_root" ]] || rm -rf -- "$copy_root"
 }
 trap cleanup EXIT
 git -C "$root" fetch -q --no-write-fetch-head origin "+refs/pull/$pr/head:$refs/head" "+refs/heads/main:$refs/main"
 head="$(git -C "$root" rev-parse --verify "$refs/head^{commit}")"
 base="$(git -C "$root" rev-parse --verify "$refs/main^{commit}")"
-if ! tree="$(git -C "$root" merge-tree --write-tree "$base" "$head")"; then
+# Ensure the PR head commit and its tree exist locally before merge-tree so a
+# stale/partial fetch or concurrent repack never aborts with unable to read tree.
+if ! git -C "$root" cat-file -e "$head^{commit}" 2>/dev/null \
+  || ! git -C "$root" cat-file -e "$head^{tree}" 2>/dev/null; then
+  git -C "$root" fetch -q --no-write-fetch-head origin "+refs/pull/$pr/head:$refs/head"
+  head="$(git -C "$root" rev-parse --verify "$refs/head^{commit}")"
+fi
+merge_status=0
+tree="$(git -C "$root" merge-tree --write-tree "$base" "$head" 2>"$merge_err")" || merge_status=$?
+if [[ $merge_status -gt 1 ]]; then
+  git -C "$root" fetch -q --no-write-fetch-head origin "+refs/pull/$pr/head:$refs/head" "+refs/heads/main:$refs/main"
+  head="$(git -C "$root" rev-parse --verify "$refs/head^{commit}")"
+  base="$(git -C "$root" rev-parse --verify "$refs/main^{commit}")"
+  merge_status=0
+  tree="$(git -C "$root" merge-tree --write-tree "$base" "$head" 2>"$merge_err")" || merge_status=$?
+fi
+if [[ $merge_status -eq 1 ]]; then
   printf 'queue-pr.sh: #%s does not merge cleanly with main\n' "$pr" >&2
+  exit 1
+elif [[ $merge_status -ne 0 ]]; then
+  cat "$merge_err" >&2
+  printf 'queue-pr.sh: git merge-tree failed for #%s (exit %s)\n' "$pr" "$merge_status" >&2
   exit 1
 fi
 while IFS= read -r lock; do

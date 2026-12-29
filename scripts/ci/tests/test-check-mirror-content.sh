@@ -846,6 +846,48 @@ assert calls == [[b'pr', b'-R', b'origin', b'view', b'42', b'body'],
 PYTEST
 grep -qF '#42 is queued as "fix: safe title (#42)"' "$work/queue.out" || fail "queue-pr.sh did not say what it queued"
 rm "$MERGE_TEST_ARGS"
+# When the PR head commit/tree is missing before merge-tree (or merge-tree hits
+# a transient fatal unable-to-read-tree), queue-pr.sh refetches refs/pull/$pr/head
+# and completes cleanly instead of aborting.
+real_git="$(command -v git)"
+cat >"$work/merge-bin/git" <<SH
+#!/usr/bin/env bash
+if [[ -n "\${FAKE_GIT_LOG-}" ]]; then
+  printf '%s\n' "\$*" >>"\$FAKE_GIT_LOG"
+fi
+if [[ -n "\${FAKE_GIT_MISS_HEAD_MARKER-}" && -e "\$FAKE_GIT_MISS_HEAD_MARKER" && " \$* " == *" cat-file -e "* ]]; then
+  rm -f "\$FAKE_GIT_MISS_HEAD_MARKER"
+  exit 1
+fi
+if [[ -n "\${FAKE_GIT_MERGE_FATAL_MARKER-}" && -e "\$FAKE_GIT_MERGE_FATAL_MARKER" && " \$* " == *" merge-tree --write-tree "* ]]; then
+  rm -f "\$FAKE_GIT_MERGE_FATAL_MARKER"
+  printf 'fatal: unable to read tree\n' >&2
+  exit 128
+fi
+exec "$real_git" "\$@"
+SH
+chmod 0755 "$work/merge-bin/git"
+: >"$work/git-refetch.log"
+touch "$work/miss-head.once"
+FAKE_GIT_LOG="$work/git-refetch.log" FAKE_GIT_MISS_HEAD_MARKER="$work/miss-head.once" \
+  queue_pr 42 'fix: safe title' >"$work/queue-refetch-head.out" 2>&1 ||
+  fail "queue-pr.sh did not recover from missing PR head commit: $(cat "$work/queue-refetch-head.out")"
+grep -qF '#42 is queued as "fix: safe title (#42)"' "$work/queue-refetch-head.out" ||
+  fail 'queue-pr.sh did not queue #42 after refetching missing PR head'
+grep -qF '+refs/pull/42/head:refs/queue-pr/' "$work/git-refetch.log" ||
+  fail "queue-pr.sh did not refetch refs/pull/42/head: $(cat "$work/git-refetch.log")"
+rm "$MERGE_TEST_ARGS"
+
+: >"$work/git-merge-fatal.log"
+touch "$work/merge-fatal.once"
+FAKE_GIT_LOG="$work/git-merge-fatal.log" FAKE_GIT_MERGE_FATAL_MARKER="$work/merge-fatal.once" \
+  queue_pr 42 'fix: safe title' >"$work/queue-refetch-tree.out" 2>&1 ||
+  fail "queue-pr.sh did not recover from fatal unable to read tree: $(cat "$work/queue-refetch-tree.out")"
+grep -qF '#42 is queued as "fix: safe title (#42)"' "$work/queue-refetch-tree.out" ||
+  fail 'queue-pr.sh did not queue #42 after merge-tree fatal retry'
+[[ "$(grep -cF 'merge-tree --write-tree' "$work/git-merge-fatal.log")" -eq 2 ]] ||
+  fail "queue-pr.sh did not retry merge-tree after fatal error: $(cat "$work/git-merge-fatal.log")"
+rm -f "$work/merge-bin/git" "$MERGE_TEST_ARGS"
 # A label that did not stick fails, and says to run it again; merge-queue-solo
 # alone queues nothing.
 if FAKE_LABELS='merge-queue-solo' queue_pr 42 'fix: safe title' >"$work/queue-unlabelled.out" 2>&1; then

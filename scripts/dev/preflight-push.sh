@@ -81,6 +81,7 @@ shell_files=()
 python_files=()
 existing_files=()
 proto_changed=false
+connect_edge_ownership_changed=false
 dashboard_changed=false
 sdk_ts_changed=false
 migrations_changed=false
@@ -123,6 +124,7 @@ while IFS= read -r path; do
   esac
   case "$path" in
     proto/*) proto_changed=true ;;
+    scripts/checks/contracts/connect-edge-ownership.json) connect_edge_ownership_changed=true ;;
     apps/dashboard/* | packages/*) dashboard_changed=true ;;
   esac
   case "$path" in
@@ -392,6 +394,9 @@ if [ "$migrations_changed" = true ]; then
 fi
 if [ "$proto_changed" = true ]; then
   step public-api-semantics python3 scripts/checks/repo_checks.py public-api-semantics
+fi
+if [ "$proto_changed" = true ] || [ "$connect_edge_ownership_changed" = true ]; then
+  step connect-edge-routing python3 scripts/checks/repo_checks.py connect-edge-routing
 fi
 if [ "$dashboard_web_changed" = true ]; then
   step dashboard-security python3 scripts/checks/repo_checks.py dashboard-security

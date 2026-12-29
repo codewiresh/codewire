@@ -24,7 +24,18 @@ mkdir -p "$repo/scripts/dev" "$repo/scripts/ci/verify" "$repo/scripts/checks" \
   "$repo/packages/codewire-proto-ts/src/gen/codewire/v1" "$repo/docs" \
   "$work/bin" "$work/gopath/bin"
 install -m 755 "$ROOT/scripts/dev/preflight-push.sh" "$repo/scripts/dev/preflight-push.sh"
-printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/repo_checks.py"
+cat >"$repo/scripts/checks/repo_checks.py" <<'PY'
+import os, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+work = os.environ.get("FIXTURE_WORK")
+if work:
+    with open(os.path.join(work, "repo-checks-calls"), "a", encoding="utf-8") as fh:
+        fh.write(cmd + "\n")
+    if cmd == "connect-edge-routing" and os.path.exists(os.path.join(work, "fail-connect-edge-routing")):
+        print("::error::connect edge routing: proto service codewire.v1.NewService is neither owned, pending, nor unrouted", file=sys.stderr)
+        sys.exit(1)
+sys.exit(0)
+PY
 printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/proto_breaking.py"
 printf "readonly BUF_VERSION='1.0.0'\n" >"$repo/scripts/ci/verify/run-product-verification.sh"
 install -m 644 "$ROOT/scripts/dev/preflight-lock.sh" "$repo/scripts/dev/preflight-lock.sh"
@@ -34,6 +45,8 @@ export CODEWIRE_CPU_SLOT=fixture
 printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/dev/preflight-environment.sh"
 chmod 755 "$repo/scripts/dev/preflight-environment.sh"
 
+mkdir -p "$repo/scripts/checks/contracts"
+printf '{}\n' >"$repo/scripts/checks/contracts/connect-edge-ownership.json"
 : >"$repo/proto/codewire/v1/environment.proto"
 : >"$repo/libs/sdk-ts/src/convert.ts"
 : >"$repo/libs/sdk-ts/scripts/run-tests.mjs"
@@ -90,14 +103,18 @@ push_check() {
   printf '%s\n' "$@" >"$work/changed"
   : >"$work/npm-calls"
   : >"$work/node-calls"
+  : >"$work/repo-checks-calls"
   (cd "$work" && FIXTURE_WORK="$work" PATH="$work/bin:$PATH" \
     "$repo/scripts/dev/preflight-push.sh" "$work/changed" HEAD "$work/ran") >"$work/out" 2>&1
 }
 
-# 1. A proto change installs missing sdk-ts node_modules and runs sdk-ts-tests.
+# 1. A proto change installs missing sdk-ts node_modules and runs sdk-ts-tests and connect-edge-routing.
 push_check proto/codewire/v1/environment.proto ||
   { cat "$work/out" >&2; fail 'a proto change failed sdk-ts-tests'; }
 grep -qx sdk-ts-tests "$work/ran" || fail 'a proto change did not run sdk-ts-tests'
+grep -qx connect-edge-routing "$work/ran" || fail 'a proto change did not run connect-edge-routing'
+grep -qxF connect-edge-routing "$work/repo-checks-calls" ||
+  fail 'a proto change did not invoke repo_checks.py connect-edge-routing'
 grep -qxF 'ci --silent --install-links --ignore-scripts' "$work/npm-calls" ||
   { cat "$work/npm-calls" >&2; fail 'missing node_modules did not trigger npm ci --ignore-scripts'; }
 grep -qxF 'scripts/run-tests.mjs' "$work/node-calls" ||
@@ -145,13 +162,35 @@ fi
 grep -Fq 'push-check: sdk-ts-tests requires node (>=22) on PATH' "$work/out" ||
   { cat "$work/out" >&2; fail 'missing node did not print a clear diagnostic'; }
 
-# 6. An unrelated docs change does not run sdk-ts-tests.
+# 6. An unrelated docs change does not run sdk-ts-tests or connect-edge-routing.
 push_check docs/notes.md || { cat "$work/out" >&2; fail 'a docs change failed'; }
 if grep -qx sdk-ts-tests "$work/ran"; then
   fail 'a docs change ran sdk-ts-tests'
+fi
+if grep -qx connect-edge-routing "$work/ran"; then
+  fail 'a docs change ran connect-edge-routing'
 fi
 if [ -s "$work/node-calls" ] || [ -s "$work/npm-calls" ]; then
   fail 'a docs change invoked node or npm'
 fi
 
-printf '[test-push-check-sdk-ts] proto, sdk-ts and proto-ts changes run sdk-ts-tests, warm node_modules skips npm ci --ignore-scripts, failures and missing node report clearly\n'
+# 7. Failing connect-edge-routing fails proto pushes, and ownership JSON edits trigger it alone.
+touch "$work/fail-connect-edge-routing"
+if push_check proto/codewire/v1/environment.proto; then
+  fail 'a failing connect-edge-routing check passed a proto push'
+fi
+grep -Fq 'push check connect-edge-routing FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'connect-edge-routing failure did not name connect-edge-routing'; }
+grep -Fq 'neither owned, pending, nor unrouted' "$work/out" ||
+  { cat "$work/out" >&2; fail 'connect-edge-routing failure did not surface the error'; }
+rm "$work/fail-connect-edge-routing"
+
+push_check scripts/checks/contracts/connect-edge-ownership.json ||
+  { cat "$work/out" >&2; fail 'connect-edge-ownership.json change failed'; }
+grep -qx connect-edge-routing "$work/ran" ||
+  fail 'connect-edge-ownership.json change did not run connect-edge-routing'
+if grep -qx sdk-ts-tests "$work/ran"; then
+  fail 'connect-edge-ownership.json-only change unnecessarily ran sdk-ts-tests'
+fi
+
+printf '[test-push-check-sdk-ts] proto, sdk-ts and proto-ts changes run sdk-ts-tests and connect-edge-routing, warm node_modules skips npm ci --ignore-scripts, failures and missing node report clearly\n'

@@ -84,6 +84,7 @@ map_token() {
     rust_pkg_demo) want demo ;;
     rust_pkg_codewire_metal_worker) want codewire-metal-worker ;;
     rust_pkg_codewire_local_vmm) want codewire-local-vmm ;;
+    rust_pkg_codewire_server_core) want codewire-server-core ;;
     rust_pkg_* | transport_pkg_*) ;;
   esac
 }
@@ -320,4 +321,59 @@ grep -Fq 'push check merge-clean FAILED' "$work/out" ||
 grep -Fq 'CONFLICT ' "$work/out" ||
   { cat "$work/out" >&2; fail 'conflicting branch did not report CONFLICT details'; }
 
-printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, and merge-clean gate cleanly\n'
+# 9. Migration count guard catches stale first.len() / 1..=N in migrate.rs
+#    when crates/codewire-server-core/migrations/*.sql changes.
+mkdir -p "$repo/crates/codewire-server-core/migrations" \
+  "$repo/crates/codewire-server-core/src" \
+  "$repo/crates/codewire-server-core/tests"
+cat >"$repo/crates/codewire-server-core/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-server-core"
+version = "0.0.0"
+EOF
+printf 'CREATE TABLE organizations (id TEXT PRIMARY KEY);\n' \
+  >"$repo/crates/codewire-server-core/migrations/0001_init.sql"
+printf 'SELECT 1;\n' \
+  >"$repo/crates/codewire-server-core/migrations/0002_extra.sql"
+h1="$(sha384sum "$repo/crates/codewire-server-core/migrations/0001_init.sql" | awk '{print $1}')"
+h2="$(sha384sum "$repo/crates/codewire-server-core/migrations/0002_extra.sql" | awk '{print $1}')"
+cat >"$repo/crates/codewire-server-core/tests/org_deletion_lifecycle.rs" <<'EOF'
+assert_eq!(referencing_tables(&pool, "organizations").await, vec![]);
+assert_eq!(referencing_tables(&pool, "environment_presets").await, vec![]);
+assert_eq!(referencing_tables(&pool, "environments").await, vec![]);
+EOF
+cat >"$repo/crates/codewire-server-core/src/migrate.rs" <<EOF
+const APPLIED_INIT_CHECKSUM: &str = "$h1";
+const APPLIED_EXTRA_CHECKSUM: &str = "$h2";
+let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];
+let _ = first.len() == 1 && first.iter().map(|m| m.0).eq(1..=1);
+EOF
+git_fixture checkout -q -b migrations-branch "$base_sha"
+git_fixture add crates/codewire-server-core
+git_fixture commit -q -m 'add migration with stale count'
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-server-core/migrations/0002_extra.sql; then
+  fail 'stale migration count in migrate.rs passed push check'
+fi
+grep -Fq 'push check migration-integrity FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'stale migration count did not fail as migration-integrity'; }
+grep -Fq 'expects first.len() == 1, but crates/codewire-server-core/migrations has 2 SQL migration file(s)' "$work/out" ||
+  { cat "$work/out" >&2; fail 'stale migration count did not report first.len() mismatch'; }
+grep -Fq 'expects migration range 1..=1, but crates/codewire-server-core/migrations has 2 SQL migration file(s)' "$work/out" ||
+  { cat "$work/out" >&2; fail 'stale migration count did not report 1..=N mismatch'; }
+
+cat >"$repo/crates/codewire-server-core/src/migrate.rs" <<EOF
+const APPLIED_INIT_CHECKSUM: &str = "$h1";
+const APPLIED_EXTRA_CHECKSUM: &str = "$h2";
+let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];
+let _ = first.len() == 2 && first.iter().map(|m| m.0).eq(1..=2);
+EOF
+git_fixture add crates/codewire-server-core/src/migrate.rs
+git_fixture commit -q -m 'update expected migration count'
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-server-core/migrations/0002_extra.sql ||
+  { cat "$work/out" >&2; fail 'updated migration count failed push check'; }
+grep -qx migration-integrity "$work/ran" ||
+  fail 'migration change did not run migration-integrity'
+
+printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, and migration-integrity count gate cleanly\n'

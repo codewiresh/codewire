@@ -32,6 +32,8 @@ LOCKING_DDL_MIN_VERSION = 139
 FILENAME_RE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 CONST_RE = re.compile(r'const\s+(APPLIED_[A-Z0-9_]+_CHECKSUM)\s*:\s*&str\s*=\s*"([0-9a-f]{96})"\s*;')
 ENTRY_RE = re.compile(r"\(\s*(\d+)\s*,\s*(APPLIED_[A-Z0-9_]+_CHECKSUM)\s*\)")
+EXPECTED_LEN_RE = re.compile(r"\bfirst\.len\(\)\s*==\s*(\d+)\b")
+EXPECTED_RANGE_RE = re.compile(r"\.eq\(\s*1\.\.=(\d+)\s*\)")
 
 # SQL statement parsers for static FK extraction and locking-DDL linting.
 SQL_COMMENT_LINE_RE = re.compile(r"--[^\n]*")
@@ -304,6 +306,35 @@ def validate_tree(root: Path) -> list[str]:
     if extra_pins:
         failures.append(f"migration-integrity: {MIGRATE_RS} pins non-existent migrations: {extra_pins}")
 
+    expected_count = len(files)
+    len_matches = [int(v) for v in EXPECTED_LEN_RE.findall(migrate_text)]
+    if not len_matches:
+        failures.append(
+            f"migration-integrity: {MIGRATE_RS} missing expected migration count assertion "
+            f"(first.len() == {expected_count})"
+        )
+    else:
+        for found in len_matches:
+            if found != expected_count:
+                failures.append(
+                    f"migration-integrity: {MIGRATE_RS} expects first.len() == {found}, "
+                    f"but {MIGRATIONS_DIR} has {expected_count} SQL migration file(s)"
+                )
+
+    range_matches = [int(v) for v in EXPECTED_RANGE_RE.findall(migrate_text)]
+    if not range_matches:
+        failures.append(
+            f"migration-integrity: {MIGRATE_RS} missing expected migration range assertion "
+            f"(.eq(1..={expected_count}))"
+        )
+    else:
+        for found in range_matches:
+            if found != expected_count:
+                failures.append(
+                    f"migration-integrity: {MIGRATE_RS} expects migration range 1..={found}, "
+                    f"but {MIGRATIONS_DIR} has {expected_count} SQL migration file(s)"
+                )
+
     failures.extend(check_locking_ddl(files))
 
     if org_test_path.is_file():
@@ -348,7 +379,9 @@ def self_test() -> list[str]:
         (mig_dir / "0001_init.sql").write_text(sql1, encoding="utf-8")
         h1 = hashlib.sha384(sql1.encode("utf-8")).hexdigest()
         (root / MIGRATE_RS).write_text(
-            f'const APPLIED_INIT_CHECKSUM: &str = "{h1}";\nlet pinned = [(1, APPLIED_INIT_CHECKSUM)];\n',
+            f'const APPLIED_INIT_CHECKSUM: &str = "{h1}";\n'
+            "let pinned = [(1, APPLIED_INIT_CHECKSUM)];\n"
+            "let _ = first.len() == 1 && first.iter().map(|m| m.0).eq(1..=1);\n",
             encoding="utf-8",
         )
         (root / ORG_DELETION_TEST).write_text(
@@ -368,18 +401,34 @@ def self_test() -> list[str]:
         (root / MIGRATE_RS).write_text(
             f'const APPLIED_INIT_CHECKSUM: &str = "{h1}";\n'
             f'const APPLIED_EXTRA_CHECKSUM: &str = "{h2}";\n'
-            "let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];\n",
+            "let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];\n"
+            "let _ = first.len() == 2 && first.iter().map(|m| m.0).eq(1..=2);\n",
             encoding="utf-8",
         )
         fk_fail = validate_tree(root)
         if not any("extra_org_ref:cascade" in msg for msg in fk_fail):
             failures.append(f"self-test: unregistered FK was not caught: {fk_fail}")
 
+        # 1b. Stale expected migration count and range in migrate.rs fail.
+        (root / MIGRATE_RS).write_text(
+            f'const APPLIED_INIT_CHECKSUM: &str = "{h1}";\n'
+            f'const APPLIED_EXTRA_CHECKSUM: &str = "{h2}";\n'
+            "let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];\n"
+            "let _ = first.len() == 1 && first.iter().map(|m| m.0).eq(1..=1);\n",
+            encoding="utf-8",
+        )
+        count_fail = validate_tree(root)
+        if not any("expects first.len() == 1" in msg for msg in count_fail):
+            failures.append(f"self-test: stale first.len() count was not caught: {count_fail}")
+        if not any("expects migration range 1..=1" in msg for msg in count_fail):
+            failures.append(f"self-test: stale 1..=N range was not caught: {count_fail}")
+
         # 2. Wrong SHA-384 checksum fails.
         (root / MIGRATE_RS).write_text(
             f'const APPLIED_INIT_CHECKSUM: &str = "{h1}";\n'
             f'const APPLIED_EXTRA_CHECKSUM: &str = "{"0" * 96}";\n'
-            "let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];\n",
+            "let pinned = [(1, APPLIED_INIT_CHECKSUM), (2, APPLIED_EXTRA_CHECKSUM)];\n"
+            "let _ = first.len() == 2 && first.iter().map(|m| m.0).eq(1..=2);\n",
             encoding="utf-8",
         )
         sha_fail = validate_tree(root)
