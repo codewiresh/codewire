@@ -569,7 +569,7 @@ impl MetalVmManager {
             return Ok(existing);
         }
 
-        let (vm_state_dir, disk_gib, organization_id) = {
+        let (vm_state_dir, disk_gib, organization_id, vm_phase) = {
             let shard = self
                 .shard_for(&req.source_vm_id)
                 .lock()
@@ -599,8 +599,26 @@ impl MetalVmManager {
                 vm.vm_state_dir.clone(),
                 vm.record.resources.disk_gib,
                 vm.record.organization_id.clone(),
+                vm.record.phase,
             )
         };
+
+        if vm_phase == VmPhase::Running
+            && let Err(err) = self
+                .vmm
+                .trim_guest_filesystems(
+                    &req.source_vm_id,
+                    crate::manager::GUEST_PRE_CAPTURE_TRIM_BUDGET,
+                )
+                .await
+        {
+            tracing::debug!(
+                vm_id = %req.source_vm_id,
+                capture_name = %req.capture_name,
+                error = %err,
+                "best-effort pre-capture guest fstrim skipped or failed; continuing capture"
+            );
+        }
 
         let source_root = self
             .vmm
@@ -918,7 +936,7 @@ impl MetalVmManager {
         }
 
         crate::manager::ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
-        let promoted_dm_thin = if clear_meta.dm_thin_snapshot
+        let created_dm_thin = if clear_meta.dm_thin_snapshot
             && let Some(pool) = &self.dm_thin
         {
             let clear_name = format!("{kept_name}-clear");
@@ -926,8 +944,10 @@ impl MetalVmManager {
             let dst_lv = crate::dm_thin::snapshot_lv_name(kept_name)?;
             if !pool.lv_exists(&dst_lv)? {
                 pool.clone_thin_snapshot(&src_lv, &dst_lv, true)?;
+                true
+            } else {
+                false
             }
-            true
         } else {
             false
         };
@@ -939,7 +959,7 @@ impl MetalVmManager {
         // `fs::rename` instead of copying and fsyncing the entire directory
         // tree a second time. Roll back metadata on failure.
         if let Err(err) = write_capture_meta(&clear_dir, &kept_meta) {
-            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+            if created_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
@@ -947,7 +967,7 @@ impl MetalVmManager {
         }
         if let Err(err) = seal_capture_dir_readonly(&clear_dir) {
             let _ = write_capture_meta(&clear_dir, &clear_meta);
-            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+            if created_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
@@ -956,11 +976,20 @@ impl MetalVmManager {
         if let Err(err) = fs::rename(&clear_dir, &kept_dir) {
             if kept_dir.join(CAPTURE_META_FILENAME).is_file() {
                 let mut existing = read_capture_meta(&kept_dir)?;
+                // Best-effort cleanup of the losing race directory and any
+                // unused thin snapshot LV created by this loser.
+                let _ = remove_capture_dir_if_exists(&clear_dir);
+                if created_dm_thin
+                    && !existing.dm_thin_snapshot
+                    && let Some(pool) = &self.dm_thin
+                {
+                    let _ = pool.remove_snapshot(kept_name);
+                }
                 existing.already_exists = true;
                 return Ok(existing);
             }
             let _ = write_capture_meta(&clear_dir, &clear_meta);
-            if promoted_dm_thin && let Some(pool) = &self.dm_thin {
+            if created_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
@@ -2524,5 +2553,311 @@ mod tests {
         std::os::unix::fs::symlink(&writable_mem, sym_src.join(MEMORY_RANGES_FILENAME)).unwrap();
         let sym_dst = dir.path().join("sym-dst");
         assert!(stage_checkpoint_dir_for_restore(&sym_src, &sym_dst, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn suspend_and_capture_trigger_best_effort_guest_fstrim_before_pause_or_snapshot() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingTrimVmm {
+            events: Arc<StdMutex<Vec<String>>>,
+            fail_trim: bool,
+        }
+
+        #[async_trait]
+        impl VmmBackend for RecordingTrimVmm {
+            async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                Ok(VmmHandle {
+                    pid: 4242,
+                    api_socket: spec.vm_state_dir.join("api.sock"),
+                })
+            }
+
+            async fn trim_guest_filesystems(
+                &self,
+                vm_id: &str,
+                _budget: std::time::Duration,
+            ) -> Result<(), WorkerError> {
+                self.events.lock().unwrap().push(format!("trim:{vm_id}"));
+                if self.fail_trim {
+                    return Err(WorkerError::Vmm("simulated trim failure".into()));
+                }
+                Ok(())
+            }
+
+            async fn pause(&self, vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.events.lock().unwrap().push(format!("pause:{vm_id}"));
+                Ok(())
+            }
+
+            async fn resume(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn snapshot(&self, _: &str, _: &VmmHandle, _: &Path) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn receive_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn send_migration(
+                &self,
+                _: &str,
+                _: &VmmHandle,
+                _: &MigrationTransportUrl,
+            ) -> Result<MigrationTransferStats, WorkerError> {
+                Ok(MigrationTransferStats {
+                    bytes_transferred: 0,
+                    transfer_duration_ms: 0,
+                    sparse_pagemap_enabled: true,
+                })
+            }
+
+            async fn stop(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            async fn destroy(&self, _: &str, _: &VmmHandle) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let cfg = WorkerConfig {
+            node_name: "metal-node-trim".into(),
+            state_root: dir.path().join("state"),
+            kernel_path: PathBuf::from("/var/lib/cw/vmlinux"),
+            snapshot_root: dir.path().join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 32,
+            uid_base: 200_000,
+        };
+        let mgr = MetalVmManager::new(
+            cfg,
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            Arc::new(RecordingTrimVmm {
+                events: Arc::clone(&events),
+                fail_trim: true,
+            }),
+        )
+        .unwrap();
+
+        mgr.create_vm(sample_create(
+            "vm-trim-src",
+            "org-trim",
+            LaunchMode::ColdBoot,
+        ))
+        .await
+        .unwrap();
+
+        // Running capture invokes best-effort guest trim and still succeeds on trim error.
+        mgr.create_capture(CreateCaptureRequest {
+            capture_name: "cw-snap-trim-1".into(),
+            source_vm_id: "vm-trim-src".into(),
+            organization_id: "org-trim".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVm,
+        })
+        .await
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["trim:vm-trim-src"]);
+
+        // suspend_vm invokes guest trim BEFORE pause and still succeeds on trim error.
+        events.lock().unwrap().clear();
+        mgr.suspend_vm("vm-trim-src").await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["trim:vm-trim-src", "pause:vm-trim-src"]
+        );
+
+        // Capturing an already-paused VM skips guest trim.
+        events.lock().unwrap().clear();
+        mgr.create_capture(CreateCaptureRequest {
+            capture_name: "cw-snap-trim-2".into(),
+            source_vm_id: "vm-trim-src".into(),
+            organization_id: "org-trim".into(),
+            stage: CaptureStageKind::Kept,
+            volume_mode: CaptureVolumeMode::StandardVm,
+        })
+        .await
+        .unwrap();
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn promote_capture_race_loss_cleans_up_clear_dir_and_unused_dm_thin_lv() {
+        use crate::dm_thin::{
+            DmThinConfig, DmThinPool, LvmBinary, LvmCommandExecutor, LvmCommandOutput,
+        };
+        use std::collections::HashSet;
+        use std::sync::Mutex as StdMutex;
+
+        struct RacingPromoteExecutor {
+            lvs: StdMutex<HashSet<String>>,
+            kept_dir: PathBuf,
+            winner_dm_thin: bool,
+        }
+
+        impl LvmCommandExecutor for RacingPromoteExecutor {
+            fn run(
+                &self,
+                binary: LvmBinary,
+                args: &[String],
+            ) -> Result<LvmCommandOutput, WorkerError> {
+                match binary {
+                    LvmBinary::Lvs => {
+                        let target = args.last().cloned().unwrap_or_default();
+                        let lv = target.rsplit('/').next().unwrap_or(&target);
+                        let exists = self.lvs.lock().unwrap().contains(lv);
+                        Ok(LvmCommandOutput {
+                            status_code: if exists { 0 } else { 5 },
+                            stdout: String::new(),
+                            stderr: if exists {
+                                String::new()
+                            } else {
+                                "Failed to find logical volume".into()
+                            },
+                        })
+                    }
+                    LvmBinary::LvCreate => {
+                        if let Some(pos) = args.iter().position(|a| a == "-n" || a == "--name")
+                            && let Some(lv) = args.get(pos + 1)
+                        {
+                            self.lvs.lock().unwrap().insert(lv.clone());
+                            // Simulate a concurrent winner publishing `kept_dir`
+                            // after our pre-check and before `fs::rename`.
+                            fs::create_dir_all(&self.kept_dir).unwrap();
+                            let winner_meta = CaptureRecord {
+                                capture_name: self
+                                    .kept_dir
+                                    .file_name()
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                source_vm_id: "vm-race".into(),
+                                organization_id: "org-race".into(),
+                                node_name: "test-node".into(),
+                                stage: CaptureStageKind::Kept,
+                                volume_mode: CaptureVolumeMode::StandardVm,
+                                clearing_state: CaptureClearingState::Succeeded { report: None },
+                                size_bytes: 4096,
+                                already_exists: false,
+                                dm_thin_snapshot: self.winner_dm_thin,
+                            };
+                            write_capture_meta(&self.kept_dir, &winner_meta).unwrap();
+                        }
+                        Ok(LvmCommandOutput {
+                            status_code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    }
+                    LvmBinary::LvRemove => {
+                        let target = args.last().cloned().unwrap_or_default();
+                        let lv = target.rsplit('/').next().unwrap_or(&target);
+                        self.lvs.lock().unwrap().remove(lv);
+                        Ok(LvmCommandOutput {
+                            status_code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    }
+                    _ => Ok(LvmCommandOutput {
+                        status_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }),
+                }
+            }
+        }
+
+        for (kept_name, winner_dm_thin, expect_lv_preserved) in [
+            ("cw-snap-race-rollback", false, false),
+            ("cw-snap-race-keep-lv", true, true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let cfg = WorkerConfig {
+                node_name: "metal-node-race".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/var/lib/cw/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 32,
+                uid_base: 200_000,
+            };
+            let snapshot_root = cfg.snapshot_root.clone();
+            fs::create_dir_all(&snapshot_root).unwrap();
+            let clear_dir = snapshot_root.join(format!("{kept_name}-clear"));
+            let kept_dir = snapshot_root.join(kept_name);
+            fs::create_dir_all(&clear_dir).unwrap();
+            let clear_meta = CaptureRecord {
+                capture_name: format!("{kept_name}-clear"),
+                source_vm_id: "vm-race".into(),
+                organization_id: "org-race".into(),
+                node_name: "test-node".into(),
+                stage: CaptureStageKind::Clearing,
+                volume_mode: CaptureVolumeMode::StandardVm,
+                clearing_state: CaptureClearingState::Succeeded { report: None },
+                size_bytes: 4096,
+                already_exists: false,
+                dm_thin_snapshot: true,
+            };
+            write_capture_meta(&clear_dir, &clear_meta).unwrap();
+
+            let clear_lv = crate::dm_thin::snapshot_lv_name(&format!("{kept_name}-clear")).unwrap();
+            let kept_lv = crate::dm_thin::snapshot_lv_name(kept_name).unwrap();
+            let exec = Arc::new(RacingPromoteExecutor {
+                lvs: StdMutex::new(HashSet::from([clear_lv])),
+                kept_dir: kept_dir.clone(),
+                winner_dm_thin,
+            });
+            let pool = DmThinPool::with_executor(
+                DmThinConfig::parse_pool_spec("cw-vg/thinpool").unwrap(),
+                exec.clone(),
+            )
+            .without_host_device_permissions();
+
+            let mgr = MetalVmManager::new(
+                cfg,
+                Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+                Arc::new(crate::netns::InMemoryNetnsManager::default()),
+                Arc::new(crate::vmm::InProcessVmmBackend::new()),
+            )
+            .unwrap()
+            .with_dm_thin_pool(Arc::new(pool));
+
+            let res = mgr
+                .promote_capture(kept_name)
+                .expect("race loss returns existing");
+            assert!(res.already_exists);
+            assert!(
+                !clear_dir.exists(),
+                "losing promote_capture race must remove leftover clear_dir"
+            );
+            assert_eq!(
+                exec.lvs.lock().unwrap().contains(&kept_lv),
+                expect_lv_preserved,
+                "winner_dm_thin={winner_dm_thin} LV state mismatch"
+            );
+        }
     }
 }

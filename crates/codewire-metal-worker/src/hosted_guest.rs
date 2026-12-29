@@ -315,6 +315,7 @@ pub(crate) enum HostedSupervisorReply {
     HibernateArmed,
     Woke,
     VolumesDetached,
+    FilesystemsTrimmed,
     ResourcesUpdated,
     Error {
         message: String,
@@ -572,6 +573,25 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                         Ok(()) => {
                                             let _ = write_supervisor_reply(
                                                 &HostedSupervisorReply::VolumesDetached,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::Error {
+                                                    message: err.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                HostedSupervisorLiveCommand::TrimFilesystems { budget_ms } => {
+                                    match vm
+                                        .trim_filesystems(Duration::from_millis(budget_ms))
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::FilesystemsTrimmed,
                                             );
                                         }
                                         Err(err) => {
@@ -6443,6 +6463,23 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     async fn pause(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
         ch_api::vm_pause(&handle.api_socket).await
+    }
+
+    async fn trim_guest_filesystems(
+        &self,
+        vm_id: &str,
+        budget: Duration,
+    ) -> Result<(), WorkerError> {
+        let live = {
+            let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(vm_id).map(|active| Arc::clone(&active.live))
+        };
+        if let Some(live) = live
+            && !live.has_exited()
+        {
+            live.trim_filesystems(budget).await?;
+        }
+        Ok(())
     }
 
     async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {

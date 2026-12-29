@@ -69,10 +69,16 @@ impl AdaptiveBytesSlab {
         chunk
     }
 
-    /// Ensure the slab has at least `target_capacity` spare bytes and return a
-    /// mutable reference suitable for `AsyncReadExt::read_buf`.
+    /// Ensure the slab has at least half of `target_capacity` spare bytes and
+    /// return a mutable reference suitable for `AsyncReadExt::read_buf`.
+    ///
+    /// Using a `target_capacity / 2` floor avoids calling `BytesMut::reserve`
+    /// while a just-frozen `Bytes` slice is still in flight in a bounded
+    /// channel, allowing consecutive reads to share the same backing slab
+    /// without per-read heap allocations.
     pub fn prepare_read_buf(&mut self) -> &mut BytesMut {
-        if self.spare_capacity() < self.target_capacity {
+        let reserve_floor = (self.target_capacity / 2).max(1);
+        if self.spare_capacity() < reserve_floor {
             self.buf.reserve(self.target_capacity);
         }
         &mut self.buf
@@ -200,5 +206,33 @@ mod tests {
         let huge = vec![0x99_u8; H2_TUNNEL_SLAB_MAX_BYTES + 4096];
         let capped = slab.copy_chunk(&huge);
         assert_eq!(capped.len(), H2_TUNNEL_SLAB_MAX_BYTES);
+    }
+
+    #[test]
+    fn prepare_read_buf_reuses_slab_while_previous_chunk_is_in_flight() {
+        let mut slab = AdaptiveBytesSlab::new();
+        let first_len = 2048;
+
+        let buf1 = slab.prepare_read_buf();
+        buf1.extend_from_slice(&vec![0xAA_u8; first_len]);
+        let in_flight = slab.finish_read();
+        let base_ptr = in_flight.as_ptr();
+
+        // While `in_flight` is still alive (refcount > 1, e.g. queued in an
+        // mpsc channel), `spare_capacity()` is 6 KiB >= 4 KiB (`target / 2`),
+        // so `prepare_read_buf` must reuse the same backing allocation rather
+        // than allocating a fresh buffer.
+        let buf2 = slab.prepare_read_buf();
+        buf2.extend_from_slice(&vec![0xBB_u8; first_len]);
+        let second = slab.finish_read();
+
+        assert_eq!(
+            second.as_ptr(),
+            // SAFETY: pointer offset within the same 8 KiB backing slab for address comparison.
+            unsafe { base_ptr.add(first_len) },
+            "second read must reuse the existing slab while the first chunk is still in flight"
+        );
+        drop(in_flight);
+        drop(second);
     }
 }

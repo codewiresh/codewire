@@ -34,6 +34,9 @@ pub(crate) enum HostedSupervisorLiveCommand {
     /// Sync and cleanly unmount all persistent volumes inside the guest before
     /// VMM teardown so immediate reattach observes clean ext4 state (#8109).
     DetachVolumes,
+    /// Run a bounded `syncfs` + `FITRIM` pass inside the guest before sparse
+    /// snapshot capture or direct suspend (#9045).
+    TrimFilesystems { budget_ms: u64 },
     /// Update the supervisor's recorded live vCPU and memory shape after an
     /// in-place `PUT /api/v1/vm.resize` hotplug so subsequent checkpoints and
     /// hibernations record the active topology (#9041).
@@ -51,6 +54,9 @@ pub(crate) enum HostedSupervisorLiveCommand {
 
 /// Bounded timeout waiting for guest volume sync + unmount during destroy.
 pub(crate) const DETACH_VOLUMES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Extra headroom added to a guest `TrimFilesystems` budget for local
+/// supervisor pipe round-trip latency.
+const TRIM_FILESYSTEMS_REPLY_SLACK: Duration = Duration::from_millis(500);
 /// Bounded timeout waiting for the supervisor child to acknowledge a live
 /// resource metadata update over the local stdin/stdout pipe.
 const UPDATE_RESOURCES_TIMEOUT: Duration = Duration::from_secs(2);
@@ -336,6 +342,7 @@ pub(crate) struct SupervisorLiveBridge {
     stdin: tokio::sync::Mutex<ChildStdin>,
     wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
@@ -353,6 +360,7 @@ impl SupervisorLiveBridge {
         let wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
         let detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
         let resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
@@ -361,6 +369,7 @@ impl SupervisorLiveBridge {
 
         let waiters_bg = Arc::clone(&wake_waiters);
         let detach_bg = Arc::clone(&detach_waiters);
+        let trim_bg = Arc::clone(&trim_waiters);
         let resources_bg = Arc::clone(&resources_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
@@ -412,6 +421,15 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(super::hosted_guest::HostedSupervisorReply::FilesystemsTrimmed) => {
+                                if let Some(tx) = trim_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::ResourcesUpdated) => {
                                 if let Some(tx) = resources_bg
                                     .lock()
@@ -429,6 +447,12 @@ impl SupervisorLiveBridge {
                                 {
                                     let _ = tx.send(Err(message));
                                 } else if let Some(tx) = detach_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Err(message));
+                                } else if let Some(tx) = trim_bg
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .pop_front()
@@ -456,6 +480,10 @@ impl SupervisorLiveBridge {
             while let Some(tx) = pending_detach.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut pending_trim = trim_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = pending_trim.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
             let mut pending_resources = resources_bg.lock().unwrap_or_else(PoisonError::into_inner);
             while let Some(tx) = pending_resources.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
@@ -466,6 +494,7 @@ impl SupervisorLiveBridge {
             stdin: tokio::sync::Mutex::new(stdin),
             wake_waiters,
             detach_waiters,
+            trim_waiters,
             resources_waiters,
             may_be_paused,
             hibernate_armed,
@@ -619,6 +648,62 @@ impl SupervisorLiveBridge {
         // Best-effort bounded wait: if the guest already exited or predates
         // `DetachVolumes`, CH shutdown + host-side fsync/detach still run next.
         let _ = tokio::time::timeout(timeout, rx).await;
+    }
+
+    /// Sends a bounded `TrimFilesystems` command to the supervisor child so the
+    /// guest runs `syncfs` + `FITRIM` before sparse snapshot capture or direct
+    /// suspend (#9045).
+    pub(crate) async fn trim_filesystems(&self, budget: Duration) -> Result<(), WorkerError> {
+        let budget_ms = u64::try_from(budget.as_millis())
+            .unwrap_or(10_000)
+            .clamp(1, 10_000);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            self.trim_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(tx);
+            let mut payload =
+                serde_json::to_string(&HostedSupervisorLiveCommand::TrimFilesystems { budget_ms })
+                    .map_err(|err| {
+                        WorkerError::Vmm(format!("encode supervisor trim_filesystems: {err}"))
+                    })?;
+            payload.push('\n');
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                let _ = self
+                    .trim_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "write supervisor trim_filesystems: {err}"
+                )));
+            }
+            if let Err(err) = stdin.flush().await {
+                let _ = self
+                    .trim_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "flush supervisor trim_filesystems: {err}"
+                )));
+            }
+        }
+        let wait = Duration::from_millis(budget_ms).saturating_add(TRIM_FILESYSTEMS_REPLY_SLACK);
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
+                "supervisor trim_filesystems failed: {message}"
+            ))),
+            Ok(Err(_)) => Err(WorkerError::Vmm(
+                "supervisor trim_filesystems reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Vmm(
+                "timed out waiting for supervisor trim_filesystems".to_owned(),
+            )),
+        }
     }
 
     /// Sends a best-effort `Destroy` command to the supervisor child so it
@@ -800,5 +885,47 @@ mod tests {
         let decoded: HostedSupervisorLiveCommand =
             serde_json::from_str(raw.trim()).expect("decode destroy command");
         assert_eq!(decoded, HostedSupervisorLiveCommand::Destroy);
+    }
+
+    #[tokio::test]
+    async fn live_bridge_trim_filesystems_round_trips_command_and_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("trim-cmd.json");
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("read line; printf '%s\\n' \"$line\" > \"$1\"; printf '{\"status\":\"filesystems_trimmed\"}\\n'")
+            .arg("sh")
+            .arg(&out_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let bridge = SupervisorLiveBridge::spawn(
+            "vm-trim-test".to_owned(),
+            stdin,
+            stdout,
+            Arc::new(RuntimeLogStore::default()),
+        );
+        bridge
+            .trim_filesystems(Duration::from_millis(350))
+            .await
+            .expect("trim_filesystems should succeed");
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("child exits")
+            .expect("wait");
+        assert!(status.success());
+        bridge.finish_reader().await;
+
+        let raw = std::fs::read_to_string(&out_path).expect("read captured trim command");
+        let decoded: HostedSupervisorLiveCommand =
+            serde_json::from_str(raw.trim()).expect("decode trim command");
+        assert_eq!(
+            decoded,
+            HostedSupervisorLiveCommand::TrimFilesystems { budget_ms: 350 }
+        );
     }
 }

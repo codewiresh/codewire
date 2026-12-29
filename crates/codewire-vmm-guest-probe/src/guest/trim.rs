@@ -302,6 +302,7 @@ impl IdleScheduler {
 struct PreFreezeRequest {
     id: u64,
     deadline: Instant,
+    sync_first: bool,
     reply: mpsc::SyncSender<TrimPassSummary>,
 }
 
@@ -319,6 +320,10 @@ struct TrimHandle {
 
 impl TrimHandle {
     fn trim_for_freeze(&self, budget: Duration) -> FreezeTrimResult {
+        self.trim_with_sync(budget, false)
+    }
+
+    fn trim_with_sync(&self, budget: Duration, sync_first: bool) -> FreezeTrimResult {
         if budget.is_zero() {
             return FreezeTrimResult::Skipped;
         }
@@ -331,6 +336,7 @@ impl TrimHandle {
             state.pending_freeze = Some(PreFreezeRequest {
                 id,
                 deadline,
+                sync_first,
                 reply: reply_tx,
             });
             self.preempt_idle.store(true, Ordering::Release);
@@ -411,6 +417,19 @@ pub(super) fn trim_for_freeze(budget: Duration) -> FreezeTrimResult {
     }
     match WORKER.get() {
         Some(handle) => handle.trim_for_freeze(budget),
+        None => FreezeTrimResult::Skipped,
+    }
+}
+
+/// Runs a bounded, best-effort `syncfs` + `FITRIM` pass across writable mounts
+/// before sparse snapshot capture or direct host-side suspend when the guest
+/// has not already run `checkpoint::Freeze` (#9045).
+pub(super) fn trim_for_capture(budget: Duration) -> FreezeTrimResult {
+    if budget.is_zero() {
+        return FreezeTrimResult::Skipped;
+    }
+    match WORKER.get() {
+        Some(handle) => handle.trim_with_sync(budget, true),
         None => FreezeTrimResult::Skipped,
     }
 }
@@ -532,9 +551,13 @@ fn run_worker_loop(
                 &mut backend,
                 &mut mount_states,
                 req.deadline,
-                false,
+                req.sync_first,
                 None,
-                "pre-freeze",
+                if req.sync_first {
+                    "pre-capture"
+                } else {
+                    "pre-freeze"
+                },
             );
             let now = Instant::now();
             let current_free: Vec<_> = (0..mount_count)

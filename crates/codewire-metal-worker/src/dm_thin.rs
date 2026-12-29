@@ -16,7 +16,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest as _, Sha256};
 
@@ -270,6 +270,10 @@ pub struct DmThinVolume {
 pub struct DmThinPool {
     config: DmThinConfig,
     executor: Arc<dyn LvmCommandExecutor>,
+    /// Serializes `dmsetup message ... reserve_metadata_snap` / `thin_delta` /
+    /// `release_metadata_snap` per thin-pool because Linux dm-thin allows only
+    /// one active metadata snapshot per pool at a time.
+    metadata_snap_lock: Arc<Mutex<()>>,
     /// When `true` (production), require the device node to exist and apply
     /// `0o600` + `chown(uid, gid)`. Unit tests with mock executors may disable
     /// host `/dev` mutation.
@@ -304,6 +308,7 @@ impl DmThinPool {
         Ok(Some(Self {
             config,
             executor,
+            metadata_snap_lock: Arc::new(Mutex::new(())),
             prepare_device_permissions: true,
         }))
     }
@@ -313,6 +318,7 @@ impl DmThinPool {
         Self {
             config,
             executor,
+            metadata_snap_lock: Arc::new(Mutex::new(())),
             prepare_device_permissions: true,
         }
     }
@@ -717,11 +723,21 @@ impl DmThinPool {
     /// Run `thin_delta --metadata-snap` between two read-only thin snapshot LVs
     /// (`left_lv` = Pass 1, `right_lv` = Pass 2), reserving and unconditionally
     /// releasing the live pool metadata snapshot via `dmsetup message`.
+    ///
+    /// Serialized per pool via `metadata_snap_lock` because Linux dm-thin
+    /// permits only one live metadata snapshot per thin-pool at a time.
     pub fn thin_delta_xml(&self, left_lv: &str, right_lv: &str) -> Result<String, WorkerError> {
         let left_id = self.lv_thin_id(left_lv)?;
         let right_id = self.lv_thin_id(right_lv)?;
         let pool_dm = self.pool_dm_name();
         let tmeta_path = self.pool_metadata_device_path();
+
+        // Declared before `_release_guard` so `_release_guard` drops (and runs
+        // `release_metadata_snap`) before the pool mutex is unlocked.
+        let _meta_snap_guard = self
+            .metadata_snap_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         let reserve = self.executor.run(
             LvmBinary::DmSetup,

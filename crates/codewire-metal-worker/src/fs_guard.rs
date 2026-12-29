@@ -725,6 +725,18 @@ pub(crate) fn verify_unix_stream_peer_uid(
     Ok(())
 }
 
+pub(crate) fn retry_on_eintr<F>(mut op: F) -> io::Result<usize>
+where
+    F: FnMut() -> io::Result<usize>,
+{
+    loop {
+        match op() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 /// Non-blocking `recv(MSG_PEEK | MSG_DONTWAIT)` on a connected Unix stream
 /// without consuming unread bytes from the kernel socket buffer.
 pub(crate) fn peek_unix_stream_nonblocking(
@@ -734,20 +746,22 @@ pub(crate) fn peek_unix_stream_nonblocking(
     if buf.is_empty() {
         return Ok(0);
     }
-    // SAFETY: `stream.as_raw_fd()` is a live socket descriptor and `buf` is a
-    // valid writable byte slice of length `buf.len()`.
-    let rc = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            buf.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    usize::try_from(rc).map_err(|_| io::Error::other("negative recv length"))
+    retry_on_eintr(|| {
+        // SAFETY: `stream.as_raw_fd()` is a live socket descriptor and `buf` is a
+        // valid writable byte slice of length `buf.len()`.
+        let rc = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        usize::try_from(rc).map_err(|_| io::Error::other("negative recv length"))
+    })
 }
 
 /// Parse the `Uid:` line (`real effective saved fs`) from `/proc/<pid>/status`.

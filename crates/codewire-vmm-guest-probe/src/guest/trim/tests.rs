@@ -529,6 +529,65 @@ fn worker_completes_pre_freeze_trim_and_bounds_stalled_ioctl_without_blocking() 
 }
 
 #[test]
+fn trim_for_capture_requests_sync_first_before_trim() {
+    let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
+    let preempt_idle = Arc::new(AtomicBool::new(false));
+    let sync_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let sync_flags_worker = Arc::clone(&sync_flags);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let backend = MockBackend {
+        labels: ["/state", "/generation", "/var/lib/docker"],
+        thawed: Arc::new(AtomicBool::new(false)),
+        cpu_samples: VecDeque::from([0]),
+        free_bytes: [Some(0), Some(0), None],
+        trim_calls: Arc::clone(&calls),
+        mount_outcomes: Box::new(move |index, _deadline, sync_first, _cancel| {
+            if index == 0 {
+                sync_flags_worker.lock().unwrap().push(sync_first);
+            }
+            TrimMountOutcome::Trimmed {
+                trimmed_bytes: 4096,
+            }
+        }),
+    };
+
+    let worker_shared = Arc::clone(&shared);
+    let worker_preempt = Arc::clone(&preempt_idle);
+    let join = thread::spawn(move || {
+        run_worker_loop(
+            worker_shared,
+            worker_preempt,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            IdleScheduler::default_production(),
+            backend,
+        );
+    });
+    let handle = TrimHandle {
+        shared: Arc::clone(&shared),
+        preempt_idle: Arc::clone(&preempt_idle),
+    };
+
+    assert!(matches!(
+        handle.trim_for_freeze(Duration::from_secs(1)),
+        FreezeTrimResult::Completed(_)
+    ));
+    assert!(matches!(
+        handle.trim_with_sync(Duration::from_secs(1), true),
+        FreezeTrimResult::Completed(_)
+    ));
+    assert_eq!(*sync_flags.lock().unwrap(), vec![false, true]);
+
+    {
+        let mut state = shared.0.lock().unwrap();
+        state.shutdown = true;
+        shared.1.notify_one();
+    }
+    join.join().unwrap();
+}
+
+#[test]
 fn worker_preempts_in_progress_idle_trim_when_freeze_arrives() {
     let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
     let preempt_idle = Arc::new(AtomicBool::new(false));

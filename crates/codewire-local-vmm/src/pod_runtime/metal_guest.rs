@@ -487,6 +487,16 @@ impl MetalHostedVm {
         hosted::detach_volumes(&self.running, Vec::new()).await
     }
 
+    /// Runs a bounded `syncfs` + `FITRIM` pass inside the guest so freed
+    /// workspace blocks are punched out of sparse raw disks before snapshot
+    /// capture or direct suspend (#9045).
+    pub async fn trim_filesystems(
+        &self,
+        budget: std::time::Duration,
+    ) -> Result<(), PodRuntimeError> {
+        hosted::trim_filesystems(&self.running, budget).await
+    }
+
     /// Whether the guest daemon has armed hibernate-on-stop.
     pub fn is_hibernate_armed(&self) -> bool {
         self.sleep.is_hibernate_armed()

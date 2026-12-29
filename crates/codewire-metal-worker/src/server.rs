@@ -1025,7 +1025,11 @@ async fn get_snapshot_chunk(
             HeaderName::from_static(crate::uffd_peer::CHUNK_ENCODING_HEADER),
             HeaderValue::from_static(crate::uffd_peer::CHUNK_ENCODING_CWUFD02),
         );
-        crate::uffd_peer::encode_peer_chunk_cwufd02(&bytes)?
+        tokio::task::spawn_blocking(move || crate::uffd_peer::encode_peer_chunk_cwufd02(&bytes))
+            .await
+            .map_err(|err| {
+                WorkerError::Uffd(format!("encode CWUFD02 peer chunk task failed: {err}"))
+            })??
     } else {
         bytes
     };

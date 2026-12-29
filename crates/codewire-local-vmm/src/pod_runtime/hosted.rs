@@ -541,6 +541,26 @@ pub(super) async fn detach_volumes(
     Ok(())
 }
 
+/// Sends an authenticated [`HostedMessage::TrimFilesystems`] request to a
+/// running guest so PID 1 runs a bounded `syncfs` + `FITRIM` pass before
+/// sparse snapshot capture or direct suspend (#9045).
+pub(super) async fn trim_filesystems(
+    running: &RunningVm,
+    budget: std::time::Duration,
+) -> Result<(), PodRuntimeError> {
+    let budget_ms = u64::try_from(budget.as_millis())
+        .unwrap_or(codewire_vmm_guest_probe::hosted_control::MAX_TRIM_FILESYSTEMS_BUDGET_MS)
+        .clamp(
+            1,
+            codewire_vmm_guest_probe::hosted_control::MAX_TRIM_FILESYSTEMS_BUDGET_MS,
+        );
+    let msg = HostedMessage::TrimFilesystems(
+        codewire_vmm_guest_probe::hosted_control::HostedTrimFilesystems { budget_ms },
+    );
+    running.send_hosted(&msg).await?;
+    Ok(())
+}
+
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,
 /// `rebind-ok`, `bound`) and guest log forwarding. Opened immediately on both
 /// cold and restored boots without opening Pod TCP ports `7777`/`2222`.

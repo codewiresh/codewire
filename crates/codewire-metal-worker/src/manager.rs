@@ -67,6 +67,11 @@ pub struct VmVsockTarget {
 
 const NUM_SHARDS: usize = 64;
 
+/// Bounded wall-clock budget for best-effort guest `syncfs` + `FITRIM` before
+/// sparse snapshot capture or direct suspend (#9045).
+pub(crate) const GUEST_PRE_CAPTURE_TRIM_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
 /// Prometheus counter name tracking every VM create where inline workspace
 /// binding fell back to the legacy `BindWorkspace` RPC.
 pub const INLINE_BINDING_FALLBACKS_METRIC: &str = "metal_worker_inline_binding_fallbacks_total";
@@ -2598,6 +2603,19 @@ impl MetalVmManager {
             vm.vmm.clone()
         };
         if let Some(handle) = handle {
+            // Reclaim deleted workspace blocks in sparse disks before pausing
+            // for idle suspend or hibernate snapshot capture (#9045).
+            if let Err(err) = self
+                .vmm
+                .trim_guest_filesystems(vm_id, GUEST_PRE_CAPTURE_TRIM_BUDGET)
+                .await
+            {
+                tracing::debug!(
+                    vm_id,
+                    error = %err,
+                    "best-effort pre-suspend guest fstrim skipped or failed; continuing pause"
+                );
+            }
             self.vmm.pause(vm_id, &handle).await?;
         }
         let mut shard = self

@@ -268,3 +268,49 @@ fn is_sealed_shared_ro_file_no_follow_enforces_mode_regular_and_nofollow() {
         );
     }
 }
+
+#[test]
+fn retry_on_eintr_retries_interrupted_and_propagates_would_block() {
+    let mut attempts = 0usize;
+    let n = retry_on_eintr(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(12)
+        }
+    })
+    .expect("should succeed after EINTR retries");
+    assert_eq!(n, 12);
+    assert_eq!(attempts, 3);
+
+    let mut wb_attempts = 0usize;
+    let err = retry_on_eintr(|| {
+        wb_attempts += 1;
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    })
+    .expect_err("WouldBlock must not retry");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(wb_attempts, 1);
+}
+
+#[tokio::test]
+async fn peek_unix_stream_nonblocking_peeks_without_consuming_and_reports_would_block() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (mut writer, mut reader) = UnixStream::pair().expect("unix stream pair");
+    let mut peek_buf = [0u8; 16];
+    let err = peek_unix_stream_nonblocking(&reader, &mut peek_buf)
+        .expect_err("empty socket must return WouldBlock");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+    writer.write_all(b"OK 7777\nSSH").await.expect("write");
+    reader.readable().await.expect("readable");
+    let n = peek_unix_stream_nonblocking(&reader, &mut peek_buf).expect("peek");
+    assert_eq!(&peek_buf[..n], b"OK 7777\nSSH");
+
+    // Bytes remain unread in the socket buffer.
+    let mut line = [0u8; 8];
+    reader.read_exact(&mut line).await.expect("read line");
+    assert_eq!(&line, b"OK 7777\n");
+}

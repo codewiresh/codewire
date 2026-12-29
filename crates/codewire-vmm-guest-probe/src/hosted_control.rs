@@ -589,6 +589,11 @@ pub const HOSTED_MESSAGE_KIND_RESUME_AND_BIND: u16 = 5;
 pub const HOSTED_MESSAGE_KIND_ATTACH_VOLUMES: u16 = 6;
 /// Wire message kind for [`HostedMessage::DetachVolumes`].
 pub const HOSTED_MESSAGE_KIND_DETACH_VOLUMES: u16 = 7;
+/// Wire message kind for [`HostedMessage::TrimFilesystems`].
+pub const HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS: u16 = 8;
+/// Upper bound on the wall-clock budget for a single [`HostedTrimFilesystems`]
+/// request (10 s).
+pub const MAX_TRIM_FILESYSTEMS_BUDGET_MS: u64 = 10_000;
 const TOKEN_MIN_LEN: usize = 32;
 const TOKEN_MAX_LEN: usize = 512;
 
@@ -699,6 +704,28 @@ pub enum HostedMessage {
     /// Sync and cleanly unmount persistent volumes prior to VMM teardown or
     /// reattach (#8109). Strictly refused in confidential SEV-SNP mode.
     DetachVolumes(crate::volumes::HostedVolumeDetach),
+    /// Run a bounded, best-effort `syncfs` + `FITRIM` pass across writable
+    /// guest mounts before sparse snapshot capture or idle suspend (#9045).
+    /// Strictly refused in confidential SEV-SNP mode.
+    TrimFilesystems(HostedTrimFilesystems),
+}
+
+/// Bounded pre-capture / pre-suspend guest filesystem discard request (#9045).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedTrimFilesystems {
+    /// Maximum wall-clock duration in milliseconds for the guest `FITRIM` pass
+    /// (`1..=MAX_TRIM_FILESYSTEMS_BUDGET_MS`).
+    pub budget_ms: u64,
+}
+
+impl HostedTrimFilesystems {
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        if self.budget_ms == 0 || self.budget_ms > MAX_TRIM_FILESYSTEMS_BUDGET_MS {
+            return Err(HostedControlError::InvalidContent);
+        }
+        Ok(())
+    }
 }
 
 /// Atomic post-restore resume + settings + tokens + thaw payload (#8841).
@@ -1439,6 +1466,7 @@ impl HostedMessage {
             Self::ResumeAndBind(_) => HOSTED_MESSAGE_KIND_RESUME_AND_BIND,
             Self::AttachVolumes(_) => HOSTED_MESSAGE_KIND_ATTACH_VOLUMES,
             Self::DetachVolumes(_) => HOSTED_MESSAGE_KIND_DETACH_VOLUMES,
+            Self::TrimFilesystems(_) => HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS,
         }
     }
 
@@ -1485,6 +1513,10 @@ impl HostedMessage {
                 crate::volumes::validate_volume_detach(detach)
                     .map_err(|_| HostedControlError::InvalidContent)?;
                 serde_json::to_vec(detach)
+            }
+            Self::TrimFilesystems(trim) => {
+                trim.validate()?;
+                serde_json::to_vec(trim)
             }
         }
         .map_err(|_| HostedControlError::InvalidContent)?;
@@ -1569,6 +1601,9 @@ impl HostedMessage {
             HOSTED_MESSAGE_KIND_DETACH_VOLUMES => Self::DetachVolumes(
                 serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
             ),
+            HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS => Self::TrimFilesystems(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            ),
             _ => return Err(HostedControlError::InvalidFraming),
         };
         match &message {
@@ -1580,6 +1615,7 @@ impl HostedMessage {
                 .map_err(|_| HostedControlError::InvalidContent)?,
             Self::DetachVolumes(detach) => crate::volumes::validate_volume_detach(detach)
                 .map_err(|_| HostedControlError::InvalidContent)?,
+            Self::TrimFilesystems(trim) => trim.validate()?,
         }
         Ok(message)
     }
@@ -2549,6 +2585,37 @@ mod tests {
         assert_eq!(
             HostedMessage::decode(&detach_frame, &key(1), &challenge).unwrap(),
             detach
+        );
+    }
+
+    #[test]
+    fn trim_filesystems_round_trips_and_validates_budget() {
+        let challenge = [0x55_u8; HOSTED_CHALLENGE_LEN];
+        let trim = HostedMessage::TrimFilesystems(HostedTrimFilesystems { budget_ms: 500 });
+        let frame = trim.encode(&key(1), &challenge).unwrap();
+        assert_eq!(
+            HostedMessage::peek_kind(&frame[..HOSTED_REQUEST_HEADER_LEN]).unwrap(),
+            HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(1), &challenge).unwrap(),
+            trim
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(2), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+        assert_eq!(
+            HostedMessage::TrimFilesystems(HostedTrimFilesystems { budget_ms: 0 })
+                .encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+        assert_eq!(
+            HostedMessage::TrimFilesystems(HostedTrimFilesystems {
+                budget_ms: MAX_TRIM_FILESYSTEMS_BUDGET_MS + 1,
+            })
+            .encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
         );
     }
 }

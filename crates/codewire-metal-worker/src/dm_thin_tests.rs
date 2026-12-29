@@ -767,3 +767,89 @@ fn dm_thin_delta_xml_reserves_and_releases_metadata_snap_even_on_failure() {
                 ]
     }));
 }
+
+#[test]
+fn dm_thin_delta_xml_serializes_concurrent_metadata_snap_reservations_across_pool_clones() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StrictSingleSnapExecutor {
+        active_snaps: AtomicUsize,
+        max_concurrent_snaps: AtomicUsize,
+    }
+
+    impl LvmCommandExecutor for StrictSingleSnapExecutor {
+        fn run(&self, binary: LvmBinary, args: &[String]) -> Result<LvmCommandOutput, WorkerError> {
+            match binary {
+                LvmBinary::Lvs => Ok(LvmCommandOutput {
+                    status_code: 0,
+                    stdout: "7\n".to_owned(),
+                    stderr: String::new(),
+                }),
+                LvmBinary::DmSetup if args.iter().any(|a| a == "reserve_metadata_snap") => {
+                    let now = self.active_snaps.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.max_concurrent_snaps.fetch_max(now, Ordering::SeqCst);
+                    if now > 1 {
+                        return Ok(LvmCommandOutput {
+                            status_code: 1,
+                            stdout: String::new(),
+                            stderr: "device-mapper: message ioctl failed: Device or resource busy"
+                                .to_owned(),
+                        });
+                    }
+                    Ok(LvmCommandOutput {
+                        status_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                LvmBinary::DmSetup if args.iter().any(|a| a == "release_metadata_snap") => {
+                    self.active_snaps.fetch_sub(1, Ordering::SeqCst);
+                    Ok(LvmCommandOutput {
+                        status_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                LvmBinary::ThinDelta => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    Ok(LvmCommandOutput {
+                        status_code: 0,
+                        stdout: "<superblock data_block_size=\"128\"/>".to_owned(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => Ok(LvmCommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            }
+        }
+    }
+
+    let exec = Arc::new(StrictSingleSnapExecutor {
+        active_snaps: AtomicUsize::new(0),
+        max_concurrent_snaps: AtomicUsize::new(0),
+    });
+    let cfg = DmThinConfig::parse_pool_spec("cw-vg/thin-pool").unwrap();
+    let pool = DmThinPool::with_executor(cfg, exec.clone()).without_host_device_permissions();
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let p = pool.clone();
+            std::thread::spawn(move || {
+                p.thin_delta_xml(&format!("cw-mig-{i}"), &format!("cw-mig2-{i}"))
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        let xml = handle
+            .join()
+            .expect("thread panicked")
+            .expect("serialized thin_delta_xml must not collide with EBUSY");
+        assert!(xml.contains("data_block_size"));
+    }
+    assert_eq!(exec.max_concurrent_snaps.load(Ordering::SeqCst), 1);
+    assert_eq!(exec.active_snaps.load(Ordering::SeqCst), 0);
+}

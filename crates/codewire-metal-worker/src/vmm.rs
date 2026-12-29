@@ -790,6 +790,16 @@ pub trait VmmBackend: Send + Sync {
         })
     }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
+    /// Best-effort bounded guest `syncfs` + `FITRIM` pass before sparse
+    /// snapshot capture or direct suspend (#9045). Defaults to a no-op for
+    /// backends without a guest trim channel.
+    async fn trim_guest_filesystems(
+        &self,
+        _vm_id: &str,
+        _budget: std::time::Duration,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
     async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     /// Resize a running VMM's vCPUs and/or RAM in place via Cloud Hypervisor's
     /// `PUT /api/v1/vm.resize` API (#8550). Only changed dimensions are sent so

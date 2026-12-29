@@ -550,6 +550,18 @@ impl HostedState {
                 super::volumes::hotplug_detach_volumes(&detach.serials)?;
                 return Ok(());
             }
+            HostedMessage::TrimFilesystems(trim) => {
+                ensure!(
+                    !self.is_confidential(),
+                    "guest filesystem trim is forbidden in confidential SEV-SNP mode"
+                );
+                drop(received);
+                // Best effort: pre-capture / pre-suspend FITRIM must never fail
+                // snapshot capture or suspend.
+                let _ =
+                    super::trim::trim_for_capture(std::time::Duration::from_millis(trim.budget_ms));
+                return Ok(());
+            }
         }
         self.changed.notify_all();
         Ok(())
@@ -3780,6 +3792,13 @@ mod tests {
         assert!(
             state.accept(detach).is_err(),
             "confidential SEV-SNP must refuse DetachVolumes"
+        );
+        let trim = HostedMessage::TrimFilesystems(crate::hosted_control::HostedTrimFilesystems {
+            budget_ms: 500,
+        });
+        assert!(
+            state.accept(trim).is_err(),
+            "confidential SEV-SNP must refuse TrimFilesystems"
         );
     }
 }

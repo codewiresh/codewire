@@ -601,7 +601,12 @@ impl ChunkSource for HttpPeerChunkSource {
             .as_deref()
             .is_some_and(|enc| enc.eq_ignore_ascii_case(CHUNK_ENCODING_CWUFD02))
         {
-            decode_peer_chunk_cwufd02(&resp.body)?
+            let raw = resp.body;
+            tokio::task::spawn_blocking(move || decode_peer_chunk_cwufd02(&raw))
+                .await
+                .map_err(|err| {
+                    WorkerError::Uffd(format!("decode CWUFD02 peer chunk task failed: {err}"))
+                })??
         } else {
             resp.body
         };
