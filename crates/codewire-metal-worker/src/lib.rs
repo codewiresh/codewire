@@ -50,6 +50,7 @@ pub mod netns;
 pub mod nvme_cache;
 pub mod nvme_evictor;
 pub mod overlay;
+pub mod overlay_pubsub;
 pub mod server;
 pub mod session;
 pub mod tap_ebpf;

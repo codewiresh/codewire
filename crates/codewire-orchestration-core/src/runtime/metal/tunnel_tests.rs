@@ -518,6 +518,7 @@ async fn pooled_h2_tunnel_reconnects_cleanly_after_worker_restart() {
 
     // 2. Gracefully stop server 1 (closing the pooled H2 connection) and
     //    rebind a fresh server 2 on the exact same address.
+    manager.signal_shutdown();
     let _ = shutdown_tx.send(());
     let _ = server1.await;
 

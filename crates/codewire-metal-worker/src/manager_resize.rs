@@ -687,6 +687,9 @@ impl MetalVmManager {
                 )));
             }
         }
+        if add_vcpus > 0 || add_mem > 0 {
+            self.notify_capacity_changed();
+        }
         Ok(())
     }
 
@@ -706,6 +709,9 @@ impl MetalVmManager {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     Some(cur.saturating_sub(add_mem))
                 });
+        }
+        if add_vcpus > 0 || add_mem > 0 {
+            self.notify_capacity_changed();
         }
     }
 

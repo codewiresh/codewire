@@ -1064,16 +1064,36 @@ async fn capacity_watch_requires_auth_and_streams_initial_and_delta_snapshots() 
         serde_json::from_slice(first_chunk.as_ref().trim_ascii()).expect("decode first");
     assert!(!first.cordoned);
 
-    // Mutate worker state (cordon) and assert the watch stream pushes the delta.
+    // Mutate worker state (cordon) and assert the watch stream pushes the delta
+    // immediately via tokio::sync::watch (well under the old 200ms poll interval).
+    let mutate_started = std::time::Instant::now();
     let _ = state.manager.cordon_node().await;
-    let second_chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+    let second_chunk = tokio::time::timeout(Duration::from_secs(1), stream.next())
         .await
         .expect("delta chunk within timeout")
         .expect("second chunk present")
         .expect("valid second chunk");
+    let delta_latency = mutate_started.elapsed();
+    assert!(
+        delta_latency < Duration::from_millis(120),
+        "expected event-driven watch push (<120ms), got {delta_latency:?}"
+    );
     let second: NodeCapacity =
         serde_json::from_slice(second_chunk.as_ref().trim_ascii()).expect("decode second");
     assert!(second.cordoned);
+
+    // Signaling shutdown terminates the open watch stream immediately without
+    // waiting on a 3s reconnect window.
+    let shutdown_started = std::time::Instant::now();
+    state.manager.signal_shutdown();
+    let end = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        .await
+        .expect("stream closes promptly on shutdown");
+    assert!(end.is_none(), "expected EOF after signal_shutdown");
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(150),
+        "expected immediate watch stream termination on shutdown"
+    );
 }
 
 #[tokio::test]

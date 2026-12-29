@@ -200,6 +200,8 @@ pub struct MetalDriver {
     route_cache: route_cache::MetalRouteCache,
     /// Bounded concurrency semaphore for async initial overlay route broadcasts.
     overlay_sync_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Optional Valkey pub/sub publisher for O(1) fleet overlay route sync (#9048).
+    overlay_publisher: Option<Arc<codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher>>,
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
@@ -313,6 +315,8 @@ impl MetalDriver {
         let worker_pool = worker_pool::MetalWorkerPool::new(&config, Arc::clone(&scheduler))?;
         let client = worker_pool.control_client().clone();
         let route_cache = route_cache::MetalRouteCache::from_env();
+        let overlay_publisher =
+            codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher::from_env().map(Arc::new);
         Ok(Self {
             client,
             worker_pool,
@@ -321,6 +325,7 @@ impl MetalDriver {
             scheduler,
             route_cache,
             overlay_sync_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            overlay_publisher,
             placement_index: Mutex::new(HashMap::new()),
             env_vm_index: Mutex::new(HashMap::new()),
             capture_index: Mutex::new(HashMap::new()),
@@ -340,6 +345,16 @@ impl MetalDriver {
 
     pub fn shared(config: MetalDriverConfig) -> anyhow::Result<Arc<dyn RuntimeDriver>> {
         Ok(Arc::new(Self::new(config)?))
+    }
+
+    /// Override the optional Valkey pub/sub publisher used for O(1) fleet
+    /// overlay route distribution.
+    pub fn with_overlay_publisher(
+        mut self,
+        publisher: Option<Arc<codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher>>,
+    ) -> Self {
+        self.overlay_publisher = publisher;
+        self
     }
 
     pub(super) fn is_vm_migrating(&self, vm_id: &str) -> bool {

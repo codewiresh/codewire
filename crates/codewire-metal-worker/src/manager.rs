@@ -479,6 +479,13 @@ pub struct MetalVmManager {
     /// Host-wide bounded UFFD RAM cache shared across all concurrent UFFD
     /// wakes and forks so N forks of a snapshot do not duplicate N×64 MiB.
     pub(crate) uffd_ram_cache: Arc<crate::uffd::SharedChunkCache>,
+    /// Event-driven capacity-change notifier consumed by `/v1/capacity/watch`
+    /// so watchers receive instant deltas without 200 ms polling (#9048).
+    capacity_version_tx: tokio::sync::watch::Sender<u64>,
+    /// Graceful-shutdown generation notifier so long-lived
+    /// `/v1/capacity/watch` streams terminate immediately on worker shutdown
+    /// without a 3 s reconnect window.
+    shutdown_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl MetalVmManager {
@@ -595,7 +602,32 @@ impl MetalVmManager {
             uffd_ram_cache: Arc::new(crate::uffd::SharedChunkCache::new(
                 crate::uffd_peer::DEFAULT_HOST_UFFD_CACHE_BYTES,
             )),
+            capacity_version_tx: tokio::sync::watch::channel(0_u64).0,
+            shutdown_tx: tokio::sync::watch::channel(0_u64).0,
         })
+    }
+
+    /// Subscribe to event-driven capacity change notifications.
+    pub fn subscribe_capacity_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.capacity_version_tx.subscribe()
+    }
+
+    /// Notify active `/v1/capacity/watch` streams that node capacity, cordon,
+    /// or warm-pool state changed.
+    pub fn notify_capacity_changed(&self) {
+        self.capacity_version_tx
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Subscribe to worker graceful-shutdown generation notifications.
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Signal graceful shutdown to all currently open watch streams.
+    pub fn signal_shutdown(&self) {
+        self.shutdown_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// Evict all entries from the host-wide shared UFFD RAM cache.
@@ -1128,6 +1160,7 @@ impl MetalVmManager {
                 self.worker_memory_headroom_mib,
             )));
         }
+        self.notify_capacity_changed();
         Ok(acquired_credit)
     }
 
@@ -1144,6 +1177,7 @@ impl MetalVmManager {
                 Some(cur.saturating_sub(vcpus))
             });
         self.vmm.notify_capacity_available();
+        self.notify_capacity_changed();
     }
 
     fn reserve_capacity_with_warm_credit(
@@ -1172,6 +1206,7 @@ impl MetalVmManager {
     pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32) {
         self.release_compute(vcpus, memory_mib);
         self.active_vms.fetch_sub(1, Ordering::AcqRel);
+        self.notify_capacity_changed();
     }
 
     fn warm_credit_key_for(&self, req: &CreateVmRequest) -> Option<WarmStandbyCreditKey> {
@@ -3082,6 +3117,7 @@ impl MetalVmManager {
                 "drained idle warm-pool standbys on node cordon"
             );
         }
+        self.notify_capacity_changed();
         crate::types::NodeCordonResponse {
             node_name: self.config.node_name.clone(),
             cordoned: true,
@@ -3093,6 +3129,7 @@ impl MetalVmManager {
     pub fn uncordon_node(&self) -> crate::types::NodeCordonResponse {
         self.cordoned.store(false, Ordering::Release);
         self.vmm.set_warm_pool_paused(false);
+        self.notify_capacity_changed();
         crate::types::NodeCordonResponse {
             node_name: self.config.node_name.clone(),
             cordoned: false,

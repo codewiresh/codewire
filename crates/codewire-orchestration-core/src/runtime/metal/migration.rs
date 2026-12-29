@@ -148,12 +148,10 @@ impl MetalDriver {
             .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
             .context("install initial overlay route")?;
-        // Async/lazy worker broadcast on the create hot path (#8837): local
-        // overlay state is installed synchronously above (<0.1 ms), while
-        // `POST /v1/overlay/routes` fanout to workers runs on a bounded
-        // background task so create never pays a synchronous cross-WAN peer
-        // broadcast. Live migration (`live_migrate_vm`) continues to call
-        // `sync_overlay_route_to_workers` synchronously before target unpause.
+        // O(1) Valkey pub/sub publish (or async bounded HTTP fallback when
+        // Valkey is not configured or unreachable) so create never blocks on
+        // cross-fleet broadcasts. Live migration fences only source + target
+        // synchronously before target unpause.
         self.spawn_initial_overlay_route_sync(cert, owner_ip, DEFAULT_GENEVE_PORT);
         Ok(update)
     }
@@ -174,6 +172,7 @@ impl MetalDriver {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let publisher = self.overlay_publisher.clone();
         let endpoints = self.config.endpoints.clone();
         let client = self.client.clone();
         let auth_token = self.config.auth_token.clone();
@@ -185,6 +184,19 @@ impl MetalDriver {
         };
         handle.spawn(async move {
             let _permit = permit;
+            if let Some(publisher) = publisher {
+                match publisher.publish_upsert(&req).await {
+                    Ok(_) => return,
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %req.certificate.vm_id,
+                            epoch = req.certificate.epoch,
+                            error = %err,
+                            "Valkey overlay pub/sub publish failed; falling back to HTTP overlay sync"
+                        );
+                    }
+                }
+            }
             let futures = endpoints.iter().map(|ep| {
                 let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
                 let node_name = ep.node_name.clone();
@@ -364,8 +376,10 @@ impl MetalDriver {
             .context("record source fence receipt")?;
 
         // Step 4 (Guardrail #4): Mint Ed25519 EpochCertificate(epoch + 1),
-        // flip control-plane overlay route, and sync every worker's local
-        // overlay table BEFORE unpausing target.
+        // flip control-plane overlay route, and synchronously fence source +
+        // target BEFORE unpausing target. Remaining fleet peers converge
+        // asynchronously via Valkey pub/sub (or background HTTP fallback) so
+        // cutover latency stays O(1) independent of fleet size.
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let cert = self
             .epoch_authority
@@ -388,11 +402,12 @@ impl MetalDriver {
             .upsert_route(&cert, target_node_ip, DEFAULT_GENEVE_PORT, now)
             .context("commit epoch-fenced overlay cutover")?;
         let synced_worker_nodes = self
-            .sync_overlay_route_to_workers(
+            .sync_overlay_route_for_migration(
                 &cert,
                 target_node_ip,
                 DEFAULT_GENEVE_PORT,
-                Some(&target_ep.node_name),
+                &source_ep.node_name,
+                &target_ep.node_name,
             )
             .await?;
         let session_handoff = self
@@ -583,45 +598,55 @@ impl MetalDriver {
             .with_context(|| format!("decode {url}"))
     }
 
-    async fn sync_overlay_route_to_workers(
+    /// Synchronously fence only `source_node` and `target_node` before target
+    /// unpause (O(1) cutover independent of fleet size), and propagate the new
+    /// signed route to all remaining fleet peers asynchronously via Valkey
+    /// pub/sub or background HTTP fallback.
+    async fn sync_overlay_route_for_migration(
         &self,
         cert: &EpochCertificate,
         owner_node_ip: Ipv4Addr,
         geneve_port: u16,
-        required_target_node: Option<&str>,
+        source_node: &str,
+        target_node: &str,
     ) -> anyhow::Result<usize> {
         let req = SyncOverlayRouteRequest {
             certificate: cert.clone(),
             owner_node_ip,
             geneve_port,
         };
-        let futures = self.config.endpoints.iter().map(|ep| {
-            let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
-            let is_required = required_target_node.is_none_or(|target| ep.node_name == target);
-            let node_name = ep.node_name.clone();
-            let client = self.client.clone();
-            let auth_token = self.config.auth_token.clone();
-            let req = req.clone();
-            async move {
-                let res: anyhow::Result<OverlayRouteEntry> = async {
-                    client
-                        .post(&url)
-                        .bearer_auth(&auth_token)
-                        .json(&req)
-                        .send()
-                        .await
-                        .with_context(|| format!("POST {url}"))?
-                        .error_for_status()
-                        .with_context(|| format!("POST {url} status"))?
-                        .json()
-                        .await
-                        .with_context(|| format!("decode {url}"))
+        let sync_futures = self
+            .config
+            .endpoints
+            .iter()
+            .filter(|ep| ep.node_name == source_node || ep.node_name == target_node)
+            .map(|ep| {
+                let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
+                let is_required = ep.node_name == target_node;
+                let node_name = ep.node_name.clone();
+                let client = self.client.clone();
+                let auth_token = self.config.auth_token.clone();
+                let req = req.clone();
+                async move {
+                    let res: anyhow::Result<OverlayRouteEntry> = async {
+                        client
+                            .post(&url)
+                            .bearer_auth(&auth_token)
+                            .json(&req)
+                            .send()
+                            .await
+                            .with_context(|| format!("POST {url}"))?
+                            .error_for_status()
+                            .with_context(|| format!("POST {url} status"))?
+                            .json()
+                            .await
+                            .with_context(|| format!("decode {url}"))
+                    }
+                    .await;
+                    (node_name, is_required, res)
                 }
-                .await;
-                (node_name, is_required, res)
-            }
-        });
-        let results = futures_util::future::join_all(futures).await;
+            });
+        let results = futures_util::future::join_all(sync_futures).await;
         let mut synced = 0usize;
         for (node_name, is_required, res) in results {
             match res {
@@ -633,18 +658,106 @@ impl MetalDriver {
                         vm_id = %cert.vm_id,
                         epoch = cert.epoch,
                         error = %err,
-                        "overlay route sync to non-target peer failed; continuing cutover"
+                        "overlay route sync to fenced source peer failed; continuing cutover"
                     );
                 }
             }
         }
+
+        let remaining_peers: Vec<_> = self
+            .config
+            .endpoints
+            .iter()
+            .filter(|ep| ep.node_name != source_node && ep.node_name != target_node)
+            .cloned()
+            .collect();
+        if !remaining_peers.is_empty() || self.overlay_publisher.is_some() {
+            self.spawn_peer_overlay_broadcast(req, remaining_peers);
+        }
         Ok(synced)
+    }
+
+    fn spawn_peer_overlay_broadcast(
+        &self,
+        req: SyncOverlayRouteRequest,
+        fallback_peers: Vec<super::config::MetalWorkerEndpoint>,
+    ) {
+        let Ok(permit) = self.overlay_sync_semaphore.clone().try_acquire_owned() else {
+            tracing::debug!(
+                vm_id = %req.certificate.vm_id,
+                epoch = req.certificate.epoch,
+                "deferring background peer overlay broadcast; queue at capacity"
+            );
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let publisher = self.overlay_publisher.clone();
+        let client = self.client.clone();
+        let auth_token = self.config.auth_token.clone();
+        let timeout = self.config.request_timeout;
+        handle.spawn(async move {
+            let _permit = permit;
+            if let Some(publisher) = publisher {
+                match publisher.publish_upsert(&req).await {
+                    Ok(_) => return,
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %req.certificate.vm_id,
+                            epoch = req.certificate.epoch,
+                            error = %err,
+                            "Valkey overlay pub/sub broadcast failed after migration; falling back to HTTP peers"
+                        );
+                    }
+                }
+            }
+            let futures = fallback_peers.iter().map(|ep| {
+                let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
+                let node_name = ep.node_name.clone();
+                let client = client.clone();
+                let auth_token = auth_token.clone();
+                let req = req.clone();
+                async move {
+                    if let Err(err) = client
+                        .post(&url)
+                        .timeout(timeout)
+                        .bearer_auth(&auth_token)
+                        .json(&req)
+                        .send()
+                        .await
+                    {
+                        tracing::debug!(
+                            vm_id = %req.certificate.vm_id,
+                            node = %node_name,
+                            epoch = req.certificate.epoch,
+                            error = %err,
+                            "background peer overlay sync failed"
+                        );
+                    }
+                }
+            });
+            futures_util::future::join_all(futures).await;
+        });
     }
 
     async fn best_effort_remove_overlay_route_from_workers(&self, cert: &EpochCertificate) {
         let req = RemoveOverlayRouteRequest {
             certificate: cert.clone(),
         };
+        if let Some(publisher) = self.overlay_publisher.as_ref() {
+            match publisher.publish_remove(&req).await {
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %cert.vm_id,
+                        epoch = cert.epoch,
+                        error = %err,
+                        "Valkey overlay pub/sub remove failed; falling back to HTTP remove"
+                    );
+                }
+            }
+        }
         let futures = self.config.endpoints.iter().map(|ep| {
             let url = format!(
                 "{}/v1/overlay/routes/remove",

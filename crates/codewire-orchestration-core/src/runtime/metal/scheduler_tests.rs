@@ -25,6 +25,7 @@ struct TestWorkerHandle {
 
 impl TestWorkerHandle {
     fn shutdown(&mut self) {
+        self.manager.signal_shutdown();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -1272,7 +1273,7 @@ async fn inline_binding_failover_re_evaluates_capability_per_candidate_node() {
     .await;
 
     let driver = build_two_node_driver("tok", "metal-node-a", url_a, "metal-node-b", url_b);
-    let mut opts = claim_opts("env-cap-failover", 2, 2_048, None);
+    let mut opts = claim_opts("env-cap-failover", 4, 8_192, None);
     opts.inline_binding = Some(sample_inline_binding_spec("env-cap-failover"));
     let created = driver
         .claim_with_details(&placement, &opts)
@@ -1504,8 +1505,8 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
     };
     let client = reqwest::Client::new();
     let resources = VmResources {
-        vcpus: 2,
-        memory_mib: 2_048,
+        vcpus: 4,
+        memory_mib: 8_192,
         disk_gib: 10,
     };
 
@@ -1594,4 +1595,435 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
     task_a.abort();
     task_b.abort();
     valkey_task.abort();
+}
+
+fn mock_node_capacity(
+    node_name: &str,
+    total_vcpus: u32,
+    used_vcpus: u32,
+    total_memory_mib: u32,
+    used_memory_mib: u32,
+    active_vms: u32,
+    active_vms_by_org: BTreeMap<String, u32>,
+) -> codewire_metal_worker::types::NodeCapacity {
+    codewire_metal_worker::types::NodeCapacity {
+        node_name: node_name.to_owned(),
+        total_vcpus,
+        used_vcpus,
+        total_memory_mib,
+        used_memory_mib,
+        max_vms: 64,
+        active_vms,
+        pagemap_verified: true,
+        uffd_available: false,
+        sev_snp_capable: false,
+        inline_async_access: true,
+        cordoned: false,
+        active_vms_by_org,
+        warm_pool: Vec::new(),
+        cached_oci_images: Vec::new(),
+        warm_pool_memory_mib: None,
+        warm_pool_slot_memory_mib: None,
+        custom_kernel_modules: false,
+        shared_memory_disabled: true,
+    }
+}
+
+#[tokio::test]
+async fn per_node_freshness_does_not_repoll_fresh_node_when_peer_is_stale() {
+    use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_counter_worker(
+        cap: codewire_metal_worker::types::NodeCapacity,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = Router::new().fallback(move |req: Request| {
+            let hits = Arc::clone(&hits_clone);
+            let cap = cap.clone();
+            async move {
+                if req.uri().path() == "/v1/capacity" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::OK, Json(cap)).into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits, task)
+    }
+
+    let cap_a = mock_node_capacity("node-fresh", 32, 4, 65_536, 8_192, 2, BTreeMap::new());
+    let cap_b = mock_node_capacity("node-stale", 32, 4, 65_536, 8_192, 2, BTreeMap::new());
+    let (url_a, hits_a, task_a) = spawn_counter_worker(cap_a.clone()).await;
+    let (url_b, hits_b, task_b) = spawn_counter_worker(cap_b).await;
+
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-fresh".into(),
+                base_url: url_a,
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-stale".into(),
+                base_url: url_b,
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(10), None);
+    // Push fresh capacity ONLY for node 0; node 1 remains stale.
+    sched.apply_pushed_capacity(0, cap_a);
+
+    let client = reqwest::Client::new();
+    let ranked = sched
+        .rank_candidates(
+            &client,
+            &config,
+            "org-1",
+            VmResources {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_gib: 10,
+            },
+            None,
+            false,
+            false,
+            0,
+        )
+        .await;
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst),
+        0,
+        "fresh node 0 must NOT be HTTP-polled when only node 1 is stale"
+    );
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        1,
+        "stale node 1 must be polled individually"
+    );
+
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test]
+async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
+    use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
+
+    // Node A has only 10 GiB free (total 16 GiB, used 6 GiB); Node B has 16 GiB free.
+    let cap_a = mock_node_capacity("node-a", 16, 4, 16_384, 6_144, 1, BTreeMap::new());
+    let cap_b = mock_node_capacity("node-b", 16, 0, 16_384, 0, 0, BTreeMap::new());
+
+    async fn spawn_static_worker(
+        cap: codewire_metal_worker::types::NodeCapacity,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().fallback(move |req: Request| {
+            let cap = cap.clone();
+            async move {
+                if req.uri().path() == "/v1/capacity" {
+                    return (StatusCode::OK, Json(cap)).into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    let (url_a, task_a) = spawn_static_worker(cap_a.clone()).await;
+    let (url_b, task_b) = spawn_static_worker(cap_b).await;
+
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-a".into(),
+                base_url: url_a,
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-b".into(),
+                base_url: url_b,
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+
+    // Short TTL so node-a is already primed, we reserve an 8 GiB VM on node-a
+    // (leaving <2 GiB free), and then node-b refreshes AND node-a refreshes.
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_millis(50), None);
+    sched.apply_pushed_capacity(0, cap_a);
+
+    let big_res = VmResources {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 10,
+    };
+    let receipt = sched.reserve(0, "org-1", big_res, None, false);
+
+    // Wait past TTL so BOTH node-a and node-b are refreshed via HTTP.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let client = reqwest::Client::new();
+    let ranked = sched
+        .rank_candidates(&client, &config, "org-2", big_res, None, false, false, 0)
+        .await;
+    // Because node-a's 8 GiB in-flight reservation MUST be preserved across the
+    // refresh (6 GiB used + 8 GiB reserved = 14 GiB used -> only 2 GiB free),
+    // node-a is ineligible for another 8 GiB VM; only node-b (idx 1) is ranked.
+    assert_eq!(
+        ranked,
+        vec![1],
+        "node-a's in-flight reservation must not be zeroed by capacity refresh"
+    );
+
+    sched.release_reservation(receipt);
+    let ranked_after_release = sched
+        .rank_candidates(&client, &config, "org-2", big_res, None, false, false, 0)
+        .await;
+    assert_eq!(
+        ranked_after_release,
+        vec![1, 0],
+        "node-a becomes eligible again once the reservation is released"
+    );
+
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test]
+async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroom() {
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-packed".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-empty".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(30), None);
+    // Node 0 already carries 24 GiB of other-org load (40 GiB free).
+    // Node 1 is completely empty (64 GiB free) and should be preserved for large shapes.
+    sched.apply_pushed_capacity(
+        0,
+        mock_node_capacity(
+            "node-packed",
+            32,
+            12,
+            65_536,
+            24_576,
+            6,
+            BTreeMap::from([("org-other".to_owned(), 6)]),
+        ),
+    );
+    sched.apply_pushed_capacity(
+        1,
+        mock_node_capacity("node-empty", 32, 0, 65_536, 0, 0, BTreeMap::new()),
+    );
+
+    let client = reqwest::Client::new();
+
+    // Small shapes (<= 4 GiB: 2 GiB and 4 GiB) use best-fit bin-packing onto node 0.
+    for mem_mib in [2_048_u32, 4_096_u32] {
+        let ranked = sched
+            .rank_candidates(
+                &client,
+                &config,
+                "org-small",
+                VmResources {
+                    vcpus: 2,
+                    memory_mib: mem_mib,
+                    disk_gib: 10,
+                },
+                None,
+                false,
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(
+            ranked,
+            vec![0, 1],
+            "shape {mem_mib} MiB (<=4 GiB) must best-fit pack onto node-packed (0)"
+        );
+    }
+
+    // Large shapes (> 4 GiB: 8 GiB and 16 GiB) preserve headroom and pick node 1.
+    for mem_mib in [8_192_u32, 16_384_u32] {
+        let ranked = sched
+            .rank_candidates(
+                &client,
+                &config,
+                "org-large",
+                VmResources {
+                    vcpus: 4,
+                    memory_mib: mem_mib,
+                    disk_gib: 20,
+                },
+                None,
+                false,
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(
+            ranked,
+            vec![1, 0],
+            "shape {mem_mib} MiB (>4 GiB) must land on node-empty (1) with most headroom"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_packing() {
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-a".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-b".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-heavy").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(30), None);
+    // Node 0 already has 6 VMs for org-heavy (32 GiB used -> tighter fit).
+    // Node 1 already has 4 VMs for org-heavy (16 GiB used -> more headroom).
+    // Both nodes have reached ORG_SPREAD_BOUND_PER_NODE (4), so org_spread_rank
+    // saturates at 0 on both nodes and a small 2 GiB shape packs onto node 0
+    // instead of endlessly spreading across node 1.
+    sched.apply_pushed_capacity(
+        0,
+        mock_node_capacity(
+            "node-a",
+            32,
+            12,
+            65_536,
+            32_768,
+            6,
+            BTreeMap::from([("org-heavy".to_owned(), 6)]),
+        ),
+    );
+    sched.apply_pushed_capacity(
+        1,
+        mock_node_capacity(
+            "node-b",
+            32,
+            8,
+            65_536,
+            16_384,
+            4,
+            BTreeMap::from([("org-heavy".to_owned(), 4)]),
+        ),
+    );
+
+    let client = reqwest::Client::new();
+    let ranked_small = sched
+        .rank_candidates(
+            &client,
+            &config,
+            "org-heavy",
+            VmResources {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_gib: 10,
+            },
+            None,
+            false,
+            false,
+            0,
+        )
+        .await;
+    assert_eq!(
+        ranked_small,
+        vec![0, 1],
+        "once org-heavy reaches the per-node spread bound on both nodes, <=4 GiB packs onto fuller node-a"
+    );
+
+    // Below the spread bound (e.g., node-b has only 3 VMs for org-heavy), HA
+    // spread still prefers node-b over node-a.
+    sched.apply_pushed_capacity(
+        1,
+        mock_node_capacity(
+            "node-b",
+            32,
+            6,
+            65_536,
+            12_288,
+            3,
+            BTreeMap::from([("org-heavy".to_owned(), 3)]),
+        ),
+    );
+    let ranked_below_bound = sched
+        .rank_candidates(
+            &client,
+            &config,
+            "org-heavy",
+            VmResources {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_gib: 10,
+            },
+            None,
+            false,
+            false,
+            0,
+        )
+        .await;
+    assert_eq!(
+        ranked_below_bound,
+        vec![1, 0],
+        "below the per-node spread bound, HA spread still prefers node-b"
+    );
 }

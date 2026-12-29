@@ -806,10 +806,28 @@ async fn async_main() -> anyhow::Result<()> {
         .with_context(|| format!("bind metrics {metrics_addr}"))?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_manager = Arc::clone(&state.manager);
     tokio::spawn(async move {
         shutdown_signal().await;
+        shutdown_manager.signal_shutdown();
         let _ = shutdown_tx.send(true);
     });
+    if state.manager.overlay_dataplane().is_some()
+        && let Some(valkey_endpoint) =
+            codewire_metal_worker::overlay_pubsub::OverlayPubSubEndpoint::from_env()
+    {
+        tracing::info!(
+            host = %valkey_endpoint.host,
+            port = valkey_endpoint.port,
+            channel = codewire_metal_worker::overlay_pubsub::OVERLAY_PUBSUB_CHANNEL,
+            "starting Valkey overlay route pub/sub subscriber"
+        );
+        codewire_metal_worker::overlay_pubsub::spawn_overlay_pubsub_subscriber(
+            valkey_endpoint,
+            Arc::clone(&state.manager),
+            shutdown_rx.clone(),
+        );
+    }
     let mut metrics_shutdown = shutdown_rx.clone();
     let metrics_state = state.clone();
     let metrics_fut = async move {

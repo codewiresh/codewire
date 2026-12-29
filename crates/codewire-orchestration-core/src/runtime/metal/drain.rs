@@ -145,34 +145,12 @@ impl MetalDriver {
     }
 
     /// Fetch live `GET /v1/capacity` snapshots across all reachable Metal V2
-    /// worker endpoints, skipping unreachable peers with a warning.
+    /// worker endpoints concurrently via [`MetalScheduler`], skipping
+    /// unreachable peers with a warning.
     pub async fn list_capacities(&self) -> Vec<NodeCapacity> {
-        let mut caps = Vec::new();
-        for ep in &self.config.endpoints {
-            let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
-            match self
-                .client
-                .get(&url)
-                .bearer_auth(&self.config.auth_token)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-            {
-                Ok(resp) => {
-                    if let Ok(cap) = resp.json::<NodeCapacity>().await {
-                        caps.push(cap);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        peer = %ep.node_name,
-                        error = %err,
-                        "skipping unreachable peer during metal capacity inspection"
-                    );
-                }
-            }
-        }
-        caps
+        self.scheduler
+            .list_capacities(&self.client, &self.config)
+            .await
     }
 
     /// Cordon `node_name` (`POST /v1/node/cordon`) so no new VMs are placed on it.

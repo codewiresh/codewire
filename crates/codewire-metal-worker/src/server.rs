@@ -325,23 +325,21 @@ async fn capacity(
     Ok(Json(state.manager.capacity_async().await))
 }
 
-const CAPACITY_WATCH_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const CAPACITY_WATCH_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
-/// Bounded per-stream watch window so graceful worker shutdowns drain cleanly
-/// without waiting on an unbounded HTTP/2 stream, while active watchers reopen
-/// on the exact same persistent mTLS H2 connection with zero handshake cost.
-const CAPACITY_WATCH_WINDOW: Duration = Duration::from_secs(3);
 
-/// Push-based NDJSON stream of [`NodeCapacity`] snapshots over the persistent
-/// H2 control connection (#8837). Emits an immediate snapshot on connect, then
-/// pushes whenever capacity/warm-slot/cordon state changes (sampled every
-/// 200 ms) or at least every 1 s as a heartbeat until [`CAPACITY_WATCH_WINDOW`]
-/// elapses so graceful shutdowns never stall on open watch streams.
+/// Event-driven NDJSON stream of [`NodeCapacity`] snapshots over the persistent
+/// H2 control connection (#8837, #9048). Emits an immediate snapshot on
+/// connect, pushes immediately via `tokio::sync::watch` whenever worker
+/// capacity/cordon state changes (zero 200 ms polling and zero 3 s stream
+/// reconnect churn), and sends a lightweight 1 s keepalive heartbeat until the
+/// client disconnects or worker shutdown is signaled.
 async fn watch_capacity(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, WorkerError> {
     require_auth(&headers, &state.auth_token)?;
+    let mut change_rx = state.manager.subscribe_capacity_changes();
+    let mut shutdown_rx = state.manager.subscribe_shutdown();
     let initial = state.manager.capacity_async().await;
     let initial_line = encode_capacity_ndjson(&initial)?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
@@ -351,35 +349,32 @@ async fn watch_capacity(
     let manager = Arc::clone(&state.manager);
     tokio::spawn(async move {
         let mut last = initial;
-        let started = tokio::time::Instant::now();
-        let mut last_sent = started;
-        let mut ticker = tokio::time::interval(CAPACITY_WATCH_SAMPLE_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut heartbeat = tokio::time::interval(CAPACITY_WATCH_HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate first tick (we already sent the initial snapshot).
-        ticker.tick().await;
+        heartbeat.tick().await;
         loop {
-            if started.elapsed() >= CAPACITY_WATCH_WINDOW {
-                break;
-            }
-            tokio::select! {
+            let force_heartbeat = tokio::select! {
                 () = tx.closed() => break,
-                _ = ticker.tick() => {
-                    if started.elapsed() >= CAPACITY_WATCH_WINDOW {
+                _ = shutdown_rx.changed() => break,
+                changed = change_rx.changed() => {
+                    if changed.is_err() {
                         break;
                     }
-                    let current = manager.capacity();
-                    let heartbeat_due = last_sent.elapsed() >= CAPACITY_WATCH_HEARTBEAT_INTERVAL;
-                    if current != last || heartbeat_due {
-                        let Ok(line) = encode_capacity_ndjson(&current) else {
-                            break;
-                        };
-                        if tx.send(Ok(line)).await.is_err() {
-                            break;
-                        }
-                        last = current;
-                        last_sent = tokio::time::Instant::now();
-                    }
+                    false
                 }
+                _ = heartbeat.tick() => true,
+            };
+            let current = manager.capacity();
+            if force_heartbeat || current != last {
+                let Ok(line) = encode_capacity_ndjson(&current) else {
+                    break;
+                };
+                if tx.send(Ok(line)).await.is_err() {
+                    break;
+                }
+                last = current;
+                heartbeat.reset();
             }
         }
     });

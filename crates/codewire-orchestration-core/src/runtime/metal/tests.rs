@@ -618,7 +618,9 @@ async fn metal_driver_preserves_active_ssh_and_egress_sessions_across_three_node
             .expect("live migrate hop");
         assert!(receipt.fenced_before_unpause);
         assert_eq!(receipt.new_epoch, expected_epoch);
-        assert_eq!(receipt.synced_worker_nodes, 3);
+        // O(1) migration cutover synchronously fences only source + target (2
+        // nodes); remaining fleet peers converge asynchronously (#9048).
+        assert_eq!(receipt.synced_worker_nodes, 2);
         assert_eq!(receipt.handed_off_sessions, 3);
         assert_eq!(receipt.preserved_ssh_host_keys, 1);
         assert_eq!(receipt.virtual_ip, pre_session.virtual_ip);
@@ -2311,5 +2313,114 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
     assert!(
         fanout_elapsed < Duration::from_millis(220),
         "expected concurrent overlay route fan-out (<220ms), got {fanout_elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_migration_overlay_fencing_is_o1_and_does_not_block_on_slow_third_peer() {
+    use axum::{Json, Router};
+    use codewire_metal_worker::migration::SyncOverlayRouteRequest;
+    use codewire_metal_worker::overlay::OverlayRouteEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let authority = EpochAuthority::generate();
+    let verifier = authority.verifier();
+    let token = "test-o1-mig-token";
+    let (_dir0, url0) = spawn_named_test_worker("mig-o1-0", token, Some(verifier.clone())).await;
+    let (_dir1, url1) = spawn_named_test_worker("mig-o1-1", token, Some(verifier)).await;
+
+    // Third peer stalls POST /v1/overlay/routes for 1.5s. O(1) live-migration
+    // cutover must fence ONLY source + target synchronously and never block on
+    // this unrelated 3rd peer.
+    let slow_peer_hits = Arc::new(AtomicUsize::new(0));
+    let slow_peer_hits_clone = Arc::clone(&slow_peer_hits);
+    let slow_app = Router::new().fallback(move |Json(req): Json<SyncOverlayRouteRequest>| {
+        let hits = Arc::clone(&slow_peer_hits_clone);
+        async move {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            hits.fetch_add(1, Ordering::SeqCst);
+            Json(OverlayRouteEntry {
+                vm_id: req.certificate.vm_id,
+                organization_id: req.certificate.organization_id,
+                tenant_vni: req.certificate.tenant_vni,
+                virtual_ip: req.certificate.virtual_ip,
+                active_epoch: req.certificate.epoch,
+                owner_node: req.certificate.owner_node,
+                owner_node_ip: req.owner_node_ip,
+                geneve_port: req.geneve_port,
+                flags: 0,
+                updated_at: time::OffsetDateTime::now_utc(),
+            })
+        }
+    });
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow peer");
+    let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(slow_listener, slow_app).await;
+    });
+
+    let overlay: Arc<dyn OverlayDataplane> =
+        Arc::new(InMemoryOverlayDataplane::new(authority.verifier()));
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "mig-o1-0".into(),
+                    base_url: url0,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "mig-o1-1".into(),
+                    base_url: url1,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "mig-o1-slow".into(),
+                    base_url: slow_url,
+                },
+            ],
+            auth_token: token.into(),
+            default_golden_snapshot_id: None,
+            org_gate: MetalV2OrgGate::parse("org-o1").unwrap(),
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: Some(authority.clone()),
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        },
+        authority,
+        overlay,
+    )
+    .expect("construct driver")
+    .with_overlay_publisher(None);
+
+    let placement = Placement::new("metal-v2");
+    let opts = ClaimOpts {
+        environment_id: "env-o1-mig".into(),
+        org_id: "org-o1".into(),
+        operation_generation: 1,
+        cpu_millicores: 2_000,
+        memory_mib: 2_048,
+        disk_gib: 10,
+        required_node: Some("mig-o1-0".into()),
+        ..Default::default()
+    };
+    let created = driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("create VM on mig-o1-0");
+
+    let started = std::time::Instant::now();
+    let receipt = driver
+        .live_migrate_vm(&created.claim.name, "mig-o1-1")
+        .await
+        .expect("live migrate to mig-o1-1");
+    let elapsed = started.elapsed();
+
+    assert_eq!(receipt.synced_worker_nodes, 2);
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "live migration cutover must not block on slow 3rd peer (1500ms); took {elapsed:?}"
     );
 }
