@@ -46,6 +46,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         standby_uid_slots: Mutex::new(HashMap::new()),
         cgroups: Mutex::new(None),
         runtime_logs: Arc::new(RuntimeLogStore::default()),
+        vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
         warm_pool: None,
         warm_pool_metrics: Mutex::new(None),
         memory_budget: Mutex::new(None),

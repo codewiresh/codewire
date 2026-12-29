@@ -1969,6 +1969,7 @@ pub struct HostedGuestVmmBackend {
     standby_uid_slots: Mutex<HashMap<String, crate::uid_pool::UidSlot>>,
     cgroups: Mutex<Option<Arc<dyn crate::cgroup::CgroupManager>>>,
     runtime_logs: Arc<RuntimeLogStore>,
+    vm_logs: Arc<crate::vm_logs::VmLogStore>,
     warm_pool: Option<Arc<WarmPoolState>>,
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
@@ -2257,6 +2258,7 @@ impl HostedGuestVmmBackend {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
@@ -4342,6 +4344,9 @@ impl HostedGuestVmmBackend {
             on_claim_uid_selected,
         );
         let handle = VmmHandle { pid, api_socket };
+        let log_buf = child.log_buffer();
+        log_buf.push_line(b"metal-v2: vm ready (mode=golden-restore)");
+        self.vm_logs.attach(&spec.vm_id, log_buf);
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5765,6 +5770,9 @@ impl HostedGuestVmmBackend {
             Arc::clone(&self.runtime_logs),
         );
         let handle = VmmHandle { pid, api_socket };
+        let log_buf = child.log_buffer();
+        log_buf.push_line(b"metal-v2: vm ready (mode=confidential-cold-boot)");
+        self.vm_logs.attach(&spec.vm_id, log_buf);
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6202,6 +6210,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     let effective_claim_uid =
                                         claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
                                     let handle = VmmHandle { pid, api_socket };
+                                    let log_buf = child.log_buffer();
+                                    log_buf.push_line(b"metal-v2: vm ready (mode=warm-standby)");
+                                    self.vm_logs.attach(&spec.vm_id, log_buf);
                                     self.standby_uid_slots
                                         .lock()
                                         .unwrap_or_else(PoisonError::into_inner)
@@ -6481,6 +6492,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             Arc::clone(&self.runtime_logs),
         );
         let handle = VmmHandle { pid, api_socket };
+        let log_buf = child.log_buffer();
+        log_buf.push_line(b"metal-v2: vm ready (mode=cold-boot)");
+        self.vm_logs.attach(&spec.vm_id, log_buf);
         self.engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6701,6 +6715,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             cleanup_uid_socket_root(owner_uid);
         }
         self.runtime_logs.remove(vm_id);
+        self.vm_logs.remove(vm_id);
         // Atomically move the VM's engine_root into `<state_root>/trash/<uuid>`
         // synchronously before returning (and before `uid_slot` is released) so
         // immediate slot reuse can never observe prior tenant state. Only
@@ -6933,6 +6948,10 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     fn runtime_logs_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
         self.runtime_logs.read_since(vm_id, since, limit_bytes)
+    }
+
+    fn vm_logs_tail(&self, vm_id: &str, tail_lines: usize, max_bytes: usize) -> Vec<u8> {
+        self.vm_logs.tail(vm_id, tail_lines, max_bytes)
     }
 
     fn erofs_cache_roots(&self) -> Option<(PathBuf, PathBuf)> {
@@ -7693,6 +7712,7 @@ mod tests {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
@@ -7902,6 +7922,7 @@ mod tests {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
@@ -8736,6 +8757,7 @@ mod tests {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
@@ -9316,6 +9338,7 @@ mod tests {
             standby_uid_slots: Mutex::new(HashMap::new()),
             cgroups: Mutex::new(None),
             runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: warm_pool.map(Arc::new),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(budget),

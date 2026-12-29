@@ -287,6 +287,42 @@ impl MetalVmManager {
         ))
     }
 
+    /// Reads the bounded, UTF-8 safe serial/supervisor log tail for `vm_id`,
+    /// failing closed on invalid or unknown VM IDs.
+    pub fn vm_logs(
+        &self,
+        vm_id: &str,
+        tail_lines: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, WorkerError> {
+        crate::types::validate_vm_id(vm_id).map_err(WorkerError::InvalidRequest)?;
+        let vm_state_dir = {
+            let shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match shard.get(vm_id) {
+                Some(ShardSlot::Ready(vm)) => Some(vm.vm_state_dir.clone()),
+                Some(ShardSlot::Launching(_)) => None,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            }
+        };
+        let tail_limit = tail_lines.min(crate::vm_logs::MAX_VM_LOG_TAIL_LINES);
+        let byte_limit = max_bytes.min(crate::vm_logs::MAX_VM_LOG_BYTES);
+        let from_vmm = self.vmm.vm_logs_tail(vm_id, tail_limit, byte_limit);
+        if !from_vmm.is_empty() {
+            return Ok(from_vmm);
+        }
+        if let Some(dir) = vm_state_dir {
+            return Ok(crate::vm_logs::tail_file_bytes(
+                &dir.join("ch.stderr.log"),
+                tail_limit,
+                byte_limit,
+            ));
+        }
+        Ok(Vec::new())
+    }
+
     /// Fast-path wake before dialing an inbound `daemon` or `ssh` tunnel:
     /// wakes the VM if it was directly paused via `suspend_vm` or if the
     /// supervisor reported it paused.

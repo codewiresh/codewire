@@ -126,6 +126,7 @@ fn build_control_plane_routes() -> Router<ServerState> {
             "/v1/vms/{vm_id}/restore-generation",
             post(set_restore_generation),
         )
+        .route("/v1/vms/{vm_id}/logs", get(get_vm_logs))
         .route("/v1/vms/{vm_id}/runtime-logs", get(get_runtime_logs))
         .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
         .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
@@ -631,6 +632,42 @@ async fn set_restore_generation(
         .manager
         .set_restore_generation(&vm_id, req.restore_generation)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+struct VmLogsQuery {
+    #[serde(default = "default_vm_logs_tail")]
+    tail: usize,
+    #[serde(default = "default_vm_logs_max_bytes")]
+    max_bytes: usize,
+}
+
+fn default_vm_logs_tail() -> usize {
+    crate::vm_logs::DEFAULT_VM_LOG_TAIL_LINES
+}
+
+fn default_vm_logs_max_bytes() -> usize {
+    crate::vm_logs::MAX_VM_LOG_BYTES
+}
+
+async fn get_vm_logs(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Query(query): Query<VmLogsQuery>,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let bytes = state.manager.vm_logs(
+        &vm_id,
+        query.tail.min(crate::vm_logs::MAX_VM_LOG_TAIL_LINES),
+        query.max_bytes.min(crate::vm_logs::MAX_VM_LOG_BYTES),
+    )?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
 }
 
 #[derive(serde::Deserialize)]

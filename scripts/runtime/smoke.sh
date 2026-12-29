@@ -15,8 +15,8 @@
 #   - files: cw cp upload/download + FileService StatFile/ListFiles
 #   - custom-oci: custom OCI image boot (--image)
 #   - egress: open vs locked (+ refusal audit) vs disposable allowlist policy
-#   - metal-v2-parity: --no-profile exec, suspend/resume exec, optional --profile,
-#     and golden-restore concurrent burst
+#   - metal-v2-parity: --no-profile exec, non-empty workspace logs parity,
+#     suspend/resume exec, optional --profile, and golden-restore concurrent burst
 #   - n1-cli-skew: N-1 cw binary against N server
 #   - negative: fast-fail negative-path checks
 #

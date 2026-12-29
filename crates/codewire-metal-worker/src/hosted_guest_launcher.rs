@@ -18,11 +18,13 @@ use std::io;
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::error::WorkerError;
+use crate::vm_logs::VmLogBuffer;
 
 /// Internal argv sentinel for the synchronous, zero-Tokio pre-isolated VMM
 /// netns launcher process spawned by `cw-metal-worker`.
@@ -67,9 +69,15 @@ pub(crate) struct SupervisorChild {
     vmm_launcher: Child,
     pub(crate) stdin: Option<ChildStdin>,
     pub(crate) stdout: Option<ChildStdout>,
+    log_buffer: Arc<VmLogBuffer>,
+    _stderr_drain: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SupervisorChild {
+    pub(crate) fn log_buffer(&self) -> Arc<VmLogBuffer> {
+        Arc::clone(&self.log_buffer)
+    }
+
     pub(crate) fn id(&self) -> Option<u32> {
         self.supervisor.id()
     }
@@ -101,11 +109,18 @@ impl SupervisorChild {
     pub(crate) fn from_test_children(mut supervisor: Child, vmm_launcher: Child) -> Self {
         let stdin = supervisor.stdin.take();
         let stdout = supervisor.stdout.take();
+        let log_buffer = Arc::new(VmLogBuffer::new());
+        let stderr_drain = supervisor
+            .stderr
+            .take()
+            .map(|stderr| crate::vm_logs::spawn_stderr_drain(stderr, Arc::clone(&log_buffer)));
         Self {
             supervisor,
             vmm_launcher,
             stdin,
             stdout,
+            log_buffer,
+            _stderr_drain: stderr_drain,
         }
     }
 }
@@ -224,7 +239,7 @@ pub(crate) fn spawn_unprivileged_supervisor(
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     // SAFETY: same async-signal-safe `pre_exec` invariants as above; attaches
     // the supervisor to the per-VM cgroup v2 slice before dropping privileges
@@ -271,11 +286,18 @@ pub(crate) fn spawn_unprivileged_supervisor(
 
     let stdin = supervisor.stdin.take();
     let stdout = supervisor.stdout.take();
+    let log_buffer = Arc::new(VmLogBuffer::new());
+    let stderr_drain = supervisor
+        .stderr
+        .take()
+        .map(|stderr| crate::vm_logs::spawn_stderr_drain(stderr, Arc::clone(&log_buffer)));
     Ok(SupervisorChild {
         supervisor,
         vmm_launcher,
         stdin,
         stdout,
+        log_buffer,
+        _stderr_drain: stderr_drain,
     })
 }
 
@@ -453,6 +475,8 @@ mod tests {
             vmm_launcher,
             stdin: None,
             stdout: None,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
         };
         stop_supervisor_child_with_timeout(child, Duration::from_secs(2)).await;
         assert!(
@@ -498,6 +522,8 @@ mod tests {
             vmm_launcher: launcher2,
             stdin: None,
             stdout: None,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
         };
         stop_supervisor_child_with_timeout(stubborn_child, Duration::from_millis(200)).await;
         assert!(

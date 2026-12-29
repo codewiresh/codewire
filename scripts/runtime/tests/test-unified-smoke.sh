@@ -366,6 +366,20 @@ case "$cmd" in
     printf '%s\n' "$target" >>"$STATE/deleted-envs.log"
     touch "$STATE/envs/$target/deleted" 2>/dev/null || true
     ;;
+  env)
+    sub="${args[1]:-}"
+    sub2="${args[2]:-}"
+    target="${args[3]:-}"
+    if [[ "$sub" == "daemon" && "$sub2" == "logs" ]]; then
+      if [[ "${FAKE_EMPTY_DAEMON_LOGS:-0}" == "1" ]]; then
+        exit 0
+      fi
+      printf '2026-12-29T00:00:00Z guest-daemon: ready (%s)\n' "$target"
+    else
+      printf 'unexpected fake cw env subcommand: %s %s\n' "$sub" "$sub2" >&2
+      exit 91
+    fi
+    ;;
   doctor)
     printf '{"ok":true}\n'
     ;;
@@ -617,5 +631,18 @@ if CODEWIRE_DEV_SMOKE_API_KEY="$FAKE_API_KEY" \
 fi
 grep -qF -- '--n1-cw-bin' "$TMPDIR_TEST/n1-missing.out" || fail "missing --n1-cw-bin guidance"
 pass "explicit n1-cli-skew requires --n1-cw-bin"
+
+# --- Test 7: Empty cw env daemon logs fails closed in metal-v2-parity ---
+STATE_EMPTY_LOGS="$TMPDIR_TEST/state-empty-logs"
+mkdir -p "$STATE_EMPTY_LOGS"
+if FAKE_STATE_DIR="$STATE_EMPTY_LOGS" FAKE_WHOAMI_EMAIL="$FAKE_EMAIL" FAKE_EMPTY_DAEMON_LOGS=1 \
+   CODEWIRE_DEV_SMOKE_API_KEY="$FAKE_API_KEY" EXPECTED_CODEWIRE_SMOKE_USER_EMAIL="$FAKE_EMAIL" \
+   PATH="$FAKE_BIN:$PATH" \
+   "$SMOKE" --env dev --runtime metal-v2 --phase metal-v2-parity --skip-profile --skip-golden-restore \
+   --cw-bin "$FAKE_BIN/cw" --poll-seconds 1 >"$TMPDIR_TEST/empty-logs.out" 2>&1; then
+  fail "metal-v2-parity accepted empty cw env daemon logs"
+fi
+grep -qF 'class=logs_empty' "$TMPDIR_TEST/empty-logs.out" || fail "missing logs_empty failure class: $(cat "$TMPDIR_TEST/empty-logs.out")"
+pass "empty cw env daemon logs fails closed in metal-v2-parity"
 
 printf 'test-unified-smoke: ALL PASS\n'

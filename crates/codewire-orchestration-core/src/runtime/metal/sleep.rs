@@ -7,7 +7,7 @@ use anyhow::{Context as _, anyhow};
 use codewire_metal_worker::types::{SetRestoreGenerationRequest, VmRecord};
 
 use super::MetalDriver;
-use crate::runtime::DirectVmSleepOutcome;
+use crate::runtime::{DirectVmSleepOutcome, RuntimeProbe};
 
 /// Per-request timeout for `POST /v1/vms/{vm_id}/stop` so an armed hibernate
 /// stop on a large-RAM VM completes without tripping the default short
@@ -239,6 +239,97 @@ impl MetalDriver {
             .with_context(|| format!("GET {url} status"))?;
         let bytes = resp.bytes().await.with_context(|| format!("read {url}"))?;
         Ok(bytes.to_vec())
+    }
+
+    pub(super) async fn workspace_logs_http(
+        &self,
+        vm_id: &str,
+        tail_lines: i64,
+    ) -> anyhow::Result<Vec<u8>> {
+        codewire_metal_worker::types::validate_vm_id(vm_id)
+            .map_err(|err| anyhow!("invalid metal VM id: {err}"))?;
+        let tail = usize::try_from(tail_lines.max(0))
+            .unwrap_or(codewire_metal_worker::vm_logs::MAX_VM_LOG_TAIL_LINES)
+            .min(codewire_metal_worker::vm_logs::MAX_VM_LOG_TAIL_LINES);
+
+        let cached_idx = match self.endpoint_for_vm(vm_id) {
+            Some(idx) => Some(idx),
+            None => self.lookup_cached_endpoint_for_vm(vm_id).await,
+        };
+        if let Some(idx) = cached_idx
+            && let Some(ep) = self.config.endpoints.get(idx)
+        {
+            let url = format!(
+                "{}/v1/vms/{vm_id}/logs?tail={tail}",
+                ep.base_url.trim_end_matches('/')
+            );
+            if let Ok(resp) = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.config.auth_token)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    let bytes = resp.bytes().await.with_context(|| format!("read {url}"))?;
+                    return Ok(bytes.to_vec());
+                }
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    self.route_cache.invalidate_vm(vm_id);
+                } else if resp.status().is_client_error() {
+                    return Err(anyhow!("GET {url} status {}", resp.status()));
+                }
+            }
+        }
+
+        let (idx, _) = self
+            .find_vm(vm_id)
+            .await?
+            .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
+        let ep = &self.config.endpoints[idx];
+        let url = format!(
+            "{}/v1/vms/{vm_id}/logs?tail={tail}",
+            ep.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.config.auth_token)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()
+            .with_context(|| format!("GET {url} status"))?;
+        let bytes = resp.bytes().await.with_context(|| format!("read {url}"))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Returns the workspace disk creation timestamp for `probe` from the
+    /// owning VM's `VmRecord.created_at`.
+    ///
+    /// On Metal V2, a VM's workspace root/state disk is provisioned atomically
+    /// with the VM rather than via a separate Kubernetes PVC (user-attached
+    /// persistent volumes track their own creation timestamps in Postgres).
+    /// Returns `Ok(None)` when `probe.pod_name` is empty, the VM is absent, or
+    /// the VM's `pod_uid` does not match `probe.pod_uid`.
+    pub(super) async fn volume_created_at_http(
+        &self,
+        probe: &RuntimeProbe,
+    ) -> anyhow::Result<Option<k8s_openapi::jiff::Timestamp>> {
+        if probe.pod_name.is_empty() {
+            return Ok(None);
+        }
+        let Some((_, rec)) = self.find_vm(&probe.pod_name).await? else {
+            return Ok(None);
+        };
+        if !probe.pod_uid.is_empty() && rec.pod_uid() != probe.pod_uid {
+            return Ok(None);
+        }
+        let nanos = i32::try_from(rec.created_at.nanosecond())
+            .map_err(|_| anyhow!("invalid nanosecond component on VM created_at"))?;
+        let ts = k8s_openapi::jiff::Timestamp::new(rec.created_at.unix_timestamp(), nanos)
+            .map_err(|err| anyhow!("convert VM created_at timestamp: {err}"))?;
+        Ok(Some(ts))
     }
 }
 
@@ -920,6 +1011,221 @@ mod tests {
         }
         assert_eq!(*get_vm_hits.lock().unwrap(), 1);
         assert_eq!(*get_log_hits.lock().unwrap(), 6);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_logs_fetches_tail_uses_cache_and_fails_closed_on_missing_or_invalid_vm() {
+        use axum::extract::{Path, Query};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        #[derive(serde::Deserialize)]
+        struct TailQ {
+            tail: usize,
+        }
+
+        let get_vm_hits = Arc::new(Mutex::new(0usize));
+        let last_tail = Arc::new(Mutex::new(None::<usize>));
+        let vm_hits_h = Arc::clone(&get_vm_hits);
+        let tail_h = Arc::clone(&last_tail);
+
+        let vm_record = VmRecord {
+            vm_id: "sandbox-env-ws-logs".into(),
+            environment_id: "env-ws-logs".into(),
+            organization_id: "org-metal".into(),
+            claim_uid: "claim-ws-logs".into(),
+            incarnation_uid: Some("inc-ws-logs".into()),
+            operation_generation: 1,
+            node_name: "metal-log-node".into(),
+            phase: codewire_metal_worker::types::VmPhase::Running,
+            resources: codewire_metal_worker::types::VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            burst_vcpus: None,
+            uid: 200_002,
+            gid: 200_002,
+            cgroup_path: "/sys/fs/cgroup/sandbox-env-ws-logs".into(),
+            netns_name: "ns-ws-logs".into(),
+            guest_ip: "10.99.0.4".into(),
+            virtual_ip: std::net::Ipv4Addr::new(10, 99, 0, 4),
+            worker_ip: None,
+            tenant_vni: 100,
+            migration_epoch: 1,
+            daemon_addr: "10.99.0.4:7777".into(),
+            ssh_addr: "10.99.0.4:2222".into(),
+            shared_memory_disabled: true,
+            pagemap_verified: true,
+            image_digest: None,
+            image_ref: None,
+            created_at: time::OffsetDateTime::from_unix_timestamp(1_735_000_123).unwrap(),
+            stopped_at: None,
+            inline_bound: false,
+            inline_interception: None,
+            host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: true,
+            restore_generation: None,
+            confidential: false,
+            nested_kvm: false,
+            desired_resources: None,
+        };
+        let app = Router::new()
+            .route(
+                "/v1/vms/{vm_id}",
+                get(move |Path(id): Path<String>| {
+                    *vm_hits_h.lock().unwrap() += 1;
+                    let rec = vm_record.clone();
+                    async move {
+                        if id == rec.vm_id {
+                            Ok(Json(rec))
+                        } else {
+                            Err(StatusCode::NOT_FOUND)
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/vms/{vm_id}/logs",
+                get(
+                    move |headers: HeaderMap, Path(id): Path<String>, Query(q): Query<TailQ>| {
+                        let tail_h = Arc::clone(&tail_h);
+                        async move {
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok());
+                            if auth != Some("Bearer test-token") {
+                                return Err(StatusCode::UNAUTHORIZED);
+                            }
+                            if id != "sandbox-env-ws-logs" {
+                                return Err(StatusCode::NOT_FOUND);
+                            }
+                            *tail_h.lock().unwrap() = Some(q.tail);
+                            Ok("2026-12-29T00:00:00Z guest-daemon: ready\n")
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let driver = MetalDriver::new(super::super::MetalDriverConfig {
+            endpoints: vec![super::super::MetalWorkerEndpoint {
+                node_name: "metal-log-node".into(),
+                base_url: format!("http://{addr}"),
+            }],
+            auth_token: "test-token".into(),
+            org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
+            default_golden_snapshot_id: None,
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        })
+        .unwrap();
+
+        let placement = crate::runtime::Placement::new("dev-sandboxes");
+
+        // 1. Valid VM returns non-empty logs and forwards tail param.
+        let logs = crate::runtime::RuntimeAccess::workspace_logs(
+            &driver,
+            &placement,
+            "sandbox-env-ws-logs",
+            250,
+        )
+        .await
+        .expect("workspace_logs");
+        assert_eq!(
+            std::str::from_utf8(&logs).unwrap(),
+            "2026-12-29T00:00:00Z guest-daemon: ready\n"
+        );
+        assert_eq!(*last_tail.lock().unwrap(), Some(250));
+        assert_eq!(*get_vm_hits.lock().unwrap(), 1);
+
+        // 2. Second call reuses cached endpoint without extra GET /v1/vms/{id}.
+        let logs2 = crate::runtime::RuntimeAccess::workspace_logs(
+            &driver,
+            &placement,
+            "sandbox-env-ws-logs",
+            50,
+        )
+        .await
+        .expect("cached workspace_logs");
+        assert!(!logs2.is_empty());
+        assert_eq!(*last_tail.lock().unwrap(), Some(50));
+        assert_eq!(*get_vm_hits.lock().unwrap(), 1);
+
+        // 3. Missing VM fails closed.
+        let missing_err = crate::runtime::RuntimeAccess::workspace_logs(
+            &driver,
+            &placement,
+            "sandbox-does-not-exist",
+            100,
+        )
+        .await
+        .expect_err("missing VM must fail");
+        assert!(missing_err.to_string().contains("not found"));
+
+        // 4. Invalid VM ID fails closed without making a request.
+        let invalid_err =
+            crate::runtime::RuntimeAccess::workspace_logs(&driver, &placement, "../evil", 100)
+                .await
+                .expect_err("invalid VM ID must fail");
+        assert!(invalid_err.to_string().contains("invalid metal VM id"));
+
+        // 5. volume_created_at returns VM created_at for matching incarnation
+        //    and None for empty pod_name, unknown VM, or mismatched pod_uid.
+        let empty_probe = RuntimeProbe::default();
+        assert_eq!(
+            crate::runtime::RuntimeObservations::volume_created_at(
+                &driver,
+                &placement,
+                &empty_probe
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        let mismatch_probe = RuntimeProbe {
+            pod_name: "sandbox-env-ws-logs".into(),
+            pod_uid: "wrong-uid".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::runtime::RuntimeObservations::volume_created_at(
+                &driver,
+                &placement,
+                &mismatch_probe
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        let matching_probe = RuntimeProbe {
+            pod_name: "sandbox-env-ws-logs".into(),
+            pod_uid: "inc-ws-logs".into(),
+            ..Default::default()
+        };
+        let created_at = crate::runtime::RuntimeObservations::volume_created_at(
+            &driver,
+            &placement,
+            &matching_probe,
+        )
+        .await
+        .unwrap()
+        .expect("matching incarnation must return created_at");
+        assert_eq!(created_at.as_second(), 1_735_000_123);
 
         server.abort();
     }

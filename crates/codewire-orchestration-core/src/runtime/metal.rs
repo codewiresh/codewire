@@ -2028,9 +2028,9 @@ impl RuntimeObservations for MetalDriver {
     async fn volume_created_at(
         &self,
         _placement: &Placement,
-        _probe: &RuntimeProbe,
+        probe: &RuntimeProbe,
     ) -> anyhow::Result<Option<k8s_openapi::jiff::Timestamp>> {
-        Ok(None)
+        self.volume_created_at_http(probe).await
     }
 }
 
@@ -2668,10 +2668,10 @@ impl RuntimeAccess for MetalDriver {
     async fn workspace_logs(
         &self,
         _placement: &Placement,
-        _member_name: &str,
-        _tail_lines: i64,
+        member_name: &str,
+        tail_lines: i64,
     ) -> anyhow::Result<Vec<u8>> {
-        Ok(Vec::new())
+        self.workspace_logs_http(member_name, tail_lines).await
     }
 
     async fn runtime_log_since(

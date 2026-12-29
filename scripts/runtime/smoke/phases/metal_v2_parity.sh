@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Metal V2 parity phase:
 #   1. --no-profile create + immediate cw exec (attempt 1, no retries)
+#      + non-empty workspace logs parity gate (cw env daemon logs)
 #   2. suspend -> resume + immediate cw exec (attempt 1, no retries)
 #   3. Optional --profile create + immediate cw exec (unless --skip-profile)
 #   4. Optional golden-restore concurrent burst (--no-profile, default 2 VMs)
@@ -28,6 +29,26 @@ smoke_metal_v2_exec_marker() {
   fi
 }
 
+smoke_metal_v2_logs_non_empty() {
+  local check="$1" env_id="$2"
+  local out_file="$SMOKE_PHASE_TMP/mv2-logs-${check}-${env_id}.out"
+  local err_file="$SMOKE_PHASE_TMP/mv2-logs-${check}-${env_id}.err"
+  local rc=0
+
+  smoke_cw_timeout "$SMOKE_EXEC_TIMEOUT_SECONDS" --cloud env daemon logs "$env_id" \
+    >"$out_file" 2>"$err_file" || rc=$?
+  if [[ "$rc" == 124 ]]; then
+    smoke_fail_check "$check" "logs_timeout" "cw env daemon logs timed out after ${SMOKE_EXEC_TIMEOUT_SECONDS}s on ${env_id}"
+  fi
+  if [[ "$rc" != 0 ]]; then
+    cat "$err_file" >&2 || true
+    smoke_fail_check "$check" "logs_failed" "cw env daemon logs exited ${rc} on ${env_id}"
+  fi
+  if ! grep -q '[^[:space:]]' "$out_file"; then
+    smoke_fail_check "$check" "logs_empty" "cw env daemon logs returned empty output on ${env_id}"
+  fi
+}
+
 smoke_phase_metal_v2_parity() {
   local run_id="$SMOKE_RUN_ID"
   local np_id="" prof_id=""
@@ -37,11 +58,12 @@ smoke_phase_metal_v2_parity() {
 
   smoke_verify_whoami
 
-  # 1. --no-profile create + immediate cw exec
-  smoke_log "metal-v2-parity: check 1 (--no-profile create + immediate cw exec)"
+  # 1. --no-profile create + immediate cw exec + non-empty workspace logs
+  smoke_log "metal-v2-parity: check 1 (--no-profile create + immediate cw exec + workspace logs)"
   smoke_create_env "${SMOKE_NAME_PREFIX}-mv2-np-${run_id}" np_id
   smoke_wait_env_running "$np_id"
   smoke_metal_v2_exec_marker "no_profile_exec" "$np_id" "$np_marker"
+  smoke_metal_v2_logs_non_empty "workspace_logs" "$np_id"
 
   # 2. suspend -> resume + immediate cw exec
   smoke_log "metal-v2-parity: check 2 (suspend -> resume + immediate cw exec)"

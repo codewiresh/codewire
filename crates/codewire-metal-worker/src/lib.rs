@@ -72,6 +72,7 @@ pub mod uffd_snapshot;
 pub mod uffd_subframe;
 pub mod uffd_zstd;
 pub mod uid_pool;
+pub mod vm_logs;
 pub mod vmm;
 pub mod vmm_teardown;
 pub mod volumes;

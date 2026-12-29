@@ -1016,6 +1016,10 @@ pub trait VmmBackend: Send + Sync {
     ) -> Vec<u8> {
         Vec::new()
     }
+    /// Bounded, UTF-8 safe tail of the VM's serial/supervisor log stream.
+    fn vm_logs_tail(&self, _vm_id: &str, _tail_lines: usize, _max_bytes: usize) -> Vec<u8> {
+        Vec::new()
+    }
     /// Persistent volume root directory (`engine_root`) for `vm_id`, when the
     /// backend manages guest disks outside `vm_state_dir`.
     fn vm_volume_root(&self, _vm_id: &str) -> Option<PathBuf> {

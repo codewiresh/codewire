@@ -1259,3 +1259,167 @@ async fn vsock_handshake_msg_peek_preserves_immediate_banner_and_handles_fragmen
         "unexpected EOF error: {err}"
     );
 }
+
+#[tokio::test]
+async fn get_vm_logs_enforces_auth_tail_byte_cap_and_fail_closed_vm_id() {
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let state_root = dir.path().join("state");
+    let cfg = WorkerConfig {
+        node_name: "logs-test-node".to_owned(),
+        state_root: state_root.clone(),
+        snapshot_root: dir.path().join("snapshots"),
+        kernel_path: dir.path().join("vmlinux"),
+        total_vcpus: 8,
+        total_memory_mib: 8192,
+        max_vms: 8,
+        uid_base: 200_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap(),
+    );
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-logs-1".to_owned(),
+            environment_id: "env-logs-1".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-logs-1".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create VM");
+
+    let log_file = state_root
+        .join("vms")
+        .join("sandbox-logs-1")
+        .join("ch.stderr.log");
+    std::fs::write(
+        &log_file,
+        "guest-daemon: boot-1\nguest-daemon: boot-2\nguest-daemon: boot-3 日本語\n",
+    )
+    .expect("write stderr log");
+
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new("test-bearer-token".to_owned()),
+    };
+    let router = build_router(state);
+
+    // 1. Missing bearer token fails closed with 401.
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/sandbox-logs-1/logs?tail=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid VM ID fails closed with 400.
+    let invalid = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/bad!vm!id/logs?tail=10")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Unknown VM ID fails closed with 404.
+    let missing = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/sandbox-does-not-exist/logs?tail=10")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 4. Tail line limit returns only the last 2 lines as UTF-8 text/plain.
+    let tail_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/sandbox-logs-1/logs?tail=2")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail_resp.status(), StatusCode::OK);
+    assert_eq!(
+        tail_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    let tail_body = axum::body::to_bytes(tail_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    let tail_text = std::str::from_utf8(&tail_body).expect("valid UTF-8");
+    assert_eq!(
+        tail_text,
+        "guest-daemon: boot-2\nguest-daemon: boot-3 日本語\n"
+    );
+
+    // 5. Tight max_bytes cap stays <= cap and valid UTF-8.
+    let capped_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/vms/sandbox-logs-1/logs?tail=10&max_bytes=25")
+                .header(header::AUTHORIZATION, "Bearer test-bearer-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped_resp.status(), StatusCode::OK);
+    let capped_body = axum::body::to_bytes(capped_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(capped_body.len() <= 25);
+    assert!(std::str::from_utf8(&capped_body).is_ok());
+    assert!(!capped_body.is_empty());
+}
