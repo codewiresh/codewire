@@ -2255,6 +2255,47 @@ impl HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner) = Some(metrics);
     }
 
+    fn standby_effective_footprint_mib(
+        &self,
+        standby: &StandbySupervisor,
+        guest_memory_mib: u32,
+        cow_working_set_mib: u32,
+    ) -> u32 {
+        let measured_rss_mib = standby.standby_cgroup.as_ref().and_then(|cg| {
+            if let Some(mib) = crate::memory_budget::read_cgroup_dir_memory_current_mib(&cg.path) {
+                return Some(mib);
+            }
+            let stats = self.cgroup_manager()?.read_stats(cg).ok()?;
+            if stats.memory_current_bytes == 0 {
+                return None;
+            }
+            let mib = stats.memory_current_bytes.div_ceil(1024 * 1024);
+            Some(u32::try_from(mib).unwrap_or(u32::MAX))
+        });
+        crate::memory_budget::idle_warm_slot_effective_footprint_mib(
+            guest_memory_mib,
+            crate::memory_budget::proportional_vmm_overhead_mib(guest_memory_mib),
+            cow_working_set_mib,
+            measured_rss_mib,
+        )
+    }
+
+    fn ready_warm_pool_memory_mib(
+        &self,
+        ready: &HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>,
+        cow_working_set_mib: u32,
+    ) -> u32 {
+        ready.iter().fold(0_u32, |acc, (key, queue)| {
+            queue.iter().fold(acc, |slot_acc, standby| {
+                slot_acc.saturating_add(self.standby_effective_footprint_mib(
+                    standby,
+                    key.shape.memory_mib,
+                    cow_working_set_mib,
+                ))
+            })
+        })
+    }
+
     fn sync_warm_pool_ready_gauge(
         &self,
         ready: &HashMap<WarmPoolKey, VecDeque<StandbySupervisor>>,
@@ -2271,15 +2312,7 @@ impl HostedGuestVmmBackend {
                 .fold(0_u64, u64::saturating_add);
             metrics.set_standby_ready(total_ready);
             let cow_mib = self.warm_pool_cow_working_set_mib();
-            let ready_mib = ready.iter().fold(0_u64, |acc, (key, queue)| {
-                let per_vm = u64::from(crate::memory_budget::idle_warm_slot_footprint_mib(
-                    key.shape.memory_mib,
-                    crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
-                    cow_mib,
-                ));
-                let count = u64::try_from(queue.len()).unwrap_or(u64::MAX);
-                acc.saturating_add(count.saturating_mul(per_vm))
-            });
+            let ready_mib = u64::from(self.ready_warm_pool_memory_mib(ready, cow_mib));
             metrics.set_warm_pool_memory_mib(ready_mib);
         }
     }
@@ -3297,15 +3330,8 @@ impl HostedGuestVmmBackend {
                             .clone();
                         match budget {
                             Some(b) => {
-                                let ready_mib = ready.iter().fold(0_u32, |acc, (key, queue)| {
-                                    let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
-                                    let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
-                                        key.shape.memory_mib,
-                                        b.per_vm_overhead_mib(),
-                                        pool.cow_working_set_mib,
-                                    );
-                                    acc.saturating_add(count.saturating_mul(per_vm))
-                                });
+                                let ready_mib = self
+                                    .ready_warm_pool_memory_mib(&ready, pool.cow_working_set_mib);
                                 let warm_mib = ready_mib
                                     .saturating_add(
                                         pool.in_flight_memory_mib.load(Ordering::Acquire),
@@ -3319,11 +3345,7 @@ impl HostedGuestVmmBackend {
                                     let slot_mib = if already_present {
                                         0
                                     } else {
-                                        crate::memory_budget::idle_warm_slot_footprint_mib(
-                                            shape.memory_mib,
-                                            b.per_vm_overhead_mib(),
-                                            pool.cow_working_set_mib,
-                                        )
+                                        b.idle_standby_footprint_mib(shape.memory_mib)
                                     };
                                     Ok(slot_mib)
                                 } else {
@@ -4221,16 +4243,9 @@ impl HostedGuestVmmBackend {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                let warm_mib = budget.as_ref().map_or(0, |b| {
-                    let ready_mib = guard.iter().fold(0_u32, |acc, (key, queue)| {
-                        let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
-                        let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
-                            key.shape.memory_mib,
-                            b.per_vm_overhead_mib(),
-                            pool.cow_working_set_mib,
-                        );
-                        acc.saturating_add(count.saturating_mul(per_vm))
-                    });
+                let warm_mib = budget.as_ref().map_or(0, |_| {
+                    let ready_mib =
+                        self.ready_warm_pool_memory_mib(&guard, pool.cow_working_set_mib);
                     ready_mib.saturating_add(pool.in_flight_memory_mib.load(Ordering::Acquire))
                 });
                 select_next_warm_pool_refill(
@@ -4301,7 +4316,7 @@ impl HostedGuestVmmBackend {
             }
             let standby_footprint = crate::memory_budget::idle_warm_slot_footprint_mib(
                 shape.memory_mib,
-                crate::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB,
+                crate::memory_budget::proportional_vmm_overhead_mib(shape.memory_mib),
                 pool.cow_working_set_mib,
             );
             let in_flight_guard = InFlightStandbyMemGuard::acquire(
@@ -6581,20 +6596,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         )
     }
 
-    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+    fn warm_pool_memory_mib(&self, _per_vm_overhead_mib: u32) -> u32 {
         let Some(pool) = self.warm_pool.as_ref() else {
             return 0;
         };
         let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-        let ready_mib = ready.iter().fold(0_u32, |acc, (key, queue)| {
-            let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
-                key.shape.memory_mib,
-                per_vm_overhead_mib,
-                pool.cow_working_set_mib,
-            );
-            let count = u32::try_from(queue.len()).unwrap_or(u32::MAX);
-            acc.saturating_add(count.saturating_mul(per_vm))
-        });
+        let ready_mib = self.ready_warm_pool_memory_mib(&ready, pool.cow_working_set_mib);
         let in_flight_mib = pool.in_flight_memory_mib.load(Ordering::Acquire);
         ready_mib.saturating_add(in_flight_mib)
     }

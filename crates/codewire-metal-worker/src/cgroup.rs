@@ -761,15 +761,24 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 
     fn memory_limit_mib(&self) -> Option<u32> {
-        if let Ok(effective_root) = self.resolve_and_prepare_root()
+        let cgroup_limit = if let Ok(effective_root) = self.resolve_and_prepare_root()
             && let Some(limit) =
                 crate::memory_budget::read_cgroup_dir_memory_limit_mib(&effective_root)
         {
-            return Some(limit);
+            Some(limit)
+        } else {
+            crate::memory_budget::read_cgroup_dir_memory_limit_mib(&self.root).or_else(|| {
+                crate::memory_budget::read_cgroup_dir_memory_limit_mib(Path::new("/sys/fs/cgroup"))
+            })
+        };
+        let host_meminfo =
+            crate::memory_budget::read_proc_meminfo_total_mib(Path::new("/proc/meminfo"));
+        match (cgroup_limit, host_meminfo) {
+            (Some(cg), Some(host)) => Some(cg.min(host)),
+            (Some(cg), None) => Some(cg),
+            (None, Some(host)) => Some(host),
+            (None, None) => None,
         }
-        crate::memory_budget::read_cgroup_dir_memory_limit_mib(&self.root).or_else(|| {
-            crate::memory_budget::read_cgroup_dir_memory_limit_mib(Path::new("/sys/fs/cgroup"))
-        })
     }
 
     fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
@@ -1241,7 +1250,7 @@ pub struct InMemoryCgroupManager {
     slices: Mutex<HashMap<PathBuf, CgroupHandle>>,
     synthetic_stats: Mutex<HashMap<PathBuf, CgroupVmStats>>,
     attached_pids: Mutex<HashMap<PathBuf, Vec<u32>>>,
-    memory_limit_mib: Option<u32>,
+    memory_limit_mib: Mutex<Option<u32>>,
     worker_memory_pressure: Mutex<crate::memory_budget::WorkerMemoryPressure>,
 }
 
@@ -1253,11 +1262,20 @@ impl InMemoryCgroupManager {
             slices: Mutex::new(HashMap::new()),
             synthetic_stats: Mutex::new(HashMap::new()),
             attached_pids: Mutex::new(HashMap::new()),
-            memory_limit_mib: Some(limit_mib),
+            memory_limit_mib: Mutex::new(Some(limit_mib)),
             worker_memory_pressure: Mutex::new(
                 crate::memory_budget::WorkerMemoryPressure::default(),
             ),
         }
+    }
+
+    /// Dynamically update the synthetic enclosing cgroup v2 `memory.max` limit
+    /// (in MiB) to test live memory ceiling refresh.
+    pub fn set_memory_limit_mib(&self, limit_mib: Option<u32>) {
+        *self
+            .memory_limit_mib
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limit_mib;
     }
 
     /// Inject synthetic enclosing worker cgroup memory usage and PSI pressure
@@ -1409,7 +1427,10 @@ impl CgroupManager for InMemoryCgroupManager {
     }
 
     fn memory_limit_mib(&self) -> Option<u32> {
-        self.memory_limit_mib
+        *self
+            .memory_limit_mib
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {

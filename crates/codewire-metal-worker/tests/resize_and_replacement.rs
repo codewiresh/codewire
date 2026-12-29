@@ -112,9 +112,15 @@ async fn live_resize_updates_cgroup_capacity_and_rolls_back_on_vmm_failure() {
         (4_096 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
     );
 
+    let grow_delta_mib =
+        codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib(4_096)
+            - codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib(2_048);
     let after_grow_cap = manager.capacity();
     assert_eq!(after_grow_cap.used_vcpus, 4);
-    assert_eq!(after_grow_cap.used_memory_mib, initial_used_mem + 2_048);
+    assert_eq!(
+        after_grow_cap.used_memory_mib,
+        initial_used_mem + grow_delta_mib
+    );
 
     // Failed VMM resize rolls back cgroup limits and node capacity.
     vmm.set_fail_resize(true);
@@ -137,7 +143,10 @@ async fn live_resize_updates_cgroup_capacity_and_rolls_back_on_vmm_failure() {
         (4_096 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
     );
     assert_eq!(manager.capacity().used_vcpus, 4);
-    assert_eq!(manager.capacity().used_memory_mib, initial_used_mem + 2_048);
+    assert_eq!(
+        manager.capacity().used_memory_mib,
+        initial_used_mem + grow_delta_mib
+    );
     vmm.set_fail_resize(false);
 
     // Exceeding node capacity fails with CapacityExhausted (HTTP 503).
@@ -185,8 +194,14 @@ async fn live_resize_updates_cgroup_capacity_and_rolls_back_on_vmm_failure() {
         .unwrap();
     assert_eq!(shrunk.resources.vcpus, 1);
     assert_eq!(shrunk.resources.memory_mib, 1_024);
+    let shrink_delta_mib =
+        codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib(2_048)
+            - codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib(1_024);
     assert_eq!(manager.capacity().used_vcpus, 1);
-    assert_eq!(manager.capacity().used_memory_mib, initial_used_mem - 1_024);
+    assert_eq!(
+        manager.capacity().used_memory_mib,
+        initial_used_mem - shrink_delta_mib
+    );
 }
 
 #[tokio::test]

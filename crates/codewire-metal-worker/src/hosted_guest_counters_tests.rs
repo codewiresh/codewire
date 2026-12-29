@@ -11,7 +11,11 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 
-use super::{HashMapEntry, HostedGuestVmmBackend, OciImageCacheState, RuntimeLogStore};
+use super::{
+    HashMapEntry, HostedGuestVmmBackend, OciImageCacheState, RuntimeLogStore, StandbySupervisor,
+    WarmPoolShape,
+};
+use crate::hosted_guest_launcher::SupervisorChild;
 use crate::vmm::{VmmBackend as _, VmmHandle};
 
 fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
@@ -448,4 +452,88 @@ async fn hosted_guest_vmm_backend_is_vmm_exited_distinguishes_exited_from_live_a
     drop(live_stdin);
     let _ = backend.destroy("vm-live-child", &live_handle).await;
     let _ = backend.destroy("vm-exited-child", &exited_handle).await;
+}
+
+#[tokio::test]
+async fn standby_effective_footprint_uses_live_cgroup_rss_and_proportional_overhead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = test_hosted_backend(tmp.path());
+    let cg_dir = tmp.path().join("cg-standby-1");
+    std::fs::create_dir_all(&cg_dir).unwrap();
+
+    // Spawn inert child processes to populate StandbySupervisor.
+    let mut sup_child = tokio::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let vmm_child = tokio::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let stdin = sup_child.stdin.take().unwrap();
+    let stdout = tokio::io::BufReader::new(sup_child.stdout.take().unwrap());
+    let uid_pool = crate::uid_pool::UidPool::new(220_000, 4).unwrap();
+    let uid_slot = uid_pool.allocate().unwrap();
+
+    let standby = StandbySupervisor {
+        child: SupervisorChild::from_test_children(sup_child, vmm_child),
+        stdin,
+        stdout,
+        engine_root: tmp.path().join("engine-standby-1"),
+        uid_slot,
+        standby_cgroup: Some(crate::cgroup::CgroupHandle {
+            path: cg_dir.clone(),
+            cpu_quota_us: 100_000,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 1_152 * 1024 * 1024,
+            pids_max: 256,
+        }),
+        claim_uid: None,
+        custom_image: None,
+        api_socket: None,
+        base_shape: WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 120,
+        },
+    };
+
+    // 1. Live RSS (70 MiB) below proportional CoW floor (96 + 40 = 136 MiB) -> floors at 136 MiB.
+    std::fs::write(
+        cg_dir.join("memory.current"),
+        format!("{}\n", 70 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(
+        backend.standby_effective_footprint_mib(&standby, 1_024, 96),
+        136
+    );
+
+    // 2. Drifted standby RSS (400 MiB) above floor -> accounts live 400 MiB.
+    std::fs::write(
+        cg_dir.join("memory.current"),
+        format!("{}\n", 400 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(
+        backend.standby_effective_footprint_mib(&standby, 1_024, 96),
+        400
+    );
+
+    // 3. Capped at full proportional nominal footprint (1024 + 40 = 1064 MiB).
+    std::fs::write(
+        cg_dir.join("memory.current"),
+        format!("{}\n", 2_000 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(
+        backend.standby_effective_footprint_mib(&standby, 1_024, 96),
+        1_064
+    );
+
+    drop(standby);
 }

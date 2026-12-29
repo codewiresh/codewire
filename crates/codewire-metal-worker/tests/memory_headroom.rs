@@ -6,13 +6,22 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use codewire_metal_worker::cgroup::InMemoryCgroupManager;
+use codewire_metal_worker::confidential::ConfidentialLaunchSpec;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::memory_budget::{
     DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB, DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
-    PER_VM_MEMORY_OVERHEAD_MIB, WorkerMemoryPressure, idle_warm_slot_footprint_mib,
+    MemoryOvercommitRatio, OvercommitGateReason, WorkerMemoryPressure,
+    idle_warm_slot_footprint_mib, proportional_vmm_overhead_mib,
+    vm_proportional_memory_footprint_mib,
+};
+use codewire_metal_worker::memory_budget_metrics::{
+    MEMORY_CURRENT_MIB_METRIC, MEMORY_EFFECTIVE_TOTAL_MIB_METRIC,
+    MEMORY_LIMIT_REFRESHES_TOTAL_METRIC, MEMORY_OVERCOMMIT_CLAMPS_TOTAL_METRIC,
+    MEMORY_OVERCOMMIT_CONFIGURED_RATIO_METRIC, MEMORY_OVERCOMMIT_EFFECTIVE_RATIO_METRIC,
+    MEMORY_PSI_SOME_AVG10_BPS_METRIC,
 };
 use codewire_metal_worker::netns::InMemoryNetnsManager;
-use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::server::{ServerState, build_metrics_router, build_router};
 use codewire_metal_worker::types::{
     CreateVmRequest, LaunchMode, NodeCapacity, VmResources, WarmPoolSlotHint,
 };
@@ -149,7 +158,7 @@ async fn cow_warm_pool_accounts_idle_working_set_evicts_idle_first_and_never_ove
 
     let slot_cow_mib = idle_warm_slot_footprint_mib(
         1_024,
-        PER_VM_MEMORY_OVERHEAD_MIB,
+        proportional_vmm_overhead_mib(1_024),
         DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
     );
     let expected_warm_mib = 8 * slot_cow_mib;
@@ -166,8 +175,7 @@ async fn cow_warm_pool_accounts_idle_working_set_evicts_idle_first_and_never_ove
         "/v1/capacity must reserve worker headroom plus CoW idle warm-pool working set"
     );
 
-    // 12 GiB active VM (12,416 MiB nominal) fits cleanly alongside the 8 CoW
-    // idle slots (512 + 1,792 + 12,416 = 14,720 <= 16,384) with zero eviction.
+    // 12 GiB active VM fits cleanly alongside the 8 CoW idle slots with zero eviction.
     assert_eq!(
         post_create_vm(&app, &make_create_req("sandbox-12g", 4, 12_288)).await,
         StatusCode::CREATED
@@ -176,17 +184,17 @@ async fn cow_warm_pool_accounts_idle_working_set_evicts_idle_first_and_never_ove
     let cap_after_12g = get_capacity(&app).await;
     assert_eq!(
         cap_after_12g.used_memory_mib,
-        expected_warm_and_base + 12_288 + PER_VM_MEMORY_OVERHEAD_MIB
+        expected_warm_and_base + vm_proportional_memory_footprint_mib(12_288)
     );
 
-    // A 3 GiB active VM (3,200 MiB) needs 15,616 MiB total active, which fits
-    // within 15,872 MiB allocatable ONLY after evicting idle warm standbys!
+    // A 3 GiB active VM needs 15,544 MiB total active, which fits within
+    // 15,872 MiB allocatable ONLY after evicting idle warm standbys!
     assert_eq!(
         post_create_vm(&app, &make_create_req("sandbox-3g-evict", 2, 3_072)).await,
         StatusCode::CREATED
     );
     assert!(
-        vmm.evicted_warm_standby_count() >= 7,
+        vmm.evicted_warm_standby_count() >= 6,
         "must evict enough idle warm slots to keep active + idle + headroom <= 16384 MiB"
     );
 
@@ -437,9 +445,11 @@ async fn matching_create_waits_for_in_flight_warm_standby_refill_instead_of_503(
         auth_token: Arc::new(TEST_TOKEN.to_owned()),
     });
 
-    // Active VM consumes 7,424 + 128 = 7,552 MiB, leaving 15,872 - 7,552 = 8,320 MiB.
+    // Active VM consumes 7,520 + 90 = 7,610 MiB, leaving 15,872 - 7,610 = 8,262 MiB
+    // (< 8,288 MiB required for 8 GiB guest + 96 MiB proportional overhead, so the
+    // in-flight 4c/8G standby's 192 MiB CoW reservation blocks admission until promoted).
     assert_eq!(
-        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_424)).await,
+        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_494)).await,
         StatusCode::CREATED
     );
     // In-flight 4c/8G standby reserves 224 MiB CoW -> available drops to 8,096 MiB < 8,320 MiB.
@@ -503,7 +513,7 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
     });
 
     assert_eq!(
-        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_424)).await,
+        post_create_vm(&app, &make_create_req("sandbox-active-base", 4, 7_494)).await,
         StatusCode::CREATED
     );
     vmm.start_in_flight_warm_standby(WarmPoolSlotHint {
@@ -517,8 +527,8 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
         ready_count: 1,
     });
 
-    // When the in-flight 4c/8G refill fails, its 224 MiB CoW reservation drops
-    // to 0 and the woken 4c/8G create succeeds as a cold boot (7,552 + 8,320 = 15,872).
+    // When the in-flight 4c/8G refill fails, its 192 MiB CoW reservation drops
+    // to 0 and the woken 4c/8G create succeeds as a cold boot.
     let vmm_bg = Arc::clone(&vmm);
     let refill_task = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -533,4 +543,196 @@ async fn failed_in_flight_warm_refill_wakes_waiter_and_falls_back_to_cold_boot()
         StatusCode::CREATED
     );
     refill_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_cgroup_memory_max_refresh_updates_capacity_admission_and_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384));
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-dynamic-limit".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 65_536,
+                max_vms: 64,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .unwrap(),
+    );
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    };
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state);
+
+    // Initially clamped to 16 GiB: 24 GiB VM is rejected.
+    assert_eq!(get_capacity(&app).await.total_memory_mib, 16_384);
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-24g", 4, 24_576)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Dynamically raise enclosing cgroup memory.max to 64 GiB without restarting worker.
+    cgroups.set_memory_limit_mib(Some(65_536));
+    assert_eq!(get_capacity(&app).await.total_memory_mib, 65_536);
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("sandbox-24g", 4, 24_576)).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(manager.memory_budget_metrics().limit_refreshes_total(), 1);
+
+    let metrics_resp = metrics_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(&format!("{MEMORY_EFFECTIVE_TOTAL_MIB_METRIC} 65536")));
+    assert!(metrics_text.contains(&format!("{MEMORY_LIMIT_REFRESHES_TOTAL_METRIC} 1")));
+}
+
+#[tokio::test]
+async fn overcommit_allows_standard_vms_clamps_sev_snp_to_1x_and_gates_on_psi_with_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384));
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let igvm_path = dir.path().join("coconut.igvm");
+    std::fs::write(&igvm_path, b"synthetic-igvm-image").unwrap();
+    let ratio = MemoryOvercommitRatio::parse("3.0").unwrap();
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-overcommit-test".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 16_384,
+                max_vms: 32,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_igvm_path(igvm_path.clone())
+        .with_memory_overcommit_ratio(ratio),
+    );
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    };
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state);
+
+    // Confirm shared_memory_disabled remains true (shared=off,mergeable=off, no KSM).
+    assert!(get_capacity(&app).await.shared_memory_disabled);
+
+    // Healthy live cgroup RSS (25%) and low PSI (1.00% = 100 bps) enable 3.0x overcommit.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(100),
+    });
+
+    // Two 8 GiB standard VMs (2 * 8,288 = 16,576 MiB > 15,872 MiB physical allocatable)
+    // succeed under 3.0x overcommit!
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("std-8g-1", 2, 8_192)).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("std-8g-2", 2, 8_192)).await,
+        StatusCode::CREATED
+    );
+
+    // SEV-SNP confidential VM MUST be strictly clamped to 1.0x and rejected (503)
+    // because active memory (16,576 MiB) already exceeds 1.0x physical allocatable (15,872 MiB).
+    let mut conf_req = make_create_req("sev-2g-clamped", 2, 2_048);
+    let init_data_toml = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned();
+    conf_req.confidential = Some(
+        ConfidentialLaunchSpec::from_init_data(
+            init_data_toml,
+            Some(igvm_path.display().to_string()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        post_create_vm(&app, &conf_req).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        manager
+            .memory_budget_metrics()
+            .clamp_count(OvercommitGateReason::ConfidentialClamped),
+        1
+    );
+
+    // Spike memory PSI to 10.00% (1000 bps) -> standard overcommit fails closed to 1.0x!
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(1_000),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("std-8g-psi-blocked", 2, 8_192)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        manager
+            .memory_budget_metrics()
+            .clamp_count(OvercommitGateReason::PsiPressure),
+        1
+    );
+
+    // Verify Prometheus /metrics exports all memory budget & overcommit metrics.
+    let metrics_resp = metrics_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(&format!("{MEMORY_OVERCOMMIT_CONFIGURED_RATIO_METRIC} 3")));
+    assert!(metrics_text.contains(&format!("{MEMORY_OVERCOMMIT_EFFECTIVE_RATIO_METRIC} 1")));
+    assert!(metrics_text.contains(&format!("{MEMORY_CURRENT_MIB_METRIC} 4096")));
+    assert!(metrics_text.contains(&format!("{MEMORY_PSI_SOME_AVG10_BPS_METRIC} 1000")));
+    assert!(metrics_text.contains(&format!(
+        "{MEMORY_OVERCOMMIT_CLAMPS_TOTAL_METRIC}{{reason=\"confidential_sev_snp\"}} 1"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "{MEMORY_OVERCOMMIT_CLAMPS_TOTAL_METRIC}{{reason=\"psi_pressure\"}} 1"
+    )));
 }

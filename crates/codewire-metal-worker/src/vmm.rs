@@ -1013,22 +1013,22 @@ pub trait VmmBackend: Send + Sync {
     fn warm_pool_cow_working_set_mib(&self) -> u32 {
         crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB
     }
-    /// CoW-aware idle memory footprint (MiB, including per-VM VMM overhead)
-    /// accounted for one unclaimed warm-pool standby of `guest_memory_mib`.
-    fn warm_pool_slot_memory_mib(&self, guest_memory_mib: u32, per_vm_overhead_mib: u32) -> u32 {
+    /// CoW-aware idle memory footprint (MiB, including proportional per-VM VMM
+    /// overhead) accounted for one unclaimed warm-pool standby of
+    /// `guest_memory_mib`.
+    fn warm_pool_slot_memory_mib(&self, guest_memory_mib: u32, _per_vm_overhead_mib: u32) -> u32 {
         crate::memory_budget::idle_warm_slot_footprint_mib(
             guest_memory_mib,
-            per_vm_overhead_mib,
+            crate::memory_budget::proportional_vmm_overhead_mib(guest_memory_mib),
             self.warm_pool_cow_working_set_mib(),
         )
     }
-    /// Total CoW-aware host memory (in MiB, including per-VM VMM overhead)
-    /// currently accounted for resident or booting warm-pool standby VMs.
-    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+    /// Total CoW-aware host memory (in MiB, including proportional per-VM VMM
+    /// overhead) currently accounted for resident or booting warm-pool standby VMs.
+    fn warm_pool_memory_mib(&self, _per_vm_overhead_mib: u32) -> u32 {
         let (hints, _) = self.scheduler_hints();
-        crate::memory_budget::warm_pool_hints_cow_memory_mib(
+        crate::memory_budget::warm_pool_hints_proportional_cow_memory_mib(
             &hints,
-            per_vm_overhead_mib,
             self.warm_pool_cow_working_set_mib(),
         )
     }
@@ -1856,17 +1856,14 @@ impl VmmBackend for InProcessVmmBackend {
         (warm, oci)
     }
 
-    fn warm_pool_memory_mib(&self, per_vm_overhead_mib: u32) -> u32 {
+    fn warm_pool_memory_mib(&self, _per_vm_overhead_mib: u32) -> u32 {
         let cow_mib = self.warm_pool_cow_working_set_mib();
         let hints = self
             .warm_pool_hints
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let ready_mib = crate::memory_budget::warm_pool_hints_cow_memory_mib(
-            &hints,
-            per_vm_overhead_mib,
-            cow_mib,
-        );
+        let ready_mib =
+            crate::memory_budget::warm_pool_hints_proportional_cow_memory_mib(&hints, cow_mib);
         let in_flight_mib = self
             .in_flight_warm_standby
             .lock()
@@ -1875,7 +1872,7 @@ impl VmmBackend for InProcessVmmBackend {
             .map_or(0, |slot| {
                 let per_vm = crate::memory_budget::idle_warm_slot_footprint_mib(
                     slot.memory_mib,
-                    per_vm_overhead_mib,
+                    crate::memory_budget::proportional_vmm_overhead_mib(slot.memory_mib),
                     cow_mib,
                 );
                 slot.ready_count.max(1).saturating_mul(per_vm)
@@ -1887,7 +1884,7 @@ impl VmmBackend for InProcessVmmBackend {
         &self,
         target_reclaim_mib: u32,
         preserve: Option<&WarmStandbyEvictionPreserve>,
-        per_vm_overhead_mib: u32,
+        _per_vm_overhead_mib: u32,
     ) -> WarmStandbyEvictionOutcome {
         if target_reclaim_mib == 0 {
             return WarmStandbyEvictionOutcome::default();
@@ -1938,7 +1935,7 @@ impl VmmBackend for InProcessVmmBackend {
             }
             let slot_mib = crate::memory_budget::idle_warm_slot_footprint_mib(
                 h.memory_mib,
-                per_vm_overhead_mib,
+                crate::memory_budget::proportional_vmm_overhead_mib(h.memory_mib),
                 cow_mib,
             );
             for _ in 0..evictable {

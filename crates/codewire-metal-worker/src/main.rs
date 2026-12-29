@@ -404,6 +404,24 @@ async fn async_main() -> anyhow::Result<()> {
         DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
         |s| s.parse().map_err(Into::into),
     )?;
+    let memory_overcommit_ratio = match std::env::var(
+        codewire_metal_worker::memory_budget::CW_METAL_MEMORY_OVERCOMMIT_RATIO_ENV,
+    ) {
+        Ok(raw) => codewire_metal_worker::memory_budget::MemoryOvercommitRatio::parse(&raw)
+            .map_err(|msg| {
+                anyhow::anyhow!(
+                    "{}: {msg}",
+                    codewire_metal_worker::memory_budget::CW_METAL_MEMORY_OVERCOMMIT_RATIO_ENV
+                )
+            })?,
+        Err(std::env::VarError::NotPresent) => {
+            codewire_metal_worker::memory_budget::MemoryOvercommitRatio::ONE
+        }
+        Err(err) => anyhow::bail!(
+            "read {}: {err}",
+            codewire_metal_worker::memory_budget::CW_METAL_MEMORY_OVERCOMMIT_RATIO_ENV
+        ),
+    };
     let max_vms = env_or(cli.max_vms, "CW_METAL_MAX_VMS", 1_500, |s| {
         s.parse().map_err(Into::into)
     })?;
@@ -635,6 +653,7 @@ async fn async_main() -> anyhow::Result<()> {
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
             .with_memory_headroom_mib(memory_headroom_mib)
+            .with_memory_overcommit_ratio(memory_overcommit_ratio)
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
             .with_cpu_burst_max_vcpus(cpu_burst_max_vcpus)

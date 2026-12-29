@@ -24,9 +24,11 @@ use crate::confidential::{
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::error::WorkerError;
 use crate::memory_budget::{
-    DEFAULT_WORKER_MEMORY_HEADROOM_MIB, PER_VM_MEMORY_OVERHEAD_MIB, WorkerMemoryBudget,
-    effective_total_memory_mib, vm_memory_footprint_mib,
+    DEFAULT_WORKER_MEMORY_HEADROOM_MIB, MemoryOvercommitRatio, PER_VM_MEMORY_OVERHEAD_MIB,
+    WorkerMemoryBudget, effective_total_memory_mib, proportional_vmm_overhead_mib,
+    vm_proportional_memory_footprint_mib,
 };
+use crate::memory_budget_metrics::MemoryBudgetMetrics;
 use crate::migration::{
     EpochVerifier, INITIAL_MIGRATION_EPOCH, OverlayRoutesResponse, RemoveOverlayRouteRequest,
     SyncOverlayRouteRequest,
@@ -401,6 +403,7 @@ pub struct MetalVmManager {
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
     pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
+    pub(crate) memory_budget_metrics: Arc<MemoryBudgetMetrics>,
     pub(crate) nvme_evictor_metrics: Arc<NvmeEvictorMetrics>,
     pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
@@ -442,12 +445,16 @@ pub struct MetalVmManager {
     pub(crate) worker_ip: Option<Ipv4Addr>,
     /// Maximum bounded burst vCPUs granted to non-dedicated VMs (`0` = disabled).
     pub(crate) cpu_burst_max_vcpus: u32,
-    /// Effective memory ceiling (MiB), clamped to any enclosing cgroup v2 `memory.max`.
-    pub(crate) effective_total_memory_mib: u32,
+    /// Effective memory ceiling (MiB), dynamically refreshed from any enclosing
+    /// cgroup v2 `memory.max` or host `/proc/meminfo`.
+    pub(crate) effective_total_memory_mib: Arc<AtomicU32>,
     /// Base memory headroom (MiB) reserved for the worker daemon and kernel overhead.
     pub(crate) worker_memory_headroom_mib: u32,
-    /// Per-VM VMM/supervisor memory overhead (MiB) added above each guest's RAM.
+    /// Legacy fallback per-VM overhead constant retained for compatibility.
     pub(crate) per_vm_memory_overhead_mib: u32,
+    /// Fail-closed memory overcommit ratio for standard VMs (strictly clamped
+    /// to `1.0` for AMD SEV-SNP confidential VMs and under RSS/PSI pressure).
+    pub(crate) overcommit_ratio: MemoryOvercommitRatio,
     active_vms: AtomicU32,
     pub(crate) used_vcpus: AtomicU32,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
@@ -526,20 +533,29 @@ impl MetalVmManager {
         ))?);
         let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
         let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
+        let memory_budget_metrics = Arc::new(MemoryBudgetMetrics::new()?);
         let nvme_evictor_metrics = Arc::new(NvmeEvictorMetrics::new()?);
         let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
-        let effective_total_memory_mib =
+        let initial_effective_total =
             effective_total_memory_mib(config.total_memory_mib, cgroups.memory_limit_mib());
+        memory_budget_metrics.set_effective_total_memory_mib(initial_effective_total);
+        let effective_total_memory_mib = Arc::new(AtomicU32::new(initial_effective_total));
         let used_memory_mib = Arc::new(AtomicU32::new(0));
         let cgroups_for_pressure = Arc::clone(&cgroups);
+        let cgroups_for_limit = Arc::clone(&cgroups);
         let download_scheduler = Arc::new(DownloadScheduler::with_memory_budget(
             WorkerMemoryBudget::new(
-                effective_total_memory_mib,
+                initial_effective_total,
                 DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
                 PER_VM_MEMORY_OVERHEAD_MIB,
                 Arc::clone(&used_memory_mib),
             )
+            .with_shared_effective_total_memory_mib(
+                Arc::clone(&effective_total_memory_mib),
+                config.total_memory_mib,
+            )
+            .with_limit_reader(Arc::new(move || cgroups_for_limit.memory_limit_mib()))
             .with_cow_working_set_mib(vmm.warm_pool_cow_working_set_mib())
             .with_pressure_reader(Arc::new(move || {
                 cgroups_for_pressure.worker_memory_pressure()
@@ -556,6 +572,7 @@ impl MetalVmManager {
             tap_ebpf,
             telemetry_metrics,
             warm_pool_metrics,
+            memory_budget_metrics,
             nvme_evictor_metrics,
             nvme_evictor: None,
             inline_binding_metrics,
@@ -580,6 +597,7 @@ impl MetalVmManager {
             effective_total_memory_mib,
             worker_memory_headroom_mib: DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
             per_vm_memory_overhead_mib: PER_VM_MEMORY_OVERHEAD_MIB,
+            overcommit_ratio: MemoryOvercommitRatio::ONE,
             active_vms: AtomicU32::new(0),
             used_vcpus: AtomicU32::new(0),
             used_memory_mib,
@@ -788,18 +806,64 @@ impl MetalVmManager {
         self
     }
 
+    /// Configure fail-closed standard-VM memory overcommit ratio
+    /// (`CW_METAL_MEMORY_OVERCOMMIT_RATIO`). AMD SEV-SNP confidential VMs are
+    /// always clamped to `1.0x`.
+    pub fn with_memory_overcommit_ratio(mut self, ratio: MemoryOvercommitRatio) -> Self {
+        self.overcommit_ratio = ratio;
+        self.memory_budget_metrics
+            .set_configured_overcommit_ratio(ratio);
+        self.download_scheduler =
+            Arc::new(DownloadScheduler::with_memory_budget(self.memory_budget()));
+        self
+    }
+
+    /// Dynamically refresh `effective_total_memory_mib` from the enclosing
+    /// cgroup v2 `memory.max` / `/proc/meminfo` ceiling.
+    pub fn refresh_effective_total_memory_mib(&self) -> u32 {
+        let next = effective_total_memory_mib(
+            self.config.total_memory_mib,
+            self.cgroups.memory_limit_mib(),
+        );
+        let prev = self.effective_total_memory_mib.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.memory_budget_metrics.record_limit_refresh(next);
+            tracing::info!(
+                node = %self.config.node_name,
+                previous_mib = prev,
+                refreshed_mib = next,
+                "refreshed worker effective_total_memory_mib from cgroup/host ceiling"
+            );
+        } else {
+            self.memory_budget_metrics
+                .set_effective_total_memory_mib(next);
+        }
+        next
+    }
+
+    pub fn memory_budget_metrics(&self) -> Arc<MemoryBudgetMetrics> {
+        Arc::clone(&self.memory_budget_metrics)
+    }
+
     /// Return a shared read-only view of this worker's memory ceiling and
     /// active VM reservations for background warm-pool refill budgeting.
     pub fn memory_budget(&self) -> WorkerMemoryBudget {
-        let cgroups = Arc::clone(&self.cgroups);
+        let cgroups_pressure = Arc::clone(&self.cgroups);
+        let cgroups_limit = Arc::clone(&self.cgroups);
         WorkerMemoryBudget::new(
-            self.effective_total_memory_mib,
+            self.effective_total_memory_mib.load(Ordering::Acquire),
             self.worker_memory_headroom_mib,
             self.per_vm_memory_overhead_mib,
             Arc::clone(&self.used_memory_mib),
         )
+        .with_shared_effective_total_memory_mib(
+            Arc::clone(&self.effective_total_memory_mib),
+            self.config.total_memory_mib,
+        )
+        .with_limit_reader(Arc::new(move || cgroups_limit.memory_limit_mib()))
         .with_cow_working_set_mib(self.vmm.warm_pool_cow_working_set_mib())
-        .with_pressure_reader(Arc::new(move || cgroups.worker_memory_pressure()))
+        .with_overcommit_ratio(self.overcommit_ratio)
+        .with_pressure_reader(Arc::new(move || cgroups_pressure.worker_memory_pressure()))
     }
 
     pub fn node_name(&self) -> &str {
@@ -889,6 +953,16 @@ impl MetalVmManager {
         out.push_str(&host_metrics);
         let warm_pool_metrics = self.warm_pool_metrics.render_prometheus()?;
         out.push_str(&warm_pool_metrics);
+        let _ = self.refresh_effective_total_memory_mib();
+        let pressure = self.cgroups.worker_memory_pressure();
+        self.memory_budget_metrics.record_pressure(pressure);
+        let (effective_ratio, _) = self
+            .memory_budget()
+            .effective_overcommit_ratio(false, pressure);
+        self.memory_budget_metrics
+            .set_effective_overcommit_ratio(effective_ratio);
+        let memory_budget_metrics = self.memory_budget_metrics.render_prometheus()?;
+        out.push_str(&memory_budget_metrics);
         let inline_binding_metrics = self.inline_binding_metrics.render_prometheus()?;
         out.push_str(&inline_binding_metrics);
         let nvme_evictor_metrics = self.nvme_evictor_metrics.render_prometheus()?;
@@ -1028,8 +1102,13 @@ impl MetalVmManager {
         &self.shards[idx]
     }
 
-    fn reserve_compute(&self, vcpus: u32, memory_mib: u32) -> Result<(), WorkerError> {
-        self.reserve_compute_with_warm_credit(vcpus, memory_mib, None)
+    fn reserve_compute(
+        &self,
+        vcpus: u32,
+        memory_mib: u32,
+        is_confidential: bool,
+    ) -> Result<(), WorkerError> {
+        self.reserve_compute_with_warm_credit(vcpus, memory_mib, is_confidential, None)
             .map(|_| ())
     }
 
@@ -1086,6 +1165,7 @@ impl MetalVmManager {
         &self,
         vcpus: u32,
         memory_mib: u32,
+        is_confidential: bool,
         warm_credit_key: Option<WarmStandbyCreditKey>,
     ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
         let prev_vcpus = self.used_vcpus.fetch_add(vcpus, Ordering::AcqRel);
@@ -1096,22 +1176,21 @@ impl MetalVmManager {
                 self.config.total_vcpus, self.config.node_name
             )));
         }
-        let required_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        let effective_total_mib = self.refresh_effective_total_memory_mib();
+        let overhead_mib = proportional_vmm_overhead_mib(memory_mib);
+        let required_mib = vm_proportional_memory_footprint_mib(memory_mib);
         // Under CoW-aware accounting, claiming a ready warm standby releases
         // only its idle CoW working-set footprint from `warm_pool` while
-        // strictly reserving 100% of `required_mib` into active `used_memory_mib`.
-        let slot_idle_mib = self
-            .vmm
-            .warm_pool_slot_memory_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        // reserving `required_mib` into active `used_memory_mib`.
+        let slot_idle_mib = self.vmm.warm_pool_slot_memory_mib(memory_mib, overhead_mib);
         let acquired_credit = warm_credit_key.and_then(|key| {
             self.try_acquire_warm_standby_credit(&key, slot_idle_mib)
                 .map(|credit_mib| (key, credit_mib))
         });
         let pressure = self.cgroups.worker_memory_pressure();
-        if !self
-            .memory_budget()
-            .real_rss_within_admission_bound(pressure)
-        {
+        self.memory_budget_metrics.record_pressure(pressure);
+        let budget = self.memory_budget();
+        if !budget.real_rss_within_admission_bound(pressure) {
             if let Some((ref key, credit_mib)) = acquired_credit {
                 self.release_warm_standby_credit(key, credit_mib);
             }
@@ -1120,21 +1199,45 @@ impl MetalVmManager {
                 "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",
                 pressure.memory_current_mib.unwrap_or(0),
                 self.worker_memory_headroom_mib,
-                self.effective_total_memory_mib,
+                effective_total_mib,
                 self.config.node_name,
             )));
         }
-        let warm_pool_mib = self
-            .vmm
-            .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+        let (effective_ratio, gate_reason) =
+            budget.effective_overcommit_ratio(is_confidential, pressure);
+        self.memory_budget_metrics.record_overcommit_decision(
+            is_confidential,
+            effective_ratio,
+            gate_reason,
+        );
+
+        let physical_node_allocatable_mib =
+            effective_total_mib.saturating_sub(self.worker_memory_headroom_mib);
+        if required_mib > physical_node_allocatable_mib {
+            if let Some((ref key, credit_mib)) = acquired_credit {
+                self.release_warm_standby_credit(key, credit_mib);
+            }
+            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            return Err(WorkerError::CapacityExhausted(format!(
+                "single VM footprint ({} MiB = {} MiB guest + {} MiB overhead) exceeds physical allocatable memory ({} MiB) on {}",
+                required_mib,
+                memory_mib,
+                overhead_mib,
+                physical_node_allocatable_mib,
+                self.config.node_name,
+            )));
+        }
+
+        let warm_pool_mib = self.vmm.warm_pool_memory_mib(overhead_mib);
         let in_flight_credit_mib = self.in_flight_warm_credit_mib.load(Ordering::Acquire);
         let effective_warm_pool_mib = warm_pool_mib.saturating_sub(in_flight_credit_mib);
         let reserved_base_mib = self
             .worker_memory_headroom_mib
             .saturating_add(effective_warm_pool_mib);
-        let allocatable_for_active_mib = self
-            .effective_total_memory_mib
-            .saturating_sub(reserved_base_mib);
+        let physical_allocatable_for_active_mib =
+            effective_total_mib.saturating_sub(reserved_base_mib);
+        let allocatable_for_active_mib =
+            effective_ratio.scale_mib(physical_allocatable_for_active_mib);
 
         let update = self
             .used_memory_mib
@@ -1149,12 +1252,14 @@ impl MetalVmManager {
             let active_mib = self.used_memory_mib.load(Ordering::Acquire);
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
             return Err(WorkerError::CapacityExhausted(format!(
-                "memory capacity ({} MiB) exceeded on {}: requested {} MiB ({} MiB guest + {} MiB overhead), active {} MiB, warm_pool {} MiB, worker_headroom {} MiB",
-                self.effective_total_memory_mib,
+                "memory capacity ({} MiB, effective overcommit {:.2}x, gate {:?}) exceeded on {}: requested {} MiB ({} MiB guest + {} MiB overhead), active {} MiB, warm_pool {} MiB, worker_headroom {} MiB",
+                effective_total_mib,
+                effective_ratio.as_f64(),
+                gate_reason,
                 self.config.node_name,
                 required_mib,
                 memory_mib,
-                self.per_vm_memory_overhead_mib,
+                overhead_mib,
                 active_mib,
                 effective_warm_pool_mib,
                 self.worker_memory_headroom_mib,
@@ -1165,7 +1270,7 @@ impl MetalVmManager {
     }
 
     pub(crate) fn release_compute(&self, vcpus: u32, memory_mib: u32) {
-        let footprint_mib = vm_memory_footprint_mib(memory_mib, self.per_vm_memory_overhead_mib);
+        let footprint_mib = vm_proportional_memory_footprint_mib(memory_mib);
         let _ = self
             .used_memory_mib
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -1184,6 +1289,7 @@ impl MetalVmManager {
         &self,
         vcpus: u32,
         memory_mib: u32,
+        is_confidential: bool,
         warm_credit_key: Option<WarmStandbyCreditKey>,
     ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
         let prev_vms = self.active_vms.fetch_add(1, Ordering::AcqRel);
@@ -1194,7 +1300,12 @@ impl MetalVmManager {
                 self.config.max_vms, self.config.node_name
             )));
         }
-        match self.reserve_compute_with_warm_credit(vcpus, memory_mib, warm_credit_key) {
+        match self.reserve_compute_with_warm_credit(
+            vcpus,
+            memory_mib,
+            is_confidential,
+            warm_credit_key,
+        ) {
             Ok(credit) => Ok(credit),
             Err(err) => {
                 self.active_vms.fetch_sub(1, Ordering::AcqRel);
@@ -1263,15 +1374,13 @@ impl MetalVmManager {
                 let vm_slot_fits = self.active_vms.load(Ordering::Acquire) < self.config.max_vms;
                 let mut admitted = None;
                 if warm_mib > 0 && vcpu_fits && vm_slot_fits {
-                    let required_mib = vm_memory_footprint_mib(
-                        req.resources.memory_mib,
-                        self.per_vm_memory_overhead_mib,
-                    );
+                    let required_mib =
+                        vm_proportional_memory_footprint_mib(req.resources.memory_mib);
                     let avail_mib = self.memory_budget().available_memory_mib(warm_mib);
                     let deficit_mib = required_mib.saturating_sub(avail_mib).max(
                         self.vmm.warm_pool_slot_memory_mib(
                             req.resources.memory_mib,
-                            self.per_vm_memory_overhead_mib,
+                            proportional_vmm_overhead_mib(req.resources.memory_mib),
                         ),
                     );
                     let preserve =
@@ -1445,6 +1554,7 @@ impl MetalVmManager {
         let warm_credit = self.reserve_capacity_with_warm_credit(
             req.resources.vcpus,
             req.resources.memory_mib,
+            req.confidential.is_some(),
             warm_credit_key,
         )?;
         guard.capacity_reserved = Some(req.resources);
@@ -2087,7 +2197,11 @@ impl MetalVmManager {
                 vm.confidential = Some(conf_vmm);
             }
             self.apply_pending_desired_resources_locked(vm)?;
-            self.reserve_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib)?;
+            self.reserve_compute(
+                vm.record.resources.vcpus,
+                vm.record.resources.memory_mib,
+                vm.confidential.is_some(),
+            )?;
             let snapshot_dir = match &vm.launch_mode {
                 LaunchMode::ColdBoot
                 | LaunchMode::ReceiveMigration
@@ -3149,11 +3263,17 @@ impl MetalVmManager {
     }
 
     fn capacity_with_inline_async_access(&self, inline_async_access: bool) -> NodeCapacity {
+        let effective_total_mib = self.refresh_effective_total_memory_mib();
         let (warm_pool, cached_oci_images) = self.vmm.scheduler_hints();
         let active_memory_mib = self.used_memory_mib.load(Ordering::Acquire);
         let warm_pool_memory_mib = self
             .vmm
             .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
+        let representative_slot_guest_mib = warm_pool
+            .iter()
+            .map(|slot| slot.memory_mib)
+            .max()
+            .unwrap_or(1_024);
         let used_memory_mib = self
             .worker_memory_headroom_mib
             .saturating_add(active_memory_mib)
@@ -3182,7 +3302,7 @@ impl MetalVmManager {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
             used_vcpus: self.used_vcpus.load(Ordering::Acquire),
-            total_memory_mib: self.effective_total_memory_mib,
+            total_memory_mib: effective_total_mib,
             used_memory_mib,
             max_vms: self.config.max_vms,
             active_vms: self.active_vms.load(Ordering::Acquire),
@@ -3194,10 +3314,10 @@ impl MetalVmManager {
             custom_kernel_modules: false,
             warm_pool,
             warm_pool_memory_mib: Some(warm_pool_memory_mib),
-            warm_pool_slot_memory_mib: Some(
-                self.vmm
-                    .warm_pool_slot_memory_mib(u32::MAX, self.per_vm_memory_overhead_mib),
-            ),
+            warm_pool_slot_memory_mib: Some(self.vmm.warm_pool_slot_memory_mib(
+                representative_slot_guest_mib,
+                proportional_vmm_overhead_mib(representative_slot_guest_mib),
+            )),
             cached_oci_images,
             active_vms_by_org,
             cordoned: self.is_cordoned(),
@@ -3807,7 +3927,7 @@ mod tests {
         started.notified().await;
         assert_eq!(
             manager.capacity().used_memory_mib,
-            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 8192 + PER_VM_MEMORY_OVERHEAD_MIB
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + vm_proportional_memory_footprint_mib(8192)
         );
         assert!(manager.get_vm("sandbox-cancel-1").is_ok());
 
@@ -4778,7 +4898,7 @@ mod tests {
         assert_eq!(cap_restarted.used_vcpus, 1);
         assert_eq!(
             cap_restarted.used_memory_mib,
-            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 1024 + PER_VM_MEMORY_OVERHEAD_MIB
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + vm_proportional_memory_footprint_mib(1024)
         );
 
         // Destroying a Stopped VM must not underflow used_vcpus / used_memory_mib.

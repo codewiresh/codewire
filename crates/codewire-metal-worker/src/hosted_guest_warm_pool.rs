@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::ch_api;
 use crate::error::WorkerError;
 use crate::hosted_guest::{WarmPoolShape, WarmPoolTarget};
-use crate::memory_budget::idle_warm_slot_footprint_mib;
+use crate::memory_budget::{idle_warm_slot_footprint_mib, proportional_vmm_overhead_mib};
 use crate::types::VmResources;
 use crate::vmm::WarmStandbyEvictionPreserve;
 
@@ -223,7 +223,7 @@ pub(crate) fn select_idle_eviction_keys<K: Clone>(
     candidates: &[WarmQueueEvictionCandidate<K>],
     target_reclaim_mib: u32,
     preserve: Option<&WarmStandbyEvictionPreserve>,
-    per_vm_overhead_mib: u32,
+    _per_vm_overhead_mib: u32,
     cow_working_set_mib: u32,
 ) -> Vec<(K, u32)> {
     if target_reclaim_mib == 0 {
@@ -261,7 +261,7 @@ pub(crate) fn select_idle_eviction_keys<K: Clone>(
         }
         let slot_mib = idle_warm_slot_footprint_mib(
             candidate.memory_mib,
-            per_vm_overhead_mib,
+            proportional_vmm_overhead_mib(candidate.memory_mib),
             cow_working_set_mib,
         );
         for _ in 0..evictable {
@@ -372,7 +372,7 @@ mod tests {
             },
         ];
         let picks = select_idle_eviction_keys(&candidates, 200, None, 128, 96);
-        assert_eq!(picks, vec![("default-16g", 224)]);
+        assert_eq!(picks, vec![("default-16g", 256)]);
     }
 
     #[test]

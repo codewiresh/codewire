@@ -146,13 +146,15 @@ fn dev_64gib_and_prod_256gib_multishape_pools_fit_cow_budget_while_reserving_100
         assert!(dev_budget.can_admit_warm_standby(guest_mib, dev_warm, dev_cap));
         dev_warm += dev_budget.idle_standby_footprint_mib(guest_mib);
     }
-    assert_eq!(dev_warm, 6 * 224);
+    // Proportional VMM overhead (32 + guest/128):
+    // 3 * (96 + 40) + 2 * (96 + 96) + 1 * (96 + 160) = 408 + 384 + 256 = 1,048 MiB.
+    assert_eq!(dev_warm, 1_048);
     assert_eq!(
         dev_budget.available_memory_mib(dev_warm),
-        65_536 - 512 - 1_344
+        65_536 - 512 - 1_048
     );
 
-    // 256 GiB Prod node: 64 multi-shape idle slots take only 14,336 MiB (5.5%).
+    // 256 GiB Prod node: 64 multi-shape idle slots take 64 * (96 + 160) = 16,384 MiB (6.25%).
     let active_prod = Arc::new(AtomicU32::new(0));
     let prod_budget = WorkerMemoryBudget::new(
         262_144,
@@ -169,7 +171,7 @@ fn dev_64gib_and_prod_256gib_multishape_pools_fit_cow_budget_while_reserving_100
         assert!(prod_budget.can_admit_warm_standby(16_384, prod_warm, prod_cap));
         prod_warm += prod_budget.idle_standby_footprint_mib(16_384);
     }
-    assert_eq!(prod_warm, 64 * 224);
+    assert_eq!(prod_warm, 64 * (96 + proportional_vmm_overhead_mib(16_384)));
     assert!(prod_budget.available_memory_mib(prod_warm) > 245_000);
 }
 
@@ -290,4 +292,194 @@ fn warm_pool_memory_cap_parses_bounds_and_enforces_cow_ceiling() {
     // Active tenant VMs occupying almost the whole node also block refill.
     active.store(64_900, Ordering::Release);
     assert!(!budget.can_admit_warm_standby(1_024, 0, WarmPoolMemoryCap::default()));
+}
+
+#[test]
+fn proportional_vmm_overhead_scales_as_32_mib_plus_guest_div_128() {
+    assert_eq!(proportional_vmm_overhead_mib(0), 32);
+    assert_eq!(proportional_vmm_overhead_mib(1_024), 40);
+    assert_eq!(proportional_vmm_overhead_mib(2_048), 48);
+    assert_eq!(proportional_vmm_overhead_mib(4_096), 64);
+    assert_eq!(proportional_vmm_overhead_mib(8_192), 96);
+    assert_eq!(proportional_vmm_overhead_mib(16_384), 160);
+    assert_eq!(proportional_vmm_overhead_mib(32_768), 288);
+    assert_eq!(proportional_vmm_overhead_mib(65_536), 544);
+
+    assert_eq!(vm_proportional_memory_footprint_mib(1_024), 1_064);
+    assert_eq!(vm_proportional_memory_footprint_mib(8_192), 8_288);
+    assert_eq!(vm_proportional_memory_footprint_mib(16_384), 16_544);
+}
+
+#[test]
+fn parse_proc_meminfo_total_mib_extracts_floor_mib() {
+    let sample = "MemTotal:       525243136 kB\nMemFree:        400000000 kB\n";
+    assert_eq!(parse_proc_meminfo_total_mib(sample), Some(512_932));
+    // Sub-MiB remainder floors down.
+    assert_eq!(parse_proc_meminfo_total_mib("MemTotal: 2047 kB\n"), Some(1));
+    assert_eq!(parse_proc_meminfo_total_mib("MemFree: 1024 kB\n"), None);
+    assert_eq!(parse_proc_meminfo_total_mib("MemTotal: bad kB\n"), None);
+}
+
+#[test]
+fn dynamic_memory_max_refresh_updates_atomic_effective_total_clamped_to_config() {
+    let active = Arc::new(AtomicU32::new(0));
+    let shared_total = Arc::new(AtomicU32::new(16_384));
+    let live_limit = Arc::new(std::sync::Mutex::new(Some(16_384_u32)));
+    let limit_read = Arc::clone(&live_limit);
+
+    let budget = WorkerMemoryBudget::new(
+        16_384,
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+        PER_VM_MEMORY_OVERHEAD_MIB,
+        Arc::clone(&active),
+    )
+    .with_shared_effective_total_memory_mib(Arc::clone(&shared_total), 65_536)
+    .with_limit_reader(Arc::new(move || *limit_read.lock().unwrap()));
+
+    assert_eq!(budget.effective_total_memory_mib(), 16_384);
+    assert!(!budget.can_admit(24_576, 0));
+
+    // Enclosing cgroup memory.max raised in-place to 64 GiB -> refresh unlocks 24 GiB VM.
+    *live_limit.lock().unwrap() = Some(65_536);
+    assert_eq!(budget.refresh_effective_total_memory_mib(), 65_536);
+    assert_eq!(shared_total.load(Ordering::Acquire), 65_536);
+    assert!(budget.can_admit(24_576, 0));
+
+    // Unbounded cgroup ("max" -> None) clamps to configured_total_memory_mib (64 GiB).
+    *live_limit.lock().unwrap() = None;
+    assert_eq!(budget.refresh_effective_total_memory_mib(), 65_536);
+
+    // Lowering cgroup memory.max back to 32 GiB immediately clamps ceiling down.
+    *live_limit.lock().unwrap() = Some(32_768);
+    assert_eq!(budget.refresh_effective_total_memory_mib(), 32_768);
+    assert_eq!(shared_total.load(Ordering::Acquire), 32_768);
+    assert!(!budget.can_admit(32_768, 0));
+}
+
+#[test]
+fn memory_overcommit_ratio_parser_enforces_fail_closed_bounds() {
+    assert_eq!(
+        MemoryOvercommitRatio::parse("").unwrap(),
+        MemoryOvercommitRatio::ONE
+    );
+    assert_eq!(
+        MemoryOvercommitRatio::parse("   ").unwrap(),
+        MemoryOvercommitRatio::ONE
+    );
+    assert_eq!(
+        MemoryOvercommitRatio::parse("1.0").unwrap().as_bps(),
+        10_000
+    );
+    assert_eq!(
+        MemoryOvercommitRatio::parse("3.5").unwrap().as_bps(),
+        35_000
+    );
+    assert_eq!(
+        MemoryOvercommitRatio::parse("5.0").unwrap().as_bps(),
+        50_000
+    );
+
+    for bad in [
+        "0", "0.99", "-1.5", "5.01", "10", "NaN", "inf", "-inf", "abc",
+    ] {
+        assert!(
+            MemoryOvercommitRatio::parse(bad).is_err(),
+            "expected {bad:?} to be rejected fail-closed"
+        );
+    }
+
+    let ratio = MemoryOvercommitRatio::parse("4.0").unwrap();
+    assert_eq!(ratio.effective_for_confidential(false), ratio);
+    assert_eq!(
+        ratio.effective_for_confidential(true),
+        MemoryOvercommitRatio::ONE
+    );
+}
+
+#[test]
+fn overcommit_budget_clamps_sev_snp_to_1x_and_gates_on_live_rss_and_psi() {
+    let active = Arc::new(AtomicU32::new(0));
+    let pressure = Arc::new(std::sync::Mutex::new(WorkerMemoryPressure::default()));
+    let pressure_read = Arc::clone(&pressure);
+    let ratio = MemoryOvercommitRatio::parse("3.0").unwrap();
+
+    let budget = WorkerMemoryBudget::new(
+        16_384,
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+        PER_VM_MEMORY_OVERHEAD_MIB,
+        Arc::clone(&active),
+    )
+    .with_overcommit_ratio(ratio)
+    .with_pressure_reader(Arc::new(move || *pressure_read.lock().unwrap()));
+
+    // 1. Missing cgroup RSS/PSI telemetry fails closed to 1.0x.
+    assert_eq!(
+        budget.effective_overcommit_ratio(false, budget.memory_pressure()),
+        (
+            MemoryOvercommitRatio::ONE,
+            OvercommitGateReason::TelemetryUnavailable
+        )
+    );
+    active.store(12_000, Ordering::Release);
+    assert!(!budget.can_admit_vm(8_192, 0, false));
+
+    // 2. Healthy live RSS (4 GiB = 25%) and low PSI (100 bps = 1.00%) allow 3.0x for standard VMs.
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(100),
+    };
+    assert_eq!(
+        budget.effective_overcommit_ratio(false, budget.memory_pressure()),
+        (ratio, OvercommitGateReason::Allowed)
+    );
+    assert!(budget.can_admit_vm(8_192, 0, false));
+
+    // 3. AMD SEV-SNP confidential VM is ALWAYS strictly clamped to 1.0x even with low RSS & PSI!
+    assert_eq!(
+        budget.effective_overcommit_ratio(true, budget.memory_pressure()),
+        (
+            MemoryOvercommitRatio::ONE,
+            OvercommitGateReason::ConfidentialClamped
+        )
+    );
+    assert!(
+        !budget.can_admit_vm(8_192, 0, true),
+        "SEV-SNP confidential VM must fail closed when active + required > 1.0x physical allocatable"
+    );
+
+    // 4. Memory PSI >= 10.00% (1000 bps) fails closed to 1.0x even when RSS is low.
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(OVERCOMMIT_MAX_PSI_SOME_AVG10_BPS),
+    };
+    assert_eq!(
+        budget.effective_overcommit_ratio(false, budget.memory_pressure()),
+        (
+            MemoryOvercommitRatio::ONE,
+            OvercommitGateReason::PsiPressure
+        )
+    );
+    assert!(!budget.can_admit_vm(8_192, 0, false));
+
+    // 5. Real RSS >= 80% fails closed to 1.0x even when PSI is zero.
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(13_108), // >= 80% of 16,384
+        memory_psi_some_avg10_bps: Some(0),
+    };
+    assert_eq!(
+        budget.effective_overcommit_ratio(false, budget.memory_pressure()),
+        (
+            MemoryOvercommitRatio::ONE,
+            OvercommitGateReason::RealRssPressure
+        )
+    );
+    assert!(!budget.can_admit_vm(8_192, 0, false));
+
+    // 6. Even under 3.0x overcommit, a single VM larger than physical allocatable is rejected.
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(1_024),
+        memory_psi_some_avg10_bps: Some(0),
+    };
+    active.store(0, Ordering::Release);
+    assert!(!budget.can_admit_vm(16_384, 0, false));
 }

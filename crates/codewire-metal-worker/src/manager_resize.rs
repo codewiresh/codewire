@@ -650,7 +650,11 @@ impl MetalVmManager {
 
     fn reserve_compute_delta(&self, old: VmResources, new: VmResources) -> Result<(), WorkerError> {
         let add_vcpus = new.vcpus.saturating_sub(old.vcpus);
-        let add_mem = new.memory_mib.saturating_sub(old.memory_mib);
+        let old_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
+        let new_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
+        let add_mem = new_footprint.saturating_sub(old_footprint);
         if add_vcpus > 0 {
             let prev = self.used_vcpus.fetch_add(add_vcpus, Ordering::AcqRel);
             if prev.saturating_add(add_vcpus) > self.config.total_vcpus {
@@ -662,15 +666,47 @@ impl MetalVmManager {
             }
         }
         if add_mem > 0 {
+            let effective_total_mib = self.refresh_effective_total_memory_mib();
+            let pressure = self.cgroups.worker_memory_pressure();
+            self.memory_budget_metrics.record_pressure(pressure);
+            let budget = self.memory_budget();
+            if !budget.real_rss_within_admission_bound(pressure) {
+                if add_vcpus > 0 {
+                    self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                }
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",
+                    pressure.memory_current_mib.unwrap_or(0),
+                    self.worker_memory_headroom_mib,
+                    effective_total_mib,
+                    self.config.node_name,
+                )));
+            }
+            let (effective_ratio, gate_reason) = budget.effective_overcommit_ratio(false, pressure);
+            self.memory_budget_metrics.record_overcommit_decision(
+                false,
+                effective_ratio,
+                gate_reason,
+            );
+            let physical_node_allocatable_mib =
+                effective_total_mib.saturating_sub(self.worker_memory_headroom_mib);
+            if new_footprint > physical_node_allocatable_mib {
+                if add_vcpus > 0 {
+                    self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                }
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "resized VM footprint ({new_footprint} MiB) exceeds physical allocatable memory ({physical_node_allocatable_mib} MiB) on {}",
+                    self.config.node_name
+                )));
+            }
             let warm_pool_mib = self
                 .vmm
                 .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
             let reserved_base_mib = self
                 .worker_memory_headroom_mib
                 .saturating_add(warm_pool_mib);
-            let allocatable = self
-                .effective_total_memory_mib
-                .saturating_sub(reserved_base_mib);
+            let physical_allocatable = effective_total_mib.saturating_sub(reserved_base_mib);
+            let allocatable = effective_ratio.scale_mib(physical_allocatable);
             let update =
                 self.used_memory_mib
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -683,7 +719,7 @@ impl MetalVmManager {
                 }
                 return Err(WorkerError::CapacityExhausted(format!(
                     "memory capacity ({} MiB) exceeded on {}: additional {} MiB requested",
-                    self.effective_total_memory_mib, self.config.node_name, add_mem
+                    effective_total_mib, self.config.node_name, add_mem
                 )));
             }
         }
@@ -695,7 +731,11 @@ impl MetalVmManager {
 
     fn rollback_positive_compute_delta(&self, old: VmResources, new: VmResources) {
         let add_vcpus = new.vcpus.saturating_sub(old.vcpus);
-        let add_mem = new.memory_mib.saturating_sub(old.memory_mib);
+        let old_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
+        let new_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
+        let add_mem = new_footprint.saturating_sub(old_footprint);
         if add_vcpus > 0 {
             let _ = self
                 .used_vcpus
@@ -717,7 +757,11 @@ impl MetalVmManager {
 
     fn release_negative_compute_delta(&self, old: VmResources, new: VmResources) {
         let sub_vcpus = old.vcpus.saturating_sub(new.vcpus);
-        let sub_mem = old.memory_mib.saturating_sub(new.memory_mib);
+        let old_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
+        let new_footprint =
+            crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
+        let sub_mem = old_footprint.saturating_sub(new_footprint);
         if sub_vcpus > 0 {
             let _ = self
                 .used_vcpus
