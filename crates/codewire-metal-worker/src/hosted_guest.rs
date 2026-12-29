@@ -78,6 +78,7 @@ use crate::hosted_guest_warm_pool::{
     UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
     collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
     parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_shape_satisfies_request,
+    update_standby_cgroup_and_resize_for_claim,
 };
 use crate::nvme_evictor::{
     NvmeCacheEvictionTier, NvmeEvictionTier, NvmePressureEvictor, TierEvictionOutcome,
@@ -4064,6 +4065,7 @@ impl HostedGuestVmmBackend {
             claim_uid_override,
             tokens_ack,
             inline_binding_fallback,
+            adopted_cgroup: None,
         }))
     }
 
@@ -4490,7 +4492,7 @@ impl HostedGuestVmmBackend {
         engine_root: &Path,
         uid: u32,
         gid: u32,
-    ) -> Option<GoldenSnapshotManifest> {
+    ) -> Option<(String, GoldenSnapshotManifest)> {
         if self.dm_thin.is_some() {
             return None;
         }
@@ -4550,7 +4552,7 @@ impl HostedGuestVmmBackend {
                 return None;
             }
         }
-        Some(manifest)
+        Some((key, manifest))
     }
 
     async fn spawn_standby_supervisor(
@@ -4559,11 +4561,42 @@ impl HostedGuestVmmBackend {
         custom: Option<&CachedOciImage>,
         nested_kvm: bool,
     ) -> Result<StandbySupervisor, WorkerError> {
+        match self
+            .spawn_standby_supervisor_attempt(shape, custom, nested_kvm, true)
+            .await
+        {
+            Ok(standby) => Ok(standby),
+            Err((err, Some(failed_golden_key))) => {
+                if let Some(golden) = &self.golden_snapshots {
+                    golden.sealed_handles.remove(&failed_golden_key);
+                }
+                tracing::warn!(
+                    error = %err,
+                    ?shape,
+                    nested_kvm,
+                    oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
+                    "StandbyFromGolden failed; falling back to cold Standby boot"
+                );
+                self.spawn_standby_supervisor_attempt(shape, custom, nested_kvm, false)
+                    .await
+                    .map_err(|(fallback_err, _)| fallback_err)
+            }
+            Err((err, None)) => Err(err),
+        }
+    }
+
+    async fn spawn_standby_supervisor_attempt(
+        &self,
+        shape: WarmPoolShape,
+        custom: Option<&CachedOciImage>,
+        nested_kvm: bool,
+        allow_golden: bool,
+    ) -> Result<StandbySupervisor, (WorkerError, Option<String>)> {
         let pool = self
             .warm_pool
             .as_ref()
-            .ok_or_else(|| WorkerError::Vmm("warm pool not configured".into()))?;
-        let uid_slot = pool.uid_pool.allocate()?;
+            .ok_or_else(|| (WorkerError::Vmm("warm pool not configured".into()), None))?;
+        let uid_slot = pool.uid_pool.allocate().map_err(|err| (err, None))?;
         let uid = uid_slot.uid;
         let gid = uid_slot.gid;
         let seq = pool.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -4581,15 +4614,22 @@ impl HostedGuestVmmBackend {
                 Ok(handle) => Some(handle),
                 Err(err) => {
                     pool.uid_pool.release(uid_slot);
-                    return Err(err);
+                    return Err((err, None));
                 }
             }
         } else {
             None
         };
 
-        let golden_manifest =
-            self.try_stage_golden_for_standby(shape, custom, nested_kvm, &engine_root, uid, gid);
+        let staged_golden = allow_golden
+            .then(|| {
+                self.try_stage_golden_for_standby(shape, custom, nested_kvm, &engine_root, uid, gid)
+            })
+            .flatten();
+        let (golden_key, golden_manifest) = match staged_golden {
+            Some((key, manifest)) => (Some(key), Some(manifest)),
+            None => (None, None),
+        };
         if golden_manifest.is_none()
             && let Err(err) = self.prepare_engine_root(&engine_root, uid, gid, shape.disk_gib)
         {
@@ -4602,7 +4642,7 @@ impl HostedGuestVmmBackend {
                 cgroups,
             )
             .await;
-            return Err(err);
+            return Err((err, None));
         }
 
         let custom_image = match custom {
@@ -4624,7 +4664,7 @@ impl HostedGuestVmmBackend {
                             cgroups,
                         )
                         .await;
-                        return Err(err);
+                        return Err((err, golden_key));
                     }
                 }
             }
@@ -4647,7 +4687,7 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                return Err(err);
+                return Err((err, golden_key));
             }
         };
         let Some(mut stdin) = child.stdin.take() else {
@@ -4660,7 +4700,10 @@ impl HostedGuestVmmBackend {
                 cgroups,
             )
             .await;
-            return Err(WorkerError::Vmm("standby supervisor stdin missing".into()));
+            return Err((
+                WorkerError::Vmm("standby supervisor stdin missing".into()),
+                golden_key,
+            ));
         };
         let Some(stdout) = child.stdout.take() else {
             teardown_standby_resources(
@@ -4672,7 +4715,10 @@ impl HostedGuestVmmBackend {
                 cgroups,
             )
             .await;
-            return Err(WorkerError::Vmm("standby supervisor stdout missing".into()));
+            return Err((
+                WorkerError::Vmm("standby supervisor stdout missing".into()),
+                golden_key,
+            ));
         };
 
         let standby_claim_uid = golden_manifest
@@ -4713,7 +4759,10 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                return Err(WorkerError::Vmm(format!("encode standby command: {err}")));
+                return Err((
+                    WorkerError::Vmm(format!("encode standby command: {err}")),
+                    golden_key,
+                ));
             }
         };
         req_line.push('\n');
@@ -4728,7 +4777,10 @@ impl HostedGuestVmmBackend {
                 cgroups,
             )
             .await;
-            return Err(WorkerError::Vmm(format!("write standby command: {err}")));
+            return Err((
+                WorkerError::Vmm(format!("write standby command: {err}")),
+                golden_key,
+            ));
         }
         if let Err(err) = stdin.flush().await {
             teardown_standby_resources(
@@ -4740,7 +4792,10 @@ impl HostedGuestVmmBackend {
                 cgroups,
             )
             .await;
-            return Err(WorkerError::Vmm(format!("flush standby command: {err}")));
+            return Err((
+                WorkerError::Vmm(format!("flush standby command: {err}")),
+                golden_key,
+            ));
         }
 
         let mut reader = BufReader::new(stdout);
@@ -4757,9 +4812,12 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                return Err(WorkerError::Vmm(format!(
-                    "standby supervisor exited before ready (status: {status:?})"
-                )));
+                return Err((
+                    WorkerError::Vmm(format!(
+                        "standby supervisor exited before ready (status: {status:?})"
+                    )),
+                    golden_key,
+                ));
             }
             Ok(_) => match serde_json::from_str(line.trim()) {
                 Ok(reply) => reply,
@@ -4773,7 +4831,10 @@ impl HostedGuestVmmBackend {
                         cgroups,
                     )
                     .await;
-                    return Err(WorkerError::Vmm(format!("decode standby reply: {err}")));
+                    return Err((
+                        WorkerError::Vmm(format!("decode standby reply: {err}")),
+                        golden_key,
+                    ));
                 }
             },
             Err(err) => {
@@ -4786,7 +4847,10 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                return Err(WorkerError::Vmm(format!("read standby reply: {err}")));
+                return Err((
+                    WorkerError::Vmm(format!("read standby reply: {err}")),
+                    golden_key,
+                ));
             }
         };
 
@@ -4829,7 +4893,10 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                Err(WorkerError::Vmm(format!("boot standby VM: {message}")))
+                Err((
+                    WorkerError::Vmm(format!("boot standby VM: {message}")),
+                    golden_key,
+                ))
             }
             _ => {
                 teardown_standby_resources(
@@ -4841,8 +4908,9 @@ impl HostedGuestVmmBackend {
                     cgroups,
                 )
                 .await;
-                Err(WorkerError::Vmm(
-                    "unexpected reply from standby supervisor".into(),
+                Err((
+                    WorkerError::Vmm("unexpected reply from standby supervisor".into()),
+                    golden_key,
                 ))
             }
         }
@@ -5408,6 +5476,7 @@ impl HostedGuestVmmBackend {
             claim_uid_override: None,
             tokens_ack,
             inline_binding_fallback: None,
+            adopted_cgroup: None,
         })
     }
 }
@@ -5474,6 +5543,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 claim_uid_override: None,
                 tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
                 inline_binding_fallback: None,
+                adopted_cgroup: None,
             });
         }
 
@@ -5488,6 +5558,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 claim_uid_override: None,
                 tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
                 inline_binding_fallback: None,
+                adopted_cgroup: None,
             });
         }
 
@@ -5567,105 +5638,79 @@ impl VmmBackend for HostedGuestVmmBackend {
                     cached_oci.as_ref().map(|oci| oci.build_id.clone()),
                     spec.nested_kvm,
                 );
-                if let Some(mut standby) = self.take_warm_standby(&warm_key) {
+                if let Some(standby) = self.take_warm_standby(&warm_key) {
                     let base_shape = standby.base_shape;
                     let needs_resize = spec.resources.vcpus != base_shape.vcpus
                         || spec.resources.memory_mib != base_shape.memory_mib;
-                    let cgroup_update_res = if needs_resize
-                        && let (Some(standby_cg), Some(mgr)) =
-                            (standby.standby_cgroup.as_ref(), self.cgroup_manager())
-                    {
-                        mgr.update(standby_cg, spec.resources).map(|updated| {
-                            standby.standby_cgroup = Some(updated);
-                        })
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(err) = cgroup_update_res {
-                        if let Some(pool) = self.warm_pool.as_ref() {
-                            teardown_standby_resources(
-                                Some(standby.child),
-                                standby.engine_root,
-                                standby.standby_cgroup,
-                                standby.uid_slot,
-                                Arc::clone(&pool.uid_pool),
-                                self.cgroup_manager(),
-                            )
-                            .await;
-                        } else {
-                            stop_supervisor_child(standby.child).await;
-                            let _ = fs::remove_dir_all(&standby.engine_root);
-                        }
-                        tracing::warn!(
-                            vm_id = %spec.vm_id,
-                            error = %err,
-                            "warm-pool standby cgroup resize failed; falling back to golden/cold boot"
-                        );
-                    } else {
-                        let prebooted_claim_uid = standby.claim_uid.clone();
-                        let activate_claim_uid = select_standby_activate_claim_uid(
-                            prebooted_claim_uid.as_deref(),
-                            claim_uid.as_str(),
-                            effective_inline_binding.is_some(),
-                            on_claim_uid_selected.as_ref(),
-                        );
-                        let parallel_resize_socket =
-                            needs_resize.then(|| standby.api_socket.clone()).flatten();
-                        let activate_fut = self.activate_standby(
-                            standby,
-                            spec,
-                            activate_claim_uid,
-                            &daemon_token,
-                            &egress_token,
-                            effective_inline_binding.clone(),
-                        );
-                        let resize_fut = async {
-                            if let Some(ref api_socket) = parallel_resize_socket {
-                                resize_standby_for_claim(
-                                    api_socket,
-                                    base_shape,
-                                    spec.resources,
-                                    UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                                )
-                                .await
-                            } else {
-                                Ok(())
-                            }
-                        };
-                        let (activate_res, parallel_resize_res) =
-                            tokio::join!(activate_fut, resize_fut);
-                        match activate_res {
-                            Ok((
-                                child,
-                                stdin,
-                                stdout,
-                                engine_root,
-                                uid_slot,
-                                standby_cgroup,
-                                pid,
-                                api_socket,
-                                vsock_socket,
-                                tokens_ack,
-                            )) => {
-                                let owner_uid = uid_slot.uid;
-                                let warm_uid_pool = self
-                                    .warm_pool
-                                    .as_ref()
-                                    .map(|pool| Arc::clone(&pool.uid_pool));
-                                let post_resize_res = if parallel_resize_socket.is_some() {
-                                    parallel_resize_res
-                                } else if needs_resize {
-                                    resize_standby_for_claim(
-                                        &api_socket,
-                                        base_shape,
-                                        spec.resources,
-                                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                                    )
-                                    .await
-                                } else {
-                                    Ok(())
-                                };
-                                if let Err(err) = post_resize_res {
+                    let prebooted_claim_uid = standby.claim_uid.clone();
+                    let activate_claim_uid = select_standby_activate_claim_uid(
+                        prebooted_claim_uid.as_deref(),
+                        claim_uid.as_str(),
+                        effective_inline_binding.is_some(),
+                        on_claim_uid_selected.as_ref(),
+                    );
+                    let parallel_resize_socket =
+                        needs_resize.then(|| standby.api_socket.clone()).flatten();
+                    let parallel_standby_cgroup = standby.standby_cgroup.clone();
+                    let cgroups_for_resize = self.cgroup_manager();
+                    let activate_fut = self.activate_standby(
+                        standby,
+                        spec,
+                        activate_claim_uid,
+                        &daemon_token,
+                        &egress_token,
+                        effective_inline_binding.clone(),
+                    );
+                    let resize_and_cgroup_fut = update_standby_cgroup_and_resize_for_claim(
+                        parallel_standby_cgroup,
+                        cgroups_for_resize,
+                        parallel_resize_socket.as_deref(),
+                        base_shape,
+                        spec.resources,
+                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                    );
+                    let (activate_res, parallel_resize_res) =
+                        tokio::join!(activate_fut, resize_and_cgroup_fut);
+                    match activate_res {
+                        Ok((
+                            child,
+                            stdin,
+                            stdout,
+                            engine_root,
+                            uid_slot,
+                            standby_cgroup,
+                            pid,
+                            api_socket,
+                            vsock_socket,
+                            tokens_ack,
+                        )) => {
+                            let owner_uid = uid_slot.uid;
+                            let warm_uid_pool = self
+                                .warm_pool
+                                .as_ref()
+                                .map(|pool| Arc::clone(&pool.uid_pool));
+                            let post_resize_res: Result<
+                                Option<crate::cgroup::CgroupHandle>,
+                                WorkerError,
+                            > = match parallel_resize_res {
+                                Ok(updated_cg) => {
+                                    if needs_resize && parallel_resize_socket.is_none() {
+                                        resize_standby_for_claim(
+                                            &api_socket,
+                                            base_shape,
+                                            spec.resources,
+                                            UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                                        )
+                                        .await
+                                        .map(|()| updated_cg.or(standby_cgroup.clone()))
+                                    } else {
+                                        Ok(updated_cg.or(standby_cgroup.clone()))
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match post_resize_res {
+                                Err(err) => {
                                     if let Some(cb) = &on_claim_uid_selected {
                                         cb(&claim_uid);
                                     }
@@ -5686,9 +5731,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     tracing::warn!(
                                         vm_id = %spec.vm_id,
                                         error = %err,
-                                        "warm-pool standby live resize failed; falling back to golden/cold boot"
+                                        "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
                                     );
-                                } else {
+                                }
+                                Ok(effective_standby_cgroup) => {
                                     let (api_socket, vsock_socket, vsock_root) =
                                         match validate_supervisor_ready(
                                             &engine_root,
@@ -5706,7 +5752,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     teardown_standby_resources(
                                                         Some(child),
                                                         engine_root,
-                                                        standby_cgroup,
+                                                        effective_standby_cgroup,
                                                         uid_slot,
                                                         pool,
                                                         self.cgroup_manager(),
@@ -5719,65 +5765,69 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 return Err(err);
                                             }
                                         };
-                                    if let Some(target_cgroup_path) = spec.cgroup_path.as_deref() {
-                                        let mut required_pids = vec![pid];
-                                        if let Some(sup_pid) = child.id()
-                                            && sup_pid != pid
+                                    // Adopt the standby's existing cgroup in-place
+                                    // whenever one was provisioned and updated to
+                                    // `spec.resources`, avoiding cross-cgroup PID
+                                    // migration on the warm-claim hot path. Fall
+                                    // back to PID migration only when no standby
+                                    // cgroup exists.
+                                    let adopted_cgroup = if let Some(adopted_cg) =
+                                        effective_standby_cgroup
+                                    {
+                                        Some(adopted_cg)
+                                    } else {
+                                        if let Some(target_cgroup_path) =
+                                            spec.cgroup_path.as_deref()
                                         {
-                                            required_pids.push(sup_pid);
-                                        }
-                                        let optional_pids: Vec<u32> =
-                                            child.vmm_launcher_pid().into_iter().collect();
-                                        let standby_cg_path =
-                                            standby_cgroup.as_ref().map(|cg| cg.path.clone());
-                                        let target_cg_owned = target_cgroup_path.to_path_buf();
-                                        let migrate_res = tokio::task::spawn_blocking(move || {
-                                            crate::cgroup::migrate_standby_into_vm_cgroup(
-                                                standby_cg_path.as_deref(),
-                                                &target_cg_owned,
-                                                &required_pids,
-                                                &optional_pids,
+                                            let mut required_pids = vec![pid];
+                                            if let Some(sup_pid) = child.id()
+                                                && sup_pid != pid
+                                            {
+                                                required_pids.push(sup_pid);
+                                            }
+                                            let optional_pids: Vec<u32> =
+                                                child.vmm_launcher_pid().into_iter().collect();
+                                            let target_cg_owned = target_cgroup_path.to_path_buf();
+                                            let migrate_res = tokio::task::spawn_blocking(
+                                                move || {
+                                                    crate::cgroup::migrate_standby_into_vm_cgroup(
+                                                        None,
+                                                        &target_cg_owned,
+                                                        &required_pids,
+                                                        &optional_pids,
+                                                    )
+                                                },
                                             )
-                                        })
-                                        .await
-                                        .map_err(|err| {
-                                            WorkerError::Cgroup(format!(
-                                                "warm-pool cgroup migration task failed: {err}"
-                                            ))
-                                        })
-                                        .and_then(|res| res);
-                                        if let Err(err) = migrate_res {
-                                            if let Some(cb) = &on_claim_uid_selected {
-                                                cb(&claim_uid);
+                                            .await
+                                            .map_err(|err| {
+                                                WorkerError::Cgroup(format!(
+                                                    "warm-pool cgroup migration task failed: {err}"
+                                                ))
+                                            })
+                                            .and_then(|res| res);
+                                            if let Err(err) = migrate_res {
+                                                if let Some(cb) = &on_claim_uid_selected {
+                                                    cb(&claim_uid);
+                                                }
+                                                if let Some(pool) = warm_uid_pool {
+                                                    teardown_standby_resources(
+                                                        Some(child),
+                                                        engine_root,
+                                                        None,
+                                                        uid_slot,
+                                                        pool,
+                                                        self.cgroup_manager(),
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    stop_supervisor_child(child).await;
+                                                    let _ = fs::remove_dir_all(&engine_root);
+                                                }
+                                                return Err(err);
                                             }
-                                            if let Some(pool) = warm_uid_pool {
-                                                teardown_standby_resources(
-                                                    Some(child),
-                                                    engine_root,
-                                                    standby_cgroup,
-                                                    uid_slot,
-                                                    pool,
-                                                    self.cgroup_manager(),
-                                                )
-                                                .await;
-                                            } else {
-                                                stop_supervisor_child(child).await;
-                                                let _ = fs::remove_dir_all(&engine_root);
-                                            }
-                                            return Err(err);
                                         }
-                                        if let (Some(standby_cg), Some(mgr)) =
-                                            (standby_cgroup, self.cgroup_manager())
-                                            && let Err(err) = mgr.remove_empty(&standby_cg)
-                                        {
-                                            tracing::warn!(
-                                                vm_id = %spec.vm_id,
-                                                standby_cgroup = %standby_cg.path.display(),
-                                                error = %err,
-                                                "failed to remove emptied standby cgroup after migration"
-                                            );
-                                        }
-                                    }
+                                        None
+                                    };
                                     let live = SupervisorLiveBridge::spawn(
                                         spec.vm_id.clone(),
                                         stdin,
@@ -5822,6 +5872,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         ?shape,
                                         ?requested_shape,
                                         resized_on_claim = needs_resize,
+                                        adopted_standby_cgroup = adopted_cgroup.is_some(),
                                         "claimed pre-booted warm-pool standby VM"
                                     );
                                     return Ok(crate::vmm::VmmLaunchOutcome {
@@ -5829,19 +5880,20 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         claim_uid_override,
                                         tokens_ack,
                                         inline_binding_fallback: capability_fallback,
+                                        adopted_cgroup,
                                     });
                                 }
                             }
-                            Err(err) => {
-                                if let Some(cb) = &on_claim_uid_selected {
-                                    cb(&claim_uid);
-                                }
-                                tracing::warn!(
-                                    vm_id = %spec.vm_id,
-                                    error = %err,
-                                    "warm-pool standby activation failed; falling back to golden/cold boot"
-                                );
+                        }
+                        Err(err) => {
+                            if let Some(cb) = &on_claim_uid_selected {
+                                cb(&claim_uid);
                             }
+                            tracing::warn!(
+                                vm_id = %spec.vm_id,
+                                error = %err,
+                                "warm-pool standby activation failed; falling back to golden/cold boot"
+                            );
                         }
                     }
                 }
@@ -6110,6 +6162,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             claim_uid_override: None,
             tokens_ack,
             inline_binding_fallback: cold_boot_fallback,
+            adopted_cgroup: None,
         })
     }
 
@@ -6382,6 +6435,14 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     fn supports_external_uffd_restore(&self) -> bool {
         true
+    }
+
+    fn uses_host_disk_artifact(&self) -> bool {
+        false
+    }
+
+    fn uses_host_netns(&self) -> bool {
+        false
     }
 
     async fn restore_uffd(

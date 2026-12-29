@@ -4,8 +4,10 @@
 
 use std::cmp::Reverse;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::ch_api;
 use crate::error::WorkerError;
 use crate::hosted_guest::{WarmPoolShape, WarmPoolTarget};
@@ -171,6 +173,40 @@ pub(crate) async fn resize_standby_for_claim(
         ch_api::wait_for_memory_actual_size(api_socket, target_ram_bytes, timeout).await?;
     }
     Ok(())
+}
+
+/// Update the standby's cgroup limits (off the Tokio reactor via
+/// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM via
+/// [`resize_standby_for_claim`]. Designed to run inside `tokio::join!`
+/// concurrently with standby `Activate` token injection while preserving the
+/// safety invariant that `memory.max`/`cpu.max` are raised strictly before
+/// `PUT /api/v1/vm.resize` hotplugs guest RAM (#9041).
+pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
+    standby_cgroup: Option<CgroupHandle>,
+    cgroup_manager: Option<Arc<dyn CgroupManager>>,
+    api_socket: Option<&Path>,
+    base_shape: WarmPoolShape,
+    target: VmResources,
+    timeout: Duration,
+) -> Result<Option<CgroupHandle>, WorkerError> {
+    let needs_resize =
+        target.vcpus != base_shape.vcpus || target.memory_mib != base_shape.memory_mib;
+    let updated_cgroup = if needs_resize
+        && let (Some(cg), Some(mgr)) = (standby_cgroup.as_ref(), cgroup_manager)
+    {
+        let cg_clone = cg.clone();
+        let updated = tokio::task::spawn_blocking(move || mgr.update(&cg_clone, target))
+            .await
+            .map_err(|err| WorkerError::Cgroup(format!("standby cgroup update task failed: {err}")))
+            .and_then(|res| res)?;
+        Some(updated)
+    } else {
+        standby_cgroup
+    };
+    if needs_resize && let Some(socket) = api_socket {
+        resize_standby_for_claim(socket, base_shape, target, timeout).await?;
+    }
+    Ok(updated_cgroup)
 }
 
 /// Metadata for a single warm-pool queue used to pick idle eviction victims
@@ -759,6 +795,135 @@ mod tests {
             err.to_string().contains("virtio-mem did not converge"),
             "unexpected error: {err}"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_standby_cgroup_and_resize_raises_cgroup_before_vm_resize_and_overlaps_activate()
+    {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        use crate::cgroup::InMemoryCgroupManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ch-parallel.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_srv = Arc::clone(&events);
+        let cgroups = Arc::new(InMemoryCgroupManager::default());
+        let standby_cg = cgroups
+            .create(
+                "warm-standby-7",
+                VmResources {
+                    vcpus: 1,
+                    memory_mib: 1_024,
+                    disk_gib: 120,
+                },
+            )
+            .unwrap();
+        let cgroups_srv = Arc::clone(&cgroups);
+        let standby_cg_path_srv = standby_cg.path.clone();
+        let initial_memory_max = standby_cg.memory_max_bytes;
+        let initial_cpu_quota = standby_cg.cpu_quota_us;
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let events = Arc::clone(&events_srv);
+                let cgroups = Arc::clone(&cgroups_srv);
+                let standby_cg_path = standby_cg_path_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("PUT /api/v1/vm.resize ") {
+                            // Verify cgroup memory_max was already raised BEFORE vm.resize arrived.
+                            let updated = cgroups
+                                .get(&standby_cg_path)
+                                .expect("standby cgroup must still exist");
+                            assert!(
+                                updated.memory_max_bytes >= 8_192_u64 * 1024 * 1024
+                                    && updated.memory_max_bytes > initial_memory_max,
+                                "cgroup memory.max must be raised before vm.resize hotplugs RAM"
+                            );
+                            assert!(
+                                updated.cpu_quota_us > initial_cpu_quota,
+                                "cgroup cpu.max must be raised before vm.resize hotplugs vCPUs"
+                            );
+                            events.lock().unwrap().push("vm_resize");
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /api/v1/vm.info ") {
+                            let payload = r#"{"state":"Running","memory_actual_size":8589934592}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let events_act = Arc::clone(&events);
+        let activate_fut = async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            events_act.lock().unwrap().push("activate_done");
+        };
+        let resize_fut = update_standby_cgroup_and_resize_for_claim(
+            Some(standby_cg.clone()),
+            Some(Arc::clone(&cgroups) as Arc<dyn CgroupManager>),
+            Some(sock_path.as_path()),
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            VmResources {
+                vcpus: 4,
+                memory_mib: 8_192,
+                disk_gib: 120,
+            },
+            Duration::from_secs(2),
+        );
+
+        let ((), resize_res) = tokio::join!(activate_fut, resize_fut);
+        let adopted = resize_res
+            .expect("parallel cgroup update + vm_resize succeeds")
+            .expect("updated standby cgroup returned for adoption");
+        assert_eq!(adopted.path, standby_cg.path);
+        assert!(adopted.memory_max_bytes >= 8_192_u64 * 1024 * 1024);
+        assert!(adopted.cpu_quota_us > initial_cpu_quota);
+
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.contains(&"vm_resize"));
+        assert!(seen.contains(&"activate_done"));
+
+        // No-op resize returns the existing standby cgroup unchanged without calling vm.resize.
+        let same = update_standby_cgroup_and_resize_for_claim(
+            Some(standby_cg.clone()),
+            Some(Arc::clone(&cgroups) as Arc<dyn CgroupManager>),
+            Some(sock_path.as_path()),
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            VmResources {
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 120,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("no-op resize succeeds")
+        .expect("existing standby cgroup preserved for adoption");
+        assert_eq!(same, standby_cg);
 
         server.abort();
     }

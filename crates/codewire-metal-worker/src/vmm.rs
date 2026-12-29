@@ -734,6 +734,11 @@ pub struct VmmLaunchOutcome {
     /// lacks async `WorkspaceAccess` fetch capability), records the exact
     /// fallback reason so `MetalVmManager` does not misreport `guest_ack_false`.
     pub inline_binding_fallback: Option<crate::manager::InlineBindingFallbackReason>,
+    /// When a claimed warm standby's existing cgroup was updated and adopted
+    /// in-place instead of migrating PIDs into a newly provisioned cgroup,
+    /// carries the adopted [`crate::cgroup::CgroupHandle`] so `MetalVmManager`
+    /// tracks it as the VM's cgroup and removes the unused pre-provisioned one.
+    pub adopted_cgroup: Option<crate::cgroup::CgroupHandle>,
 }
 
 /// Outcome of [`VmmBackend::resize_disk`] on a running VM (#8550).
@@ -781,6 +786,7 @@ pub trait VmmBackend: Send + Sync {
             claim_uid_override: None,
             tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
             inline_binding_fallback: None,
+            adopted_cgroup: None,
         })
     }
     async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
@@ -889,6 +895,20 @@ pub trait VmmBackend: Send + Sync {
     /// Whether this backend spawns a real VMM requiring kernel, disk, and
     /// snapshot paths to exist on disk during fail-closed admission.
     fn requires_existing_artifact_paths(&self) -> bool {
+        true
+    }
+    /// Whether this backend uses the sparse `<vm_state_dir>/disk.raw` file
+    /// provisioned by `MetalVmManager::provision_vm`. Backends that manage
+    /// their own guest disks internally (such as `HostedGuestVmmBackend`)
+    /// return `false` to skip creating an unused file on every launch.
+    fn uses_host_disk_artifact(&self) -> bool {
+        true
+    }
+    /// Whether this backend uses a host-persisted Linux network namespace
+    /// created by `NetnsManager::create`. Backends that isolate every VMM in
+    /// its own netns via `unshare(CLONE_NEWNET)` return `false` to avoid
+    /// per-VM `unshare`/`MS_BIND`/`umount2` overhead on `provision_vm`.
+    fn uses_host_netns(&self) -> bool {
         true
     }
     /// Derive the actual VMM confinement posture for `spec` from the backend's

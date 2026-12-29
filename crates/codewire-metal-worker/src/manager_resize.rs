@@ -187,7 +187,7 @@ impl MetalVmManager {
                 kernel_path: self.config.kernel_path.clone(),
                 disk_path: vm.vm_state_dir.join("disk.raw"),
                 snapshot_dir,
-                netns_path: Some(vm.netns.path.clone()),
+                netns_path: vm.netns.as_ref().map(|n| n.path.clone()),
                 cgroup_path: Some(vm.cgroup.path.clone()),
                 image_ref: vm.record.image_ref.clone(),
                 restore_generation: None,

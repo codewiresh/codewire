@@ -505,7 +505,9 @@ impl MetalVmManager {
                 false
             }
         };
-        let _ = self.netns.destroy(&managed.netns);
+        if let Some(vm_netns) = managed.netns {
+            let _ = self.netns.destroy(&vm_netns);
+        }
         managed.credentials.wipe();
         let _ = fs::remove_dir_all(&managed.vm_state_dir);
         if cgroup_destroyed {

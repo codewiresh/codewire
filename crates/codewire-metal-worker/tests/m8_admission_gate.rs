@@ -79,6 +79,7 @@ impl Fixture {
             uid_range_start: DEFAULT_UID_BASE,
             uid_range_end: DEFAULT_UID_BASE + 128,
             require_existing_paths,
+            require_host_disk_artifact: true,
             sev_snp_capable: false,
             pinned_igvm_path: None,
             pinned_igvm_sha256: None,

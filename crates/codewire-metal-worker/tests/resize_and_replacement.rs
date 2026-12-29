@@ -502,6 +502,7 @@ async fn warm_pool_claimed_vm_disk_growth_and_async_replacement_preserve_claim_u
                 claim_uid_override,
                 tokens_ack: Default::default(),
                 inline_binding_fallback: None,
+                adopted_cgroup: None,
             })
         }
 

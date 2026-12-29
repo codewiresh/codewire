@@ -300,6 +300,11 @@ pub struct VmAdmissionPolicy {
     /// disk (for `ColdBoot`), and snapshot paths must exist on disk and
     /// canonicalize cleanly within their trusted roots.
     pub require_existing_paths: bool,
+    /// When `true`, `ColdBoot` admission requires `req.disk_path` to exist on
+    /// disk (in addition to containment inside `vm_state_dir`). Set to `false`
+    /// for backends that manage guest disks under their own `engine_root`
+    /// (`HostedGuestVmmBackend`) and skip creating `<vm_state_dir>/disk.raw`.
+    pub require_host_disk_artifact: bool,
     /// Whether this node advertises verified AMD SEV-SNP hardware support.
     pub sev_snp_capable: bool,
     /// Node-pinned IGVM firmware path (`stage0.igvm`) for AMD SEV-SNP
@@ -332,6 +337,7 @@ impl VmAdmissionPolicy {
             uid_range_start: config.uid_base,
             uid_range_end: config.uid_base.saturating_add(uid_pool_capacity),
             require_existing_paths,
+            require_host_disk_artifact: true,
             sev_snp_capable: false,
             pinned_igvm_path: None,
             pinned_igvm_sha256: None,
@@ -341,6 +347,11 @@ impl VmAdmissionPolicy {
 
     pub fn with_trusted_dm_thin_vg_dir(mut self, dir: PathBuf) -> Self {
         self.trusted_dm_thin_vg_dir = Some(dir);
+        self
+    }
+
+    pub fn with_require_host_disk_artifact(mut self, require: bool) -> Self {
+        self.require_host_disk_artifact = require;
         self
     }
 
@@ -801,8 +812,9 @@ impl VmAdmissionGate {
             "vm_state_dir",
         )?;
 
-        let require_disk_exists =
-            self.policy.require_existing_paths && matches!(req.launch_mode, LaunchMode::ColdBoot);
+        let require_disk_exists = self.policy.require_existing_paths
+            && self.policy.require_host_disk_artifact
+            && matches!(req.launch_mode, LaunchMode::ColdBoot);
         if let Some(vg_dir) = self
             .policy
             .trusted_dm_thin_vg_dir

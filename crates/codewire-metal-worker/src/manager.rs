@@ -202,7 +202,7 @@ pub(crate) struct ManagedVm {
     pub(crate) baseline_cpu_quota_us: u64,
     pub(crate) throttled_cpu_percent: Option<u8>,
     pub(crate) quarantined: bool,
-    pub(crate) netns: NetnsHandle,
+    pub(crate) netns: Option<NetnsHandle>,
     pub(crate) vmm: Option<VmmHandle>,
     pub(crate) credentials: ScopedVmCredentials,
     pub(crate) vm_state_dir: PathBuf,
@@ -384,7 +384,7 @@ pub(crate) struct PreparedVmLaunch {
     pub(crate) launch_spec: VmmLaunchSpec,
     pub(crate) uid_slot: UidSlot,
     pub(crate) cgroup: CgroupHandle,
-    pub(crate) netns: NetnsHandle,
+    pub(crate) netns: Option<NetnsHandle>,
     pub(crate) credentials: ScopedVmCredentials,
     pub(crate) vm_state_dir: PathBuf,
     pub(crate) launch_mode: LaunchMode,
@@ -526,6 +526,7 @@ impl MetalVmManager {
         });
         let admission = Arc::new(VmAdmissionGate::new(
             VmAdmissionPolicy::from_worker_config(&config, vmm.requires_existing_artifact_paths())
+                .with_require_host_disk_artifact(vmm.uses_host_disk_artifact())
                 .with_sev_snp_capable(sev_snp_capable),
         )?);
         let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
@@ -894,6 +895,7 @@ impl MetalVmManager {
             pool_capacity,
             self.vmm.requires_existing_artifact_paths(),
         )
+        .with_require_host_disk_artifact(self.vmm.uses_host_disk_artifact())
         .with_sev_snp_capable(prev.sev_snp_capable);
         updated.pinned_igvm_path = prev.pinned_igvm_path;
         updated.pinned_igvm_sha256 = prev.pinned_igvm_sha256;
@@ -1631,8 +1633,21 @@ impl MetalVmManager {
             self.cgroups.set_cpu_weight(&cgroup, weight)?;
         }
 
-        let netns = self.netns.create(&req.vm_id, uid_slot.slot_index)?;
-        guard.netns = Some(netns.clone());
+        let (netns, netns_name, guest_ip, default_daemon_addr, default_ssh_addr) =
+            if self.vmm.uses_host_netns() {
+                let handle = self.netns.create(&req.vm_id, uid_slot.slot_index)?;
+                guard.netns = Some(handle.clone());
+                let name = handle.name.clone();
+                let ip = handle.guest_ip.clone();
+                let daemon = handle.daemon_addr.clone();
+                let ssh = handle.ssh_addr.clone();
+                (Some(handle), name, ip, daemon, ssh)
+            } else {
+                let ip = crate::netns::guest_ip_for_slot(uid_slot.slot_index)?;
+                let daemon = format!("{ip}:{GUEST_DAEMON_PORT}");
+                let ssh = format!("{ip}:{GUEST_SSH_PORT}");
+                (None, format!("cw-vm-{}", req.vm_id), ip, daemon, ssh)
+            };
 
         let mut disk_path = vm_state_dir.join("disk.raw");
         if let Some(pool) = &self.dm_thin
@@ -1740,10 +1755,12 @@ impl MetalVmManager {
             }
         };
 
-        if matches!(
-            req.launch_mode,
-            LaunchMode::ColdBoot | LaunchMode::ReceiveMigration
-        ) && guard.dm_thin_vm_id.is_none()
+        if self.vmm.uses_host_disk_artifact()
+            && matches!(
+                req.launch_mode,
+                LaunchMode::ColdBoot | LaunchMode::ReceiveMigration
+            )
+            && guard.dm_thin_vm_id.is_none()
             && !disk_path.exists()
         {
             const DEFAULT_SPARSE_DISK_BYTES: u64 = 64 * 1024 * 1024;
@@ -1889,7 +1906,7 @@ impl MetalVmManager {
             kernel_path: self.config.kernel_path.clone(),
             disk_path,
             snapshot_dir,
-            netns_path: Some(netns.path.clone()),
+            netns_path: netns.as_ref().map(|n| n.path.clone()),
             cgroup_path: Some(cgroup.path.clone()),
             image_ref: req.image_ref.clone(),
             restore_generation,
@@ -1914,10 +1931,7 @@ impl MetalVmManager {
         let tenant_vni = req
             .tenant_vni
             .unwrap_or_else(|| derive_tenant_vni(&req.organization_id));
-        let guest_ip_v4: Ipv4Addr = netns
-            .guest_ip
-            .parse()
-            .unwrap_or(Ipv4Addr::new(100, 64, 1, 1));
+        let guest_ip_v4: Ipv4Addr = guest_ip.parse().unwrap_or(Ipv4Addr::new(100, 64, 1, 1));
         let virtual_ip = req.virtual_ip.unwrap_or(guest_ip_v4);
         self.tap_ebpf.attach_vm(
             &req.vm_id,
@@ -1932,12 +1946,12 @@ impl MetalVmManager {
         let daemon_addr = if req.virtual_ip.is_some() {
             format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
         } else {
-            netns.daemon_addr.clone()
+            default_daemon_addr
         };
         let ssh_addr = if req.virtual_ip.is_some() {
             format!("{virtual_ip}:{GUEST_SSH_PORT}")
         } else {
-            netns.ssh_addr.clone()
+            default_ssh_addr
         };
 
         let record = VmRecord {
@@ -1954,8 +1968,8 @@ impl MetalVmManager {
             uid: uid_slot.uid,
             gid: uid_slot.gid,
             cgroup_path: cgroup.path.display().to_string(),
-            netns_name: netns.name.clone(),
-            guest_ip: netns.guest_ip.clone(),
+            netns_name,
+            guest_ip,
             virtual_ip,
             worker_ip: self.worker_ip,
             tenant_vni,
@@ -2235,7 +2249,7 @@ impl MetalVmManager {
                     kernel_path: self.config.kernel_path.clone(),
                     disk_path: vm.vm_state_dir.join("disk.raw"),
                     snapshot_dir,
-                    netns_path: Some(vm.netns.path.clone()),
+                    netns_path: vm.netns.as_ref().map(|n| n.path.clone()),
                     cgroup_path: Some(vm.cgroup.path.clone()),
                     image_ref: vm.record.image_ref.clone(),
                     restore_generation: vm.restore_generation,
@@ -2884,7 +2898,9 @@ impl MetalVmManager {
                     false
                 }
             };
-            let _ = netns.destroy(&vm_netns);
+            if let Some(vm_netns) = vm_netns {
+                let _ = netns.destroy(&vm_netns);
+            }
             if let Some(pool) = dm_thin
                 && let Err(err) = pool.remove_vm_volume(&vm_id_owned)
             {
@@ -2980,7 +2996,9 @@ impl MetalVmManager {
                         false
                     }
                 };
-                let _ = netns.destroy(&vm_netns);
+                if let Some(vm_netns) = vm_netns {
+                    let _ = netns.destroy(&vm_netns);
+                }
                 let _ = fs::remove_dir_all(&vm_state_dir);
                 if let Some(pool) = dm_thin {
                     let _ = pool.remove_vm_volume(&vm_id_owned);
@@ -3054,7 +3072,9 @@ impl MetalVmManager {
                         false
                     }
                 };
-                let _ = netns.destroy(&vm_netns);
+                if let Some(vm_netns) = vm_netns {
+                    let _ = netns.destroy(&vm_netns);
+                }
                 let _ = fs::remove_dir_all(&vm_state_dir);
                 if let Some(pool) = dm_thin
                     && let Err(err) = pool.remove_vm_volume(&vm_id_bg)
@@ -3982,6 +4002,7 @@ mod tests {
                     claim_uid_override: Some(self.override_uid.clone()),
                     tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
                     inline_binding_fallback: None,
+                    adopted_cgroup: None,
                 })
             }
 
@@ -4138,6 +4159,7 @@ mod tests {
                         TokensAck::default()
                     },
                     inline_binding_fallback: None,
+                    adopted_cgroup: None,
                 })
             }
 
@@ -4615,6 +4637,7 @@ mod tests {
                     claim_uid_override: None,
                     tokens_ack: TokensAck::default(),
                     inline_binding_fallback: Some(self.reason),
+                    adopted_cgroup: None,
                 })
             }
 

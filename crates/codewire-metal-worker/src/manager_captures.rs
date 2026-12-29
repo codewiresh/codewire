@@ -1361,6 +1361,7 @@ impl MetalVmManager {
                 claim_uid_override,
                 tokens_ack,
                 inline_binding_fallback,
+                adopted_cgroup,
             },
             uffd_session,
         ) = match self
@@ -1433,6 +1434,33 @@ impl MetalVmManager {
             }
         }
 
+        let (cgroup, adopted_standby_cgroup) = if let Some(adopted) = adopted_cgroup {
+            if let Some(burst_vcpus) = record.burst_vcpus
+                && burst_vcpus > record.resources.vcpus
+            {
+                let weight = record.resources.vcpus.saturating_mul(100).clamp(1, 10_000);
+                if let Err(err) = self.cgroups.set_cpu_weight(&adopted, weight) {
+                    let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                    let _ = self.cgroups.destroy(&adopted);
+                    return Err(err);
+                }
+            }
+            record.cgroup_path = adopted.path.display().to_string();
+            let unused_cgroup = cgroup;
+            guard.cgroup = Some(adopted.clone());
+            if let Err(err) = self.cgroups.remove_empty(&unused_cgroup) {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    cgroup = %unused_cgroup.path.display(),
+                    error = %err,
+                    "failed to remove unused pre-provisioned cgroup after adopting standby cgroup"
+                );
+            }
+            (adopted, true)
+        } else {
+            (cgroup, false)
+        };
+
         #[cfg(target_os = "linux")]
         if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
             let expected_uid = self
@@ -1446,22 +1474,24 @@ impl MetalVmManager {
         }
 
         let t_cgroup = std::time::Instant::now();
-        if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
-            && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
-        {
-            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
-            return Err(err);
-        }
-        for aux_pid in self.vmm.auxiliary_supervisor_pids(&vm_id) {
-            if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
+        if !adopted_standby_cgroup {
+            if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
+                && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
+            {
                 let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
                 return Err(err);
             }
-        }
+            for aux_pid in self.vmm.auxiliary_supervisor_pids(&vm_id) {
+                if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
+                    let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                    return Err(err);
+                }
+            }
 
-        if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
-            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
-            return Err(err);
+            if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
+                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                return Err(err);
+            }
         }
         let cgroup_attach_ms = u64::try_from(t_cgroup.elapsed().as_millis()).unwrap_or(u64::MAX);
 
