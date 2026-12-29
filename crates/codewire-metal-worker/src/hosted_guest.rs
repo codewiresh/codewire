@@ -2303,6 +2303,22 @@ impl HostedGuestVmmBackend {
             fn tier(&self) -> NvmeEvictionTier {
                 self.tier
             }
+            fn backing_root(&self) -> Option<PathBuf> {
+                match self.tier {
+                    NvmeEvictionTier::ErofsLayers => {
+                        Some(self.backend.oci_image_cache.erofs_layer_cache_dir())
+                    }
+                    NvmeEvictionTier::OciImages => {
+                        Some(self.backend.oci_image_cache.cache_root.clone())
+                    }
+                    NvmeEvictionTier::GoldenSnapshots => self
+                        .backend
+                        .golden_snapshots
+                        .as_ref()
+                        .map(|g| g.golden_root.clone()),
+                    NvmeEvictionTier::UffdChunks => None,
+                }
+            }
             fn evict_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
                 match self.tier {
                     NvmeEvictionTier::ErofsLayers => self
@@ -2363,14 +2379,14 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    fn check_nvme_pressure(&self, trigger: &'static str) {
+    async fn check_nvme_pressure(&self, trigger: &'static str) {
         let evictor = self
             .nvme_evictor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(evictor) = evictor {
-            let _ = evictor.check_and_evict_if_pressured(trigger);
+            let _ = evictor.check_and_evict_if_pressured_async(trigger).await;
         }
     }
 
@@ -2724,7 +2740,7 @@ impl HostedGuestVmmBackend {
         custom: Option<&CachedOciImage>,
         nested_kvm: bool,
     ) -> Result<(), WorkerError> {
-        self.check_nvme_pressure("golden_capture");
+        self.check_nvme_pressure("golden_capture").await;
         let golden = self
             .golden_snapshots
             .as_ref()
@@ -3608,7 +3624,7 @@ impl HostedGuestVmmBackend {
                 "claim_uid {claim_uid:?} is not a valid UUID for OCI pull: {err}"
             ))
         })?;
-        self.check_nvme_pressure("oci_pull");
+        self.check_nvme_pressure("oci_pull").await;
         fs::create_dir_all(&self.oci_image_cache.cache_root).map_err(|err| {
             WorkerError::Vmm(format!(
                 "create OCI image cache root {}: {err}",
@@ -4667,7 +4683,6 @@ impl HostedGuestVmmBackend {
                         }
                     }
                     Err(err) => {
-                        drop(in_flight_guard);
                         backend.record_warm_pool_boot_outcome(false);
                         tracing::warn!(
                             error = %err,
@@ -4675,7 +4690,11 @@ impl HostedGuestVmmBackend {
                             oci_image = custom.as_ref().map(|c| c.image_ref.as_str()),
                             "cw-metal-worker warm-pool standby boot failed; backing off"
                         );
-                        tokio::time::sleep(WARM_POOL_RETRY_BACKOFF).await;
+                        crate::hosted_guest_warm_pool::hold_guard_through_backoff(
+                            in_flight_guard,
+                            WARM_POOL_RETRY_BACKOFF,
+                        )
+                        .await;
                     }
                 }
                 pool_for_task.refill_notify.notify_one();
@@ -5944,65 +5963,111 @@ impl VmmBackend for HostedGuestVmmBackend {
                         effective_inline_binding.is_some(),
                         on_claim_uid_selected.as_ref(),
                     );
-                    let parallel_resize_socket =
+                    let pre_resize_socket =
                         needs_resize.then(|| standby.api_socket.clone()).flatten();
-                    let parallel_standby_cgroup = standby.standby_cgroup.clone();
+                    let pre_standby_cgroup = standby.standby_cgroup.clone();
                     let cgroups_for_resize = self.cgroup_manager();
-                    let activate_fut = self.activate_standby(
-                        standby,
-                        spec,
-                        activate_claim_uid,
-                        &daemon_token,
-                        &egress_token,
-                        effective_inline_binding.clone(),
-                    );
-                    let resize_and_cgroup_fut = update_standby_cgroup_and_resize_for_claim(
-                        parallel_standby_cgroup,
-                        cgroups_for_resize,
-                        parallel_resize_socket.as_deref(),
-                        base_shape,
-                        spec.resources,
-                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                    );
-                    let (activate_res, parallel_resize_res) =
-                        tokio::join!(activate_fut, resize_and_cgroup_fut);
-                    match activate_res {
+                    let warm_uid_pool = self
+                        .warm_pool
+                        .as_ref()
+                        .map(|pool| Arc::clone(&pool.uid_pool));
+                    let claim_res =
+                        crate::hosted_guest_warm_pool::claim_standby_resize_then_activate(
+                            standby,
+                            update_standby_cgroup_and_resize_for_claim(
+                                pre_standby_cgroup,
+                                cgroups_for_resize,
+                                pre_resize_socket.as_deref(),
+                                base_shape,
+                                spec.resources,
+                                UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                            ),
+                            |standby| {
+                                self.activate_standby(
+                                    standby,
+                                    spec,
+                                    activate_claim_uid,
+                                    &daemon_token,
+                                    &egress_token,
+                                    effective_inline_binding.clone(),
+                                )
+                            },
+                        )
+                        .await;
+                    match claim_res {
+                        Err(
+                            crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Resize {
+                                standby,
+                                err,
+                            },
+                        ) => {
+                            if let Some(cb) = &on_claim_uid_selected {
+                                cb(&claim_uid);
+                            }
+                            if let Some(pool) = warm_uid_pool {
+                                teardown_standby_resources(
+                                    Some(standby.child),
+                                    standby.engine_root,
+                                    standby.standby_cgroup,
+                                    standby.uid_slot,
+                                    pool,
+                                    self.cgroup_manager(),
+                                )
+                                .await;
+                            } else {
+                                stop_supervisor_child(standby.child).await;
+                                let _ = fs::remove_dir_all(&standby.engine_root);
+                            }
+                            tracing::warn!(
+                                vm_id = %spec.vm_id,
+                                error = %err,
+                                "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
+                            );
+                        }
+                        Err(
+                            crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Activate(
+                                err,
+                            ),
+                        ) => {
+                            if let Some(cb) = &on_claim_uid_selected {
+                                cb(&claim_uid);
+                            }
+                            tracing::warn!(
+                                vm_id = %spec.vm_id,
+                                error = %err,
+                                "warm-pool standby activation failed; falling back to golden/cold boot"
+                            );
+                        }
                         Ok((
-                            child,
-                            stdin,
-                            stdout,
-                            engine_root,
-                            uid_slot,
-                            standby_cgroup,
-                            pid,
-                            api_socket,
-                            vsock_socket,
-                            tokens_ack,
+                            updated_cg,
+                            (
+                                child,
+                                stdin,
+                                stdout,
+                                engine_root,
+                                uid_slot,
+                                standby_cgroup,
+                                pid,
+                                api_socket,
+                                vsock_socket,
+                                tokens_ack,
+                            ),
                         )) => {
                             let owner_uid = uid_slot.uid;
-                            let warm_uid_pool = self
-                                .warm_pool
-                                .as_ref()
-                                .map(|pool| Arc::clone(&pool.uid_pool));
                             let post_resize_res: Result<
                                 Option<crate::cgroup::CgroupHandle>,
                                 WorkerError,
-                            > = match parallel_resize_res {
-                                Ok(updated_cg) => {
-                                    if needs_resize && parallel_resize_socket.is_none() {
-                                        resize_standby_for_claim(
-                                            &api_socket,
-                                            base_shape,
-                                            spec.resources,
-                                            UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                                        )
-                                        .await
-                                        .map(|()| updated_cg.or(standby_cgroup.clone()))
-                                    } else {
-                                        Ok(updated_cg.or(standby_cgroup.clone()))
-                                    }
-                                }
-                                Err(err) => Err(err),
+                            > = if needs_resize && pre_resize_socket.is_none() {
+                                resize_standby_for_claim(
+                                    &api_socket,
+                                    base_shape,
+                                    spec.resources,
+                                    UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                                )
+                                .await
+                                .map(|()| updated_cg.or(standby_cgroup.clone()))
+                            } else {
+                                Ok(updated_cg.or(standby_cgroup.clone()))
                             };
                             match post_resize_res {
                                 Err(err) => {
@@ -6179,16 +6244,6 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     });
                                 }
                             }
-                        }
-                        Err(err) => {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&claim_uid);
-                            }
-                            tracing::warn!(
-                                vm_id = %spec.vm_id,
-                                error = %err,
-                                "warm-pool standby activation failed; falling back to golden/cold boot"
-                            );
                         }
                     }
                 }
@@ -6493,51 +6548,27 @@ impl VmmBackend for HostedGuestVmmBackend {
         desired_vcpus: Option<u32>,
         desired_memory_mib: Option<u32>,
     ) -> Result<(), WorkerError> {
-        let desired_vcpus_u8 = match desired_vcpus {
-            Some(vcpus) => {
-                if vcpus == 0 || vcpus > 256 {
-                    return Err(WorkerError::InvalidRequest(format!(
-                        "vcpus {vcpus} must be in 1..=256"
-                    )));
-                }
-                Some(u8::try_from(vcpus).map_err(|_| {
-                    WorkerError::InvalidRequest(format!("vcpus {vcpus} exceeds u8 range"))
-                })?)
-            }
-            None => None,
-        };
-        let desired_ram = match desired_memory_mib {
-            Some(mib) => {
-                if !(128..=1_048_576).contains(&mib) {
-                    return Err(WorkerError::InvalidRequest(format!(
-                        "memory_mib {mib} must be in 128..=1048576"
-                    )));
-                }
-                Some(u64::from(mib).saturating_mul(1024 * 1024))
-            }
-            None => None,
-        };
-        if desired_vcpus_u8.is_none() && desired_ram.is_none() {
-            return Ok(());
-        }
-        ch_api::vm_resize(
-            &handle.api_socket,
-            desired_vcpus_u8,
-            desired_ram,
-            ch_api::DEFAULT_CH_API_TIMEOUT,
-        )
-        .await?;
         let live = self
             .vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .map(|vm| Arc::clone(&vm.live));
-        if let Some(live) = live {
-            live.update_resources(desired_vcpus, desired_memory_mib)
-                .await?;
-        }
-        Ok(())
+        crate::hosted_guest_warm_pool::resize_live_vm_and_sync_supervisor(
+            vm_id,
+            &handle.api_socket,
+            desired_vcpus,
+            desired_memory_mib,
+            ch_api::DEFAULT_CH_API_TIMEOUT,
+            || async move {
+                if let Some(live) = live {
+                    live.update_resources(desired_vcpus, desired_memory_mib)
+                        .await?;
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn snapshot(

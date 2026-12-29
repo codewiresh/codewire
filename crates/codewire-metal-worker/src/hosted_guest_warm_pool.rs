@@ -177,10 +177,9 @@ pub(crate) async fn resize_standby_for_claim(
 
 /// Update the standby's cgroup limits (off the Tokio reactor via
 /// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM via
-/// [`resize_standby_for_claim`]. Designed to run inside `tokio::join!`
-/// concurrently with standby `Activate` token injection while preserving the
-/// safety invariant that `memory.max`/`cpu.max` are raised strictly before
-/// `PUT /api/v1/vm.resize` hotplugs guest RAM (#9041).
+/// [`resize_standby_for_claim`], preserving the safety invariant that
+/// `memory.max`/`cpu.max` are raised strictly before `PUT /api/v1/vm.resize`
+/// hotplugs guest RAM (#9041).
 pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
     standby_cgroup: Option<CgroupHandle>,
     cgroup_manager: Option<Arc<dyn CgroupManager>>,
@@ -207,6 +206,121 @@ pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
         resize_standby_for_claim(socket, base_shape, target, timeout).await?;
     }
     Ok(updated_cgroup)
+}
+
+#[derive(Debug)]
+pub(crate) enum ClaimResizeOrActivateError<S> {
+    Resize { standby: S, err: WorkerError },
+    Activate(WorkerError),
+}
+
+/// Sequence standby cgroup update + live `vm.resize` strictly before standby
+/// `Activate` so Cloud Hypervisor injects ACPI CPU hotplug events and
+/// `virtio-mem` converges before `Tokens` are delivered to guest PID 1.
+pub(crate) async fn claim_standby_resize_then_activate<S, R, F, A, T>(
+    standby: S,
+    resize_fut: R,
+    activate: F,
+) -> Result<(Option<CgroupHandle>, T), ClaimResizeOrActivateError<S>>
+where
+    R: std::future::Future<Output = Result<Option<CgroupHandle>, WorkerError>>,
+    F: FnOnce(S) -> A,
+    A: std::future::Future<Output = Result<T, WorkerError>>,
+{
+    let updated_cg = match resize_fut.await {
+        Ok(cg) => cg,
+        Err(err) => return Err(ClaimResizeOrActivateError::Resize { standby, err }),
+    };
+    let activated = activate(standby)
+        .await
+        .map_err(ClaimResizeOrActivateError::Activate)?;
+    Ok((updated_cg, activated))
+}
+
+/// Resize a running Cloud Hypervisor VM in place, wait for guest `virtio-mem`
+/// convergence on RAM grow, and sync supervisor metadata.
+///
+/// Once `PUT /api/v1/vm.resize` succeeds, Cloud Hypervisor has committed the
+/// new guest RAM/vCPU configuration; a post-commit timeout or supervisor
+/// metadata sync failure logs a warning and returns `Ok(())` so the caller
+/// never rolls back cgroup `memory.max` under an already-grown guest.
+pub(crate) async fn resize_live_vm_and_sync_supervisor<F, Fut>(
+    vm_id: &str,
+    api_socket: &Path,
+    desired_vcpus: Option<u32>,
+    desired_memory_mib: Option<u32>,
+    timeout: Duration,
+    sync_supervisor: F,
+) -> Result<(), WorkerError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), WorkerError>>,
+{
+    let desired_vcpus_u8 = match desired_vcpus {
+        Some(vcpus) => {
+            if vcpus == 0 || vcpus > 256 {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "vcpus {vcpus} must be in 1..=256"
+                )));
+            }
+            Some(u8::try_from(vcpus).map_err(|_| {
+                WorkerError::InvalidRequest(format!("vcpus {vcpus} exceeds u8 range"))
+            })?)
+        }
+        None => None,
+    };
+    let desired_ram = match desired_memory_mib {
+        Some(mib) => {
+            if !(128..=1_048_576).contains(&mib) {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "memory_mib {mib} must be in 128..=1048576"
+                )));
+            }
+            Some(u64::from(mib).saturating_mul(1024 * 1024))
+        }
+        None => None,
+    };
+    if desired_vcpus_u8.is_none() && desired_ram.is_none() {
+        return Ok(());
+    }
+    let prev_ram = if desired_ram.is_some() {
+        ch_api::vm_info(api_socket, timeout)
+            .await
+            .ok()
+            .and_then(|info| info.memory_actual_size)
+    } else {
+        None
+    };
+    ch_api::vm_resize(api_socket, desired_vcpus_u8, desired_ram, timeout).await?;
+    if let Some(target_ram) = desired_ram
+        && prev_ram.is_none_or(|prev| target_ram > prev)
+        && let Err(err) = ch_api::wait_for_memory_actual_size(api_socket, target_ram, timeout).await
+    {
+        tracing::warn!(
+            vm_id = %vm_id,
+            target_ram_bytes = target_ram,
+            error = %err,
+            "Cloud Hypervisor vm.resize committed RAM grow but guest virtio-mem convergence timed out; keeping enlarged cgroup limit to avoid OOM"
+        );
+    }
+    if let Err(err) = sync_supervisor().await {
+        tracing::warn!(
+            vm_id = %vm_id,
+            ?desired_vcpus,
+            ?desired_memory_mib,
+            error = %err,
+            "Cloud Hypervisor vm.resize committed but supervisor metadata sync failed; keeping resized state to avoid cgroup rollback OOM"
+        );
+    }
+    Ok(())
+}
+
+/// Keep an in-flight warm-pool refill guard alive across the retry backoff
+/// sleep so the refill loop does not spawn concurrent retries with no backoff
+/// on persistent boot failures.
+pub(crate) async fn hold_guard_through_backoff<G>(guard: G, backoff: Duration) {
+    tokio::time::sleep(backoff).await;
+    drop(guard);
 }
 
 /// Metadata for a single warm-pool queue used to pick idle eviction victims
@@ -926,5 +1040,174 @@ mod tests {
         assert_eq!(same, standby_cg);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn claim_standby_resize_completes_strictly_before_activate_and_skips_on_error() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+        let ev_r = Arc::clone(&events);
+        let ev_a = Arc::clone(&events);
+        let (cg, token) = claim_standby_resize_then_activate(
+            "standby-handle",
+            async move {
+                // Even if resize takes longer than activate, activate must not
+                // start until resize finishes.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                ev_r.lock().unwrap().push("resize_done");
+                Ok(None)
+            },
+            move |standby| async move {
+                ev_a.lock().unwrap().push("activate_start");
+                Ok(format!("{standby}-activated"))
+            },
+        )
+        .await
+        .expect("ordered claim succeeds");
+        assert!(cg.is_none());
+        assert_eq!(token, "standby-handle-activated");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["resize_done", "activate_start"],
+            "vm.resize must finish strictly before Activate delivers Tokens to guest PID 1"
+        );
+
+        // When resize fails, activate must never be invoked and standby ownership
+        // must be returned for teardown.
+        let activate_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let act_flag = Arc::clone(&activate_called);
+        let err = claim_standby_resize_then_activate(
+            "standby-to-teardown",
+            async { Err(WorkerError::Vmm("vm.resize failed".into())) },
+            move |_standby| async move {
+                act_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("resize failure must abort claim");
+        match err {
+            ClaimResizeOrActivateError::Resize { standby, .. } => {
+                assert_eq!(standby, "standby-to-teardown");
+            }
+            ClaimResizeOrActivateError::Activate(_) => {
+                panic!("expected Resize error, got Activate error");
+            }
+        }
+        assert!(
+            !activate_called.load(std::sync::atomic::Ordering::Acquire),
+            "activate must never run when resize fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_resize_waits_for_virtio_mem_on_grow_and_does_not_rollback_on_supervisor_sync_error()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-live-resize.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch socket");
+        let vm_info_calls = Arc::new(AtomicUsize::new(0));
+        let vm_info_srv = Arc::clone(&vm_info_calls);
+        let vm_resize_calls = Arc::new(AtomicUsize::new(0));
+        let vm_resize_srv = Arc::clone(&vm_resize_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let info_calls = Arc::clone(&vm_info_srv);
+                let resize_calls = Arc::clone(&vm_resize_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("PUT /api/v1/vm.resize ") {
+                            resize_calls.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /api/v1/vm.info ") {
+                            let call = info_calls.fetch_add(1, Ordering::AcqRel);
+                            // Call 0 (pre-resize): 1 GiB; Call 1 (post-resize poll 1): 2 GiB (still converging);
+                            // Call 2+ (post-resize poll 2): 4 GiB (converged!).
+                            let actual: u64 = match call {
+                                0 => 1024 * 1024 * 1024,
+                                1 => 2048 * 1024 * 1024,
+                                _ => 4096 * 1024 * 1024,
+                            };
+                            let payload =
+                                format!(r#"{{"state":"Running","memory_actual_size":{actual}}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Even when supervisor metadata sync fails AFTER ch_api::vm_resize committed,
+        // resize_live_vm_and_sync_supervisor must return Ok(()) so manager_resize
+        // never rolls back cgroup memory.max under an already-grown guest.
+        resize_live_vm_and_sync_supervisor(
+            "vm-live-grow",
+            &sock_path,
+            Some(4),
+            Some(4096),
+            Duration::from_secs(2),
+            || async { Err(WorkerError::Vmm("supervisor pipe closed".into())) },
+        )
+        .await
+        .expect("committed CH resize must not return Err on supervisor metadata sync failure");
+
+        assert_eq!(vm_resize_calls.load(Ordering::Acquire), 1);
+        assert!(
+            vm_info_calls.load(Ordering::Acquire) >= 3,
+            "live RAM grow must poll vm.info until memory_actual_size converges"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refill_failure_backoff_keeps_in_flight_guard_alive_until_sleep_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag_check = Arc::clone(&dropped);
+        let handle = tokio::spawn(hold_guard_through_backoff(
+            DropFlag(Arc::clone(&dropped)),
+            Duration::from_millis(60),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !flag_check.load(Ordering::Acquire),
+            "in-flight guard must remain active throughout retry backoff sleep"
+        );
+
+        handle.await.expect("backoff task completes");
+        assert!(
+            flag_check.load(Ordering::Acquire),
+            "in-flight guard must be released once retry backoff completes"
+        );
     }
 }

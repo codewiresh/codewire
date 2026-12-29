@@ -255,3 +255,77 @@ fn nvme_cache_rejects_path_traversal_inputs() {
     assert!(cache.chunk_path_by_hash("org-a", &"G".repeat(64)).is_err());
     assert!(cache.put("../escape", "snap-1", 0, &[1u8; 4096]).is_err());
 }
+
+#[test]
+fn snapshot_index_is_pruned_on_lru_and_pressure_eviction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Cap at 2 chunks (8 KiB).
+    let cache = NvmeChunkCache::new(dir.path().to_path_buf(), 8192).expect("create cache");
+
+    // Insert 10 distinct chunks across snapshots; LRU eviction must prune
+    // evicted entries from both `snapshot_index` and `content_to_snapshots` so
+    // memory stays strictly bounded to live entries.
+    for i in 0..10u32 {
+        let data = vec![u8::try_from(i + 1).unwrap(); 4096];
+        assert!(cache.put("org-a", &format!("snap-{i}"), i, &data).unwrap());
+    }
+    assert_eq!(cache.stats().entry_count, 2);
+    assert_eq!(
+        cache.snapshot_index_len(),
+        2,
+        "snapshot_index must not leak entries after LRU eviction"
+    );
+    assert_eq!(cache.content_to_snapshots_len(), 2);
+
+    // Bind a second snapshot to the same content hash as snap-9 (dedup), then
+    // pressure-evict everything; all bindings must be pruned to 0.
+    let dup_data = vec![10u8; 4096];
+    assert!(cache.put("org-a", "snap-dup", 0, &dup_data).unwrap());
+    assert_eq!(cache.stats().entry_count, 2);
+    assert_eq!(cache.snapshot_index_len(), 3);
+
+    let (evicted, _) = cache.evict_bytes(16384);
+    assert_eq!(evicted, 2);
+    assert_eq!(cache.stats().entry_count, 0);
+    assert_eq!(
+        cache.snapshot_index_len(),
+        0,
+        "pressure eviction must prune all snapshot_index bindings"
+    );
+    assert_eq!(cache.content_to_snapshots_len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_through_fetch_chunk_offloads_nvme_read_via_spawn_blocking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Arc::new(NvmeChunkCache::new(dir.path().to_path_buf(), 16384).unwrap());
+    let payload = vec![0x5a_u8; 4096];
+    let digest = sha256_hex(&payload);
+    cache.put_by_hash("org-a", &digest, &payload).unwrap();
+
+    let manifest = ChunkManifest {
+        organization_id: "org-a".to_owned(),
+        snapshot_id: "snap-blocking".to_owned(),
+        total_memory_bytes: 4096,
+        chunk_size_bytes: 4096,
+        present_chunks: vec![crate::uffd::ChunkDescriptor {
+            chunk_index: 0,
+            byte_len: 4096,
+            sha256_hex: digest,
+        }],
+        hot_chunks: vec![0],
+    };
+    let upstream = Arc::new(StaticUpstream {
+        payload: vec![0xff_u8; 4096],
+        fetches: AtomicUsize::new(0),
+    });
+    let rt = NvmeReadThroughChunkSource::with_manifest(
+        Arc::clone(&upstream) as Arc<dyn ChunkSource>,
+        cache,
+        manifest,
+    );
+
+    let got = rt.fetch_chunk("org-a", "snap-blocking", 0).await.unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(upstream.fetches.load(Ordering::Acquire), 0);
+}

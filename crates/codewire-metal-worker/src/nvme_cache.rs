@@ -22,7 +22,7 @@
 //!   into the bounded LRU, cleans leftover `.tmp.*` files, and enforces
 //!   `max_bytes` so caches survive worker restarts with accurate accounting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -75,6 +75,9 @@ struct LruState {
     /// `chunk_sha256` for snapshot-scoped lookups (`get`, `has_chunk`,
     /// `retained_chunk_count`).
     snapshot_index: HashMap<(String, u32), String>,
+    /// Reverse index from content key to all `(scope_hash, chunk_index)`
+    /// bindings so LRU/pressure eviction prunes `snapshot_index` in O(k).
+    content_to_snapshots: HashMap<NvmeContentKey, HashSet<(String, u32)>>,
     current_bytes: u64,
     next_seq: u64,
 }
@@ -83,6 +86,44 @@ impl LruState {
     fn alloc_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_seq
+    }
+
+    fn bind_snapshot(&mut self, key: &NvmeContentKey, scope_hash: String, idx: u32) {
+        let binding = (scope_hash, idx);
+        if let Some(prev_sha) = self
+            .snapshot_index
+            .insert(binding.clone(), key.chunk_sha256.clone())
+            && prev_sha != key.chunk_sha256
+        {
+            let prev_key = NvmeContentKey {
+                org_hash: key.org_hash.clone(),
+                chunk_sha256: prev_sha,
+            };
+            if let Some(bindings) = self.content_to_snapshots.get_mut(&prev_key) {
+                bindings.remove(&binding);
+                if bindings.is_empty() {
+                    self.content_to_snapshots.remove(&prev_key);
+                }
+            }
+        }
+        self.content_to_snapshots
+            .entry(key.clone())
+            .or_default()
+            .insert(binding);
+    }
+
+    fn prune_snapshot_index_for(&mut self, key: &NvmeContentKey) {
+        if let Some(bindings) = self.content_to_snapshots.remove(key) {
+            for binding in bindings {
+                if self
+                    .snapshot_index
+                    .get(&binding)
+                    .is_some_and(|sha| sha == &key.chunk_sha256)
+                {
+                    self.snapshot_index.remove(&binding);
+                }
+            }
+        }
     }
 }
 
@@ -232,6 +273,7 @@ impl NvmeCacheInner {
         let entry = guard.entries.remove(key)?;
         guard.order.remove(&entry.last_used_seq);
         guard.current_bytes = guard.current_bytes.saturating_sub(entry.byte_len);
+        guard.prune_snapshot_index_for(key);
         Some(entry.path)
     }
 
@@ -376,6 +418,7 @@ impl NvmeCacheInner {
                 };
                 if let Some(evicted) = guard.entries.remove(&oldest_key) {
                     guard.current_bytes = guard.current_bytes.saturating_sub(evicted.byte_len);
+                    guard.prune_snapshot_index_for(&oldest_key);
                     evicted_paths.push(evicted.path);
                     self.evictions.fetch_add(1, Ordering::AcqRel);
                 }
@@ -383,6 +426,9 @@ impl NvmeCacheInner {
             let seq = guard.alloc_seq();
             guard.current_bytes = guard.current_bytes.saturating_add(byte_len);
             guard.order.insert(seq, key.clone());
+            if let Some((scope_hash, idx)) = scope_binding {
+                guard.bind_snapshot(&key, scope_hash, idx);
+            }
             guard.entries.insert(
                 key,
                 CacheEntry {
@@ -391,11 +437,6 @@ impl NvmeCacheInner {
                     last_used_seq: seq,
                 },
             );
-            if let Some((scope_hash, idx)) = scope_binding {
-                guard
-                    .snapshot_index
-                    .insert((scope_hash, idx), chunk_sha256.to_owned());
-            }
         }
 
         for path in evicted_paths {
@@ -510,6 +551,7 @@ impl NvmeCacheInner {
                 };
                 if let Some(evicted) = guard.entries.remove(&oldest_key) {
                     guard.current_bytes = guard.current_bytes.saturating_sub(evicted.byte_len);
+                    guard.prune_snapshot_index_for(&oldest_key);
                     evicted_paths.push(evicted.path);
                     evicted_over_cap = evicted_over_cap.saturating_add(1);
                     self.evictions.fetch_add(1, Ordering::AcqRel);
@@ -545,6 +587,7 @@ impl NvmeCacheInner {
                 };
                 if let Some(evicted) = guard.entries.remove(&oldest_key) {
                     guard.current_bytes = guard.current_bytes.saturating_sub(evicted.byte_len);
+                    guard.prune_snapshot_index_for(&oldest_key);
                     reclaimed_bytes = reclaimed_bytes.saturating_add(evicted.byte_len);
                     evicted_paths.push(evicted.path);
                     self.evictions.fetch_add(1, Ordering::AcqRel);
@@ -1019,6 +1062,26 @@ impl NvmeChunkCache {
             corrupt_misses: self.inner.corrupt_misses.load(Ordering::Acquire),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_index_len(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_index
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_to_snapshots_len(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .content_to_snapshots
+            .len()
+    }
 }
 
 /// Read-through [`ChunkSource`] backed by [`NvmeChunkCache`] in front of an
@@ -1085,11 +1148,19 @@ impl ChunkSource for NvmeReadThroughChunkSource {
             .and_then(|m| m.descriptor(chunk_index))
             .map(|d| d.sha256_hex.as_str());
 
-        let hit = if let Some(sha) = expected_sha256 {
-            self.cache.get_by_hash(organization_id, sha)?
-        } else {
-            self.cache.get(organization_id, snapshot_id, chunk_index)?
-        };
+        let cache = Arc::clone(&self.cache);
+        let org = organization_id.to_owned();
+        let snap = snapshot_id.to_owned();
+        let sha_owned = expected_sha256.map(str::to_owned);
+        let hit = tokio::task::spawn_blocking(move || {
+            if let Some(sha) = sha_owned.as_deref() {
+                cache.get_by_hash(&org, sha)
+            } else {
+                cache.get(&org, &snap, chunk_index)
+            }
+        })
+        .await
+        .map_err(|err| WorkerError::Uffd(format!("NVMe cache read task failed: {err}")))??;
         if let Some(hit) = hit {
             return Ok(hit);
         }

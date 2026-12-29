@@ -1332,6 +1332,11 @@ impl MetalVmManager {
         if !async_live_restore {
             return self.create_vm(req).await;
         }
+        if let Some(evictor) = &self.nvme_evictor {
+            let _ = evictor
+                .check_and_evict_if_pressured_async("vm_create")
+                .await;
+        }
         let manager = Arc::clone(self);
         let (prepared, guard) =
             self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(manager, vm_id))?;

@@ -780,11 +780,9 @@ async fn async_main() -> anyhow::Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let evictor = Arc::clone(&periodic_evictor);
-                let _ = tokio::task::spawn_blocking(move || {
-                    evictor.check_and_evict_if_pressured("periodic")
-                })
-                .await;
+                let _ = periodic_evictor
+                    .check_and_evict_if_pressured_async("periodic")
+                    .await;
             }
         });
     }

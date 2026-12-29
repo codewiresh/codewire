@@ -228,6 +228,12 @@ impl FsSpaceStats {
 /// and hysteresis sequences without filling a real host disk.
 pub trait FsSpaceProbe: Send + Sync {
     fn probe(&self, path: &Path) -> Result<FsSpaceStats, WorkerError>;
+
+    /// Backing filesystem device ID (`st_dev`) for `path`, used to deduplicate
+    /// monitored roots and scope eviction tiers to the pressured mount.
+    fn dev_id(&self, path: &Path) -> Option<u64> {
+        std::fs::metadata(path).ok().map(|m| m.dev())
+    }
 }
 
 /// Live OS `statvfs(2)` probe.
@@ -287,6 +293,18 @@ pub struct TierEvictionOutcome {
 pub trait NvmeCacheEvictionTier: Send + Sync {
     fn tier(&self) -> NvmeEvictionTier;
 
+    /// Optional backing directory for this cache tier so multi-mount pressure
+    /// passes only evict tiers residing on the pressured filesystem (`st_dev`).
+    fn backing_root(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Backing filesystem device ID (`st_dev`) for this cache tier.
+    fn backing_dev(&self) -> Option<u64> {
+        self.backing_root()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.dev()))
+    }
+
     /// Evict oldest unreferenced entries until at least `target_reclaim_bytes`
     /// are freed or no evictable entries remain.
     fn evict_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome;
@@ -306,6 +324,10 @@ impl UffdChunkEvictionTier {
 impl NvmeCacheEvictionTier for UffdChunkEvictionTier {
     fn tier(&self) -> NvmeEvictionTier {
         NvmeEvictionTier::UffdChunks
+    }
+
+    fn backing_root(&self) -> Option<PathBuf> {
+        Some(self.cache.cache_root().to_path_buf())
     }
 
     fn evict_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
@@ -484,9 +506,10 @@ impl NvmePressureEvictor {
         probe: Arc<dyn FsSpaceProbe>,
         metrics: Arc<NvmeEvictorMetrics>,
     ) -> Self {
+        let monitored_roots = deduplicate_roots_by_dev(monitored_roots, probe.as_ref());
         Self {
             config,
-            monitored_roots: deduplicate_roots_by_dev(monitored_roots),
+            monitored_roots,
             probe,
             tiers: Mutex::new(Vec::new()),
             eviction_lock: Mutex::new(()),
@@ -533,6 +556,19 @@ impl NvmePressureEvictor {
             }
         }
         worst
+    }
+
+    /// Offload [`Self::check_and_evict_if_pressured`] onto a blocking worker
+    /// thread so `eviction_lock` contention and recursive `remove_dir_all`
+    /// disk I/O never stall Tokio async worker threads.
+    pub async fn check_and_evict_if_pressured_async(
+        self: &Arc<Self>,
+        trigger: &'static str,
+    ) -> PressureEvictionReport {
+        let evictor = Arc::clone(self);
+        tokio::task::spawn_blocking(move || evictor.check_and_evict_if_pressured(trigger))
+            .await
+            .unwrap_or_default()
     }
 
     /// Evaluate NVMe free space across monitored roots; if above the high
@@ -585,8 +621,8 @@ impl NvmePressureEvictor {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
 
+        let root_dev = self.probe.dev_id(&root);
         let mut remaining_reclaim = target_reclaim;
-        let mut last_available_bytes = before.available_bytes;
         let mut evicted_entries_total = 0usize;
         let mut reclaimed_bytes_total = 0u64;
         let mut per_tier = Vec::new();
@@ -594,6 +630,11 @@ impl NvmePressureEvictor {
         for tier in tiers {
             if remaining_reclaim == 0 {
                 break;
+            }
+            if let (Some(rdev), Some(tdev)) = (root_dev, tier.backing_dev())
+                && tdev != rdev
+            {
+                continue;
             }
             let tier_kind = tier.tier();
             let outcome = tier.evict_for_pressure(remaining_reclaim);
@@ -616,16 +657,14 @@ impl NvmePressureEvictor {
                 if self.config.is_recovered_to_low_watermark(current) {
                     break;
                 }
-                // Refresh remaining target from actual `statvfs` delta whenever
-                // observed free space changed (e.g. partial reclamation from
-                // open fds, sparse files, or concurrent VM writes).
-                if current.available_bytes != last_available_bytes {
-                    last_available_bytes = current.available_bytes;
-                    remaining_reclaim = self
-                        .config
-                        .target_free_bytes(current)
-                        .saturating_sub(current.available_bytes);
-                }
+                // Always refresh remaining target from actual `statvfs` whenever
+                // the low watermark is not yet recovered, including zero-delta
+                // cases (open FDs or deferred XFS reclaim) so the loop advances
+                // to the next tier instead of stalling with `remaining_reclaim == 0`.
+                remaining_reclaim = self
+                    .config
+                    .target_free_bytes(current)
+                    .saturating_sub(current.available_bytes);
             }
         }
 
@@ -668,7 +707,7 @@ impl NvmePressureEvictor {
     }
 }
 
-fn deduplicate_roots_by_dev(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+fn deduplicate_roots_by_dev(roots: Vec<PathBuf>, probe: &dyn FsSpaceProbe) -> Vec<PathBuf> {
     let mut seen_devs = HashSet::new();
     let mut seen_paths = HashSet::new();
     let mut out = Vec::new();
@@ -676,8 +715,8 @@ fn deduplicate_roots_by_dev(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         if !seen_paths.insert(root.clone()) {
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(&root)
-            && !seen_devs.insert(meta.dev())
+        if let Some(dev) = probe.dev_id(&root)
+            && !seen_devs.insert(dev)
         {
             continue;
         }

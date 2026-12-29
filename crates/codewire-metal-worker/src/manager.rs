@@ -248,11 +248,11 @@ pub(crate) enum ShardSlot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmStandbyCreditKey {
-    vcpus: u32,
-    memory_mib: u32,
-    disk_gib: u32,
-    image_ref: Option<String>,
-    nested_kvm: bool,
+    pub(crate) vcpus: u32,
+    pub(crate) memory_mib: u32,
+    pub(crate) disk_gib: u32,
+    pub(crate) image_ref: Option<String>,
+    pub(crate) nested_kvm: bool,
 }
 
 /// RAII rollback guard for `MetalVmManager::create_vm` / `provision_vm`.
@@ -1186,23 +1186,34 @@ impl MetalVmManager {
             .map(|_| ())
     }
 
-    fn try_acquire_warm_standby_credit(
+    pub(crate) fn try_acquire_warm_standby_credit(
         &self,
         key: &WarmStandbyCreditKey,
-        required_mib: u32,
     ) -> Option<u32> {
         let (hints, _) = self.vmm.scheduler_hints();
-        let ready_count: u32 = hints
-            .iter()
-            .filter(|h| {
-                h.matches_shape(key.vcpus, key.memory_mib, key.disk_gib, key.nested_kvm)
-                    && h.image_ref == key.image_ref
-            })
-            .map(|h| h.ready_count)
-            .fold(0_u32, u32::saturating_add);
+        let mut ready_count = 0_u32;
+        let mut standby_memory_mib: Option<u32> = None;
+        for h in hints.iter().filter(|h| {
+            h.ready_count > 0
+                && h.matches_shape(key.vcpus, key.memory_mib, key.disk_gib, key.nested_kvm)
+                && h.image_ref == key.image_ref
+        }) {
+            ready_count = ready_count.saturating_add(h.ready_count);
+            standby_memory_mib = Some(match standby_memory_mib {
+                Some(cur) => cur.min(h.memory_mib),
+                None => h.memory_mib,
+            });
+        }
         if ready_count == 0 {
             return None;
         }
+        // Credit only the actual standby slot's idle CoW footprint (e.g.
+        // canonical 1024 MiB for universal standbys), never the larger
+        // requested shape's proportional overhead.
+        let slot_mem_mib = standby_memory_mib.unwrap_or(key.memory_mib);
+        let credit_mib = self
+            .vmm
+            .warm_pool_slot_memory_mib(slot_mem_mib, proportional_vmm_overhead_mib(slot_mem_mib));
         let mut credits = self
             .in_flight_warm_credits
             .lock()
@@ -1213,8 +1224,8 @@ impl MetalVmManager {
         }
         *in_flight = in_flight.saturating_add(1);
         self.in_flight_warm_credit_mib
-            .fetch_add(required_mib, Ordering::AcqRel);
-        Some(required_mib)
+            .fetch_add(credit_mib, Ordering::AcqRel);
+        Some(credit_mib)
     }
 
     pub(crate) fn release_warm_standby_credit(&self, key: &WarmStandbyCreditKey, credit_mib: u32) {
@@ -1253,12 +1264,8 @@ impl MetalVmManager {
         let effective_total_mib = self.refresh_effective_total_memory_mib();
         let overhead_mib = proportional_vmm_overhead_mib(memory_mib);
         let required_mib = vm_proportional_memory_footprint_mib(memory_mib);
-        // Under CoW-aware accounting, claiming a ready warm standby releases
-        // only its idle CoW working-set footprint from `warm_pool` while
-        // reserving `required_mib` into active `used_memory_mib`.
-        let slot_idle_mib = self.vmm.warm_pool_slot_memory_mib(memory_mib, overhead_mib);
         let acquired_credit = warm_credit_key.and_then(|key| {
-            self.try_acquire_warm_standby_credit(&key, slot_idle_mib)
+            self.try_acquire_warm_standby_credit(&key)
                 .map(|credit_mib| (key, credit_mib))
         });
         let pressure = self.cgroups.worker_memory_pressure();
@@ -1440,7 +1447,9 @@ impl MetalVmManager {
             )));
         }
         if let Some(evictor) = &self.nvme_evictor {
-            let _ = evictor.check_and_evict_if_pressured("vm_create");
+            let _ = evictor
+                .check_and_evict_if_pressured_async("vm_create")
+                .await;
         }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let (prepared, guard) = match self
@@ -1634,9 +1643,6 @@ impl MetalVmManager {
                 "node {} is cordoned for maintenance; refusing new VM placement",
                 self.config.node_name
             )));
-        }
-        if let Some(evictor) = &self.nvme_evictor {
-            let _ = evictor.check_and_evict_if_pressured("vm_create");
         }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let warm_credit = self.reserve_capacity_with_warm_credit(
@@ -2700,7 +2706,9 @@ impl MetalVmManager {
     ) -> Result<SnapshotVmResponse, WorkerError> {
         validate_vm_id(&req.snapshot_id).map_err(WorkerError::InvalidRequest)?;
         if let Some(evictor) = &self.nvme_evictor {
-            let _ = evictor.check_and_evict_if_pressured("snapshot_capture");
+            let _ = evictor
+                .check_and_evict_if_pressured_async("snapshot_capture")
+                .await;
         }
         let target_dir = self.config.snapshot_root.join(&req.snapshot_id);
         if target_dir.exists() {

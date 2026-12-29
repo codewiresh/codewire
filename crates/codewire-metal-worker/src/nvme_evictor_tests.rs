@@ -459,3 +459,219 @@ fn concurrent_eviction_passes_serialize_and_do_not_double_evict() {
     assert_eq!(metrics.total_evictions(), 1);
     assert_eq!(metrics.total_evicted_bytes(), 15 * GIB);
 }
+
+#[test]
+fn pressure_evictor_advances_to_next_tier_on_zero_statvfs_delta() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total = 100 * GIB;
+    // 90% used (10 GiB free), need 15 GiB to reach 75% (25 GiB free).
+    let probe = Arc::new(SimulatedFsProbe::new(total, 10 * GIB));
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = NvmePressureEvictor::with_probe(
+        config,
+        vec![PathBuf::from("/var/lib/cw-metal-worker")],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        metrics,
+    );
+    let call_log = Arc::new(Mutex::new(Vec::new()));
+    // Tier 1 reports 20 GiB >= 15 GiB reclaimed, yet statvfs shows 0 bytes freed
+    // (open FDs or deferred XFS reclaim). Evictor must refresh remaining_reclaim
+    // and advance into Tier 2 instead of stalling with remaining_reclaim == 0.
+    evictor.register_tier(Arc::new(PartialReclaimTier {
+        tier: NvmeEvictionTier::UffdChunks,
+        reported_bytes: 20 * GIB,
+        actual_freed_bytes: 0,
+        probe: Arc::clone(&probe),
+        call_log: Arc::clone(&call_log),
+    }));
+    evictor.register_tier(Arc::new(MockTier::new(
+        NvmeEvictionTier::ErofsLayers,
+        vec![15 * GIB],
+        Arc::clone(&probe),
+        Arc::clone(&call_log),
+    )));
+
+    let report = evictor.check_and_evict_if_pressured("vm_create");
+    assert!(report.triggered);
+    assert_eq!(report.after.available_bytes, 25 * GIB);
+    assert_eq!(
+        *call_log.lock().unwrap(),
+        vec![NvmeEvictionTier::UffdChunks, NvmeEvictionTier::ErofsLayers]
+    );
+}
+
+struct MultiMountProbe {
+    stats_by_root: Mutex<std::collections::HashMap<PathBuf, FsSpaceStats>>,
+    devs_by_root: std::collections::HashMap<PathBuf, u64>,
+}
+
+impl FsSpaceProbe for MultiMountProbe {
+    fn probe(&self, path: &Path) -> Result<FsSpaceStats, WorkerError> {
+        self.stats_by_root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+            .ok_or_else(|| WorkerError::NotFound(path.display().to_string()))
+    }
+
+    fn dev_id(&self, path: &Path) -> Option<u64> {
+        self.devs_by_root.get(path).copied()
+    }
+}
+
+struct DevScopedMockTier {
+    tier: NvmeEvictionTier,
+    dev: u64,
+    reclaim_bytes: u64,
+    call_log: Arc<Mutex<Vec<NvmeEvictionTier>>>,
+}
+
+impl NvmeCacheEvictionTier for DevScopedMockTier {
+    fn tier(&self) -> NvmeEvictionTier {
+        self.tier
+    }
+
+    fn backing_dev(&self) -> Option<u64> {
+        Some(self.dev)
+    }
+
+    fn evict_for_pressure(&self, _target_reclaim_bytes: u64) -> TierEvictionOutcome {
+        self.call_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.tier);
+        TierEvictionOutcome {
+            evicted_entries: 1,
+            reclaimed_bytes: self.reclaim_bytes,
+        }
+    }
+}
+
+#[test]
+fn multi_mount_eviction_scopes_tiers_to_pressured_st_dev() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let root_main = PathBuf::from("/var/lib/cw-metal-worker");
+    let root_cache = PathBuf::from("/mnt/nvme-cache");
+    let mut stats = std::collections::HashMap::new();
+    stats.insert(
+        root_main.clone(),
+        FsSpaceStats {
+            total_bytes: 100 * GIB,
+            available_bytes: 60 * GIB, // 40% used (healthy)
+        },
+    );
+    stats.insert(
+        root_cache.clone(),
+        FsSpaceStats {
+            total_bytes: 100 * GIB,
+            available_bytes: 10 * GIB, // 90% used (pressured)
+        },
+    );
+    let mut devs = std::collections::HashMap::new();
+    devs.insert(root_main.clone(), 1);
+    devs.insert(root_cache.clone(), 2);
+
+    let probe = Arc::new(MultiMountProbe {
+        stats_by_root: Mutex::new(stats),
+        devs_by_root: devs,
+    });
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor =
+        NvmePressureEvictor::with_probe(config, vec![root_main, root_cache], probe, metrics);
+    let call_log = Arc::new(Mutex::new(Vec::new()));
+    // UffdChunks lives on dev 2 (pressured); ErofsLayers & OciImages live on dev 1 (healthy).
+    evictor.register_tier(Arc::new(DevScopedMockTier {
+        tier: NvmeEvictionTier::UffdChunks,
+        dev: 2,
+        reclaim_bytes: 5 * GIB,
+        call_log: Arc::clone(&call_log),
+    }));
+    evictor.register_tier(Arc::new(DevScopedMockTier {
+        tier: NvmeEvictionTier::ErofsLayers,
+        dev: 1,
+        reclaim_bytes: 10 * GIB,
+        call_log: Arc::clone(&call_log),
+    }));
+    evictor.register_tier(Arc::new(DevScopedMockTier {
+        tier: NvmeEvictionTier::OciImages,
+        dev: 1,
+        reclaim_bytes: 10 * GIB,
+        call_log: Arc::clone(&call_log),
+    }));
+
+    let report = evictor.check_and_evict_if_pressured("vm_create");
+    assert!(report.triggered);
+    assert_eq!(
+        *call_log.lock().unwrap(),
+        vec![NvmeEvictionTier::UffdChunks],
+        "tiers on healthy mount st_dev=1 must not be evicted when only st_dev=2 is pressured"
+    );
+}
+
+#[tokio::test]
+async fn check_and_evict_if_pressured_async_runs_on_blocking_pool() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let caller_thread = std::thread::current().id();
+    let observed_thread = Arc::new(Mutex::new(None));
+
+    struct ThreadRecordingTier {
+        observed: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    }
+    impl NvmeCacheEvictionTier for ThreadRecordingTier {
+        fn tier(&self) -> NvmeEvictionTier {
+            NvmeEvictionTier::UffdChunks
+        }
+        fn evict_for_pressure(&self, _target_reclaim_bytes: u64) -> TierEvictionOutcome {
+            *self.observed.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::current().id());
+            TierEvictionOutcome {
+                evicted_entries: 1,
+                reclaimed_bytes: 15 * GIB,
+            }
+        }
+    }
+
+    let probe = Arc::new(SimulatedFsProbe::new(100 * GIB, 10 * GIB));
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = Arc::new(NvmePressureEvictor::with_probe(
+        config,
+        vec![PathBuf::from("/var/lib/cw-metal-worker")],
+        probe,
+        metrics,
+    ));
+    evictor.register_tier(Arc::new(ThreadRecordingTier {
+        observed: Arc::clone(&observed_thread),
+    }));
+
+    let report = evictor
+        .check_and_evict_if_pressured_async("vm_create")
+        .await;
+    assert!(report.triggered);
+    let ran_on = observed_thread
+        .lock()
+        .unwrap()
+        .expect("tier eviction must have run");
+    assert_ne!(
+        ran_on, caller_thread,
+        "eviction must run off the Tokio async worker thread via spawn_blocking"
+    );
+}

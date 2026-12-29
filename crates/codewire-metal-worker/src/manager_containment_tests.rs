@@ -131,6 +131,7 @@ struct TelemetryTestVmmBackend {
     gates_by_vm: Mutex<HashMap<String, CounterGate>>,
     counters_calls: AtomicU32,
     fail_all_counters: AtomicBool,
+    warm_hints: Mutex<Vec<crate::types::WarmPoolSlotHint>>,
 }
 
 impl TelemetryTestVmmBackend {
@@ -144,7 +145,15 @@ impl TelemetryTestVmmBackend {
             gates_by_vm: Mutex::new(HashMap::new()),
             counters_calls: AtomicU32::new(0),
             fail_all_counters: AtomicBool::new(false),
+            warm_hints: Mutex::new(Vec::new()),
         }
+    }
+
+    fn set_warm_hints(&self, hints: Vec<crate::types::WarmPoolSlotHint>) {
+        *self
+            .warm_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hints;
     }
 
     fn last_pid(&self, vm_id: &str) -> u32 {
@@ -254,6 +263,16 @@ impl VmmBackend for TelemetryTestVmmBackend {
 
     async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
         Ok(())
+    }
+
+    fn scheduler_hints(&self) -> (Vec<crate::types::WarmPoolSlotHint>, Vec<String>) {
+        (
+            self.warm_hints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            Vec::new(),
+        )
     }
 
     async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
@@ -749,4 +768,55 @@ async fn poll_telemetry_surfaces_genuine_cgroup_error_on_still_running_live_vm()
         ),
         0
     );
+}
+
+#[test]
+fn universal_warm_standby_credit_uses_canonical_standby_memory_not_requested_shape() {
+    use crate::manager::WarmStandbyCreditKey;
+    use crate::memory_budget::{idle_warm_slot_footprint_mib, proportional_vmm_overhead_mib};
+    use crate::types::WarmPoolSlotHint;
+
+    let cgroups = Arc::new(ControlledCgroupManager::default());
+    let vmm = Arc::new(TelemetryTestVmmBackend::new());
+    vmm.set_warm_hints(vec![WarmPoolSlotHint {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 120,
+        max_vcpus: Some(32),
+        max_memory_mib: Some(32_768),
+        image_ref: None,
+        nested_kvm: false,
+        ready_count: 4,
+    }]);
+    let (manager, _dir) = build_test_manager(Arc::clone(&cgroups), Arc::clone(&vmm));
+
+    // Claiming a large 32c/32GiB shape against the canonical 1c/1024MiB universal
+    // warm pool must credit ONLY the 1024 MiB standby slot's idle CoW footprint,
+    // never the 32768 MiB requested shape's inflated proportional overhead.
+    let large_key = WarmStandbyCreditKey {
+        vcpus: 32,
+        memory_mib: 32_768,
+        disk_gib: 120,
+        image_ref: None,
+        nested_kvm: false,
+    };
+    let credited = manager
+        .try_acquire_warm_standby_credit(&large_key)
+        .expect("universal standby hint matches 32c/32GiB request");
+    let expected_canonical = idle_warm_slot_footprint_mib(
+        1_024,
+        proportional_vmm_overhead_mib(1_024),
+        vmm.warm_pool_cow_working_set_mib(),
+    );
+    let overestimated_large = idle_warm_slot_footprint_mib(
+        32_768,
+        proportional_vmm_overhead_mib(32_768),
+        vmm.warm_pool_cow_working_set_mib(),
+    );
+    assert_eq!(credited, expected_canonical);
+    assert!(
+        credited < overestimated_large,
+        "canonical warm credit ({credited} MiB) must be strictly less than requested-shape credit ({overestimated_large} MiB)"
+    );
+    manager.release_warm_standby_credit(&large_key, credited);
 }
