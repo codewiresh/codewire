@@ -922,6 +922,11 @@ pub struct WorkerSetupOps<'a> {
     /// and Git author for its live binding (#3684), so setup's exec would
     /// repeat it.
     pub defaults_written: bool,
+    /// Live binding's `operation_generation` when `binding.pod_uid` matches
+    /// the backend row's `pod_uid`, so a deferred `health_check` observing a
+    /// healthy `workspace_defaults` diagnostic for this exact generation can
+    /// also skip the redundant `configure_environment` exec.
+    pub expected_defaults_generation: Option<i64>,
 }
 
 impl WorkerSetupOps<'_> {
@@ -1692,6 +1697,11 @@ impl SetupOps for WorkerSetupOps<'_> {
         if !read {
             status = daemon.await;
         }
+        if !self.defaults_written
+            && daemon_defaults_match_binding(self.expected_defaults_generation, status.as_ref())
+        {
+            self.defaults_written = true;
+        }
         Ok(status)
     }
 
@@ -2182,6 +2192,20 @@ async fn daemon_readiness(
 
 /// The binding generation the daemon says it wrote the defaults for: only a
 /// healthy report counts, so a failed write leaves them to setup's exec.
+/// Whether a live daemon health read proves that the daemon already applied
+/// `workspace_defaults` for the live binding's `operation_generation`.
+pub(super) fn daemon_defaults_match_binding(
+    expected_generation: Option<i64>,
+    observed: Option<&DaemonReadiness>,
+) -> bool {
+    let Some(expected) = expected_generation.filter(|&generation| generation > 0) else {
+        return false;
+    };
+    observed
+        .and_then(|daemon| daemon.defaults_generation)
+        .is_some_and(|generation| generation == expected)
+}
+
 fn reported_defaults_generation(
     diagnostics: &[crate::daemon_rpc::EnvironmentDaemonDiagnostic],
 ) -> Option<i64> {
@@ -2438,11 +2462,17 @@ async fn run_setup(
             .flatten();
         (env_res, backend_res, binding)
     } else {
-        let (env_res, backend_res) = tokio::join!(
+        let (env_res, backend_res, binding) = tokio::join!(
             load_environment(&ctx.pool, env_id),
             load_backend_row(&ctx.pool, env_id),
+            async {
+                super::workspace_binding::live_environment_binding(&ctx.pool, env_id)
+                    .await
+                    .ok()
+                    .flatten()
+            },
         );
-        (env_res, backend_res, None)
+        (env_res, backend_res, binding)
     };
     let env = env_res?;
     if setup_command_cancelled(&env.state, &env.desired_state) {
@@ -2475,6 +2505,13 @@ async fn run_setup(
     if after_create.is_some() && input.has_setup {
         return Ok(SetupAfterCreate::Deferred);
     }
+    let expected_defaults_generation = binding.as_ref().and_then(|binding| {
+        backend
+            .pod_uid
+            .as_deref()
+            .is_some_and(|pod_uid| !pod_uid.is_empty() && pod_uid == binding.pod_uid)
+            .then_some(binding.operation_generation)
+    });
     // A database error here only costs the shortcut: setup's exec writes them.
     let defaults_written = handover.is_some_and(|handover| {
         handover.daemon_wrote_defaults(
@@ -2516,6 +2553,7 @@ async fn run_setup(
                 )),
                 health_proven,
                 defaults_written,
+                expected_defaults_generation,
             },
         };
         if let Err(err) = runner.run(&mut input).await {

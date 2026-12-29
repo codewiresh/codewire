@@ -954,6 +954,34 @@ fn only_a_healthy_defaults_report_names_a_generation() {
 }
 
 #[test]
+fn daemon_defaults_match_binding_requires_positive_matching_generation() {
+    let ready = |defaults_generation| DaemonReadiness {
+        state: "ready",
+        defaults_generation,
+        message: String::new(),
+    };
+    assert!(daemon_defaults_match_binding(
+        Some(3),
+        Some(&ready(Some(3)))
+    ));
+    assert!(!daemon_defaults_match_binding(
+        Some(3),
+        Some(&ready(Some(2)))
+    ));
+    assert!(!daemon_defaults_match_binding(Some(3), Some(&ready(None))));
+    assert!(!daemon_defaults_match_binding(Some(3), None));
+    assert!(!daemon_defaults_match_binding(None, Some(&ready(Some(3)))));
+    assert!(!daemon_defaults_match_binding(
+        Some(0),
+        Some(&ready(Some(0)))
+    ));
+    assert!(!daemon_defaults_match_binding(
+        Some(-1),
+        Some(&ready(Some(-1)))
+    ));
+}
+
+#[test]
 fn configure_environment_fails_only_for_the_defaults_and_warns_for_the_author() {
     assert!(matches!(
         configure_environment_outcome(Ok(()), true).unwrap(),

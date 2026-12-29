@@ -143,6 +143,7 @@ fn rebound_identity(env_id: Uuid, generation: u64) -> ReboundIdentity {
         environment_id: env_id,
         operation_generation: generation,
         projection: None,
+        defaults: None,
     }
 }
 
@@ -246,7 +247,12 @@ async fn pre_hibernate_connections_end_before_restore() {
     let mut byte = [0_u8; 1];
     old.read_exact(&mut byte).await.unwrap();
 
-    assert!(hibernate.begin(&auth, &bridge).await.unwrap());
+    assert!(
+        hibernate
+            .begin(&auth, &bridge, Default::default())
+            .await
+            .unwrap()
+    );
     let pending = tokio::spawn(async move {
         let mut byte = [0_u8; 1];
         old.read_exact(&mut byte).await
@@ -311,7 +317,12 @@ async fn old_credential_bridge_epoch_is_ended_and_old_generation_refused_after_r
     ));
 
     // Start hibernate: the open epoch ends and new epochs are refused while held.
-    assert!(hibernate.begin(&auth, &bridge).await.unwrap());
+    assert!(
+        hibernate
+            .begin(&auth, &bridge, Default::default())
+            .await
+            .unwrap()
+    );
     assert!(bridge.owner_for_test().epoch_token().is_none());
     let closed = tokio::time::timeout(Duration::from_secs(2), old_output.next())
         .await
@@ -425,7 +436,12 @@ async fn refused_or_failed_ask_releases_and_keeps_serving() {
     let auth = DaemonAuth::new(DaemonAuthToken::new(OLD_TOKEN).unwrap());
     let bridge = CredentialBridge::new(None);
     let hibernate = Hibernate::new(no_platform.clone()).with_own_cgroups(cgroups.path());
-    assert!(!hibernate.begin(&auth, &bridge).await.unwrap());
+    assert!(
+        !hibernate
+            .begin(&auth, &bridge, Default::default())
+            .await
+            .unwrap()
+    );
     assert_eq!(no_platform.calls(), ["hold", "ask", "release"]);
     assert!(bridge.owner_for_test().epoch_token().is_some());
     auth.authorize(Some(OLD_TOKEN)).unwrap();
@@ -434,7 +450,10 @@ async fn refused_or_failed_ask_releases_and_keeps_serving() {
     let fail_platform =
         FakeHibernatePlatform::new(AskOutcome::Fails, Ok(rebound_identity(env_id, 2)));
     let hibernate = Hibernate::new(fail_platform.clone()).with_own_cgroups(cgroups.path());
-    let error = hibernate.begin(&auth, &bridge).await.unwrap_err();
+    let error = hibernate
+        .begin(&auth, &bridge, Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
     assert_eq!(fail_platform.calls(), ["hold", "ask", "release"]);
     assert!(bridge.owner_for_test().epoch_token().is_some());
@@ -460,7 +479,7 @@ async fn refuses_outside_frozen_workload_concurrent_and_unimplemented() {
     let bridge = CredentialBridge::new(None);
     let error = Hibernate::new(platform.clone())
         .with_own_cgroups(outside.path())
-        .begin(&auth, &bridge)
+        .begin(&auth, &bridge, Default::default())
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
@@ -472,8 +491,18 @@ async fn refuses_outside_frozen_workload_concurrent_and_unimplemented() {
     let hibernate = Hibernate::new(platform.clone())
         .with_own_cgroups(inside.path())
         .with_answer_lead(Duration::from_millis(5));
-    assert!(hibernate.begin(&auth, &bridge).await.unwrap());
-    assert!(!hibernate.begin(&auth, &bridge).await.unwrap());
+    assert!(
+        hibernate
+            .begin(&auth, &bridge, Default::default())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !hibernate
+            .begin(&auth, &bridge, Default::default())
+            .await
+            .unwrap()
+    );
 }
 
 /// Regression for #6819: forking a running standard Sandbox whose source had a
@@ -526,6 +555,7 @@ async fn live_fork_rebind_clears_source_projection_when_fork_has_no_credentials(
                 managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
                 interception: false,
             }),
+            defaults: None,
         }),
     );
     let hibernate = Hibernate::new(platform.clone()).with_answer_lead(Duration::from_millis(5));
@@ -533,7 +563,9 @@ async fn live_fork_rebind_clears_source_projection_when_fork_has_no_credentials(
         let auth = auth.clone();
         let bridge = bridge.clone();
         async move {
-            hibernate.rebind_from_snapshot_restore(&auth, &bridge).await;
+            hibernate
+                .rebind_from_snapshot_restore(&auth, &bridge, Default::default())
+                .await;
         }
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -821,6 +853,7 @@ async fn live_fork_rebind_rotates_env_file_before_on_rebind_serving() {
                 managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
                 interception: false,
             }),
+            defaults: None,
         }),
     );
     let platform = Arc::new(CheckingPlatform {
@@ -835,7 +868,9 @@ async fn live_fork_rebind_rotates_env_file_before_on_rebind_serving() {
         let auth = auth.clone();
         let bridge = bridge.clone();
         async move {
-            hibernate.rebind_from_snapshot_restore(&auth, &bridge).await;
+            hibernate
+                .rebind_from_snapshot_restore(&auth, &bridge, Default::default())
+                .await;
         }
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -868,4 +903,153 @@ async fn live_fork_rebind_rotates_env_file_before_on_rebind_serving() {
 
     let _ = shutdown_tx.send(true);
     env_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn rebind_updates_and_clears_workspace_defaults_health_diagnostic() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env_id = Uuid::new_v4();
+    let cfg = crate::Config {
+        listen_addr: "unused:0".into(),
+        workspace_root: home.clone(),
+        home_root: home.clone(),
+        mount_roots: Vec::new(),
+        file_roots: Vec::new(),
+        auth_token: DaemonAuthToken::new(OLD_TOKEN).unwrap(),
+        process_execution: crate::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: None,
+        cache_env: Vec::new(),
+        interception: None,
+    };
+    let initial_defaults = crate::workspace_defaults::apply(
+        &cfg,
+        1,
+        &crate::workspace_defaults::WorkspaceDefaults {
+            environment: std::collections::BTreeMap::new(),
+            git: None,
+        },
+    )
+    .await;
+    assert_eq!(initial_defaults.healthy_generation(), Some(1));
+
+    let runtime_state =
+        crate::service::DaemonRuntimeState::ready_with_defaults(Some(initial_defaults));
+    let defaults_slot = runtime_state.workspace_defaults();
+    let daemon = crate::service::DaemonServiceImpl::with_runtime_state(cfg.clone(), runtime_state);
+
+    let health_before = daemon
+        .get_health(auth_request(v1::GetHealthRequest {}, Some(OLD_TOKEN)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(health_before.diagnostics.iter().any(|d| {
+        d.name == codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC
+            && d.healthy
+            && codewire_daemon_proto::workspace_defaults_generation(&d.message) == Some(1)
+    }));
+
+    // Rebinding with generation 2 defaults atomically replaces the diagnostic.
+    let gen2_defaults = crate::workspace_defaults::apply(
+        &cfg,
+        2,
+        &crate::workspace_defaults::WorkspaceDefaults {
+            environment: std::collections::BTreeMap::from([("APP_ENV".into(), "rebound".into())]),
+            git: None,
+        },
+    )
+    .await;
+    assert_eq!(gen2_defaults.healthy_generation(), Some(2));
+    let platform = FakeHibernatePlatform::new(
+        AskOutcome::Ok,
+        Ok(ReboundIdentity {
+            daemon_credential: DaemonAuthToken::new(NEW_TOKEN).unwrap(),
+            environment_id: env_id,
+            operation_generation: 2,
+            projection: None,
+            defaults: Some(gen2_defaults),
+        }),
+    );
+    let auth = DaemonAuth::new(DaemonAuthToken::new(OLD_TOKEN).unwrap());
+    let bridge = CredentialBridge::new(None);
+    let hibernate = Hibernate::new(platform.clone()).with_answer_lead(Duration::from_millis(5));
+    let rebind = tokio::spawn({
+        let auth = auth.clone();
+        let bridge = bridge.clone();
+        let slot = defaults_slot.clone();
+        async move {
+            hibernate
+                .rebind_from_snapshot_restore(&auth, &bridge, slot)
+                .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    platform.trigger_restore();
+    tokio::time::timeout(Duration::from_secs(2), rebind)
+        .await
+        .expect("rebind timed out")
+        .unwrap();
+
+    let health_gen2 = daemon
+        .get_health(auth_request(v1::GetHealthRequest {}, Some(OLD_TOKEN)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(health_gen2.diagnostics.iter().any(|d| {
+        d.name == codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC
+            && d.healthy
+            && codewire_daemon_proto::workspace_defaults_generation(&d.message) == Some(2)
+    }));
+
+    // Rebinding without defaults clears the prior generation's diagnostic so a
+    // stale generation can never leak across restores or forks.
+    let clear_platform = FakeHibernatePlatform::new(
+        AskOutcome::Ok,
+        Ok(ReboundIdentity {
+            daemon_credential: DaemonAuthToken::new(NEW_TOKEN).unwrap(),
+            environment_id: env_id,
+            operation_generation: 3,
+            projection: None,
+            defaults: None,
+        }),
+    );
+    let clear_hibernate =
+        Hibernate::new(clear_platform.clone()).with_answer_lead(Duration::from_millis(5));
+    let clear_rebind = tokio::spawn({
+        let auth = auth.clone();
+        let bridge = bridge.clone();
+        let slot = defaults_slot.clone();
+        async move {
+            clear_hibernate
+                .rebind_from_snapshot_restore(&auth, &bridge, slot)
+                .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    clear_platform.trigger_restore();
+    tokio::time::timeout(Duration::from_secs(2), clear_rebind)
+        .await
+        .expect("clear rebind timed out")
+        .unwrap();
+
+    let health_cleared = daemon
+        .get_health(auth_request(v1::GetHealthRequest {}, Some(OLD_TOKEN)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !health_cleared
+            .diagnostics
+            .iter()
+            .any(|d| d.name == codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC),
+        "stale workspace_defaults diagnostic must be cleared when rebind carries no defaults"
+    );
 }

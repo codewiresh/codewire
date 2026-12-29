@@ -192,11 +192,13 @@ impl Suspend {
         auth: &DaemonAuth,
         bridge: &CredentialBridge,
         hibernate: Option<Arc<Hibernate>>,
+        defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
         capture_memory: bool,
     ) -> Result<bool, Status> {
         let restore = hibernate.map(|hibernate| SnapshotRestoreContext {
             hibernate,
             auth: auth.clone(),
+            defaults_diagnostic,
         });
         self.begin_inner(bridge, restore, capture_memory).await
     }
@@ -209,11 +211,18 @@ pub(crate) async fn rpc(
     auth: &DaemonAuth,
     bridge: &CredentialBridge,
     hibernate: &Option<Arc<Hibernate>>,
+    defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
     capture_memory: bool,
 ) -> Result<bool, Status> {
     let suspend = suspend.ok_or_else(|| Status::unimplemented("this daemon can't suspend"))?;
     suspend
-        .begin_from_rpc(auth, bridge, hibernate.clone(), capture_memory)
+        .begin_from_rpc(
+            auth,
+            bridge,
+            hibernate.clone(),
+            defaults_diagnostic,
+            capture_memory,
+        )
         .await
 }
 
@@ -256,6 +265,7 @@ impl Suspend {
 struct SnapshotRestoreContext {
     hibernate: Arc<Hibernate>,
     auth: DaemonAuth,
+    defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
 }
 
 struct SuspendRun {
@@ -317,7 +327,11 @@ async fn run(ctx: SuspendRun) {
                 // the full post-restore re-bind sequence immediately (#7242).
                 restore
                     .hibernate
-                    .rebind_from_snapshot_restore(&restore.auth, &bridge)
+                    .rebind_from_snapshot_restore(
+                        &restore.auth,
+                        &bridge,
+                        restore.defaults_diagnostic,
+                    )
                     .await;
             }
         }

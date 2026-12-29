@@ -1814,10 +1814,11 @@ fn bind_defaults(
     account_name: Option<String>,
     email: Option<String>,
 ) -> Option<BindDefaults> {
-    let environment = match environment {
+    let mut environment: std::collections::BTreeMap<String, String> = match environment {
         None | Some(serde_json::Value::Null) => Default::default(),
         Some(value) => serde_json::from_value(value).ok()?,
     };
+    environment.remove(codewire_daemon::HOME_ROOT_ENV);
     let git = email.map(|email| {
         let name = resolve_git_field(git_name.as_deref(), account_name.as_deref(), &email);
         let email = git_email
@@ -2153,9 +2154,14 @@ mod tests {
                 .len(),
             0
         );
-        // The Git author resolves as setup resolves it.
+        // The Git author resolves as setup resolves it, and CODEWIRE_HOME_ROOT
+        // is stripped so a project can never redirect daemon defaults writes.
         let set = defaults(
-            Some(serde_json::json!({"APP_MODE": "test"})),
+            Some(serde_json::json!({
+                "APP_MODE": "test",
+                "HOME": "/tmp/project-home",
+                codewire_daemon::HOME_ROOT_ENV: "/tmp/spoof-home",
+            })),
             Some("Git Name"),
             Some("git@example.invalid"),
             Some("Account"),
@@ -2163,6 +2169,8 @@ mod tests {
         )
         .expect("defaults");
         assert_eq!(set.environment["APP_MODE"], "test");
+        assert_eq!(set.environment["HOME"], "/tmp/project-home");
+        assert!(!set.environment.contains_key(codewire_daemon::HOME_ROOT_ENV));
         assert_eq!(
             set.git,
             Some(("git@example.invalid".into(), "Git Name".into()))

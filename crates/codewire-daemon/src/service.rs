@@ -76,11 +76,55 @@ pub struct DaemonServiceImpl {
     mesh_mailbox: crate::mesh_mailbox::MeshMailbox,
 }
 
+/// Live `workspace_defaults` health diagnostic updated atomically on
+/// post-restore/fork rebind so `GetHealth` reflects the rebound generation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkspaceDefaultsDiagnostic(
+    std::sync::Arc<std::sync::Mutex<Option<v1::HealthDiagnostic>>>,
+);
+
+impl PartialEq for WorkspaceDefaultsDiagnostic {
+    fn eq(&self, other: &Self) -> bool {
+        let lhs = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let rhs = other
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        lhs == rhs
+    }
+}
+
+impl WorkspaceDefaultsDiagnostic {
+    pub(crate) fn new(initial: Option<v1::HealthDiagnostic>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(initial)))
+    }
+
+    pub(crate) fn get(&self) -> Option<v1::HealthDiagnostic> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set(&self, outcome: Option<crate::workspace_defaults::DefaultsOutcome>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.map(|outcome| outcome.0);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DaemonRuntimeState {
     state: v1::DaemonState,
     message: String,
     diagnostics: Vec<v1::HealthDiagnostic>,
+    workspace_defaults: WorkspaceDefaultsDiagnostic,
     /// A broker-mode daemon's live platform refusal (#4000).
     platform: crate::platform_refusal::PlatformRefusal,
     /// A local VM daemon's agent logins, until they settle (#6123).
@@ -102,6 +146,7 @@ impl DaemonRuntimeState {
             state,
             message: message.into(),
             diagnostics,
+            workspace_defaults: WorkspaceDefaultsDiagnostic::default(),
             platform: Default::default(),
             logins: None,
             confidential_control_plane_scoped: false,
@@ -147,11 +192,14 @@ impl DaemonRuntimeState {
     pub fn ready_with_defaults(
         outcome: Option<crate::workspace_defaults::DefaultsOutcome>,
     ) -> Self {
-        Self::new(
-            v1::DaemonState::Ready,
-            "daemon ready",
-            outcome.map(|outcome| outcome.0).into_iter().collect(),
-        )
+        let mut state = Self::new(v1::DaemonState::Ready, "daemon ready", Vec::new());
+        state.workspace_defaults =
+            WorkspaceDefaultsDiagnostic::new(outcome.map(|outcome| outcome.0));
+        state
+    }
+
+    pub(crate) fn workspace_defaults(&self) -> WorkspaceDefaultsDiagnostic {
+        self.workspace_defaults.clone()
     }
 }
 
@@ -417,6 +465,7 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::GetHealthResponse>, Status> {
         self.authorize(&request)?;
         let mut diagnostics = self.runtime_state.diagnostics.clone();
+        diagnostics.extend(self.runtime_state.workspace_defaults.get());
         diagnostics.extend(self.session_engine.store_diagnostic());
         diagnostics.extend(self.runtime_state.platform.diagnostics());
         diagnostics.extend(
@@ -455,7 +504,9 @@ impl DaemonService for DaemonServiceImpl {
         let cap = request.into_inner().capture_memory;
         let h = &self.hibernate;
         let s = self.suspend.as_deref();
-        let accepted = crate::suspend::rpc(s, &self.auth, &self.credential_bridge, h, cap).await?;
+        let defaults = self.runtime_state.workspace_defaults();
+        let accepted =
+            crate::suspend::rpc(s, &self.auth, &self.credential_bridge, h, defaults, cap).await?;
         Ok(Response::new(v1::SuspendResponse { accepted }))
     }
 
@@ -469,7 +520,13 @@ impl DaemonService for DaemonServiceImpl {
             .hibernate
             .as_ref()
             .ok_or_else(|| Status::unimplemented("this daemon can't hibernate"))?;
-        let accepted = hibernate.begin(&self.auth, &self.credential_bridge).await?;
+        let accepted = hibernate
+            .begin(
+                &self.auth,
+                &self.credential_bridge,
+                self.runtime_state.workspace_defaults(),
+            )
+            .await?;
         Ok(Response::new(v1::HibernateResponse { accepted }))
     }
 

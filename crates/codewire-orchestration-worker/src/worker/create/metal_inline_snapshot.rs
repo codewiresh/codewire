@@ -42,7 +42,8 @@ use super::direct_warm::{
 use super::metal_inline::{
     build_metal_inline_binding_spec, commit_credentialed_inline_tx1,
     inline_daemon_readiness_from_claim, read_metal_daemon_readiness,
-    release_precommitted_credentialed_inline_tx1, verify_inline_interception_and_front_door,
+    release_precommitted_credentialed_inline_tx1, resolve_creator_git_identity,
+    verify_inline_interception_and_front_door,
 };
 use super::{
     CREATE_MUTATION_STATES, CreateHandover, create_command_cancelled, environment_claim_opts,
@@ -169,13 +170,16 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         anyhow::bail!("runtime profile: {err}");
     }
 
-    super::super::snapshots::prepare_metal_snapshot_r2_download_for_claim(
-        ctx,
-        &row,
-        &mut claim_opts,
-        super::super::snapshots::FRESH_SNAPSHOT_R2_WAIT_TIMEOUT,
-    )
-    .await?;
+    let (r2_res, creator_git_identity) = tokio::join!(
+        super::super::snapshots::prepare_metal_snapshot_r2_download_for_claim(
+            ctx,
+            &row,
+            &mut claim_opts,
+            super::super::snapshots::FRESH_SNAPSHOT_R2_WAIT_TIMEOUT,
+        ),
+        resolve_creator_git_identity(&ctx.pool, env_id),
+    );
+    r2_res?;
     let resolve_elapsed = resolve_started.elapsed();
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
@@ -202,7 +206,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
             &row,
             &pre_captured,
             false,
-            None,
+            creator_git_identity,
             Some(pre_claim_uid.as_str()),
         );
     }

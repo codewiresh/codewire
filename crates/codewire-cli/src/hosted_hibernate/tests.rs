@@ -267,3 +267,127 @@ fn rebind_ok_retry_delay_uses_fast_initial_backoff_and_bounded_window() {
         "total retry budget {total_retry_budget:?} must stay >= 1.5s under host load"
     );
 }
+
+#[tokio::test]
+async fn inline_restore_binding_applies_workspace_defaults_and_fails_closed() {
+    use codewire_vmm_guest_probe::hosted_control::{SignedInlineBinding, binding_token_sha256_hex};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let token_path = dir.path().join("token");
+    let token_value = "cwmv2.daemon.sandbox-rebind-defaults.secret";
+    std::fs::write(&token_path, token_value).unwrap();
+
+    let roots_path = dir.path().join("ca.crt");
+    std::fs::write(
+        &roots_path,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let env_id = uuid::Uuid::new_v4();
+    let pod_uid = uuid::Uuid::new_v4().to_string();
+    let lookup = |name: &str| -> Option<std::ffi::OsString> {
+        match name {
+            codewire_daemon_proto::WORKSPACE_BINDING_URL_ENV => {
+                Some("https://codewire.example".into())
+            }
+            codewire_daemon_proto::WORKSPACE_POD_UID_ENV => Some(pod_uid.clone().into()),
+            codewire_daemon::HOME_ROOT_ENV => Some(home.clone().into_os_string()),
+            codewire_daemon::WORKSPACE_ROOT_ENV => Some(workspace.clone().into_os_string()),
+            _ => None,
+        }
+    };
+    let config = match codewire_daemon::HostedDaemonMode::from_lookup(lookup).unwrap() {
+        codewire_daemon::HostedDaemonMode::Binding(cfg) => cfg
+            .with_token_path(&token_path)
+            .with_tls_roots_file(&roots_path),
+        _ => panic!("expected binding mode"),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut binding = SignedInlineBinding {
+        environment_id: env_id.to_string(),
+        pod_uid: pod_uid.clone(),
+        operation_generation: 4,
+        daemon_credential: "cwtok.restore-defaults.sig".to_owned(),
+        projection_selection_sha256: String::new(),
+        managed_credential_clients: "v1:none".to_owned(),
+        working_directory: workspace.display().to_string(),
+        server_url: "https://codewire.example".to_owned(),
+        interception: false,
+        has_defaults: true,
+        defaults_environment: BTreeMap::from([
+            ("APP_ENV".to_owned(), "metal-v2".to_owned()),
+            ("HOME".to_owned(), home.display().to_string()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                home.join(".config").display().to_string(),
+            ),
+            ("GIT_CONFIG_GLOBAL".to_owned(), String::new()),
+        ]),
+        git_email: Some("dev@example.invalid".to_owned()),
+        git_name: Some("Synthetic Dev".to_owned()),
+        migration_epoch: 1,
+        binding_token_sha256: binding_token_sha256_hex(token_value),
+        issued_at_unix_secs: now - 5,
+        expires_at_unix_secs: now + 60,
+        signature_hex: String::new(),
+    };
+    let sig = signing_key.sign(&binding.canonical_signing_bytes());
+    binding.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+
+    let inline_path = dir
+        .path()
+        .join(codewire_daemon_proto::INLINE_BINDING_FILE_NAME);
+    std::fs::write(&inline_path, serde_json::to_vec(&binding).unwrap()).unwrap();
+
+    let bound = try_inline_restore_binding(&config, Some(&pubkey_hex))
+        .await
+        .expect("non-intercepted inline restore with defaults must verify");
+    let outcome = apply_rebound_defaults(&config, &bound)
+        .await
+        .expect("defaults outcome must be present when has_defaults is true");
+    assert_eq!(outcome.healthy_generation(), Some(4));
+
+    let written_env: BTreeMap<String, String> = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".codewire/environment.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        written_env.get("APP_ENV").map(String::as_str),
+        Some("metal-v2")
+    );
+    let gitconfig = std::fs::read_to_string(home.join(".gitconfig")).unwrap();
+    assert!(
+        gitconfig.contains("email = dev@example.invalid"),
+        "{gitconfig}"
+    );
+    assert!(gitconfig.contains("name = Synthetic Dev"), "{gitconfig}");
+
+    // When bound.defaults is None, apply_rebound_defaults returns None so
+    // orchestration never falsely skips configure_environment.
+    let mut no_defaults_bound = bound;
+    no_defaults_bound.defaults = None;
+    assert!(
+        apply_rebound_defaults(&config, &no_defaults_bound)
+            .await
+            .is_none()
+    );
+}

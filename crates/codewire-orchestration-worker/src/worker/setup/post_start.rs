@@ -42,6 +42,7 @@ pub async fn handle_post_start_configuration_opt(
         launch_group_reaping: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         health_proven: false,
         defaults_written: false,
+        expected_defaults_generation: None,
     };
     match phase_authority.prepare_post_start_mutation(phase).await? {
         PhasePreparation::Ready(PhaseAcquire::Acquired) => {}

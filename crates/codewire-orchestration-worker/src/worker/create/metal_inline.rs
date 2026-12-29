@@ -744,7 +744,7 @@ struct CreatorGitIdentityRow {
 /// Resolves the creator's non-secret Git author `(email, name)` in one indexed
 /// join query so `SignedInlineBinding` can apply Git identity in-guest at bind
 /// time without a 131ms post-create workspace exec (#8109).
-async fn resolve_creator_git_identity(
+pub(super) async fn resolve_creator_git_identity(
     pool: &sqlx::PgPool,
     env_id: &str,
 ) -> Option<(String, String)> {

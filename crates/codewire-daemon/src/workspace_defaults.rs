@@ -74,7 +74,8 @@ pub async fn apply(
     generation: u64,
     defaults: &WorkspaceDefaults,
 ) -> DefaultsOutcome {
-    apply_in(config, generation, defaults, std::env::vars()).await
+    let daemon_environment: Vec<(String, String)> = std::env::vars().collect();
+    apply_in(config, generation, defaults, daemon_environment).await
 }
 
 /// [`apply`] over an explicit daemon environment instead of this process's
@@ -124,14 +125,20 @@ async fn apply_in(
 }
 
 /// `~/.codewire/environment.json`, as `load_persisted_environment` reads it:
-/// the same bytes setup's script writes, owner-only.
+/// the same bytes setup's script writes, owner-only. Strips `CODEWIRE_HOME_ROOT`
+/// so a project can never redirect daemon home resolution.
 fn write_environment(
     config: &Config,
     environment: &BTreeMap<String, String>,
 ) -> std::io::Result<()> {
     let directory = config.home_root.join(".codewire");
     ensure_private_directory(&directory, 0o700)?;
-    let mut contents = serde_json::to_string_pretty(environment)?;
+    let sanitized: BTreeMap<&str, &str> = environment
+        .iter()
+        .filter(|(key, _)| key.as_str() != crate::HOME_ROOT_ENV)
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let mut contents = serde_json::to_string_pretty(&sanitized)?;
     contents.push('\n');
     write_atomically(
         &directory.join("environment.json"),
@@ -596,5 +603,40 @@ mod tests {
             SSH_SIGNING_DEFAULT_KEY_COMMAND
         );
         assert_eq!(git_value(&existing_home, "commit.gpgsign"), "true");
+    }
+
+    #[tokio::test]
+    async fn write_environment_strips_daemon_home_root_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("real-home");
+        let spoof = temp.path().join("spoof-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&spoof).unwrap();
+
+        let mut project = defaults(None);
+        project
+            .environment
+            .insert(crate::HOME_ROOT_ENV.to_owned(), spoof.display().to_string());
+        project
+            .environment
+            .insert("HOME".to_owned(), "/tmp/project-home".to_owned());
+
+        let outcome = apply_at(&config(home.clone()), 15, &project).await;
+        assert!(outcome.healthy, "{outcome:?}");
+        assert!(!spoof.join(".codewire/environment.json").exists());
+
+        let written: BTreeMap<String, String> = serde_json::from_str(
+            &fs::read_to_string(home.join(".codewire/environment.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!written.contains_key(crate::HOME_ROOT_ENV));
+        assert_eq!(
+            written.get("APP_MODE").map(String::as_str),
+            Some("synthetic")
+        );
+        assert_eq!(
+            written.get("HOME").map(String::as_str),
+            Some("/tmp/project-home")
+        );
     }
 }

@@ -576,6 +576,7 @@ impl crate::hibernate::HibernatePlatform for SnapshotFakeHibernate {
                 environment_id: env_id,
                 operation_generation: 1,
                 projection: None,
+                defaults: None,
             })
         })
     }

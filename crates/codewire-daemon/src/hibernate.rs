@@ -64,6 +64,10 @@ pub struct ReboundIdentity {
     /// Updated hosted launch projection from `BindWorkspace`. `None` preserves
     /// the pre-restore projection config while still updating the identity.
     pub projection: Option<ReboundHostedProjection>,
+    /// Outcome of applying saved project defaults and Git author during rebind.
+    /// `None` clears any prior boot's `workspace_defaults` diagnostic so a
+    /// stale generation can never leak across restores or forks.
+    pub defaults: Option<crate::workspace_defaults::DefaultsOutcome>,
 }
 
 /// Non-blocking result of inspecting guest PID 1's restore settings file.
@@ -196,6 +200,7 @@ impl Hibernate {
         &self,
         auth: &DaemonAuth,
         bridge: &CredentialBridge,
+        defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
     ) {
         if self.hibernating.swap(true, Ordering::SeqCst) {
             return;
@@ -208,6 +213,7 @@ impl Hibernate {
             Arc::clone(&self.platform),
             auth.clone(),
             bridge.clone(),
+            defaults_diagnostic,
             Arc::clone(&self.hibernating),
         )
         .await;
@@ -220,6 +226,7 @@ impl Hibernate {
         &self,
         auth: &DaemonAuth,
         bridge: &CredentialBridge,
+        defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
     ) -> Result<bool, Status> {
         if !crate::suspend::in_frozen_workload(&self.own_cgroups) {
             return Err(Status::failed_precondition(
@@ -265,6 +272,7 @@ impl Hibernate {
             Arc::clone(&self.platform),
             auth.clone(),
             bridge.clone(),
+            defaults_diagnostic,
             Arc::clone(&self.hibernating),
             self.answer_lead,
         ));
@@ -276,18 +284,20 @@ async fn run_rebind(
     platform: Arc<dyn HibernatePlatform>,
     auth: DaemonAuth,
     bridge: CredentialBridge,
+    defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
     hibernating: Arc<AtomicBool>,
     answer_lead: Duration,
 ) {
     tokio::time::sleep(answer_lead).await;
     auth.end_pre_hibernate_connections();
-    complete_rebind(platform, auth, bridge, hibernating).await;
+    complete_rebind(platform, auth, bridge, defaults_diagnostic, hibernating).await;
 }
 
 async fn complete_rebind(
     platform: Arc<dyn HibernatePlatform>,
     auth: DaemonAuth,
     bridge: CredentialBridge,
+    defaults_diagnostic: crate::service::WorkspaceDefaultsDiagnostic,
     hibernating: Arc<AtomicBool>,
 ) {
     let rebound = match platform.wait_for_restore_and_rebind().await {
@@ -324,6 +334,7 @@ async fn complete_rebind(
         return;
     }
 
+    defaults_diagnostic.set(rebound.defaults);
     platform.on_rebind_serving().await;
     hibernating.store(false, Ordering::SeqCst);
 }

@@ -518,11 +518,10 @@ impl HostedHibernate {
         );
         let identity_tokens = self.config.identity_tokens.clone();
 
-        let defaults_generation = bound
-            .defaults
-            .is_none()
-            .then(|| i64::try_from(bound.binding.operation_generation()).ok())
-            .flatten();
+        let defaults_outcome = apply_rebound_defaults(&prepared.restored_config, &bound).await;
+        let defaults_generation = defaults_outcome
+            .as_ref()
+            .and_then(codewire_daemon::workspace_defaults::DefaultsOutcome::healthy_generation);
         let inline_ack = from_inline.then(|| PendingInlineAck {
             environment_id: bound.binding.environment_id().to_string(),
             pod_uid: prepared.restored_config.pod_uid().to_owned(),
@@ -561,6 +560,7 @@ impl HostedHibernate {
                 managed_credential_clients: bound.binding.managed_credential_clients(),
                 interception: bound.binding.interception(),
             }),
+            defaults: defaults_outcome,
         })
     }
 
@@ -759,6 +759,28 @@ async fn try_inline_restore_binding(
             None
         }
     }
+}
+
+/// Applies saved project defaults and Git author atomically during post-restore
+/// or fork rebind before `complete_rebind` refreshes `/codewire/run/env.sh`,
+/// updates the `workspace_defaults` health diagnostic, and emits `rebind-ok` /
+/// `inline-bind-ack.json`. Failure leaves `healthy_generation() == None` so
+/// orchestration falls back cleanly to `setup/git_identity.rs` with its exact
+/// error and warning semantics.
+async fn apply_rebound_defaults(
+    restored_config: &WorkspaceBindingConfig,
+    bound: &hosted_binding::BoundWorkspace,
+) -> Option<codewire_daemon::workspace_defaults::DefaultsOutcome> {
+    let defaults = bound.defaults.as_ref()?;
+    let daemon_config = restored_config.clone().into_config(&bound.binding);
+    Some(
+        codewire_daemon::workspace_defaults::apply(
+            &daemon_config,
+            bound.binding.operation_generation(),
+            defaults,
+        )
+        .await,
+    )
 }
 
 #[cfg(test)]
