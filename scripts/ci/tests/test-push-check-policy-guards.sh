@@ -85,6 +85,8 @@ map_token() {
     rust_pkg_codewire_metal_worker) want codewire-metal-worker ;;
     rust_pkg_codewire_local_vmm) want codewire-local-vmm ;;
     rust_pkg_codewire_server_core) want codewire-server-core ;;
+    rust_pkg_codewire_cli) want codewire-cli ;;
+    rust_pkg_codewire_cli_bin) want codewire-cli-bin ;;
     rust_pkg_* | transport_pkg_*) ;;
   esac
 }
@@ -375,5 +377,110 @@ CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
   { cat "$work/out" >&2; fail 'updated migration count failed push check'; }
 grep -qx migration-integrity "$work/ran" ||
   fail 'migration change did not run migration-integrity'
+
+# 10. Targeted darwin-cross-cli auto-guard: runs on crates/codewire-cli/* or
+#     cfg(target_os diffs when the cross-target toolchain is available, skips
+#     cleanly when unavailable, and fast-fails on error.
+if [ "$(uname -s)" = Linux ]; then
+  mkdir -p "$repo/crates/codewire-cli/src" "$repo/crates/codewire-cli-bin/src"
+  cat >"$repo/crates/codewire-cli/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-cli"
+version = "0.0.0"
+EOF
+  printf 'pub fn cli() {}\n' >"$repo/crates/codewire-cli/src/lib.rs"
+  cat >"$repo/crates/codewire-cli-bin/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-cli-bin"
+version = "0.0.0"
+EOF
+  printf 'fn main() {}\n' >"$repo/crates/codewire-cli-bin/src/main.rs"
+  : >"$repo/scripts/checks/repo_policy/os-splits.toml"
+  git_fixture checkout -q -b darwin-auto-branch "$base_sha"
+  git_fixture add crates/codewire-cli crates/codewire-cli-bin scripts/checks/repo_policy/os-splits.toml
+  git_fixture commit -q -m 'add cli crates'
+
+  # Without cross-target toolchain pins/binaries, skips cleanly without failing.
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/codewire-cli/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'cli change without darwin toolchain did not skip cleanly'; }
+  grep -Fq 'darwin-cross-cli: skipped' "$work/out" ||
+    { cat "$work/out" >&2; fail 'cli change without darwin toolchain did not log skip'; }
+  if grep -qx darwin-cross-cli "$work/ran"; then
+    fail 'cli change ran darwin-cross-cli when toolchain was unavailable'
+  fi
+
+  # Install pinned check-darwin-cross.sh stub and matching fake toolchain.
+  fake_sysroot="$work/fake-sysroot"
+  mkdir -p "$fake_sysroot/lib/rustlib/aarch64-apple-darwin" \
+    "$fake_sysroot/lib/rustlib/x86_64-apple-darwin"
+  cat >"$work/bin/cargo-zigbuild" <<'EOF'
+#!/usr/bin/env bash
+printf 'cargo-zigbuild 0.23.0\n'
+EOF
+  cat >"$work/bin/zig" <<'EOF'
+#!/usr/bin/env bash
+printf '0.15.2\n'
+EOF
+  cat >"$work/bin/rustc" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = --print ] && [ "\${2:-}" = sysroot ]; then
+  printf '%s\n' "$fake_sysroot"
+  exit 0
+fi
+printf 'rustc 1.0.0\n'
+EOF
+  chmod +x "$work/bin/cargo-zigbuild" "$work/bin/zig" "$work/bin/rustc"
+  cat >"$repo/scripts/ci/verify/check-darwin-cross.sh" <<EOF
+#!/usr/bin/env bash
+readonly DARWIN_CHECK_ZIG_VERSION=0.15.2
+readonly DARWIN_CHECK_ZIGBUILD_VERSION=0.23.0
+printf 'darwin-cross %s\n' "\$*" >>"$work/calls"
+[ ! -f "$work/fail-darwin-cross" ] || exit 1
+EOF
+  chmod +x "$repo/scripts/ci/verify/check-darwin-cross.sh"
+
+  # With toolchain available, crates/codewire-cli/* runs darwin-cross-cli automatically.
+  HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/codewire-cli/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'cli change with darwin toolchain failed'; }
+  grep -qx darwin-cross-cli "$work/ran" ||
+    { cat "$work/out" >&2; fail 'cli change with darwin toolchain did not run darwin-cross-cli'; }
+  grep -Fxq 'darwin-cross --cli' "$work/calls" ||
+    { cat "$work/calls" >&2; fail 'cli change did not invoke check-darwin-cross.sh --cli'; }
+
+  # Fast-fails when check-darwin-cross.sh --cli fails.
+  touch "$work/fail-darwin-cross"
+  if HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/codewire-cli/src/lib.rs; then
+    fail 'failing darwin-cross-cli passed push check'
+  fi
+  grep -Fq 'push check darwin-cross-cli FAILED' "$work/out" ||
+    { cat "$work/out" >&2; fail 'failing darwin-cross-cli did not report failure'; }
+  rm -f "$work/fail-darwin-cross"
+
+  # Non-CLI crate without cfg(target_os does NOT run darwin-cross-cli.
+  printf 'pub fn plain() {}\n' >"$repo/crates/demo/src/lib.rs"
+  git_fixture add crates/demo/src/lib.rs
+  git_fixture commit -q -m 'plain demo change'
+  HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/demo/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'plain demo change failed'; }
+  if grep -qx darwin-cross-cli "$work/ran"; then
+    fail 'non-CLI change without cfg(target_os ran darwin-cross-cli'
+  fi
+
+  # Non-CLI crate modifying cfg(target_os DOES run darwin-cross-cli automatically.
+  printf '#[cfg(target_os = "macos")]\npub fn mac_only() {}\n' >>"$repo/crates/demo/src/lib.rs"
+  git_fixture add crates/demo/src/lib.rs
+  git_fixture commit -q -m 'add macos cfg gate in demo'
+  HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/demo/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'cfg(target_os demo change failed'; }
+  grep -qx darwin-cross-cli "$work/ran" ||
+    { cat "$work/out" >&2; fail 'cfg(target_os change did not run darwin-cross-cli'; }
+  grep -Fxq 'darwin-cross --cli' "$work/calls" ||
+    { cat "$work/calls" >&2; fail 'cfg(target_os change did not invoke check-darwin-cross.sh --cli'; }
+fi
 
 printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, and migration-integrity count gate cleanly\n'

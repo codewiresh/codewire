@@ -97,6 +97,9 @@ select_verification_changed=false
 metal_worker_all_features_changed=false
 darwin_cli_changed=false
 darwin_transport_changed=false
+darwin_transport_cfg_changed=false
+transport_rs_files=()
+non_transport_rs_files=()
 
 while IFS= read -r path; do
   [ -n "$path" ] || continue
@@ -183,6 +186,14 @@ while IFS= read -r path; do
       darwin_transport_changed=true
       ;;
   esac
+  case "$path" in
+    crates/codewire-local-vmm/*.rs | crates/codewire-vmm-guest-probe/*.rs | crates/codewire-confinement/*.rs | crates/codewire-egress-worker/*.rs)
+      transport_rs_files+=("$path")
+      ;;
+    *.rs)
+      non_transport_rs_files+=("$path")
+      ;;
+  esac
   # Deleted files need no lint; pull-request CI checks the rest.
   [ -f "$path" ] || continue
   existing_files+=("$path")
@@ -232,6 +243,58 @@ merge_clean_with_origin_main() {
 }
 
 merge_head_ref="${PREFLIGHT_HEAD_SHA:-HEAD}"
+
+rs_files_modify_target_os() {
+  [ "$#" -gt 0 ] || return 1
+  local base_sha="" head_sha="" mb=""
+  base_sha="$(git rev-parse --verify "${BASE}^{commit}" 2>/dev/null || true)"
+  head_sha="$(git rev-parse --verify "${merge_head_ref}^{commit}" 2>/dev/null || true)"
+  if [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] \
+    && [ "$base_sha" != "$head_sha" ]; then
+    mb="$(git merge-base "$base_sha" "$head_sha" 2>/dev/null || true)"
+    if [[ "$mb" =~ ^[0-9a-f]{40}$ ]]; then
+      git diff -U0 "$mb" "$head_sha" -- "$@" 2>/dev/null \
+        | grep -Eq '^[+-]([^+-]|$).*cfg!?\([^)]*target_os'
+      return $?
+    fi
+  fi
+  local existing_rs=() path
+  for path in "$@"; do
+    [ -f "$path" ] && existing_rs+=("$path")
+  done
+  [ "${#existing_rs[@]}" -gt 0 ] || return 1
+  grep -Eq 'cfg!?\([^)]*target_os' "${existing_rs[@]}" 2>/dev/null
+}
+
+if [ "$darwin_cli_changed" = false ] && [ "${#non_transport_rs_files[@]}" -gt 0 ] \
+  && rs_files_modify_target_os "${non_transport_rs_files[@]}"; then
+  darwin_cli_changed=true
+fi
+if [ "${#transport_rs_files[@]}" -gt 0 ] \
+  && rs_files_modify_target_os "${transport_rs_files[@]}"; then
+  darwin_transport_cfg_changed=true
+fi
+
+darwin_cross_toolchain_available() {
+  [ "$(uname -s)" = Linux ] || return 1
+  [ -x "$ROOT/scripts/ci/verify/check-darwin-cross.sh" ] || return 1
+  local zig_pin zigbuild_pin zig_path zig_version zigbuild_version sysroot
+  zig_pin="$(sed -nE 's/^readonly DARWIN_CHECK_ZIG_VERSION=([0-9][0-9.]*)$/\1/p' \
+    "$ROOT/scripts/ci/verify/check-darwin-cross.sh" | head -n 1)"
+  zigbuild_pin="$(sed -nE 's/^readonly DARWIN_CHECK_ZIGBUILD_VERSION=([0-9][0-9.]*)$/\1/p' \
+    "$ROOT/scripts/ci/verify/check-darwin-cross.sh" | head -n 1)"
+  [ -n "$zig_pin" ] && [ -n "$zigbuild_pin" ] || return 1
+  zigbuild_version="$(cargo-zigbuild --version 2>/dev/null || true)"
+  [ "$zigbuild_version" = "cargo-zigbuild ${zigbuild_pin}" ] || return 1
+  zig_path="${HOME:-}/.local/opt/zig-${HOSTTYPE:-$(uname -m)}-linux-${zig_pin}/zig"
+  [ -n "${HOME:-}" ] && [ -x "$zig_path" ] || zig_path=zig
+  zig_version="$("$zig_path" version 2>/dev/null || true)"
+  [ "$zig_version" = "$zig_pin" ] || return 1
+  sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+  [ -n "$sysroot" ] \
+    && [ -d "$sysroot/lib/rustlib/aarch64-apple-darwin" ] \
+    && [ -d "$sysroot/lib/rustlib/x86_64-apple-darwin" ]
+}
 if [ "$(git rev-parse --show-toplevel 2>/dev/null || true)" = "$ROOT" ] \
   && git_supports_merge_tree_write_tree \
   && git rev-parse --verify --quiet 'origin/main^{commit}' >/dev/null 2>&1 \
@@ -448,12 +511,17 @@ fi
 if [ "$darwin_cli_changed" = true ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
     step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
+  elif darwin_cross_toolchain_available; then
+    step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
   else
+    log 'darwin-cross-cli: skipped (Darwin cross-check toolchain unavailable)'
     left_to_ci+=(darwin-cross-cli)
   fi
 fi
 if [ "$darwin_transport_changed" = true ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
+    step darwin-cross-transport scripts/ci/verify/check-darwin-cross.sh
+  elif [ "$darwin_transport_cfg_changed" = true ] && darwin_cross_toolchain_available; then
     step darwin-cross-transport scripts/ci/verify/check-darwin-cross.sh
   else
     left_to_ci+=(darwin-cross-transport)

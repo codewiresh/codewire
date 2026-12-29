@@ -51,8 +51,8 @@ grep -Fq 'base="$(git merge-base HEAD refs/remotes/origin/main)"' "$WORKFLOW" ||
 [[ "$(grep -cF 'ref: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 1 ]] ||
   fail "the protected policy base is not a merge-queue batch's main commit"
 # shellcheck disable=SC2016 # Match the workflow's literal text.
-[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 5 ]] ||
-  fail "the history-fetch, content, workspace-pin, stamp-verification and sealed scans do not check the batch's protected policy base"
+[[ "$(grep -cF 'BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}' "$WORKFLOW")" == 6 ]] ||
+  fail "the history-fetch, content, nix-pin, workspace-pin, stamp-verification and sealed scans do not check the batch's protected policy base"
 # The private-content scan and stamp verification run for a batch too, over its
 # merge base to its head, with the squash messages the queue made.
 [[ "$(grep -cFx "        if: forgejo.event_name == 'pull_request_target' || steps.selection.outputs.batch == 'true'" "$WORKFLOW")" == 4 ]] ||
@@ -358,7 +358,7 @@ awk '/^      - name: Prove the Nix pin against the signed release$/ { found = 1;
      capture && /^      - name:/ { exit }
      capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$nix_step"
 # shellcheck disable=SC2016 # Match the step's own text literally.
-grep -Fxq 'python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate"' "$nix_step" ||
+grep -Fxq 'python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate" "${history_args[@]}"' "$nix_step" ||
   fail 'the Nix pin is not proved by the protected base tool over the candidate as data'
 nix_tree() {
   mkdir -p "$1/nix" "$1/apps/cli" "$1/scripts/ci/release"
@@ -402,6 +402,46 @@ nix_tree "$ws/.source-approval-base"
 nix_tree "$ws/candidate"
 ln -sf /bin/true "$ws/.source-approval-base/scripts/ci/release/nix_release_pin.py"
 [[ "$(nix_proof "$ws")" == 65 ]] || fail 'a base tool that is not a regular file was run'
+
+# On pull_request_target, a PR branched before a nix-pin bump that did not touch
+# nix/ passes; on push (merge-queue/main), the full monotonic check still runs.
+ws="$FIXTURE/nix-stale-pr"
+nix_tree "$ws/.source-approval-base"
+nix_tree "$ws/candidate"
+mkdir -p "$ws/.content-scan"
+git -C "$ws/.content-scan" init -q -b main
+mkdir -p "$ws/.content-scan/nix"
+cp "$ROOT/nix/release.json" "$ROOT/nix/SHA256SUMS" "$ROOT/nix/SHA256SUMS.asc" "$ws/.content-scan/nix/"
+python3 - "$ws/.content-scan/nix/release.json" <<'PY'
+import json, sys
+pin = json.load(open(sys.argv[1]))
+pin["release_tag"] = "v0.4.1"
+open(sys.argv[1], "w").write(json.dumps(pin, indent=2) + "\n")
+PY
+cp "$ws/.content-scan/nix/release.json" "$ws/candidate/nix/release.json"
+printf 'base\n' >"$ws/.content-scan/README.md"
+git -C "$ws/.content-scan" add -A
+git -C "$ws/.content-scan" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m 'seed old pin'
+nix_mb_sha="$(git -C "$ws/.content-scan" rev-parse HEAD)"
+cp "$ROOT/nix/release.json" "$ws/.content-scan/nix/release.json"
+git -C "$ws/.content-scan" add -A
+git -C "$ws/.content-scan" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m 'bump nix pin'
+nix_base_sha="$(git -C "$ws/.content-scan" rev-parse HEAD)"
+git -C "$ws/.content-scan" checkout -q -b pr "$nix_mb_sha"
+printf 'pr\n' >"$ws/.content-scan/README.md"
+git -C "$ws/.content-scan" add README.md
+git -C "$ws/.content-scan" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m 'docs: unrelated'
+nix_head_sha="$(git -C "$ws/.content-scan" rev-parse HEAD)"
+nix_pr_status=0
+(cd "$ws" && GITHUB_WORKSPACE="$ws" EVENT_NAME=pull_request_target BASE_SHA="$nix_base_sha" HEAD_SHA="$nix_head_sha" \
+  bash -euo pipefail "$nix_step") >"$ws.pr.out" 2>&1 || nix_pr_status=$?
+[[ "$nix_pr_status" == 0 ]] && grep -Fq 'unchanged from merge-base; nothing to prove' "$ws.pr.out" ||
+  fail "an unrelated PR branched before a nix-pin bump failed: $(cat "$ws.pr.out")"
+nix_push_status=0
+(cd "$ws" && GITHUB_WORKSPACE="$ws" EVENT_NAME=push BASE_SHA="$nix_base_sha" HEAD_SHA="$nix_head_sha" \
+  bash -euo pipefail "$nix_step") >"$ws.push.out" 2>&1 || nix_push_status=$?
+[[ "$nix_push_status" == 1 ]] ||
+  fail "a push event skipped the monotonic nix-pin check: $(cat "$ws.push.out")"
 
 # Workspace and egress image pin proofs (#6990, #5425 Slice 3 Option 1):
 # protected base verifies both pins offline as data without running candidate

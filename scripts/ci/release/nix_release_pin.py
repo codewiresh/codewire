@@ -28,7 +28,9 @@ Diagnostics go to standard error.
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -200,6 +202,66 @@ PIN_FILES = ("nix/release.json", "nix/SHA256SUMS", "nix/SHA256SUMS.asc")
 KEY_FILE = "apps/cli/GPG_PUBLIC_KEY.asc"
 FINGERPRINT_FILE = "scripts/ci/release/cw_release.py"
 FINGERPRINT_LINE = re.compile(r'^PRODUCTION_FINGERPRINT = "([0-9A-F]{40})"$', re.M)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _run_git(repo, args, timeout=60):
+    env = dict(os.environ)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def unique_merge_base(history, base_sha, head_sha):
+    """Return the unique merge-base commit of base_sha and head_sha, or None."""
+    result = _run_git(history, ["merge-base", "--all", base_sha, head_sha])
+    if result is None or result.returncode != 0:
+        return None
+    bases = [line.strip() for line in result.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    if len(bases) != 1 or not SHA_RE.match(bases[0]):
+        return None
+    return bases[0]
+
+
+def diff_touches_nix(history, base_commit, head_commit):
+    """True when base_commit..head_commit touches any path under nix/ (fail-closed)."""
+    result = _run_git(history, ["diff", "--raw", "--no-renames", "-z", base_commit, head_commit, "--", "nix"])
+    if result is None or result.returncode != 0:
+        return True
+    return bool(result.stdout)
+
+
+def git_regular_blob(history, commit, rel, limit=release.MAX_JSON):
+    """Read rel at commit as raw bytes when absent or a regular file blob."""
+    ls = _run_git(history, ["ls-tree", "-z", commit, "--", rel])
+    if ls is None or ls.returncode != 0:
+        return False, None
+    entries = [entry for entry in ls.stdout.decode("utf-8", "replace").split("\0") if entry]
+    if not entries:
+        return True, None
+    if len(entries) != 1 or "\t" not in entries[0]:
+        return False, None
+    meta, path = entries[0].split("\t", 1)
+    parts = meta.split(" ")
+    if len(parts) != 3 or path != rel:
+        return False, None
+    mode, obj_type, oid = parts
+    if mode not in ("100644", "100755") or obj_type != "blob" or not SHA_RE.match(oid):
+        return False, None
+    blob = _run_git(history, ["cat-file", "blob", oid])
+    if blob is None or blob.returncode != 0 or len(blob.stdout) > limit:
+        return False, None
+    return True, blob.stdout
 
 
 def tree_file(root, name, limit=release.MAX_JSON):
@@ -220,14 +282,35 @@ def tree_fingerprint(root):
     return match.group(1)
 
 
-def verify(base, candidate, trust):
+def verify(base, candidate, trust, *, history=None, base_sha=None, head_sha=None):
     """Prove the candidate's pin offline with the base's trust. Returns False
     when there is nothing to prove: the candidate's pin and release key are
-    the base's."""
+    the base's, or (for a pull request with history) its diff against its
+    unique merge-base does not touch nix/ and its pin files match that
+    merge-base."""
     files = {name: (tree_file(base, name), tree_file(candidate, name)) for name in PIN_FILES}
     if all(ours == theirs for ours, theirs in files.values()):
         log("nix/ is the base's; nothing to prove")
         return False
+    # A pull request branched from an earlier main commit carries that
+    # merge-base's nix/ files when a release pin PR advances main in the
+    # meantime. Skip only when the PR diff against the unique merge-base does
+    # not touch nix/** and the candidate's pin files equal that merge-base.
+    if (
+        history is not None
+        and history.is_dir()
+        and not history.is_symlink()
+        and isinstance(base_sha, str)
+        and bool(SHA_RE.match(base_sha))
+        and isinstance(head_sha, str)
+        and bool(SHA_RE.match(head_sha))
+    ):
+        mb = unique_merge_base(history, base_sha, head_sha)
+        if mb is not None and mb != base_sha and not diff_touches_nix(history, mb, head_sha):
+            mb_blobs = {name: git_regular_blob(history, mb, name) for name in PIN_FILES}
+            if all(ok and files[name][1] == mb_data for name, (ok, mb_data) in mb_blobs.items()):
+                log("nix/ is unchanged from merge-base; nothing to prove")
+                return False
     # A pull request that changes the pin may not also change what proves it.
     require(tree_file(candidate, KEY_FILE, release.MAX_JSON) == tree_file(base, KEY_FILE, release.MAX_JSON),
             f"a pull request that changes nix/ may not change {KEY_FILE}")
@@ -281,13 +364,23 @@ def main(argv=None):
     verify_parser = sub.add_parser("verify")
     verify_parser.add_argument("--base", type=Path, required=True)
     verify_parser.add_argument("--candidate", type=Path, required=True)
+    verify_parser.add_argument("--history", type=Path)
+    verify_parser.add_argument("--base-sha")
+    verify_parser.add_argument("--head-sha")
     args = parser.parse_args(argv)
     origin = r2.PublicOrigin(r2.HttpsTransport())
     try:
         if args.command == "verify":
             # The trust is this script's own: run from the protected base, it
             # is the base's key and fingerprint, never the candidate's.
-            verify(args.base, args.candidate, release.PRODUCTION_TRUST)
+            verify(
+                args.base,
+                args.candidate,
+                release.PRODUCTION_TRUST,
+                history=args.history,
+                base_sha=args.base_sha,
+                head_sha=args.head_sha,
+            )
         elif args.command == "render":
             render(origin, args.version, release.PRODUCTION_TRUST, args.output, args.report,
                    args.sums, args.sums_signature)

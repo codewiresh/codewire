@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -186,9 +187,9 @@ class NixReleasePinTest(unittest.TestCase):
                 (root / "nix/SHA256SUMS.asc").write_bytes(paths["sums_sig"].read_bytes())
         return root
 
-    def verify(self, base, candidate):
+    def verify(self, base, candidate, **kwargs):
         with _Quiet():
-            return nix.verify(base, candidate, self.trust)
+            return nix.verify(base, candidate, self.trust, **kwargs)
 
     def test_a_signed_pin_is_proved_offline(self):
         self.assertTrue(self.verify(self.tree("base", delivery=None), self.tree("candidate")))
@@ -234,6 +235,102 @@ class NixReleasePinTest(unittest.TestCase):
     def test_an_older_signed_release_than_the_bases_is_refused(self):
         with self.assertRaisesRegex(nix.PinError, f"may not move back from {fx.VERSION} to v0.4.1"):
             self.verify(self.tree("base"), self.tree("candidate", delivery="old"))
+
+    def _git(self, repo, *args):
+        result = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, f"git {args} failed: {result.stderr}")
+        return result.stdout.strip()
+
+    def _write_delivery_to_repo(self, repo, delivery):
+        nix_dir = repo / "nix"
+        nix_dir.mkdir(parents=True, exist_ok=True)
+        paths = release.delivery_paths(self.deliveries[delivery])
+        manifest = json.loads(paths["manifest"].read_bytes())
+        sums_bytes = paths["sums"].read_bytes()
+        (nix_dir / "release.json").write_bytes(nix.pin_bytes(nix.pin_from(manifest, sums_bytes)))
+        (nix_dir / "SHA256SUMS").write_bytes(sums_bytes)
+        (nix_dir / "SHA256SUMS.asc").write_bytes(paths["sums_sig"].read_bytes())
+
+    def _history_fixture(self, name):
+        """Create a git repo where main advances nix/ from old -> new after a PR branched."""
+        repo = self.work / name
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        self._write_delivery_to_repo(repo, "old")
+        (repo / "README.md").write_text("base\n")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "chore(nix): pin old")
+        mb_sha = self._git(repo, "rev-parse", "HEAD")
+
+        # Advance main with the newer release pin.
+        self._write_delivery_to_repo(repo, "new")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "chore(nix): pin new")
+        base_sha = self._git(repo, "rev-parse", "HEAD")
+        return repo, mb_sha, base_sha
+
+    def test_pr_not_touching_nix_passes_when_base_advances_pin(self):
+        repo, mb_sha, base_sha = self._history_fixture("hist-clean-pr")
+        self._git(repo, "checkout", "-q", "-b", "pr", mb_sha)
+        (repo / "README.md").write_text("pr change\n")
+        self._git(repo, "add", "README.md")
+        self._git(repo, "commit", "-q", "-m", "docs: unrelated change")
+        head_sha = self._git(repo, "rev-parse", "HEAD")
+
+        base = self.tree("base-new", delivery="new")
+        cand = self.tree("cand-old", delivery="old")
+        # With PR history, untouched nix/ at merge-base is skipped.
+        self.assertFalse(self.verify(base, cand, history=repo, base_sha=base_sha, head_sha=head_sha))
+        # Without history (e.g. merge-queue / main), full monotonic check still rejects.
+        with self.assertRaisesRegex(nix.PinError, f"may not move back from {fx.VERSION} to v0.4.1"):
+            self.verify(base, cand)
+
+    def test_pr_touching_any_nix_path_still_runs_monotonic_check(self):
+        repo, mb_sha, base_sha = self._history_fixture("hist-nix-pr")
+        self._git(repo, "checkout", "-q", "-b", "pr", mb_sha)
+        (repo / "nix/helper.nix").write_text("{ }\n")
+        self._git(repo, "add", "nix/helper.nix")
+        self._git(repo, "commit", "-q", "-m", "chore(nix): add helper")
+        head_sha = self._git(repo, "rev-parse", "HEAD")
+
+        base = self.tree("base-new", delivery="new")
+        cand = self.tree("cand-old", delivery="old")
+        with self.assertRaisesRegex(nix.PinError, f"may not move back from {fx.VERSION} to v0.4.1"):
+            self.verify(base, cand, history=repo, base_sha=base_sha, head_sha=head_sha)
+
+    def test_merge_queue_batch_rollback_is_refused_even_with_history(self):
+        repo, _, base_sha = self._history_fixture("hist-mq-rollback")
+        self._git(repo, "checkout", "-q", "-b", "mq-batch", base_sha)
+        self._write_delivery_to_repo(repo, "old")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "chore(nix): revert pin")
+        head_sha = self._git(repo, "rev-parse", "HEAD")
+
+        base = self.tree("base-new", delivery="new")
+        cand = self.tree("cand-old", delivery="old")
+        with self.assertRaisesRegex(nix.PinError, f"may not move back from {fx.VERSION} to v0.4.1"):
+            self.verify(base, cand, history=repo, base_sha=base_sha, head_sha=head_sha)
+
+    def test_candidate_tree_mismatching_merge_base_is_refused(self):
+        repo, mb_sha, base_sha = self._history_fixture("hist-tampered-tree")
+        self._git(repo, "checkout", "-q", "-b", "pr", mb_sha)
+        (repo / "README.md").write_text("pr change\n")
+        self._git(repo, "add", "README.md")
+        self._git(repo, "commit", "-q", "-m", "docs: unrelated change")
+        head_sha = self._git(repo, "rev-parse", "HEAD")
+
+        base = self.tree("base-new", delivery="new")
+        # Candidate tree on disk differs from merge-base even though git diff is clean.
+        pin = json.loads(nix.pin_bytes(nix.pin_from(self.manifest("old"), release.delivery_paths(
+            self.deliveries["old"])["sums"].read_bytes())))
+        pin["targets"]["x86_64-linux"]["sha256"] = "0" * 64
+        cand = self.tree("cand-tampered", delivery="old", pin=nix.pin_bytes(pin))
+        with self.assertRaisesRegex(nix.PinError, "x86_64-linux:"):
+            self.verify(base, cand, history=repo, base_sha=base_sha, head_sha=head_sha)
 
     def test_a_pin_without_its_signed_checksums_is_refused(self):
         with self.assertRaisesRegex(nix.PinError, "must hold release.json, SHA256SUMS and SHA256SUMS.asc"):

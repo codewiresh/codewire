@@ -344,9 +344,15 @@ jobs:
       # #5399): a change to nix/ must carry a pin the release key signed. The
       # protected base's own tool, release key and fingerprint prove it
       # offline; the candidate is read as data and none of its code runs. A
-      # candidate whose nix/ and key are the base's is not checked.
+      # candidate whose nix/ matches the base (or, on a pull request, whose
+      # diff against its merge-base does not touch nix/) is not checked;
+      # merge-queue batches and main pushes always run the full monotonic check.
       - name: Prove the Nix pin against the signed release
         shell: bash
+        env:
+          BASE_SHA: ${{ steps.batch.outputs.base_sha || steps.selection.outputs.base_sha }}
+          EVENT_NAME: ${{ forgejo.event_name }}
+          HEAD_SHA: ${{ steps.selection.outputs.head_sha }}
         run: |
           set -euo pipefail
           base="$GITHUB_WORKSPACE/.source-approval-base"
@@ -355,7 +361,11 @@ jobs:
             echo "protected-base Nix pin tool is not a regular file: $tool" >&2
             exit 65
           }
-          python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate"
+          history_args=()
+          if [[ "${EVENT_NAME:-}" == pull_request_target && -d "$GITHUB_WORKSPACE/.content-scan" && -n "${BASE_SHA:-}" && -n "${HEAD_SHA:-}" ]]; then
+            history_args=(--history "$GITHUB_WORKSPACE/.content-scan" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA")
+          fi
+          python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate" "${history_args[@]}"
 
       # The workspace image pin (#6990, #5425 Slice 3 Option 1): a change to
       # crates/codewire-workspace-image/src/pin.rs or its signed Cosign bundle
