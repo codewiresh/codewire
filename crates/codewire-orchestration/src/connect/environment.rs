@@ -45,7 +45,7 @@ use crate::api::environment_resize::{
 use crate::api::environment_setup_retry::retry_environment_setup_core;
 use crate::api::environment_sources::{
     EnvironmentSourceSelection, EnvironmentSourcesUpdate, EnvironmentSourcesUpdateOutcome,
-    UpdateEnvironmentSourcesBody, confirmed_with, refuse_user_token_personal_secrets,
+    UpdateEnvironmentSourcesBody, confirmed_with, refuse_disallowed_personal_confirmations,
     update_environment_sources_core,
 };
 use crate::api::environment_startup_script::set_environment_startup_script_core;
@@ -210,15 +210,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                     span.record("org_id", org);
                 }
                 let credential = auth_context(&ctx)?;
-                refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-                    .map_err(|error| {
-                        create_environment_rpc_error(
-                            &error,
-                            &ctx,
-                            requested_org,
-                            Some(&user.user_id),
-                        )
-                    })?;
+                refuse_disallowed_personal_confirmations(
+                    credential,
+                    request.confirm_personal_secrets,
+                    request.confirm_personal_credentials,
+                )
+                .map_err(|error| {
+                    create_environment_rpc_error(&error, &ctx, requested_org, Some(&user.user_id))
+                })?;
                 let org_id = create_organization(&self.state.pool, &user, &request)
                     .await
                     .map_err(|error| {
@@ -359,8 +358,12 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         let user = auth_user(&ctx)?.clone();
         let request = request.to_owned_message();
         let credential = auth_context(&ctx)?;
-        refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        refuse_disallowed_personal_confirmations(
+            credential,
+            request.confirm_personal_secrets,
+            request.confirm_personal_credentials,
+        )
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let org_id = resolve_request_organization(
             &self.state.pool,
             &user,
@@ -562,8 +565,12 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         let user = auth_user(&ctx)?.clone();
         let request = request.to_owned_message();
         let credential = auth_context(&ctx)?;
-        refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        refuse_disallowed_personal_confirmations(
+            credential,
+            request.confirm_personal_secrets,
+            request.confirm_personal_credentials,
+        )
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let organization = request.org_id.clone();
         let environment = request.environment_id.clone();
         let mut body =

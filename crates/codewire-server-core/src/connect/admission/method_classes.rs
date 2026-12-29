@@ -11,10 +11,21 @@
 //! before this table is read, and a key that reached one would be refused
 //! here as missing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::auth::ApiKeyPermission;
+
+/// Whether a third-party OAuth client (an `OidcAccessToken` whose `client_id`
+/// is not in [`crate::auth::NATIVE_CLIENTS`]) may call a Connect method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThirdPartyOAuthClass {
+    /// Allowed within the consented sandbox/workspace management scope.
+    Allowed,
+    /// Reserved for first-party sign-ins (`SessionCookie` or a native client
+    /// in `NATIVE_CLIENTS`). Rejected fail-closed for third-party OAuth tokens.
+    FirstPartyOnly,
+}
 
 /// What a key needs to call one method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,10 +464,63 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
 static BY_PATH: LazyLock<HashMap<&'static str, MethodClass>> =
     LazyLock::new(|| METHOD_CLASSES.iter().copied().collect());
 
+/// `EveryKey` methods that expose sensitive account, security, audit, API-key,
+/// invitation, or billing information and are therefore reserved for
+/// first-party sign-ins (never third-party OAuth clients).
+const FIRST_PARTY_ONLY_EVERY_KEY_METHODS: &[&str] = &[
+    "/codewire.v1.ApiKeyService/ListApiKeys",
+    "/codewire.v1.AuditService/ListAuditEvents",
+    "/codewire.v1.MeshInviteService/ListMeshInvites",
+    "/codewire.v1.OrganizationService/ListInvitations",
+    "/codewire.v1.SandboxIdentityService/GetEnvironmentIdentityGroups",
+    "/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs",
+    "/codewire.v1.SandboxIdentityService/ListIdentityAudiences",
+    "/codewire.console.v1.BillingService/GetBillingOverview",
+    "/codewire.console.v1.BillingService/ListInvoices",
+    "/codewire.console.v1.BillingService/ListBillingEvents",
+    "/codewire.console.v1.BillingService/ListPaymentMethods",
+];
+
+static FIRST_PARTY_ONLY_EVERY_KEY: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| FIRST_PARTY_ONLY_EVERY_KEY_METHODS.iter().copied().collect());
+
 /// What a key needs to call the method at `path` (`/{package}.{Service}/{Method}`),
 /// or `None` for a method the table lacks, which no key may call.
 pub fn method_class(path: &str) -> Option<MethodClass> {
     BY_PATH.get(path).copied()
+}
+
+/// Whether a third-party OAuth client may call the method at `path`.
+///
+/// Fails closed: any method absent from [`METHOD_CLASSES`] (including all
+/// `codewire.admin.v1.*` methods), every [`MethodClass::NeverKey`] method,
+/// every organization-security/secret/member/host/mesh/network-policy mutation,
+/// and every sensitive read in [`FIRST_PARTY_ONLY_EVERY_KEY_METHODS`] requires
+/// a first-party sign-in.
+pub fn third_party_oauth_class(path: &str) -> ThirdPartyOAuthClass {
+    match method_class(path) {
+        None | Some(NeverKey) => ThirdPartyOAuthClass::FirstPartyOnly,
+        Some(Needs(
+            P::ManageMembers
+            | P::ManageSecrets
+            | P::ManageHosts
+            | P::ManageMesh
+            | P::WriteNetworkPolicies
+            | P::DeleteNetworkPolicies,
+        )) => ThirdPartyOAuthClass::FirstPartyOnly,
+        Some(EveryKey) if FIRST_PARTY_ONLY_EVERY_KEY.contains(path) => {
+            ThirdPartyOAuthClass::FirstPartyOnly
+        }
+        Some(EveryKey)
+        | Some(Needs(
+            P::WriteEnvironments
+            | P::DeleteEnvironments
+            | P::WriteSnapshots
+            | P::DeleteSnapshots
+            | P::WritePresets
+            | P::DeletePresets,
+        )) => ThirdPartyOAuthClass::Allowed,
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +562,173 @@ mod tests {
             method_class("/codewire.admin.v1.AdminService/GetStats"),
             None
         );
+    }
+
+    #[test]
+    fn third_party_oauth_classification_is_exhaustive_and_fail_closed() {
+        // Every method listed in FIRST_PARTY_ONLY_EVERY_KEY_METHODS must exist
+        // in METHOD_CLASSES with class EveryKey so no stale entries accumulate.
+        for path in FIRST_PARTY_ONLY_EVERY_KEY_METHODS {
+            assert_eq!(
+                method_class(path),
+                Some(EveryKey),
+                "stale or non-EveryKey entry in FIRST_PARTY_ONLY_EVERY_KEY_METHODS: {path}"
+            );
+            assert_eq!(
+                third_party_oauth_class(path),
+                ThirdPartyOAuthClass::FirstPartyOnly,
+                "{path}"
+            );
+        }
+
+        // Invariant across EVERY Connect method in the table:
+        // - NeverKey is ALWAYS FirstPartyOnly.
+        // - Security/admin permissions (ManageMembers, ManageSecrets,
+        //   ManageHosts, ManageMesh, WriteNetworkPolicies, DeleteNetworkPolicies)
+        //   are ALWAYS FirstPartyOnly.
+        for &(path, class) in METHOD_CLASSES {
+            let oauth_class = third_party_oauth_class(path);
+            match class {
+                NeverKey => assert_eq!(
+                    oauth_class,
+                    ThirdPartyOAuthClass::FirstPartyOnly,
+                    "NeverKey method {path} must be FirstPartyOnly"
+                ),
+                Needs(
+                    P::ManageMembers
+                    | P::ManageSecrets
+                    | P::ManageHosts
+                    | P::ManageMesh
+                    | P::WriteNetworkPolicies
+                    | P::DeleteNetworkPolicies,
+                ) => assert_eq!(
+                    oauth_class,
+                    ThirdPartyOAuthClass::FirstPartyOnly,
+                    "privileged method {path} must be FirstPartyOnly"
+                ),
+                EveryKey
+                | Needs(
+                    P::WriteEnvironments
+                    | P::DeleteEnvironments
+                    | P::WriteSnapshots
+                    | P::DeleteSnapshots
+                    | P::WritePresets
+                    | P::DeletePresets,
+                ) => {}
+            }
+        }
+
+        // Unclassified and admin methods fail closed.
+        for path in [
+            "/codewire.v1.ApiKeyService/NoSuchMethod",
+            "/codewire.admin.v1.AdminService/GetStats",
+            "/codewire.admin.v1.AdminService/SuspendAccount",
+            "/codewire.admin.v1.BillingCatalogAdminService/UpdatePlan",
+        ] {
+            assert_eq!(
+                third_party_oauth_class(path),
+                ThirdPartyOAuthClass::FirstPartyOnly,
+                "{path} must fail closed"
+            );
+        }
+
+        // High-risk privilege-escalation, persistence, account, secret,
+        // billing, org-admin, host, mesh-admin, and audit endpoints are all
+        // blocked for third-party OAuth clients.
+        for path in [
+            "/codewire.v1.ApiKeyService/ListApiKeys",
+            "/codewire.v1.ApiKeyService/CreateApiKey",
+            "/codewire.v1.ApiKeyService/UpdateApiKey",
+            "/codewire.v1.ApiKeyService/DeleteApiKey",
+            "/codewire.console.v1.AccountService/GetGitIdentity",
+            "/codewire.console.v1.AccountService/UpdateGitIdentity",
+            "/codewire.console.v1.AccountService/GetAccountDeletionPlan",
+            "/codewire.console.v1.AccountService/DeleteAccount",
+            "/codewire.v1.AccessProfileService/ListAccessProfiles",
+            "/codewire.v1.AccessProfileService/CreateAccessProfile",
+            "/codewire.v1.CredentialService/ListCredentials",
+            "/codewire.v1.CredentialMutationService/EnrollGithub",
+            "/codewire.v1.CredentialMutationService/AddSshCredential",
+            "/codewire.v1.CredentialDelegationService/DelegateCredentials",
+            "/codewire.v1.CredentialDelegationService/FrontDoorDelegation",
+            "/codewire.v1.GithubRepositoryService/ListGithubRepositories",
+            "/codewire.v1.AuditService/ListAuditEvents",
+            "/codewire.v1.SecretService/ListUserSecrets",
+            "/codewire.v1.SecretService/SetUserSecret",
+            "/codewire.v1.SecretService/DeleteUserSecret",
+            "/codewire.v1.SecretService/ListSecrets",
+            "/codewire.v1.SecretService/SetSecret",
+            "/codewire.v1.OrganizationService/CreateOrganization",
+            "/codewire.v1.OrganizationService/DeleteOrganization",
+            "/codewire.v1.OrganizationService/CreateInvitation",
+            "/codewire.v1.OrganizationService/ListInvitations",
+            "/codewire.v1.OrganizationService/UpdateMemberRole",
+            "/codewire.v1.OrganizationService/RemoveMember",
+            "/codewire.v1.OrganizationService/AcceptInvitation",
+            "/codewire.v1.OrganizationService/ListMyInvitations",
+            "/codewire.v1.AutomationService/CreateAutomation",
+            "/codewire.v1.AutomationService/RunAutomation",
+            "/codewire.v1.AssistantChannelService/SetEnvironmentInboundChannels",
+            "/codewire.v1.OrgOtelService/UpdateOrgOtelConfig",
+            "/codewire.v1.SandboxIdentityService/MintLocalIdentityToken",
+            "/codewire.v1.SandboxIdentityService/RegisterIdentityAudience",
+            "/codewire.v1.SandboxIdentityService/ListIdentityAuditLogs",
+            "/codewire.v1.CacheService/CreateCacheOidcRule",
+            "/codewire.v1.TailscaleConnectionService/CreateTailscaleConnection",
+            "/codewire.v1.HostService/EnrollHost",
+            "/codewire.v1.HostService/GrantHost",
+            "/codewire.v1.MeshInviteService/ListMeshInvites",
+            "/codewire.v1.MeshInviteService/CreateMeshInvite",
+            "/codewire.v1.MeshNodeService/CreateMeshNodeEnrollment",
+            "/codewire.v1.MeshKeyValueService/SetMeshKeyValue",
+            "/codewire.v1.NetworkPolicyService/CreateNetworkPolicy",
+            "/codewire.v1.ArtifactService/UpdateArtifactVisibility",
+            "/codewire.v1.ArtifactService/DeleteArtifact",
+            "/codewire.console.v1.BillingService/CreateCheckoutSession",
+            "/codewire.console.v1.BillingService/AddCredit",
+            "/codewire.console.v1.BillingService/GetBillingOverview",
+            "/codewire.console.v1.BillingService/ListInvoices",
+            "/codewire.console.v1.BillingService/ListPaymentMethods",
+            "/codewire.console.v1.EnvironmentSetupService/IssueTerminalTicket",
+            "/codewire.testing.v1.PingService/AdminPing",
+        ] {
+            assert_eq!(
+                third_party_oauth_class(path),
+                ThirdPartyOAuthClass::FirstPartyOnly,
+                "{path} must be FirstPartyOnly"
+            );
+        }
+
+        // Consented sandbox and workspace management methods stay allowed.
+        for path in [
+            "/codewire.v1.OrganizationService/ListOrganizations",
+            "/codewire.v1.EnvironmentService/ListEnvironments",
+            "/codewire.v1.EnvironmentService/CreateEnvironment",
+            "/codewire.v1.EnvironmentService/GetEnvironment",
+            "/codewire.v1.EnvironmentService/StartEnvironment",
+            "/codewire.v1.EnvironmentService/StopEnvironment",
+            "/codewire.v1.EnvironmentService/DeleteEnvironment",
+            "/codewire.v1.EnvironmentService/StreamLogs",
+            "/codewire.v1.ExecService/Exec",
+            "/codewire.v1.EnvironmentSessionService/LaunchSession",
+            "/codewire.v1.EnvironmentSessionService/ListSessions",
+            "/codewire.v1.FileService/WriteFiles",
+            "/codewire.v1.FileService/ListFiles",
+            "/codewire.v1.FileService/DownloadFile",
+            "/codewire.v1.PortService/ListPorts",
+            "/codewire.v1.PortService/CreatePort",
+            "/codewire.v1.SnapshotService/CreateSnapshot",
+            "/codewire.v1.SnapshotService/ListSnapshots",
+            "/codewire.v1.CheckpointService/CreateCheckpoint",
+            "/codewire.v1.VolumeService/CreateVolume",
+            "/codewire.v1.PresetService/ListPresets",
+            "/codewire.testing.v1.PingService/Ping",
+        ] {
+            assert_eq!(
+                third_party_oauth_class(path),
+                ThirdPartyOAuthClass::Allowed,
+                "{path} should remain Allowed for third-party OAuth"
+            );
+        }
     }
 }

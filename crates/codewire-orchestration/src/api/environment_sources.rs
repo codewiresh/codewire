@@ -16,7 +16,10 @@ use codewire_platform_credentials::{
     ConfirmedWith, PersonalConfirmation, PlatformAccessProfileStore, PlatformProfileError,
 };
 use codewire_project::{CredentialBinding, ProjectSpec, SecretBindings};
-use codewire_server_core::auth::{AuthUser, CredentialContext, refuse_user_token};
+use codewire_server_core::auth::{
+    AuthUser, CredentialContext, is_third_party_oauth, refuse_user_token,
+    require_first_party_sign_in,
+};
 use codewire_server_core::org_deletion::{
     OrganizationRuntimeMutationError, run_environment_runtime_mutation,
 };
@@ -1098,15 +1101,34 @@ pub(crate) fn confirmed_with(credential: &CredentialContext) -> ConfirmedWith {
 }
 
 /// A user token never confirms personal application secrets: they reach the
-/// workload as values, which only a sign-in may allow. Every selection of
-/// them needs the confirmation (`confirm_sources`), so refusing it here
-/// refuses each one before anything is created.
+/// workload as values, which only a first-party sign-in may allow. A
+/// third-party OAuth client may never confirm personal application secrets
+/// either. Every selection of them needs the confirmation (`confirm_sources`),
+/// so refusing it here refuses each one before anything is created.
 pub(crate) fn refuse_user_token_personal_secrets(
     credential: &CredentialContext,
     confirm_personal_secrets: bool,
 ) -> AppResult<()> {
     if confirm_personal_secrets {
         refuse_user_token(credential)?;
+    }
+    Ok(())
+}
+
+/// Refuses personal source confirmations that the presented credential may not
+/// grant:
+/// - `confirm_personal_secrets` requires a first-party sign-in (refuses both
+///   `UserToken` and third-party `OidcAccessToken`);
+/// - `confirm_personal_credentials` refuses third-party `OidcAccessToken`
+///   (while continuing to allow `UserToken` as documented in AUTH-POLICY).
+pub(crate) fn refuse_disallowed_personal_confirmations(
+    credential: &CredentialContext,
+    confirm_personal_secrets: bool,
+    confirm_personal_credentials: bool,
+) -> AppResult<()> {
+    refuse_user_token_personal_secrets(credential, confirm_personal_secrets)?;
+    if confirm_personal_credentials && is_third_party_oauth(credential) {
+        require_first_party_sign_in(credential)?;
     }
     Ok(())
 }
@@ -1608,6 +1630,46 @@ mod tests {
         );
         assert!(refuse_user_token_personal_secrets(&sign_in, true).is_ok());
         assert!(refuse_user_token_personal_secrets(&user_token, false).is_ok());
+        assert!(refuse_disallowed_personal_confirmations(&user_token, false, true).is_ok());
+        assert!(refuse_disallowed_personal_confirmations(&sign_in, true, true).is_ok());
+    }
+
+    #[test]
+    fn third_party_oauth_cannot_confirm_personal_secrets_or_credentials() {
+        for client_id in [
+            "mcp_dcr_0123456789abcdef",
+            "https://third-party.example/oauth/client.json",
+        ] {
+            let third_party = CredentialContext::OidcAccessToken {
+                client_id: client_id.into(),
+                scopes: vec!["openid".into(), "codewire.api".into()],
+            };
+            let secrets_err = refuse_disallowed_personal_confirmations(&third_party, true, false)
+                .expect_err("third-party OAuth never confirms personal secrets");
+            assert!(
+                matches!(
+                    secrets_err,
+                    AppError::Coded {
+                        code: "third_party_oauth_not_allowed",
+                        ..
+                    }
+                ),
+                "{secrets_err:?}"
+            );
+            let creds_err = refuse_disallowed_personal_confirmations(&third_party, false, true)
+                .expect_err("third-party OAuth never confirms personal credentials");
+            assert!(
+                matches!(
+                    creds_err,
+                    AppError::Coded {
+                        code: "third_party_oauth_not_allowed",
+                        ..
+                    }
+                ),
+                "{creds_err:?}"
+            );
+            assert!(refuse_disallowed_personal_confirmations(&third_party, false, false).is_ok());
+        }
     }
 
     #[test]

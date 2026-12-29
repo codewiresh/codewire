@@ -206,27 +206,37 @@ impl MeshAuthorizationAdapter {
         }
     }
 
-    /// Refuses a product API key a call its permissions don't allow, with
-    /// the Connect auth layer's check and message. A session or OAuth caller
-    /// is not checked. The local adapter's one configured key stands for the
-    /// organization's owner and has no permissions to check.
+    /// Refuses a product API key a call its permissions don't allow, and
+    /// refuses a third-party OAuth client any method outside the consented
+    /// sandbox-management scope, using the Connect auth layer's shared table.
+    /// The local adapter's one configured key stands for the organization's
+    /// owner and has no permissions to check.
     pub fn require_key_permission(
         &self,
         context: &MeshAuthorizationContext,
         check: KeyCheck,
     ) -> Result<(), AppError> {
-        if matches!(self, Self::Local(_))
-            || context.credential_kind != MeshAuthorizationCredentialKind::ApiKey
-        {
+        if matches!(self, Self::Local(_)) {
             return Ok(());
         }
         let KeyCheck::Method(method) = check else {
             return Ok(());
         };
-        codewire_server_core::connect::require_key_permission(
-            &key_permissions(context),
-            method.unwrap_or_default(),
-        )
+        let path = method.unwrap_or_default();
+        if context.credential_kind == MeshAuthorizationCredentialKind::ApiKey {
+            return codewire_server_core::connect::require_key_permission(
+                &key_permissions(context),
+                path,
+            );
+        }
+        if context.credential_kind == MeshAuthorizationCredentialKind::OauthBearer
+            && let Some(admission) = context.carried_admission.as_option()
+            && !admission.client_id.is_empty()
+            && !codewire_server_core::auth::is_native_client(&admission.client_id)
+        {
+            return codewire_server_core::connect::require_third_party_oauth_method(path);
+        }
+        Ok(())
     }
 }
 
@@ -595,5 +605,73 @@ mod tests {
             .expect("encoded forwarded authorization");
         assert_eq!(decoded, raw_credential.as_bytes());
         assert!(headers.get(FORWARDED_SESSION_HEADER).is_none());
+    }
+
+    #[test]
+    fn third_party_oauth_cannot_call_privileged_mesh_methods() {
+        let adapter = MeshAuthorizationAdapter::Hosted(MeshAuthorizationClient {
+            url: "https://localhost:8088".into(),
+            hmac_secret: "synthetic".into(),
+            tls_roots: std::path::PathBuf::new(),
+        });
+        let oauth_ctx = |client_id: &str| MeshAuthorizationContext {
+            principal_kind: MeshAuthorizationPrincipalKind::User.into(),
+            credential_kind: MeshAuthorizationCredentialKind::OauthBearer.into(),
+            carried_admission: Some(
+                codewire_proto::codewire::internal::v1::MeshCarriedAdmission {
+                    client_id: client_id.into(),
+                    ..Default::default()
+                },
+            )
+            .into(),
+            ..Default::default()
+        };
+
+        for third_party in [
+            "mcp_dcr_0123456789abcdef",
+            "https://third-party.example/oauth/client.json",
+        ] {
+            let ctx = oauth_ctx(third_party);
+            for blocked in [
+                "/codewire.v1.MeshInviteService/CreateMeshInvite",
+                "/codewire.v1.MeshInviteService/ListMeshInvites",
+                "/codewire.v1.MeshNodeService/CreateMeshNodeEnrollment",
+                "/codewire.v1.MeshKeyValueService/SetMeshKeyValue",
+                "/codewire.v1.MeshGroupService/CreateMeshGroup",
+                "/codewire.v1.MeshNetworkService/DeleteMeshNetwork",
+            ] {
+                let err = adapter
+                    .require_key_permission(&ctx, KeyCheck::Method(Some(blocked)))
+                    .expect_err("third-party OAuth must be refused privileged Mesh methods");
+                assert!(
+                    matches!(
+                        err,
+                        AppError::Coded {
+                            code: "third_party_oauth_not_allowed",
+                            ..
+                        }
+                    ),
+                    "{blocked}: {err:?}"
+                );
+            }
+            assert!(
+                adapter
+                    .require_key_permission(
+                        &ctx,
+                        KeyCheck::Method(Some("/codewire.v1.MeshNetworkService/ListMeshNetworks")),
+                    )
+                    .is_ok()
+            );
+        }
+
+        let native = oauth_ctx("codewire-cli");
+        assert!(
+            adapter
+                .require_key_permission(
+                    &native,
+                    KeyCheck::Method(Some("/codewire.v1.MeshInviteService/CreateMeshInvite")),
+                )
+                .is_ok()
+        );
     }
 }

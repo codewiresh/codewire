@@ -15,7 +15,7 @@ mod method_classes;
 pub(super) use key_audit::{
     ApiKeyRefusal, DEFAULT_AUDIT_WRITE_TIMEOUT, KeyRefusalReason, record_api_key_refused,
 };
-use method_classes::{MethodClass, method_class};
+use method_classes::{MethodClass, ThirdPartyOAuthClass, method_class, third_party_oauth_class};
 
 /// Caller admitted by [`admit`].
 pub(super) enum AdmittedCaller {
@@ -152,6 +152,10 @@ pub(super) async fn admit(
                     });
                     (error, Some(refusal))
                 })
+        } else if crate::auth::is_third_party_oauth(&auth.credential) {
+            require_third_party_oauth_method(path)
+                .err()
+                .map(|error| (error, None))
         } else {
             None
         };
@@ -239,6 +243,25 @@ async fn admit_service_account(
 /// Mesh runs it too, for the Mesh methods it serves behind its own auth.
 pub fn require_key_permission(permissions: &ApiKeyPermissions, path: &str) -> Result<(), AppError> {
     check_key_permission(permissions, path).map_err(|(_, error)| error)
+}
+
+/// Refuses a third-party OAuth client (`OidcAccessToken` whose `client_id` is
+/// not in [`crate::auth::NATIVE_CLIENTS`]) any method outside the consented
+/// sandbox-management scope (`method_classes`). Fails closed for unclassified
+/// methods. Mesh runs it too for the Mesh methods it serves behind its own
+/// auth.
+pub fn require_third_party_oauth_method(path: &str) -> Result<(), AppError> {
+    match third_party_oauth_class(path) {
+        ThirdPartyOAuthClass::Allowed => Ok(()),
+        ThirdPartyOAuthClass::FirstPartyOnly => Err(AppError::Coded {
+            status: http::StatusCode::FORBIDDEN,
+            code: "third_party_oauth_not_allowed",
+            detail: format!(
+                "a third-party OAuth client cannot call {path}; use a first-party sign-in instead"
+            )
+            .into(),
+        }),
+    }
 }
 
 fn check_key_permission(

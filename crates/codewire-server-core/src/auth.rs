@@ -62,6 +62,40 @@ pub use session_mutation_authority::{
 /// Published browser session cookie name.
 pub const SESSION_COOKIE_NAME: &str = "codewire.session_token";
 
+/// First-party Codewire native OAuth clients (`cw`, Desktop, iOS).
+///
+/// Only browser sessions and OAuth access tokens issued to one of these
+/// clients represent a first-party interactive sign-in; tokens issued to any
+/// other client (such as dynamically registered `mcp_dcr_*` or CIMD
+/// `https://...` clients) are confined to the consented sandbox-management
+/// scope.
+pub const NATIVE_CLIENTS: [&str; 3] = ["codewire-cli", "codewire-desktop", "codewire-ios"];
+
+/// Returns `true` when `client_id` is one of Codewire's first-party native
+/// OAuth clients.
+pub fn is_native_client(client_id: &str) -> bool {
+    NATIVE_CLIENTS.contains(&client_id)
+}
+
+/// Returns `true` when `credential` is an OIDC access token issued to a
+/// third-party (non-native) OAuth client.
+pub fn is_third_party_oauth(credential: &CredentialContext) -> bool {
+    matches!(
+        credential,
+        CredentialContext::OidcAccessToken { client_id, .. } if !is_native_client(client_id)
+    )
+}
+
+/// Returns `true` when `credential` represents a first-party interactive
+/// sign-in (a browser session cookie or a native OAuth client access token).
+pub fn is_first_party_sign_in(credential: &CredentialContext) -> bool {
+    match credential {
+        CredentialContext::SessionCookie { .. } => true,
+        CredentialContext::OidcAccessToken { client_id, .. } => is_native_client(client_id),
+        CredentialContext::ApiKey { .. } | CredentialContext::UserToken { .. } => false,
+    }
+}
+
 /// Baseline OAuth capability required when an OIDC access token calls a
 /// Codewire product API. Identity-only scopes remain valid at OIDC/UserInfo
 /// endpoints but confer no product authority.
@@ -609,18 +643,51 @@ pub(crate) fn require_product_access(auth: &Authentication) -> Result<(), AppErr
     Ok(())
 }
 
-/// Refuses a user token what AUTH-POLICY reserves for a sign-in: making an
-/// API key and deleting the account (#5688). Sign-in methods and second
+/// Refuses a user token or third-party OAuth client what AUTH-POLICY reserves
+/// for a first-party sign-in: making an API key, deleting the account, and
+/// confirming personal application secrets (#5688). Sign-in methods and second
 /// factors are browser-session routes, which never admit a bearer.
 pub fn refuse_user_token(credential: &CredentialContext) -> Result<(), AppError> {
-    if matches!(credential, CredentialContext::UserToken { .. }) {
-        return Err(AppError::Coded {
-            status: axum::http::StatusCode::FORBIDDEN,
-            code: "user_token_not_allowed",
-            detail: "a user token can't do this; sign in with `cw login` or the dashboard".into(),
-        });
+    match credential {
+        CredentialContext::UserToken { .. } => Err(user_token_not_allowed()),
+        CredentialContext::OidcAccessToken { client_id, .. } if !is_native_client(client_id) => {
+            Err(third_party_oauth_not_allowed())
+        }
+        CredentialContext::SessionCookie { .. }
+        | CredentialContext::OidcAccessToken { .. }
+        | CredentialContext::ApiKey { .. } => Ok(()),
     }
-    Ok(())
+}
+
+/// Requires a first-party user sign-in (browser session cookie or a native
+/// OAuth client in [`NATIVE_CLIENTS`]). Refuses user tokens, API keys, and
+/// third-party OAuth clients.
+pub fn require_first_party_sign_in(credential: &CredentialContext) -> Result<(), AppError> {
+    match credential {
+        CredentialContext::SessionCookie { .. } => Ok(()),
+        CredentialContext::OidcAccessToken { client_id, .. } if is_native_client(client_id) => {
+            Ok(())
+        }
+        CredentialContext::OidcAccessToken { .. } => Err(third_party_oauth_not_allowed()),
+        CredentialContext::UserToken { .. } => Err(user_token_not_allowed()),
+        CredentialContext::ApiKey { .. } => Err(api_key_scope_violation()),
+    }
+}
+
+fn user_token_not_allowed() -> AppError {
+    AppError::Coded {
+        status: axum::http::StatusCode::FORBIDDEN,
+        code: "user_token_not_allowed",
+        detail: "a user token can't do this; sign in with `cw login` or the dashboard".into(),
+    }
+}
+
+pub(crate) fn third_party_oauth_not_allowed() -> AppError {
+    AppError::Coded {
+        status: axum::http::StatusCode::FORBIDDEN,
+        code: "third_party_oauth_not_allowed",
+        detail: "a third-party OAuth client cannot perform this action; use a first-party sign-in instead".into(),
+    }
 }
 
 fn insufficient_scope() -> AppError {
@@ -1070,6 +1137,9 @@ async fn authenticate_oidc_access_token(
                 captured_monotonic,
                 captured_wall,
             )?;
+            // Only first-party native clients may carry platform administrator
+            // authority; third-party OAuth clients never inherit `is_admin`.
+            let is_admin = is_admin && is_native_client(&client_id);
             Some(Authentication {
                 oauth_bearer_authority: Some(authority),
                 user: AuthUser {
@@ -1113,6 +1183,34 @@ mod tests {
                 ..
             })
         ));
+        for client_id in [
+            "mcp_dcr_0123456789abcdef",
+            "https://third-party.example/oauth/client.json",
+            "third-party-client",
+        ] {
+            let third_party = CredentialContext::OidcAccessToken {
+                client_id: client_id.into(),
+                scopes: vec!["openid".into(), PRODUCT_API_SCOPE.into()],
+            };
+            assert!(is_third_party_oauth(&third_party));
+            assert!(!is_first_party_sign_in(&third_party));
+            assert!(matches!(
+                refuse_user_token(&third_party),
+                Err(AppError::Coded {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "third_party_oauth_not_allowed",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                require_first_party_sign_in(&third_party),
+                Err(AppError::Coded {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "third_party_oauth_not_allowed",
+                    ..
+                })
+            ));
+        }
         for credential in [
             CredentialContext::SessionCookie {
                 session_id: "session".into(),
@@ -1121,9 +1219,36 @@ mod tests {
                 client_id: "codewire-cli".into(),
                 scopes: vec![PRODUCT_API_SCOPE.into()],
             },
+            CredentialContext::OidcAccessToken {
+                client_id: "codewire-desktop".into(),
+                scopes: vec![PRODUCT_API_SCOPE.into()],
+            },
+            CredentialContext::OidcAccessToken {
+                client_id: "codewire-ios".into(),
+                scopes: vec![PRODUCT_API_SCOPE.into()],
+            },
         ] {
+            assert!(!is_third_party_oauth(&credential));
+            assert!(is_first_party_sign_in(&credential));
             assert!(refuse_user_token(&credential).is_ok());
+            assert!(require_first_party_sign_in(&credential).is_ok());
         }
+        let api_key = CredentialContext::ApiKey {
+            key_id: "key-1".into(),
+            key_name: None,
+            scopes: Vec::new(),
+            permissions: ApiKeyPermissions::All,
+        };
+        assert!(!is_third_party_oauth(&api_key));
+        assert!(!is_first_party_sign_in(&api_key));
+        assert!(matches!(
+            require_first_party_sign_in(&api_key),
+            Err(AppError::Coded {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "api_key_scope_violation",
+                ..
+            })
+        ));
     }
 
     #[test]

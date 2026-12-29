@@ -798,6 +798,7 @@ mod sandbox;
 
 pub use admission::{
     AdmissionRecheck, admit_environment_stream, admit_stream, require_key_permission,
+    require_third_party_oauth_method,
 };
 #[cfg(test)]
 use private_hop::{ForwardedCredential, RedactedCredential};

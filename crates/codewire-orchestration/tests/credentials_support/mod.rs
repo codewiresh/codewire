@@ -294,7 +294,7 @@ async fn seed(db: &PgPool) -> Result<()> {
     .bind(ALICE)
     .execute(db)
     .await?;
-    sqlx::query("INSERT INTO oidc_clients(id,name,application_type,auth_method,redirect_uris) VALUES ('metadata-client','Metadata fixture','native','none','{}')")
+    sqlx::query("INSERT INTO oidc_clients(id,name,application_type,auth_method,redirect_uris) VALUES ('codewire-cli','Metadata fixture','native','none','{}') ON CONFLICT (id) DO NOTHING")
         .execute(db).await?;
     for (token, user, scope, lifetime) in [
         (raw(ALICE), ALICE, "codewire.api", 3600_i32),
@@ -312,7 +312,7 @@ async fn seed(db: &PgPool) -> Result<()> {
             3600,
         ),
     ] {
-        sqlx::query("INSERT INTO oidc_access_tokens(token_hash,client_id,user_id,scopes,expires_at) VALUES ($1,'metadata-client',$2,ARRAY[$3::text],now()+$4*interval '1 second')")
+        sqlx::query("INSERT INTO oidc_access_tokens(token_hash,client_id,user_id,scopes,expires_at) VALUES ($1,'codewire-cli',$2,ARRAY[$3::text],now()+$4*interval '1 second')")
             .bind(hash_oauth_token(&token)).bind(user).bind(scope).bind(lifetime).execute(db).await?;
     }
     sqlx::query("INSERT INTO sessions(id,user_id,token_hash,expires_at) VALUES ('metadata-session',$1,$2,now()+interval '1 hour')")

@@ -447,7 +447,8 @@ async fn seed(db: &PgPool) -> Result<()> {
     }
     sqlx::query(
         "INSERT INTO oidc_clients(id,name,application_type,auth_method,redirect_uris) \
-        VALUES ('profile-client','Synthetic profile client','native','none','{}')",
+        VALUES ('codewire-cli','Synthetic profile client','native','none','{}') \
+        ON CONFLICT (id) DO NOTHING",
     )
     .execute(db)
     .await?;
@@ -458,7 +459,7 @@ async fn seed(db: &PgPool) -> Result<()> {
     ] {
         sqlx::query(
             "INSERT INTO oidc_access_tokens(token_hash,client_id,user_id,scopes,expires_at) \
-            VALUES ($1,'profile-client',$2,ARRAY['codewire.api'],now()+$3*interval '1 second')",
+            VALUES ($1,'codewire-cli',$2,ARRAY['codewire.api'],now()+$3*interval '1 second')",
         )
         .bind(hash_oauth_token(&raw))
         .bind(user)

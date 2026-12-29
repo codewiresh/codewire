@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 pub const ALICE: &str = "mutation-alice";
 pub const BOB: &str = "mutation-bob";
-pub const CLIENT: &str = "mutation-client";
+pub const CLIENT: &str = "codewire-cli";
 pub const ACCESS: &str = "private-mutation-access-canary";
 pub const REFRESH: &str = "private-mutation-refresh-canary";
 pub const SESSION: &str = "private-mutation-session-canary";
@@ -890,7 +890,8 @@ async fn seed(pool: &PgPool) -> Result<()> {
     }
     sqlx::query(
         "INSERT INTO oidc_clients(id,name,application_type,auth_method,redirect_uris) \
-        VALUES ($1,'Synthetic mutation client','native','none','{}')",
+        VALUES ($1,'Synthetic mutation client','native','none','{}') \
+        ON CONFLICT (id) DO NOTHING",
     )
     .bind(CLIENT)
     .execute(pool)

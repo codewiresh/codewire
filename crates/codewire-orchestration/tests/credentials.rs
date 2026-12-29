@@ -198,10 +198,10 @@ async fn public_credentials_restricted_login_has_no_material_lifecycle_or_helper
         sqlx::query("UPDATE platform_credentials SET provider='synthetic-metadata-canary-invalid' WHERE id=$1").bind(ALICE_CREDENTIAL).execute(&h.db).await?;
         h.error("GetCredential", Auth::Alice, json!({"credentialId":ALICE_CREDENTIAL}), "unavailable").await?;
         sqlx::query("UPDATE platform_credentials SET provider='openai' WHERE id=$1").bind(ALICE_CREDENTIAL).execute(&h.db).await?;
-        sqlx::query("UPDATE oidc_clients SET disabled=true WHERE id='metadata-client'").execute(&h.db).await?;
+        sqlx::query("UPDATE oidc_clients SET disabled=true WHERE id='codewire-cli'").execute(&h.db).await?;
         h.error("ListCredentials", Auth::Alice, json!({}), "unauthenticated").await?;
         h.ok("ListCredentials", Auth::Cookie, json!({})).await?;
-        sqlx::query("UPDATE oidc_clients SET disabled=false WHERE id='metadata-client'").execute(&h.db).await?;
+        sqlx::query("UPDATE oidc_clients SET disabled=false WHERE id='codewire-cli'").execute(&h.db).await?;
         sqlx::query("DELETE FROM oidc_access_tokens WHERE user_id=$1").bind(ALICE).execute(&h.db).await?;
         h.error("ListCredentials", Auth::Alice, json!({}), "unauthenticated").await?;
         sqlx::query("DELETE FROM sessions WHERE id='metadata-session'").execute(&h.db).await?;

@@ -88,7 +88,7 @@ impl AccountService for AccountConnectService {
         request: ServiceRequest<'_, DeleteAccountRequest>,
     ) -> ServiceResult<DeleteAccountResponse> {
         let user = auth_user(&ctx)?.clone();
-        codewire_server_core::auth::refuse_user_token(auth_context(&ctx)?)
+        codewire_server_core::auth::require_first_party_sign_in(auth_context(&ctx)?)
             .map_err(|error| rpc_app_error(&error, &ctx))?;
         let request = request.view();
         let operation = service::delete_account(&self.state, &user, request.confirm_email)
@@ -171,5 +171,26 @@ mod tests {
             info.metadata.get("request_id").map(String::as_str),
             Some("req_account")
         );
+    }
+
+    #[test]
+    fn third_party_oauth_is_refused_by_first_party_account_boundary() {
+        for client_id in [
+            "mcp_dcr_0123456789abcdef",
+            "https://third-party.example/oauth/client.json",
+        ] {
+            let credential = codewire_server_core::auth::CredentialContext::OidcAccessToken {
+                client_id: client_id.into(),
+                scopes: vec!["openid".into(), "codewire.api".into()],
+            };
+            let error = codewire_server_core::auth::require_first_party_sign_in(&credential)
+                .expect_err("third-party OAuth clients cannot call AccountService.DeleteAccount");
+            let rendered = ConnectError::from_app_error(&error, Some("req_delete_account"));
+            assert_eq!(rendered.code, ConnectCode::PermissionDenied);
+            let ConnectErrorDetail::ErrorInfo(info) = &rendered.details[0] else {
+                panic!("expected ErrorInfo detail");
+            };
+            assert_eq!(info.reason, "THIRD_PARTY_OAUTH_NOT_ALLOWED");
+        }
     }
 }

@@ -62,7 +62,7 @@ impl ApiKeyService for ApiKeyConnectService {
         request: ServiceRequest<'_, CreateApiKeyRequest>,
     ) -> ServiceResult<CreateApiKeyResponse> {
         let user = auth_user(&ctx)?.clone();
-        codewire_server_core::auth::refuse_user_token(auth_context(&ctx)?)
+        codewire_server_core::auth::require_first_party_sign_in(auth_context(&ctx)?)
             .map_err(|err| rpc_app_error(&err, &ctx))?;
         let request = request.view();
         let permissions = validate_create(
@@ -318,6 +318,65 @@ mod tests {
             String::from_utf8_lossy(&info).contains("USER_TOKEN_NOT_ALLOWED"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn third_party_oauth_client_is_refused_making_a_key() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use codewire_server_core::auth::{AuthUser, CredentialContext};
+        use codewire_server_core::connect::connect_router;
+        use tower::ServiceExt as _;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        for client_id in [
+            "mcp_dcr_0123456789abcdef",
+            "https://third-party.example/oauth/client.json",
+        ] {
+            let mut request = Request::post("/codewire.v1.ApiKeyService/CreateApiKey")
+                .header("content-type", "application/json")
+                .header("connect-protocol-version", "1")
+                .body(Body::from(r#"{"orgId":"org-one","name":"ci"}"#))
+                .unwrap();
+            request.extensions_mut().insert(AuthUser {
+                user_id: "synthetic-user".into(),
+                org_id: None,
+                is_admin: false,
+                via_api_key: false,
+            });
+            request
+                .extensions_mut()
+                .insert(CredentialContext::OidcAccessToken {
+                    client_id: client_id.into(),
+                    scopes: vec!["openid".into(), "codewire.api".into()],
+                });
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect_router(router(pool.clone())).oneshot(request),
+            )
+            .await
+            .expect("refused before any database access")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "permission_denied", "{body}");
+            use base64::Engine as _;
+            let info = base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(
+                    body["details"][0]["value"]
+                        .as_str()
+                        .unwrap()
+                        .trim_end_matches('='),
+                )
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&info).contains("THIRD_PARTY_OAUTH_NOT_ALLOWED"),
+                "{body}"
+            );
+        }
     }
 
     #[test]

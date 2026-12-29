@@ -68,6 +68,17 @@ workspace daemon uses to fetch its binding.
 - An OAuth credential without exact `codewire.api` may use the identity
   endpoints its scopes permit, but product calls fail with REST `403` /
   Connect `permission_denied`.
+- A third-party OAuth client (`OidcAccessToken` whose `client_id` is not one of
+  Codewire's first-party native clients: `codewire-cli`, `codewire-desktop`,
+  `codewire-ios`) is confined to the consented sandbox and workspace management
+  scope. It never inherits its user's global-admin authority (`is_admin` is
+  forced `false`), and `ConnectAuthLayer` (and Mesh's authorization adapter)
+  fails closed with `403` / `permission_denied` (`third_party_oauth_not_allowed`)
+  on any unclassified method, every `NeverKey` method, every organization
+  security/member/secret/host/mesh/network-policy mutation, sensitive audit/API-key/billing/identity
+  reads, and personal secret or personal credential confirmation on environment
+  create/fork/source-update. Only browser sessions and first-party native OAuth
+  clients satisfy the first-party sign-in boundary.
 - An OIDC authorization request with `prompt=login`, or with a `max_age`
   shorter than the age of the browser session's sign-in, gets a code only
   after a fresh sign-in (OIDC Core, "Authentication Request"). The provider

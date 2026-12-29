@@ -82,10 +82,6 @@ fn not_found() -> AppError {
     AppError::NotFound("environment not found".into())
 }
 
-/// The OAuth clients that are Codewire's own apps, with which a person signs
-/// in themselves: `cw`, the desktop app and the iOS app.
-const NATIVE_CLIENTS: [&str; 3] = ["codewire-cli", "codewire-desktop", "codewire-ios"];
-
 /// A person reads the log with their own sign-in: a browser session, an API
 /// key, or a token issued to one of Codewire's own apps. A user token acts as
 /// the sign-in it was exchanged from (#5688). A token issued to any other
@@ -96,7 +92,7 @@ pub fn require_reader_credential(credential: &CredentialContext) -> AppResult<()
         CredentialContext::SessionCookie { .. } | CredentialContext::ApiKey { .. } => Ok(()),
         CredentialContext::OidcAccessToken { client_id, .. }
         | CredentialContext::UserToken { client_id, .. }
-            if NATIVE_CLIENTS.contains(&client_id.as_str()) =>
+            if codewire_server_core::auth::is_native_client(client_id) =>
         {
             Ok(())
         }
