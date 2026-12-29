@@ -22,6 +22,8 @@ pub mod hosted_guest_golden;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_launcher;
 #[cfg(feature = "hosted-guest")]
+pub mod hosted_guest_oci_layer_singleflight;
+#[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_oci_preseed;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest_oci_pull;

@@ -59,8 +59,13 @@ use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
     spawn_unprivileged_supervisor as spawn_supervisor_pair, stop_supervisor_child_with_timeout,
 };
+use crate::hosted_guest_oci_layer_singleflight::{
+    ErofsLayerSingleflight, MAX_SCHEDULER_HINT_CACHED_OCI_IMAGES,
+    collect_bounded_cached_oci_images, is_erofs_layer_cached, resolve_zot_erofs_layer_keys,
+};
 use crate::hosted_guest_oci_preseed::{
-    OciPreseedConfig, OciPreseedState, head_zot_manifest_digest, swap_oci_cache_dir,
+    OciPreseedConfig, OciPreseedState, head_zot_manifest_digest, run_bounded_parallel,
+    swap_oci_cache_dir,
 };
 use crate::hosted_guest_oci_pull::{
     CW_METAL_EROFS_LAYERS_ENABLED_ENV, CW_METAL_WARM_PULL_VM_ENABLED_ENV, ParkedPullVm,
@@ -1071,8 +1076,11 @@ struct OciImageCacheState {
     staging_root: PathBuf,
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    erofs_singleflight: ErofsLayerSingleflight,
+    zot_http_client: reqwest::Client,
     active_leases: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
+    ready_refs: Mutex<HashMap<String, String>>,
     erofs_max_entries: usize,
     erofs_max_bytes: u64,
     next_seq: AtomicU64,
@@ -1085,8 +1093,11 @@ impl OciImageCacheState {
             staging_root,
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
+            erofs_singleflight: ErofsLayerSingleflight::new(),
+            zot_http_client: reqwest::Client::new(),
             active_leases: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_entries)),
+            ready_refs: Mutex::new(HashMap::new()),
             erofs_max_entries: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
             erofs_max_bytes: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
             next_seq: AtomicU64::new(0),
@@ -1103,27 +1114,69 @@ impl OciImageCacheState {
     }
 
     fn rehydrate_from_disk(&self) -> usize {
+        let mut discovered_refs = HashMap::new();
         let keys = scan_rehydratable_cache_dirs(&self.cache_root, |key, dir| {
-            key.len() == 64
+            let valid_key = key.len() == 64
                 && key
                     .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && codewire_local_vmm::image_disk::admit_custom(dir, None).is_ok()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !valid_key {
+                return false;
+            }
+            match codewire_local_vmm::image_disk::admit_custom(dir, None) {
+                Ok(admitted) => {
+                    discovered_refs.insert(key.to_owned(), admitted.record.image_reference);
+                    true
+                }
+                Err(_) => false,
+            }
         });
         let evicted = {
             let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
             lru.rehydrate_oldest_first(keys);
             lru.evict_excess(&HashSet::new())
         };
-        for evicted_key in evicted {
-            let dir = self.dir_for_key(&evicted_key);
+        for evicted_key in &evicted {
+            discovered_refs.remove(evicted_key);
+            let dir = self.dir_for_key(evicted_key);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&dir);
+        }
+        {
+            let mut refs = self
+                .ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            refs.extend(discovered_refs);
+            for evicted_key in &evicted {
+                refs.remove(evicted_key);
+            }
         }
         self.lru
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    fn record_ready_ref(&self, key: &str, image_ref: String) {
+        self.ready_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), image_ref);
+    }
+
+    fn ready_image_refs_mru(&self) -> Vec<String> {
+        let keys: Vec<String> = {
+            let lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.iter_mru_first().map(str::to_owned).collect()
+        };
+        let refs = self
+            .ready_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        keys.into_iter()
+            .filter_map(|key| refs.get(&key).cloned())
+            .collect()
     }
 
     fn acquire_lease_for_cached(&self, cached: &CachedOciImage) -> Option<ActiveKeyLeaseGuard<'_>> {
@@ -1183,6 +1236,10 @@ impl OciImageCacheState {
             let Some(key) = victim else {
                 break;
             };
+            self.ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
             let dir = self.dir_for_key(&key);
             let bytes = dir_disk_bytes_no_follow(&dir);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
@@ -1254,6 +1311,7 @@ impl OciImageCacheState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .touch(key);
+        self.record_ready_ref(key, record.image_reference.clone());
         Some(CachedOciImage {
             cache_dir: dir,
             image_ref: record.image_reference,
@@ -1296,6 +1354,15 @@ impl OciImageCacheState {
             lru.touch(key);
             lru.evict_excess(&protected)
         };
+        if !evicted.is_empty() {
+            let mut refs = self
+                .ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for evicted_key in &evicted {
+                refs.remove(evicted_key);
+            }
+        }
         for evicted_key in &evicted {
             let dir = self.dir_for_key(evicted_key);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
@@ -1490,6 +1557,7 @@ struct GoldenSnapshotState {
     in_flight: Mutex<HashSet<String>>,
     active_restores: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
+    ready_refs: Mutex<HashMap<String, String>>,
     sealed_handles: SealedGoldenHandleCache,
     capture_notify: Notify,
 }
@@ -1510,6 +1578,7 @@ impl GoldenSnapshotState {
             in_flight: Mutex::new(HashSet::new()),
             active_restores: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_dynamic_entries)),
+            ready_refs: Mutex::new(HashMap::new()),
             sealed_handles: SealedGoldenHandleCache::default(),
             capture_notify: Notify::new(),
         };
@@ -1525,23 +1594,68 @@ impl GoldenSnapshotState {
     }
 
     fn rehydrate_from_disk(&self) -> usize {
-        let keys = scan_rehydratable_cache_dirs(&self.golden_root, |_key, dir| {
-            dir.join(GOLDEN_MANIFEST_FILE).is_file()
+        let mut discovered_refs = HashMap::new();
+        let keys = scan_rehydratable_cache_dirs(&self.golden_root, |key, dir| {
+            let manifest_path = dir.join(GOLDEN_MANIFEST_FILE);
+            if !manifest_path.is_file() {
+                return false;
+            }
+            if let Ok(raw) = fs::read(&manifest_path)
+                && let Ok(manifest) = serde_json::from_slice::<GoldenSnapshotManifest>(&raw)
+                && !manifest.workspace_image.trim().is_empty()
+            {
+                discovered_refs.insert(key.to_owned(), manifest.workspace_image);
+            }
+            true
         });
         let evicted = {
             let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
             lru.rehydrate_oldest_first(keys);
             lru.evict_excess(&HashSet::new())
         };
-        for evicted_key in evicted {
-            let dir = self.snapshot_dir(&evicted_key);
+        for evicted_key in &evicted {
+            discovered_refs.remove(evicted_key);
+            let dir = self.snapshot_dir(evicted_key);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&dir);
+        }
+        {
+            let mut refs = self
+                .ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            refs.extend(discovered_refs);
+            for evicted_key in &evicted {
+                refs.remove(evicted_key);
+            }
         }
         self.lru
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    fn record_ready_ref(&self, key: &str, workspace_image: String) {
+        if !workspace_image.trim().is_empty() {
+            self.ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key.to_owned(), workspace_image);
+        }
+    }
+
+    fn ready_image_refs_mru(&self) -> Vec<String> {
+        let keys: Vec<String> = {
+            let lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.iter_mru_first().map(str::to_owned).collect()
+        };
+        let refs = self
+            .ready_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        keys.into_iter()
+            .filter_map(|key| refs.get(&key).cloned())
+            .collect()
     }
 
     fn acquire_restore_lease(&self, key: &str) -> ActiveKeyLeaseGuard<'_> {
@@ -1563,6 +1677,10 @@ impl GoldenSnapshotState {
                 .evict_one_lru(&protected)?
         };
         self.sealed_handles.remove(&key);
+        self.ready_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
         let dir = self.snapshot_dir(&key);
         let bytes = dir_disk_bytes_no_follow(&dir);
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
@@ -1598,6 +1716,15 @@ impl GoldenSnapshotState {
         let keep = lru.keep_set(&protected);
         for key in &evicted {
             self.sealed_handles.remove(key);
+        }
+        if !evicted.is_empty() {
+            let mut refs = self
+                .ready_refs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for key in &evicted {
+                refs.remove(key);
+            }
         }
         (evicted, keep)
     }
@@ -2799,6 +2926,10 @@ impl HostedGuestVmmBackend {
                         ))
                     })?;
                     golden.sealed_handles.insert(key.to_owned(), sealed_handle);
+                    let workspace_image = custom
+                        .map(|cached| cached.image_ref.clone())
+                        .unwrap_or_else(|| self.config.workspace_image.clone());
+                    golden.record_ready_ref(key, workspace_image);
                 }
                 tracing::info!(
                     ?shape,
@@ -3169,96 +3300,122 @@ impl HostedGuestVmmBackend {
             return;
         };
 
-        for normalized_ref in &self.oci_preseed.config.images {
-            let key = OciImageCacheState::key_for(normalized_ref);
-            let is_cached = self
-                .oci_image_cache
-                .load_ready(&key, normalized_ref)
-                .is_some();
+        let images = self.oci_preseed.config.images.clone();
+        let concurrency = self.oci_preseed.config.concurrency;
+        run_bounded_parallel(images, concurrency, |normalized_ref| {
+            let egress_token = egress_token.clone();
+            async move {
+                self.preseed_single_oci_image(
+                    &normalized_ref,
+                    http_client,
+                    mirror_addr,
+                    check_digest_refresh,
+                    pod_uid,
+                    &egress_token,
+                )
+                .await;
+            }
+        })
+        .await;
+    }
 
-            let latest_digest = match mirror_addr {
-                Some(addr) => head_zot_manifest_digest(http_client, addr, normalized_ref).await,
-                None => None,
-            };
+    async fn preseed_single_oci_image(
+        &self,
+        normalized_ref: &str,
+        http_client: &reqwest::Client,
+        mirror_addr: Option<SocketAddrV4>,
+        check_digest_refresh: bool,
+        pod_uid: uuid::Uuid,
+        egress_token: &str,
+    ) {
+        let key = OciImageCacheState::key_for(normalized_ref);
+        let is_cached = self
+            .oci_image_cache
+            .load_ready(&key, normalized_ref)
+            .is_some();
 
-            let needs_refresh = if !is_cached {
-                false
-            } else if check_digest_refresh {
-                match (&latest_digest, self.oci_preseed.last_digest(normalized_ref)) {
-                    (Some(latest), Some(prev)) if latest != &prev => {
-                        tracing::info!(
-                            image = %normalized_ref,
-                            old_digest = %prev,
-                            new_digest = %latest,
-                            "Zot mirror tag digest changed; refreshing cached OCI image via Phase-1 KVM VM"
-                        );
-                        true
-                    }
-                    (Some(latest), None) => {
-                        self.oci_preseed
-                            .record_digest(normalized_ref, latest.clone());
-                        false
-                    }
-                    _ => false,
+        let latest_digest = match mirror_addr {
+            Some(addr) => head_zot_manifest_digest(http_client, addr, normalized_ref).await,
+            None => None,
+        };
+
+        let needs_refresh = if !is_cached {
+            false
+        } else if check_digest_refresh {
+            match (&latest_digest, self.oci_preseed.last_digest(normalized_ref)) {
+                (Some(latest), Some(prev)) if latest != &prev => {
+                    tracing::info!(
+                        image = %normalized_ref,
+                        old_digest = %prev,
+                        new_digest = %latest,
+                        "Zot mirror tag digest changed; refreshing cached OCI image via Phase-1 KVM VM"
+                    );
+                    true
                 }
-            } else {
-                if let Some(latest) = &latest_digest {
+                (Some(latest), None) => {
                     self.oci_preseed
                         .record_digest(normalized_ref, latest.clone());
+                    false
                 }
-                false
-            };
-
-            if is_cached && !needs_refresh {
-                if !check_digest_refresh
-                    && let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref)
-                {
-                    let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
-                    if warmup.any_activity() {
-                        tracing::info!(
-                            image = %cached.image_ref,
-                            build_id = %cached.build_id,
-                            golden_enqueued = warmup.golden_enqueued,
-                            warm_targets_registered = warmup.warm_targets_registered,
-                            warm_targets_deferred_admission = warmup.warm_targets_deferred_admission,
-                            warm_targets_skipped_lru_full = warmup.warm_targets_skipped_lru_full,
-                            "warmed pre-existing cached OCI base image on boot"
-                        );
-                    }
-                }
-                continue;
+                _ => false,
             }
+        } else {
+            if let Some(latest) = &latest_digest {
+                self.oci_preseed
+                    .record_digest(normalized_ref, latest.clone());
+            }
+            false
+        };
 
-            let started = Instant::now();
-            match self
-                .preseed_or_refresh_oci_image(normalized_ref, pod_uid, &egress_token, needs_refresh)
-                .await
+        if is_cached && !needs_refresh {
+            if !check_digest_refresh
+                && let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref)
             {
-                Ok(cached) => {
-                    if let Some(latest) = latest_digest {
-                        self.oci_preseed.record_digest(normalized_ref, latest);
-                    }
-                    let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
+                let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
+                if warmup.any_activity() {
                     tracing::info!(
                         image = %cached.image_ref,
                         build_id = %cached.build_id,
-                        refreshed = needs_refresh,
-                        elapsed_ms = started.elapsed().as_millis() as u64,
                         golden_enqueued = warmup.golden_enqueued,
                         warm_targets_registered = warmup.warm_targets_registered,
                         warm_targets_deferred_admission = warmup.warm_targets_deferred_admission,
                         warm_targets_skipped_lru_full = warmup.warm_targets_skipped_lru_full,
-                        "pre-seeded OCI base image via disposable Phase-1 KVM VM"
+                        "warmed pre-existing cached OCI base image on boot"
                     );
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        image = %normalized_ref,
-                        refreshed = needs_refresh,
-                        error = %err,
-                        "async OCI base-image pre-seed failed; will retry on next refresh cycle"
-                    );
+            }
+            return;
+        }
+
+        let started = Instant::now();
+        match self
+            .preseed_or_refresh_oci_image(normalized_ref, pod_uid, egress_token, needs_refresh)
+            .await
+        {
+            Ok(cached) => {
+                if let Some(latest) = latest_digest {
+                    self.oci_preseed.record_digest(normalized_ref, latest);
                 }
+                let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
+                tracing::info!(
+                    image = %cached.image_ref,
+                    build_id = %cached.build_id,
+                    refreshed = needs_refresh,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    golden_enqueued = warmup.golden_enqueued,
+                    warm_targets_registered = warmup.warm_targets_registered,
+                    warm_targets_deferred_admission = warmup.warm_targets_deferred_admission,
+                    warm_targets_skipped_lru_full = warmup.warm_targets_skipped_lru_full,
+                    "pre-seeded OCI base image via disposable Phase-1 KVM VM"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    image = %normalized_ref,
+                    refreshed = needs_refresh,
+                    error = %err,
+                    "async OCI base-image pre-seed failed; will retry on next refresh cycle"
+                );
             }
         }
     }
@@ -3460,6 +3617,33 @@ impl HostedGuestVmmBackend {
                 .as_deref(),
         );
         let erofs_cache_dir = self.oci_image_cache.erofs_layer_cache_dir();
+        // Coordinate per-layer-digest singleflight across concurrent OCI pulls
+        // BEFORE listing `erofs_cached_layers` so a sibling pull awaiting a
+        // shared base layer observes the freshly promoted `.erofs` blob and
+        // skips downloading/converting it.
+        let _layer_singleflight_guard = if erofs_enabled {
+            let planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten() {
+                Some(mirror_addr) => {
+                    resolve_zot_erofs_layer_keys(
+                        &self.oci_image_cache.zot_http_client,
+                        mirror_addr,
+                        normalized_ref,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            };
+            Some(
+                self.oci_image_cache
+                    .erofs_singleflight
+                    .acquire_or_wait(&planned_keys, |layer_key| {
+                        is_erofs_layer_cached(&erofs_cache_dir, layer_key)
+                    })
+                    .await,
+            )
+        } else {
+            None
+        };
         let erofs_cached_layers = if erofs_enabled {
             codewire_local_vmm::erofs_cache::list_cached_erofs_layers(
                 &erofs_cache_dir,
@@ -3653,6 +3837,8 @@ impl HostedGuestVmmBackend {
                     key = %&key[..12.min(key.len())],
                     "cached sealed root-owned custom OCI image disk on metal node"
                 );
+                self.oci_image_cache
+                    .record_ready_ref(key, sealed_record.image_reference.clone());
                 let _ = self.oci_image_cache.record_and_evict(key);
                 Ok(CachedOciImage {
                     cache_dir: final_dir,
@@ -6593,61 +6779,72 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     fn scheduler_hints(&self) -> (Vec<crate::types::WarmPoolSlotHint>, Vec<String>) {
-        let Some(pool) = self.warm_pool.as_ref() else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut cached_images = BTreeSet::new();
-        let mut oci_ref_by_build = HashMap::new();
-        {
-            let targets = pool
-                .oci_targets
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for target in targets.iter() {
-                if let Some(image) = &target.image {
-                    cached_images.insert(image.image_ref.clone());
-                    oci_ref_by_build.insert(image.build_id.clone(), image.image_ref.clone());
-                }
-            }
-        }
         let mut warm_pool = Vec::new();
-        {
-            let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-            for (key, queue) in ready.iter() {
-                if queue.is_empty() {
-                    continue;
+        let mut warm_pool_images = Vec::new();
+        if let Some(pool) = self.warm_pool.as_ref() {
+            let mut oci_ref_by_build = HashMap::new();
+            {
+                let targets = pool
+                    .oci_targets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for target in targets.iter() {
+                    if let Some(image) = &target.image {
+                        warm_pool_images.push(image.image_ref.clone());
+                        oci_ref_by_build.insert(image.build_id.clone(), image.image_ref.clone());
+                    }
                 }
-                let image_ref = key.oci_build_id.as_ref().and_then(|build_id| {
-                    queue
-                        .front()
-                        .and_then(|s| s.custom_image.as_ref().map(|c| c.image_ref.clone()))
-                        .or_else(|| oci_ref_by_build.get(build_id).cloned())
-                });
-                if let Some(ref img) = image_ref {
-                    cached_images.insert(img.clone());
+            }
+            {
+                let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                for (key, queue) in ready.iter() {
+                    if queue.is_empty() {
+                        continue;
+                    }
+                    let image_ref = key.oci_build_id.as_ref().and_then(|build_id| {
+                        queue
+                            .front()
+                            .and_then(|s| s.custom_image.as_ref().map(|c| c.image_ref.clone()))
+                            .or_else(|| oci_ref_by_build.get(build_id).cloned())
+                    });
+                    if let Some(ref img) = image_ref {
+                        warm_pool_images.push(img.clone());
+                    }
+                    let (max_vcpus, max_memory_mib) =
+                        if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
+                            (
+                                Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
+                                Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                    warm_pool.push(crate::types::WarmPoolSlotHint {
+                        vcpus: key.shape.vcpus,
+                        memory_mib: key.shape.memory_mib,
+                        disk_gib: key.shape.disk_gib,
+                        max_vcpus,
+                        max_memory_mib,
+                        image_ref,
+                        nested_kvm: key.nested_kvm,
+                        ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
+                    });
                 }
-                let (max_vcpus, max_memory_mib) =
-                    if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
-                        (
-                            Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
-                            Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                warm_pool.push(crate::types::WarmPoolSlotHint {
-                    vcpus: key.shape.vcpus,
-                    memory_mib: key.shape.memory_mib,
-                    disk_gib: key.shape.disk_gib,
-                    max_vcpus,
-                    max_memory_mib,
-                    image_ref,
-                    nested_kvm: key.nested_kvm,
-                    ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
-                });
             }
         }
-        (warm_pool, cached_images.into_iter().collect())
+        let golden_images = self
+            .golden_snapshots
+            .as_ref()
+            .map(GoldenSnapshotState::ready_image_refs_mru)
+            .unwrap_or_default();
+        let oci_cache_images = self.oci_image_cache.ready_image_refs_mru();
+        let cached_images = collect_bounded_cached_oci_images(
+            warm_pool_images,
+            golden_images,
+            oci_cache_images,
+            MAX_SCHEDULER_HINT_CACHED_OCI_IMAGES,
+        );
+        (warm_pool, cached_images)
     }
 
     fn warm_pool_cow_working_set_mib(&self) -> u32 {
@@ -9662,6 +9859,109 @@ mod tests {
         assert!(!engine_root.exists());
         assert_eq!(uid_pool.quarantined_count(), 2);
         assert_eq!(uid_pool.active_count(), 0);
+    }
+
+    #[test]
+    fn scheduler_hints_advertises_ready_oci_cache_and_golden_snapshots_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let oci_root = state_root.join("oci-images");
+        let golden_root = state_root.join("golden");
+        fs::create_dir_all(&oci_root).unwrap();
+        fs::create_dir_all(&golden_root).unwrap();
+
+        // Seed 2 sealed OCI cache entries on disk so rehydration discovers them.
+        let img_a = "docker.io/library/python:3.12-slim";
+        let img_b = "ghcr.io/org/custom-api:v1";
+        let key_a = OciImageCacheState::key_for(img_a);
+        let key_b = OciImageCacheState::key_for(img_b);
+        for (key, img, build) in [
+            (&key_a, img_a, "0123456789abcdef0123456789abcdef"),
+            (&key_b, img_b, "fedcba9876543210fedcba9876543210"),
+        ] {
+            let entry = oci_root.join(key);
+            fs::create_dir_all(&entry).unwrap();
+            let raw_path = entry.join("image.raw");
+            fs::write(&raw_path, vec![0_u8; 4096]).unwrap();
+            fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o444)).unwrap();
+            let rec = CustomImageDiskRecord {
+                format_version: codewire_local_vmm::image_disk::IMAGE_DISK_FORMAT_VERSION,
+                image_reference: img.to_owned(),
+                build_id: build.to_owned(),
+                disk_bytes: 4096,
+                erofs_layers: Vec::new(),
+            };
+            let rec_path = entry.join("record.json");
+            fs::write(&rec_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+            fs::set_permissions(&rec_path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        // Seed 2 golden snapshots on disk: one overlapping `img_a` (must deduplicate),
+        // one distinct custom image `img_c`.
+        let img_c = "ghcr.io/org/golden-only:v2";
+        for (gkey, workspace_image) in [("golden-a", img_a), ("golden-c", img_c)] {
+            let gdir = golden_root.join(gkey);
+            fs::create_dir_all(&gdir).unwrap();
+            let manifest = GoldenSnapshotManifest {
+                schema_version:
+                    codewire_local_vmm::pod_runtime::metal_guest::GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+                key: gkey.to_owned(),
+                vcpus: 2,
+                memory_mib: 8192,
+                disk_gib: 120,
+                workspace_image: workspace_image.to_owned(),
+                checkpoint_id: uuid::Uuid::new_v4(),
+                source_environment_id: uuid::Uuid::new_v4(),
+                source_generation: 1,
+                config_sha256: "a".repeat(64),
+                state_sha256: "b".repeat(64),
+                memory_bytes: 4096,
+                setup_disk_bytes: None,
+                vmm_sha256: "c".repeat(64),
+                unified_disk: true,
+                cw_runtime_catalog_generation: None,
+                daemon_vsock_port: 7781,
+                image_disk: None,
+                prebooted_claim_uid: None,
+                dm_thin_backed: false,
+                state_bytes: Some(128),
+            };
+            fs::write(
+                gdir.join(GOLDEN_MANIFEST_FILE),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Even with `warm_pool = None`, `scheduler_hints()` must advertise all
+        // ready `oci_image_cache` and `golden_snapshots` entries, deduplicated.
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
+        let (warm_slots, cached_images) = backend.scheduler_hints();
+        assert!(warm_slots.is_empty());
+        assert_eq!(
+            cached_images,
+            vec![img_a.to_owned(), img_b.to_owned(), img_c.to_owned()]
+        );
+
+        // Newly published golden snapshot appears immediately, and evicted entries disappear.
+        let img_d = "ghcr.io/org/live-golden:v3";
+        let golden = backend.golden_snapshots.as_ref().unwrap();
+        golden.touch("golden-d");
+        golden.record_ready_ref("golden-d", img_d.to_owned());
+        let (_, after_publish) = backend.scheduler_hints();
+        assert!(after_publish.contains(&img_d.to_owned()));
+
+        // Touch `golden-a` and `golden-d` so `golden-c` is guaranteed LRU, then evict it.
+        golden.touch("golden-a");
+        golden.touch("golden-d");
+        let evicted = golden.evict_one_for_pressure();
+        assert_eq!(evicted.map(|(k, _)| k), Some("golden-c".to_owned()));
+        let (_, after_evict) = backend.scheduler_hints();
+        assert_eq!(
+            after_evict,
+            vec![img_a.to_owned(), img_b.to_owned(), img_d.to_owned()]
+        );
     }
 }
 

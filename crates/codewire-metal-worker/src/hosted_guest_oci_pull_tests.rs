@@ -98,6 +98,56 @@ fn promote_staged_erofs_layers_seals_and_moves_valid_blobs() {
     );
 }
 
+#[test]
+fn promote_staged_erofs_layers_concurrent_same_digest_promotes_once_without_corruption() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shared_cache = dir.path().join("erofs-layer-cache");
+    let digest = "b".repeat(64);
+    let workers = 6usize;
+    let barrier = Arc::new(Barrier::new(workers));
+
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let staged_out = dir.path().join(format!("out-{idx}"));
+        let staged_layers = staged_out.join("erofs-layers");
+        fs::create_dir_all(&staged_layers).unwrap();
+        let fill = u8::try_from(idx + 1).unwrap_or(1);
+        fs::write(
+            staged_layers.join(format!("{digest}.erofs")),
+            vec![fill; 4096],
+        )
+        .unwrap();
+
+        let shared_cache = shared_cache.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            promote_staged_erofs_layers(&staged_out, &shared_cache, None).unwrap()
+        }));
+    }
+
+    let promoted_counts: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        promoted_counts.iter().sum::<usize>(),
+        1,
+        "exactly one concurrent pull must promote a shared digest"
+    );
+
+    let final_blob = shared_cache.join(format!("{digest}.erofs"));
+    let meta = fs::metadata(&final_blob).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+    assert_eq!(meta.nlink(), 1);
+    let bytes = fs::read(&final_blob).unwrap();
+    assert_eq!(bytes.len(), 4096);
+    assert!(
+        bytes.iter().all(|&b| b == bytes[0] && b >= 1),
+        "promoted .erofs blob must be completely intact from one atomic winner"
+    );
+}
+
 #[tokio::test]
 async fn empty_and_disabled_warm_pull_state_falls_back_to_cold_and_rejects_installs() {
     let dir = tempfile::tempdir().unwrap();

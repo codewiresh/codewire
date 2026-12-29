@@ -88,6 +88,12 @@ pub const DEFAULT_OCI_PRESEED_REFRESH_SECS: u64 = 1_800;
 const MIN_OCI_PRESEED_REFRESH_SECS: u64 = 60;
 const MAX_OCI_PRESEED_REFRESH_SECS: u64 = 86_400;
 
+/// Maximum number of concurrent Phase-1 OCI pre-seed pulls run in parallel
+/// during `run_oci_preseed_pass` (default `3`, clamped `1..=8`).
+pub const CW_METAL_OCI_PRESEED_CONCURRENCY_ENV: &str = "CW_METAL_OCI_PRESEED_CONCURRENCY";
+pub const DEFAULT_OCI_PRESEED_CONCURRENCY: usize = 3;
+pub const MAX_OCI_PRESEED_CONCURRENCY: usize = 8;
+
 /// Optional explicit egress token override for node-boot Phase 1 pre-seeding.
 pub const CW_METAL_OCI_PRESEED_EGRESS_TOKEN_ENV: &str = "CW_METAL_OCI_PRESEED_EGRESS_TOKEN";
 /// Projected egress token file path for node-boot Phase 1 pre-seeding
@@ -101,8 +107,9 @@ pub const CW_METAL_OCI_PRESEED_POD_UID_ENV: &str = "CW_METAL_OCI_PRESEED_POD_UID
 const DEFAULT_EGRESS_TOKEN_PATH: &str = "/var/run/secrets/codewire/egress/token";
 const MAX_EGRESS_TOKEN_BYTES: u64 = 16 * 1024;
 const ZOT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
-const ZOT_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
-const MIRRORED_PUBLIC_REGISTRIES: [&str; 4] = ["docker.io", "ghcr.io", "quay.io", "gcr.io"];
+pub(crate) const ZOT_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+pub(crate) const MIRRORED_PUBLIC_REGISTRIES: [&str; 4] =
+    ["docker.io", "ghcr.io", "quay.io", "gcr.io"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct OciPreseedConfig {
@@ -111,6 +118,7 @@ pub(crate) struct OciPreseedConfig {
     pub(crate) golden_shapes_override: Option<Vec<WarmPoolShape>>,
     pub(crate) golden_nested_kvm: bool,
     pub(crate) refresh_interval: Option<Duration>,
+    pub(crate) concurrency: usize,
     pub(crate) egress_token_path: PathBuf,
     pub(crate) egress_token_override: Option<String>,
     pub(crate) pod_uid: Option<Uuid>,
@@ -130,6 +138,8 @@ impl OciPreseedConfig {
         );
         let refresh_interval =
             parse_preseed_refresh_interval(get(CW_METAL_OCI_PRESEED_REFRESH_SECS_ENV).as_deref());
+        let concurrency =
+            parse_preseed_concurrency(get(CW_METAL_OCI_PRESEED_CONCURRENCY_ENV).as_deref());
         let egress_token_path = get(CW_METAL_OCI_PRESEED_EGRESS_TOKEN_PATH_ENV)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
@@ -155,6 +165,7 @@ impl OciPreseedConfig {
             golden_shapes_override,
             golden_nested_kvm,
             refresh_interval,
+            concurrency,
             egress_token_path,
             egress_token_override,
             pod_uid,
@@ -415,6 +426,31 @@ pub(crate) fn parse_preseed_golden_nested_kvm(raw: Option<&str>) -> bool {
     )
 }
 
+pub(crate) fn parse_preseed_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_OCI_PRESEED_CONCURRENCY)
+        .clamp(1, MAX_OCI_PRESEED_CONCURRENCY)
+}
+
+/// Run an async operation over `items` with at most `max_concurrency` tasks
+/// executing simultaneously, returning once every item completes.
+pub(crate) async fn run_bounded_parallel<T, Fut, F>(
+    items: impl IntoIterator<Item = T>,
+    max_concurrency: usize,
+    f: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures::stream::{self, StreamExt as _};
+
+    stream::iter(items)
+        .map(f)
+        .buffer_unordered(max_concurrency.max(1))
+        .for_each(|()| async {})
+        .await;
+}
+
 pub(crate) fn parse_preseed_refresh_interval(raw: Option<&str>) -> Option<Duration> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Some(Duration::from_secs(DEFAULT_OCI_PRESEED_REFRESH_SECS)),
@@ -608,13 +644,14 @@ mod tests {
                 let resp = if req.starts_with("HEAD /v2/docker.io/library/ubuntu/manifests/24.04 ")
                 {
                     format!(
-                        "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {valid_clone}\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {valid_clone}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                     )
                 } else if req.starts_with("HEAD /v2/docker.io/library/alpine/manifests/latest ") {
-                    "HTTP/1.1 200 OK\r\nDocker-Content-Digest: sha256:not-hex\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nDocker-Content-Digest: sha256:not-hex\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                         .to_owned()
                 } else {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_owned()
                 };
                 stream.write_all(resp.as_bytes()).await.unwrap();
             }
@@ -744,6 +781,63 @@ mod tests {
         assert_eq!(
             disabled_cfg.expected_golden_warm_target_count(&dev_targets),
             0
+        );
+    }
+
+    #[test]
+    fn preseed_concurrency_parses_defaults_and_clamps_bounds() {
+        assert_eq!(
+            parse_preseed_concurrency(None),
+            DEFAULT_OCI_PRESEED_CONCURRENCY
+        );
+        assert_eq!(
+            parse_preseed_concurrency(Some("")),
+            DEFAULT_OCI_PRESEED_CONCURRENCY
+        );
+        assert_eq!(
+            parse_preseed_concurrency(Some("invalid")),
+            DEFAULT_OCI_PRESEED_CONCURRENCY
+        );
+        assert_eq!(parse_preseed_concurrency(Some("0")), 1);
+        assert_eq!(parse_preseed_concurrency(Some("1")), 1);
+        assert_eq!(parse_preseed_concurrency(Some("4")), 4);
+        assert_eq!(
+            parse_preseed_concurrency(Some("99")),
+            MAX_OCI_PRESEED_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bounded_parallel_executes_concurrently_without_exceeding_limit() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let limit = 3usize;
+        let items: Vec<usize> = (0..7).collect();
+
+        run_bounded_parallel(items, limit, |_| {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+
+        assert_eq!(completed.load(Ordering::SeqCst), 7);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            limit,
+            "bounded parallel preseed must utilize up to `limit` slots and never exceed it"
         );
     }
 }

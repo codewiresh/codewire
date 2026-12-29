@@ -109,19 +109,44 @@ pub(crate) fn promote_staged_erofs_layers(
             ))
         })?;
         let dst = shared_erofs_cache_dir.join(&filename);
-        if dst.exists() {
-            let _ = fs::remove_file(&src);
-            codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
-        } else {
-            fs::rename(&src, &dst).map_err(|err| {
-                WorkerError::Vmm(format!(
+        // Atomic write-once promotion: `hard_link` fails with `AlreadyExists` if
+        // a concurrent pull already promoted this exact digest, guaranteeing zero
+        // overwrite or corruption of live read-only `.erofs` blobs.
+        match fs::hard_link(&src, &dst) {
+            Ok(()) => {
+                // Best-effort cleanup of staging link; parent staging dir is removed below.
+                let _ = fs::remove_file(&src);
+                codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
+                promoted += 1;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another pull already promoted this digest; discard duplicate safely.
+                let _ = fs::remove_file(&src);
+                codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                if dst.exists() {
+                    let _ = fs::remove_file(&src);
+                    codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
+                } else {
+                    fs::rename(&src, &dst).map_err(|rename_err| {
+                        WorkerError::Vmm(format!(
+                            "promote EROFS layer {} -> {}: {rename_err}",
+                            src.display(),
+                            dst.display()
+                        ))
+                    })?;
+                    codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
+                    promoted += 1;
+                }
+            }
+            Err(err) => {
+                return Err(WorkerError::Vmm(format!(
                     "promote EROFS layer {} -> {}: {err}",
                     src.display(),
                     dst.display()
-                ))
-            })?;
-            codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
-            promoted += 1;
+                )));
+            }
         }
     }
 

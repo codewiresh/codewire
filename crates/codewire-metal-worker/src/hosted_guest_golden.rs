@@ -163,6 +163,15 @@ impl BoundedLruKeys {
         keep.extend(protected.iter().cloned());
         keep
     }
+
+    /// Iterate all tracked keys in priority order: pinned keys first, followed
+    /// by dynamic keys from most-recently-used to least-recently-used.
+    pub(crate) fn iter_mru_first(&self) -> impl Iterator<Item = &str> {
+        self.pinned
+            .iter()
+            .map(String::as_str)
+            .chain(self.lru.iter().rev().map(String::as_str))
+    }
 }
 
 /// Refcounted RAII tracker for cache keys actively being staged or restored so
