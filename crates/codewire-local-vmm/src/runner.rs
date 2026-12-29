@@ -121,12 +121,19 @@ pub use live_migration::ReceivingVm;
 #[cfg(target_os = "linux")]
 mod oci_pull;
 #[cfg(target_os = "linux")]
+mod oci_pull_golden;
+#[cfg(target_os = "linux")]
 mod vmm_netns;
 #[cfg(target_os = "linux")]
 pub use vmm_netns::PreparedVmmNetnsIsolation;
 mod vmm_netns_launcher;
 #[cfg(target_os = "linux")]
 pub use oci_pull::{OciPullError, OciPullRequest, WarmOciPullVm};
+#[cfg(target_os = "linux")]
+pub use oci_pull_golden::{
+    GOLDEN_PULL_MANIFEST_FILE, GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION, GoldenPullVmManifest,
+    SealedGoldenPullHandle, verify_sealed_golden_pull_handle,
+};
 use vmm_netns_launcher::{ChildProcess, VmmChild};
 #[cfg(target_os = "linux")]
 pub use vmm_netns_launcher::{

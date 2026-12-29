@@ -24,19 +24,19 @@ use async_trait::async_trait;
 use codewire_local_vmm::image_disk::CustomImageDiskRecord;
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
-    GOLDEN_MANIFEST_FILE, GoldenSnapshotManifest, MetalCustomOciImage, MetalHostedConfidentialSpec,
-    MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec, MetalOciPullSpec,
-    MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime, SealedGoldenSnapshotHandle,
-    activate_metal_hosted_standby_with_records,
+    GOLDEN_MANIFEST_FILE, GoldenPullVmManifest, GoldenSnapshotManifest, MetalCustomOciImage,
+    MetalHostedConfidentialSpec, MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec,
+    MetalOciPullSpec, MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime,
+    SealedGoldenSnapshotHandle, activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_standby_from_golden_snapshot, boot_metal_hosted_vm_with_records,
-    boot_metal_warm_oci_pull_vm, capture_metal_hosted_golden_snapshot,
-    compute_golden_snapshot_key_for_image, compute_golden_snapshot_key_for_image_with_nested_kvm,
-    execute_metal_oci_pull_on_warm_vm, metal_hosted_state_disk_exists,
+    capture_metal_golden_oci_pull_vm, capture_metal_hosted_golden_snapshot,
+    compute_golden_pull_vm_key, compute_golden_snapshot_key_for_image,
+    compute_golden_snapshot_key_for_image_with_nested_kvm, metal_hosted_state_disk_exists,
     pre_admit_metal_hosted_runtime_with_pvh_cache, prune_stale_golden_snapshots,
-    pull_metal_oci_image, resolve_metal_oci_mirror_addr, seed_empty_state_disk_from_template,
-    stage_custom_oci_image_disk, stage_erofs_layer_disks, stage_golden_snapshot_with_sealed_handle,
-    verify_sealed_golden_snapshot_handle,
+    pull_metal_oci_image, pull_metal_oci_image_from_golden, resolve_metal_oci_mirror_addr,
+    seed_empty_state_disk_from_template, stage_custom_oci_image_disk, stage_erofs_layer_disks,
+    stage_golden_snapshot_with_sealed_handle, verify_sealed_golden_snapshot_handle,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -68,11 +68,10 @@ use crate::hosted_guest_oci_preseed::{
     swap_oci_cache_dir,
 };
 use crate::hosted_guest_oci_pull::{
-    CW_METAL_EROFS_LAYERS_ENABLED_ENV, CW_METAL_WARM_PULL_VM_ENABLED_ENV, ParkedPullVm,
-    PullExchangeError, WARM_PULL_VM_MEMORY_MIB, WARM_PULL_VM_RETRY_BACKOFF, WARM_PULL_VM_VCPUS,
-    WarmPullClaim, WarmPullVmState, exchange_pull_supervisor_command, parse_erofs_layers_enabled,
-    parse_warm_pull_vm_enabled, promote_staged_erofs_layers, stop_parked_pull_vm_async,
-    stop_parked_pull_vm_sync,
+    CW_METAL_EROFS_LAYERS_ENABLED_ENV, GoldenPullVmConfig, GoldenPullVmState, PullExchangeError,
+    WARM_PULL_VM_RETRY_BACKOFF, exchange_pull_supervisor_command, parse_erofs_layers_enabled,
+    promote_staged_erofs_layers, seal_golden_pull_bundle_for_publish,
+    stage_golden_pull_bundle_for_vm,
 };
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
@@ -263,9 +262,17 @@ enum HostedSupervisorCommand {
         config: MetalHostedGuestConfig,
         spec: MetalOciPullSpec,
     },
-    WarmPullOciImage {
+    CaptureGoldenPullOciImage {
         config: MetalHostedGuestConfig,
         spec: MetalWarmOciPullSpec,
+        output_dir: PathBuf,
+        key: String,
+    },
+    PullOciImageFromGolden {
+        config: MetalHostedGuestConfig,
+        spec: MetalOciPullSpec,
+        manifest: Box<GoldenPullVmManifest>,
+        staged_golden_dir: PathBuf,
     },
 }
 
@@ -273,12 +280,6 @@ enum HostedSupervisorCommand {
 #[serde(deny_unknown_fields)]
 struct HostedSupervisorActivate {
     spec: MetalHostedVmSpec,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostedSupervisorPullActivate {
-    spec: MetalOciPullSpec,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -416,42 +417,32 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                 }
             }
         }
-        HostedSupervisorCommand::WarmPullOciImage { config, spec } => {
-            let mut warm_vm = match boot_metal_warm_oci_pull_vm(&config, &spec).await {
-                Ok(vm) => vm,
-                Err(err) => {
-                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                        message: err.to_string(),
-                    });
-                    return Err(anyhow!(err));
-                }
-            };
-            write_supervisor_reply(&HostedSupervisorReply::WarmPullReady { pid: warm_vm.pid() })?;
-
-            let mut activate_line = String::new();
-            let read_res = tokio::select! {
-                res = stdin.read_line(&mut activate_line) => Some(res),
-                _ = warm_vm.wait_exited() => None,
-                _ = sigterm.recv() => None,
-                _ = sigint.recv() => None,
-            };
-            let Some(Ok(bytes)) = read_res.filter(|r| matches!(r, Ok(n) if *n > 0)) else {
-                warm_vm.stop().await;
+        HostedSupervisorCommand::CaptureGoldenPullOciImage {
+            config,
+            spec,
+            output_dir,
+            key,
+        } => match capture_metal_golden_oci_pull_vm(&config, &spec, &output_dir, key).await {
+            Ok(manifest) => {
+                write_supervisor_reply(&HostedSupervisorReply::Captured { key: manifest.key })?;
                 return Ok(());
-            };
-            let _ = bytes;
-            let activate: HostedSupervisorPullActivate =
-                match serde_json::from_str(activate_line.trim()) {
-                    Ok(activate) => activate,
-                    Err(err) => {
-                        let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                            message: format!("decode hosted supervisor pull activate: {err}"),
-                        });
-                        warm_vm.stop().await;
-                        return Err(anyhow!(err));
-                    }
-                };
-            match execute_metal_oci_pull_on_warm_vm(warm_vm, &config, &activate.spec).await {
+            }
+            Err(err) => {
+                let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
+                    message: err.to_string(),
+                });
+                return Err(anyhow!(err));
+            }
+        },
+        HostedSupervisorCommand::PullOciImageFromGolden {
+            config,
+            spec,
+            manifest,
+            staged_golden_dir,
+        } => {
+            match pull_metal_oci_image_from_golden(&config, &spec, &manifest, &staged_golden_dir)
+                .await
+            {
                 Ok(record) => {
                     write_supervisor_reply(&HostedSupervisorReply::Pulled {
                         build_id: record.build_id,
@@ -1948,7 +1939,7 @@ pub struct HostedGuestVmmBackend {
     golden_snapshots: Option<GoldenSnapshotState>,
     dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
     oci_image_cache: OciImageCacheState,
-    warm_pull_vm: WarmPullVmState,
+    golden_pull_vm: GoldenPullVmState,
     oci_preseed: OciPreseedState,
     nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
 }
@@ -2214,11 +2205,11 @@ impl HostedGuestVmmBackend {
             oci_cache_max_entries,
         )
         .with_erofs_limits(erofs_cache_max_entries, erofs_cache_max_bytes);
-        let warm_pull_vm = WarmPullVmState::new(parse_warm_pull_vm_enabled(
-            std::env::var(CW_METAL_WARM_PULL_VM_ENABLED_ENV)
-                .ok()
-                .as_deref(),
-        ));
+        let golden_pull_vm = GoldenPullVmState::new(
+            state_root.join("golden-pull-vm"),
+            state_root.join("golden-pull-vm-staging"),
+            GoldenPullVmConfig::from_env(),
+        );
         Ok(Some(Self {
             state_root,
             config,
@@ -2236,7 +2227,7 @@ impl HostedGuestVmmBackend {
             golden_snapshots,
             dm_thin,
             oci_image_cache,
-            warm_pull_vm,
+            golden_pull_vm,
             oci_preseed,
             nvme_evictor: Mutex::new(None),
         }))
@@ -2519,13 +2510,19 @@ impl HostedGuestVmmBackend {
                 backend.golden_snapshot_capture_loop().await;
             });
         }
-        if self.warm_pull_vm.is_enabled() {
-            tracing::info!("cw-metal-worker warm single-use Phase-1 OCI pull VM enabled (slot=1)");
+        if self.golden_pull_vm.is_enabled() {
+            let pull_cfg = self.golden_pull_vm.config();
+            tracing::info!(
+                vcpus = pull_cfg.vcpus,
+                memory_mib = pull_cfg.memory_mib,
+                max_concurrent = pull_cfg.max_concurrent,
+                "cw-metal-worker golden-forked Phase-1 OCI pull VM enabled (0 idle RAM)"
+            );
             let backend = Arc::clone(self);
             let handle = tokio::spawn(async move {
-                backend.warm_pull_vm_refill_loop().await;
+                backend.golden_pull_vm_capture_loop().await;
             });
-            self.warm_pull_vm.set_refill_task(handle);
+            self.golden_pull_vm.set_capture_task(handle);
         }
         if !self.oci_preseed.config.images.is_empty() {
             for image in &self.oci_preseed.config.images {
@@ -3071,12 +3068,13 @@ impl HostedGuestVmmBackend {
                 in_flight: &self.oci_image_cache.in_flight,
                 key: key.clone(),
             };
+            let pull_cfg = self.golden_pull_vm.config();
             return self
                 .pull_oci_image_into_cache(
                     &key,
                     normalized_ref,
-                    WARM_PULL_VM_VCPUS,
-                    WARM_PULL_VM_MEMORY_MIB,
+                    pull_cfg.vcpus,
+                    pull_cfg.memory_mib,
                     &claim_uid,
                     egress_token,
                     replace_existing,
@@ -3085,90 +3083,127 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    /// Gracefully stop the warm Phase-1 OCI pull VM refiller and synchronously
-    /// tear down any parked single-use pull VM so worker exit leaks zero
-    /// VMM processes, helper cgroups, or temporary engine roots.
+    /// Gracefully stop the golden Phase-1 OCI pull VM capturer and clean up
+    /// any in-flight capture staging directory while preserving the sealed
+    /// golden bundle on disk for post-restart rehydration.
     pub async fn shutdown_warm_pull_vm(&self) {
-        self.warm_pull_vm
+        self.golden_pull_vm
             .shutdown_and_drain(SUPERVISOR_STOP_TIMEOUT)
             .await;
     }
 
-    async fn warm_pull_vm_refill_loop(self: Arc<Self>) {
-        while !self.warm_pull_vm.is_shutting_down() {
-            if !self.warm_pull_vm.has_parked() {
-                match self.boot_parked_pull_vm().await {
-                    Ok(parked) => {
-                        let pid = parked.pid;
-                        if let Some(displaced) = self.warm_pull_vm.install_parked(parked) {
-                            if self.warm_pull_vm.is_shutting_down() {
-                                stop_parked_pull_vm_sync(displaced, SUPERVISOR_STOP_TIMEOUT).await;
-                                break;
-                            }
-                            stop_parked_pull_vm_async(displaced, SUPERVISOR_STOP_TIMEOUT).await;
-                        } else {
-                            tracing::info!(pid, "parked warm single-use Phase-1 OCI pull VM ready");
-                        }
+    async fn golden_pull_vm_capture_loop(self: Arc<Self>) {
+        let pull_cfg = self.golden_pull_vm.config();
+        let Ok(key) = compute_golden_pull_vm_key(&self.config, pull_cfg.vcpus, pull_cfg.memory_mib)
+        else {
+            tracing::warn!("unable to compute golden Phase-1 OCI pull VM key; disabling capture");
+            return;
+        };
+        if self.golden_pull_vm.rehydrate_for_key(&key) {
+            tracing::info!(
+                key = %&key[..12.min(key.len())],
+                vcpus = pull_cfg.vcpus,
+                memory_mib = pull_cfg.memory_mib,
+                "rehydrated sealed golden Phase-1 OCI pull VM snapshot from disk (0 idle RAM)"
+            );
+        }
+        while !self.golden_pull_vm.is_shutting_down() {
+            if !self.golden_pull_vm.has_ready_for(&key) {
+                match self.capture_golden_pull_vm_snapshot(&key).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            key = %&key[..12.min(key.len())],
+                            vcpus = pull_cfg.vcpus,
+                            memory_mib = pull_cfg.memory_mib,
+                            "captured sealed golden Phase-1 OCI pull VM snapshot (0 idle RAM)"
+                        );
                     }
                     Err(err) => {
-                        if self.warm_pull_vm.is_shutting_down() {
+                        if self.golden_pull_vm.is_shutting_down() {
                             break;
                         }
                         tracing::warn!(
                             error = %err,
                             retry_secs = WARM_PULL_VM_RETRY_BACKOFF.as_secs(),
-                            "warm Phase-1 OCI pull VM pre-boot failed; will retry"
+                            "golden Phase-1 OCI pull VM capture failed; will retry"
                         );
                         tokio::select! {
                             _ = tokio::time::sleep(WARM_PULL_VM_RETRY_BACKOFF) => {}
-                            _ = self.warm_pull_vm.wait_for_refill_signal() => {}
+                            _ = self.golden_pull_vm.wait_for_capture_signal() => {}
                         }
                         continue;
                     }
                 }
             }
-            if self.warm_pull_vm.is_shutting_down() {
+            if self.golden_pull_vm.is_shutting_down() {
                 break;
             }
-            self.warm_pull_vm.wait_for_refill_signal().await;
+            self.golden_pull_vm.wait_for_capture_signal().await;
         }
     }
 
-    async fn boot_parked_pull_vm(&self) -> Result<ParkedPullVm, WorkerError> {
+    async fn capture_golden_pull_vm_snapshot(&self, key: &str) -> Result<(), WorkerError> {
+        let pull_cfg = self.golden_pull_vm.config();
+        self.golden_pull_vm.prepare_capture_dirs()?;
+
         let seq = self
             .oci_image_cache
             .next_seq
             .fetch_add(1, Ordering::Relaxed);
-        let engine_root = self.state_root.join("r").join(format!("p{seq}"));
+        let engine_root = self.state_root.join("r").join(format!("pg{seq}"));
         let uid = self
             .oci_image_cache
             .uid_base
             .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
         let gid = uid;
         self.prepare_engine_root_dir(&engine_root, uid, gid)?;
+
+        let staged_dir = self
+            .golden_pull_vm
+            .staging_dir()
+            .join(format!(".tmp-{}-{seq}", &key[..12.min(key.len())]));
+        let _ = fs::remove_dir_all(&staged_dir);
+        fs::create_dir_all(&staged_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create golden pull VM staged dir {}: {err}",
+                staged_dir.display()
+            ))
+        })?;
+        fs::set_permissions(&staged_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| WorkerError::Vmm(format!("chmod {}: {err}", staged_dir.display())))?;
+        crate::fs_guard::chown_no_follow_if_root(&staged_dir, uid, gid)
+            .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", staged_dir.display())))?;
+
         let mut cleanup = OciPullCleanupGuard {
             engine_root: Some(engine_root.clone()),
-            tmp_dir: None,
+            tmp_dir: Some(staged_dir.clone()),
             helper_cgroup: None,
         };
 
-        let mut req_line = serde_json::to_string(&HostedSupervisorCommand::WarmPullOciImage {
-            config: self.config_for_supervisor().await,
-            spec: MetalWarmOciPullSpec {
-                engine_root: engine_root.clone(),
-                vcpus: WARM_PULL_VM_VCPUS,
-                memory_mib: WARM_PULL_VM_MEMORY_MIB,
-            },
-        })
-        .map_err(|err| WorkerError::Vmm(format!("encode warm_pull_oci_image command: {err}")))?;
+        let mut req_line =
+            serde_json::to_string(&HostedSupervisorCommand::CaptureGoldenPullOciImage {
+                config: self.config_for_supervisor().await,
+                spec: MetalWarmOciPullSpec {
+                    engine_root: engine_root.clone(),
+                    vcpus: pull_cfg.vcpus,
+                    memory_mib: pull_cfg.memory_mib,
+                },
+                output_dir: staged_dir.clone(),
+                key: key.to_owned(),
+            })
+            .map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "encode capture_golden_pull_oci_image command: {err}"
+                ))
+            })?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
-        let helper_cgroup = child.id().and_then(|pid| {
+        let child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
+        cleanup.helper_cgroup = child.id().and_then(|pid| {
             crate::fs_guard::helper_cgroup_root().and_then(|root| {
                 let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
                     &root,
-                    &format!("helper-oci-{seq}"),
+                    &format!("helper-oci-golden-{seq}"),
                     pid,
                 )?;
                 if let Some(launcher_pid) = child.vmm_launcher_pid() {
@@ -3177,77 +3212,52 @@ impl HostedGuestVmmBackend {
                 Some(cg)
             })
         });
-        cleanup.helper_cgroup = helper_cgroup;
-        if let Some(stdin) = child.stdin.as_mut() {
-            if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "write warm_pull_oci_image stdin: {err}"
-                )));
-            }
-            if let Err(err) = stdin.flush().await {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "flush warm_pull_oci_image stdin: {err}"
-                )));
-            }
+
+        let line = exchange_pull_supervisor_command(
+            child,
+            None,
+            &req_line,
+            false,
+            SUPERVISOR_STOP_TIMEOUT,
+        )
+        .await
+        .map_err(|err| match err {
+            PullExchangeError::Fatal(e) => e,
+            PullExchangeError::StandbyUnhealthy(msg) => WorkerError::Vmm(msg),
+        })?;
+        if let Some(cg) = cleanup.helper_cgroup.take() {
+            cg.kill_and_drain(Duration::from_secs(2));
         }
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerError::Vmm("warm_pull_oci_image stdout missing".into()))?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let reply: HostedSupervisorReply = match reader.read_line(&mut line).await {
-            Ok(0) => {
-                let status = child.wait().await.ok();
-                return Err(WorkerError::Vmm(format!(
-                    "warm_pull_oci_image supervisor exited before ready (status: {status:?})"
-                )));
-            }
-            Ok(_) => match serde_json::from_str(line.trim()) {
-                Ok(reply) => reply,
-                Err(err) => {
-                    stop_supervisor_child(child).await;
-                    return Err(WorkerError::Vmm(format!(
-                        "decode warm_pull_oci_image reply: {err}"
-                    )));
-                }
-            },
-            Err(err) => {
-                stop_supervisor_child(child).await;
-                return Err(WorkerError::Vmm(format!(
-                    "read warm_pull_oci_image reply: {err}"
-                )));
-            }
-        };
+        if let Some(dir) = cleanup.engine_root.take() {
+            // Engine root is ephemeral for capture and safe to remove once supervisor exits.
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        let reply: HostedSupervisorReply = serde_json::from_str(line.trim()).map_err(|err| {
+            WorkerError::Vmm(format!("decode capture_golden_pull_oci_image reply: {err}"))
+        })?;
         match reply {
-            HostedSupervisorReply::WarmPullReady { pid } => {
-                let engine_root = cleanup.engine_root.take().unwrap_or(engine_root);
-                let helper_cgroup = cleanup.helper_cgroup.take();
-                Ok(ParkedPullVm {
-                    child,
-                    stdout: reader,
-                    uid,
-                    gid,
+            HostedSupervisorReply::Captured { .. } => {
+                let handle = seal_golden_pull_bundle_for_publish(&staged_dir, Some((0, 0)))?;
+                let final_dir = self.golden_pull_vm.dir_for_key(key);
+                swap_oci_cache_dir(
+                    self.golden_pull_vm.staging_dir(),
+                    &staged_dir,
+                    &final_dir,
+                    key,
                     seq,
-                    engine_root,
-                    helper_cgroup,
-                    pid,
-                })
+                )?;
+                cleanup.tmp_dir = None;
+                self.golden_pull_vm
+                    .install_sealed(key.to_owned(), final_dir, handle);
+                Ok(())
             }
-            HostedSupervisorReply::Error { message } => {
-                stop_supervisor_child(child).await;
-                Err(WorkerError::Vmm(format!(
-                    "warm_pull_oci_image failed: {message}"
-                )))
-            }
-            _ => {
-                stop_supervisor_child(child).await;
-                Err(WorkerError::Vmm(
-                    "unexpected reply from warm_pull_oci_image supervisor".into(),
-                ))
-            }
+            HostedSupervisorReply::Error { message } => Err(WorkerError::Vmm(format!(
+                "capture_golden_pull_oci_image failed: {message}"
+            ))),
+            _ => Err(WorkerError::Vmm(
+                "unexpected reply from capture_golden_pull_oci_image supervisor".into(),
+            )),
         }
     }
 
@@ -3593,23 +3603,18 @@ impl HostedGuestVmmBackend {
             ))
         })?;
 
-        // Try claiming a pre-booted zero-secret single-use Phase-1 Pull VM
-        // first (-550ms cold). `claim_healthy()` immediately triggers an async
-        // replacement boot in the background. If the standby is empty, already
-        // exited, or dies during activation, fall back cleanly to a fresh cold
-        // Phase-1 Pull VM.
-        let mut parked = match self.warm_pull_vm.claim_healthy() {
-            WarmPullClaim::Ready(warm) => Some(warm),
-            WarmPullClaim::Unhealthy(stale) => {
-                tracing::warn!(
-                    pid = stale.pid,
-                    "discarded unhealthy parked warm Phase-1 OCI pull VM; falling back to cold pull"
-                );
-                stop_parked_pull_vm_async(stale, SUPERVISOR_STOP_TIMEOUT).await;
-                None
-            }
-            WarmPullClaim::Empty => None,
+        // Bound concurrent Phase-1 Pull VMs (both MAP_PRIVATE golden forks and
+        // cold fallbacks) so burst pulls never saturate host CPU/RAM/NVMe.
+        let _pull_permit = self.golden_pull_vm.acquire_pull_permit().await?;
+        let pull_cfg = self.golden_pull_vm.config();
+        let golden_pull_key = if self.golden_pull_vm.is_enabled() {
+            compute_golden_pull_vm_key(&self.config, pull_cfg.vcpus, pull_cfg.memory_mib).ok()
+        } else {
+            None
         };
+        let mut golden_pull_bundle = golden_pull_key
+            .as_deref()
+            .and_then(|k| self.golden_pull_vm.get_verified(k));
 
         let erofs_enabled = parse_erofs_layers_enabled(
             std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
@@ -3654,58 +3659,61 @@ impl HostedGuestVmmBackend {
         };
 
         let (reply, target_dir, seq, _cleanup) = loop {
-            let is_warm = parked.is_some();
-            let (seq, engine_root, uid, gid, mut cleanup, child, reader) =
-                if let Some(mut warm) = parked.take() {
-                    let cleanup = OciPullCleanupGuard {
-                        engine_root: Some(warm.engine_root.clone()),
-                        tmp_dir: None,
-                        helper_cgroup: warm.helper_cgroup.take(),
-                    };
-                    (
-                        warm.seq,
-                        warm.engine_root,
-                        warm.uid,
-                        warm.gid,
-                        cleanup,
-                        warm.child,
-                        Some(warm.stdout),
-                    )
-                } else {
-                    let seq = self
-                        .oci_image_cache
-                        .next_seq
-                        .fetch_add(1, Ordering::Relaxed);
-                    let engine_root = self.state_root.join("r").join(format!("p{seq}"));
-                    // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
-                    // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
-                    let uid = self
-                        .oci_image_cache
-                        .uid_base
-                        .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
-                    let gid = uid;
-                    self.prepare_engine_root_dir(&engine_root, uid, gid)?;
-                    let mut cleanup = OciPullCleanupGuard {
-                        engine_root: Some(engine_root.clone()),
-                        tmp_dir: None,
-                        helper_cgroup: None,
-                    };
-                    let child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
-                    cleanup.helper_cgroup = child.id().and_then(|pid| {
-                        crate::fs_guard::helper_cgroup_root().and_then(|root| {
-                            let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
-                                &root,
-                                &format!("helper-oci-{seq}"),
-                                pid,
-                            )?;
-                            if let Some(launcher_pid) = child.vmm_launcher_pid() {
-                                cg.attach_pid(launcher_pid);
-                            }
-                            Some(cg)
-                        })
-                    });
-                    (seq, engine_root, uid, gid, cleanup, child, None)
-                };
+            let golden_attempt = golden_pull_bundle.take();
+            let is_golden = golden_attempt.is_some();
+            let seq = self
+                .oci_image_cache
+                .next_seq
+                .fetch_add(1, Ordering::Relaxed);
+            let engine_root = self.state_root.join("r").join(format!("p{seq}"));
+            // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
+            // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
+            let uid = self
+                .oci_image_cache
+                .uid_base
+                .saturating_add(u32::try_from(seq % 10_000).unwrap_or(0));
+            let gid = uid;
+            self.prepare_engine_root_dir(&engine_root, uid, gid)?;
+            let mut cleanup = OciPullCleanupGuard {
+                engine_root: Some(engine_root.clone()),
+                tmp_dir: None,
+                helper_cgroup: None,
+            };
+
+            let staged_golden = if let Some((golden_dir, handle)) = golden_attempt {
+                let dst = engine_root.join("golden-in");
+                match stage_golden_pull_bundle_for_vm(&golden_dir, &dst, uid, gid) {
+                    Ok(()) => Some((dst, handle)),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to stage golden Phase-1 OCI pull bundle; falling back to cold pull"
+                        );
+                        if let Some(k) = golden_pull_key.as_deref() {
+                            self.golden_pull_vm.invalidate(k);
+                        }
+                        drop(cleanup);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let child = self.spawn_unprivileged_supervisor(uid, gid, None)?;
+            cleanup.helper_cgroup = child.id().and_then(|pid| {
+                crate::fs_guard::helper_cgroup_root().and_then(|root| {
+                    let cg = crate::fs_guard::EphemeralHelperCgroup::try_create_and_attach(
+                        &root,
+                        &format!("helper-oci-{seq}"),
+                        pid,
+                    )?;
+                    if let Some(launcher_pid) = child.vmm_launcher_pid() {
+                        cg.attach_pid(launcher_pid);
+                    }
+                    Some(cg)
+                })
+            });
 
             let staging_parent = self
                 .oci_image_cache
@@ -3736,16 +3744,22 @@ impl HostedGuestVmmBackend {
                 image_reference: normalized_ref.to_owned(),
                 pod_uid,
                 egress_token: egress_token.to_owned(),
-                vcpus: vcpus.max(2),
-                memory_mib: memory_mib.max(1024),
+                vcpus: vcpus.max(pull_cfg.vcpus),
+                memory_mib: memory_mib.max(pull_cfg.memory_mib),
                 target_directory: target_dir.clone(),
                 erofs_enabled,
                 erofs_cached_layers: erofs_cached_layers.clone(),
             };
-            let mut req_line = if is_warm {
-                serde_json::to_string(&HostedSupervisorPullActivate { spec: pull_spec }).map_err(
-                    |err| WorkerError::Vmm(format!("encode pull_activate command: {err}")),
-                )?
+            let mut req_line = if let Some((staged_golden_dir, handle)) = staged_golden {
+                serde_json::to_string(&HostedSupervisorCommand::PullOciImageFromGolden {
+                    config: self.config_for_supervisor().await,
+                    spec: pull_spec,
+                    manifest: Box::new(handle.manifest().clone()),
+                    staged_golden_dir,
+                })
+                .map_err(|err| {
+                    WorkerError::Vmm(format!("encode pull_oci_image_from_golden command: {err}"))
+                })?
             } else {
                 serde_json::to_string(&HostedSupervisorCommand::PullOciImage {
                     config: self.config_for_supervisor().await,
@@ -3757,9 +3771,9 @@ impl HostedGuestVmmBackend {
 
             match exchange_pull_supervisor_command(
                 child,
-                reader,
+                None,
                 &req_line,
-                is_warm,
+                is_golden,
                 SUPERVISOR_STOP_TIMEOUT,
             )
             .await
@@ -3775,13 +3789,30 @@ impl HostedGuestVmmBackend {
                     if let Some(dir) = cleanup.engine_root.take() {
                         let _ = fs::remove_dir_all(&dir);
                     }
+                    if is_golden
+                        && let HostedSupervisorReply::Error { message } = &reply
+                        && message.to_ascii_lowercase().contains("golden")
+                    {
+                        tracing::warn!(
+                            error = %message,
+                            "golden Phase-1 OCI pull fork failed; invalidating snapshot and falling back to cold pull"
+                        );
+                        if let Some(k) = golden_pull_key.as_deref() {
+                            self.golden_pull_vm.invalidate(k);
+                        }
+                        drop(cleanup);
+                        continue;
+                    }
                     break (reply, target_dir, seq, cleanup);
                 }
                 Err(PullExchangeError::StandbyUnhealthy(reason)) => {
                     tracing::warn!(
                         reason = %reason,
-                        "warm Phase-1 OCI pull VM unhealthy during activation; falling back to cold pull"
+                        "golden-forked Phase-1 OCI pull VM unhealthy; falling back to cold pull"
                     );
+                    if let Some(k) = golden_pull_key.as_deref() {
+                        self.golden_pull_vm.invalidate(k);
+                    }
                     drop(cleanup);
                     continue;
                 }
@@ -7545,7 +7576,11 @@ mod tests {
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
             ),
-            warm_pull_vm: WarmPullVmState::new(false),
+            golden_pull_vm: GoldenPullVmState::new(
+                state_root.join("golden-pull-vm"),
+                state_root.join("golden-pull-vm-staging"),
+                GoldenPullVmConfig::disabled(),
+            ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
         };
@@ -7745,7 +7780,11 @@ mod tests {
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
             ),
-            warm_pull_vm: WarmPullVmState::new(false),
+            golden_pull_vm: GoldenPullVmState::new(
+                state_root.join("golden-pull-vm"),
+                state_root.join("golden-pull-vm-staging"),
+                GoldenPullVmConfig::disabled(),
+            ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
         };
@@ -8580,7 +8619,11 @@ mod tests {
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
             ),
-            warm_pull_vm: WarmPullVmState::new(false),
+            golden_pull_vm: GoldenPullVmState::new(
+                state_root.join("golden-pull-vm"),
+                state_root.join("golden-pull-vm-staging"),
+                GoldenPullVmConfig::disabled(),
+            ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
         };
@@ -9130,7 +9173,7 @@ mod tests {
             16,
         );
         HostedGuestVmmBackend {
-            state_root,
+            state_root: state_root.clone(),
             config,
             pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
             guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
@@ -9146,7 +9189,11 @@ mod tests {
             golden_snapshots: Some(golden),
             dm_thin: None,
             oci_image_cache,
-            warm_pull_vm: WarmPullVmState::new(false),
+            golden_pull_vm: GoldenPullVmState::new(
+                state_root.join("golden-pull-vm"),
+                state_root.join("golden-pull-vm-staging"),
+                GoldenPullVmConfig::disabled(),
+            ),
             oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(preseed_config),
             nvme_evictor: Mutex::new(None),
         }

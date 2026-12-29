@@ -37,6 +37,9 @@ pub struct OciPullVmConfig {
     pub vsock_cid: u32,
     pub vcpus: u8,
     pub memory_mib: u32,
+    /// Optional snapshot output directory pre-allowed via `--landlock-rules`
+    /// only when capturing a golden Phase-1 Pull VM snapshot.
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 impl OciPullVmConfig {
@@ -64,6 +67,7 @@ impl OciPullVmConfig {
             vsock_cid,
             vcpus,
             memory_mib,
+            snapshot_dir: None,
         }
     }
 
@@ -71,6 +75,13 @@ impl OciPullVmConfig {
     /// uncompressed x86_64 PVH `vmlinux` instead of decompressing `bzImage`).
     pub fn with_kernel(mut self, kernel: PathBuf) -> Self {
         self.kernel = kernel;
+        self
+    }
+
+    /// Allow Cloud Hypervisor to write a golden snapshot into `snapshot_dir`
+    /// under `--landlock`.
+    pub fn with_snapshot_dir(mut self, snapshot_dir: PathBuf) -> Self {
+        self.snapshot_dir = Some(snapshot_dir);
         self
     }
 
@@ -89,6 +100,12 @@ impl OciPullVmConfig {
                 return Err(CloudHypervisorConfigError::NonAbsolutePath(path.to_owned()));
             }
             validate_parameter_path(path).map_err(CloudHypervisorConfigError::UnsafePath)?;
+        }
+        if let Some(dir) = &self.snapshot_dir {
+            if !is_normal_absolute_path(dir) {
+                return Err(CloudHypervisorConfigError::NonAbsolutePath(dir.to_owned()));
+            }
+            validate_parameter_path(dir).map_err(CloudHypervisorConfigError::UnsafePath)?;
         }
         let disks = [&self.seed_disk, &self.cw_runtime_disk, &self.image_disk];
         for (i, left) in disks.iter().enumerate() {
@@ -170,6 +187,12 @@ impl OciPullVmConfig {
         push_option(&mut arguments, "--rng", "src=/dev/urandom");
         push_option(&mut arguments, "--seccomp", "true");
         arguments.push(std::ffi::OsString::from("--landlock"));
+        let mut landlock_rules = Vec::new();
+        if let Some(dir) = &self.snapshot_dir {
+            let rule = format!("path={},access=rw", display(dir)?);
+            push_option(&mut arguments, "--landlock-rules", &rule);
+            landlock_rules.push(rule);
+        }
         let command = CommandSpec {
             program: self.executable.clone(),
             arguments,
@@ -177,7 +200,7 @@ impl OciPullVmConfig {
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
-            landlock_rules: Vec::new(),
+            landlock_rules,
             confidential_sev_snp: false,
         };
         command.validate_allowlist()?;
@@ -215,6 +238,7 @@ mod tests {
             vsock_cid: 42,
             vcpus: 2,
             memory_mib: 1024,
+            snapshot_dir: None,
         }
     }
 
@@ -265,6 +289,16 @@ mod tests {
         assert_eq!(
             values(command.arguments(), "--kernel"),
             vec![pvh.to_str().unwrap()]
+        );
+    }
+
+    #[test]
+    fn oci_pull_vm_with_snapshot_dir_adds_bounded_landlock_rule() {
+        let snap = PathBuf::from("/state/runtime/oci-pull/snapshot");
+        let command = config().with_snapshot_dir(snap).command().unwrap();
+        assert_eq!(
+            values(command.arguments(), "--landlock-rules"),
+            vec!["path=/state/runtime/oci-pull/snapshot,access=rw"]
         );
     }
 }

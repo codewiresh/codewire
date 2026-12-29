@@ -185,10 +185,33 @@ fn all_generated_command_vectors() -> Vec<(&'static str, Vec<String>)> {
         vsock_cid: 45,
         vcpus: 2,
         memory_mib: 1024,
+        snapshot_dir: None,
     }
     .command()
     .unwrap();
     cases.push(("oci_pull", os_to_strings(oci_pull.arguments())));
+
+    // 8. OCI pull golden snapshot capture VM.
+    let oci_pull_golden = OciPullVmConfig {
+        executable: PathBuf::from("/opt/codewire/runtime/artifacts/cloud-hypervisor"),
+        kernel: PathBuf::from("/opt/codewire/runtime/artifacts/vmlinux"),
+        initramfs: PathBuf::from("/opt/codewire/runtime/artifacts/initramfs.cpio"),
+        seed_disk: PathBuf::from("/var/codewire/pull/seed.raw"),
+        cw_runtime_disk: PathBuf::from("/opt/codewire/runtime/cw-runtime.raw"),
+        image_disk: PathBuf::from("/var/codewire/pull/image.raw"),
+        api_socket: PathBuf::from("/run/codewire/pull-api/api.sock"),
+        vsock_socket: PathBuf::from("/run/codewire/pull-vsock/vsock.sock"),
+        vsock_cid: 46,
+        vcpus: 4,
+        memory_mib: 2048,
+        snapshot_dir: Some(PathBuf::from("/var/codewire/pull/snapshot")),
+    }
+    .command()
+    .unwrap();
+    cases.push((
+        "oci_pull_golden_capture",
+        os_to_strings(oci_pull_golden.arguments()),
+    ));
 
     cases
 }

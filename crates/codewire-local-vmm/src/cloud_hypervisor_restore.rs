@@ -549,6 +549,201 @@ fn only_allowed_paths(value: &Value, allowed: &BTreeSet<String>) -> bool {
     }
 }
 
+/// Target host paths and resource identity for restoring a golden Phase-1 OCI
+/// pull VM (`cw-seed`, `cw-runtime`, `cw-image` only; always `MAP_PRIVATE` CoW).
+#[derive(Debug, Clone)]
+pub(crate) struct PullRestoreTarget {
+    pub(crate) vcpus: u8,
+    pub(crate) memory_mib: u32,
+    pub(crate) vsock_cid: u32,
+    pub(crate) seed_disk: PathBuf,
+    pub(crate) cw_runtime_disk: PathBuf,
+    pub(crate) image_disk: PathBuf,
+    pub(crate) vsock_socket: PathBuf,
+    pub(crate) kernel: PathBuf,
+    pub(crate) initramfs: PathBuf,
+}
+
+/// Admit a captured Phase-1 OCI pull VM `config.json` against `target`,
+/// rewrite every host path to the disposable forked pull VM's own paths,
+/// strip capture-time `landlock_rules`, and require `RestoreMemoryMode::CopyOnWrite`.
+pub(crate) fn admit_and_rewrite_pull_vm(
+    config: &[u8],
+    target: &PullRestoreTarget,
+) -> Result<AdmittedRestoreConfig, RestoreConfigError> {
+    if config.len() > MAXIMUM_CONFIG_BYTES {
+        return refuse("it is too large");
+    }
+    let mut value: Value =
+        serde_json::from_slice(config).map_err(|_| RestoreConfigError::Refused("not JSON"))?;
+    let root = value
+        .as_object_mut()
+        .ok_or(RestoreConfigError::Refused("not an object"))?;
+    for device in ABSENT_DEVICES {
+        match root.get(device) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) if items.is_empty() => {}
+            Some(_) => return refuse("it has a device the pull VM never has"),
+        }
+    }
+    if !matches!(root.get("balloon"), None | Some(Value::Null)) {
+        return refuse("pull VM snapshot must not have a balloon device");
+    }
+    match root.get("fs") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        _ => return refuse("pull VM snapshot must not have virtio-fs devices"),
+    }
+
+    let memory = root
+        .get("memory")
+        .and_then(Value::as_object)
+        .ok_or(RestoreConfigError::Refused("no memory"))?;
+    let expected_bytes = u64::from(target.memory_mib) * MIB;
+    if memory.get("size").and_then(Value::as_u64) != Some(expected_bytes)
+        || memory.get("shared").and_then(Value::as_bool) != Some(false)
+        || memory.get("mergeable").and_then(Value::as_bool) != Some(false)
+        || memory.get("hugepages").and_then(Value::as_bool) != Some(false)
+        || !matches!(memory.get("zones"), None | Some(Value::Null))
+        || !matches!(memory.get("hotplug_size"), None | Some(Value::Null))
+    {
+        return refuse("pull VM memory cannot be restored copy-on-write");
+    }
+
+    let cpus = root
+        .get("cpus")
+        .and_then(Value::as_object)
+        .ok_or(RestoreConfigError::Refused("no cpus"))?;
+    if cpus.get("boot_vcpus").and_then(Value::as_u64) != Some(u64::from(target.vcpus)) {
+        return refuse("pull VM vCPU count does not match golden manifest");
+    }
+    if !matches!(
+        cpus.get("nested"),
+        None | Some(Value::Null) | Some(Value::Bool(false))
+    ) {
+        return refuse("pull VM snapshot must not enable nested KVM");
+    }
+
+    if root.get("landlock_enable").and_then(Value::as_bool) != Some(true) {
+        return refuse("Landlock is off");
+    }
+    let mode = |name: &str| {
+        root.get(name)
+            .and_then(|device| device.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    if mode("serial").as_deref() != Some("Null") || mode("console").as_deref() != Some("Off") {
+        return refuse("pull VM serial console is not discarded");
+    }
+    if root
+        .get("rng")
+        .and_then(|rng| rng.get("src"))
+        .and_then(Value::as_str)
+        != Some("/dev/urandom")
+    {
+        return refuse("pull VM RNG is not /dev/urandom");
+    }
+
+    // Rewrite exactly the 3 pull VM disks: cw-seed (ro), cw-runtime (ro), cw-image (rw).
+    let disks = root
+        .get_mut("disks")
+        .and_then(Value::as_array_mut)
+        .ok_or(RestoreConfigError::Refused("no disks"))?;
+    if disks.len() != 3 {
+        return refuse("pull VM snapshot must have exactly 3 disks");
+    }
+    let mut seen = BTreeSet::new();
+    for disk in disks.iter_mut() {
+        let object = disk
+            .as_object_mut()
+            .ok_or(RestoreConfigError::Refused("a disk is not an object"))?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(RestoreConfigError::Refused("a disk has no id"))?
+            .to_owned();
+        let (expected_serial, expected_readonly, target_path) = match id.as_str() {
+            "cw-seed" => (
+                codewire_vmm_guest_probe::SEED_DISK_SERIAL,
+                true,
+                &target.seed_disk,
+            ),
+            "cw-runtime" => (
+                codewire_vmm_guest_probe::cw_runtime::CW_RUNTIME_DISK_SERIAL,
+                true,
+                &target.cw_runtime_disk,
+            ),
+            "cw-image" => (
+                codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL,
+                false,
+                &target.image_disk,
+            ),
+            _ => return refuse("pull VM snapshot contains unexpected disk id"),
+        };
+        if !seen.insert(id)
+            || object.get("serial").and_then(Value::as_str) != Some(expected_serial)
+            || object.get("readonly").and_then(Value::as_bool) != Some(expected_readonly)
+            || object.get("vhost_user").and_then(Value::as_bool) == Some(true)
+            || !object.get("path").is_some_and(Value::is_string)
+        {
+            return refuse("pull VM disk does not match expected pull contract");
+        }
+        object.insert("path".to_owned(), path_value(target_path)?);
+    }
+    if seen.len() != 3 {
+        return refuse("pull VM snapshot is missing a required disk");
+    }
+
+    let vsock = root
+        .get_mut("vsock")
+        .and_then(Value::as_object_mut)
+        .ok_or(RestoreConfigError::Refused("no vsock device"))?;
+    if vsock.get("id").and_then(Value::as_str) != Some("cw-vsock")
+        || vsock.get("cid").and_then(Value::as_u64) != Some(u64::from(target.vsock_cid))
+        || !vsock.get("socket").is_some_and(Value::is_string)
+    {
+        return refuse("pull VM vsock device does not match golden manifest");
+    }
+    vsock.insert("socket".to_owned(), path_value(&target.vsock_socket)?);
+
+    // Forked pull VMs never write another snapshot; strip capture-time Landlock
+    // write rules so least privilege holds.
+    root.insert("landlock_rules".to_owned(), Value::Array(Vec::new()));
+
+    let payload = root
+        .get_mut("payload")
+        .and_then(Value::as_object_mut)
+        .ok_or(RestoreConfigError::Refused("no payload"))?;
+    if !matches!(payload.get("firmware"), None | Some(Value::Null))
+        || !payload.get("kernel").is_some_and(Value::is_string)
+        || !payload.get("initramfs").is_some_and(Value::is_string)
+    {
+        return refuse("pull VM payload is not a direct kernel boot");
+    }
+    payload.insert("kernel".to_owned(), path_value(&target.kernel)?);
+    payload.insert("initramfs".to_owned(), path_value(&target.initramfs)?);
+
+    let allowed = BTreeSet::from([
+        "/dev/urandom".to_owned(),
+        path_text(&target.seed_disk)?,
+        path_text(&target.cw_runtime_disk)?,
+        path_text(&target.image_disk)?,
+        path_text(&target.vsock_socket)?,
+        path_text(&target.kernel)?,
+        path_text(&target.initramfs)?,
+    ]);
+    if !only_allowed_paths(&value, &allowed) {
+        return refuse("pull VM config names a host path the forked pull VM does not own");
+    }
+    serde_json::to_vec(&value)
+        .map(|config_json| AdmittedRestoreConfig {
+            config_json,
+            memory_restore_mode: RestoreMemoryMode::CopyOnWrite,
+        })
+        .map_err(|_| RestoreConfigError::Refused("not re-encodable"))
+}
+
 /// `cloud-hypervisor --api-socket path=API --restore
 /// source_url=file://IN,prefault=off,memory_restore_mode=<mode>,resume=true
 /// --seccomp true`, and nothing else.
@@ -1317,5 +1512,72 @@ mod tests {
                 "expected refusal on Some target for {bad_rules}"
             );
         }
+    }
+
+    #[test]
+    fn admit_and_rewrite_pull_vm_rewrites_paths_strips_landlock_rules_and_forces_cow() {
+        let captured = serde_json::json!({
+            "cpus": {"boot_vcpus": 4, "max_vcpus": 4},
+            "memory": {"size": 2048 * MIB, "mergeable": false, "shared": false,
+                       "hugepages": false, "zones": null},
+            "payload": {"firmware": null, "kernel": "/old/vmlinux",
+                        "initramfs": "/old/initramfs.cpio",
+                        "cmdline": "console=ttyS0 rdinit=/init panic=-1"},
+            "disks": [
+                disk("cw-seed", codewire_vmm_guest_probe::SEED_DISK_SERIAL, true, "/old/seed.raw"),
+                disk("cw-runtime", codewire_vmm_guest_probe::cw_runtime::CW_RUNTIME_DISK_SERIAL, true, "/old/cw-runtime.raw"),
+                disk("cw-image", codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL, false, "/old/image.raw"),
+            ],
+            "vsock": {"cid": 77, "socket": "/old/vsock.sock", "id": "cw-vsock"},
+            "serial": {"mode": "Null"},
+            "console": {"mode": "Off"},
+            "rng": {"src": "/dev/urandom"},
+            "landlock_enable": true,
+            "landlock_rules": [{"path": "/old/snapshot", "access": "rw"}],
+        });
+        let target = PullRestoreTarget {
+            vcpus: 4,
+            memory_mib: 2048,
+            vsock_cid: 77,
+            seed_disk: "/new/seed.raw".into(),
+            cw_runtime_disk: "/new/cw-runtime.raw".into(),
+            image_disk: "/new/image.raw".into(),
+            vsock_socket: "/new/vsock.sock".into(),
+            kernel: "/new/vmlinux".into(),
+            initramfs: "/new/initramfs.cpio".into(),
+        };
+
+        let admitted =
+            admit_and_rewrite_pull_vm(&serde_json::to_vec(&captured).unwrap(), &target).unwrap();
+        assert_eq!(admitted.memory_restore_mode, RestoreMemoryMode::CopyOnWrite);
+        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
+        assert_eq!(rewritten["disks"][0]["path"], "/new/seed.raw");
+        assert_eq!(rewritten["disks"][1]["path"], "/new/cw-runtime.raw");
+        assert_eq!(rewritten["disks"][2]["path"], "/new/image.raw");
+        assert_eq!(rewritten["vsock"]["socket"], "/new/vsock.sock");
+        assert_eq!(rewritten["payload"]["kernel"], "/new/vmlinux");
+        assert_eq!(rewritten["payload"]["initramfs"], "/new/initramfs.cpio");
+        assert_eq!(rewritten["landlock_rules"], serde_json::json!([]));
+
+        // Refuses shared=true (would break MAP_PRIVATE CoW).
+        let mut bad_shared = captured.clone();
+        bad_shared["memory"]["shared"] = Value::Bool(true);
+        assert!(
+            admit_and_rewrite_pull_vm(&serde_json::to_vec(&bad_shared).unwrap(), &target).is_err()
+        );
+
+        // Refuses unexpected extra device (balloon).
+        let mut bad_balloon = captured.clone();
+        bad_balloon["balloon"] = serde_json::json!({"size": 0});
+        assert!(
+            admit_and_rewrite_pull_vm(&serde_json::to_vec(&bad_balloon).unwrap(), &target).is_err()
+        );
+
+        // Refuses mismatched vsock CID.
+        let mut bad_cid = target.clone();
+        bad_cid.vsock_cid = 78;
+        assert!(
+            admit_and_rewrite_pull_vm(&serde_json::to_vec(&captured).unwrap(), &bad_cid).is_err()
+        );
     }
 }

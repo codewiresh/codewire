@@ -1,34 +1,55 @@
-//! Warm single-use Phase 1 OCI pull VM pool (Wave 1B 4a, #8109).
+//! Golden-forked Phase-1 OCI pull VM pool (For #9049).
 //!
-//! Parks at most 1 pre-booted, zero-secret Phase 1 pull VM with a pre-assigned
-//! sparse staging `image.raw` disk (running under a dedicated non-tenant pull
-//! UID). Claiming it consumes the parked handle (enforcing single-use) and
-//! immediately triggers an asynchronous replacement boot in the background.
+//! Captures a single golden snapshot of the zero-secret Phase-1 Pull VM and
+//! `MAP_PRIVATE` CoW-forks disposable single-use pull VMs on demand under a
+//! bounded concurrency semaphore so N concurrent cold OCI pulls start in
+//! <50 ms with 0 idle RAM.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use codewire_local_vmm::pod_runtime::metal_guest::{
+    SealedGoldenPullHandle, verify_sealed_golden_pull_handle,
+};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::WorkerError;
 use crate::hosted_guest_launcher::{SupervisorChild, stop_supervisor_child_with_timeout};
 
-/// Env opt-out for parking 1 pre-booted zero-secret Phase 1 Pull VM (enabled
-/// by default; set to `0`, `false`, `no`, or `off` to disable).
+/// Env opt-out for golden-forked Phase-1 Pull VMs (enabled by default; set to
+/// `0`, `false`, `no`, or `off` to fall back to cold pull VM boots).
 pub const CW_METAL_WARM_PULL_VM_ENABLED_ENV: &str = "CW_METAL_WARM_PULL_VM_ENABLED";
+
+/// Env override for Phase-1 Pull VM vCPU count (default `4`, clamped `2..=8`).
+pub const CW_METAL_PULL_VM_VCPUS_ENV: &str = "CW_METAL_PULL_VM_VCPUS";
+
+/// Env override for Phase-1 Pull VM RAM in MiB (default `2048`, clamped `1024..=4096`).
+pub const CW_METAL_PULL_VM_MEMORY_MIB_ENV: &str = "CW_METAL_PULL_VM_MEMORY_MIB";
+
+/// Env override for maximum concurrent Phase-1 Pull VMs (default `4`, clamped `1..=16`).
+pub const CW_METAL_PULL_VM_MAX_CONCURRENT_ENV: &str = "CW_METAL_PULL_VM_MAX_CONCURRENT";
 
 /// Env opt-out for in-KVM per-layer `.erofs` caching + guest overlayfs on
 /// custom OCI images (Wave 1B 3b, `For #8109`; enabled by default, set to
 /// `0`, `false`, `no`, or `off` to force legacy ext4 `/image/lower` unpack).
 pub const CW_METAL_EROFS_LAYERS_ENABLED_ENV: &str = "CW_METAL_EROFS_LAYERS_ENABLED";
 
-pub(crate) const WARM_PULL_VM_VCPUS: u32 = 2;
-pub(crate) const WARM_PULL_VM_MEMORY_MIB: u32 = 1024;
+pub(crate) const DEFAULT_PULL_VM_VCPUS: u32 = 4;
+pub(crate) const MIN_PULL_VM_VCPUS: u32 = 2;
+pub(crate) const MAX_PULL_VM_VCPUS: u32 = 8;
+
+pub(crate) const DEFAULT_PULL_VM_MEMORY_MIB: u32 = 2048;
+pub(crate) const MIN_PULL_VM_MEMORY_MIB: u32 = 1024;
+pub(crate) const MAX_PULL_VM_MEMORY_MIB: u32 = 4096;
+
+pub(crate) const DEFAULT_PULL_VM_MAX_CONCURRENT: usize = 4;
+pub(crate) const MAX_PULL_VM_MAX_CONCURRENT: usize = 16;
+
 pub(crate) const WARM_PULL_VM_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 pub(crate) fn parse_warm_pull_vm_enabled(raw: Option<&str>) -> bool {
@@ -43,6 +64,68 @@ pub(crate) fn parse_warm_pull_vm_enabled(raw: Option<&str>) -> bool {
 
 pub(crate) fn parse_erofs_layers_enabled(raw: Option<&str>) -> bool {
     parse_warm_pull_vm_enabled(raw)
+}
+
+pub(crate) fn parse_bounded_u32(raw: Option<&str>, default: u32, min: u32, max: u32) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+pub(crate) fn parse_pull_vm_max_concurrent(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_PULL_VM_MAX_CONCURRENT)
+        .clamp(1, MAX_PULL_VM_MAX_CONCURRENT)
+}
+
+/// Configuration for golden-forked Phase-1 OCI pull VMs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GoldenPullVmConfig {
+    pub(crate) enabled: bool,
+    pub(crate) vcpus: u32,
+    pub(crate) memory_mib: u32,
+    pub(crate) max_concurrent: usize,
+}
+
+impl GoldenPullVmConfig {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            enabled: parse_warm_pull_vm_enabled(
+                std::env::var(CW_METAL_WARM_PULL_VM_ENABLED_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+            vcpus: parse_bounded_u32(
+                std::env::var(CW_METAL_PULL_VM_VCPUS_ENV).ok().as_deref(),
+                DEFAULT_PULL_VM_VCPUS,
+                MIN_PULL_VM_VCPUS,
+                MAX_PULL_VM_VCPUS,
+            ),
+            memory_mib: parse_bounded_u32(
+                std::env::var(CW_METAL_PULL_VM_MEMORY_MIB_ENV)
+                    .ok()
+                    .as_deref(),
+                DEFAULT_PULL_VM_MEMORY_MIB,
+                MIN_PULL_VM_MEMORY_MIB,
+                MAX_PULL_VM_MEMORY_MIB,
+            ),
+            max_concurrent: parse_pull_vm_max_concurrent(
+                std::env::var(CW_METAL_PULL_VM_MAX_CONCURRENT_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false,
+            vcpus: DEFAULT_PULL_VM_VCPUS,
+            memory_mib: DEFAULT_PULL_VM_MEMORY_MIB,
+            max_concurrent: DEFAULT_PULL_VM_MAX_CONCURRENT,
+        }
+    }
 }
 
 /// Verify, seal (`chown target_owner`, `chmod 0444`), and atomically move any
@@ -159,63 +242,133 @@ pub(crate) fn promote_staged_erofs_layers(
     Ok(promoted)
 }
 
-/// A parked, zero-secret, single-use Phase 1 pull supervisor child ready to
-/// accept one `HostedSupervisorPullActivate` command on stdin.
-pub(crate) struct ParkedPullVm {
-    pub(crate) child: SupervisorChild,
-    pub(crate) stdout: BufReader<tokio::process::ChildStdout>,
-    pub(crate) uid: u32,
-    pub(crate) gid: u32,
-    pub(crate) seq: u64,
-    pub(crate) engine_root: PathBuf,
-    pub(crate) helper_cgroup: Option<crate::fs_guard::EphemeralHelperCgroup>,
-    pub(crate) pid: u32,
-}
-
-/// Result of attempting to claim the single parked warm Phase-1 OCI pull VM.
-pub(crate) enum WarmPullClaim {
-    /// A live, healthy parked pull VM was claimed for single-use execution.
-    Ready(ParkedPullVm),
-    /// A parked entry existed, but its supervisor or netns launcher had
-    /// already exited; caller must tear it down and fall back to a cold pull.
-    Unhealthy(ParkedPullVm),
-    /// No parked pull VM was ready (slot empty, disabled, or shutting down).
-    Empty,
-}
-
 /// Failure from exchanging a pull command with a Phase-1 OCI pull supervisor.
 #[derive(Debug)]
 pub(crate) enum PullExchangeError {
-    /// A claimed warm standby died before or during activation; caller must
-    /// clean up its staging dir and fall back to a fresh cold Phase-1 pull VM.
+    /// A golden-forked pull VM failed to start or died before replying;
+    /// caller must clean up its staging dir and fall back to a fresh cold
+    /// Phase-1 pull VM.
     StandbyUnhealthy(String),
     /// Non-fallback failure (cold pull error or malformed reply).
     Fatal(WorkerError),
 }
 
-/// Single-slot warm pool for a pre-booted Phase 1 OCI pull VM.
-pub(crate) struct WarmPullVmState {
-    enabled: bool,
-    shutting_down: AtomicBool,
-    parked: Mutex<Option<ParkedPullVm>>,
-    refill_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    refill_notify: Notify,
+struct ReadyGoldenPull {
+    key: String,
+    bundle_dir: PathBuf,
+    handle: Arc<SealedGoldenPullHandle>,
 }
 
-impl WarmPullVmState {
-    pub(crate) fn new(enabled: bool) -> Self {
+/// Manages the single zero-secret Phase-1 Pull VM golden snapshot (0 idle RAM)
+/// and the bounded concurrency semaphore gating on-demand `MAP_PRIVATE` CoW
+/// pull VM forks.
+pub(crate) struct GoldenPullVmState {
+    config: GoldenPullVmConfig,
+    root_dir: PathBuf,
+    staging_dir: PathBuf,
+    shutting_down: AtomicBool,
+    concurrency: Arc<Semaphore>,
+    ready: Mutex<Option<ReadyGoldenPull>>,
+    capture_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    capture_notify: Notify,
+}
+
+impl GoldenPullVmState {
+    pub(crate) fn new(root_dir: PathBuf, staging_dir: PathBuf, config: GoldenPullVmConfig) -> Self {
         Self {
-            enabled,
+            concurrency: Arc::new(Semaphore::new(config.max_concurrent.max(1))),
+            config,
+            root_dir,
+            staging_dir,
             shutting_down: AtomicBool::new(false),
-            parked: Mutex::new(None),
-            refill_task: Mutex::new(None),
-            refill_notify: Notify::new(),
+            ready: Mutex::new(None),
+            capture_task: Mutex::new(None),
+            capture_notify: Notify::new(),
         }
     }
 
-    pub(crate) fn set_refill_task(&self, handle: tokio::task::JoinHandle<()>) {
+    /// Create and permission the published root (`0700` root-only) and sibling
+    /// staging root (`0711` traversable by unprivileged pull UIDs). Fails
+    /// closed if `staging_dir` is nested inside `root_dir`, where `0700` would
+    /// block unprivileged pull supervisors with `EACCES`.
+    pub(crate) fn prepare_capture_dirs(&self) -> Result<(), WorkerError> {
+        if self.staging_dir.starts_with(&self.root_dir) {
+            return Err(WorkerError::Vmm(format!(
+                "golden pull VM staging dir {} must not be nested inside 0700 root {}",
+                self.staging_dir.display(),
+                self.root_dir.display()
+            )));
+        }
+        fs::create_dir_all(&self.root_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create golden pull VM root {}: {err}",
+                self.root_dir.display()
+            ))
+        })?;
+        fs::set_permissions(&self.root_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod golden pull VM root {}: {err}",
+                self.root_dir.display()
+            ))
+        })?;
+        fs::create_dir_all(&self.staging_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create golden pull VM staging dir {}: {err}",
+                self.staging_dir.display()
+            ))
+        })?;
+        fs::set_permissions(&self.staging_dir, fs::Permissions::from_mode(0o711)).map_err(
+            |err| {
+                WorkerError::Vmm(format!(
+                    "chmod golden pull VM staging dir {}: {err}",
+                    self.staging_dir.display()
+                ))
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn config(&self) -> GoldenPullVmConfig {
+        self.config
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub(crate) fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    pub(crate) fn dir_for_key(&self, key: &str) -> PathBuf {
+        self.root_dir.join(key)
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_ready_for(&self, key: &str) -> bool {
+        self.ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|entry| entry.key == key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.concurrency.available_permits()
+    }
+
+    pub(crate) fn set_capture_task(&self, handle: tokio::task::JoinHandle<()>) {
         if let Some(prev) = self
-            .refill_task
+            .capture_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(handle)
@@ -224,89 +377,143 @@ impl WarmPullVmState {
         }
     }
 
-    pub(crate) fn take_refill_task(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.refill_task
+    pub(crate) fn take_capture_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.capture_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 
-    pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
+    /// Acquire one permit from the bounded Phase-1 Pull VM concurrency
+    /// semaphore.
+    pub(crate) async fn acquire_pull_permit(&self) -> Result<OwnedSemaphorePermit, WorkerError> {
+        Arc::clone(&self.concurrency)
+            .acquire_owned()
+            .await
+            .map_err(|_| WorkerError::Vmm("golden pull VM semaphore closed".into()))
     }
 
-    pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn has_parked(&self) -> bool {
-        self.parked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-
-    /// Claim the parked single-use pull VM if one is ready and healthy,
-    /// immediately signalling the background refiller to boot an async
-    /// replacement (unless disabled or shutting down).
-    pub(crate) fn claim_healthy(&self) -> WarmPullClaim {
-        let taken = self
-            .parked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if self.enabled && !self.is_shutting_down() {
-            self.refill_notify.notify_one();
+    /// Attempt to rehydrate an already-sealed golden pull VM bundle from disk
+    /// matching `expected_key` on startup, pruning stale keys in `root_dir`.
+    pub(crate) fn rehydrate_for_key(&self, expected_key: &str) -> bool {
+        if !self.config.enabled || self.is_shutting_down() {
+            return false;
         }
-        match taken {
-            None => WarmPullClaim::Empty,
-            Some(mut candidate) => match candidate.child.try_wait() {
-                Ok(None) => WarmPullClaim::Ready(candidate),
-                Ok(Some(_)) | Err(_) => WarmPullClaim::Unhealthy(candidate),
-            },
+        let bundle_dir = self.dir_for_key(expected_key);
+        if !bundle_dir.is_dir() {
+            return false;
+        }
+        match verify_sealed_golden_pull_handle(&bundle_dir) {
+            Ok(handle) if handle.manifest().key == expected_key => {
+                self.install_sealed(expected_key.to_owned(), bundle_dir, handle);
+                true
+            }
+            Ok(_) | Err(_) => {
+                // Corrupt or stale on-disk bundle; remove so capturer rebuilds it.
+                let _ = fs::remove_dir_all(&bundle_dir);
+                false
+            }
         }
     }
 
-    /// Install a freshly pre-booted pull VM into the single slot, returning
-    /// any displaced entry (or the new VM itself if disabled or shutting down)
-    /// so the caller can stop it cleanly.
-    pub(crate) fn install_parked(&self, vm: ParkedPullVm) -> Option<ParkedPullVm> {
-        let mut slot = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.enabled || self.is_shutting_down() {
-            return Some(vm);
+    /// Return the verified golden pull VM bundle for `expected_key` after an
+    /// `O(1)` `lstat` integrity check. On miss or tamper, fails closed and
+    /// signals the background capturer so the caller falls back to a cold pull.
+    pub(crate) fn get_verified(
+        &self,
+        expected_key: &str,
+    ) -> Option<(PathBuf, Arc<SealedGoldenPullHandle>)> {
+        if !self.config.enabled || self.is_shutting_down() {
+            return None;
         }
-        slot.replace(vm)
+        let candidate = {
+            let guard = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .as_ref()
+                .filter(|entry| entry.key == expected_key)
+                .map(|entry| (entry.bundle_dir.clone(), Arc::clone(&entry.handle)))
+        }?;
+        if candidate.1.validate_unchanged(&candidate.0).is_ok() {
+            return Some(candidate);
+        }
+        self.invalidate(expected_key);
+        None
     }
 
-    /// Mark the warm pull pool as shutting down, wake any waiting refiller
-    /// loop so it exits cleanly, and return any currently parked pull VM for
-    /// synchronous teardown.
-    pub(crate) fn shutdown(&self) -> Option<ParkedPullVm> {
-        let mut slot = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shutting_down.store(true, Ordering::Release);
-        let taken = slot.take();
-        drop(slot);
-        self.refill_notify.notify_waiters();
-        taken
+    /// Install a freshly sealed golden pull VM bundle and prune any older
+    /// keys under `root_dir`.
+    pub(crate) fn install_sealed(
+        &self,
+        key: String,
+        bundle_dir: PathBuf,
+        handle: SealedGoldenPullHandle,
+    ) {
+        if !self.config.enabled || self.is_shutting_down() {
+            return;
+        }
+        {
+            let mut guard = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(ReadyGoldenPull {
+                key: key.clone(),
+                bundle_dir,
+                handle: Arc::new(handle),
+            });
+        }
+        self.prune_stale_keys(&key);
     }
 
-    pub(crate) async fn wait_for_refill_signal(&self) {
-        let notified = self.refill_notify.notified();
+    /// Drop any cached golden pull VM bundle for `key` and wake the background
+    /// capturer to rebuild it.
+    pub(crate) fn invalidate(&self, key: &str) {
+        let removed_dir = {
+            let mut guard = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|entry| entry.key == key) {
+                guard.take().map(|entry| entry.bundle_dir)
+            } else {
+                None
+            }
+        };
+        if let Some(dir) = removed_dir {
+            // Best-effort cleanup of invalidated bundle; capturer will recreate.
+            let _ = fs::remove_dir_all(dir);
+        }
+        if self.config.enabled && !self.is_shutting_down() {
+            self.capture_notify.notify_one();
+        }
+    }
+
+    fn prune_stale_keys(&self, keep_key: &str) {
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == keep_key || name_str.starts_with('.') {
+                continue;
+            }
+            // Best-effort cleanup of superseded golden pull snapshot dirs.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+
+    pub(crate) async fn wait_for_capture_signal(&self) {
+        let notified = self.capture_notify.notified();
         if self.is_shutting_down() {
             return;
         }
         notified.await;
     }
 
-    /// Shut down the warm pull pool cleanly: signal the background refiller to
-    /// stop, synchronously tear down any parked pull VM, wait for the refill
-    /// task to finish (aborting if a pre-boot exceeds `stop_timeout`), and
-    /// sweep any late entry.
+    /// Shut down the golden pull VM capturer cleanly and remove any leftover
+    /// staging directories while preserving the sealed golden bundle on disk
+    /// for instant post-restart rehydration.
     pub(crate) async fn shutdown_and_drain(&self, stop_timeout: Duration) {
-        if let Some(parked) = self.shutdown() {
-            stop_parked_pull_vm_sync(parked, stop_timeout).await;
-        }
-        if let Some(mut handle) = self.take_refill_task()
+        self.shutting_down.store(true, Ordering::Release);
+        self.capture_notify.notify_waiters();
+        if let Some(mut handle) = self.take_capture_task()
             && tokio::time::timeout(stop_timeout, &mut handle)
                 .await
                 .is_err()
@@ -314,29 +521,111 @@ impl WarmPullVmState {
             handle.abort();
             let _ = handle.await;
         }
-        if let Some(late) = self.shutdown() {
-            stop_parked_pull_vm_sync(late, stop_timeout).await;
-        }
+        // Best-effort cleanup of any in-flight capture staging directory.
+        let _ = fs::remove_dir_all(&self.staging_dir);
     }
 }
 
-/// Synchronously stop a parked pull VM, drain its ephemeral helper cgroup, and
-/// remove its `engine_root` directory (used on worker shutdown and tests).
-pub(crate) async fn stop_parked_pull_vm_sync(mut parked: ParkedPullVm, timeout: Duration) {
-    stop_supervisor_child_with_timeout(parked.child, timeout).await;
-    if let Some(cg) = parked.helper_cgroup.take() {
-        cg.kill_and_drain(Duration::from_secs(2));
-    }
-    // Engine root may already have been removed if boot failed early.
-    let _ = fs::remove_dir_all(&parked.engine_root);
+/// Verify, chown to `target_owner` (root), seal permissions (`0700` dirs,
+/// `0400` metadata, `0444` `vmm/memory-ranges` for shared RO `MAP_PRIVATE`
+/// hardlinking), and verify SHA-256 digests of a staged golden pull VM bundle.
+pub(crate) fn seal_golden_pull_bundle_for_publish(
+    staged_dir: &Path,
+    target_owner: Option<(u32, u32)>,
+) -> Result<SealedGoldenPullHandle, WorkerError> {
+    let (_root_fd, _) =
+        crate::fs_guard::seal_dir_tree_fd(staged_dir, target_owner, 0o700, 0o400, true, None)?;
+    let mem_path = staged_dir.join("vmm").join("memory-ranges");
+    fs::set_permissions(&mem_path, fs::Permissions::from_mode(0o444)).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "chmod golden pull memory-ranges {}: {err}",
+            mem_path.display()
+        ))
+    })?;
+    verify_sealed_golden_pull_handle(staged_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "verify sealed golden pull bundle {}: {err}",
+            staged_dir.display()
+        ))
+    })
 }
 
-/// Asynchronously stop a displaced or stale parked pull VM off the request
-/// path while still reaping its process, helper cgroup, and `engine_root`.
-pub(crate) async fn stop_parked_pull_vm_async(parked: ParkedPullVm, timeout: Duration) {
-    crate::vmm_teardown::spawn_background_teardown(async move {
-        stop_parked_pull_vm_sync(parked, timeout).await;
-    });
+/// Stage a per-pull restore directory inside the pull UID's `engine_root` from
+/// the shared root-owned golden pull bundle:
+/// - `memory-ranges`: hardlinked from `0444` root-owned golden file so all N
+///   concurrent pull VMs share the same host page cache via `MAP_PRIVATE` CoW
+/// - `image.raw`: O(1) `FICLONE` reflinked (or sparse-copied) `0600` pull-UID
+/// - `config.json`, `state.json`, `seed.raw`: copied `0400` pull-UID
+pub(crate) fn stage_golden_pull_bundle_for_vm(
+    golden_dir: &Path,
+    dst_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(), WorkerError> {
+    fs::create_dir_all(dst_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "create golden pull stage dir {}: {err}",
+            dst_dir.display()
+        ))
+    })?;
+    fs::set_permissions(dst_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "chmod golden pull stage dir {}: {err}",
+            dst_dir.display()
+        ))
+    })?;
+
+    let src_mem = golden_dir.join("vmm").join("memory-ranges");
+    let dst_mem = dst_dir.join("memory-ranges");
+    if fs::hard_link(&src_mem, &dst_mem).is_err() {
+        fs::copy(&src_mem, &dst_mem).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "copy golden pull memory-ranges {} -> {}: {err}",
+                src_mem.display(),
+                dst_mem.display()
+            ))
+        })?;
+        fs::set_permissions(&dst_mem, fs::Permissions::from_mode(0o444))
+            .map_err(|err| WorkerError::Vmm(format!("chmod {}: {err}", dst_mem.display())))?;
+    }
+
+    for (src_rel, dst_name) in [
+        ("vmm/config.json", "config.json"),
+        ("vmm/state.json", "state.json"),
+        ("disks/seed.raw", "seed.raw"),
+    ] {
+        let src = golden_dir.join(src_rel);
+        let dst = dst_dir.join(dst_name);
+        fs::copy(&src, &dst).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "copy golden pull {} -> {}: {err}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))
+            .map_err(|err| WorkerError::Vmm(format!("chmod {}: {err}", dst.display())))?;
+        crate::fs_guard::chown_no_follow_if_root(&dst, uid, gid)
+            .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", dst.display())))?;
+    }
+
+    let src_img = golden_dir.join("disks").join("image.raw");
+    let dst_img = dst_dir.join("image.raw");
+    crate::disk_io::copy_regular_reflink_or_sparse(&src_img, &dst_img, 0o600, false).map_err(
+        |err| {
+            WorkerError::Vmm(format!(
+                "reflink golden pull image.raw {} -> {}: {err}",
+                src_img.display(),
+                dst_img.display()
+            ))
+        },
+    )?;
+    crate::fs_guard::chown_no_follow_if_root(&dst_img, uid, gid)
+        .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", dst_img.display())))?;
+
+    crate::fs_guard::chown_no_follow_if_root(dst_dir, uid, gid)
+        .map_err(|err| WorkerError::Vmm(format!("fchown {}: {err}", dst_dir.display())))?;
+    Ok(())
 }
 
 /// Send one newline-delimited JSON command to a Phase-1 OCI pull supervisor
@@ -346,15 +635,15 @@ pub(crate) async fn exchange_pull_supervisor_command(
     mut child: SupervisorChild,
     reader: Option<BufReader<tokio::process::ChildStdout>>,
     req_line: &str,
-    is_warm: bool,
+    allow_cold_fallback: bool,
     stop_timeout: Duration,
 ) -> Result<String, PullExchangeError> {
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
             stop_supervisor_child_with_timeout(child, stop_timeout).await;
-            return Err(if is_warm {
+            return Err(if allow_cold_fallback {
                 PullExchangeError::StandbyUnhealthy(format!(
-                    "write warm pull_activate stdin: {err}"
+                    "write golden pull supervisor stdin: {err}"
                 ))
             } else {
                 PullExchangeError::Fatal(WorkerError::Vmm(format!(
@@ -364,10 +653,10 @@ pub(crate) async fn exchange_pull_supervisor_command(
         }
         // Best-effort EOF signal on stdin; supervisor exits on broken pipe.
         let _ = stdin.shutdown().await;
-    } else if is_warm {
+    } else if allow_cold_fallback {
         stop_supervisor_child_with_timeout(child, stop_timeout).await;
         return Err(PullExchangeError::StandbyUnhealthy(
-            "warm pull supervisor stdin missing".into(),
+            "golden pull supervisor stdin missing".into(),
         ));
     }
 
@@ -388,9 +677,9 @@ pub(crate) async fn exchange_pull_supervisor_command(
     match reader.read_line(&mut line).await {
         Ok(0) => {
             let status = child.wait().await.ok();
-            Err(if is_warm {
+            Err(if allow_cold_fallback {
                 PullExchangeError::StandbyUnhealthy(format!(
-                    "warm pull supervisor exited before reply (status: {status:?})"
+                    "golden pull supervisor exited before reply (status: {status:?})"
                 ))
             } else {
                 PullExchangeError::Fatal(WorkerError::Vmm(format!(
@@ -405,9 +694,9 @@ pub(crate) async fn exchange_pull_supervisor_command(
         }
         Err(err) => {
             stop_supervisor_child_with_timeout(child, stop_timeout).await;
-            Err(if is_warm {
+            Err(if allow_cold_fallback {
                 PullExchangeError::StandbyUnhealthy(format!(
-                    "read warm pull supervisor reply: {err}"
+                    "read golden pull supervisor reply: {err}"
                 ))
             } else {
                 PullExchangeError::Fatal(WorkerError::Vmm(format!(

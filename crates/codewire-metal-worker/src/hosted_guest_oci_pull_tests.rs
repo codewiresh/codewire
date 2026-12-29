@@ -1,7 +1,12 @@
+use std::os::unix::fs::MetadataExt as _;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use codewire_local_vmm::pod_runtime::metal_guest::{
+    GOLDEN_PULL_MANIFEST_FILE, GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION, GoldenPullVmManifest,
+};
+use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 
 use super::*;
@@ -29,30 +34,43 @@ fn spawn_exit_child(code: &str) -> tokio::process::Child {
         .expect("spawn exit child")
 }
 
-fn spawn_parked_vm(
-    root: &Path,
-    seq: u64,
-    supervisor: tokio::process::Child,
-    launcher: tokio::process::Child,
-) -> ParkedPullVm {
-    let engine_root = root.join(format!("p{seq}"));
-    fs::create_dir_all(&engine_root).expect("create test engine_root");
-    // Seed a dummy vsock/tmp file inside engine_root to verify zero leftover
-    // files after teardown.
-    fs::write(engine_root.join("vsock.sock"), b"dummy").expect("write dummy vsock");
-    let pid = supervisor.id().unwrap_or(0);
-    let mut child = SupervisorChild::from_test_children(supervisor, launcher);
-    let stdout = child.stdout.take().expect("test supervisor stdout");
-    ParkedPullVm {
-        child,
-        stdout: BufReader::new(stdout),
-        uid: 20_000 + u32::try_from(seq).unwrap_or(0),
-        gid: 20_000 + u32::try_from(seq).unwrap_or(0),
-        seq,
-        engine_root,
-        helper_cgroup: None,
-        pid,
-    }
+fn write_staged_golden_pull_bundle(root: &Path, key: &str) -> GoldenPullVmManifest {
+    fs::create_dir_all(root.join("vmm")).unwrap();
+    fs::create_dir_all(root.join("disks")).unwrap();
+    let config = b"{\"cpus\":{\"boot_vcpus\":4}}";
+    let state = b"{\"vcpus\":4,\"paused\":true}";
+    let memory = vec![0x5a_u8; 4096];
+    let seed = b"zero-secret-seed-payload";
+    let image = vec![0x11_u8; 8192];
+
+    let manifest = GoldenPullVmManifest {
+        schema_version: GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION,
+        key: key.to_owned(),
+        vcpus: 4,
+        memory_mib: 2048,
+        pull_vm_id: uuid::Uuid::new_v4(),
+        vsock_cid: 42,
+        auth_token: "ephemeral-local-vsock-key-0123456789abcdef".to_owned(),
+        cw_runtime_catalog_generation: "b".repeat(64),
+        config_sha256: format!("{:x}", Sha256::digest(config)),
+        state_sha256: format!("{:x}", Sha256::digest(state)),
+        state_bytes: u64::try_from(state.len()).unwrap(),
+        memory_bytes: u64::try_from(memory.len()).unwrap(),
+        seed_sha256: format!("{:x}", Sha256::digest(seed)),
+        image_disk_bytes: u64::try_from(image.len()).unwrap(),
+        vmm_sha256: "c".repeat(64),
+    };
+    fs::write(
+        root.join(GOLDEN_PULL_MANIFEST_FILE),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("vmm/config.json"), config).unwrap();
+    fs::write(root.join("vmm/state.json"), state).unwrap();
+    fs::write(root.join("vmm/memory-ranges"), &memory).unwrap();
+    fs::write(root.join("disks/seed.raw"), seed).unwrap();
+    fs::write(root.join("disks/image.raw"), &image).unwrap();
+    manifest
 }
 
 #[test]
@@ -73,6 +91,59 @@ fn erofs_layers_flag_defaults_enabled_and_honors_opt_out() {
     assert!(parse_erofs_layers_enabled(Some("1")));
     assert!(!parse_erofs_layers_enabled(Some("0")));
     assert!(!parse_erofs_layers_enabled(Some("false")));
+}
+
+#[test]
+fn pull_vm_resource_and_concurrency_parsers_clamp_bounds() {
+    assert_eq!(
+        parse_bounded_u32(
+            None,
+            DEFAULT_PULL_VM_VCPUS,
+            MIN_PULL_VM_VCPUS,
+            MAX_PULL_VM_VCPUS
+        ),
+        4
+    );
+    assert_eq!(
+        parse_bounded_u32(
+            Some("1"),
+            DEFAULT_PULL_VM_VCPUS,
+            MIN_PULL_VM_VCPUS,
+            MAX_PULL_VM_VCPUS
+        ),
+        2
+    );
+    assert_eq!(
+        parse_bounded_u32(
+            Some("32"),
+            DEFAULT_PULL_VM_VCPUS,
+            MIN_PULL_VM_VCPUS,
+            MAX_PULL_VM_VCPUS
+        ),
+        8
+    );
+    assert_eq!(
+        parse_bounded_u32(
+            Some("512"),
+            DEFAULT_PULL_VM_MEMORY_MIB,
+            MIN_PULL_VM_MEMORY_MIB,
+            MAX_PULL_VM_MEMORY_MIB,
+        ),
+        1024
+    );
+    assert_eq!(
+        parse_bounded_u32(
+            Some("16384"),
+            DEFAULT_PULL_VM_MEMORY_MIB,
+            MIN_PULL_VM_MEMORY_MIB,
+            MAX_PULL_VM_MEMORY_MIB,
+        ),
+        4096
+    );
+    assert_eq!(parse_pull_vm_max_concurrent(None), 4);
+    assert_eq!(parse_pull_vm_max_concurrent(Some("0")), 1);
+    assert_eq!(parse_pull_vm_max_concurrent(Some("64")), 16);
+    assert_eq!(parse_pull_vm_max_concurrent(Some("6")), 6);
 }
 
 #[test]
@@ -149,188 +220,137 @@ fn promote_staged_erofs_layers_concurrent_same_digest_promotes_once_without_corr
 }
 
 #[tokio::test]
-async fn empty_and_disabled_warm_pull_state_falls_back_to_cold_and_rejects_installs() {
+async fn golden_pull_state_enforces_bounded_concurrency_semaphore() {
     let dir = tempfile::tempdir().unwrap();
-
-    let enabled = WarmPullVmState::new(true);
-    assert!(enabled.is_enabled());
-    assert!(!enabled.has_parked());
-    assert!(matches!(enabled.claim_healthy(), WarmPullClaim::Empty));
-
-    let disabled = WarmPullVmState::new(false);
-    assert!(!disabled.is_enabled());
-    assert!(!disabled.has_parked());
-    assert!(matches!(disabled.claim_healthy(), WarmPullClaim::Empty));
-
-    // A disabled pool refuses to park any VM and returns it immediately for teardown.
-    let vm = spawn_parked_vm(
-        dir.path(),
-        1,
-        spawn_sleep_child("30"),
-        spawn_sleep_child("30"),
-    );
-    let engine_root = vm.engine_root.clone();
-    let rejected = disabled
-        .install_parked(vm)
-        .expect("disabled pool must reject install and return VM for teardown");
-    assert!(!disabled.has_parked());
-    stop_parked_pull_vm_sync(rejected, Duration::from_secs(2)).await;
-    assert!(!engine_root.exists());
-}
-
-#[tokio::test]
-async fn warm_claim_enforces_single_use_and_displaces_duplicate_installs() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = WarmPullVmState::new(true);
-
-    let vm1 = spawn_parked_vm(
-        dir.path(),
-        1,
-        spawn_sleep_child("30"),
-        spawn_sleep_child("30"),
-    );
-    let vm1_root = vm1.engine_root.clone();
-    assert!(state.install_parked(vm1).is_none());
-    assert!(state.has_parked());
-
-    // Installing a second VM displaces the first (depth 1) and returns it for teardown.
-    let vm2 = spawn_parked_vm(
-        dir.path(),
-        2,
-        spawn_sleep_child("30"),
-        spawn_sleep_child("30"),
-    );
-    let vm2_pid = vm2.pid;
-    let vm2_root = vm2.engine_root.clone();
-    let displaced = state
-        .install_parked(vm2)
-        .expect("second install must displace first parked VM");
-    assert_eq!(displaced.seq, 1);
-    stop_parked_pull_vm_sync(displaced, Duration::from_secs(2)).await;
-    assert!(!vm1_root.exists());
-
-    // First claim consumes vm2 by value.
-    let claimed = match state.claim_healthy() {
-        WarmPullClaim::Ready(vm) => vm,
-        _ => panic!("expected Ready claim for live parked VM"),
+    let cfg = GoldenPullVmConfig {
+        enabled: true,
+        vcpus: 4,
+        memory_mib: 2048,
+        max_concurrent: 2,
     };
-    assert_eq!(claimed.seq, 2);
-    assert_eq!(claimed.pid, vm2_pid);
-    assert!(!state.has_parked());
+    let state = Arc::new(GoldenPullVmState::new(
+        dir.path().join("golden-pull-vm"),
+        dir.path().join("golden-pull-vm-staging"),
+        cfg,
+    ));
+    assert_eq!(state.available_permits(), 2);
 
-    // Immediate second claim sees an empty slot (strictly single-use; never reused).
-    assert!(matches!(state.claim_healthy(), WarmPullClaim::Empty));
+    let p1 = state.acquire_pull_permit().await.unwrap();
+    let p2 = state.acquire_pull_permit().await.unwrap();
+    assert_eq!(state.available_permits(), 0);
 
-    stop_parked_pull_vm_sync(claimed, Duration::from_secs(2)).await;
-    assert!(!vm2_root.exists());
-}
-
-#[tokio::test]
-async fn warm_claim_triggers_async_replenishment_in_background() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    let state = Arc::new(WarmPullVmState::new(true));
-    let next_seq = Arc::new(AtomicU64::new(1));
-
-    let loop_state = Arc::clone(&state);
-    let loop_seq = Arc::clone(&next_seq);
-    let loop_root = root.clone();
-    let handle = tokio::spawn(async move {
-        while !loop_state.is_shutting_down() {
-            if !loop_state.has_parked() {
-                let seq = loop_seq.fetch_add(1, Ordering::Relaxed);
-                let vm = spawn_parked_vm(
-                    &loop_root,
-                    seq,
-                    spawn_sleep_child("30"),
-                    spawn_sleep_child("30"),
-                );
-                if let Some(displaced) = loop_state.install_parked(vm) {
-                    stop_parked_pull_vm_sync(displaced, Duration::from_secs(2)).await;
-                }
-            }
-            if loop_state.is_shutting_down() {
-                break;
-            }
-            loop_state.wait_for_refill_signal().await;
-        }
+    // Third concurrent pull must wait until a permit is released.
+    let acquired_third = Arc::new(AtomicBool::new(false));
+    let state_clone = Arc::clone(&state);
+    let flag_clone = Arc::clone(&acquired_third);
+    let waiter = tokio::spawn(async move {
+        let _p3 = state_clone.acquire_pull_permit().await.unwrap();
+        flag_clone.store(true, Ordering::Release);
     });
-    state.set_refill_task(handle);
 
-    // Wait for initial parked VM (#1).
-    let first = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let WarmPullClaim::Ready(vm) = state.claim_healthy() {
-                return vm;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("initial warm pull VM must boot asynchronously");
-    assert_eq!(first.seq, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !acquired_third.load(Ordering::Acquire),
+        "third pull must block while max_concurrent=2 permits are held"
+    );
 
-    // Claiming #1 immediately signals async replenishment of #2 without blocking.
-    let second = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let WarmPullClaim::Ready(vm) = state.claim_healthy() {
-                return vm;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("replacement warm pull VM must replenish asynchronously after claim");
-    assert_eq!(second.seq, 2);
-    assert_ne!(first.pid, second.pid);
+    drop(p1);
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("releasing a permit must unblock the waiting pull")
+        .unwrap();
+    assert!(acquired_third.load(Ordering::Acquire));
 
-    stop_parked_pull_vm_sync(first, Duration::from_secs(2)).await;
-    stop_parked_pull_vm_sync(second, Duration::from_secs(2)).await;
-    state.shutdown_and_drain(Duration::from_secs(2)).await;
+    drop(p2);
+    assert_eq!(state.available_permits(), 2);
 }
 
-#[tokio::test]
-async fn unhealthy_parked_standby_is_detected_cleaned_up_and_falls_back_to_cold() {
+#[test]
+fn golden_pull_seal_rehydrate_stage_shares_memory_inode_and_fails_closed_on_tamper() {
     let dir = tempfile::tempdir().unwrap();
-    let state = WarmPullVmState::new(true);
+    let root = dir.path().join("golden-pull-vm");
+    let key = "a".repeat(64);
+    let stale_key = "d".repeat(64);
 
-    // Case 1: supervisor exits while parked.
-    let dead_sup = spawn_exit_child("1");
-    let live_launcher = spawn_sleep_child("30");
-    let vm1 = spawn_parked_vm(dir.path(), 10, dead_sup, live_launcher);
-    let vm1_root = vm1.engine_root.clone();
-    assert!(state.install_parked(vm1).is_none());
+    // Seed a stale golden pull dir to verify install prunes older keys.
+    let stale_dir = root.join(&stale_key);
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("old"), b"stale").unwrap();
 
-    // Wait briefly so the short-lived supervisor actually exits before claim.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let bundle_dir = root.join(&key);
+    let manifest = write_staged_golden_pull_bundle(&bundle_dir, &key);
+    let handle = seal_golden_pull_bundle_for_publish(&bundle_dir, None).unwrap();
+    assert_eq!(handle.manifest().key, manifest.key);
+    assert_eq!(
+        fs::metadata(bundle_dir.join("vmm/memory-ranges"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
 
-    let stale1 = match state.claim_healthy() {
-        WarmPullClaim::Unhealthy(vm) => vm,
-        _ => panic!("expected Unhealthy claim when supervisor exited while parked"),
+    let cfg = GoldenPullVmConfig {
+        enabled: true,
+        vcpus: 4,
+        memory_mib: 2048,
+        max_concurrent: 4,
     };
-    stop_parked_pull_vm_sync(stale1, Duration::from_secs(2)).await;
-    assert!(!vm1_root.exists());
+    let staging = dir.path().join("golden-pull-vm-staging");
+    let state = GoldenPullVmState::new(root.clone(), staging.clone(), cfg);
+    state.install_sealed(key.clone(), bundle_dir.clone(), handle);
+    assert!(
+        !stale_dir.exists(),
+        "installing a new golden pull bundle must prune stale keys"
+    );
 
-    // Case 2: companion netns launcher exits while supervisor is still alive.
-    let live_sup = spawn_sleep_child("30");
-    let dead_launcher = spawn_exit_child("1");
-    let vm2 = spawn_parked_vm(dir.path(), 11, live_sup, dead_launcher);
-    let vm2_root = vm2.engine_root.clone();
-    assert!(state.install_parked(vm2).is_none());
+    // Two concurrent pulls staged from the same golden bundle share the exact
+    // same `memory-ranges` inode (for shared RO page cache under MAP_PRIVATE)
+    // while each receives its own writable `image.raw` copy.
+    let stage1 = dir.path().join("pull-1/golden-in");
+    let stage2 = dir.path().join("pull-2/golden-in");
+    stage_golden_pull_bundle_for_vm(&bundle_dir, &stage1, 0, 0).unwrap();
+    stage_golden_pull_bundle_for_vm(&bundle_dir, &stage2, 0, 0).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let golden_mem_meta = fs::symlink_metadata(bundle_dir.join("vmm/memory-ranges")).unwrap();
+    let s1_mem_meta = fs::symlink_metadata(stage1.join("memory-ranges")).unwrap();
+    let s2_mem_meta = fs::symlink_metadata(stage2.join("memory-ranges")).unwrap();
+    assert_eq!(golden_mem_meta.ino(), s1_mem_meta.ino());
+    assert_eq!(golden_mem_meta.ino(), s2_mem_meta.ino());
 
-    let stale2 = match state.claim_healthy() {
-        WarmPullClaim::Unhealthy(vm) => vm,
-        _ => panic!("expected Unhealthy claim when netns launcher exited while parked"),
-    };
-    stop_parked_pull_vm_sync(stale2, Duration::from_secs(2)).await;
-    assert!(!vm2_root.exists());
+    let s1_img_meta = fs::symlink_metadata(stage1.join("image.raw")).unwrap();
+    let s2_img_meta = fs::symlink_metadata(stage2.join("image.raw")).unwrap();
+    assert_ne!(s1_img_meta.ino(), s2_img_meta.ino());
+    assert_eq!(s1_img_meta.permissions().mode() & 0o777, 0o600);
+
+    // Fresh worker restart rehydrates the sealed bundle from disk without recapping.
+    let restarted = GoldenPullVmState::new(root, staging, cfg);
+    assert!(restarted.rehydrate_for_key(&key));
+    let (verified_dir, verified_handle) = restarted
+        .get_verified(&key)
+        .expect("rehydrated golden pull bundle must verify in O(1)");
+    assert_eq!(verified_dir, bundle_dir);
+    assert_eq!(verified_handle.manifest().key, key);
+
+    // Tampering with state.json causes get_verified to fail closed and invalidate.
+    let fake_state = dir.path().join("fake-state.json");
+    fs::write(
+        &fake_state,
+        vec![b'Z'; usize::try_from(manifest.state_bytes).unwrap()],
+    )
+    .unwrap();
+    fs::set_permissions(&fake_state, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::rename(&fake_state, bundle_dir.join("vmm/state.json")).unwrap();
+    assert!(
+        restarted.get_verified(&key).is_none(),
+        "tampered golden pull bundle must fail closed and fall back to cold pull"
+    );
+    assert!(!restarted.has_ready_for(&key));
 }
 
 #[tokio::test]
-async fn activation_exchange_distinguishes_unhealthy_warm_standby_from_real_pull_errors() {
-    // 1. Warm standby exits immediately without replying (EOF) -> StandbyUnhealthy (triggers cold fallback).
+async fn activation_exchange_distinguishes_unhealthy_golden_pull_from_real_pull_errors() {
+    // 1. Golden-forked pull exits immediately without replying -> StandbyUnhealthy (cold fallback).
     let eof_sup = spawn_exit_child("0");
     let eof_launcher = spawn_sleep_child("30");
     let mut eof_child = SupervisorChild::from_test_children(eof_sup, eof_launcher);
@@ -338,12 +358,12 @@ async fn activation_exchange_distinguishes_unhealthy_warm_standby_from_real_pull
     let err = exchange_pull_supervisor_command(
         eof_child,
         Some(eof_reader),
-        "{\"spec\":{}}\n",
+        "{\"command\":\"pull_oci_image_from_golden\"}\n",
         true,
         Duration::from_secs(2),
     )
     .await
-    .expect_err("EOF on warm standby must return StandbyUnhealthy");
+    .expect_err("EOF on golden pull fork must return StandbyUnhealthy");
     assert!(
         matches!(err, PullExchangeError::StandbyUnhealthy(_)),
         "expected StandbyUnhealthy, got {err:?}"
@@ -367,7 +387,7 @@ async fn activation_exchange_distinguishes_unhealthy_warm_standby_from_real_pull
         "expected Fatal, got {err:?}"
     );
 
-    // 3. Healthy warm standby receives activation line and returns a JSON reply -> Ok(reply).
+    // 3. Healthy pull supervisor returns a JSON reply -> Ok(reply).
     let ok_sup = Command::new("sh")
         .arg("-c")
         .arg("read -r _line; printf '%s\\n' '{\"status\":\"pulled\",\"build_id\":\"b1\",\"image_reference\":\"alpine:latest\"}'")
@@ -383,59 +403,48 @@ async fn activation_exchange_distinguishes_unhealthy_warm_standby_from_real_pull
     let reply = exchange_pull_supervisor_command(
         ok_child,
         Some(ok_reader),
-        "{\"spec\":{}}\n",
+        "{\"command\":\"pull_oci_image_from_golden\"}\n",
         true,
         Duration::from_secs(2),
     )
     .await
-    .expect("healthy warm standby must return reply");
+    .expect("healthy golden pull must return reply");
     assert!(reply.contains("\"pulled\""));
 }
 
 #[tokio::test]
-async fn clean_worker_shutdown_stops_refiller_tears_down_parked_vm_and_blocks_late_installs() {
+async fn shutdown_and_drain_stops_capturer_cleans_staging_and_preserves_sealed_bundle() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
-    let state = Arc::new(WarmPullVmState::new(true));
+    let root = dir.path().join("golden-pull-vm");
+    let key = "e".repeat(64);
+    let bundle_dir = root.join(&key);
+    write_staged_golden_pull_bundle(&bundle_dir, &key);
+    let handle = seal_golden_pull_bundle_for_publish(&bundle_dir, None).unwrap();
+
+    let cfg = GoldenPullVmConfig {
+        enabled: true,
+        vcpus: 4,
+        memory_mib: 2048,
+        max_concurrent: 4,
+    };
+    let state = Arc::new(GoldenPullVmState::new(
+        root.clone(),
+        dir.path().join("golden-pull-vm-staging"),
+        cfg,
+    ));
+    state.install_sealed(key.clone(), bundle_dir.clone(), handle);
+
+    // Seed a leftover staging dir to verify shutdown removes it.
+    fs::create_dir_all(state.staging_dir().join(".tmp-stale")).unwrap();
 
     let loop_state = Arc::clone(&state);
-    let loop_root = root.clone();
-    let handle = tokio::spawn(async move {
-        let mut seq = 100_u64;
+    let task = tokio::spawn(async move {
         while !loop_state.is_shutting_down() {
-            if !loop_state.has_parked() {
-                let vm = spawn_parked_vm(
-                    &loop_root,
-                    seq,
-                    spawn_sleep_child("30"),
-                    spawn_sleep_child("30"),
-                );
-                seq += 1;
-                if let Some(displaced) = loop_state.install_parked(vm) {
-                    stop_parked_pull_vm_sync(displaced, Duration::from_secs(2)).await;
-                }
-            }
-            if loop_state.is_shutting_down() {
-                break;
-            }
-            loop_state.wait_for_refill_signal().await;
+            loop_state.wait_for_capture_signal().await;
         }
     });
-    state.set_refill_task(handle);
+    state.set_capture_task(task);
 
-    // Wait until the refiller has parked a live VM.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !state.has_parked() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("refiller must park a warm VM before shutdown");
-
-    let parked_engine_root = root.join("p100");
-    assert!(parked_engine_root.exists());
-
-    // Graceful shutdown must drain the parked VM, exit the refiller, and remove engine_root.
     tokio::time::timeout(
         Duration::from_secs(5),
         state.shutdown_and_drain(Duration::from_secs(2)),
@@ -444,23 +453,48 @@ async fn clean_worker_shutdown_stops_refiller_tears_down_parked_vm_and_blocks_la
     .expect("shutdown_and_drain must finish promptly without hanging");
 
     assert!(state.is_shutting_down());
-    assert!(!state.has_parked());
+    assert!(!state.staging_dir().exists());
     assert!(
-        !parked_engine_root.exists(),
-        "shutdown must remove parked VM engine_root with zero leftover files"
+        bundle_dir.is_dir(),
+        "sealed golden pull bundle must remain on disk for post-restart rehydration"
+    );
+    assert!(state.get_verified(&key).is_none());
+}
+
+#[test]
+fn prepare_capture_dirs_uses_sibling_traversable_staging_and_keeps_root_0700() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("golden-pull-vm");
+    let staging = dir.path().join("golden-pull-vm-staging");
+    let cfg = GoldenPullVmConfig {
+        enabled: true,
+        vcpus: 4,
+        memory_mib: 2048,
+        max_concurrent: 4,
+    };
+
+    let state = GoldenPullVmState::new(root.clone(), staging.clone(), cfg);
+    state.prepare_capture_dirs().unwrap();
+
+    // Staging dir must be a sibling (never nested inside 0700 root_dir), so
+    // unprivileged pull supervisors (uid 230_000+) can traverse staging_dir
+    // without hitting EACCES on root_dir.
+    assert!(!state.staging_dir().starts_with(state.root_dir()));
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "published golden pull root must remain strictly 0700"
+    );
+    assert_eq!(
+        fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+        0o711,
+        "sibling staging root must be 0711 (traversable by unprivileged pull UIDs)"
     );
 
-    // Any late in-flight install after shutdown is rejected and returned for teardown.
-    let late_vm = spawn_parked_vm(
-        dir.path(),
-        999,
-        spawn_sleep_child("30"),
-        spawn_sleep_child("30"),
+    // Nesting staging_dir under 0700 root_dir must fail closed.
+    let nested = GoldenPullVmState::new(root.clone(), root.join(".staging"), cfg);
+    assert!(
+        nested.prepare_capture_dirs().is_err(),
+        "nested staging_dir inside 0700 root_dir must be refused"
     );
-    let late_root = late_vm.engine_root.clone();
-    let rejected = state
-        .install_parked(late_vm)
-        .expect("shutting-down pool must reject late install");
-    stop_parked_pull_vm_sync(rejected, Duration::from_secs(2)).await;
-    assert!(!late_root.exists());
 }

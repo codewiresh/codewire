@@ -58,23 +58,23 @@ use crate::state::{StateError, publish_seed};
 const OCI_PULL_TIMEOUT: Duration = Duration::from_secs(10 * 60 + 45);
 /// Maximum time a freshly spawned Phase 1 pull VM may take to reach
 /// `GuestBootStage::RootMounted` (vsock socket + ext4 + cw-runtime ready).
-const WARM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const WARM_BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the guest may take to listen on the hosted control channel after
 /// network startup.
 const CONTROL_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Clean VMM exit window after `RootLayersReady`.
 const EXIT_AFTER_READY_TIMEOUT: Duration = Duration::from_secs(20);
-const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
+pub(super) const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_millis(50);
-const PULL_DAEMON_PORT: u32 = 7_777;
+pub(super) const PULL_DAEMON_PORT: u32 = 7_777;
 const WORK_PARENT: &str = "oci-pulls";
-const PULL_TEMPLATE_PARENT: &str = "oci-pull-templates";
+pub(super) const PULL_TEMPLATE_PARENT: &str = "oci-pull-templates";
 const RECORD_NAME: &str = "record.json";
-const DISK_NAME: &str = "image.raw";
+pub(super) const DISK_NAME: &str = "image.raw";
 
 static PULL_TEMPLATE_LOCK: Mutex<()> = Mutex::new(());
 
-fn next_retry_delay(current: Duration) -> Duration {
+pub(super) fn next_retry_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_RETRY_DELAY)
 }
 
@@ -110,6 +110,8 @@ pub enum OciPullError {
     ProgressRejected,
     #[error("the OCI pull VM was cancelled before completion")]
     Cancelled,
+    #[error("golden OCI pull VM snapshot error: {0}")]
+    Golden(&'static str),
 }
 
 /// Parameters for one Phase 1 isolated arbitrary-OCI pull+unpack VM run.
@@ -137,16 +139,16 @@ pub struct OciPullRequest {
 }
 
 /// RAII temporary workspace under `state_root/oci-pulls/<uuid>`, removed on drop.
-struct PullWorkDir {
-    path: PathBuf,
-    seed: PathBuf,
-    image_disk: PathBuf,
-    api_socket: PathBuf,
-    vsock_socket: PathBuf,
+pub(super) struct PullWorkDir {
+    pub(super) path: PathBuf,
+    pub(super) seed: PathBuf,
+    pub(super) image_disk: PathBuf,
+    pub(super) api_socket: PathBuf,
+    pub(super) vsock_socket: PathBuf,
 }
 
 impl PullWorkDir {
-    fn create(state_root: &PrivateRoot, pull_vm_id: Uuid) -> Result<Self, OciPullError> {
+    pub(super) fn create(state_root: &PrivateRoot, pull_vm_id: Uuid) -> Result<Self, OciPullError> {
         let parent = state_root.path().join(WORK_PARENT);
         fs::create_dir_all(&parent)?;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
@@ -188,6 +190,20 @@ pub struct WarmOciPullVm {
 }
 
 impl WarmOciPullVm {
+    pub(super) fn from_restored(
+        child: VmmChild,
+        work: PullWorkDir,
+        pull_vm_id: Uuid,
+        auth_token: Zeroizing<String>,
+    ) -> Self {
+        Self {
+            child,
+            work,
+            pull_vm_id,
+            auth_token,
+        }
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id().unwrap_or(0)
     }
@@ -245,8 +261,8 @@ impl CloudHypervisorRunner {
         .map_err(|_| RunnerError::InvalidNetworkWorker)?;
         publish_seed(&work.seed, &seed.encode())?;
 
-        let vcpus = vcpus.clamp(1, 4);
-        let memory_mib = memory_mib.clamp(512, 2_048);
+        let vcpus = vcpus.clamp(1, 8);
+        let memory_mib = memory_mib.clamp(512, 4_096);
         let mut pull_config = OciPullVmConfig::new(
             &self.artifacts,
             work.seed.clone(),
@@ -388,7 +404,7 @@ impl CloudHypervisorRunner {
     }
 }
 
-async fn wait_for_warm_pull_vm_ready(
+pub(super) async fn wait_for_warm_pull_vm_ready(
     child: &mut VmmChild,
     work: &PullWorkDir,
     pull_vm_id: Uuid,
@@ -615,7 +631,7 @@ async fn deliver_oci_pull_message(
 /// `FICLONE` reflink on XFS/btrfs or sparse copy on ext4) to avoid running
 /// `mkfs.ext4` twice on every cold OCI pull. Falls back cleanly to direct
 /// formatting if template creation fails.
-fn seed_or_format_sparse_ext4(
+pub(super) fn seed_or_format_sparse_ext4(
     template_dir: &Path,
     dst: &Path,
     bytes: u64,
@@ -753,7 +769,7 @@ fn seal_and_promote_custom_disk(
     Ok(admit_custom(target_directory, Some(build_id))?)
 }
 
-fn generate_pull_token() -> Zeroizing<String> {
+pub(super) fn generate_pull_token() -> Zeroizing<String> {
     let mut bytes = [0_u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let mut hex = String::with_capacity(64);
@@ -764,7 +780,7 @@ fn generate_pull_token() -> Zeroizing<String> {
     Zeroizing::new(hex)
 }
 
-fn pull_cid(pull_vm_id: Uuid) -> u32 {
+pub(super) fn pull_cid(pull_vm_id: Uuid) -> u32 {
     let bytes = pull_vm_id.as_bytes();
     3 + u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % (u32::MAX - 4)
 }

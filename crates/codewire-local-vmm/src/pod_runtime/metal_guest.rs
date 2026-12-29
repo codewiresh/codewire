@@ -31,6 +31,10 @@ use crate::image_disk::{CustomImageDiskRecord, admit_custom};
 use crate::runner::{
     CheckpointImageDisk, ExitClass, OciPullRequest, RestoreBoot, RunningVm, WarmOciPullVm,
 };
+pub use crate::runner::{
+    GOLDEN_PULL_MANIFEST_FILE, GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION, GoldenPullVmManifest,
+    SealedGoldenPullHandle, verify_sealed_golden_pull_handle,
+};
 use crate::state::{CHECKPOINT_IN, CHECKPOINT_VMM_FILES, CHECKPOINT_VMM_OPTIONAL_FILES};
 use crate::{CloudHypervisorRunner, RunnerConfig};
 
@@ -1330,6 +1334,126 @@ pub async fn execute_metal_oci_pull_on_warm_vm(
             .await?;
     eprintln!(
         "metal-hosted-timing: phase=oci-pull-warm image={} build_id={} pull_ms={}",
+        admitted.record.image_reference,
+        admitted.record.build_id,
+        t_pull.elapsed().as_millis(),
+    );
+    Ok(admitted.record)
+}
+
+const GOLDEN_PULL_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-pull-v1\0";
+
+/// Compute the content-addressed cache key for the zero-secret Phase-1 OCI
+/// pull VM golden snapshot. Any change to `artifacts.lock`,
+/// `cw-runtime.lock.json`, or normalized `(vcpus, memory_mib)` produces a
+/// distinct key so stale golden pull snapshots auto-invalidate on deploy.
+pub fn compute_golden_pull_vm_key(
+    cfg: &MetalHostedGuestConfig,
+    vcpus: u32,
+    memory_mib: u32,
+) -> Result<String, PodRuntimeError> {
+    let artifacts_lock = fs::read(cfg.runtime_root.join("artifacts.lock"))?;
+    let cw_runtime_lock = fs::read(cfg.runtime_root.join("cw-runtime.lock.json"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(GOLDEN_PULL_KEY_DOMAIN);
+    feed_hash_field(&mut hasher, &artifacts_lock);
+    feed_hash_field(&mut hasher, &cw_runtime_lock);
+    let norm_vcpus = u8::try_from(vcpus.clamp(1, 8)).unwrap_or(4);
+    let norm_memory_mib = memory_mib.clamp(512, 4_096);
+    hasher.update([norm_vcpus]);
+    hasher.update(norm_memory_mib.to_le_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Capture a single zero-secret Phase-1 OCI pull VM golden snapshot into
+/// `output_dir`, immediately stopping the template VMM so 0 idle RAM remains.
+pub async fn capture_metal_golden_oci_pull_vm(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalWarmOciPullSpec,
+    output_dir: &Path,
+    key: String,
+) -> Result<GoldenPullVmManifest, PodRuntimeError> {
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let vcpus = u8::try_from(spec.vcpus.clamp(1, 8)).unwrap_or(4);
+    let memory_mib = spec.memory_mib.clamp(512, 4_096);
+    let t_capture = Instant::now();
+    let manifest = runner
+        .capture_golden_oci_pull_vm(
+            &catalog,
+            vcpus,
+            memory_mib,
+            output_dir,
+            key,
+            std::future::pending(),
+        )
+        .await?;
+    eprintln!(
+        "metal-hosted-timing: phase=oci-pull-golden-capture key={} vcpus={} memory_mib={} capture_ms={}",
+        &manifest.key[..12.min(manifest.key.len())],
+        manifest.vcpus,
+        manifest.memory_mib,
+        t_capture.elapsed().as_millis(),
+    );
+    Ok(manifest)
+}
+
+/// `MAP_PRIVATE` CoW-fork a disposable Phase-1 OCI pull VM from a staged
+/// golden pull bundle and execute one OCI pull+unpack into
+/// `spec.target_directory`.
+pub async fn pull_metal_oci_image_from_golden(
+    cfg: &MetalHostedGuestConfig,
+    spec: &MetalOciPullSpec,
+    manifest: &GoldenPullVmManifest,
+    staged_golden_dir: &Path,
+) -> Result<CustomImageDiskRecord, PodRuntimeError> {
+    let expected_key = compute_golden_pull_vm_key(cfg, manifest.vcpus, manifest.memory_mib)?;
+    if manifest.key != expected_key {
+        return Err(PodRuntimeError::Setting(
+            "golden pull VM snapshot key does not match current runtime/shape",
+        ));
+    }
+    let engine_root = ensure_private_dir(&spec.engine_root)?;
+    let run_directory = ensure_private_dir(&engine_root.join("run"))?;
+    let paths = PodPaths {
+        artifact_root: cfg.runtime_root.join("artifacts"),
+        artifact_lock: cfg.runtime_root.join("artifacts.lock"),
+        state_volume: engine_root.clone(),
+        image_disk: cfg.image_disk_dir.clone(),
+        run_directory,
+        cw_runtime_lock: cfg.runtime_root.join("cw-runtime.lock.json"),
+        hosted: hosted::HostedPaths {
+            binding_tls_roots: cfg.binding_tls_roots_dir.clone(),
+            ..hosted::HostedPaths::default()
+        },
+        ..PodPaths::default()
+    };
+
+    let (runner, catalog) =
+        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let request = build_metal_oci_pull_request(cfg, spec, catalog)?;
+    let t_pull = Instant::now();
+    let admitted = runner
+        .run_oci_pull_vm_from_golden(request, manifest, staged_golden_dir, std::future::pending())
+        .await?;
+    eprintln!(
+        "metal-hosted-timing: phase=oci-pull-golden-fork image={} build_id={} pull_ms={}",
         admitted.record.image_reference,
         admitted.record.build_id,
         t_pull.elapsed().as_millis(),
