@@ -34,6 +34,9 @@ if work:
     if cmd == "connect-edge-routing" and os.path.exists(os.path.join(work, "fail-connect-edge-routing")):
         print("::error::connect edge routing: proto service codewire.v1.NewService is neither owned, pending, nor unrouted", file=sys.stderr)
         sys.exit(1)
+    if cmd == "key-method-classes" and os.path.exists(os.path.join(work, "fail-key-method-classes")):
+        print("::error::key method classes: /codewire.v1.EnvironmentService/NewMethod is not in crates/codewire-server-core/src/connect/admission/method_classes.rs", file=sys.stderr)
+        sys.exit(1)
 sys.exit(0)
 PY
 printf 'import sys; sys.exit(0)\n' >"$repo/scripts/checks/proto_breaking.py"
@@ -45,8 +48,9 @@ export CODEWIRE_CPU_SLOT=fixture
 printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/dev/preflight-environment.sh"
 chmod 755 "$repo/scripts/dev/preflight-environment.sh"
 
-mkdir -p "$repo/scripts/checks/contracts"
+mkdir -p "$repo/scripts/checks/contracts" "$repo/scripts/checks/repo_policy"
 printf '{}\n' >"$repo/scripts/checks/contracts/connect-edge-ownership.json"
+printf '# key_method_classes fixture\n' >"$repo/scripts/checks/repo_policy/key_method_classes.py"
 : >"$repo/proto/codewire/v1/environment.proto"
 : >"$repo/libs/sdk-ts/src/convert.ts"
 : >"$repo/libs/sdk-ts/scripts/run-tests.mjs"
@@ -108,13 +112,16 @@ push_check() {
     "$repo/scripts/dev/preflight-push.sh" "$work/changed" HEAD "$work/ran") >"$work/out" 2>&1
 }
 
-# 1. A proto change installs missing sdk-ts node_modules and runs sdk-ts-tests and connect-edge-routing.
+# 1. A proto change installs missing sdk-ts node_modules and runs sdk-ts-tests, connect-edge-routing, and key-method-classes.
 push_check proto/codewire/v1/environment.proto ||
   { cat "$work/out" >&2; fail 'a proto change failed sdk-ts-tests'; }
 grep -qx sdk-ts-tests "$work/ran" || fail 'a proto change did not run sdk-ts-tests'
 grep -qx connect-edge-routing "$work/ran" || fail 'a proto change did not run connect-edge-routing'
+grep -qx key-method-classes "$work/ran" || fail 'a proto change did not run key-method-classes'
 grep -qxF connect-edge-routing "$work/repo-checks-calls" ||
   fail 'a proto change did not invoke repo_checks.py connect-edge-routing'
+grep -qxF key-method-classes "$work/repo-checks-calls" ||
+  fail 'a proto change did not invoke repo_checks.py key-method-classes'
 grep -qxF 'ci --silent --install-links --ignore-scripts' "$work/npm-calls" ||
   { cat "$work/npm-calls" >&2; fail 'missing node_modules did not trigger npm ci --ignore-scripts'; }
 grep -qxF 'scripts/run-tests.mjs' "$work/node-calls" ||
@@ -162,13 +169,16 @@ fi
 grep -Fq 'push-check: sdk-ts-tests requires node (>=22) on PATH' "$work/out" ||
   { cat "$work/out" >&2; fail 'missing node did not print a clear diagnostic'; }
 
-# 6. An unrelated docs change does not run sdk-ts-tests or connect-edge-routing.
+# 6. An unrelated docs change does not run sdk-ts-tests, connect-edge-routing, or key-method-classes.
 push_check docs/notes.md || { cat "$work/out" >&2; fail 'a docs change failed'; }
 if grep -qx sdk-ts-tests "$work/ran"; then
   fail 'a docs change ran sdk-ts-tests'
 fi
 if grep -qx connect-edge-routing "$work/ran"; then
   fail 'a docs change ran connect-edge-routing'
+fi
+if grep -qx key-method-classes "$work/ran"; then
+  fail 'a docs change ran key-method-classes'
 fi
 if [ -s "$work/node-calls" ] || [ -s "$work/npm-calls" ]; then
   fail 'a docs change invoked node or npm'
@@ -193,4 +203,26 @@ if grep -qx sdk-ts-tests "$work/ran"; then
   fail 'connect-edge-ownership.json-only change unnecessarily ran sdk-ts-tests'
 fi
 
-printf '[test-push-check-sdk-ts] proto, sdk-ts and proto-ts changes run sdk-ts-tests and connect-edge-routing, warm node_modules skips npm ci --ignore-scripts, failures and missing node report clearly\n'
+# 8. Failing key-method-classes fails proto pushes, and checker edits trigger it alone.
+touch "$work/fail-key-method-classes"
+if push_check proto/codewire/v1/environment.proto; then
+  fail 'a failing key-method-classes check passed a proto push'
+fi
+grep -Fq 'push check key-method-classes FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'key-method-classes failure did not name key-method-classes'; }
+grep -Fq 'is not in crates/codewire-server-core/src/connect/admission/method_classes.rs' "$work/out" ||
+  { cat "$work/out" >&2; fail 'key-method-classes failure did not surface the error'; }
+rm "$work/fail-key-method-classes"
+
+push_check scripts/checks/repo_policy/key_method_classes.py ||
+  { cat "$work/out" >&2; fail 'key_method_classes.py change failed'; }
+grep -qx key-method-classes "$work/ran" ||
+  fail 'key_method_classes.py change did not run key-method-classes'
+if grep -qx sdk-ts-tests "$work/ran"; then
+  fail 'key_method_classes.py-only change unnecessarily ran sdk-ts-tests'
+fi
+if grep -qx connect-edge-routing "$work/ran"; then
+  fail 'key_method_classes.py-only change unnecessarily ran connect-edge-routing'
+fi
+
+printf '[test-push-check-sdk-ts] proto, sdk-ts and proto-ts changes run sdk-ts-tests, connect-edge-routing and key-method-classes, warm node_modules skips npm ci --ignore-scripts, failures and missing node report clearly\n'

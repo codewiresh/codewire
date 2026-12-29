@@ -483,4 +483,47 @@ EOF
     { cat "$work/calls" >&2; fail 'cfg(target_os change did not invoke check-darwin-cross.sh --cli'; }
 fi
 
-printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, and migration-integrity count gate cleanly\n'
+# 11. key-method-classes guard runs when method_classes.rs changes and catches
+#     unclassified or stale RPC entries against proto definitions.
+mkdir -p "$repo/proto/codewire/v1" \
+  "$repo/proto/codewire/console/v1" \
+  "$repo/proto/codewire/testing/v1" \
+  "$repo/crates/codewire-server-core/src/connect/admission"
+cat >"$repo/proto/codewire/v1/demo.proto" <<'EOF'
+syntax = "proto3";
+package codewire.v1;
+service DemoService {
+  rpc Ping(PingRequest) returns (PingResponse);
+}
+message PingRequest {}
+message PingResponse {}
+EOF
+cat >"$repo/crates/codewire-server-core/src/connect/admission/method_classes.rs" <<'EOF'
+const METHOD_CLASSES: &[(&str, MethodClass)] = &[];
+EOF
+git_fixture checkout -q -b method-classes-branch "$base_sha"
+git_fixture add proto/codewire crates/codewire-server-core
+git_fixture commit -q -m 'add proto without method_classes entry'
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-server-core/src/connect/admission/method_classes.rs; then
+  fail 'missing RPC in method_classes.rs passed push check'
+fi
+grep -Fq 'push check key-method-classes FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'missing RPC did not fail as key-method-classes'; }
+grep -Fq '/codewire.v1.DemoService/Ping is not in crates/codewire-server-core/src/connect/admission/method_classes.rs' "$work/out" ||
+  { cat "$work/out" >&2; fail 'missing RPC did not report unclassified method'; }
+
+cat >"$repo/crates/codewire-server-core/src/connect/admission/method_classes.rs" <<'EOF'
+const METHOD_CLASSES: &[(&str, MethodClass)] = &[
+    ("/codewire.v1.DemoService/Ping", EveryKey),
+];
+EOF
+git_fixture add crates/codewire-server-core/src/connect/admission/method_classes.rs
+git_fixture commit -q -m 'classify Ping RPC in method_classes.rs'
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-server-core/src/connect/admission/method_classes.rs ||
+  { cat "$work/out" >&2; fail 'classified RPC in method_classes.rs failed push check'; }
+grep -qx key-method-classes "$work/ran" ||
+  fail 'method_classes.rs change did not run key-method-classes'
+
+printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, migration-integrity, and key-method-classes gate cleanly\n'
