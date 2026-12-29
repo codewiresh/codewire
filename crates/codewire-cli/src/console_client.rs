@@ -103,6 +103,21 @@ pub struct ConsoleClient {
     inner: CodewireClient,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeRegionOption {
+    pub id: String,
+    pub label: String,
+    pub preview_base_domain: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvironmentCreateOptions {
+    pub preview_base_domain: String,
+    pub confidential_available: bool,
+    pub regions: Vec<RuntimeRegionOption>,
+}
+
 impl ConsoleClient {
     pub fn new(config: &ResolvedPlatformConfig) -> anyhow::Result<Self> {
         let client_config = config
@@ -113,15 +128,57 @@ impl ConsoleClient {
         })
     }
 
+    pub(crate) fn from_client(inner: CodewireClient) -> Self {
+        Self { inner }
+    }
+
     pub async fn get_billing_overview(&self, org_id: &str) -> anyhow::Result<BillingOverview> {
+        self.get_billing_overview_raw(org_id)
+            .await
+            .map(legacy_billing_overview)
+    }
+
+    pub(crate) async fn get_billing_overview_raw(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<rpc::GetBillingOverviewResponse> {
         self.inner
             .get_billing_overview(rpc::GetBillingOverviewRequest {
                 org_id: org_id.to_string(),
                 ..Default::default()
             })
             .await
-            .map(legacy_billing_overview)
             .map_err(display_client_error)
+    }
+
+    pub async fn get_environment_create_options(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<EnvironmentCreateOptions> {
+        let response = self
+            .inner
+            .get_environment_create_options(
+                codewire_proto::codewire::console::v1::GetEnvironmentCreateOptionsRequest {
+                    org_id: org_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(display_client_error)?;
+        Ok(EnvironmentCreateOptions {
+            preview_base_domain: response.preview_base_domain,
+            confidential_available: response.confidential_available,
+            regions: response
+                .regions
+                .into_iter()
+                .map(|region| RuntimeRegionOption {
+                    id: region.id,
+                    label: region.label,
+                    preview_base_domain: region.preview_base_domain,
+                    is_default: region.is_default,
+                })
+                .collect(),
+        })
     }
 }
 

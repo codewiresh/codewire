@@ -917,8 +917,14 @@ pub(crate) enum EnvRuntimeCommand {
     Observe(EnvRuntimeOperationArgs),
     #[command(about = "Cancel the same request or report its already committed effect")]
     Cancel(EnvRuntimeOperationArgs),
-    #[command(about = "Show organization cloud runtime capabilities (including nested KVM access)")]
+    #[command(
+        about = "Show organization cloud runtime capabilities, limits, regions, and hourly rates"
+    )]
     Capabilities(EnvRuntimeCapabilitiesArgs),
+    #[command(
+        about = "Probe current runtime capabilities (KVM, vhost-net, FUSE, userns, cgroups, IPv6, memory.max, DRI)"
+    )]
+    Probe(EnvRuntimeProbeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -929,7 +935,13 @@ pub(crate) struct EnvRuntimeCapabilitiesArgs {
         help = "Organization ID or slug (default: the current organization)"
     )]
     pub(crate) org: Option<String>,
-    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(crate) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EnvRuntimeProbeArgs {
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 #[derive(Debug, Args)]

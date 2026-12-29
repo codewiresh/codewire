@@ -99,6 +99,12 @@ reason = """Tests of Linux-only behaviour (the groups above) or that use a Linux
 proof such as a subreaper, pidfds or /proc. Their macOS counterparts are the macOS tests \
 and journeys listed in docs/dev/MACOS-CLI.md."""
 
+[groups.runtime-probe]
+reason = """In-sandbox runtime self-check (`cw runtime probe`): probes Linux kernel and \
+guest primitives (/dev/kvm, /dev/vhost-net, /dev/fuse, unshare(CLONE_NEWUSER), cgroup v2 \
+delegation, memory.max, and /dev/dri/renderD*), while sharing IPv6 loopback probing and \
+JSON/text formatting across OSes."""
+
 # Each file with single-OS splits: its group and its exact count of lines.
 [files]
 "crates/codewire-cli-bin/examples/dev_mesh_probe.rs" = { group = "linux-tests", count = 4 }
@@ -139,6 +145,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/credentials/store_wait.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/commands/credentials/store_wait/tests.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/environment.rs" = { group = "vm-backend", count = 2 }
+"crates/codewire-cli/src/commands/environment/runtime/probe.rs" = { group = "runtime-probe", count = 20 }
 "crates/codewire-cli/src/commands/host.rs" = { group = "member", count = 6 }
 "crates/codewire-cli/src/commands/hosts/key.rs" = { group = "host-key", count = 4 }
 "crates/codewire-cli/src/commands/hosts/peers.rs" = { group = "hosted", count = 2 }

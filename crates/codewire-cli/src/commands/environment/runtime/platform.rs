@@ -126,7 +126,9 @@ pub(super) async fn handle(globals: &Globals, command: EnvRuntimeCommand) -> any
         EnvRuntimeCommand::Update(a) => &a.environment,
         EnvRuntimeCommand::Rollback(a) => &a.environment,
         EnvRuntimeCommand::Observe(a) | EnvRuntimeCommand::Cancel(a) => &a.environment,
-        EnvRuntimeCommand::Capabilities(_) => unreachable!("handled before platform dispatch"),
+        EnvRuntimeCommand::Capabilities(_) | EnvRuntimeCommand::Probe(_) => {
+            unreachable!("handled before platform dispatch")
+        }
     };
     let id = resolve_runtime_environment_id(&environment_client, &org_id, reference).await?;
     match command {
@@ -267,7 +269,9 @@ pub(super) async fn handle(globals: &Globals, command: EnvRuntimeCommand) -> any
         EnvRuntimeCommand::Cancel(_) => {
             anyhow::bail!("platform runtime requests are observe-only after dispatch")
         }
-        EnvRuntimeCommand::Capabilities(_) => unreachable!("handled before platform dispatch"),
+        EnvRuntimeCommand::Capabilities(_) | EnvRuntimeCommand::Probe(_) => {
+            unreachable!("handled before platform dispatch")
+        }
     }
 }
 

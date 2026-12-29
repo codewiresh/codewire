@@ -441,6 +441,8 @@ pub struct OrgWithRole {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub cloud_activation_pending: bool,
+    #[serde(skip_serializing, default)]
+    pub gvisor_environments: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -574,6 +576,7 @@ fn legacy_org_with_role(value: rpc::OrganizationMembership) -> anyhow::Result<Or
         billing_status: value.billing_status,
         trial_ends_at: value.trial_ends_at.into_option().map(timestamp_to_rfc3339),
         cloud_activation_pending: organization.cloud_activation_pending,
+        gvisor_environments: organization.gvisor_environments,
     })
 }
 

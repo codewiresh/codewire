@@ -127,3 +127,37 @@ fn live_runtime_cli_observe_cancel_and_rollback_never_accept_a_source_or_lifecyc
         );
     }
 }
+
+#[test]
+fn runtime_capabilities_and_probe_accept_short_and_long_json_output() {
+    for argv in [
+        vec!["cw", "runtime", "capabilities"],
+        vec!["cw", "runtime", "capabilities", "-o", "json"],
+        vec!["cw", "runtime", "capabilities", "--output", "json"],
+        vec!["cw", "--cloud", "runtime", "capabilities", "-o", "json"],
+        vec!["cw", "runtime", "capabilities", "--org", "acme", "-o", "json"],
+    ] {
+        let parsed = Cli::try_parse_from(argv.clone()).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+        assert!(matches!(
+            parsed.command,
+            Command::Runtime(EnvRuntimeArgs {
+                command: EnvRuntimeCommand::Capabilities(_)
+            })
+        ));
+    }
+
+    for argv in [
+        vec!["cw", "runtime", "probe"],
+        vec!["cw", "runtime", "probe", "-o", "json"],
+        vec!["cw", "runtime", "probe", "--output", "json"],
+        vec!["cw", "runtime", "probe", "-o", "text"],
+    ] {
+        let parsed = Cli::try_parse_from(argv.clone()).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+        assert!(matches!(
+            parsed.command,
+            Command::Runtime(EnvRuntimeArgs {
+                command: EnvRuntimeCommand::Probe(_)
+            })
+        ));
+    }
+}

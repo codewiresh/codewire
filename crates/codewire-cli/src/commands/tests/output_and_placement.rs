@@ -136,6 +136,10 @@ fn representative_commands_parse_short_o_json_and_long_output_json() {
         vec!["cw", "credentials", "add", "github", "-o", "json"],
         vec!["cw", "credentials", "connect", "github", "-o", "json"],
         vec!["cw", "credentials", "revoke", "cred", "-y", "-o", "json"],
+        vec!["cw", "runtime", "capabilities", "-o", "json"],
+        vec!["cw", "runtime", "capabilities", "--output", "json"],
+        vec!["cw", "runtime", "probe", "-o", "json"],
+        vec!["cw", "runtime", "probe", "--output", "json"],
     ] {
         let matches = crate::cli_command()
             .try_get_matches_from(argv.clone())
