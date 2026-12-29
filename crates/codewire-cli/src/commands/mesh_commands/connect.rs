@@ -61,6 +61,105 @@ async fn open_mesh_stream(
     }
 }
 
+/// Bridges a blocking [`std::io::Read`] onto a detached OS thread so Tokio
+/// runtime shutdown never waits on an open stdin stream (such as a pipe or
+/// terminal) after the remote peer closes its write half.
+pub(super) struct DetachedReader<R> {
+    source: Option<R>,
+    receiver: Option<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl<R> DetachedReader<R> {
+    pub(super) fn new(source: R) -> Self {
+        Self {
+            source: Some(source),
+            receiver: None,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+fn pump_blocking_reader<R: std::io::Read>(
+    mut reader: R,
+    sender: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+) {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let chunk = match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => Ok(buffer[..read].to_vec()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => Err(error),
+        };
+        let failed = chunk.is_err();
+        if sender.blocking_send(chunk).is_err() || failed {
+            return;
+        }
+    }
+}
+
+impl<R> tokio::io::AsyncRead for DetachedReader<R>
+where
+    R: std::io::Read + Send + Unpin + 'static,
+{
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        if this.offset < this.pending.len() {
+            let available = this.pending.len() - this.offset;
+            let taken = available.min(buf.remaining());
+            buf.put_slice(&this.pending[this.offset..this.offset + taken]);
+            this.offset += taken;
+            if this.offset == this.pending.len() {
+                this.pending.clear();
+                this.offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        let rx = match this.receiver.as_mut() {
+            Some(rx) => rx,
+            None => {
+                let Some(source) = this.source.take() else {
+                    return std::task::Poll::Ready(Ok(()));
+                };
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                if let Err(error) = std::thread::Builder::new()
+                    .name("cw-network-connect-stdin".to_owned())
+                    .spawn(move || pump_blocking_reader(source, &tx))
+                {
+                    return std::task::Poll::Ready(Err(error));
+                }
+                this.receiver.insert(rx)
+            }
+        };
+
+        match rx.poll_recv(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(Some(Err(error))) => std::task::Poll::Ready(Err(error)),
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                let taken = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..taken]);
+                if taken < chunk.len() {
+                    this.pending = chunk;
+                    this.offset = taken;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
 /// One stream to `port` on the member `node` of this cloud environment's
 /// network, through the workspace daemon's owner-only socket (#3350),
 /// carried on standard input and output.
@@ -69,7 +168,7 @@ pub(crate) async fn network_connect(node: &str, port: u16) -> anyhow::Result<()>
         Path::new(codewire_daemon_proto::HOSTED_DAEMON_MESH_SOCKET),
         node,
         port,
-        tokio::io::stdin(),
+        DetachedReader::new(std::io::stdin()),
         tokio::io::stdout(),
     )
     .await

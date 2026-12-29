@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 
-use super::{bind_network_forward, network_connect_at, serve_network_forward};
+use super::{DetachedReader, bind_network_forward, network_connect_at, serve_network_forward};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -187,6 +187,136 @@ async fn connect_exits_on_remote_fin_even_while_stdin_stays_open() {
         String::from_utf8(output).unwrap(),
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
     );
+}
+
+#[test]
+fn connect_runtime_shutdown_does_not_block_on_open_stdin_pipe() {
+    use std::io::Write as _;
+
+    // Real blocking OS pipe; keeping `stdin_writer` open reproduces a pipeline
+    // where stdin does not reach EOF after the HTTP request is sent.
+    let (stdin_reader, mut stdin_writer) = std::io::pipe().unwrap();
+    stdin_writer
+        .write_all(b"GET / HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
+        .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let output = runtime.block_on(async move {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("mesh.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "CWMESHCONNECT1 api 8000\n");
+                stream.get_mut().write_all(b"OK\n").await.unwrap();
+
+                let mut req_line = String::new();
+                loop {
+                    req_line.clear();
+                    stream.read_line(&mut req_line).await.unwrap();
+                    if req_line == "\r\n" || req_line.is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            });
+
+            let mut output = Vec::new();
+            network_connect_at(
+                &socket,
+                "api",
+                8000,
+                DetachedReader::new(stdin_reader),
+                &mut output,
+            )
+            .await
+            .unwrap();
+            output
+        });
+        // Dropping `runtime` mirrors process exit in `cw`'s `main()`. With
+        // `tokio::io::stdin()` (or any `spawn_blocking` reader), this drop
+        // blocks forever while `stdin_writer` remains open.
+        drop(runtime);
+        done_tx.send(output).unwrap();
+    });
+
+    let output = done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("Tokio runtime shutdown must not block on an open stdin pipe");
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
+    );
+
+    // Close the pipe write end only after asserting runtime shutdown finished,
+    // so the detached reader thread observes EOF and exits cleanly.
+    drop(stdin_writer);
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn connect_detached_reader_half_closes_on_pipe_eof_and_drains_response() {
+    use std::io::Write as _;
+
+    let (stdin_reader, mut stdin_writer) = std::io::pipe().unwrap();
+    stdin_writer.write_all(b"payload-before-eof").unwrap();
+    drop(stdin_writer);
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("mesh.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "CWMESHCONNECT1 worker 9000\n");
+        stream.get_mut().write_all(b"OK\n").await.unwrap();
+
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"payload-before-eof");
+
+        stream
+            .get_mut()
+            .write_all(b"response-after-pipe-eof")
+            .await
+            .unwrap();
+        stream.get_mut().shutdown().await.unwrap();
+    });
+
+    let mut output = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        network_connect_at(
+            &socket,
+            "worker",
+            9000,
+            DetachedReader::new(stdin_reader),
+            &mut output,
+        ),
+    )
+    .await
+    .expect("half-close drain must not hang")
+    .unwrap();
+    assert_eq!(output, b"response-after-pipe-eof");
 }
 
 #[tokio::test]
