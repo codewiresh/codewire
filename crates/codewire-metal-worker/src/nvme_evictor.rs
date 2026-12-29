@@ -586,6 +586,7 @@ impl NvmePressureEvictor {
             .clone();
 
         let mut remaining_reclaim = target_reclaim;
+        let mut last_available_bytes = before.available_bytes;
         let mut evicted_entries_total = 0usize;
         let mut reclaimed_bytes_total = 0u64;
         let mut per_tier = Vec::new();
@@ -614,6 +615,16 @@ impl NvmePressureEvictor {
                 self.metrics.record_space(current);
                 if self.config.is_recovered_to_low_watermark(current) {
                     break;
+                }
+                // Refresh remaining target from actual `statvfs` delta whenever
+                // observed free space changed (e.g. partial reclamation from
+                // open fds, sparse files, or concurrent VM writes).
+                if current.available_bytes != last_available_bytes {
+                    last_available_bytes = current.available_bytes;
+                    remaining_reclaim = self
+                        .config
+                        .target_free_bytes(current)
+                        .saturating_sub(current.available_bytes);
                 }
             }
         }

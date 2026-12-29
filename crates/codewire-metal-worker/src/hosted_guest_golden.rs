@@ -165,6 +165,51 @@ impl BoundedLruKeys {
     }
 }
 
+/// Refcounted RAII tracker for cache keys actively being staged or restored so
+/// NVMe watermark pressure eviction never removes in-use directories.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveKeyLeases {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl ActiveKeyLeases {
+    pub(crate) fn acquire(&self, key: &str) -> ActiveKeyLeaseGuard<'_> {
+        let mut guard = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entry(key.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        ActiveKeyLeaseGuard {
+            leases: self,
+            key: key.to_owned(),
+        }
+    }
+
+    pub(crate) fn extend_protected(&self, protected: &mut HashSet<String>) {
+        let guard = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        protected.extend(guard.keys().cloned());
+    }
+}
+
+pub(crate) struct ActiveKeyLeaseGuard<'a> {
+    leases: &'a ActiveKeyLeases,
+    key: String,
+}
+
+impl Drop for ActiveKeyLeaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .leases
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Process-local cache of verified [`SealedGoldenSnapshotHandle`] entries
 /// keyed by golden snapshot key (#8841).
 ///
@@ -268,9 +313,9 @@ where
     found.into_iter().map(|(_, key)| key).collect()
 }
 
-/// Best-effort recursive regular-file byte sum for `dir`, never following
-/// symlinks. Used to report reclaimed bytes when evicting OCI image or golden
-/// snapshot directories under NVMe pressure.
+/// Best-effort recursive regular-file allocated disk byte sum for `dir`, never
+/// following symlinks. Uses `st_blocks * 512` on Unix so sparse disk images
+/// report actual NVMe blocks reclaimed rather than apparent logical size.
 pub(crate) fn dir_disk_bytes_no_follow(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -282,12 +327,32 @@ pub(crate) fn dir_disk_bytes_no_follow(dir: &Path) -> u64 {
             continue;
         };
         if meta.file_type().is_file() {
-            total = total.saturating_add(meta.len());
+            total = total.saturating_add(regular_file_disk_bytes(&meta));
         } else if meta.file_type().is_dir() {
             total = total.saturating_add(dir_disk_bytes_no_follow(&path));
         }
     }
     total
+}
+
+#[cfg(unix)]
+fn regular_file_disk_bytes(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let allocated = meta.blocks().saturating_mul(512);
+    if allocated > 0 {
+        allocated
+    } else if meta.len() <= 4096 {
+        meta.len()
+    } else {
+        // Pure sparse hole (> 4 KiB apparent size, 0 allocated blocks).
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn regular_file_disk_bytes(meta: &fs::Metadata) -> u64 {
+    meta.len()
 }
 
 #[cfg(test)]
@@ -437,5 +502,51 @@ mod tests {
         assert!(cache.get_or_verify("key-1", &bundle).is_err());
         // Next call must still fail closed (full digest mismatch after cache eviction).
         assert!(cache.get_or_verify("key-1", &bundle).is_err());
+    }
+
+    #[test]
+    fn active_key_leases_refcount_and_release_on_drop() {
+        let leases = ActiveKeyLeases::default();
+        let g1 = leases.acquire("k1");
+        let g2 = leases.acquire("k1");
+        let mut protected = HashSet::new();
+        leases.extend_protected(&mut protected);
+        assert!(protected.contains("k1"));
+
+        drop(g1);
+        let mut protected_after_one = HashSet::new();
+        leases.extend_protected(&mut protected_after_one);
+        assert!(
+            protected_after_one.contains("k1"),
+            "second overlapping lease must keep key protected"
+        );
+
+        drop(g2);
+        let mut protected_after_all = HashSet::new();
+        leases.extend_protected(&mut protected_after_all);
+        assert!(!protected_after_all.contains("k1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_disk_bytes_no_follow_accounts_for_sparse_files_by_allocated_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sparse_path = dir.path().join("sparse.raw");
+        let file = fs::File::create(&sparse_path).unwrap();
+        // 16 MiB apparent size, 0 allocated blocks.
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let bytes = dir_disk_bytes_no_follow(dir.path());
+        assert_eq!(
+            bytes, 0,
+            "pure sparse hole must not over-report apparent logical bytes"
+        );
+
+        // Writing a real 8 KiB file reports allocated disk bytes (>= 8 KiB, << 16 MiB).
+        fs::write(dir.path().join("real.bin"), vec![0xab; 8192]).unwrap();
+        let bytes_after = dir_disk_bytes_no_follow(dir.path());
+        assert!(bytes_after >= 8192);
+        assert!(bytes_after < 1024 * 1024);
     }
 }

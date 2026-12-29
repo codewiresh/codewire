@@ -280,3 +280,182 @@ fn real_uffd_cache_tier_evicts_lru_chunks_under_pressure() {
     assert_eq!(cache.stats().entry_count, 0);
     assert_eq!(cache.stats().current_bytes, 0);
 }
+
+struct PartialReclaimTier {
+    tier: NvmeEvictionTier,
+    reported_bytes: u64,
+    actual_freed_bytes: u64,
+    probe: Arc<SimulatedFsProbe>,
+    call_log: Arc<Mutex<Vec<NvmeEvictionTier>>>,
+}
+
+impl NvmeCacheEvictionTier for PartialReclaimTier {
+    fn tier(&self) -> NvmeEvictionTier {
+        self.tier
+    }
+
+    fn evict_for_pressure(&self, _target_reclaim_bytes: u64) -> TierEvictionOutcome {
+        self.call_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.tier);
+        self.probe.add_available(self.actual_freed_bytes);
+        TierEvictionOutcome {
+            evicted_entries: 1,
+            reclaimed_bytes: self.reported_bytes,
+        }
+    }
+}
+
+#[test]
+fn pressure_evictor_continues_to_next_tier_when_statvfs_recovers_less_than_reported() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total = 100 * GIB;
+    // 90% used (10 GiB free), need 15 GiB to reach 75% (25 GiB free).
+    let probe = Arc::new(SimulatedFsProbe::new(total, 10 * GIB));
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = NvmePressureEvictor::with_probe(
+        config,
+        vec![PathBuf::from("/var/lib/cw-metal-worker")],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        metrics,
+    );
+    let call_log = Arc::new(Mutex::new(Vec::new()));
+    // Tier 1 reports 20 GiB reclaimed, but statvfs only frees 3 GiB (e.g. open fds / concurrent writes).
+    // Evictor must refresh remaining_reclaim from statvfs (12 GiB) and continue into Tier 2.
+    evictor.register_tier(Arc::new(PartialReclaimTier {
+        tier: NvmeEvictionTier::UffdChunks,
+        reported_bytes: 20 * GIB,
+        actual_freed_bytes: 3 * GIB,
+        probe: Arc::clone(&probe),
+        call_log: Arc::clone(&call_log),
+    }));
+    evictor.register_tier(Arc::new(MockTier::new(
+        NvmeEvictionTier::ErofsLayers,
+        vec![12 * GIB],
+        Arc::clone(&probe),
+        Arc::clone(&call_log),
+    )));
+    evictor.register_tier(Arc::new(MockTier::new(
+        NvmeEvictionTier::OciImages,
+        vec![10 * GIB],
+        Arc::clone(&probe),
+        Arc::clone(&call_log),
+    )));
+
+    let report = evictor.check_and_evict_if_pressured("vm_create");
+    assert!(report.triggered);
+    assert_eq!(report.after.available_bytes, 25 * GIB);
+    assert_eq!(
+        *call_log.lock().unwrap(),
+        vec![NvmeEvictionTier::UffdChunks, NvmeEvictionTier::ErofsLayers]
+    );
+}
+
+struct MultiRootProbe {
+    stats_by_root: Mutex<std::collections::HashMap<PathBuf, FsSpaceStats>>,
+}
+
+impl FsSpaceProbe for MultiRootProbe {
+    fn probe(&self, path: &Path) -> Result<FsSpaceStats, WorkerError> {
+        self.stats_by_root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .copied()
+            .ok_or_else(|| WorkerError::NotFound(path.display().to_string()))
+    }
+}
+
+#[test]
+fn multi_root_probe_triggers_on_most_pressured_root() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let root_ok = PathBuf::from("/var/lib/cw-metal-worker");
+    let root_hot = PathBuf::from("/mnt/nvme-cache");
+    let mut map = std::collections::HashMap::new();
+    map.insert(
+        root_ok.clone(),
+        FsSpaceStats {
+            total_bytes: 100 * GIB,
+            available_bytes: 60 * GIB, // 40% used
+        },
+    );
+    map.insert(
+        root_hot.clone(),
+        FsSpaceStats {
+            total_bytes: 100 * GIB,
+            available_bytes: 10 * GIB, // 90% used
+        },
+    );
+    let probe = Arc::new(MultiRootProbe {
+        stats_by_root: Mutex::new(map),
+    });
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = NvmePressureEvictor::with_probe(
+        config,
+        vec![root_ok, root_hot],
+        probe,
+        Arc::clone(&metrics),
+    );
+
+    let report = evictor.check_and_evict_if_pressured("periodic");
+    assert!(report.triggered);
+    assert_eq!(report.before.used_percent(), 90);
+    assert_eq!(report.before.available_bytes, 10 * GIB);
+    let prom = metrics.render_prometheus().unwrap();
+    assert!(prom.contains("metal_worker_nvme_used_percent 90"));
+}
+
+#[test]
+fn concurrent_eviction_passes_serialize_and_do_not_double_evict() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let probe = Arc::new(SimulatedFsProbe::new(100 * GIB, 10 * GIB)); // 90% used
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = Arc::new(NvmePressureEvictor::with_probe(
+        config,
+        vec![PathBuf::from("/var/lib/cw-metal-worker")],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        Arc::clone(&metrics),
+    ));
+    let call_log = Arc::new(Mutex::new(Vec::new()));
+    evictor.register_tier(Arc::new(MockTier::new(
+        NvmeEvictionTier::UffdChunks,
+        vec![15 * GIB, 15 * GIB],
+        Arc::clone(&probe),
+        Arc::clone(&call_log),
+    )));
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let ev = Arc::clone(&evictor);
+            std::thread::spawn(move || ev.check_and_evict_if_pressured("vm_create"))
+        })
+        .collect();
+    let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let triggered_count = reports.iter().filter(|r| r.triggered).count();
+    assert_eq!(
+        triggered_count, 1,
+        "only the first serialized pass should evict once low watermark is recovered"
+    );
+    assert_eq!(metrics.total_evictions(), 1);
+    assert_eq!(metrics.total_evicted_bytes(), 15 * GIB);
+}

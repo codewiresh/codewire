@@ -47,13 +47,13 @@ use tokio::sync::Notify;
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::hosted_guest_golden::{
-    BoundedLruKeys, CW_METAL_EROFS_CACHE_MAX_BYTES_ENV, CW_METAL_EROFS_CACHE_MAX_ENTRIES_ENV,
-    CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV, CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV,
-    DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES, DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-    MAX_EROFS_CACHE_MAX_BYTES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES, MAX_OCI_IMAGE_CACHE_MAX_ENTRIES,
-    MIN_EROFS_CACHE_MAX_BYTES, SealedGoldenHandleCache, dir_disk_bytes_no_follow,
-    parse_auto_golden_snapshot_enabled, parse_bounded_cache_bytes, parse_bounded_cache_max,
-    scan_rehydratable_cache_dirs,
+    ActiveKeyLeaseGuard, ActiveKeyLeases, BoundedLruKeys, CW_METAL_EROFS_CACHE_MAX_BYTES_ENV,
+    CW_METAL_EROFS_CACHE_MAX_ENTRIES_ENV, CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV,
+    CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV, DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
+    DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES, MAX_EROFS_CACHE_MAX_BYTES,
+    MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES, MAX_OCI_IMAGE_CACHE_MAX_ENTRIES, MIN_EROFS_CACHE_MAX_BYTES,
+    SealedGoldenHandleCache, dir_disk_bytes_no_follow, parse_auto_golden_snapshot_enabled,
+    parse_bounded_cache_bytes, parse_bounded_cache_max, scan_rehydratable_cache_dirs,
 };
 use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
@@ -1070,6 +1070,7 @@ struct OciImageCacheState {
     staging_root: PathBuf,
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    active_leases: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
     erofs_max_entries: usize,
     erofs_max_bytes: u64,
@@ -1083,6 +1084,7 @@ impl OciImageCacheState {
             staging_root,
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
+            active_leases: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_entries)),
             erofs_max_entries: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
             erofs_max_bytes: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
@@ -1123,7 +1125,37 @@ impl OciImageCacheState {
             .len()
     }
 
+    fn acquire_lease_for_cached(&self, cached: &CachedOciImage) -> Option<ActiveKeyLeaseGuard<'_>> {
+        let key = cached.cache_dir.file_name()?.to_str()?;
+        Some(self.active_leases.acquire(key))
+    }
+
+    fn protected_keys(&self) -> HashSet<String> {
+        let mut protected: HashSet<String> = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        self.active_leases.extend_protected(&mut protected);
+        protected
+    }
+
+    fn has_in_flight_pull(&self) -> bool {
+        !self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     fn evict_erofs_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
+        // Never unlink shared `.erofs` blobs while an OCI pull VM is running
+        // against the advertised cached-layer hint list or uploading new layers.
+        if self.has_in_flight_pull() {
+            return TierEvictionOutcome::default();
+        }
         let referenced = self.collect_referenced_erofs_layers();
         let stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache_bytes(
             &self.erofs_layer_cache_dir(),
@@ -1141,13 +1173,7 @@ impl OciImageCacheState {
         let mut reclaimed_bytes = 0u64;
         while reclaimed_bytes < target_reclaim_bytes {
             let victim = {
-                let protected: HashSet<String> = self
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .keys()
-                    .cloned()
-                    .collect();
+                let protected = self.protected_keys();
                 self.lru
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1163,7 +1189,7 @@ impl OciImageCacheState {
             evicted_entries = evicted_entries.saturating_add(1);
             reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
         }
-        if evicted_entries > 0 {
+        if evicted_entries > 0 && !self.has_in_flight_pull() {
             let referenced = self.collect_referenced_erofs_layers();
             let remaining = target_reclaim_bytes.saturating_sub(reclaimed_bytes);
             if remaining > 0 {
@@ -1263,13 +1289,7 @@ impl OciImageCacheState {
     }
 
     fn record_and_evict(&self, key: &str) -> Vec<String> {
-        let protected: HashSet<String> = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect();
+        let protected = self.protected_keys();
         let evicted = {
             let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
             lru.touch(key);
@@ -1467,6 +1487,7 @@ struct GoldenSnapshotState {
     next_seq: AtomicU64,
     queue: Mutex<VecDeque<GoldenCaptureJob>>,
     in_flight: Mutex<HashSet<String>>,
+    active_restores: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
     sealed_handles: SealedGoldenHandleCache,
     capture_notify: Notify,
@@ -1486,6 +1507,7 @@ impl GoldenSnapshotState {
             next_seq: AtomicU64::new(0),
             queue: Mutex::new(VecDeque::new()),
             in_flight: Mutex::new(HashSet::new()),
+            active_restores: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_dynamic_entries)),
             sealed_handles: SealedGoldenHandleCache::default(),
             capture_notify: Notify::new(),
@@ -1521,17 +1543,23 @@ impl GoldenSnapshotState {
             .len()
     }
 
+    fn acquire_restore_lease(&self, key: &str) -> ActiveKeyLeaseGuard<'_> {
+        self.active_restores.acquire(key)
+    }
+
     fn evict_one_for_pressure(&self) -> Option<(String, u64)> {
-        // Lock ordering invariant: `in_flight` before `lru`.
+        // Lock ordering invariant: `in_flight` -> `active_restores` -> `lru`.
         let key = {
-            let in_flight = self
+            let mut protected = self
                 .in_flight
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            self.active_restores.extend_protected(&mut protected);
             self.lru
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .evict_one_lru(&in_flight)?
+                .evict_one_lru(&protected)?
         };
         self.sealed_handles.remove(&key);
         let dir = self.snapshot_dir(&key);
@@ -1557,14 +1585,16 @@ impl GoldenSnapshotState {
     }
 
     fn evict_and_keep_set(&self) -> (Vec<String>, BTreeSet<String>) {
-        // Lock ordering invariant: `in_flight` before `lru`.
-        let in_flight = self
+        // Lock ordering invariant: `in_flight` -> `active_restores` -> `lru`.
+        let mut protected = self
             .in_flight
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.active_restores.extend_protected(&mut protected);
         let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
-        let evicted = lru.evict_excess(&in_flight);
-        let keep = lru.keep_set(&in_flight);
+        let evicted = lru.evict_excess(&protected);
+        let keep = lru.keep_set(&protected);
         for key in &evicted {
             self.sealed_handles.remove(key);
         }
@@ -2548,6 +2578,7 @@ impl HostedGuestVmmBackend {
         let capture_lv_name = dm_thin_capture.as_ref().map(|v| v.lv_name.clone());
         let custom_image = match custom {
             Some(cached) => {
+                let _oci_lease = self.oci_image_cache.acquire_lease_for_cached(cached);
                 let (staged_dir, staged_erofs_layers) =
                     match stage_cached_oci_image_into_engine_root(cached, &engine_root, uid, gid) {
                         Ok(staged) => staged,
@@ -3659,6 +3690,7 @@ impl HostedGuestVmmBackend {
                 return None;
             }
         };
+        let _restore_lease = golden.acquire_restore_lease(&key);
         if !golden.has_ready(&key) {
             golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
             return None;
@@ -3698,22 +3730,25 @@ impl HostedGuestVmmBackend {
         }
 
         let custom_image = match custom {
-            Some(cached) => match stage_cached_oci_image_into_engine_root(
-                cached,
-                &engine_root,
-                spec.uid_slot.uid,
-                spec.uid_slot.gid,
-            ) {
-                Ok((staged_dir, staged_erofs_layers)) => Some(MetalCustomOciImage {
-                    image_ref: cached.image_ref.clone(),
-                    image_disk_dir: staged_dir,
-                    erofs_layer_disks: staged_erofs_layers,
-                }),
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return Some(Err(err));
+            Some(cached) => {
+                let _oci_lease = self.oci_image_cache.acquire_lease_for_cached(cached);
+                match stage_cached_oci_image_into_engine_root(
+                    cached,
+                    &engine_root,
+                    spec.uid_slot.uid,
+                    spec.uid_slot.gid,
+                ) {
+                    Ok((staged_dir, staged_erofs_layers)) => Some(MetalCustomOciImage {
+                        image_ref: cached.image_ref.clone(),
+                        image_disk_dir: staged_dir,
+                        erofs_layer_disks: staged_erofs_layers,
+                    }),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&engine_root);
+                        return Some(Err(err));
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -4454,6 +4489,7 @@ impl HostedGuestVmmBackend {
             nested_kvm,
         )
         .ok()?;
+        let _restore_lease = golden.acquire_restore_lease(&key);
         if !golden.has_ready(&key) {
             golden.enqueue_capture(shape, key, custom.cloned(), nested_kvm);
             return None;
@@ -4556,6 +4592,7 @@ impl HostedGuestVmmBackend {
 
         let custom_image = match custom {
             Some(cached) => {
+                let _oci_lease = self.oci_image_cache.acquire_lease_for_cached(cached);
                 match stage_cached_oci_image_into_engine_root(cached, &engine_root, uid, gid) {
                     Ok((staged_dir, staged_erofs_layers)) => Some(MetalCustomOciImage {
                         image_ref: cached.image_ref.clone(),
@@ -5881,6 +5918,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
         let custom_image = match &cached_oci {
             Some(cached) => {
+                let _oci_lease = self.oci_image_cache.acquire_lease_for_cached(cached);
                 let (staged_dir, staged_erofs_layers) = stage_cached_oci_image_into_engine_root(
                     cached,
                     &engine_root,
@@ -8505,6 +8543,53 @@ mod tests {
         assert!(reclaimed >= 4096);
         assert!(golden_root.join("golden-old").exists());
         assert!(!golden_root.join("golden-new").exists());
+
+        // Active restore lease must also protect golden-old even after in_flight clears.
+        golden_restarted
+            .in_flight
+            .lock()
+            .unwrap()
+            .remove("golden-old");
+        let restore_lease = golden_restarted.acquire_restore_lease("golden-old");
+        assert!(
+            golden_restarted.evict_one_for_pressure().is_none(),
+            "actively restoring golden snapshot must never be evicted"
+        );
+        drop(restore_lease);
+        let (evicted_after_lease, _) = golden_restarted
+            .evict_one_for_pressure()
+            .expect("golden-old becomes evictable once restore lease drops");
+        assert_eq!(evicted_after_lease, "golden-old");
+
+        // In-flight OCI pull must block EROFS layer pressure eviction until the pull completes.
+        let erofs_dir = oci_restarted.erofs_layer_cache_dir();
+        fs::create_dir_all(&erofs_dir).unwrap();
+        let orphan_layer = "e".repeat(64);
+        let orphan_path = erofs_dir.join(format!("{orphan_layer}.erofs"));
+        fs::write(&orphan_path, vec![0x44; 8192]).unwrap();
+        fs::set_permissions(&orphan_path, fs::Permissions::from_mode(0o444)).unwrap();
+        let blocked = oci_restarted.evict_erofs_for_pressure(8192);
+        assert_eq!(
+            blocked.evicted_entries, 0,
+            "EROFS pressure eviction must pause while an OCI pull is in flight"
+        );
+        oci_restarted.in_flight.lock().unwrap().clear();
+        let unblocked = oci_restarted.evict_erofs_for_pressure(8192);
+        assert_eq!(unblocked.evicted_entries, 1);
+        assert_eq!(unblocked.reclaimed_bytes, 8192);
+
+        // Active OCI staging lease must protect k_old even after in_flight clears.
+        let oci_lease = oci_restarted.active_leases.acquire(&k_old);
+        let blocked_oci = oci_restarted.evict_oci_images_for_pressure(4096);
+        assert_eq!(
+            blocked_oci.evicted_entries, 0,
+            "actively staged OCI image must never be evicted"
+        );
+        assert!(oci_root.join(&k_old).exists());
+        drop(oci_lease);
+        let unblocked_oci = oci_restarted.evict_oci_images_for_pressure(4096);
+        assert_eq!(unblocked_oci.evicted_entries, 1);
+        assert!(!oci_root.join(&k_old).exists());
     }
 
     #[test]

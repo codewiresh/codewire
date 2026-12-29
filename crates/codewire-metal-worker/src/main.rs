@@ -630,6 +630,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
     };
     let state_root_for_evictor = config.state_root.clone();
+    let snapshot_root_for_evictor = config.snapshot_root.clone();
     let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
@@ -651,7 +652,7 @@ async fn async_main() -> anyhow::Result<()> {
         manager = manager.with_r2_auth_token(r2_token);
     }
     let nvme_cache_max_bytes = uffd_storage.nvme_cache.as_ref().map(|(_, cap)| *cap);
-    let mut monitored_nvme_roots = vec![state_root_for_evictor];
+    let mut monitored_nvme_roots = vec![state_root_for_evictor, snapshot_root_for_evictor];
     let mut nvme_cache_arc: Option<Arc<NvmeChunkCache>> = None;
     if let Some((cache_dir, max_bytes)) = uffd_storage.nvme_cache {
         let cache = NvmeChunkCache::new(cache_dir.clone(), max_bytes).with_context(|| {
