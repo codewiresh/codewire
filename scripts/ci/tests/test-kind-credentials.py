@@ -1091,8 +1091,11 @@ launched="$(kind_credential_launch %s --detach)" || status=$?
 printf '%%s %%s %%s\\n' "$status" "$(wc -l < "$calls")" "$launched"
 '''
         cases = (
-            # Refused twice for setup, then launched.
+            # Refused twice for setup, then launched (raw wire message).
             (2, "environment setup is not ready; wait for setup to finish", 60,
+             "0 3 {\"session_id\":\"session-1\"}"),
+            # Refused twice for setup, then launched (typed CLI rendering).
+            (2, "Environment setup is not ready yet; wait for setup to finish before starting a session", 60,
              "0 3 {\"session_id\":\"session-1\"}"),
             # Any other refusal returns at once.
             (5, "environment is not running", 60, "1 1"),

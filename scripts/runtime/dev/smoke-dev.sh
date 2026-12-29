@@ -2237,15 +2237,16 @@ run_application_secret_exec() {
     fi
     # Running/setup-complete precedes post-start configuration, and while
     # post-start holds the setup lease LaunchSession refuses with the exact
-    # setup-not-ready precondition (capitalised on stderr in text mode by
-    # error_report::render). Retry only those two exact post-start races,
-    # never projection, preservation or transport errors.
+    # setup-not-ready precondition (rendered on stderr in text mode as
+    # "Environment setup is not ready[ yet]; wait for setup to finish[...]").
+    # Retry only those two exact post-start races, never projection,
+    # preservation or transport errors.
     if ! { [[ ! -s "$error" && "$(wc -c <"$output")" == 45 ]] &&
            grep -qx 'application check failed: startup-projection' "$output"; } &&
        ! { [[ ! -s "$output" && "$(wc -c <"$error")" == 45 ]] &&
            grep -qx 'application check failed: startup-projection' "$error"; } &&
        ! { [[ ! -s "$output" ]] &&
-           grep -Fiq 'environment setup is not ready; wait for setup to finish' "$error"; }; then
+           grep -Eiq 'environment setup is not ready( yet)?; wait for setup to finish' "$error"; }; then
       die 'managed application-secret exec failed; output suppressed'
     fi
     (( $(seconds_now) < deadline )) || die 'timed out waiting for managed application startup projection; output suppressed'

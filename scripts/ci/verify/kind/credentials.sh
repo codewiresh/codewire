@@ -1574,9 +1574,10 @@ KIND_CLAUDE_REFUSED_TOKEN='sk-ant-oat01-CW_KIND_SYNTHETIC_REFUSED_TOKEN-01234567
 # Bound on one daemon-launched Claude Code session reaching a terminal state.
 KIND_CLAUDE_SESSION_ATTEMPTS=90
 # A managed restart turns the environment running a moment before its start
-# releases the setup owner, and a launch in between is refused with exactly
-# this message. Only that refusal is retried, once a second, for this long.
-KIND_SETUP_NOT_READY='environment setup is not ready; wait for setup to finish'
+# releases the setup owner, and a launch in between is refused with this
+# precondition (either the raw wire message or the CLI's typed rendering).
+# Only that refusal is retried, once a second, for this long.
+KIND_SETUP_NOT_READY='environment setup is not ready( yet)?; wait for setup to finish'
 KIND_LAUNCH_SETUP_SECONDS=60
 
 # The managed client selection recorded for the live binding of one exact
@@ -1646,7 +1647,7 @@ kind_credential_launch() {
   while :; do
     status=0
     output="$(kind_credential_cli run --in "$environment" "$@" 2>"$stderr")" || status=$?
-    if [ "$status" -eq 0 ] || ! grep -Fq -- "$KIND_SETUP_NOT_READY" "$stderr" ||
+    if [ "$status" -eq 0 ] || ! grep -Eiq -- "$KIND_SETUP_NOT_READY" "$stderr" ||
       [ "$SECONDS" -ge "$deadline" ]; then
       cat -- "$stderr" >&2
       rm -f -- "$stderr"

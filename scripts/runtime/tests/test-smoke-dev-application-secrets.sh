@@ -1169,7 +1169,7 @@ pass
     printf 'attempt\n' >>"$TMPDIR_SMOKE/exec-attempts"
     local count
     count="$(wc -l <"$TMPDIR_SMOKE/exec-attempts")"
-    if [[ ( "$APP_FAILURE" == eventual || "$APP_FAILURE" == setup-not-ready-eventual || "$APP_FAILURE" == setup-not-ready-capitalised-eventual ) && "$count" -gt 1 ]]; then
+    if [[ ( "$APP_FAILURE" == eventual || "$APP_FAILURE" == setup-not-ready-eventual || "$APP_FAILURE" == setup-not-ready-capitalised-eventual || "$APP_FAILURE" == setup-not-ready-typed-eventual ) && "$count" -gt 1 ]]; then
       printf 'application-secret-check-ok\n'; return 0
     fi
     case "$APP_FAILURE" in
@@ -1179,9 +1179,14 @@ pass
         printf 'Error: environment setup is not ready; wait for setup to finish\n' >&2 ;;
       setup-not-ready-capitalised-eventual|setup-not-ready-capitalised-deadline)
         printf 'x Environment setup is not ready; wait for setup to finish\ntrace 1b01df92ab397cb4b808f4826eae2aab\n' >&2 ;;
+      setup-not-ready-typed-eventual|setup-not-ready-typed-deadline)
+        printf '× Environment setup is not ready yet; wait for setup to finish before starting a session\n→ check setup progress with `cw info <ENV>`, then retry once the environment is ready\ntrace 9927f904b41d0fdc61ad628f54e0cf4f\n' >&2 ;;
       setup-not-ready-mixed)
         printf 'unexpected stdout\n'
         printf 'x Environment setup is not ready; wait for setup to finish\n' >&2 ;;
+      setup-not-ready-typed-mixed)
+        printf 'unexpected stdout\n'
+        printf '× Environment setup is not ready yet; wait for setup to finish before starting a session\n' >&2 ;;
       unrelated) printf 'application check failed: current-projection\n' ;;
       mixed) printf 'application check failed: startup-projection\n'; printf 'transport failure\n' >&2 ;;
       malformed) printf 'application check failed: startup-projection\n\n' ;;
@@ -1194,19 +1199,19 @@ pass
   run_application_secret_exec true clear 106
   [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 2 && "$(seconds_now)" == 105 ]] ||
     fail 'startup convergence did not retry the exact fixed failure'
-  for variant in setup-not-ready-eventual setup-not-ready-capitalised-eventual; do
+  for variant in setup-not-ready-eventual setup-not-ready-capitalised-eventual setup-not-ready-typed-eventual; do
     APP_FAILURE="$variant"
     : >"$TMPDIR_SMOKE/exec-attempts"
     run_application_secret_exec true clear "$(( $(seconds_now) + 6 ))"
     [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 2 ]] ||
       fail "post-start setup-lease refusal ($variant) did not retry until ready"
   done
-  for variant in deadline stderr setup-not-ready-deadline setup-not-ready-capitalised-deadline setup-not-ready-mixed unrelated mixed malformed; do
+  for variant in deadline stderr setup-not-ready-deadline setup-not-ready-capitalised-deadline setup-not-ready-typed-deadline setup-not-ready-mixed setup-not-ready-typed-mixed unrelated mixed malformed; do
     APP_FAILURE="$variant"
     : >"$TMPDIR_SMOKE/exec-attempts"
     expect_failure "$variant" run_application_secret_exec true clear "$(( $(seconds_now) + 1 ))"
     [[ "$(wc -l <"$TMPDIR_SMOKE/exec-attempts")" == 1 ]] || fail 'failure launched an extra managed check'
-    if [[ "$variant" == deadline || "$variant" == stderr || "$variant" == setup-not-ready-deadline || "$variant" == setup-not-ready-capitalised-deadline ]]; then
+    if [[ "$variant" == deadline || "$variant" == stderr || "$variant" == setup-not-ready-deadline || "$variant" == setup-not-ready-capitalised-deadline || "$variant" == setup-not-ready-typed-deadline ]]; then
       grep -Fq 'timed out waiting for managed application startup projection' "$APP_TEST_ROOT/failure.err"
     else
       grep -Fq 'managed application-secret exec failed' "$APP_TEST_ROOT/failure.err"
