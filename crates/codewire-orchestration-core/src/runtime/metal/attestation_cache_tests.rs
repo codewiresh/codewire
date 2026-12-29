@@ -443,6 +443,8 @@ fn live_vm_record_propagates_inline_interception_to_member_facts_across_replicas
         confidential: false,
         nested_kvm: false,
         desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
     };
 
     // Another orchestration replica reading live `GET /v1/vms/{vm_id}` (no

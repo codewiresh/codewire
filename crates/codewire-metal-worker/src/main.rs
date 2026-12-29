@@ -157,6 +157,32 @@ struct Cli {
     /// is configured).
     #[arg(long)]
     nvme_cache_max_bytes: Option<u64>,
+
+    /// Runtime transport zone for this worker node (e.g. `example-zone`),
+    /// overriding `CW_METAL_TRANSPORT_ZONE`.
+    #[arg(long)]
+    transport_zone: Option<String>,
+
+    /// Public/routable direct-UDP advertise IP for per-VM host-terminated
+    /// tailnet endpoints (`CW_METAL_DIRECT_UDP_ADVERTISE_IP`). Unset keeps
+    /// direct UDP disabled (fail-closed).
+    #[arg(long)]
+    direct_udp_advertise_ip: Option<IpAddr>,
+
+    /// Local IPv4 bind address for per-VM direct-UDP sockets
+    /// (`CW_METAL_DIRECT_UDP_BIND_IP`, defaults to `0.0.0.0`).
+    #[arg(long)]
+    direct_udp_bind_ip: Option<Ipv4Addr>,
+
+    /// Inclusive start of the per-VM direct-UDP port range
+    /// (`CW_METAL_DIRECT_UDP_PORT_START`, defaults to `32000`).
+    #[arg(long)]
+    direct_udp_port_start: Option<u16>,
+
+    /// Inclusive end of the per-VM direct-UDP port range
+    /// (`CW_METAL_DIRECT_UDP_PORT_END`, defaults to `60999`).
+    #[arg(long)]
+    direct_udp_port_end: Option<u16>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -200,6 +226,11 @@ impl std::fmt::Debug for Cli {
             )
             .field("nvme_cache_dir", &self.nvme_cache_dir)
             .field("nvme_cache_max_bytes", &self.nvme_cache_max_bytes)
+            .field("transport_zone", &self.transport_zone)
+            .field("direct_udp_advertise_ip", &self.direct_udp_advertise_ip)
+            .field("direct_udp_bind_ip", &self.direct_udp_bind_ip)
+            .field("direct_udp_port_start", &self.direct_udp_port_start)
+            .field("direct_udp_port_end", &self.direct_udp_port_end)
             .finish()
     }
 }
@@ -707,6 +738,52 @@ async fn async_main() -> anyhow::Result<()> {
         .context("configure host-side vsock:7785 sandbox API proxy")?
     {
         manager = manager.with_sandbox_api_proxy(Arc::new(api_proxy_cfg));
+    }
+    let transport_zone = env_or(
+        cli.transport_zone,
+        codewire_metal_worker::direct_udp::CW_METAL_TRANSPORT_ZONE_ENV,
+        String::new(),
+        |s| Ok(s.to_owned()),
+    )?;
+    if !transport_zone.trim().is_empty() {
+        manager = manager.with_transport_zone(Some(transport_zone));
+    }
+    let direct_udp_cfg =
+        codewire_metal_worker::direct_udp::DirectUdpConfig::from_env_lookup(|key| match key {
+            codewire_metal_worker::direct_udp::CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV => cli
+                .direct_udp_advertise_ip
+                .map(|ip| ip.to_string())
+                .or_else(|| std::env::var(key).ok()),
+            codewire_metal_worker::direct_udp::CW_METAL_DIRECT_UDP_BIND_IP_ENV => cli
+                .direct_udp_bind_ip
+                .map(|ip| ip.to_string())
+                .or_else(|| std::env::var(key).ok()),
+            codewire_metal_worker::direct_udp::CW_METAL_DIRECT_UDP_PORT_START_ENV => cli
+                .direct_udp_port_start
+                .map(|p| p.to_string())
+                .or_else(|| std::env::var(key).ok()),
+            codewire_metal_worker::direct_udp::CW_METAL_DIRECT_UDP_PORT_END_ENV => cli
+                .direct_udp_port_end
+                .map(|p| p.to_string())
+                .or_else(|| std::env::var(key).ok()),
+            _ => std::env::var(key).ok(),
+        })
+        .context("configure per-VM direct-UDP listener")?;
+    if let Some(direct_udp_cfg) = direct_udp_cfg {
+        let pool = codewire_metal_worker::direct_udp::DirectUdpPortPool::new(direct_udp_cfg)
+            .context("initialize per-VM direct-UDP port pool")?;
+        #[cfg(feature = "hosted-guest")]
+        {
+            let tailnet_cfg = codewire_metal_worker::direct_udp::MetalTailnetConfig::from_env()
+                .context("configure metal host-terminated direct-UDP tailnet")?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CW_METAL_DIRECT_UDP_ADVERTISE_IP requires CODEWIRE_WORKSPACE_BINDING_URL so direct-UDP ports terminate an authenticated tailnet peer"
+                    )
+                })?;
+            manager = manager.with_direct_udp_tailnet(Arc::new(tailnet_cfg));
+        }
+        manager = manager.with_direct_udp_pool(pool);
     }
     if let Some(ip) = std::env::var("CW_METAL_WORKER_IP")
         .ok()

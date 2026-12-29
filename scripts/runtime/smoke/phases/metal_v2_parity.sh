@@ -2,6 +2,8 @@
 # Metal V2 parity phase:
 #   1. --no-profile create + immediate cw exec (attempt 1, no retries)
 #      + non-empty workspace logs parity gate (cw env daemon logs)
+#   1b. direct-UDP tailnet transport gate (`cw doctor tailnet --expect direct_udp`)
+#       so Metal V2 cannot silently regress to DERP (unless --skip-metal-v2-direct-udp)
 #   2. suspend -> resume + immediate cw exec (attempt 1, no retries)
 #   3. Optional --profile create + immediate cw exec (unless --skip-profile)
 #   4. Optional golden-restore concurrent burst (--no-profile, default 2 VMs)
@@ -64,6 +66,26 @@ smoke_phase_metal_v2_parity() {
   smoke_wait_env_running "$np_id"
   smoke_metal_v2_exec_marker "no_profile_exec" "$np_id" "$np_marker"
   smoke_metal_v2_logs_non_empty "workspace_logs" "$np_id"
+
+  # 1b. Direct-UDP tailnet transport gate (prevents silent DERP fallback)
+  if [[ "${SMOKE_SKIP_METAL_V2_DIRECT_UDP:-0}" != "1" ]]; then
+    local tailnet_expect="${SMOKE_METAL_V2_TAILNET_EXPECT:-direct_udp}"
+    local doctor_out="$SMOKE_PHASE_TMP/mv2-doctor-tailnet-${np_id}.json"
+    local doctor_err="$SMOKE_PHASE_TMP/mv2-doctor-tailnet-${np_id}.err"
+    local doctor_rc=0
+    smoke_log "metal-v2-parity: check 1b (cw doctor tailnet --expect ${tailnet_expect})"
+    smoke_cw_timeout 60 doctor tailnet "$np_id" \
+      --direct-wait 20s \
+      --expect "$tailnet_expect" \
+      --output json >"$doctor_out" 2>"$doctor_err" || doctor_rc=$?
+    if [[ "$doctor_rc" != 0 ]]; then
+      cat "$doctor_err" >&2 || true
+      smoke_fail_check "metal_v2_direct_udp" "tailnet_transport_regression" \
+        "cw doctor tailnet --expect ${tailnet_expect} failed (exit ${doctor_rc}) on metal-v2 env ${np_id}"
+    fi
+  else
+    smoke_log "metal-v2-parity: check 1b skipped (--skip-metal-v2-direct-udp)"
+  fi
 
   # 2. suspend -> resume + immediate cw exec
   smoke_log "metal-v2-parity: check 2 (suspend -> resume + immediate cw exec)"

@@ -343,6 +343,7 @@ mod tests {
             cached_oci_images: Vec::new(),
             active_vms_by_org: BTreeMap::new(),
             cordoned,
+            transport_zone: None,
         }
     }
 
@@ -388,6 +389,8 @@ mod tests {
             confidential,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         }
     }
 

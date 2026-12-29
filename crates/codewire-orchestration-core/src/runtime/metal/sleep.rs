@@ -823,6 +823,8 @@ mod tests {
             confidential: true,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         };
         let rec_get = confidential_record.clone();
         let app = Router::new()
@@ -952,6 +954,8 @@ mod tests {
             confidential: false,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         };
         let app = Router::new()
             .route(
@@ -1073,6 +1077,8 @@ mod tests {
             confidential: false,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         };
         let app = Router::new()
             .route(

@@ -46,6 +46,7 @@ fn sample_capacity(node_name: &str) -> NodeCapacity {
         cached_oci_images: Vec::new(),
         active_vms_by_org: BTreeMap::new(),
         cordoned: false,
+        transport_zone: None,
     }
 }
 
@@ -116,6 +117,8 @@ fn sample_vm_record(node_name: &str, vm_id: &str, env_id: &str, org_id: &str) ->
         confidential: false,
         nested_kvm: false,
         desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
     }
 }
 

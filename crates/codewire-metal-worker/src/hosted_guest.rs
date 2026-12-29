@@ -2063,6 +2063,12 @@ impl HostedGuestVmmBackend {
             inline_binding_pubkey,
             disk_rate_limiter: Some(disk_rate_limiter),
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: crate::direct_udp::DirectUdpConfig::from_env_lookup(|key| {
+                std::env::var(key).ok()
+            })
+            .ok()
+            .flatten()
+            .is_some(),
         };
         resolve_metal_oci_mirror_addr(&config)
             .map_err(|err| anyhow!("configure OCI mirror address: {err}"))?;
@@ -7681,6 +7687,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
         let custom_key = compute_golden_snapshot_key_for_image(
@@ -7910,6 +7917,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
@@ -8745,6 +8753,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
@@ -9165,6 +9174,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let spec = MetalHostedVmSpec {
             engine_root: PathBuf::from("/var/lib/cw-metal-worker/r/0"),
@@ -9312,6 +9322,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let state_root = dir.join("state");
         fs::create_dir_all(&state_root).unwrap();

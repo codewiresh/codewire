@@ -1374,6 +1374,7 @@ impl MetalVmManager {
             launch_mode,
             dedicated_cpu,
             confidential,
+            direct_udp_lease,
         } = prepared;
         let vm_id = record.vm_id.clone();
         let is_capture_restore = matches!(launch_mode, LaunchMode::CaptureRestore { .. });
@@ -1553,6 +1554,17 @@ impl MetalVmManager {
             &credentials,
             confidential.is_some(),
         );
+        let direct_udp = self.activate_vm_direct_udp(
+            &vm_id,
+            record.pod_uid(),
+            &vm_state_dir,
+            &credentials,
+            confidential.is_some(),
+            direct_udp_lease,
+        );
+        if direct_udp.is_none() {
+            record.direct_udp_endpoint = None;
+        }
 
         let baseline_cpu_quota_us = cgroup.cpu_quota_us;
         let managed = ManagedVm {
@@ -1576,6 +1588,7 @@ impl MetalVmManager {
             confidential,
             direct_sleep: crate::manager_sleep::DirectSleepTracker::default(),
             api_proxy,
+            direct_udp,
             balloon_target_mib: 0,
         };
 

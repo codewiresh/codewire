@@ -1140,6 +1140,8 @@ async fn spawn_inline_cap_mock_worker(
                         confidential: false,
                         nested_kvm: false,
                         desired_resources: None,
+                        transport_zone: None,
+                        direct_udp_endpoint: None,
                     };
                     (StatusCode::CREATED, Json(record)).into_response()
                 }
@@ -1450,6 +1452,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             sev_snp_capable: false,
             inline_async_access: true,
             cordoned: false,
+            transport_zone: None,
             active_vms_by_org: BTreeMap::new(),
             warm_pool: Vec::new(),
             cached_oci_images: Vec::new(),
@@ -1474,6 +1477,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             sev_snp_capable: false,
             inline_async_access: true,
             cordoned: false,
+            transport_zone: None,
             active_vms_by_org: BTreeMap::new(),
             warm_pool: Vec::new(),
             cached_oci_images: Vec::new(),
@@ -1622,6 +1626,7 @@ fn mock_node_capacity(
         sev_snp_capable: false,
         inline_async_access: true,
         cordoned: false,
+        transport_zone: None,
         active_vms_by_org,
         warm_pool: Vec::new(),
         cached_oci_images: Vec::new(),

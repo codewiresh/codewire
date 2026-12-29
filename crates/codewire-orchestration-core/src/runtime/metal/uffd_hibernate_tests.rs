@@ -511,6 +511,8 @@ async fn metal_driver_uffd_hibernate_and_wake_fail_closed_for_confidential_sev_s
         confidential: true,
         nested_kvm: false,
         desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
     };
 
     let rec_get = confidential_record.clone();

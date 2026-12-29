@@ -1,0 +1,1028 @@
+//! Per-VM direct-UDP port pool and host-terminated workspace tailnet for
+//! `cw-metal-worker` (#8109).
+//!
+//! Mirrors the `standard` Pod host-terminated tailnet boundary (#6836):
+//! - Each non-confidential VM receives a unique port from the worker's
+//!   configured direct-UDP range, bound exclusively without `SO_REUSEADDR` or
+//!   `SO_REUSEPORT`.
+//! - WireGuard and disco private keys stay strictly in host RAM; unauthenticated
+//!   UDP datagrams are silently dropped by `codewire-tailnet`.
+//! - Authenticated tailnet TCP `:22` connections splice into the VM's SSH
+//!   ingress hybrid vsock port (`7782` -> guest `127.0.0.1:2222`).
+//! - Cloud Hypervisor's per-VM empty netns, `--seccomp true`, and `--landlock`
+//!   posture remain completely untouched.
+//! - Confidential AMD SEV-SNP VMs never receive a direct-UDP lease or
+//!   host-terminated tailnet; their WireGuard peer stays strictly inside
+//!   encrypted guest RAM.
+
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context as _, anyhow, bail};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::error::WorkerError;
+
+/// Worker env var advertising the public/routable direct-UDP IPv4/IPv6 address
+/// (e.g. the transport zone's direct-UDP VIP or node public IP). Unset or empty
+/// keeps direct UDP strictly disabled (fail-closed).
+pub const CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV: &str = "CW_METAL_DIRECT_UDP_ADVERTISE_IP";
+/// Optional local IPv4 bind address for per-VM direct-UDP sockets (defaults to
+/// `0.0.0.0` when `CW_METAL_DIRECT_UDP_ADVERTISE_IP` is set).
+pub const CW_METAL_DIRECT_UDP_BIND_IP_ENV: &str = "CW_METAL_DIRECT_UDP_BIND_IP";
+/// Inclusive start of the per-VM direct-UDP port range (defaults to `32000`).
+pub const CW_METAL_DIRECT_UDP_PORT_START_ENV: &str = "CW_METAL_DIRECT_UDP_PORT_START";
+/// Inclusive end of the per-VM direct-UDP port range (defaults to `60999`).
+pub const CW_METAL_DIRECT_UDP_PORT_END_ENV: &str = "CW_METAL_DIRECT_UDP_PORT_END";
+/// Worker env var naming the node's runtime transport zone (e.g. `example-zone`).
+pub const CW_METAL_TRANSPORT_ZONE_ENV: &str = "CW_METAL_TRANSPORT_ZONE";
+
+pub const DEFAULT_DIRECT_UDP_PORT_START: u16 = 32_000;
+pub const DEFAULT_DIRECT_UDP_PORT_END: u16 = 60_999;
+
+/// Validated direct-UDP listener configuration for one `cw-metal-worker` node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectUdpConfig {
+    pub advertise_ip: IpAddr,
+    pub bind_ip: Ipv4Addr,
+    pub port_start: u16,
+    pub port_end: u16,
+}
+
+impl DirectUdpConfig {
+    /// Parses direct-UDP settings from environment variables.
+    ///
+    /// Returns `Ok(None)` when `CW_METAL_DIRECT_UDP_ADVERTISE_IP` is unset or
+    /// blank so workers stay fail-closed unless explicitly configured.
+    pub fn from_env_lookup<F>(get: F) -> anyhow::Result<Option<Self>>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw_ip = match get(CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV) {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => return Ok(None),
+        };
+        let advertise_ip: IpAddr = raw_ip
+            .trim()
+            .parse()
+            .with_context(|| format!("parse {CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV}={raw_ip:?}"))?;
+        let bind_ip = match get(CW_METAL_DIRECT_UDP_BIND_IP_ENV) {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<Ipv4Addr>()
+                .with_context(|| format!("parse {CW_METAL_DIRECT_UDP_BIND_IP_ENV}={raw:?}"))?,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
+        let port_start = match get(CW_METAL_DIRECT_UDP_PORT_START_ENV) {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("parse {CW_METAL_DIRECT_UDP_PORT_START_ENV}={raw:?}"))?,
+            _ => DEFAULT_DIRECT_UDP_PORT_START,
+        };
+        let port_end = match get(CW_METAL_DIRECT_UDP_PORT_END_ENV) {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("parse {CW_METAL_DIRECT_UDP_PORT_END_ENV}={raw:?}"))?,
+            _ => DEFAULT_DIRECT_UDP_PORT_END,
+        };
+        let cfg = Self {
+            advertise_ip,
+            bind_ip,
+            port_start,
+            port_end,
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.advertise_ip.is_unspecified() || self.advertise_ip.is_multicast() {
+            bail!(
+                "{CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV} must be a routable unicast address, got {}",
+                self.advertise_ip
+            );
+        }
+        if let IpAddr::V4(v4) = self.advertise_ip
+            && v4.is_broadcast()
+        {
+            bail!("{CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV} must not be broadcast, got {v4}");
+        }
+        if self.port_start < 1024 {
+            bail!(
+                "{CW_METAL_DIRECT_UDP_PORT_START_ENV} must be >= 1024, got {}",
+                self.port_start
+            );
+        }
+        if self.port_end < self.port_start {
+            bail!(
+                "{CW_METAL_DIRECT_UDP_PORT_END_ENV} ({}) must be >= {CW_METAL_DIRECT_UDP_PORT_START_ENV} ({})",
+                self.port_end,
+                self.port_start
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PoolState {
+    in_use: HashSet<u16>,
+    cursor: u16,
+}
+
+/// Thread-safe per-node pool of exclusively bound direct-UDP sockets.
+#[derive(Debug)]
+pub struct DirectUdpPortPool {
+    config: DirectUdpConfig,
+    state: Mutex<PoolState>,
+}
+
+impl DirectUdpPortPool {
+    pub fn new(config: DirectUdpConfig) -> anyhow::Result<Arc<Self>> {
+        config.validate()?;
+        let cursor = config.port_start;
+        Ok(Arc::new(Self {
+            config,
+            state: Mutex::new(PoolState {
+                in_use: HashSet::new(),
+                cursor,
+            }),
+        }))
+    }
+
+    pub fn config(&self) -> &DirectUdpConfig {
+        &self.config
+    }
+
+    pub fn active_leases(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_use
+            .len()
+    }
+
+    /// Reserves an unused port from `[port_start..=port_end]` and binds an
+    /// exclusive non-blocking UDP socket without `SO_REUSEADDR`/`SO_REUSEPORT`.
+    pub fn allocate(self: &Arc<Self>) -> Result<DirectUdpLease, WorkerError> {
+        let span = usize::from(self.config.port_end - self.config.port_start) + 1;
+        for _ in 0..span {
+            let candidate = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut chosen = None;
+                for _ in 0..span {
+                    let port = state.cursor;
+                    state.cursor = if port == self.config.port_end {
+                        self.config.port_start
+                    } else {
+                        port + 1
+                    };
+                    if state.in_use.insert(port) {
+                        chosen = Some(port);
+                        break;
+                    }
+                }
+                chosen
+            };
+            let Some(port) = candidate else {
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "direct-UDP port pool exhausted ({}..={})",
+                    self.config.port_start, self.config.port_end
+                )));
+            };
+            let bind_addr = SocketAddrV4::new(self.config.bind_ip, port);
+            match bind_exclusive_udp_at(bind_addr) {
+                Ok(socket) => {
+                    let advertise_endpoint =
+                        SocketAddr::new(self.config.advertise_ip, port).to_string();
+                    return Ok(DirectUdpLease {
+                        pool: Arc::clone(self),
+                        port,
+                        bind_addr,
+                        advertise_endpoint,
+                        socket,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.in_use.remove(&port);
+                    continue;
+                }
+                Err(err) => {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.in_use.remove(&port);
+                    return Err(WorkerError::Vmm(format!(
+                        "bind exclusive direct-UDP socket on {bind_addr}: {err}"
+                    )));
+                }
+            }
+        }
+        Err(WorkerError::CapacityExhausted(format!(
+            "no bindable direct-UDP port available in {}..={}",
+            self.config.port_start, self.config.port_end
+        )))
+    }
+
+    fn release(&self, port: u16) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_use
+            .remove(&port);
+    }
+}
+
+/// RAII lease for one VM's exclusively bound direct-UDP socket.
+#[derive(Debug)]
+pub struct DirectUdpLease {
+    pool: Arc<DirectUdpPortPool>,
+    port: u16,
+    bind_addr: SocketAddrV4,
+    advertise_endpoint: String,
+    socket: Arc<UdpSocket>,
+}
+
+impl DirectUdpLease {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn bind_addr(&self) -> SocketAddrV4 {
+        self.bind_addr
+    }
+
+    pub fn advertise_endpoint(&self) -> &str {
+        &self.advertise_endpoint
+    }
+
+    pub fn socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.socket)
+    }
+}
+
+impl Drop for DirectUdpLease {
+    fn drop(&mut self) {
+        self.pool.release(self.port);
+    }
+}
+
+/// Owns a VM's direct-UDP socket lease and optional host-terminated tailnet
+/// task, ensuring both shut down and release the port deterministically.
+pub struct MetalDirectUdpHandle {
+    lease: DirectUdpLease,
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl MetalDirectUdpHandle {
+    /// Wraps a bare socket lease (without a background tailnet task, used in
+    /// unit tests or builds without `hosted-guest`).
+    pub fn from_lease(lease: DirectUdpLease) -> Self {
+        Self {
+            lease,
+            shutdown: None,
+            task: None,
+        }
+    }
+
+    pub fn advertise_endpoint(&self) -> &str {
+        self.lease.advertise_endpoint()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.lease.port()
+    }
+
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            tx.send_replace(true);
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for MetalDirectUdpHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            tx.send_replace(true);
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Binds `addr` exclusively without `SO_REUSEADDR` or `SO_REUSEPORT`, sets it
+/// nonblocking, and verifies both socket options are zero on Linux.
+pub fn bind_exclusive_udp_at(addr: SocketAddrV4) -> io::Result<Arc<UdpSocket>> {
+    let socket = UdpSocket::bind(SocketAddr::V4(addr))?;
+    socket.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        ensure_socket_option_zero(&socket, libc::SO_REUSEADDR, "SO_REUSEADDR")?;
+        ensure_socket_option_zero(&socket, libc::SO_REUSEPORT, "SO_REUSEPORT")?;
+    }
+    Ok(Arc::new(socket))
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_socket_option_zero(
+    socket: &UdpSocket,
+    option: libc::c_int,
+    name: &'static str,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let mut value: libc::c_int = 1;
+    let mut len = u32::try_from(std::mem::size_of::<libc::c_int>())
+        .map_err(|_| io::Error::other("socklen_t overflow"))?;
+    // SAFETY: `socket` is a live UDP descriptor and `value`/`len` point to
+    // initialized stack storage sized for `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&mut value as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if value != 0 {
+        return Err(io::Error::other(format!(
+            "exclusive direct-UDP socket unexpectedly has {name}={value}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a worker-reported `direct_udp_endpoint` string (`ip:port` with a
+/// non-zero port and non-unspecified unicast IP).
+pub fn parse_direct_udp_endpoint(raw: &str) -> anyhow::Result<SocketAddr> {
+    let addr: SocketAddr = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid direct_udp_endpoint {raw:?}"))?;
+    if addr.port() == 0 {
+        return Err(anyhow!("direct_udp_endpoint port must be non-zero"));
+    }
+    if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return Err(anyhow!(
+            "direct_udp_endpoint IP must be a routable unicast address, got {}",
+            addr.ip()
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(feature = "hosted-guest")]
+mod host_tailnet {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use anyhow::{Context as _, anyhow};
+    use async_trait::async_trait;
+    use codewire_daemon::access::{
+        AccessFields, IdentityFileFields, MeshFields, TailscaleFields, WorkspaceAccessGrant,
+    };
+    use codewire_daemon::app_ports::AppPorts;
+    use codewire_proto::codewire::internal::v1::{
+        AllocatePeerRelayRequest, BindWorkspaceRequest, RecordHostKeyRequest, RefreshAccessRequest,
+        WorkspaceAccess, WorkspaceBindingServiceClient,
+    };
+    use codewire_tailnet::netstack::TcpStream as TailnetStream;
+    use codewire_tls::ConnectOriginTransport;
+    use codewire_vmm_guest_probe::hosted_control::{
+        HOSTED_INGRESS_CONNECT, HOSTED_INGRESS_IDLE, HOSTED_INGRESS_MAX_JOINS,
+        HOSTED_SSH_INGRESS_VSOCK_PORT, join_until_idle_waking,
+    };
+    use codewire_workspace_access::daemon_access::{
+        AccessControlPlane, ControlPlaneError, PeerRelayAllocation,
+    };
+    use codewire_workspace_access::daemon_tailnet::{
+        self, AccessGrants, DaemonTailnetConfig, PublicCoordinator, TailnetSshServer,
+    };
+    use codewire_workspace_access::platform::DaemonPlatform;
+    use connectrpc::client::{CallOptions, ClientConfig};
+    use connectrpc::{ConnectError, ErrorCode};
+    use http::HeaderValue;
+    use http::header::AUTHORIZATION;
+    use tokio::sync::{Semaphore, watch};
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    use super::{DirectUdpLease, MetalDirectUdpHandle};
+
+    const BIND_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+    const BIND_MAX_BACKOFF: Duration = Duration::from_secs(2);
+    const BIND_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// Worker-wide configuration for spawning per-VM host-terminated tailnet
+    /// peers on `cw-metal-worker`.
+    #[derive(Clone)]
+    pub struct MetalTailnetConfig {
+        pub binding_url: String,
+        pub binding_addr: Option<SocketAddr>,
+        pub binding_tls_roots_dir: PathBuf,
+        pub coordinator_extra_roots_dir: PathBuf,
+        pub broker: Option<codewire_daemon::BrokerPlatform>,
+    }
+
+    impl MetalTailnetConfig {
+        pub fn from_env() -> anyhow::Result<Option<Self>> {
+            Self::from_env_lookup(|key| std::env::var(key).ok())
+        }
+
+        pub fn from_env_lookup<F>(get: F) -> anyhow::Result<Option<Self>>
+        where
+            F: Fn(&str) -> Option<String>,
+        {
+            let binding_url = match get("CODEWIRE_WORKSPACE_BINDING_URL") {
+                Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
+                _ => return Ok(None),
+            };
+            let binding_addr = get("CODEWIRE_WORKSPACE_BINDING_ADDR")
+                .and_then(|raw| raw.trim().parse::<SocketAddr>().ok());
+            let binding_tls_roots_dir = get("CW_METAL_BINDING_TLS_ROOTS_DIR")
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| PathBuf::from(v.trim()))
+                .unwrap_or_else(|| PathBuf::from("/etc/codewire/binding-roots"));
+            let coordinator_extra_roots_dir = get("CW_METAL_COORDINATOR_EXTRA_ROOTS_DIR")
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| PathBuf::from(v.trim()))
+                .unwrap_or_else(|| {
+                    PathBuf::from(codewire_daemon_proto::COORDINATOR_EXTRA_ROOTS_MOUNT_PATH)
+                });
+            let broker = codewire_daemon::BrokerPlatform::from_lookup(&|k| {
+                get(k).map(std::ffi::OsString::from)
+            })
+            .context("parse broker platform addresses for metal host tailnet")?;
+            Ok(Some(Self {
+                binding_url,
+                binding_addr,
+                binding_tls_roots_dir,
+                coordinator_extra_roots_dir,
+                broker,
+            }))
+        }
+    }
+
+    fn direct_ipv4_dial() -> codewire_tls::PeerDial {
+        Arc::new(|peer| {
+            Box::pin(async move {
+                match peer {
+                    SocketAddr::V4(peer) => tokio::net::TcpStream::connect(peer).await,
+                    SocketAddr::V6(_) => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "metal host tailnet platform connections use IPv4 only",
+                    )),
+                }
+            })
+        })
+    }
+
+    struct MetalBindingPlane {
+        client: WorkspaceBindingServiceClient<ConnectOriginTransport>,
+        daemon_token: Zeroizing<String>,
+        in_flight: tokio::sync::Mutex<()>,
+    }
+
+    impl MetalBindingPlane {
+        fn new(cfg: &MetalTailnetConfig, daemon_token: Zeroizing<String>) -> anyhow::Result<Self> {
+            let roots_file = cfg.binding_tls_roots_dir.join("ca.crt");
+            let origin = cfg.binding_url.trim_end_matches('/');
+            let route = cfg
+                .broker
+                .as_ref()
+                .map(|b| (SocketAddr::from(b.binding()), direct_ipv4_dial()))
+                .or_else(|| cfg.binding_addr.map(|addr| (addr, direct_ipv4_dial())));
+            let mut transport = ConnectOriginTransport::for_origin(origin, &roots_file)
+                .with_context(|| {
+                    format!(
+                        "build workspace binding transport with roots {}",
+                        roots_file.display()
+                    )
+                })?
+                .http1_only();
+            if let Some((peer, dial)) = route {
+                transport = transport.dialing_through(peer, dial);
+            }
+            let client_cfg =
+                ClientConfig::new(origin.parse()?).with_default_timeout(BIND_RPC_TIMEOUT);
+            Ok(Self {
+                client: WorkspaceBindingServiceClient::new(transport, client_cfg),
+                daemon_token,
+                in_flight: tokio::sync::Mutex::new(()),
+            })
+        }
+
+        fn call_options(&self) -> Result<CallOptions, ControlPlaneError> {
+            let token = self.daemon_token.trim();
+            if token.is_empty() {
+                return Err(ControlPlaneError::Retryable);
+            }
+            let authorization = Zeroizing::new(format!("Bearer {token}"));
+            let mut header = HeaderValue::try_from(authorization.as_str())
+                .map_err(|_| ControlPlaneError::Retryable)?;
+            header.set_sensitive(true);
+            CallOptions::default()
+                .try_with_header(AUTHORIZATION, header)
+                .map_err(|_| ControlPlaneError::Retryable)
+        }
+
+        async fn fetch_bound_access(
+            &self,
+            expected_pod_uid: &str,
+        ) -> Result<Option<(Uuid, WorkspaceAccessGrant)>, ControlPlaneError> {
+            let _guard = self.in_flight.lock().await;
+            let options = self.call_options()?;
+            let mut response = match self
+                .client
+                .bind_workspace_with_options(
+                    BindWorkspaceRequest {
+                        wait_seconds: 0,
+                        ..Default::default()
+                    },
+                    options,
+                )
+                .await
+            {
+                Ok(resp) => resp.into_owned(),
+                Err(err) if err.code == ErrorCode::NotFound => return Ok(None),
+                Err(err) => return Err(classify_control_plane_error(&err)),
+            };
+            // Never retain the guest daemon credential in host tailnet memory.
+            drop(Zeroizing::new(std::mem::take(
+                &mut response.daemon_credential,
+            )));
+            let access = match response.access.as_option() {
+                None => return Ok(None),
+                Some(access) => validate_access(access)?,
+            };
+            if let Some(access) = response.access.as_option_mut() {
+                drop(Zeroizing::new(std::mem::take(&mut access.peer_token)));
+            }
+            let expected_uid =
+                Uuid::parse_str(expected_pod_uid.trim()).map_err(|_| ControlPlaneError::Refused)?;
+            let returned_uid = Uuid::parse_str(response.pod_uid.trim())
+                .map_err(|_| ControlPlaneError::Retryable)?;
+            if returned_uid != expected_uid {
+                return Err(ControlPlaneError::Retryable);
+            }
+            let environment_id = Uuid::parse_str(response.environment_id.trim())
+                .map_err(|_| ControlPlaneError::Retryable)?;
+            Ok(Some((environment_id, access)))
+        }
+    }
+
+    #[async_trait]
+    impl AccessControlPlane for MetalBindingPlane {
+        async fn record_host_key(&self, public_key_openssh: &str) -> Result<(), ControlPlaneError> {
+            let _guard = self.in_flight.lock().await;
+            let options = self.call_options()?;
+            self.client
+                .record_host_key_with_options(
+                    RecordHostKeyRequest {
+                        public_key_openssh: public_key_openssh.to_owned(),
+                        ..Default::default()
+                    },
+                    options,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| classify_control_plane_error(&err))
+        }
+
+        async fn refresh_access(&self) -> Result<WorkspaceAccessGrant, ControlPlaneError> {
+            let _guard = self.in_flight.lock().await;
+            let options = self.call_options()?;
+            let mut response = self
+                .client
+                .refresh_access_with_options(RefreshAccessRequest::default(), options)
+                .await
+                .map_err(|err| classify_control_plane_error(&err))?
+                .into_owned();
+            let access = response
+                .access
+                .as_option()
+                .ok_or(ControlPlaneError::Retryable)
+                .and_then(validate_access);
+            if let Some(access) = response.access.as_option_mut() {
+                drop(Zeroizing::new(std::mem::take(&mut access.peer_token)));
+            }
+            access
+        }
+
+        async fn allocate_peer_relay(
+            &self,
+            disco_keys: [String; 2],
+            relay_generation: u32,
+        ) -> Result<PeerRelayAllocation, ControlPlaneError> {
+            let _guard = self.in_flight.lock().await;
+            let options = self.call_options()?;
+            let response = self
+                .client
+                .allocate_peer_relay_with_options(
+                    AllocatePeerRelayRequest {
+                        disco_keys: disco_keys.to_vec(),
+                        relay_generation,
+                        ..Default::default()
+                    },
+                    options,
+                )
+                .await
+                .map_err(|err| classify_control_plane_error(&err))?
+                .into_owned();
+            Ok(PeerRelayAllocation {
+                relay_generation: response.relay_generation,
+                server_disco_key: response.server_disco_key,
+                disco_keys: response.disco_keys,
+                lamport_id: response.lamport_id,
+                vni: response.vni,
+                bind_lifetime_ns: response.bind_lifetime_ns,
+                steady_state_lifetime_ns: response.steady_state_lifetime_ns,
+                addr_ports: response.addr_ports,
+            })
+        }
+    }
+
+    fn classify_control_plane_error(err: &ConnectError) -> ControlPlaneError {
+        match err.code {
+            ErrorCode::FailedPrecondition | ErrorCode::PermissionDenied => {
+                ControlPlaneError::Refused
+            }
+            _ => ControlPlaneError::Retryable,
+        }
+    }
+
+    fn validate_access(
+        access: &WorkspaceAccess,
+    ) -> Result<WorkspaceAccessGrant, ControlPlaneError> {
+        let mesh = access.mesh.as_option().map(|mesh| MeshFields {
+            mesh_url: &mesh.mesh_url,
+            org_id: &mesh.org_id,
+            network_id: &mesh.network_id,
+            node_name: &mesh.node_name,
+        });
+        let identity_files: Option<Vec<IdentityFileFields<'_>>> =
+            access.identity_files.as_option().map(|files| {
+                files
+                    .files
+                    .iter()
+                    .map(|file| IdentityFileFields {
+                        audience: &file.audience,
+                        file_name: &file.file_name,
+                    })
+                    .collect()
+            });
+        let tailscale = access.tailscale.as_option().map(|ts| TailscaleFields {
+            desired_state: &ts.desired_state,
+            generation: ts.generation,
+            provider: &ts.provider,
+            control_url: &ts.control_url,
+            auth_mode: &ts.auth_mode,
+            client_id: &ts.client_id,
+            audience: &ts.audience,
+            tag: &ts.tag,
+            accept_routes: ts.accept_routes,
+            hostname: &ts.hostname,
+        });
+        WorkspaceAccessGrant::validate(
+            &AccessFields {
+                peer_token: &access.peer_token,
+                peer_token_expires_at: access.peer_token_expires_at,
+                operation_generation: access.operation_generation,
+                coordinator_url: &access.coordinator_url,
+                direct_udp_endpoints: &access.direct_udp_endpoints,
+                peer_relay_endpoints: &access.peer_relay_endpoints,
+                app_ports: &access.app_ports,
+                mesh,
+                identity_files,
+                tailscale,
+            },
+            SystemTime::now(),
+        )
+        .map_err(|_| ControlPlaneError::Retryable)
+    }
+
+    struct MetalTailnetSshSplice {
+        vsock_socket: PathBuf,
+        joins: Arc<Semaphore>,
+        shutdown: watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl TailnetSshServer for MetalTailnetSshSplice {
+        async fn serve(&self, stream: TailnetStream) {
+            let Ok(_permit) = Arc::clone(&self.joins).try_acquire_owned() else {
+                return;
+            };
+            let mut shutdown = self.shutdown.clone();
+            let guest = tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                connected = tokio::time::timeout(
+                    HOSTED_INGRESS_CONNECT,
+                    codewire_local_vmm::hybrid_vsock::connect_hybrid_vsock(
+                        &self.vsock_socket,
+                        HOSTED_SSH_INGRESS_VSOCK_PORT,
+                    ),
+                ) => match connected {
+                    Ok(Ok(guest)) => guest,
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            vsock_socket = %self.vsock_socket.display(),
+                            error = %error,
+                            "metal host tailnet could not reach guest SSH ingress"
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            vsock_socket = %self.vsock_socket.display(),
+                            "metal host tailnet timed out connecting to guest SSH ingress"
+                        );
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => {}
+                _ = join_until_idle_waking(stream, guest, HOSTED_INGRESS_IDLE, || async {
+                    Ok::<(), io::Error>(())
+                }) => {}
+            }
+        }
+    }
+
+    /// Spawns the host-terminated direct-UDP workspace tailnet for one
+    /// non-confidential VM, binding its exclusively leased UDP socket and
+    /// splicing authenticated tailnet TCP `:22` into `vsock_socket:7782`.
+    pub fn spawn_vm_direct_udp_tailnet(
+        cfg: &MetalTailnetConfig,
+        vm_id: &str,
+        pod_uid: &str,
+        vsock_socket: PathBuf,
+        daemon_token: Zeroizing<String>,
+        lease: DirectUdpLease,
+    ) -> anyhow::Result<MetalDirectUdpHandle> {
+        let plane = Arc::new(MetalBindingPlane::new(cfg, daemon_token)?);
+        let extra_roots_path = cfg.coordinator_extra_roots_dir.join("ca.crt");
+        let derp_extra_roots = match std::fs::read(&extra_roots_path) {
+            Ok(bytes) => codewire_tls::roots_from_pem(&bytes)
+                .with_context(|| format!("parse extra roots {}", extra_roots_path.display()))?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("read extra roots {}", extra_roots_path.display()));
+            }
+        };
+        let platform = cfg.broker.as_ref().map(|broker| DaemonPlatform {
+            coordinator: broker.coordinator().into(),
+            mesh: broker.mesh().map(SocketAddr::from),
+            derp_host: broker.derp().host().to_owned(),
+            derp: broker.derp().address().into(),
+            derp_extra_roots,
+            dial: direct_ipv4_dial(),
+            refusal: codewire_daemon::platform_refusal::PlatformRefusal::default(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let udp_listen_addr = SocketAddr::V4(lease.bind_addr());
+        let udp_socket = lease.socket();
+        let vm_id_owned = vm_id.to_owned();
+        let pod_uid_owned = pod_uid.to_owned();
+        let coordinator_extra_roots_dir = cfg.coordinator_extra_roots_dir.clone();
+
+        let task = tokio::spawn(async move {
+            if let Err(err) = run_vm_tailnet(
+                plane,
+                platform,
+                coordinator_extra_roots_dir,
+                pod_uid_owned,
+                vsock_socket,
+                udp_listen_addr,
+                udp_socket,
+                shutdown_rx,
+            )
+            .await
+            {
+                tracing::error!(
+                    vm_id = %vm_id_owned,
+                    error = %format!("{err:#}"),
+                    "metal host-terminated tailnet exited with error"
+                );
+            }
+        });
+
+        Ok(MetalDirectUdpHandle {
+            lease,
+            shutdown: Some(shutdown_tx),
+            task: Some(task),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_vm_tailnet(
+        plane: Arc<MetalBindingPlane>,
+        platform: Option<DaemonPlatform>,
+        coordinator_extra_roots_dir: PathBuf,
+        pod_uid: String,
+        vsock_socket: PathBuf,
+        udp_listen_addr: SocketAddr,
+        udp_socket: Arc<std::net::UdpSocket>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let mut backoff = BIND_INITIAL_BACKOFF;
+        let (environment_id, initial_grant) = loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            match plane.fetch_bound_access(&pod_uid).await {
+                Ok(Some(found)) => break found,
+                Ok(None) | Err(ControlPlaneError::Retryable) => {
+                    tokio::select! {
+                        _ = shutdown.wait_for(|stopped| *stopped) => return Ok(()),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(BIND_MAX_BACKOFF);
+                }
+                Err(ControlPlaneError::Refused) => {
+                    return Err(anyhow!(
+                        "workspace binding permanently refused metal host tailnet for pod_uid {pod_uid}"
+                    ));
+                }
+            }
+        };
+
+        let access_plane: Arc<dyn AccessControlPlane> = plane;
+        let grants = AccessGrants::new(Arc::clone(&access_plane), initial_grant);
+        let _keep_fresh = AbortOnDrop(tokio::spawn(grants.clone().keep_fresh(shutdown.clone())));
+        let mut coordinator =
+            PublicCoordinator::with_extra_roots_mount(&coordinator_extra_roots_dir, "ca.crt");
+        if let Some(platform) = platform.as_ref() {
+            coordinator = coordinator.on_platform(platform);
+        }
+        let ssh = Arc::new(MetalTailnetSshSplice {
+            vsock_socket,
+            joins: Arc::new(Semaphore::new(HOSTED_INGRESS_MAX_JOINS)),
+            shutdown: shutdown.clone(),
+        });
+        let (_no_ports, app_ports) = watch::channel(AppPorts::new());
+        let config = DaemonTailnetConfig {
+            environment_id,
+            udp_listen_addr,
+            inherited_udp_socket: Some(udp_socket),
+            reserved_ports: BTreeSet::new(),
+            platform,
+            quiet: codewire_workspace_access::quiet::PlatformQuiet::new(),
+        };
+        daemon_tailnet::run(
+            config,
+            grants,
+            access_plane,
+            Arc::new(coordinator),
+            ssh,
+            app_ports,
+            shutdown,
+        )
+        .await
+        .context("run metal host-terminated workspace tailnet")
+    }
+}
+
+#[cfg(feature = "hosted-guest")]
+pub use host_tailnet::{MetalTailnetConfig, spawn_vm_direct_udp_tailnet};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_from_env_is_fail_closed_when_advertise_ip_unset() {
+        let cfg = DirectUdpConfig::from_env_lookup(|_| None).expect("parse unset");
+        assert!(cfg.is_none());
+    }
+
+    #[test]
+    fn config_rejects_unspecified_or_invalid_port_range() {
+        let err = DirectUdpConfig::from_env_lookup(|k| match k {
+            CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV => Some("0.0.0.0".into()),
+            _ => None,
+        })
+        .expect_err("unspecified IP must be rejected");
+        assert!(err.to_string().contains("routable unicast"));
+
+        let err = DirectUdpConfig::from_env_lookup(|k| match k {
+            CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV => Some("203.0.113.39".into()),
+            CW_METAL_DIRECT_UDP_PORT_START_ENV => Some("500".into()),
+            _ => None,
+        })
+        .expect_err("privileged port must be rejected");
+        assert!(err.to_string().contains(">= 1024"));
+
+        let err = DirectUdpConfig::from_env_lookup(|k| match k {
+            CW_METAL_DIRECT_UDP_ADVERTISE_IP_ENV => Some("203.0.113.39".into()),
+            CW_METAL_DIRECT_UDP_PORT_START_ENV => Some("40000".into()),
+            CW_METAL_DIRECT_UDP_PORT_END_ENV => Some("39999".into()),
+            _ => None,
+        })
+        .expect_err("inverted port range must be rejected");
+        assert!(err.to_string().contains(">="));
+    }
+
+    #[test]
+    fn port_pool_allocates_exclusive_sockets_and_releases_on_drop() {
+        // Pick an ephemeral free port range on loopback so parallel tests
+        // cannot collide.
+        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        // Ensure base_port + 1 fits in u16 and >= 1024.
+        let start = base_port.clamp(1024, u16::MAX - 2);
+        let end = start + 1;
+
+        let pool = DirectUdpPortPool::new(DirectUdpConfig {
+            advertise_ip: "203.0.113.39".parse().unwrap(),
+            bind_ip: Ipv4Addr::LOCALHOST,
+            port_start: start,
+            port_end: end,
+        })
+        .unwrap();
+
+        let lease1 = pool.allocate().expect("first lease");
+        assert_eq!(pool.active_leases(), 1);
+        assert_eq!(
+            lease1.advertise_endpoint(),
+            format!("203.0.113.39:{}", lease1.port())
+        );
+
+        // Exclusive bind: a second raw bind on the same port must fail.
+        assert!(
+            UdpSocket::bind(lease1.bind_addr()).is_err(),
+            "leased direct-UDP port must be exclusively bound"
+        );
+
+        let lease2 = pool.allocate().expect("second lease");
+        assert_ne!(lease1.port(), lease2.port());
+        assert_eq!(pool.active_leases(), 2);
+
+        // Pool exhausted on 3rd allocation.
+        assert!(matches!(
+            pool.allocate(),
+            Err(WorkerError::CapacityExhausted(_))
+        ));
+
+        let freed_port = lease1.port();
+        drop(lease1);
+        assert_eq!(pool.active_leases(), 1);
+
+        let lease3 = pool.allocate().expect("re-allocated freed port");
+        assert_eq!(lease3.port(), freed_port);
+        drop(lease2);
+        drop(lease3);
+        assert_eq!(pool.active_leases(), 0);
+    }
+
+    #[test]
+    fn parse_direct_udp_endpoint_fails_closed_on_invalid_inputs() {
+        assert_eq!(
+            parse_direct_udp_endpoint("203.0.113.39:41641")
+                .unwrap()
+                .to_string(),
+            "203.0.113.39:41641"
+        );
+        for bad in [
+            "",
+            "not-an-addr",
+            "203.0.113.39:0",
+            "0.0.0.0:41641",
+            "224.0.0.1:41641",
+            "[::]:41641",
+        ] {
+            assert!(
+                parse_direct_udp_endpoint(bad).is_err(),
+                "expected invalid endpoint {bad:?} to fail closed"
+            );
+        }
+    }
+}

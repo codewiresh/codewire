@@ -114,6 +114,13 @@ pub struct MetalHostedGuestConfig {
     /// warm `vm.add-disk` hotplug on non-confidential `metal-v2` VMs (#8109).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotplug_volumes_dir: Option<PathBuf>,
+    /// When `true`, `cw-metal-worker` terminates the workspace tailnet on the
+    /// host side over a per-VM exclusively bound UDP socket and injects
+    /// `CODEWIRE_TAILNET_HOST_TERMINATED=true` so the guest daemon skips
+    /// starting a competing in-guest tailnet peer. Always stripped for
+    /// confidential SEV-SNP guests.
+    #[serde(default)]
+    pub host_tailnet_enabled: bool,
 }
 
 /// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
@@ -1582,6 +1589,12 @@ fn build_hosted_settings_for_claim_uid(
             "true".to_owned(),
         );
     }
+    if cfg.host_tailnet_enabled {
+        env_map.insert(
+            codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.to_owned(),
+            "true".to_owned(),
+        );
+    }
     env_map
         .entry("HOME".to_owned())
         .or_insert_with(|| "/home/codewire".to_owned());
@@ -2787,6 +2800,7 @@ mod tests {
             inline_binding_pubkey: None,
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         }
     }
 
@@ -3453,6 +3467,7 @@ mod tests {
             disk_rate_limiter: None,
             inline_binding_pubkey: Some(pubkey.clone()),
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
         };
         let spec = MetalHostedVmSpec {
             engine_root: dir.path().join("engine"),

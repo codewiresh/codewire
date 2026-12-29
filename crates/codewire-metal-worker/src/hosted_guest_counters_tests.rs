@@ -34,6 +34,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         inline_binding_pubkey: None,
         disk_rate_limiter: None,
         hotplug_volumes_dir: None,
+        host_tailnet_enabled: false,
     };
     HostedGuestVmmBackend {
         state_root: state_root.to_path_buf(),

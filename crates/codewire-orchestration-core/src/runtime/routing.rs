@@ -1202,10 +1202,15 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
                 .as_deref()
                 .is_some_and(|name| self.has_metal_key(name));
         if is_metal {
-            self.metal.member_transport_zone(member).await
-        } else {
-            self.primary.member_transport_zone(member).await
+            if let Some(zone) = self.metal.member_transport_zone(member).await? {
+                return Ok(Some(zone));
+            }
+            // Fall back to the cluster Node label (`node.codewire.sh/transport-zone`,
+            // cached per node name in `KubernetesDriver`) when a metal worker has
+            // not yet published `CW_METAL_TRANSPORT_ZONE` during rolling upgrade.
+            return self.primary.member_transport_zone(member).await;
         }
+        self.primary.member_transport_zone(member).await
     }
 
     async fn direct_udp_endpoints(

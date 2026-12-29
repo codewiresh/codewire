@@ -131,6 +131,22 @@ impl ScopedVmCredentials {
         Ok(Some(Zeroizing::new(trimmed.to_owned())))
     }
 
+    /// Reads the VM's scoped `daemon.token` so `cw-metal-worker`'s host-side
+    /// direct-UDP tailnet can fetch and refresh `WorkspaceAccess` (#8109).
+    pub fn read_daemon_token(&self) -> Result<Zeroizing<String>, WorkerError> {
+        let path = self.dir.join("daemon.token");
+        let raw = fs::read_to_string(&path)
+            .map_err(|err| WorkerError::Credentials(format!("read {}: {err}", path.display())))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(WorkerError::Credentials(format!(
+                "{} is empty",
+                path.display()
+            )));
+        }
+        Ok(Zeroizing::new(trimmed.to_owned()))
+    }
+
     /// Overwrite and remove the VM's credential files on teardown without
     /// following symlinks.
     pub fn wipe(self) {

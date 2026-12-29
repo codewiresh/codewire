@@ -361,6 +361,7 @@ fn metal_capacities_to_peer_nodes_excludes_source_cordoned_and_full_workers() {
             cached_oci_images: Vec::new(),
             active_vms_by_org: BTreeMap::new(),
             cordoned,
+            transport_zone: None,
         }
     };
 

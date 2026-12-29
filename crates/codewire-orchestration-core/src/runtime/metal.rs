@@ -627,6 +627,17 @@ impl MetalDriver {
                 crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.to_owned(),
             );
         }
+        if let Some(zone) = rec
+            .transport_zone
+            .as_deref()
+            .map(str::trim)
+            .filter(|z| !z.is_empty())
+        {
+            labels.insert(
+                crate::runtime_transport::TRANSPORT_ZONE_LABEL.to_owned(),
+                zone.to_owned(),
+            );
+        }
         let phase_str = match rec.phase {
             VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => "Running",
             VmPhase::Creating => "Pending",
@@ -2195,16 +2206,104 @@ impl RuntimeAttestation for MetalDriver {
         }))
     }
 
-    async fn member_transport_zone(&self, _member: &MemberFacts) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    async fn member_transport_zone(&self, member: &MemberFacts) -> anyhow::Result<Option<String>> {
+        if let Some(zone) = member
+            .labels
+            .get(crate::runtime_transport::TRANSPORT_ZONE_LABEL)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(Some(zone.to_owned()));
+        }
+        let Some(node_name) = member
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(idx) = route_cache::endpoint_index_by_node_name(&self.config.endpoints, node_name)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .scheduler
+            .node_transport_zone(&self.client, &self.config, idx)
+            .await)
     }
 
     async fn direct_udp_endpoints(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> Vec<String> {
-        Vec::new()
+        let cached_record = {
+            let mut guard = self
+                .verified_claims
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get_by_environment(environment_id, std::time::Instant::now())
+        };
+        let record = match cached_record {
+            Some(rec) => Some(rec),
+            None => {
+                let vm_id = self
+                    .env_vm_index
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(environment_id)
+                    .cloned();
+                let vm_id = match vm_id {
+                    Some(id) => id,
+                    None => self
+                        .lookup_cached_route_for_env(environment_id)
+                        .await
+                        .map(|(id, _)| id)
+                        .unwrap_or_else(|| Self::vm_id_for_env(environment_id)),
+                };
+                match self.find_vm(&vm_id).await {
+                    Ok(Some((_, rec))) => Some(rec),
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::debug!(
+                            environment_id,
+                            vm_id = %vm_id,
+                            error = %err,
+                            "failed to look up metal VM direct-UDP endpoint"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        let Some(rec) = record else {
+            return Vec::new();
+        };
+        if rec.confidential
+            || matches!(
+                rec.phase,
+                VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated
+            )
+        {
+            return Vec::new();
+        }
+        let Some(raw) = rec.direct_udp_endpoint.as_deref() else {
+            return Vec::new();
+        };
+        match codewire_metal_worker::direct_udp::parse_direct_udp_endpoint(raw) {
+            Ok(addr) => vec![addr.to_string()],
+            Err(err) => {
+                tracing::warn!(
+                    environment_id,
+                    vm_id = %rec.vm_id,
+                    raw_endpoint = %raw,
+                    error = %err,
+                    "ignoring invalid metal worker direct_udp_endpoint"
+                );
+                Vec::new()
+            }
+        }
     }
 }
 

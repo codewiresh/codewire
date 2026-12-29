@@ -79,6 +79,29 @@ impl VerifiedClaimCache {
             .map(|entry| (entry.record.clone(), entry.inline_interception))
     }
 
+    pub(super) fn get_by_environment(
+        &mut self,
+        environment_id: &str,
+        now: Instant,
+    ) -> Option<VmRecord> {
+        let mut expired_key = None;
+        let mut found = None;
+        for (vm_id, entry) in &self.entries {
+            if entry.record.environment_id == environment_id {
+                if entry.cached_until <= now {
+                    expired_key = Some(vm_id.clone());
+                } else {
+                    found = Some(entry.record.clone());
+                }
+                break;
+            }
+        }
+        if let Some(key) = expired_key {
+            self.entries.remove(&key);
+        }
+        found
+    }
+
     /// Inserts or refreshes a verified `VmRecord`. Returns the effective
     /// `inline_interception` decision stored for the VM (preserving a prior
     /// claim-time decision only when `pod_uid` and `claim_uid` still match).

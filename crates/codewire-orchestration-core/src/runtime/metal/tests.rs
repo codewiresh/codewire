@@ -1597,6 +1597,8 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         confidential: false,
         nested_kvm: false,
         desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
     };
 
     let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
@@ -2288,6 +2290,8 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
         confidential: false,
         nested_kvm: false,
         desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
     };
 
     let started = std::time::Instant::now();
@@ -2580,4 +2584,292 @@ async fn prove_access_returns_rotated_pod_uid_and_waits_for_matching_host_key() 
         .await
         .expect("prove_access_fast must succeed once rotated pod_uid host key is recorded");
     assert_eq!(proven, rotated_pod_uid);
+}
+
+#[tokio::test]
+async fn metal_driver_reports_transport_zone_and_direct_udp_endpoints_end_to_end() {
+    use codewire_metal_worker::direct_udp::{DirectUdpConfig, DirectUdpPortPool};
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe free port");
+    let base_port = probe.local_addr().unwrap().port().clamp(1024, u16::MAX - 4);
+    drop(probe);
+    let port_start = base_port;
+    let port_end = base_port + 3;
+
+    let pool = DirectUdpPortPool::new(DirectUdpConfig {
+        advertise_ip: "203.0.113.39".parse().unwrap(),
+        bind_ip: std::net::Ipv4Addr::LOCALHOST,
+        port_start,
+        port_end,
+    })
+    .expect("build direct-UDP pool");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = WorkerConfig {
+        node_name: "metal-v2-zone-node-1".into(),
+        state_root: dir.path().join("state"),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 64,
+        uid_base: 200_000,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .expect("init manager")
+        .with_transport_zone(Some("example-zone".into()))
+        .with_direct_udp_pool(Arc::clone(&pool)),
+    );
+    let token = "test-metal-direct-udp-token";
+    let app = build_router(ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(token.to_owned()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-zone-node-1".into(),
+            base_url: format!("http://{addr}"),
+        }],
+        auth_token: token.into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-udp").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct driver");
+
+    let placement = Placement::new("metal-v2");
+    let env_id = "env-direct-udp-1";
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-udp", env_id))
+        .await
+        .expect("create metal VM");
+    assert_eq!(pool.active_leases(), 1);
+
+    // 1. member_transport_zone resolves from attested MemberFacts labels AND
+    //    from live worker NodeCapacity when labels are omitted.
+    let member = driver
+        .observe_member(&placement, &created.claim.name)
+        .await
+        .expect("observe member")
+        .expect("member exists");
+    assert_eq!(
+        driver
+            .member_transport_zone(&member)
+            .await
+            .expect("member_transport_zone from labels"),
+        Some("example-zone".to_owned())
+    );
+    let mut member_without_zone_label = member.clone();
+    member_without_zone_label
+        .labels
+        .remove(crate::runtime_transport::TRANSPORT_ZONE_LABEL);
+    assert_eq!(
+        driver
+            .member_transport_zone(&member_without_zone_label)
+            .await
+            .expect("member_transport_zone from worker capacity"),
+        Some("example-zone".to_owned())
+    );
+
+    // 2. direct_udp_endpoints returns the advertised VIP:port and the bound
+    //    port is exclusively held (a competing bind on loopback fails).
+    let endpoints = driver.direct_udp_endpoints(&placement, env_id).await;
+    assert_eq!(
+        endpoints.len(),
+        1,
+        "metal-v2 must publish a non-empty direct-UDP endpoint"
+    );
+    let advertised: std::net::SocketAddr = endpoints[0].parse().expect("valid socket addr");
+    assert_eq!(
+        advertised.ip(),
+        "203.0.113.39".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert!(
+        (port_start..=port_end).contains(&advertised.port()),
+        "port {} outside configured range {port_start}..={port_end}",
+        advertised.port()
+    );
+    assert!(
+        std::net::UdpSocket::bind(("127.0.0.1", advertised.port())).is_err(),
+        "allocated direct-UDP port must be exclusively bound"
+    );
+
+    // 3. Stopping the VM releases the UDP lease and clears direct_udp_endpoints.
+    driver.scale_down(&created.claim).await.expect("stop VM");
+    let scaled_down = driver
+        .wait_scaled_down(
+            &created.claim,
+            &created.claim.name,
+            &[],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("wait stopped");
+    assert_eq!(pool.active_leases(), 0);
+    assert!(
+        driver
+            .direct_udp_endpoints(&placement, env_id)
+            .await
+            .is_empty(),
+        "stopped metal-v2 VM must not advertise a direct-UDP endpoint"
+    );
+
+    // 4. Restarting re-allocates a live direct-UDP endpoint.
+    driver
+        .scale_up(&created.claim, &scaled_down, "")
+        .await
+        .expect("start VM");
+    driver
+        .wait_vm_ready(&created.claim.name, Duration::from_secs(5))
+        .await
+        .expect("wait running");
+    assert_eq!(pool.active_leases(), 1);
+    let restarted_endpoints = driver.direct_udp_endpoints(&placement, env_id).await;
+    assert_eq!(restarted_endpoints.len(), 1);
+
+    // 5. Destroying the VM releases the UDP lease cleanly.
+    driver
+        .delete_incarnation(
+            &placement,
+            env_id,
+            &created.claim.name,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("destroy VM");
+    assert_eq!(pool.active_leases(), 0);
+    assert!(
+        driver
+            .direct_udp_endpoints(&placement, env_id)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn metal_driver_direct_udp_fails_closed_for_confidential_and_invalid_endpoints() {
+    let token = "test-fail-closed-token";
+    let (_dir, url) = spawn_test_worker(token).await;
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-test-node-0".into(),
+            base_url: url,
+        }],
+        auth_token: token.into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-fc").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct driver");
+
+    let placement = Placement::new("metal-v2");
+    let make_record = |env_id: &str, confidential: bool, ep: Option<&str>| VmRecord {
+        vm_id: format!("sandbox-{env_id}"),
+        environment_id: env_id.into(),
+        organization_id: "org-fc".into(),
+        claim_uid: "11111111-2222-3333-4444-555555555555".into(),
+        incarnation_uid: None,
+        operation_generation: 1,
+        node_name: "metal-v2-test-node-0".into(),
+        phase: VmPhase::Running,
+        resources: codewire_metal_worker::types::VmResources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 20,
+        },
+        burst_vcpus: None,
+        uid: 200_000,
+        gid: 200_000,
+        cgroup_path: "/sys/fs/cgroup/test".into(),
+        netns_name: "cw-vm-test".into(),
+        guest_ip: "100.64.1.2".into(),
+        virtual_ip: std::net::Ipv4Addr::new(100, 96, 0, 2),
+        worker_ip: None,
+        tenant_vni: 100,
+        migration_epoch: 1,
+        daemon_addr: "100.96.0.2:7777".into(),
+        ssh_addr: "100.96.0.2:2222".into(),
+        shared_memory_disabled: true,
+        pagemap_verified: true,
+        image_digest: None,
+        image_ref: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        stopped_at: None,
+        inline_bound: false,
+        inline_interception: None,
+        host_public_key_openssh: None,
+        defaults_generation: None,
+        daemon_ready: true,
+        restore_generation: None,
+        confidential,
+        nested_kvm: false,
+        desired_resources: None,
+        transport_zone: Some("example-zone".into()),
+        direct_udp_endpoint: ep.map(str::to_owned),
+    };
+
+    // Confidential VM with an endpoint present must still fail closed.
+    let conf = make_record("env-conf-1", true, Some("203.0.113.39:41641"));
+    driver.record_verified_claim(
+        &conf,
+        &conf.vm_id,
+        &conf.claim_uid,
+        &conf.environment_id,
+        &conf.organization_id,
+        None,
+    );
+    assert!(
+        driver
+            .direct_udp_endpoints(&placement, "env-conf-1")
+            .await
+            .is_empty(),
+        "confidential SEV-SNP VM must never advertise a host direct-UDP endpoint"
+    );
+
+    // Non-confidential VM with an invalid/unspecified endpoint must fail closed.
+    for (idx, bad) in ["0.0.0.0:41641", "203.0.113.39:0", "not-a-socket-addr"]
+        .into_iter()
+        .enumerate()
+    {
+        let env_id = format!("env-bad-{idx}");
+        let rec = make_record(&env_id, false, Some(bad));
+        driver.record_verified_claim(
+            &rec,
+            &rec.vm_id,
+            &rec.claim_uid,
+            &rec.environment_id,
+            &rec.organization_id,
+            None,
+        );
+        assert!(
+            driver
+                .direct_udp_endpoints(&placement, &env_id)
+                .await
+                .is_empty(),
+            "invalid direct_udp_endpoint {bad:?} must fail closed"
+        );
+    }
 }

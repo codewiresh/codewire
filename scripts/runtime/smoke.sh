@@ -158,6 +158,9 @@ Options:
   --skip-profile                  Skip metal-v2-parity profile check
   --skip-golden-restore           Skip metal-v2-parity golden-restore burst
   --golden-restore-burst N        Concurrent VMs in golden-restore burst (default: 2)
+  --metal-v2-tailnet-expect MODE  Required tailnet transport for metal-v2-parity
+                                  (default: direct_udp; direct_udp|udp_relay|derp|any)
+  --skip-metal-v2-direct-udp      Skip metal-v2-parity direct-UDP tailnet check
   --egress-allow-host HOST        Allowed probe host for egress phase (default: example.com)
   --egress-deny-host HOST         Denied probe host for egress phase (default: example.org)
   --org-id ID                     Explicit organization ID for RPC phases
@@ -383,6 +386,18 @@ while [[ "$#" -gt 0 ]]; do
       [[ "$#" -ge 2 ]] || smoke_die "--golden-restore-burst requires a value"
       SMOKE_GOLDEN_RESTORE_BURST="$2"
       shift 2
+      ;;
+    --metal-v2-tailnet-expect)
+      [[ "$#" -ge 2 ]] || smoke_die "--metal-v2-tailnet-expect requires a value"
+      case "$2" in
+        direct_udp|udp_relay|derp|any) SMOKE_METAL_V2_TAILNET_EXPECT="$2" ;;
+        *) smoke_die "--metal-v2-tailnet-expect must be direct_udp|udp_relay|derp|any, got '$2'" ;;
+      esac
+      shift 2
+      ;;
+    --skip-metal-v2-direct-udp)
+      SMOKE_SKIP_METAL_V2_DIRECT_UDP=1
+      shift
       ;;
     --egress-allow-host)
       [[ "$#" -ge 2 ]] || smoke_die "--egress-allow-host requires a value"

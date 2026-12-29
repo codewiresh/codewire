@@ -222,6 +222,9 @@ pub(crate) struct ManagedVm {
     pub(crate) direct_sleep: crate::manager_sleep::DirectSleepTracker,
     /// Active host-side `<vsock_socket>_7785` Sandbox API proxy task (#8587).
     pub(crate) api_proxy: Option<crate::api_proxy::MetalApiProxyHandle>,
+    /// Active per-VM direct-UDP socket lease and optional host-terminated
+    /// tailnet peer (#8109). Always `None` for confidential SEV-SNP VMs.
+    pub(crate) direct_udp: Option<crate::direct_udp::MetalDirectUdpHandle>,
     /// Last applied `virtio-balloon` target size (MiB) from the closed-loop
     /// memory reclaimer (#9046). Always `0` for confidential SEV-SNP VMs.
     pub(crate) balloon_target_mib: u32,
@@ -398,6 +401,7 @@ pub(crate) struct PreparedVmLaunch {
     pub(crate) launch_mode: LaunchMode,
     pub(crate) dedicated_cpu: bool,
     pub(crate) confidential: Option<ConfidentialVmmSpec>,
+    pub(crate) direct_udp_lease: Option<crate::direct_udp::DirectUdpLease>,
 }
 
 /// High-concurrency sharded VM manager for a single bare-metal Talos node.
@@ -490,6 +494,13 @@ pub struct MetalVmManager {
     pub(crate) capture_clearer: Option<Arc<crate::manager_captures::CaptureClearer>>,
     /// Optional host-side `<vsock_socket>_7785` Sandbox API proxy config (#8587).
     pub(crate) sandbox_api_proxy: Option<Arc<crate::api_proxy::MetalApiProxyConfig>>,
+    /// Optional runtime transport zone for this worker node (e.g. `example-zone`).
+    pub(crate) transport_zone: Option<String>,
+    /// Optional per-VM direct-UDP port pool for non-confidential VMs (#8109).
+    pub(crate) direct_udp_pool: Option<Arc<crate::direct_udp::DirectUdpPortPool>>,
+    /// Optional host-terminated workspace tailnet config paired with `direct_udp_pool`.
+    #[cfg(feature = "hosted-guest")]
+    pub(crate) direct_udp_tailnet: Option<Arc<crate::direct_udp::MetalTailnetConfig>>,
     /// True when this node is cordoned for maintenance/drain (#8109 M2).
     pub(crate) cordoned: std::sync::atomic::AtomicBool,
     /// Bounded lock-free background teardown queue keeping netns/dir/LV and
@@ -628,6 +639,10 @@ impl MetalVmManager {
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
             sandbox_api_proxy: None,
+            transport_zone: None,
+            direct_udp_pool: None,
+            #[cfg(feature = "hosted-guest")]
+            direct_udp_tailnet: None,
             cordoned: std::sync::atomic::AtomicBool::new(false),
             teardown_queue: Arc::new(crate::vmm_teardown::AsyncTeardownQueue::new(
                 crate::vmm_teardown::DEFAULT_ASYNC_TEARDOWN_CAPACITY,
@@ -676,6 +691,99 @@ impl MetalVmManager {
     ) -> Self {
         self.sandbox_api_proxy = Some(config);
         self
+    }
+
+    /// Configure the runtime transport zone reported on `NodeCapacity` and
+    /// `VmRecord` (e.g. `example-zone`, #8109).
+    pub fn with_transport_zone(mut self, zone: Option<String>) -> Self {
+        self.transport_zone = zone.map(|z| z.trim().to_owned()).filter(|z| !z.is_empty());
+        self
+    }
+
+    /// Configure the per-VM exclusive direct-UDP socket pool for
+    /// non-confidential VMs (#8109).
+    pub fn with_direct_udp_pool(mut self, pool: Arc<crate::direct_udp::DirectUdpPortPool>) -> Self {
+        self.direct_udp_pool = Some(pool);
+        self
+    }
+
+    /// Configure the host-terminated workspace tailnet launched on each
+    /// non-confidential VM's direct-UDP lease (#8109).
+    #[cfg(feature = "hosted-guest")]
+    pub fn with_direct_udp_tailnet(
+        mut self,
+        config: Arc<crate::direct_udp::MetalTailnetConfig>,
+    ) -> Self {
+        self.direct_udp_tailnet = Some(config);
+        self
+    }
+
+    pub(crate) fn allocate_vm_direct_udp(
+        &self,
+        is_confidential: bool,
+    ) -> Result<Option<crate::direct_udp::DirectUdpLease>, WorkerError> {
+        if is_confidential {
+            return Ok(None);
+        }
+        let Some(pool) = self.direct_udp_pool.as_ref() else {
+            return Ok(None);
+        };
+        pool.allocate().map(Some)
+    }
+
+    pub(crate) fn activate_vm_direct_udp(
+        &self,
+        vm_id: &str,
+        pod_uid: &str,
+        vm_state_dir: &Path,
+        credentials: &ScopedVmCredentials,
+        is_confidential: bool,
+        lease: Option<crate::direct_udp::DirectUdpLease>,
+    ) -> Option<crate::direct_udp::MetalDirectUdpHandle> {
+        if is_confidential {
+            return None;
+        }
+        let lease = lease?;
+        #[cfg(feature = "hosted-guest")]
+        if let Some(tailnet_cfg) = self.direct_udp_tailnet.as_ref() {
+            let daemon_token = match credentials.read_daemon_token() {
+                Ok(token) => token,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "failed reading daemon.token for host direct-UDP tailnet; keeping socket bound without tailnet"
+                    );
+                    return Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease));
+                }
+            };
+            let vsock_socket = self
+                .vmm
+                .vsock_socket(vm_id)
+                .map(|(sock, _, _)| sock)
+                .unwrap_or_else(|| vm_state_dir.join("vsock.sock"));
+            match crate::direct_udp::spawn_vm_direct_udp_tailnet(
+                tailnet_cfg,
+                vm_id,
+                pod_uid,
+                vsock_socket,
+                daemon_token,
+                lease,
+            ) {
+                Ok(handle) => return Some(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %format!("{err:#}"),
+                        "failed starting host direct-UDP tailnet for VM"
+                    );
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(feature = "hosted-guest"))]
+        let _ = (vm_id, pod_uid, vm_state_dir, credentials);
+        Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease))
     }
 
     /// Configure explicit `(oci_images_root, erofs_layer_cache_dir)` roots for
@@ -2046,6 +2154,11 @@ impl MetalVmManager {
             default_ssh_addr
         };
 
+        let direct_udp_lease = self.allocate_vm_direct_udp(confidential_vmm.is_some())?;
+        let direct_udp_endpoint = direct_udp_lease
+            .as_ref()
+            .map(|lease| lease.advertise_endpoint().to_owned());
+
         let record = VmRecord {
             vm_id: req.vm_id.clone(),
             environment_id: req.environment_id,
@@ -2083,6 +2196,8 @@ impl MetalVmManager {
             confidential: confidential_vmm.is_some(),
             nested_kvm: req.nested_kvm,
             desired_resources: None,
+            transport_zone: self.transport_zone.clone(),
+            direct_udp_endpoint,
         };
 
         {
@@ -2111,6 +2226,7 @@ impl MetalVmManager {
                 launch_mode: req.launch_mode,
                 dedicated_cpu: req.dedicated_cpu,
                 confidential: confidential_vmm,
+                direct_udp_lease,
             },
             guard,
         ))
@@ -2160,6 +2276,10 @@ impl MetalVmManager {
         if let Some(proxy) = vm.api_proxy.take() {
             proxy.shutdown();
         }
+        if let Some(direct_udp) = vm.direct_udp.take() {
+            direct_udp.shutdown();
+        }
+        vm.record.direct_udp_endpoint = None;
         if let Some(session) = vm.uffd_session.take() {
             session.cancel_and_abort();
         }
@@ -2493,6 +2613,30 @@ impl MetalVmManager {
                             &vm.credentials,
                             vm.confidential.is_some(),
                         );
+                        let direct_udp_lease = self
+                            .allocate_vm_direct_udp(vm.confidential.is_some())
+                            .unwrap_or_else(|err| {
+                                tracing::warn!(
+                                    vm_id = %vm_id,
+                                    error = %err,
+                                    "failed allocating direct-UDP port on VM restart"
+                                );
+                                None
+                            });
+                        vm.record.direct_udp_endpoint = direct_udp_lease
+                            .as_ref()
+                            .map(|lease| lease.advertise_endpoint().to_owned());
+                        vm.direct_udp = self.activate_vm_direct_udp(
+                            vm_id,
+                            vm.record.pod_uid(),
+                            &vm.vm_state_dir,
+                            &vm.credentials,
+                            vm.confidential.is_some(),
+                            direct_udp_lease,
+                        );
+                        if vm.direct_udp.is_none() {
+                            vm.record.direct_udp_endpoint = None;
+                        }
                         vm.record.phase = VmPhase::Running;
                         vm.record.stopped_at = None;
                         vm.record.restore_generation = None;
@@ -2923,6 +3067,10 @@ impl MetalVmManager {
         if let Some(proxy) = managed.api_proxy.take() {
             proxy.shutdown();
         }
+        if let Some(direct_udp) = managed.direct_udp.take() {
+            direct_udp.shutdown();
+        }
+        managed.record.direct_udp_endpoint = None;
         if let Some(session) = &managed.uffd_session {
             session.cancel_and_abort();
         }
@@ -3470,6 +3618,7 @@ impl MetalVmManager {
             cached_oci_images,
             active_vms_by_org,
             cordoned: self.is_cordoned(),
+            transport_zone: self.transport_zone.clone(),
         }
     }
 }

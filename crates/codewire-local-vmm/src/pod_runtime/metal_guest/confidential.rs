@@ -225,14 +225,19 @@ pub fn validate_init_data_bytes(
 }
 
 /// Builds hosted daemon settings for a confidential SEV-SNP guest, stripping
-/// any host-relayed `inline_binding_pubkey` (confidential guests obtain their
-/// workspace binding credential via Trustee KBS inside encrypted RAM).
+/// any host-relayed `inline_binding_pubkey` and `host_tailnet_enabled`
+/// (confidential guests obtain their workspace binding credential via Trustee
+/// KBS and terminate WireGuard strictly inside encrypted RAM).
 pub fn build_confidential_hosted_settings(
     cfg: &MetalHostedGuestConfig,
     claim_uid: &str,
 ) -> Result<HostedSettings, PodRuntimeError> {
     let mut sanitized = cfg.clone();
     sanitized.inline_binding_pubkey = None;
+    sanitized.host_tailnet_enabled = false;
+    sanitized
+        .hosted_env
+        .remove(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV);
     build_hosted_settings_for_claim_uid(&sanitized, claim_uid, false, &[])
 }
 
@@ -582,15 +587,22 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
             image_disk_build_id: "build-1".into(),
             platform_peers: Vec::new(),
             binding_tls_roots_dir: dir.path().join("roots"),
-            hosted_env: BTreeMap::from([(
-                "CODEWIRE_EGRESS_STREAM_ADDR".into(),
-                "10.44.76.238:8089".into(),
-            )]),
+            hosted_env: BTreeMap::from([
+                (
+                    "CODEWIRE_EGRESS_STREAM_ADDR".into(),
+                    "10.44.76.238:8089".into(),
+                ),
+                (
+                    codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.into(),
+                    "true".into(),
+                ),
+            ]),
             oci_mirror_addr: None,
             pre_admitted_runtime: None,
             inline_binding_pubkey: Some("a".repeat(64)),
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
+            host_tailnet_enabled: true,
         };
         let settings =
             build_confidential_hosted_settings(&cfg, "claim-uid-1").expect("confidential settings");
@@ -598,6 +610,11 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
             !settings
                 .environment
                 .contains_key(codewire_daemon_proto::INLINE_BINDING_PUBKEY_ENV)
+        );
+        assert!(
+            !settings
+                .environment
+                .contains_key(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
         );
         assert_eq!(
             settings
@@ -607,6 +624,9 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
             Some("claim-uid-1")
         );
         cfg.inline_binding_pubkey = None;
+        cfg.host_tailnet_enabled = false;
+        cfg.hosted_env
+            .remove(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV);
         assert_eq!(
             build_confidential_hosted_settings(&cfg, "claim-uid-1")
                 .expect("settings without pubkey")

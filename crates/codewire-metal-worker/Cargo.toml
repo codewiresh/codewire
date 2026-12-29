@@ -13,7 +13,16 @@ path = "src/main.rs"
 
 [features]
 default = []
-hosted-guest = ["dep:codewire-local-vmm"]
+hosted-guest = [
+    "dep:codewire-daemon",
+    "dep:codewire-daemon-proto",
+    "dep:codewire-local-vmm",
+    "dep:codewire-proto",
+    "dep:codewire-tailnet",
+    "dep:codewire-workspace-access",
+    "dep:connectrpc",
+    "dep:http",
+]
 
 [dependencies]
 aes-gcm = { workspace = true }
@@ -23,11 +32,18 @@ axum = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 codewire-confinement = { workspace = true }
+codewire-daemon = { workspace = true, optional = true }
+codewire-daemon-proto = { workspace = true, optional = true }
 codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }
+codewire-proto = { workspace = true, optional = true }
+codewire-tailnet = { workspace = true, optional = true }
 codewire-tls = { workspace = true }
 codewire-vmm-guest-probe = { workspace = true }
+codewire-workspace-access = { workspace = true, optional = true }
+connectrpc = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true, optional = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 prometheus = { workspace = true }

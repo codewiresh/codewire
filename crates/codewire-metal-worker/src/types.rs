@@ -354,6 +354,15 @@ pub struct VmRecord {
     /// member replacement (#8550).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_resources: Option<VmResources>,
+    /// Runtime transport zone reported by the hosting `cw-metal-worker` node
+    /// (e.g. `example-zone`), matching `node.codewire.sh/transport-zone` (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_zone: Option<String>,
+    /// Advertised host-terminated direct-UDP endpoint (`<ip>:<port>`) bound
+    /// exclusively for this non-confidential VM (#8109). Always `None` for
+    /// confidential SEV-SNP VMs or when direct UDP is unconfigured on the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_udp_endpoint: Option<String>,
 }
 
 impl VmRecord {
@@ -485,6 +494,11 @@ pub struct NodeCapacity {
     /// refusing new non-migration VM placement (#8109 M2).
     #[serde(default)]
     pub cordoned: bool,
+    /// Runtime transport zone configured on this worker node (e.g. `example-zone`)
+    /// so `MetalDriver::member_transport_zone` resolves regional UDP relay peers
+    /// without Kubernetes API calls (#8109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_zone: Option<String>,
 }
 
 impl NodeCapacity {

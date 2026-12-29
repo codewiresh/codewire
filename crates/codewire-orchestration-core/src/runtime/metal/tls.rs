@@ -389,6 +389,8 @@ mod tests {
             confidential: false,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         }
     }
 

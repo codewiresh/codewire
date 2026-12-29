@@ -1139,6 +1139,8 @@ mod tests {
             confidential: false,
             nested_kvm: false,
             desired_resources: None,
+            transport_zone: None,
+            direct_udp_endpoint: None,
         };
 
         // 1. Initial route sync: PUBLISH returns Ok(0) -> must fall back to HTTP on all 3 peers.

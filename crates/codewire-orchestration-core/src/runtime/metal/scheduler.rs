@@ -207,6 +207,43 @@ impl MetalScheduler {
             .contains(&idx)
     }
 
+    /// Returns the cached runtime transport zone for worker `idx`, if present.
+    pub(super) fn cached_transport_zone(&self, idx: usize) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .nodes
+            .get(idx)
+            .and_then(|node| node.capacity.as_ref())
+            .and_then(|cap| cap.transport_zone.as_deref())
+            .map(str::trim)
+            .filter(|z| !z.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Returns the runtime transport zone for worker `idx`, refreshing
+    /// `/v1/capacity` once if this node has no cached capacity snapshot yet.
+    pub(super) async fn node_transport_zone(
+        &self,
+        client: &reqwest::Client,
+        config: &MetalDriverConfig,
+        idx: usize,
+    ) -> Option<String> {
+        if idx >= config.endpoints.len() {
+            return None;
+        }
+        let has_capacity = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .nodes
+                .get(idx)
+                .is_some_and(|node| node.capacity.is_some())
+        };
+        if !has_capacity {
+            self.refresh_if_stale(client, config, false).await;
+        }
+        self.cached_transport_zone(idx)
+    }
+
     /// Force the next scheduling/eligibility check to refresh `/v1/capacity`
     /// (e.g. immediately after `cordon_node` or `uncordon_node`). Preserves
     /// in-flight `reserved_*` deltas across all nodes.
