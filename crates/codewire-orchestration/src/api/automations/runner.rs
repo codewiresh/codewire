@@ -431,11 +431,12 @@ pub(crate) async fn prepare_automation_sandbox_teardown(
         ));
     }
     let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
-    if lifecycle
-        .clear_deletion_grace(environment_id)
-        .await
-        .is_err()
-    {
+    if let Err(error) = lifecycle.clear_deletion_grace(environment_id).await {
+        tracing::error!(
+            environment_id,
+            %error,
+            "failed to clear pending deletion metadata"
+        );
         return Err(coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -447,18 +448,27 @@ pub(crate) async fn prepare_automation_sandbox_teardown(
         state: env.state,
         ..Default::default()
     };
-    if lifecycle.prepare_destroy(&snap).await.is_err() {
+    if let Err(error) = lifecycle.prepare_destroy(&snap).await {
+        tracing::error!(
+            environment_id,
+            %error,
+            "failed to mark environment for deletion"
+        );
         return Err(coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "failed to mark environment for deletion",
         ));
     }
-    if lifecycle
+    if let Err(error) = lifecycle
         .set_desired_state(environment_id, "destroyed")
         .await
-        .is_err()
     {
+        tracing::error!(
+            environment_id,
+            %error,
+            "failed to set desired state to destroyed"
+        );
         return Err(coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",

@@ -503,7 +503,10 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
             max_cost.map(|_| action)
         },
         cumulative_cost_nano_usd: row.try_get("cumulative_cost_nano_usd")?,
-        budget_exceeded_at: format_time_opt(row.try_get("budget_exceeded_at")?),
+        budget_exceeded_at: format_time_opt(
+            row.try_get::<Option<time::OffsetDateTime>, _>("budget_exceeded_at")?
+                .map(codewire_orchestration_core::time_util::to_primitive_utc),
+        ),
         desktop_wallpaper,
         cache_scope: row.try_get("cache_scope")?,
         volumes: Vec::new(),
@@ -1725,7 +1728,12 @@ pub(crate) async fn delete_environment_core(
                             "environment is already destroyed, destroying, or protected",
                         ));
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::error!(
+                            environment_id = %env.id,
+                            %error,
+                            "failed to mark environment for deletion"
+                        );
                         return Err(coded(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal_error",

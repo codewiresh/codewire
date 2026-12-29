@@ -153,3 +153,38 @@ async fn db_a_failed_create_is_listed_for_a_day_and_only_on_request() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL; run by the database capability gate"]
+async fn db_list_environment_rows_decodes_non_null_budget_exceeded_at() {
+    let fixture = LeaseFixture::seed("synthetic-budget-exceeded-decode").await;
+    sqlx::query(
+        "UPDATE environments \
+            SET max_cost_nano_usd = 100000, \
+                cumulative_cost_nano_usd = 437061, \
+                budget_action = 'stop', \
+                budget_exceeded_at = TIMESTAMPTZ '2026-12-29 15:46:29+00' \
+          WHERE id = $1",
+    )
+    .bind(&fixture.id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let rows = list_environment_rows(&fixture.pool, &fixture.id, None, &query(false))
+        .await
+        .expect("list_environment_rows must decode TIMESTAMPTZ budget_exceeded_at");
+    let env = rows
+        .into_iter()
+        .find(|environment| environment.id == fixture.id)
+        .expect("seeded environment must be listed");
+    assert_eq!(env.max_cost_nano_usd, Some(100_000));
+    assert_eq!(env.cumulative_cost_nano_usd, 437_061);
+    assert_eq!(env.budget_action.as_deref(), Some("stop"));
+    assert_eq!(
+        env.budget_exceeded_at.as_deref(),
+        Some("2026-12-29T15:46:29Z")
+    );
+
+    fixture.cleanup().await;
+}

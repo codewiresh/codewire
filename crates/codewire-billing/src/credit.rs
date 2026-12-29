@@ -507,23 +507,59 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         bool,
         String,
     );
-    let due: Vec<Row> = sqlx::query_as(
-        r#"SELECT id, environment_id, cpu_millicores, memory_mib, disk_gib,
-                  COALESCE(credit_drawn_through, started_at),
-                  LEAST(COALESCE(ended_at, last_observed_at), $2),
-                  rate_kind IN ('paused', 'hibernated'),
-                  runtime_tier
-           FROM sandbox_running_sessions
-           WHERE organization_id = $1
-             AND (ended_at IS NULL OR credit_drawn_through IS NULL
-                  OR credit_drawn_through < ended_at)
+    // Lock candidate `environments` rows in deterministic `id` order before
+    // `sandbox_running_sessions` so credit metering follows the same
+    // `environments -> sandbox_running_sessions` lock hierarchy as lifecycle
+    // destroy and cleanup transactions and never AB-BA deadlocks (40P01).
+    let locked_env_ids: Vec<String> = sqlx::query_scalar(
+        r#"SELECT id
+           FROM environments
+           WHERE org_id = $1
+             AND (
+               id IN (
+                 SELECT environment_id
+                 FROM sandbox_running_sessions
+                 WHERE organization_id = $1
+                   AND (ended_at IS NULL OR credit_drawn_through IS NULL
+                        OR credit_drawn_through < ended_at)
+               )
+               OR (
+                 max_cost_nano_usd IS NOT NULL
+                 AND budget_exceeded_at IS NULL
+                 AND desired_state = 'started'
+                 AND state NOT IN ('stopped', 'stopping', 'destroyed', 'destroying', 'error', 'archived')
+               )
+             )
            ORDER BY id
-           FOR UPDATE"#,
+           FOR NO KEY UPDATE"#,
     )
     .bind(organization_id)
-    .bind(now)
     .fetch_all(&mut *transaction)
     .await?;
+
+    let due: Vec<Row> = if locked_env_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            r#"SELECT id, environment_id, cpu_millicores, memory_mib, disk_gib,
+                      COALESCE(credit_drawn_through, started_at),
+                      LEAST(COALESCE(ended_at, last_observed_at), $2),
+                      rate_kind IN ('paused', 'hibernated'),
+                      runtime_tier
+               FROM sandbox_running_sessions
+               WHERE organization_id = $1
+                 AND environment_id = ANY($3)
+                 AND (ended_at IS NULL OR credit_drawn_through IS NULL
+                      OR credit_drawn_through < ended_at)
+               ORDER BY id
+               FOR UPDATE"#,
+        )
+        .bind(organization_id)
+        .bind(now)
+        .bind(&locked_env_ids)
+        .fetch_all(&mut *transaction)
+        .await?
+    };
     let due: Vec<Row> = due
         .into_iter()
         .filter(|(_, _, _, _, _, from, to, _, _)| to > from)
@@ -661,7 +697,8 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
             .execute(&mut *transaction)
             .await?;
         }
-        enforce_environment_spend_ceilings(&mut transaction, organization_id, now).await?;
+        enforce_environment_spend_ceilings(&mut transaction, organization_id, &locked_env_ids, now)
+            .await?;
     }
     if !due_snapshots.is_empty() {
         let snap_ids: Vec<String> = due_snapshots.iter().map(|row| row.0.clone()).collect();
@@ -690,22 +727,28 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
 async fn enforce_environment_spend_ceilings(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     organization_id: &str,
+    locked_env_ids: &[String],
     now: OffsetDateTime,
 ) -> anyhow::Result<usize> {
+    if locked_env_ids.is_empty() {
+        return Ok(0);
+    }
     type BreachedRow = (String, String, i64, i64, String);
     let breached: Vec<BreachedRow> = sqlx::query_as(
         r#"SELECT id, created_by, max_cost_nano_usd, cumulative_cost_nano_usd, budget_action
            FROM environments
            WHERE org_id = $1
+             AND id = ANY($2)
              AND max_cost_nano_usd IS NOT NULL
              AND cumulative_cost_nano_usd >= max_cost_nano_usd
              AND budget_exceeded_at IS NULL
              AND desired_state = 'started'
              AND state NOT IN ('stopped', 'stopping', 'destroyed', 'destroying', 'error', 'archived')
            ORDER BY id
-           FOR UPDATE"#,
+           FOR NO KEY UPDATE"#,
     )
     .bind(organization_id)
+    .bind(locked_env_ids)
     .fetch_all(&mut **transaction)
     .await?;
 
@@ -4653,6 +4696,135 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn db_draw_organization_locks_environments_before_sessions_preventing_destroy_deadlock() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let org = format!("synthetic-deadlock-org-{suffix}");
+        let user = format!("synthetic-deadlock-user-{suffix}");
+        let env_id = format!("synthetic-deadlock-env-{suffix}");
+        let session_id = format!("synthetic-deadlock-sess-{suffix}");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user)
+            .bind(format!("{user}@example.invalid"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, rate_card) \
+             VALUES ($1, 'Deadlock Org', $2, $3, 'regular')",
+        )
+        .bind(&org)
+        .bind(format!("deadlock-{}", &suffix[..8]))
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) \
+             VALUES ($1, $1, 'Preset', 'ready', '{}'::jsonb)",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, preset_id, state, \
+             desired_state, project_spec) \
+             VALUES ($1, $2, $3, 'sandbox', $2, 'running', 'started', '{}'::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_running_sessions \
+             (id, organization_id, environment_id, runtime_type, runtime_uid, runtime_name, \
+              runtime_namespace, cpu_millicores, memory_mib, disk_gib, started_at, last_observed_at) \
+             VALUES ($1, $2, $3, 'kubernetes', $1, $1, 'default', 2000, 4096, 120, \
+                     now() - interval '10 minutes', now())",
+        )
+        .bind(&session_id)
+        .bind(&org)
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Hold the exact `environments` lock that `request_destroy_inner` takes
+        // first, then start `draw_organization` concurrently. Because
+        // `draw_organization` must lock `environments` before
+        // `sandbox_running_sessions`, it blocks on `environments` while this
+        // transaction updates `sandbox_running_sessions` and commits — never
+        // deadlocking with Postgres 40P01.
+        let mut destroy_tx = pool.begin().await.unwrap();
+        let locked_env: String = sqlx::query_scalar(
+            "SELECT id FROM environments WHERE id = $1 AND NOT protected FOR NO KEY UPDATE",
+        )
+        .bind(&env_id)
+        .fetch_one(&mut *destroy_tx)
+        .await
+        .unwrap();
+        assert_eq!(locked_env, env_id);
+
+        let draw_pool = pool.clone();
+        let draw_org = org.clone();
+        let draw_task = tokio::spawn(async move { draw_organization(&draw_pool, &draw_org).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::query(
+                r#"UPDATE sandbox_running_sessions
+                      SET ended_at = COALESCE(ended_at, last_observed_at),
+                          end_reason = COALESCE(end_reason, 'environment_destroyed'),
+                          updated_at = NOW()
+                    WHERE environment_id = $1
+                      AND ended_at IS NULL"#,
+            )
+            .bind(&env_id)
+            .execute(&mut *destroy_tx),
+        )
+        .await
+        .expect("destroy session close must not block on draw_organization")
+        .expect("destroy session close must not 40P01 deadlock");
+        destroy_tx.commit().await.unwrap();
+
+        let drawn = tokio::time::timeout(std::time::Duration::from_secs(5), draw_task)
+            .await
+            .expect("draw_organization must finish once destroy commits")
+            .expect("draw_organization task must not panic")
+            .expect("draw_organization must not fail with 40P01 deadlock");
+        assert!(drawn > 0);
+
         sqlx::query("DELETE FROM environments WHERE org_id = $1")
             .bind(&org)
             .execute(&pool)

@@ -886,6 +886,7 @@ impl<S: LifecycleStore> Service<S> {
     }
 }
 
+mod destroy;
 mod external_cleanup;
 mod restart;
 mod stop_reason;
@@ -1104,87 +1105,6 @@ impl PgLifecycleStore {
                 }
             }
         }
-    }
-
-    async fn request_destroy_inner(
-        &self,
-        env_id: &str,
-        _from_state: &str,
-        enqueue_destroy_gc: bool,
-    ) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        if let Some(authority) = &self.authority {
-            authority.lock_transaction(&mut tx).await?;
-        }
-        // Match any non-terminal state so a concurrent `creating -> running`
-        // transition does not fail a user delete with a CAS miss (#8018).
-        let prev_state: Option<(String,)> = sqlx::query_as(
-            r#"WITH prev AS (
-                   SELECT id, state AS prev_state
-                     FROM environments
-                    WHERE id = $1
-                      AND state NOT IN ('destroying', 'destroyed')
-                      AND NOT protected
-                      FOR UPDATE
-               )
-               UPDATE environments
-                  SET deletion_requested_at = NULL,
-                      deletion_requested_by = NULL,
-                      deletion_grace_until = NULL,
-                      state = 'destroying',
-                      desired_state = 'destroyed',
-                      state_changed_at = NOW()
-                 FROM prev
-                WHERE environments.id = prev.id
-               RETURNING prev.prev_state"#,
-        )
-        .bind(env_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((prev_state,)) = prev_state else {
-            tx.commit().await?;
-            return Ok(false);
-        };
-        Self::close_open_billing_sessions(&mut tx, env_id).await?;
-        Self::append_log_and_journal(
-            &mut tx,
-            env_id,
-            LogEntry {
-                phase: "lifecycle_transition",
-                status: "completed",
-                message: format!("state transition {prev_state} -> destroying"),
-                metadata: serde_json::json!({
-                    "kind": "state_transition",
-                    "from": prev_state,
-                    "to": "destroying",
-                }),
-            },
-        )
-        .await?;
-        Self::append_log_and_journal(
-            &mut tx,
-            env_id,
-            LogEntry {
-                phase: "lifecycle_intent",
-                status: "completed",
-                message: "desired state -> destroyed".into(),
-                metadata: serde_json::json!({
-                    "kind": "desired_state",
-                    "desired_state": "destroyed",
-                }),
-            },
-        )
-        .await?;
-        if enqueue_destroy_gc {
-            let req = crate::worker::jobs::EnqueueJobRequest::new(
-                crate::worker::jobs::JobKind::DestroyGc,
-                env_id,
-            )
-            .with_environment_id(env_id);
-            crate::worker::jobs::store::enqueue_job_in_tx(&mut tx, &req).await?;
-        }
-        tx.commit().await?;
-        Ok(true)
     }
 }
 
