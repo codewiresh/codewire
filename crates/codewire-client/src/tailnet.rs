@@ -145,7 +145,35 @@ pub(crate) struct DialedTailnetSsh {
     /// Read by `tailnet_session` for the live path.
     #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
     pub(crate) peer: Node,
+    #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
+    pub(crate) environment_uuid: Uuid,
+    #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
+    pub(crate) dial_timeout: Duration,
     pub(crate) coordinator_task: tokio::task::JoinHandle<crate::coordinator::Error>,
+}
+
+/// Opens a fresh TCP stream to the environment daemon's SSH port (`:22`) over
+/// an already-established tailnet [`Conn`].
+#[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
+pub(crate) async fn dial_tailnet_ssh_tcp(
+    conn: &Conn,
+    environment_uuid: Uuid,
+    dial_timeout: Duration,
+) -> anyhow::Result<codewire_tailnet::netstack::TcpStream> {
+    let agent_addr = prefix_from_uuid(&environment_uuid);
+    let dst = SocketAddr::new(agent_addr.addr(), 22);
+    let dial_started = Instant::now();
+    let stream = tokio::time::timeout(dial_timeout, conn.dial_context_tcp(dst))
+        .await
+        .with_context(|| {
+            format!(
+                "tailnet TCP dial timed out after {}",
+                humantime(dial_timeout)
+            )
+        })?
+        .with_context(|| format!("tailnet TCP dial to {dst}"))?;
+    debug_phase("tcp_dial", dial_started);
+    Ok(stream)
 }
 
 /// Join the environment's tailnet and dial its daemon's SSH port, as
@@ -187,24 +215,15 @@ pub(crate) async fn dial_tailnet_ssh(
     .await?;
     debug_phase("path", path_started);
 
-    let agent_addr = prefix_from_uuid(&session.environment_uuid);
-    let dst = SocketAddr::new(agent_addr.addr(), 22);
-    let dial_started = Instant::now();
-    let stream = tokio::time::timeout(dial_timeout, session.conn.dial_context_tcp(dst))
-        .await
-        .with_context(|| {
-            format!(
-                "tailnet TCP dial timed out after {}",
-                humantime(dial_timeout)
-            )
-        })?
-        .with_context(|| format!("tailnet TCP dial to {dst}"))?;
-    debug_phase("tcp_dial", dial_started);
+    let stream =
+        dial_tailnet_ssh_tcp(&session.conn, session.environment_uuid, dial_timeout).await?;
 
     Ok(DialedTailnetSsh {
         stream,
         conn: session.conn,
         peer: session.peer,
+        environment_uuid: session.environment_uuid,
+        dial_timeout,
         coordinator_task: session.coordinator_task.into_handle(),
     })
 }

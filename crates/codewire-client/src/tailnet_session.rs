@@ -460,7 +460,7 @@ impl EnvironmentTailnet {
         environment_id: &str,
         surface: codewire_proto::codewire::internal::v1::CoordinateClientSurface,
     ) -> anyhow::Result<Self> {
-        let host_key_fut = async {
+        let fetch_host_key = || async {
             client
                 .get_environment_host_key(GetEnvironmentHostKeyRequest {
                     org_id: org_id.into(),
@@ -468,15 +468,32 @@ impl EnvironmentTailnet {
                     ..Default::default()
                 })
                 .await
+                .map(|response| response.public_key_openssh)
                 .context("read the environment's recorded SSH host key")
         };
-        let (recorded, dialed) = tokio::try_join!(
-            host_key_fut,
+        let (recorded_host_key, dialed) = tokio::try_join!(
+            fetch_host_key(),
             dial_tailnet_ssh(client, org_id, environment_id, surface)
         )?;
         let coordinator = dialed.coordinator_task;
+        let conn = dialed.conn;
+        let environment_uuid = dialed.environment_uuid;
+        let dial_timeout = dialed.dial_timeout;
         let ssh_started = std::time::Instant::now();
-        let ssh = match EnvironmentSsh::connect(dialed.stream, &recorded.public_key_openssh).await {
+        let ssh = match connect_ssh_refreshing_rotated_host_key(
+            dialed.stream,
+            &recorded_host_key,
+            fetch_host_key,
+            || {
+                let conn = Arc::clone(&conn);
+                async move {
+                    crate::tailnet::dial_tailnet_ssh_tcp(&conn, environment_uuid, dial_timeout)
+                        .await
+                }
+            },
+        )
+        .await
+        {
             Ok(ssh) => Arc::new(ssh),
             Err(error) => {
                 coordinator.abort();
@@ -501,7 +518,7 @@ impl EnvironmentTailnet {
         });
         Ok(Self {
             ssh,
-            conn: dialed.conn,
+            conn,
             peer: dialed.peer,
             derp_forced: std::env::var_os("CW_DERP_ONLY").is_some(),
             coordinator: coordinator_abort,
@@ -754,6 +771,52 @@ fn relay_failure(status: u32, stderr: &[u8]) -> ClientError {
     }
 }
 
+/// Connects SSH over `initial_stream`, pinned to `initial_host_key`.
+///
+/// Because [`EnvironmentTailnet::connect_with_surface`] fetches the recorded
+/// host key in parallel with dialing the tailnet, a Pod replacement that
+/// completes during the dial can leave `initial_host_key` stale while
+/// `initial_stream` reaches the replacement Pod. On [`russh::Error::UnknownKey`],
+/// re-reads the authoritative recorded host key once and retries over a fresh
+/// stream only when the platform now records a different key; if the recorded
+/// key is unchanged (or the refresh fails), fails closed with the original
+/// error.
+async fn connect_ssh_refreshing_rotated_host_key<S, FetchKey, FetchKeyFut, Redial, RedialFut>(
+    initial_stream: S,
+    initial_host_key: &str,
+    fetch_host_key: FetchKey,
+    redial: Redial,
+) -> anyhow::Result<EnvironmentSsh>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    FetchKey: FnOnce() -> FetchKeyFut,
+    FetchKeyFut: std::future::Future<Output = anyhow::Result<String>>,
+    Redial: FnOnce() -> RedialFut,
+    RedialFut: std::future::Future<Output = anyhow::Result<S>>,
+{
+    match EnvironmentSsh::connect(initial_stream, initial_host_key).await {
+        Ok(ssh) => Ok(ssh),
+        Err(error) if is_unknown_server_key(&error) => {
+            let refreshed_host_key = match fetch_host_key().await {
+                Ok(key) if key != initial_host_key => key,
+                Ok(_) | Err(_) => return Err(error),
+            };
+            let fresh_stream = redial().await?;
+            EnvironmentSsh::connect(fresh_stream, &refreshed_host_key).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_unknown_server_key(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<russh::Error>(),
+            Some(russh::Error::UnknownKey)
+        )
+    })
+}
+
 /// Accepts only the host key the platform recorded for the environment.
 struct RecordedHostKey {
     expected: PublicKey,
@@ -936,6 +999,96 @@ mod tests {
             started.elapsed()
         );
         assert!(ssh.is_closed());
+        server.abort();
+    }
+
+    fn spawn_ssh_server(
+        key: PrivateKey,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Sender<DuplexStream>,
+    ) {
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DuplexStream>(4);
+        let task = tokio::spawn(async move {
+            while let Some(stream) = rx.recv().await {
+                let config = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(config, stream, Admit::default()).await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+        (task, tx)
+    }
+
+    #[tokio::test]
+    async fn unknown_server_key_refreshes_and_retries_once_when_recorded_key_rotated() {
+        let stale_key = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]));
+        let rotated_key = PrivateKey::from(Ed25519Keypair::from_seed(&[2; 32]));
+        let stale_pub = stale_key.public_key().to_openssh().unwrap();
+        let rotated_pub = rotated_key.public_key().to_openssh().unwrap();
+
+        let (server, server_tx) = spawn_ssh_server(rotated_key);
+        let (initial_client, initial_server) = tokio::io::duplex(64 * 1024);
+        server_tx.send(initial_server).await.unwrap();
+
+        let redial_tx = server_tx.clone();
+        let redials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let redials_ref = Arc::clone(&redials);
+        let ssh = connect_ssh_refreshing_rotated_host_key(
+            initial_client,
+            &stale_pub,
+            || async { Ok(rotated_pub.clone()) },
+            || async move {
+                redials_ref.fetch_add(1, Ordering::SeqCst);
+                let (fresh_client, fresh_server) = tokio::io::duplex(64 * 1024);
+                redial_tx.send(fresh_server).await.unwrap();
+                Ok(fresh_client)
+            },
+        )
+        .await
+        .expect("SSH handshake must succeed after refreshing a rotated recorded host key");
+
+        assert_eq!(redials.load(Ordering::SeqCst), 1);
+        assert!(!ssh.is_closed());
+        ssh.close(Duration::from_secs(1)).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_server_key_fails_closed_without_redial_when_recorded_key_is_unchanged() {
+        let recorded_key = PrivateKey::from(Ed25519Keypair::from_seed(&[3; 32]));
+        let rogue_key = PrivateKey::from(Ed25519Keypair::from_seed(&[4; 32]));
+        let recorded_pub = recorded_key.public_key().to_openssh().unwrap();
+
+        let (server, server_tx) = spawn_ssh_server(rogue_key);
+        let (initial_client, initial_server) = tokio::io::duplex(64 * 1024);
+        server_tx.send(initial_server).await.unwrap();
+
+        let redials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let redials_ref = Arc::clone(&redials);
+        let error = connect_ssh_refreshing_rotated_host_key(
+            initial_client,
+            &recorded_pub,
+            || async { Ok(recorded_pub.clone()) },
+            || async move {
+                redials_ref.fetch_add(1, Ordering::SeqCst);
+                let (fresh_client, _fresh_server) = tokio::io::duplex(64 * 1024);
+                Ok(fresh_client)
+            },
+        )
+        .await
+        .err()
+        .expect("unchanged recorded host key must fail closed on UnknownKey");
+
+        assert!(is_unknown_server_key(&error), "unexpected error: {error:#}");
+        assert_eq!(redials.load(Ordering::SeqCst), 0);
         server.abort();
     }
 }
