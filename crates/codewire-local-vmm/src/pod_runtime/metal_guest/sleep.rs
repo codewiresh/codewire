@@ -161,6 +161,21 @@ impl MetalSleepControl {
         Ok(())
     }
 
+    pub(super) fn update_live_resources(&mut self, vcpus: Option<u8>, memory_mib: Option<u32>) {
+        if let Some(vcpus) = vcpus {
+            self.boot.settings.vcpus = vcpus;
+        }
+        if let Some(memory_mib) = memory_mib {
+            self.boot.settings.memory_mib = memory_mib;
+        }
+        self.suspender
+            .update_live_resources(self.boot.settings.vcpus, self.boot.settings.memory_mib);
+    }
+
+    pub(super) fn current_live_resources(&self) -> (u8, u32) {
+        (self.boot.settings.vcpus, self.boot.settings.memory_mib)
+    }
+
     pub(super) fn is_hibernate_armed(&self) -> bool {
         self.hibernate_control.is_armed()
     }

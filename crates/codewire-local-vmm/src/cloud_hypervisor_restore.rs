@@ -272,7 +272,32 @@ pub(crate) fn admit_and_rewrite(
         (true, false) => memory.get("shared").and_then(Value::as_bool) == Some(false),
         (true, true) => memory.get("shared").and_then(Value::as_bool).is_some(),
     };
-    if memory.get("size").and_then(Value::as_u64) != Some(u64::from(target.memory_mib) * MIB)
+    let Some(base_memory_bytes) = memory
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0)
+    else {
+        return refuse("its memory is not the local VM's memory of the recorded size");
+    };
+    let hotplugged_bytes = match memory.get("hotplugged_size") {
+        None | Some(Value::Null) => 0,
+        Some(value) => match value.as_u64() {
+            Some(bytes) => bytes,
+            None => return refuse("its memory is not the local VM's memory of the recorded size"),
+        },
+    };
+    if hotplugged_bytes > 0 {
+        let hotplug_method_ok =
+            memory.get("hotplug_method").and_then(Value::as_str) == Some("VirtioMem");
+        let hotplug_bound_ok = memory
+            .get("hotplug_size")
+            .and_then(Value::as_u64)
+            .is_some_and(|max_hotplug| hotplugged_bytes <= max_hotplug);
+        if !hotplug_method_ok || !hotplug_bound_ok {
+            return refuse("its memory is not the local VM's memory of the recorded size");
+        }
+    }
+    if base_memory_bytes.checked_add(hotplugged_bytes) != Some(u64::from(target.memory_mib) * MIB)
         || !shared_admitted
         || memory.get("mergeable").and_then(Value::as_bool) != Some(false)
         || memory.get("hugepages").and_then(Value::as_bool) != Some(false)
@@ -288,11 +313,7 @@ pub(crate) fn admit_and_rewrite(
     if target.virtiofs.is_empty() {
         memory.insert("shared".to_owned(), Value::Bool(false));
     }
-    let has_plugged_hotplug = memory
-        .get("hotplugged_size")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0;
+    let has_plugged_hotplug = hotplugged_bytes > 0;
     let has_non_virtio_mem_hotplug = memory.get("hotplug_size").is_some_and(|v| !v.is_null())
         && memory.get("hotplug_method").and_then(Value::as_str) != Some("VirtioMem");
     let memory_restore_mode =
@@ -1023,12 +1044,20 @@ mod tests {
         assert_eq!(rewritten["memory"]["hotplug_size"], 32_256 * MIB);
 
         // Once virtio-mem blocks have actually been hotplugged (`hotplugged_size > 0`),
-        // restore explicitly selects `Copy` instead of requesting `CopyOnWrite`
-        // (which fails closed in Cloud Hypervisor).
+        // effective guest RAM is `size + hotplugged_size` and restore explicitly
+        // selects `Copy` instead of requesting `CopyOnWrite` (which fails closed
+        // in Cloud Hypervisor).
         let mut with_plugged = with_hotplug.clone();
         with_plugged["memory"]["hotplugged_size"] = (128 * MIB).into();
+        // Unupdated target (512 MiB != 512 + 128 MiB) must fail closed.
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&with_plugged).unwrap(), &hosted_target).is_err()
+        );
+        let mut plugged_target = hosted_target.clone();
+        plugged_target.memory_mib = 512 + 128;
         let plugged_admitted =
-            admit_and_rewrite(&serde_json::to_vec(&with_plugged).unwrap(), &hosted_target).unwrap();
+            admit_and_rewrite(&serde_json::to_vec(&with_plugged).unwrap(), &plugged_target)
+                .unwrap();
         assert_eq!(
             plugged_admitted.memory_restore_mode,
             RestoreMemoryMode::Copy
@@ -1036,6 +1065,71 @@ mod tests {
         let plugged_rewritten: Value =
             serde_json::from_slice(&plugged_admitted.config_json).unwrap();
         assert_eq!(plugged_rewritten["memory"]["shared"], false);
+        assert_eq!(plugged_rewritten["memory"]["size"], 512 * MIB);
+        assert_eq!(plugged_rewritten["memory"]["hotplugged_size"], 128 * MIB);
+    }
+
+    #[test]
+    fn admits_universal_warm_pool_hotplugged_vm_checkpoint_and_rejects_mismatches() {
+        // Universal warm pool standby boots at 1 vCPU / 1024 MiB with
+        // max_vcpus=32 and 31744 MiB virtio-mem headroom, then hotplugs via
+        // `PUT /api/v1/vm.resize` to 2 vCPU / 8192 MiB (For #9041).
+        let mut hotplugged = captured();
+        hotplugged["cpus"]["boot_vcpus"] = 2.into();
+        hotplugged["cpus"]["max_vcpus"] = 32.into();
+        hotplugged["memory"]["size"] = (1024 * MIB).into();
+        hotplugged["memory"]["shared"] = false.into();
+        hotplugged["memory"]["hotplug_method"] = "VirtioMem".into();
+        hotplugged["memory"]["hotplug_size"] = (31_744 * MIB).into();
+        hotplugged["memory"]["hotplugged_size"] = (7_168 * MIB).into();
+
+        let mut restore_target = target();
+        restore_target.shared_memory = true;
+        restore_target.vcpus = 2;
+        restore_target.memory_mib = 8_192;
+
+        let admitted =
+            admit_and_rewrite(&serde_json::to_vec(&hotplugged).unwrap(), &restore_target).unwrap();
+        assert_eq!(admitted.memory_restore_mode, RestoreMemoryMode::Copy);
+        let rewritten: Value = serde_json::from_slice(&admitted.config_json).unwrap();
+        assert_eq!(rewritten["cpus"]["boot_vcpus"], 2);
+        assert_eq!(rewritten["memory"]["size"], 1024 * MIB);
+        assert_eq!(rewritten["memory"]["hotplugged_size"], 7_168 * MIB);
+
+        // Wrong target memory or vCPU count still fails closed.
+        for bad_mem in [1024, 4096, 16_384] {
+            let mut wrong = restore_target.clone();
+            wrong.memory_mib = bad_mem;
+            assert!(
+                admit_and_rewrite(&serde_json::to_vec(&hotplugged).unwrap(), &wrong).is_err(),
+                "expected mismatch for memory_mib={bad_mem}"
+            );
+        }
+        let mut wrong_vcpus = restore_target.clone();
+        wrong_vcpus.vcpus = 4;
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&hotplugged).unwrap(), &wrong_vcpus).is_err()
+        );
+
+        // Hotplugged memory exceeding `hotplug_size` or using non-VirtioMem fails closed.
+        let mut over_cap = hotplugged.clone();
+        over_cap["memory"]["hotplug_size"] = (4_096 * MIB).into();
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&over_cap).unwrap(), &restore_target).is_err()
+        );
+
+        let mut wrong_method = hotplugged.clone();
+        wrong_method["memory"]["hotplug_method"] = "Acpi".into();
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&wrong_method).unwrap(), &restore_target)
+                .is_err()
+        );
+
+        let mut bad_type = hotplugged;
+        bad_type["memory"]["hotplugged_size"] = "7168M".into();
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&bad_type).unwrap(), &restore_target).is_err()
+        );
     }
 
     #[test]

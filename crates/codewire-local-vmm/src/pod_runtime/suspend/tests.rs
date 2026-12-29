@@ -2210,3 +2210,128 @@ async fn prebound_suspend_listener_accepts_queued_rebind_ok_and_rejects_bad_pref
 
     task.abort();
 }
+
+#[tokio::test]
+async fn universal_warm_pool_hotplugged_live_checkpoint_admits_resized_restore_and_rejects_mismatch()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let engine = temp.path().join("engine");
+    let run_dir = temp.path().join("run");
+    std::fs::create_dir_all(&engine).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let block_dev = temp.path().join("cw-vm-universal-1");
+    std::fs::write(&block_dev, b"dm-thin-block-backing").unwrap();
+
+    let ckpt_dir = super::super::hibernate::vm_checkpoints_dir(&engine);
+    let ckpt_snap = ckpt_dir.join(crate::state::CHECKPOINT_SNAPSHOT);
+    std::fs::create_dir_all(&ckpt_snap).unwrap();
+    std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&ckpt_snap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_bytes = br#"{"cpus":{"boot_vcpus":2,"max_vcpus":32},"memory":{"size":1073741824,"hotplug_method":"VirtioMem","hotplug_size":33285996544,"hotplugged_size":7516192768}}"#;
+    let state_bytes = br#"{"vm":"paused"}"#;
+    let mem_bytes = vec![0x5a_u8; 4096];
+    std::fs::write(ckpt_snap.join("config.json"), cfg_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("state.json"), state_bytes).unwrap();
+    std::fs::write(ckpt_snap.join("memory-ranges"), &mem_bytes).unwrap();
+    for name in ["config.json", "state.json", "memory-ranges"] {
+        std::fs::set_permissions(ckpt_snap.join(name), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+    }
+
+    let config_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("config.json")).unwrap();
+    let state_sha =
+        super::super::hibernate::sha256_regular_file(&ckpt_snap.join("state.json")).unwrap();
+
+    let (mut vm, current, records) = parts();
+    vm.snapshot_hashes = Some((config_sha, state_sha, mem_bytes.len() as u64));
+
+    // Start at the universal warm-pool base shape (1 vCPU / 1024 MiB), then
+    // apply an in-place hotplug resize to 2 vCPU / 8192 MiB (#9041, #9057).
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let mut base_settings = snapshot_settings(Some(&digest));
+    base_settings.vcpus = 1;
+    base_settings.memory_mib = 1024;
+    base_settings.workspace_block_device = Some(block_dev.clone());
+
+    let image_disk_id = "1".repeat(64);
+    let build_id = "2".repeat(32);
+    let vmm_sha256 = "c".repeat(64);
+
+    let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let emitted_sink = Arc::clone(&emitted);
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            run_directory: run_dir,
+            settings: base_settings.clone(),
+            image_disk_id: image_disk_id.clone(),
+            build_id: build_id.clone(),
+            vmm_sha256: vmm_sha256.clone(),
+            runtime_image_digest: digest.clone(),
+            local_persistent_checkpoint_store: true,
+            emit_line: Box::new(move |line| emitted_sink.lock().unwrap().push(line.to_owned())),
+        });
+    suspender.update_live_resources(2, 8192);
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+
+    // Restoring at the resized shape (2 vCPU / 8192 MiB) must succeed without
+    // VmConfigMismatch.
+    let mut resized_settings = base_settings.clone();
+    resized_settings.vcpus = 2;
+    resized_settings.memory_mib = 8192;
+    let admitted = snapshot_checkpoint::admit_pending_restore_with_state_bytes(
+        &engine,
+        &resized_settings,
+        snapshot_checkpoint::RestoreAdmission {
+            image_disk_id: &image_disk_id,
+            build_id: &build_id,
+            root_generation: "root-gen",
+            expected_generation: 7,
+            current_vmm_sha256: &vmm_sha256,
+        },
+    )
+    .expect("resized 2c/8192M restore should be admitted");
+    assert_eq!(admitted.record.vcpus, 2);
+    assert_eq!(admitted.record.memory_mib, 8192);
+
+    // Re-arm the one-shot generation guard and move checkpoint back to prove a
+    // genuinely mismatched restore shape (stale 1c/1024M) still fails closed.
+    std::fs::rename(
+        ckpt_dir.join(crate::state::CHECKPOINT_IN),
+        ckpt_dir.join(crate::state::CHECKPOINT_SNAPSHOT),
+    )
+    .unwrap();
+    std::fs::write(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("generation"),
+        b"7\n",
+    )
+    .unwrap();
+    let err = snapshot_checkpoint::admit_pending_restore_with_state_bytes(
+        &engine,
+        &base_settings,
+        snapshot_checkpoint::RestoreAdmission {
+            image_disk_id: &image_disk_id,
+            build_id: &build_id,
+            root_generation: "root-gen",
+            expected_generation: 7,
+            current_vmm_sha256: &vmm_sha256,
+        },
+    )
+    .err()
+    .expect("mismatched 1c/1024M restore must still fail closed");
+    assert_eq!(
+        err.1,
+        super::super::hibernate::FallbackReason::VmConfigMismatch
+    );
+}

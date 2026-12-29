@@ -104,6 +104,7 @@ pub(super) trait PausableVm: Send + Sync + 'static {
         }
     }
     fn clear_snapshot_files(&self) {}
+    fn update_live_memory_mib(&self, _memory_mib: u32) {}
     fn resume(&self) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn thaw(&self, operation: Uuid) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn deliver_tokens(
@@ -149,6 +150,10 @@ impl PausableVm for crate::runner::SuspendControl {
 
     fn clear_snapshot_files(&self) {
         Self::clear_snapshot_files(self);
+    }
+
+    fn update_live_memory_mib(&self, memory_mib: u32) {
+        Self::update_live_memory_mib(self, memory_mib);
     }
 
     async fn resume(&self) -> Result<(), PodRuntimeError> {
@@ -374,6 +379,12 @@ pub(super) struct Suspender<V> {
     read_tokens: ReadTokens,
     record: RecordSink,
     snapshot_capture: Option<SnapshotCaptureContext>,
+    /// Effective live vCPU count after any in-place `PUT /api/v1/vm.resize`
+    /// hotplug (`0` means use `snapshot_capture.settings.vcpus`).
+    live_vcpus: std::sync::atomic::AtomicU8,
+    /// Effective live memory (MiB) after any in-place `PUT /api/v1/vm.resize`
+    /// hotplug (`0` means use `snapshot_capture.settings.memory_mib`).
+    live_memory_mib: std::sync::atomic::AtomicU32,
     /// Packed `(snapshot_epoch, PausePhase)`; lets hot inbound reads skip the
     /// mutex while running and refuse inbound wakes immediately while
     /// `suspend_and_snapshot` is capturing.
@@ -420,6 +431,8 @@ impl<V: PausableVm> Suspender<V> {
             read_tokens,
             record,
             snapshot_capture: None,
+            live_vcpus: std::sync::atomic::AtomicU8::new(0),
+            live_memory_mib: std::sync::atomic::AtomicU32::new(0),
             phase: AtomicU64::new(pack_phase(0, PausePhase::Running)),
             inbound_wake_seq: AtomicU64::new(0),
             state: tokio::sync::Mutex::new(State {
@@ -448,8 +461,20 @@ impl<V: PausableVm> Suspender<V> {
     }
 
     pub(super) fn with_snapshot_capture(mut self, context: SnapshotCaptureContext) -> Self {
+        self.live_vcpus
+            .store(context.settings.vcpus, Ordering::Release);
+        self.live_memory_mib
+            .store(context.settings.memory_mib, Ordering::Release);
         self.snapshot_capture = Some(context);
         self
+    }
+
+    /// Updates the live vCPU and memory shape recorded into live snapshot
+    /// checkpoints after in-place `PUT /api/v1/vm.resize` hotplug (#9041).
+    pub(super) fn update_live_resources(&self, vcpus: u8, memory_mib: u32) {
+        self.live_vcpus.store(vcpus, Ordering::Release);
+        self.live_memory_mib.store(memory_mib, Ordering::Release);
+        self.vm.update_live_memory_mib(memory_mib);
     }
 
     #[cfg(test)]
@@ -590,7 +615,16 @@ impl<V: PausableVm> Suspender<V> {
         // (`local_persistent_checkpoint_store = false`) still fsync every file
         // and directory before block-level CSI capture.
         let sync_staging = !ctx.local_persistent_checkpoint_store;
-        let timeout = hibernate::hibernate_timeout(ctx.settings.memory_mib);
+        let mut effective_settings = ctx.settings.clone();
+        let live_vcpus = self.live_vcpus.load(Ordering::Acquire);
+        if live_vcpus > 0 {
+            effective_settings.vcpus = live_vcpus;
+        }
+        let live_memory_mib = self.live_memory_mib.load(Ordering::Acquire);
+        if live_memory_mib > 0 {
+            effective_settings.memory_mib = live_memory_mib;
+        }
+        let timeout = hibernate::hibernate_timeout(effective_settings.memory_mib);
         let t_snapshot_capture = std::time::Instant::now();
         let mut ch_snapshot_ms = 0u64;
         let mut seal_hash_ms = 0u64;
@@ -618,7 +652,7 @@ impl<V: PausableVm> Suspender<V> {
                     };
                 skip_vmm_rehash = verified_state_bytes.is_some();
                 let record = hibernate::build_record(
-                    &ctx.settings,
+                    &effective_settings,
                     &ctx.image_disk_id,
                     &ctx.build_id,
                     self.generation,

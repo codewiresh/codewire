@@ -308,6 +308,7 @@ pub(crate) enum HostedSupervisorReply {
     HibernateArmed,
     Woke,
     VolumesDetached,
+    ResourcesUpdated,
     Error {
         message: String,
     },
@@ -584,6 +585,15 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                             );
                                         }
                                     }
+                                }
+                                HostedSupervisorLiveCommand::UpdateResources {
+                                    vcpus,
+                                    memory_mib,
+                                } => {
+                                    vm.update_live_resources(vcpus, memory_mib);
+                                    let _ = write_supervisor_reply(
+                                        &HostedSupervisorReply::ResourcesUpdated,
+                                    );
                                 }
                                 HostedSupervisorLiveCommand::Destroy => {
                                     discard_guest_state = true;
@@ -3924,7 +3934,9 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        if (spec.resources.vcpus != shape.vcpus || spec.resources.memory_mib != shape.memory_mib)
+        let resized_after_golden =
+            spec.resources.vcpus != shape.vcpus || spec.resources.memory_mib != shape.memory_mib;
+        if resized_after_golden
             && let Err(err) = resize_standby_for_claim(
                 &api_socket,
                 shape,
@@ -3945,6 +3957,16 @@ impl HostedGuestVmmBackend {
             reader,
             Arc::clone(&self.runtime_logs),
         );
+        if resized_after_golden
+            && let Err(err) = live
+                .update_resources(Some(spec.resources.vcpus), Some(spec.resources.memory_mib))
+                .await
+        {
+            stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
+            let _ = fs::remove_dir_all(&engine_root);
+            return Some(Err(err));
+        }
         let claim_uid_override = finalize_standby_claim_uid_override(
             prebooted_claim_uid,
             tokens_ack.inline_bound,
@@ -6044,6 +6066,60 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
         ch_api::vm_resume(&handle.api_socket).await
+    }
+
+    async fn resize(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        desired_vcpus: Option<u32>,
+        desired_memory_mib: Option<u32>,
+    ) -> Result<(), WorkerError> {
+        let desired_vcpus_u8 = match desired_vcpus {
+            Some(vcpus) => {
+                if vcpus == 0 || vcpus > 256 {
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "vcpus {vcpus} must be in 1..=256"
+                    )));
+                }
+                Some(u8::try_from(vcpus).map_err(|_| {
+                    WorkerError::InvalidRequest(format!("vcpus {vcpus} exceeds u8 range"))
+                })?)
+            }
+            None => None,
+        };
+        let desired_ram = match desired_memory_mib {
+            Some(mib) => {
+                if !(128..=1_048_576).contains(&mib) {
+                    return Err(WorkerError::InvalidRequest(format!(
+                        "memory_mib {mib} must be in 128..=1048576"
+                    )));
+                }
+                Some(u64::from(mib).saturating_mul(1024 * 1024))
+            }
+            None => None,
+        };
+        if desired_vcpus_u8.is_none() && desired_ram.is_none() {
+            return Ok(());
+        }
+        ch_api::vm_resize(
+            &handle.api_socket,
+            desired_vcpus_u8,
+            desired_ram,
+            ch_api::DEFAULT_CH_API_TIMEOUT,
+        )
+        .await?;
+        let live = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|vm| Arc::clone(&vm.live));
+        if let Some(live) = live {
+            live.update_resources(desired_vcpus, desired_memory_mib)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn snapshot(

@@ -462,6 +462,21 @@ impl MetalHostedVm {
         self.sleep.wake().await
     }
 
+    /// Updates the VM's recorded vCPU and memory shape after an in-place
+    /// `PUT /api/v1/vm.resize` hotplug so subsequent live checkpoints and
+    /// hibernations record the active topology instead of the boot shape (#9041).
+    pub fn update_live_resources(&mut self, vcpus: Option<u32>, memory_mib: Option<u32>) {
+        let (cur_vcpus, cur_memory_mib) = self.sleep.current_live_resources();
+        let next_vcpus = vcpus
+            .map(|v| u8::try_from(v.clamp(1, 64)).unwrap_or(1))
+            .unwrap_or(cur_vcpus);
+        let next_memory_mib = memory_mib.map(|m| m.max(512)).unwrap_or(cur_memory_mib);
+        self.running
+            .update_live_resources(next_vcpus, next_memory_mib);
+        self.sleep
+            .update_live_resources(Some(next_vcpus), Some(next_memory_mib));
+    }
+
     /// Cleanly syncs and unmounts all persistent volumes inside the guest
     /// before VMM teardown so immediate reattach never races on ext4 state.
     pub async fn detach_volumes(&self) -> Result<(), PodRuntimeError> {
@@ -969,8 +984,21 @@ pub async fn activate_metal_hosted_standby_with_records(
         mut running,
         log_forwarder,
         prebooted_claim_uid,
-        boot,
+        mut boot,
     } = standby;
+
+    // Universal warm-pool standbys boot at the canonical 1c/1024M base shape
+    // and are hotplugged to `spec`'s requested shape on claim (#9057). Sync
+    // `boot.settings` and `running` to `spec` before attaching sleep/snapshot
+    // control so live checkpoints and hibernations record the claimed shape
+    // instead of the standby's boot shape (#9041).
+    let norm_vcpus = u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1);
+    let norm_memory_mib = spec.memory_mib.max(512);
+    let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    boot.settings.vcpus = norm_vcpus;
+    boot.settings.memory_mib = norm_memory_mib;
+    boot.settings.state_disk_bytes = disk_bytes;
+    running.update_live_resources(norm_vcpus, norm_memory_mib);
 
     let t_hand_over = Instant::now();
     let prebooted = prebooted_claim_uid.is_some();

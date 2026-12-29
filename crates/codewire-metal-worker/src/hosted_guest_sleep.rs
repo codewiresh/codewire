@@ -34,6 +34,15 @@ pub(crate) enum HostedSupervisorLiveCommand {
     /// Sync and cleanly unmount all persistent volumes inside the guest before
     /// VMM teardown so immediate reattach observes clean ext4 state (#8109).
     DetachVolumes,
+    /// Update the supervisor's recorded live vCPU and memory shape after an
+    /// in-place `PUT /api/v1/vm.resize` hotplug so subsequent checkpoints and
+    /// hibernations record the active topology (#9041).
+    UpdateResources {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vcpus: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mib: Option<u32>,
+    },
     /// Permanently destroy the VM, skipping guest ACPI poweroff and
     /// hibernation so Cloud Hypervisor exits cleanly via `vmm.shutdown` /
     /// `SIGTERM` without waiting on guest poweroff or getting `SIGKILL`ed.
@@ -42,6 +51,9 @@ pub(crate) enum HostedSupervisorLiveCommand {
 
 /// Bounded timeout waiting for guest volume sync + unmount during destroy.
 pub(crate) const DETACH_VOLUMES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout waiting for the supervisor child to acknowledge a live
+/// resource metadata update over the local stdin/stdout pipe.
+const UPDATE_RESOURCES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
 const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -324,6 +336,7 @@ pub(crate) struct SupervisorLiveBridge {
     stdin: tokio::sync::Mutex<ChildStdin>,
     wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -340,12 +353,15 @@ impl SupervisorLiveBridge {
         let wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
         let detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
 
         let waiters_bg = Arc::clone(&wake_waiters);
         let detach_bg = Arc::clone(&detach_waiters);
+        let resources_bg = Arc::clone(&resources_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
         let exited_bg = Arc::clone(&exited);
@@ -396,6 +412,15 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(super::hosted_guest::HostedSupervisorReply::ResourcesUpdated) => {
+                                if let Some(tx) = resources_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::Error { message }) => {
                                 if let Some(tx) = waiters_bg
                                     .lock()
@@ -404,6 +429,12 @@ impl SupervisorLiveBridge {
                                 {
                                     let _ = tx.send(Err(message));
                                 } else if let Some(tx) = detach_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Err(message));
+                                } else if let Some(tx) = resources_bg
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .pop_front()
@@ -425,12 +456,17 @@ impl SupervisorLiveBridge {
             while let Some(tx) = pending_detach.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut pending_resources = resources_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = pending_resources.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
         });
 
         Arc::new(Self {
             stdin: tokio::sync::Mutex::new(stdin),
             wake_waiters,
             detach_waiters,
+            resources_waiters,
             may_be_paused,
             hibernate_armed,
             exited,
@@ -490,6 +526,68 @@ impl SupervisorLiveBridge {
             )),
             Err(_) => Err(WorkerError::Vmm(
                 "timed out waiting for supervisor wake".to_owned(),
+            )),
+        }
+    }
+
+    /// Synchronizes the supervisor child's live vCPU / memory metadata after an
+    /// in-place `PUT /api/v1/vm.resize` hotplug so subsequent live checkpoints
+    /// and hibernations record the updated shape (#9041).
+    pub(crate) async fn update_resources(
+        &self,
+        vcpus: Option<u32>,
+        memory_mib: Option<u32>,
+    ) -> Result<(), WorkerError> {
+        if vcpus.is_none() && memory_mib.is_none() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            self.resources_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(tx);
+            let mut payload =
+                serde_json::to_string(&HostedSupervisorLiveCommand::UpdateResources {
+                    vcpus,
+                    memory_mib,
+                })
+                .map_err(|err| {
+                    WorkerError::Vmm(format!("encode supervisor update_resources: {err}"))
+                })?;
+            payload.push('\n');
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                let _ = self
+                    .resources_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "write supervisor update_resources: {err}"
+                )));
+            }
+            if let Err(err) = stdin.flush().await {
+                let _ = self
+                    .resources_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "flush supervisor update_resources: {err}"
+                )));
+            }
+        }
+        match tokio::time::timeout(UPDATE_RESOURCES_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
+                "supervisor update_resources failed: {message}"
+            ))),
+            Ok(Err(_)) => Err(WorkerError::Vmm(
+                "supervisor update_resources reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Vmm(
+                "timed out waiting for supervisor update_resources".to_owned(),
             )),
         }
     }

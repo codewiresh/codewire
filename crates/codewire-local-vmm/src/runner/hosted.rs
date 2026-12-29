@@ -144,6 +144,14 @@ impl RunningVm {
             .map_err(HostedSendError::from)
     }
 
+    /// Updates the recorded live vCPU and memory shape after in-place
+    /// `PUT /api/v1/vm.resize` hotplug so subsequent checkpoint/hibernate
+    /// timeouts and records match the VM's active topology (#9041).
+    pub fn update_live_resources(&mut self, vcpus: u8, memory_mib: u32) {
+        self.request.vcpus = vcpus;
+        self.request.memory_mib = memory_mib;
+    }
+
     /// What a standard Pod's runtime needs to suspend, capture a live snapshot
     /// checkpoint while paused, and wake this boot from tasks that don't own
     /// it (#5529, #7242): the VMM's API, the guest's checkpoint hook and hosted
@@ -166,6 +174,9 @@ impl RunningVm {
             vm_id: self.vm_id(),
             generation: self.generation(),
             checkpoints_dir: self.paths().checkpoints_dir.clone(),
+            live_memory_mib: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                self.request.memory_mib,
+            )),
             request: Box::new(self.request.clone()),
             setup_disk_bytes,
             docker: self.request.docker_disk_bytes.is_some(),
@@ -186,6 +197,7 @@ pub struct SuspendControl {
     vm_id: Uuid,
     generation: u64,
     checkpoints_dir: PathBuf,
+    live_memory_mib: std::sync::Arc<std::sync::atomic::AtomicU32>,
     request: Box<CreateVmRequest>,
     setup_disk_bytes: Option<u64>,
     docker: bool,
@@ -210,6 +222,13 @@ pub struct SnapshotCaptureOutcome {
 }
 
 impl SuspendControl {
+    /// Updates the live memory size used for snapshot timeout and sealing after
+    /// in-place `PUT /api/v1/vm.resize` hotplug (#9041).
+    pub fn update_live_memory_mib(&self, memory_mib: u32) {
+        self.live_memory_mib
+            .store(memory_mib, std::sync::atomic::Ordering::Release);
+    }
+
     /// Freezes the workload through PID 1's checkpoint hook, then pauses
     /// every vCPU. A refused freeze leaves the VM running and thawed; a
     /// failed pause thaws it again.
@@ -286,7 +305,10 @@ impl SuspendControl {
         let out_name = format!("{CHECKPOINT_OUT_PREFIX}{operation}");
         let out = checkpoints.create_dir(Path::new(&out_name), 0o700)?;
         let vmm = PrivateRoot::open(&out)?.create_dir(Path::new("vmm"), 0o700)?;
-        let timeout = super::checkpoint::snapshot_timeout(self.request.memory_mib);
+        let memory_mib = self
+            .live_memory_mib
+            .load(std::sync::atomic::Ordering::Acquire);
+        let timeout = super::checkpoint::snapshot_timeout(memory_mib);
         let snapshot_started = Instant::now();
         if let Err(error) = self.api.snapshot(&vmm, timeout).await {
             // Best effort cleanup; the VM stays paused for disk-only capture.
@@ -297,7 +319,6 @@ impl SuspendControl {
             u64::try_from(snapshot_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let seal_started = Instant::now();
         let vmm_for_seal = vmm.clone();
-        let memory_mib = self.request.memory_mib;
         // Offload sealing, SHA-256 hashing of `config.json`/`state.json`, and
         // optional `fsync` into one blocking pass so it never starves async
         // tasks or opens/hashes `state.json` twice.
