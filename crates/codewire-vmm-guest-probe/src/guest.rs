@@ -63,6 +63,7 @@ use codewire_network_session::{
 };
 
 mod bootstrap;
+mod cpu_hotplug;
 mod daemon_log;
 mod disks;
 mod docker_daemon;
@@ -418,6 +419,7 @@ pub fn run_init() -> Result<()> {
     POWEROFF_REQUESTED.store(false, Ordering::Release);
 
     mount_minimal_filesystems()?;
+    cpu_hotplug::start();
     crate::rtc_clock::follow_if_requested()?;
     install_poweroff_handlers()?;
 

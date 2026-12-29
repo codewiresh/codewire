@@ -799,6 +799,7 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
     let key = current_control_key()?;
     let message = HostedMessage::decode(&frame, &key, &challenge)
         .context("authenticate the hosted message")?;
+    let is_tokens = matches!(message, HostedMessage::Tokens(_));
     let inline_push = match &message {
         HostedMessage::Tokens(tokens) => tokens
             .inline_binding
@@ -813,6 +814,13 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
             false
         }
     };
+    if applied && is_tokens {
+        let _ = tokio::task::spawn_blocking(|| {
+            let summary = super::cpu_hotplug::online_offline_cpus();
+            super::cpu_hotplug::log_scan_summary("tokens", &summary);
+        })
+        .await;
+    }
     if let Some((inline, binding_token)) = inline_push {
         let ack = if applied && !state.is_confidential() {
             if state.has_owner() {
@@ -960,6 +968,8 @@ fn run_atomic_resume_and_bind(
         eprintln!("codewire guest: resume-and-bind thaw failed: {error:#}");
         return (false, ResumeAndBindReply::default());
     }
+    let summary = super::cpu_hotplug::online_offline_cpus();
+    super::cpu_hotplug::log_scan_summary("resume-and-bind", &summary);
     (
         true,
         ResumeAndBindReply {
