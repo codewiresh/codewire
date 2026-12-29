@@ -624,6 +624,14 @@ impl FileService for FakeTreeService {
     ) -> ServiceResult<RemoveResponse> {
         Err(ConnectError::unimplemented("remove"))
     }
+
+    async fn copy_file(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, codewire_proto::codewire::v1::CopyFileRequest>,
+    ) -> ServiceResult<ServiceStream<codewire_proto::codewire::v1::CopyFileResponse>> {
+        Err(ConnectError::unimplemented("copy_file"))
+    }
 }
 
 #[tokio::test]

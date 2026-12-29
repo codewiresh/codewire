@@ -121,4 +121,33 @@ impl CodewireClient {
             .map(|response| response.into_owned())
             .map_err(ClientError::from)
     }
+
+    /// Copies a regular file directly between two sandboxes in the same
+    /// organization without transiting the caller, yielding live progress and
+    /// dual-end SHA-256 verification frames.
+    pub async fn copy_file(
+        &self,
+        request: CopyFileRequest,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<CopyFileResponse, ClientError>> + Send + use<>,
+        ClientError,
+    > {
+        let stream = self
+            .inner
+            .files
+            .copy_file_with_options(request, self.auth_options().await?)
+            .await
+            .map_err(ClientError::from)?;
+        Ok(futures_util::stream::try_unfold(
+            stream,
+            |mut stream| async move {
+                let message = stream
+                    .message::<CopyFileResponse>()
+                    .await
+                    .map_err(ClientError::from)?
+                    .map(|message| message.to_owned_message());
+                Ok(message.map(|message| (message, stream)))
+            },
+        ))
+    }
 }

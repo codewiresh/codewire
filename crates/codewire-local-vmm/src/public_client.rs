@@ -11,14 +11,15 @@ use codewire_client::{
     ReadSessionOutputRequest, ReadSessionOutputResponse, RestartSessionRequest,
 };
 use codewire_proto::codewire::v1::{
-    DownloadFileRequest, DownloadFileResponse, Environment, EnvironmentDaemonStatus,
-    EnvironmentServiceClient, ExecRequest, ExecResponse, ExecServiceClient, FileEntry,
-    FileServiceClient, GetEnvironmentDaemonStatusRequest, GetEnvironmentHostKeyRequest,
-    GetEnvironmentHostKeyResponse, GetSessionRequest, ListEnvironmentsRequest, ListFilesRequest,
-    MkdirRequest, RepairEnvironmentDaemonRequest, RunRequest, RunResponse, RunStart,
-    StatFileRequest, StopSessionRequest, StreamEnvironmentDaemonLogsRequest,
-    StreamEnvironmentDaemonLogsResponse, UploadFileHeader, UploadFileRequest, UploadFileResponse,
-    download_file_response, run_request, run_response, upload_file_request,
+    CopyFileRequest, CopyFileResponse, DownloadFileRequest, DownloadFileResponse, Environment,
+    EnvironmentDaemonStatus, EnvironmentServiceClient, ExecRequest, ExecResponse,
+    ExecServiceClient, FileEntry, FileServiceClient, GetEnvironmentDaemonStatusRequest,
+    GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetSessionRequest,
+    ListEnvironmentsRequest, ListFilesRequest, MkdirRequest, RepairEnvironmentDaemonRequest,
+    RunRequest, RunResponse, RunStart, StatFileRequest, StopSessionRequest,
+    StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, UploadFileHeader,
+    UploadFileRequest, UploadFileResponse, download_file_response, run_request, run_response,
+    upload_file_request,
 };
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use std::sync::Arc;
@@ -360,6 +361,10 @@ impl NativePublicDataClient {
         })
     }
 
+    pub fn environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
     pub async fn exec(
         &self,
         command: Vec<String>,
@@ -644,6 +649,42 @@ impl NativePublicDataClient {
             |mut stream| async move {
                 let message = stream
                     .message::<DownloadFileResponse>()
+                    .await
+                    .map_err(NativePublicClientError::Rpc)?
+                    .map(|message| message.to_owned_message());
+                Ok(message.map(|message| (message, stream)))
+            },
+        ))
+    }
+
+    /// Copies a regular file directly between two local VMs managed by this
+    /// supervisor without transiting payload bytes through the caller.
+    pub async fn copy_file_stream(
+        &self,
+        source_path: String,
+        dest_environment_id: String,
+        dest_path: String,
+    ) -> Result<
+        impl futures::Stream<Item = Result<CopyFileResponse, NativePublicClientError>> + Send + use<>,
+        NativePublicClientError,
+    > {
+        let stream = self
+            .files
+            .copy_file(CopyFileRequest {
+                org_id: self.org_id.clone(),
+                source_environment_id: self.environment_id.clone(),
+                source_path,
+                dest_environment_id,
+                dest_path,
+                ..Default::default()
+            })
+            .await
+            .map_err(NativePublicClientError::Rpc)?;
+        Ok(futures::stream::try_unfold(
+            stream,
+            |mut stream| async move {
+                let message = stream
+                    .message::<CopyFileResponse>()
                     .await
                     .map_err(NativePublicClientError::Rpc)?
                     .map(|message| message.to_owned_message());

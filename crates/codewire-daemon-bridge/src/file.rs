@@ -33,6 +33,7 @@ pub use admission::{
     WRITE_FILES_BODY_BUDGET, WRITE_FILES_ORGANIZATION_SHARE, WRITE_FILES_PRINCIPAL_SHARE,
     WriteFilesPrincipal, write_files_admission,
 };
+mod copy;
 mod download;
 use download::relay_download;
 #[cfg(test)]
@@ -735,6 +736,14 @@ where
             }
             Err(error) => Err(self.backend.daemon_error(error, request_id)),
         }
+    }
+
+    async fn copy_file(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CopyFileRequest>,
+    ) -> ServiceResult<ServiceStream<proto::CopyFileResponse>> {
+        copy::copy_file(self, ctx, request).await
     }
 }
 
@@ -1598,6 +1607,7 @@ fn receiver_stream<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     mod cancellation;
+    mod copy;
     mod download;
     mod drain;
     mod mkdir_remove;
@@ -1717,6 +1727,7 @@ mod tests {
             proto::FILE_SERVICE_WRITE_FILES_SPEC,
             proto::FILE_SERVICE_MKDIR_SPEC,
             proto::FILE_SERVICE_REMOVE_SPEC,
+            proto::FILE_SERVICE_COPY_FILE_SPEC,
         ]
         .into_iter()
         .map(|spec| spec.method().to_owned())
@@ -1725,7 +1736,7 @@ mod tests {
             crate::test_support::public_service_methods("FileService"),
             expected
         );
-        assert_eq!(expected.len(), 8);
+        assert_eq!(expected.len(), 9);
     }
 
     #[test]

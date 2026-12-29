@@ -381,6 +381,14 @@ impl FileService for FakeFiles {
     ) -> ServiceResult<codewire_proto::codewire::v1::RemoveResponse> {
         Err(ConnectError::unimplemented("unused in transfer tests"))
     }
+
+    async fn copy_file(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, codewire_proto::codewire::v1::CopyFileRequest>,
+    ) -> ServiceResult<ServiceStream<codewire_proto::codewire::v1::CopyFileResponse>> {
+        Err(ConnectError::unimplemented("unused in transfer tests"))
+    }
 }
 
 #[tokio::test]

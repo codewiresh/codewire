@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .file_pb2 import DownloadFileRequest, DownloadFileResponse, ListFilesRequest, ListFilesResponse, MkdirRequest, MkdirResponse, RemoveRequest, RemoveResponse, StatFileRequest, StatFileResponse, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest, UploadFileResponse, WriteFilesRequest, WriteFilesResponse
+from .file_pb2 import CopyFileRequest, CopyFileResponse, DownloadFileRequest, DownloadFileResponse, ListFilesRequest, ListFilesResponse, MkdirRequest, MkdirResponse, RemoveRequest, RemoveResponse, StatFileRequest, StatFileResponse, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest, UploadFileResponse, WriteFilesRequest, WriteFilesResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -57,6 +57,9 @@ class FileService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def remove(self, request: RemoveRequest, ctx: RequestContext[RemoveRequest, RemoveResponse]) -> RemoveResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def copy_file(self, request: CopyFileRequest, ctx: RequestContext[CopyFileRequest, CopyFileResponse]) -> AsyncIterator[CopyFileResponse]:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -152,6 +155,16 @@ class FileServiceASGIApplication(ConnectASGIApplication[FileService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.remove,
+                ),
+                "/codewire.v1.FileService/CopyFile": Endpoint.server_stream(
+                    method=MethodInfo(
+                        name="CopyFile",
+                        service_name="codewire.v1.FileService",
+                        input=CopyFileRequest,
+                        output=CopyFileResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.copy_file,
                 ),
             },
             interceptors=interceptors,
@@ -355,6 +368,26 @@ class FileServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    def copy_file(
+        self,
+        request: CopyFileRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AsyncIterator[CopyFileResponse]:
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="CopyFile",
+                service_name="codewire.v1.FileService",
+                input=CopyFileRequest,
+                output=CopyFileResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class FileServiceSync(Protocol):
     def list_files(self, request: ListFilesRequest, ctx: RequestContext[ListFilesRequest, ListFilesResponse]) -> ListFilesResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -378,6 +411,9 @@ class FileServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def remove(self, request: RemoveRequest, ctx: RequestContext[RemoveRequest, RemoveResponse]) -> RemoveResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def copy_file(self, request: CopyFileRequest, ctx: RequestContext[CopyFileRequest, CopyFileResponse]) -> Iterator[CopyFileResponse]:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -471,6 +507,16 @@ class FileServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.remove,
+                ),
+                "/codewire.v1.FileService/CopyFile": EndpointSync.server_stream(
+                    method=MethodInfo(
+                        name="CopyFile",
+                        service_name="codewire.v1.FileService",
+                        input=CopyFileRequest,
+                        output=CopyFileResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.copy_file,
                 ),
             },
             interceptors=interceptors,
@@ -661,6 +707,25 @@ class FileServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.FileService",
                 input=RemoveRequest,
                 output=RemoveResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def copy_file(
+        self,
+        request: CopyFileRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> Iterator[CopyFileResponse]:
+        return self.execute_server_stream(
+            request=request,
+            method=MethodInfo(
+                name="CopyFile",
+                service_name="codewire.v1.FileService",
+                input=CopyFileRequest,
+                output=CopyFileResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

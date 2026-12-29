@@ -1,11 +1,21 @@
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
+from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from collections.abc import Iterable as _Iterable, Mapping as _Mapping
 from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 
 DESCRIPTOR: _descriptor.FileDescriptor
+
+class CopyFilePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    COPY_FILE_PHASE_UNSPECIFIED: _ClassVar[CopyFilePhase]
+    COPY_FILE_PHASE_TRANSFERRING: _ClassVar[CopyFilePhase]
+    COPY_FILE_PHASE_VERIFYING: _ClassVar[CopyFilePhase]
+COPY_FILE_PHASE_UNSPECIFIED: CopyFilePhase
+COPY_FILE_PHASE_TRANSFERRING: CopyFilePhase
+COPY_FILE_PHASE_VERIFYING: CopyFilePhase
 
 class ListFilesRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "path", "page_size", "page_token")
@@ -200,3 +210,49 @@ class RemoveRequest(_message.Message):
 class RemoveResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class CopyFileRequest(_message.Message):
+    __slots__ = ("org_id", "source_environment_id", "source_path", "dest_environment_id", "dest_path")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PATH_FIELD_NUMBER: _ClassVar[int]
+    DEST_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    DEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    source_environment_id: str
+    source_path: str
+    dest_environment_id: str
+    dest_path: str
+    def __init__(self, org_id: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., source_path: _Optional[str] = ..., dest_environment_id: _Optional[str] = ..., dest_path: _Optional[str] = ...) -> None: ...
+
+class CopyFileProgress(_message.Message):
+    __slots__ = ("bytes_transferred", "total_bytes", "phase")
+    BYTES_TRANSFERRED_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    bytes_transferred: int
+    total_bytes: int
+    phase: CopyFilePhase
+    def __init__(self, bytes_transferred: _Optional[int] = ..., total_bytes: _Optional[int] = ..., phase: _Optional[_Union[CopyFilePhase, str]] = ...) -> None: ...
+
+class CopyFileCompleted(_message.Message):
+    __slots__ = ("source_path", "dest_path", "bytes_transferred", "source_sha256", "dest_sha256")
+    SOURCE_PATH_FIELD_NUMBER: _ClassVar[int]
+    DEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    BYTES_TRANSFERRED_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_SHA256_FIELD_NUMBER: _ClassVar[int]
+    DEST_SHA256_FIELD_NUMBER: _ClassVar[int]
+    source_path: str
+    dest_path: str
+    bytes_transferred: int
+    source_sha256: str
+    dest_sha256: str
+    def __init__(self, source_path: _Optional[str] = ..., dest_path: _Optional[str] = ..., bytes_transferred: _Optional[int] = ..., source_sha256: _Optional[str] = ..., dest_sha256: _Optional[str] = ...) -> None: ...
+
+class CopyFileResponse(_message.Message):
+    __slots__ = ("progress", "completed")
+    PROGRESS_FIELD_NUMBER: _ClassVar[int]
+    COMPLETED_FIELD_NUMBER: _ClassVar[int]
+    progress: CopyFileProgress
+    completed: CopyFileCompleted
+    def __init__(self, progress: _Optional[_Union[CopyFileProgress, _Mapping]] = ..., completed: _Optional[_Union[CopyFileCompleted, _Mapping]] = ...) -> None: ...

@@ -750,8 +750,8 @@ What to do next:
     )]
     Update(UpdateEnvironmentArgs),
     #[command(
-        about = "Copy files or directories to or from an environment",
-        long_about = "Copy files or (with `-r`) directories between the local filesystem and an environment.\n\nUse ENV:PATH for the environment side:\n  cw cp local.txt ENV:/workspace/local.txt\n  cw cp ENV:/workspace/file.txt ./file.txt\n  cw cp -r ./dir ENV:/workspace/dir\n  cw cp -r ENV:/workspace/dir ./dir"
+        about = "Copy files or directories to, from, or between environments",
+        long_about = "Copy files or (with `-r`) directories between the local filesystem and an environment, or directly between two environments in the same organization.\n\nUse ENV:PATH for each environment side:\n  cw cp local.txt ENV:/workspace/local.txt\n  cw cp ENV:/workspace/file.txt ./file.txt\n  cw cp SRC_ENV:/workspace/artifact.tar.zst DST_ENV:/workspace/artifact.tar.zst\n  cw cp -r ./dir ENV:/workspace/dir\n  cw cp -r SRC_ENV:/workspace/dir DST_ENV:/workspace/dir"
     )]
     Cp(EnvCpArgs),
     #[command(

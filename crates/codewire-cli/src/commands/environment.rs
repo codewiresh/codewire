@@ -2626,6 +2626,22 @@ pub(crate) async fn handle_env_cp_command(
     args: EnvCpArgs,
 ) -> anyhow::Result<()> {
     let (src_remote, dst_remote) = env_cp_remote_paths(&args.src, &args.dst)?;
+    if let (Some((src_env, src_path)), Some((dst_env, dst_path))) = (src_remote, dst_remote) {
+        let src_id = resolve_environment_id(environment_client, org_id, src_env).await?;
+        let dst_id = resolve_environment_id(environment_client, org_id, dst_env).await?;
+        return cp::copy_direct_cloud_resolved(
+            environment_client,
+            org_id,
+            src_env,
+            &src_id,
+            src_path,
+            dst_env,
+            &dst_id,
+            dst_path,
+            args.recursive,
+        )
+        .await;
+    }
     let remote_env = src_remote
         .or(dst_remote)
         .map(|(environment, _)| environment)
@@ -2759,7 +2775,6 @@ pub(crate) fn env_cp_remote_paths<'a>(
     let src_remote = parse_env_remote_path(src);
     let dst_remote = parse_env_remote_path(dst);
     match (src_remote, dst_remote) {
-        (Some(_), Some(_)) => anyhow::bail!("cannot copy between two remote environments"),
         (None, None) => anyhow::bail!("at least one path must be remote (<env_id>:<path>)"),
         paths => Ok(paths),
     }

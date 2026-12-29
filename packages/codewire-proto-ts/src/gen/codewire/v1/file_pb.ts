@@ -2,8 +2,8 @@
 // @generated from file codewire/v1/file.proto (package codewire.v1, syntax proto3)
 /* eslint-disable */
 
-import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
-import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
+import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
 import { file_google_protobuf_timestamp } from "@bufbuild/protobuf/wkt";
 import type { Message } from "@bufbuild/protobuf";
@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/file.proto.
  */
 export const file_codewire_v1_file: GenFile = /*@__PURE__*/
-  fileDesc("ChZjb2Rld2lyZS92MS9maWxlLnByb3RvEgtjb2Rld2lyZS52MSJvChBMaXN0RmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXBhZ2Vfc2l6ZRgEIAEoBRISCgpwYWdlX3Rva2VuGAUgASgJIlUKEUxpc3RGaWxlc1Jlc3BvbnNlEicKB2VudHJpZXMYASADKAsyFi5jb2Rld2lyZS52MS5GaWxlRW50cnkSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJInMKCUZpbGVFbnRyeRIMCgRuYW1lGAEgASgJEgwKBHNpemUYAiABKAMSDgoGaXNfZGlyGAMgASgIEgwKBG1vZGUYBCABKA0SLAoIbW9kX3RpbWUYBSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIkcKD1N0YXRGaWxlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDAoEcGF0aBgDIAEoCSI5ChBTdGF0RmlsZVJlc3BvbnNlEiUKBWVudHJ5GAEgASgLMhYuY29kZXdpcmUudjEuRmlsZUVudHJ5IksKE0Rvd25sb2FkRmlsZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiWgoURG93bmxvYWRGaWxlUmVzcG9uc2USJgoEaW5mbxgBIAEoCzIWLmNvZGV3aXJlLnYxLkZpbGVFbnRyeUgAEg8KBWNodW5rGAIgASgMSABCCQoHcGF5bG9hZCJgChFVcGxvYWRGaWxlUmVxdWVzdBIvCgZoZWFkZXIYASABKAsyHS5jb2Rld2lyZS52MS5VcGxvYWRGaWxlSGVhZGVySAASDwoFY2h1bmsYAiABKAxIAEIJCgdwYXlsb2FkIkgKEFVwbG9hZEZpbGVIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiMAoSVXBsb2FkRmlsZVJlc3BvbnNlEgwKBHBhdGgYASABKAkSDAoEc2l6ZRgCIAEoAyJoChVVcGxvYWRGaWxlUGFydFJlcXVlc3QSMwoGaGVhZGVyGAEgASgLMiEuY29kZXdpcmUudjEuVXBsb2FkRmlsZVBhcnRIZWFkZXJIABIPCgVjaHVuaxgCIAEoDEgAQgkKB3BheWxvYWQifwoUVXBsb2FkRmlsZVBhcnRIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSEQoJdXBsb2FkX2lkGAQgASgJEg4KBm9mZnNldBgFIAEoAxIOCgZmaW5pc2gYBiABKAgiWQoWVXBsb2FkRmlsZVBhcnRSZXNwb25zZRIMCgRwYXRoGAEgASgJEhEKCXVwbG9hZF9pZBgCIAEoCRIMCgRzaXplGAMgASgDEhAKCGZpbmlzaGVkGAQgASgIImIKEVdyaXRlRmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIlCgVmaWxlcxgDIAMoCzIWLmNvZGV3aXJlLnYxLldyaXRlRmlsZSIqCglXcml0ZUZpbGUSDAoEcGF0aBgBIAEoCRIPCgdjb250ZW50GAIgASgMIkQKEldyaXRlRmlsZXNSZXNwb25zZRIuCgVmaWxlcxgBIAMoCzIfLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVSZXNwb25zZSJjCgxNa2RpclJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSDwoHcGFyZW50cxgEIAEoCBIMCgRtb2RlGAUgASgNIh0KDU1rZGlyUmVzcG9uc2USDAoEcGF0aBgBIAEoCSJnCg1SZW1vdmVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXJlY3Vyc2l2ZRgEIAEoCBINCgVmb3JjZRgFIAEoCCIQCg5SZW1vdmVSZXNwb25zZTKIBQoLRmlsZVNlcnZpY2USTwoJTGlzdEZpbGVzEh0uY29kZXdpcmUudjEuTGlzdEZpbGVzUmVxdWVzdBoeLmNvZGV3aXJlLnYxLkxpc3RGaWxlc1Jlc3BvbnNlIgOQAgESTAoIU3RhdEZpbGUSHC5jb2Rld2lyZS52MS5TdGF0RmlsZVJlcXVlc3QaHS5jb2Rld2lyZS52MS5TdGF0RmlsZVJlc3BvbnNlIgOQAgESWgoMRG93bmxvYWRGaWxlEiAuY29kZXdpcmUudjEuRG93bmxvYWRGaWxlUmVxdWVzdBohLmNvZGV3aXJlLnYxLkRvd25sb2FkRmlsZVJlc3BvbnNlIgOQAgEwARJPCgpVcGxvYWRGaWxlEh4uY29kZXdpcmUudjEuVXBsb2FkRmlsZVJlcXVlc3QaHy5jb2Rld2lyZS52MS5VcGxvYWRGaWxlUmVzcG9uc2UoARJbCg5VcGxvYWRGaWxlUGFydBIiLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVxdWVzdBojLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVzcG9uc2UoARJNCgpXcml0ZUZpbGVzEh4uY29kZXdpcmUudjEuV3JpdGVGaWxlc1JlcXVlc3QaHy5jb2Rld2lyZS52MS5Xcml0ZUZpbGVzUmVzcG9uc2USPgoFTWtkaXISGS5jb2Rld2lyZS52MS5Na2RpclJlcXVlc3QaGi5jb2Rld2lyZS52MS5Na2RpclJlc3BvbnNlEkEKBlJlbW92ZRIaLmNvZGV3aXJlLnYxLlJlbW92ZVJlcXVlc3QaGy5jb2Rld2lyZS52MS5SZW1vdmVSZXNwb25zZUKsAQoPY29tLmNvZGV3aXJlLnYxQglGaWxlUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
+  fileDesc("ChZjb2Rld2lyZS92MS9maWxlLnByb3RvEgtjb2Rld2lyZS52MSJvChBMaXN0RmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXBhZ2Vfc2l6ZRgEIAEoBRISCgpwYWdlX3Rva2VuGAUgASgJIlUKEUxpc3RGaWxlc1Jlc3BvbnNlEicKB2VudHJpZXMYASADKAsyFi5jb2Rld2lyZS52MS5GaWxlRW50cnkSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJInMKCUZpbGVFbnRyeRIMCgRuYW1lGAEgASgJEgwKBHNpemUYAiABKAMSDgoGaXNfZGlyGAMgASgIEgwKBG1vZGUYBCABKA0SLAoIbW9kX3RpbWUYBSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIkcKD1N0YXRGaWxlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDAoEcGF0aBgDIAEoCSI5ChBTdGF0RmlsZVJlc3BvbnNlEiUKBWVudHJ5GAEgASgLMhYuY29kZXdpcmUudjEuRmlsZUVudHJ5IksKE0Rvd25sb2FkRmlsZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiWgoURG93bmxvYWRGaWxlUmVzcG9uc2USJgoEaW5mbxgBIAEoCzIWLmNvZGV3aXJlLnYxLkZpbGVFbnRyeUgAEg8KBWNodW5rGAIgASgMSABCCQoHcGF5bG9hZCJgChFVcGxvYWRGaWxlUmVxdWVzdBIvCgZoZWFkZXIYASABKAsyHS5jb2Rld2lyZS52MS5VcGxvYWRGaWxlSGVhZGVySAASDwoFY2h1bmsYAiABKAxIAEIJCgdwYXlsb2FkIkgKEFVwbG9hZEZpbGVIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiMAoSVXBsb2FkRmlsZVJlc3BvbnNlEgwKBHBhdGgYASABKAkSDAoEc2l6ZRgCIAEoAyJoChVVcGxvYWRGaWxlUGFydFJlcXVlc3QSMwoGaGVhZGVyGAEgASgLMiEuY29kZXdpcmUudjEuVXBsb2FkRmlsZVBhcnRIZWFkZXJIABIPCgVjaHVuaxgCIAEoDEgAQgkKB3BheWxvYWQifwoUVXBsb2FkRmlsZVBhcnRIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSEQoJdXBsb2FkX2lkGAQgASgJEg4KBm9mZnNldBgFIAEoAxIOCgZmaW5pc2gYBiABKAgiWQoWVXBsb2FkRmlsZVBhcnRSZXNwb25zZRIMCgRwYXRoGAEgASgJEhEKCXVwbG9hZF9pZBgCIAEoCRIMCgRzaXplGAMgASgDEhAKCGZpbmlzaGVkGAQgASgIImIKEVdyaXRlRmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIlCgVmaWxlcxgDIAMoCzIWLmNvZGV3aXJlLnYxLldyaXRlRmlsZSIqCglXcml0ZUZpbGUSDAoEcGF0aBgBIAEoCRIPCgdjb250ZW50GAIgASgMIkQKEldyaXRlRmlsZXNSZXNwb25zZRIuCgVmaWxlcxgBIAMoCzIfLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVSZXNwb25zZSJjCgxNa2RpclJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSDwoHcGFyZW50cxgEIAEoCBIMCgRtb2RlGAUgASgNIh0KDU1rZGlyUmVzcG9uc2USDAoEcGF0aBgBIAEoCSJnCg1SZW1vdmVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXJlY3Vyc2l2ZRgEIAEoCBINCgVmb3JjZRgFIAEoCCIQCg5SZW1vdmVSZXNwb25zZSKFAQoPQ29weUZpbGVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIdChVzb3VyY2VfZW52aXJvbm1lbnRfaWQYAiABKAkSEwoLc291cmNlX3BhdGgYAyABKAkSGwoTZGVzdF9lbnZpcm9ubWVudF9pZBgEIAEoCRIRCglkZXN0X3BhdGgYBSABKAkibQoQQ29weUZpbGVQcm9ncmVzcxIZChFieXRlc190cmFuc2ZlcnJlZBgBIAEoAxITCgt0b3RhbF9ieXRlcxgCIAEoAxIpCgVwaGFzZRgDIAEoDjIaLmNvZGV3aXJlLnYxLkNvcHlGaWxlUGhhc2UiggEKEUNvcHlGaWxlQ29tcGxldGVkEhMKC3NvdXJjZV9wYXRoGAEgASgJEhEKCWRlc3RfcGF0aBgCIAEoCRIZChFieXRlc190cmFuc2ZlcnJlZBgDIAEoAxIVCg1zb3VyY2Vfc2hhMjU2GAQgASgJEhMKC2Rlc3Rfc2hhMjU2GAUgASgJIoUBChBDb3B5RmlsZVJlc3BvbnNlEjEKCHByb2dyZXNzGAEgASgLMh0uY29kZXdpcmUudjEuQ29weUZpbGVQcm9ncmVzc0gAEjMKCWNvbXBsZXRlZBgCIAEoCzIeLmNvZGV3aXJlLnYxLkNvcHlGaWxlQ29tcGxldGVkSABCCQoHcGF5bG9hZCpxCg1Db3B5RmlsZVBoYXNlEh8KG0NPUFlfRklMRV9QSEFTRV9VTlNQRUNJRklFRBAAEiAKHENPUFlfRklMRV9QSEFTRV9UUkFOU0ZFUlJJTkcQARIdChlDT1BZX0ZJTEVfUEhBU0VfVkVSSUZZSU5HEAIy0wUKC0ZpbGVTZXJ2aWNlEk8KCUxpc3RGaWxlcxIdLmNvZGV3aXJlLnYxLkxpc3RGaWxlc1JlcXVlc3QaHi5jb2Rld2lyZS52MS5MaXN0RmlsZXNSZXNwb25zZSIDkAIBEkwKCFN0YXRGaWxlEhwuY29kZXdpcmUudjEuU3RhdEZpbGVSZXF1ZXN0Gh0uY29kZXdpcmUudjEuU3RhdEZpbGVSZXNwb25zZSIDkAIBEloKDERvd25sb2FkRmlsZRIgLmNvZGV3aXJlLnYxLkRvd25sb2FkRmlsZVJlcXVlc3QaIS5jb2Rld2lyZS52MS5Eb3dubG9hZEZpbGVSZXNwb25zZSIDkAIBMAESTwoKVXBsb2FkRmlsZRIeLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVSZXF1ZXN0Gh8uY29kZXdpcmUudjEuVXBsb2FkRmlsZVJlc3BvbnNlKAESWwoOVXBsb2FkRmlsZVBhcnQSIi5jb2Rld2lyZS52MS5VcGxvYWRGaWxlUGFydFJlcXVlc3QaIy5jb2Rld2lyZS52MS5VcGxvYWRGaWxlUGFydFJlc3BvbnNlKAESTQoKV3JpdGVGaWxlcxIeLmNvZGV3aXJlLnYxLldyaXRlRmlsZXNSZXF1ZXN0Gh8uY29kZXdpcmUudjEuV3JpdGVGaWxlc1Jlc3BvbnNlEj4KBU1rZGlyEhkuY29kZXdpcmUudjEuTWtkaXJSZXF1ZXN0GhouY29kZXdpcmUudjEuTWtkaXJSZXNwb25zZRJBCgZSZW1vdmUSGi5jb2Rld2lyZS52MS5SZW1vdmVSZXF1ZXN0GhsuY29kZXdpcmUudjEuUmVtb3ZlUmVzcG9uc2USSQoIQ29weUZpbGUSHC5jb2Rld2lyZS52MS5Db3B5RmlsZVJlcXVlc3QaHS5jb2Rld2lyZS52MS5Db3B5RmlsZVJlc3BvbnNlMAFCrAEKD2NvbS5jb2Rld2lyZS52MUIJRmlsZVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
 
 /**
  * @generated from message codewire.v1.ListFilesRequest
@@ -585,6 +585,162 @@ export const RemoveResponseSchema: GenMessage<RemoveResponse> = /*@__PURE__*/
   messageDesc(file_codewire_v1_file, 19);
 
 /**
+ * @generated from message codewire.v1.CopyFileRequest
+ */
+export type CopyFileRequest = Message<"codewire.v1.CopyFileRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string source_environment_id = 2;
+   */
+  sourceEnvironmentId: string;
+
+  /**
+   * @generated from field: string source_path = 3;
+   */
+  sourcePath: string;
+
+  /**
+   * @generated from field: string dest_environment_id = 4;
+   */
+  destEnvironmentId: string;
+
+  /**
+   * @generated from field: string dest_path = 5;
+   */
+  destPath: string;
+};
+
+/**
+ * Describes the message codewire.v1.CopyFileRequest.
+ * Use `create(CopyFileRequestSchema)` to create a new message.
+ */
+export const CopyFileRequestSchema: GenMessage<CopyFileRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 20);
+
+/**
+ * @generated from message codewire.v1.CopyFileProgress
+ */
+export type CopyFileProgress = Message<"codewire.v1.CopyFileProgress"> & {
+  /**
+   * @generated from field: int64 bytes_transferred = 1;
+   */
+  bytesTransferred: bigint;
+
+  /**
+   * @generated from field: int64 total_bytes = 2;
+   */
+  totalBytes: bigint;
+
+  /**
+   * @generated from field: codewire.v1.CopyFilePhase phase = 3;
+   */
+  phase: CopyFilePhase;
+};
+
+/**
+ * Describes the message codewire.v1.CopyFileProgress.
+ * Use `create(CopyFileProgressSchema)` to create a new message.
+ */
+export const CopyFileProgressSchema: GenMessage<CopyFileProgress> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 21);
+
+/**
+ * @generated from message codewire.v1.CopyFileCompleted
+ */
+export type CopyFileCompleted = Message<"codewire.v1.CopyFileCompleted"> & {
+  /**
+   * @generated from field: string source_path = 1;
+   */
+  sourcePath: string;
+
+  /**
+   * @generated from field: string dest_path = 2;
+   */
+  destPath: string;
+
+  /**
+   * @generated from field: int64 bytes_transferred = 3;
+   */
+  bytesTransferred: bigint;
+
+  /**
+   * @generated from field: string source_sha256 = 4;
+   */
+  sourceSha256: string;
+
+  /**
+   * @generated from field: string dest_sha256 = 5;
+   */
+  destSha256: string;
+};
+
+/**
+ * Describes the message codewire.v1.CopyFileCompleted.
+ * Use `create(CopyFileCompletedSchema)` to create a new message.
+ */
+export const CopyFileCompletedSchema: GenMessage<CopyFileCompleted> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 22);
+
+/**
+ * @generated from message codewire.v1.CopyFileResponse
+ */
+export type CopyFileResponse = Message<"codewire.v1.CopyFileResponse"> & {
+  /**
+   * @generated from oneof codewire.v1.CopyFileResponse.payload
+   */
+  payload: {
+    /**
+     * @generated from field: codewire.v1.CopyFileProgress progress = 1;
+     */
+    value: CopyFileProgress;
+    case: "progress";
+  } | {
+    /**
+     * @generated from field: codewire.v1.CopyFileCompleted completed = 2;
+     */
+    value: CopyFileCompleted;
+    case: "completed";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message codewire.v1.CopyFileResponse.
+ * Use `create(CopyFileResponseSchema)` to create a new message.
+ */
+export const CopyFileResponseSchema: GenMessage<CopyFileResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 23);
+
+/**
+ * @generated from enum codewire.v1.CopyFilePhase
+ */
+export enum CopyFilePhase {
+  /**
+   * @generated from enum value: COPY_FILE_PHASE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: COPY_FILE_PHASE_TRANSFERRING = 1;
+   */
+  TRANSFERRING = 1,
+
+  /**
+   * @generated from enum value: COPY_FILE_PHASE_VERIFYING = 2;
+   */
+  VERIFYING = 2,
+}
+
+/**
+ * Describes the enum codewire.v1.CopyFilePhase.
+ */
+export const CopyFilePhaseSchema: GenEnum<CopyFilePhase> = /*@__PURE__*/
+  enumDesc(file_codewire_v1_file, 0);
+
+/**
  * FileService lists and transfers files in a running sandbox environment.
  *
  * @generated from service codewire.v1.FileService
@@ -670,6 +826,18 @@ export const FileService: GenService<{
     methodKind: "unary";
     input: typeof RemoveRequestSchema;
     output: typeof RemoveResponseSchema;
+  },
+  /**
+   * Copies a regular file directly between two running sandbox environments in
+   * the same organization without transiting the caller. Streams live progress
+   * updates and finishes with dual-end SHA-256 verification.
+   *
+   * @generated from rpc codewire.v1.FileService.CopyFile
+   */
+  copyFile: {
+    methodKind: "server_streaming";
+    input: typeof CopyFileRequestSchema;
+    output: typeof CopyFileResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_codewire_v1_file, 0);

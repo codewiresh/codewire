@@ -1997,6 +1997,39 @@ Issue: #5481 (`cw cp` copied one file only and had no `-r`).
   - Local VM: not yet observed.
   - Production: not yet observed.
 
+## `sandbox-cp-direct`: direct sandbox-to-sandbox file copy with `cw cp`
+
+Issue: #9013 (direct sandbox-to-sandbox file transfer with live progress and
+dual-end SHA-256 verification).
+
+- **Entry points:** `cw cp SRC_ENV:PATH DST_ENV:PATH` and `cw cp -r SRC_ENV:DIR DST_ENV:DIR`.
+- **States to exercise:**
+  - direct transfer of a 150+ MiB regular file between two cloud sandboxes in
+    the same organization;
+  - live transfer and verification progress on stderr (plain when piped);
+  - matching source and destination SHA-256 digests verified server-side and
+    printed on stdout;
+  - zero payload bytes transiting the CLI host (`FileService.CopyFile` streams
+    progress frames and the final digest summary only);
+  - missing source path, cross-organization denial, and staging-file cleanup on
+    integrity or write failure.
+- **Driving it:**
+
+  ```sh
+  cw exec --in cp-src sh -c 'head -c 167772160 /dev/urandom > /workspace/big.bin && sha256sum /workspace/big.bin'
+  cw cp cp-src:/workspace/big.bin cp-dst:/workspace/big.bin
+  cw exec --in cp-dst sha256sum /workspace/big.bin
+  ```
+
+- **Proof:**
+  - `cw cp` prints matching `source sha256` and `dest sha256` digests on stdout;
+  - `sha256sum` inside `cp-src` and `cp-dst` match the printed digests;
+  - no `.codewire-upload-*` staging file remains in `cp-dst:/workspace`.
+- **Observed:**
+  - Dev: not yet observed.
+  - Local VM: not yet observed.
+  - Production: not yet observed.
+
 ## `sandbox-rollout`: transfers and API calls across an orchestration rollout
 
 Issue: #4426 (a rollout cut open transfers); the drain shipped in #4445 and

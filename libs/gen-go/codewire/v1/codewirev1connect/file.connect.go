@@ -51,6 +51,8 @@ const (
 	FileServiceMkdirProcedure = "/codewire.v1.FileService/Mkdir"
 	// FileServiceRemoveProcedure is the fully-qualified name of the FileService's Remove RPC.
 	FileServiceRemoveProcedure = "/codewire.v1.FileService/Remove"
+	// FileServiceCopyFileProcedure is the fully-qualified name of the FileService's CopyFile RPC.
+	FileServiceCopyFileProcedure = "/codewire.v1.FileService/CopyFile"
 )
 
 // FileServiceClient is a client for the codewire.v1.FileService service.
@@ -75,6 +77,10 @@ type FileServiceClient interface {
 	// directory tree without following symlinks; when force is true, a missing
 	// path succeeds.
 	Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error)
+	// Copies a regular file directly between two running sandbox environments in
+	// the same organization without transiting the caller. Streams live progress
+	// updates and finishes with dual-end SHA-256 verification.
+	CopyFile(context.Context, *connect.Request[v1.CopyFileRequest]) (*connect.ServerStreamForClient[v1.CopyFileResponse], error)
 }
 
 // NewFileServiceClient constructs a client for the codewire.v1.FileService service. By default, it
@@ -139,6 +145,12 @@ func NewFileServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(fileServiceMethods.ByName("Remove")),
 			connect.WithClientOptions(opts...),
 		),
+		copyFile: connect.NewClient[v1.CopyFileRequest, v1.CopyFileResponse](
+			httpClient,
+			baseURL+FileServiceCopyFileProcedure,
+			connect.WithSchema(fileServiceMethods.ByName("CopyFile")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -152,6 +164,7 @@ type fileServiceClient struct {
 	writeFiles     *connect.Client[v1.WriteFilesRequest, v1.WriteFilesResponse]
 	mkdir          *connect.Client[v1.MkdirRequest, v1.MkdirResponse]
 	remove         *connect.Client[v1.RemoveRequest, v1.RemoveResponse]
+	copyFile       *connect.Client[v1.CopyFileRequest, v1.CopyFileResponse]
 }
 
 // ListFiles calls codewire.v1.FileService.ListFiles.
@@ -194,6 +207,11 @@ func (c *fileServiceClient) Remove(ctx context.Context, req *connect.Request[v1.
 	return c.remove.CallUnary(ctx, req)
 }
 
+// CopyFile calls codewire.v1.FileService.CopyFile.
+func (c *fileServiceClient) CopyFile(ctx context.Context, req *connect.Request[v1.CopyFileRequest]) (*connect.ServerStreamForClient[v1.CopyFileResponse], error) {
+	return c.copyFile.CallServerStream(ctx, req)
+}
+
 // FileServiceHandler is an implementation of the codewire.v1.FileService service.
 type FileServiceHandler interface {
 	ListFiles(context.Context, *connect.Request[v1.ListFilesRequest]) (*connect.Response[v1.ListFilesResponse], error)
@@ -216,6 +234,10 @@ type FileServiceHandler interface {
 	// directory tree without following symlinks; when force is true, a missing
 	// path succeeds.
 	Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error)
+	// Copies a regular file directly between two running sandbox environments in
+	// the same organization without transiting the caller. Streams live progress
+	// updates and finishes with dual-end SHA-256 verification.
+	CopyFile(context.Context, *connect.Request[v1.CopyFileRequest], *connect.ServerStream[v1.CopyFileResponse]) error
 }
 
 // NewFileServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -276,6 +298,12 @@ func NewFileServiceHandler(svc FileServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(fileServiceMethods.ByName("Remove")),
 		connect.WithHandlerOptions(opts...),
 	)
+	fileServiceCopyFileHandler := connect.NewServerStreamHandler(
+		FileServiceCopyFileProcedure,
+		svc.CopyFile,
+		connect.WithSchema(fileServiceMethods.ByName("CopyFile")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.FileService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case FileServiceListFilesProcedure:
@@ -294,6 +322,8 @@ func NewFileServiceHandler(svc FileServiceHandler, opts ...connect.HandlerOption
 			fileServiceMkdirHandler.ServeHTTP(w, r)
 		case FileServiceRemoveProcedure:
 			fileServiceRemoveHandler.ServeHTTP(w, r)
+		case FileServiceCopyFileProcedure:
+			fileServiceCopyFileHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -333,4 +363,8 @@ func (UnimplementedFileServiceHandler) Mkdir(context.Context, *connect.Request[v
 
 func (UnimplementedFileServiceHandler) Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.FileService.Remove is not implemented"))
+}
+
+func (UnimplementedFileServiceHandler) CopyFile(context.Context, *connect.Request[v1.CopyFileRequest], *connect.ServerStream[v1.CopyFileResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.FileService.CopyFile is not implemented"))
 }

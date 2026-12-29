@@ -2418,12 +2418,9 @@ fn env_cp_remote_path_parsing_matches_go() {
     assert_eq!(src, Some(("builder", "/workspace/file.txt")));
     assert_eq!(dst, None);
 
-    assert_eq!(
-        env_cp_remote_paths("one:/a", "two:/b")
-            .unwrap_err()
-            .to_string(),
-        "cannot copy between two remote environments"
-    );
+    let (src, dst) = env_cp_remote_paths("one:/a", "two:/b").unwrap();
+    assert_eq!(src, Some(("one", "/a")));
+    assert_eq!(dst, Some(("two", "/b")));
     assert_eq!(
         env_cp_remote_paths("one.txt", "two.txt")
             .unwrap_err()

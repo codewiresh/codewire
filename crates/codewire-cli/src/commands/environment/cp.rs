@@ -134,10 +134,24 @@ pub(super) async fn handle_unified_environment_cp(
     args: EnvCpArgs,
 ) -> anyhow::Result<()> {
     let (src_remote, dst_remote) = env_cp_remote_paths(&args.src, &args.dst)?;
+    if let (Some((src_env, src_path)), Some((dst_env, dst_path))) = (src_remote, dst_remote) {
+        return handle_direct_sandbox_cp(
+            globals,
+            placement,
+            src_env,
+            src_path,
+            dst_env,
+            dst_path,
+            args.recursive,
+        )
+        .await;
+    }
     let (direction, environment, path) = match (src_remote, dst_remote) {
-        (Some((environment, path)), _) => ("download", environment.to_owned(), path.to_owned()),
+        (Some((environment, path)), None) => ("download", environment.to_owned(), path.to_owned()),
         (None, Some((environment, path))) => ("upload", environment.to_owned(), path.to_owned()),
-        (None, None) => unreachable!("validated copy direction has one remote environment"),
+        (Some(_), Some(_)) | (None, None) => {
+            unreachable!("validated single-remote copy direction")
+        }
     };
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
@@ -356,6 +370,239 @@ async fn resolve_cp_target_with(
         }),
         None => Err(super::lifecycle_output::no_environment_anywhere(target_ref)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_direct_sandbox_cp(
+    globals: &Globals,
+    placement: Option<EnvironmentPlacement>,
+    src_env: &str,
+    src_path: &str,
+    dst_env: &str,
+    dst_path: &str,
+    recursive: bool,
+) -> anyhow::Result<()> {
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    let src_target =
+        resolve_cp_target_with(globals, &paths, &env, placement, src_env, false).await?;
+    let dst_target =
+        resolve_cp_target_with(globals, &paths, &env, placement, dst_env, false).await?;
+
+    match (src_target, dst_target) {
+        (
+            ResolvedCpTarget::Platform {
+                environment_id: src_id,
+                org_id: src_org,
+                client: src_client,
+                ..
+            },
+            ResolvedCpTarget::Platform {
+                environment_id: dst_id,
+                org_id: dst_org,
+                client: dst_client,
+                ..
+            },
+        ) => {
+            let (org_id, client) = match (src_org, dst_org, src_client.or(dst_client)) {
+                (Some(s), Some(d), Some(client)) if s == d => (s, *client),
+                (Some(s), Some(d), _) if s != d => {
+                    anyhow::bail!(
+                        "copy: direct sandbox-to-sandbox transfer requires both sandboxes to be in the same organization"
+                    );
+                }
+                _ => {
+                    let platform = resolve_platform(globals, &paths, &env)?;
+                    let client = codewire_client(&platform)?;
+                    let org_id = match direct_org_id(&platform, globals.org.as_deref()) {
+                        Some(org_id) => org_id,
+                        None => {
+                            let orgs = OrganizationClient::from_client(&platform, client.clone())
+                                .list_orgs()
+                                .await?;
+                            current_org_id(&platform, &orgs)?
+                        }
+                    };
+                    (org_id, client)
+                }
+            };
+            let environment_client = EnvironmentClient::from_client(client);
+            let result = copy_direct_cloud_resolved(
+                &environment_client,
+                &org_id,
+                src_env,
+                &src_id,
+                src_path,
+                dst_env,
+                &dst_id,
+                dst_path,
+                recursive,
+            )
+            .await;
+            match result {
+                Err(error) => {
+                    let error = transfer_failed(error, "copy", src_env, src_path);
+                    Err(crate::commands::explain_not_running(globals, Some(src_env), error).await)
+                }
+                done => done,
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        (ResolvedCpTarget::NativeLocal(src_name), ResolvedCpTarget::NativeLocal(dst_name)) => {
+            copy_direct_local(&src_name, src_path, &dst_name, dst_path, recursive)
+                .await
+                .map_err(|error| transfer_failed(error, "copy", src_env, src_path))
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        _ => anyhow::bail!(
+            "copy: direct sandbox-to-sandbox transfer requires both environments to use the same placement (both cloud or both local)"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn copy_direct_cloud_resolved(
+    environment_client: &EnvironmentClient,
+    org_id: &str,
+    src_label: &str,
+    src_env_id: &str,
+    src_path: &str,
+    dst_label: &str,
+    dst_env_id: &str,
+    dst_path: &str,
+    recursive: bool,
+) -> anyhow::Result<()> {
+    let src_fs = CloudRemoteFs {
+        environment_client,
+        org_id,
+        environment_id: src_env_id,
+    };
+    let dst_fs = CloudRemoteFs {
+        environment_client,
+        org_id,
+        environment_id: dst_env_id,
+    };
+    let caps = transfer::direct::stderr_capabilities();
+    let summary = transfer::direct::copy_direct(
+        &src_fs,
+        &dst_fs,
+        src_label,
+        src_path,
+        dst_label,
+        dst_path,
+        recursive,
+        |file_src, file_dst| async move {
+            let responses = environment_client
+                .copy_environment_file(org_id, src_env_id, &file_src, dst_env_id, &file_dst)
+                .await
+                .context("copy")?;
+            let src_display = format!("{src_label}:{file_src}");
+            let dst_display = format!("{dst_label}:{file_dst}");
+            transfer::direct::consume_copy_stream(
+                &src_display,
+                &dst_display,
+                responses,
+                std::io::stderr(),
+                &caps,
+            )
+            .await
+        },
+    )
+    .await?;
+
+    match summary {
+        transfer::direct::DirectCopySummary::File(result) => {
+            print!(
+                "{}",
+                transfer::direct::format_direct_copy_text(src_label, dst_label, &result)
+            );
+        }
+        transfer::direct::DirectCopySummary::Directory {
+            files,
+            bytes,
+            results,
+        } => {
+            print!(
+                "{}",
+                transfer::direct::format_direct_copy_dir_text(
+                    src_label, src_path, dst_label, dst_path, files, bytes, &results,
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn copy_direct_local(
+    src_name: &str,
+    src_path: &str,
+    dst_name: &str,
+    dst_path: &str,
+    recursive: bool,
+) -> anyhow::Result<()> {
+    let src_client = native_environment_data_client(src_name).await?;
+    let dst_client = native_environment_data_client(dst_name).await?;
+    let src_fs = LocalVmRemoteFs {
+        client: &src_client,
+    };
+    let dst_fs = LocalVmRemoteFs {
+        client: &dst_client,
+    };
+    let dst_env_id = dst_client.environment_id().to_owned();
+    let caps = transfer::direct::stderr_capabilities();
+    let summary = transfer::direct::copy_direct(
+        &src_fs,
+        &dst_fs,
+        src_name,
+        src_path,
+        dst_name,
+        dst_path,
+        recursive,
+        |file_src, file_dst| {
+            let src_client = &src_client;
+            let dst_env_id = dst_env_id.clone();
+            async move {
+                let responses = src_client
+                    .copy_file_stream(file_src.clone(), dst_env_id, file_dst.clone())
+                    .await
+                    .context("copy")?;
+                let src_display = format!("{src_name}:{file_src}");
+                let dst_display = format!("{dst_name}:{file_dst}");
+                transfer::direct::consume_copy_stream(
+                    &src_display,
+                    &dst_display,
+                    responses,
+                    std::io::stderr(),
+                    &caps,
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+
+    match summary {
+        transfer::direct::DirectCopySummary::File(result) => {
+            print!(
+                "{}",
+                transfer::direct::format_direct_copy_text(src_name, dst_name, &result)
+            );
+        }
+        transfer::direct::DirectCopySummary::Directory {
+            files,
+            bytes,
+            results,
+        } => {
+            print!(
+                "{}",
+                transfer::direct::format_direct_copy_dir_text(
+                    src_name, src_path, dst_name, dst_path, files, bytes, &results,
+                )
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn copy_cloud_resolved(

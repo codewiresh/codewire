@@ -105,7 +105,8 @@ pub use codewire_proto::codewire::v1::{
     AccessGrant, AccessPermission, ApiKey, ApiKeyPermissionList, ApplicationPort,
     AttachSessionInput, AttachSessionOpen, AttachSessionRequest, AttachSessionResize,
     AttachSessionResponse, AttachSessionResponseView, AttachSessionStatus,
-    CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateApiKeyRequest,
+    CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CopyFileCompleted,
+    CopyFilePhase, CopyFileProgress, CopyFileRequest, CopyFileResponse, CreateApiKeyRequest,
     CreateApiKeyResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
     CreateInvitationRequest, CreateInvitationResponse, CreateOrganizationRequest,
     CreateOrganizationResponse, CreatePortRequest, CreatePortResponse, CreatePresetRequest,
@@ -241,9 +242,9 @@ pub use codewire_proto::codewire::v1::{
     SecretBasicPresentation, SecretBasicUserPresentation, SecretBinding, SecretHeaderPresentation,
     SecretProjectEnvironment, SelectedByEnvironment, SetProjectEnvironmentSecretRequest,
     SetProjectEnvironmentSecretResponse, WorkloadSecretSource, attach_session_request,
-    attach_session_response, download_file_response, run_request, run_response, secret_binding,
-    stream_exec_response, stream_logs_response, upload_file_part_request, upload_file_request,
-    watch_environment_create_response,
+    attach_session_response, copy_file_response, download_file_response, run_request, run_response,
+    secret_binding, stream_exec_response, stream_logs_response, upload_file_part_request,
+    upload_file_request, watch_environment_create_response,
 };
 pub use codewire_proto::codewire::v1::{
     CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse,

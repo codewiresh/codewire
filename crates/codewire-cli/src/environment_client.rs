@@ -1281,6 +1281,34 @@ impl EnvironmentClient {
         Ok(responses.map_err(display_client_error))
     }
 
+    /// Streams direct sandbox-to-sandbox copy progress and dual-end SHA-256
+    /// verification frames without transiting payload bytes through the CLI.
+    pub async fn copy_environment_file(
+        &self,
+        org_id: &str,
+        source_environment_id: &str,
+        source_path: &str,
+        dest_environment_id: &str,
+        dest_path: &str,
+    ) -> anyhow::Result<
+        impl futures::Stream<Item = anyhow::Result<rpc::CopyFileResponse>> + Send + use<>,
+    > {
+        use futures::TryStreamExt as _;
+        let responses = self
+            .inner
+            .copy_file(rpc::CopyFileRequest {
+                org_id: org_id.to_string(),
+                source_environment_id: source_environment_id.to_string(),
+                source_path: source_path.to_string(),
+                dest_environment_id: dest_environment_id.to_string(),
+                dest_path: dest_path.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(responses.map_err(display_client_error))
+    }
+
     /// Returns metadata for a single remote path, keeping the raw `ClientError`
     /// so callers can distinguish `NotFound` and `Unimplemented`.
     pub async fn stat_environment_file(

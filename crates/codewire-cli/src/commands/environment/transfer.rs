@@ -2,6 +2,7 @@
 //! moves without being held in memory (#3968), and large uploads in
 //! resumable parts (#4373).
 
+pub(crate) mod direct;
 pub(crate) mod directory;
 
 use std::path::{Path, PathBuf};

@@ -32,6 +32,10 @@ service FileService {
   // directory tree without following symlinks; when force is true, a missing
   // path succeeds.
   rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // Copies a regular file directly between two running sandbox environments in
+  // the same organization without transiting the caller. Streams live progress
+  // updates and finishes with dual-end SHA-256 verification.
+  rpc CopyFile(CopyFileRequest) returns (stream CopyFileResponse);
 }
 
 message ListFilesRequest {
@@ -168,3 +172,38 @@ message RemoveRequest {
 }
 
 message RemoveResponse {}
+
+message CopyFileRequest {
+  string org_id = 1;
+  string source_environment_id = 2;
+  string source_path = 3;
+  string dest_environment_id = 4;
+  string dest_path = 5;
+}
+
+enum CopyFilePhase {
+  COPY_FILE_PHASE_UNSPECIFIED = 0;
+  COPY_FILE_PHASE_TRANSFERRING = 1;
+  COPY_FILE_PHASE_VERIFYING = 2;
+}
+
+message CopyFileProgress {
+  int64 bytes_transferred = 1;
+  int64 total_bytes = 2;
+  CopyFilePhase phase = 3;
+}
+
+message CopyFileCompleted {
+  string source_path = 1;
+  string dest_path = 2;
+  int64 bytes_transferred = 3;
+  string source_sha256 = 4;
+  string dest_sha256 = 5;
+}
+
+message CopyFileResponse {
+  oneof payload {
+    CopyFileProgress progress = 1;
+    CopyFileCompleted completed = 2;
+  }
+}
