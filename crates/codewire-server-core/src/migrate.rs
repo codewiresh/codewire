@@ -234,9 +234,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0175.
+    // (which equals the 41-migration history it replaced), 0002 to 0176.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "ced20a30e9204d90f0d2370f89e0e5630b6d4cf0f7bc87d5b3aa9a8ebadb3d0d";
+        "a01187b8e12e74b05aa7a743fabc327af554b190360f73cf08ddd3060199a3d1";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -608,6 +608,8 @@ mod tests {
     const APPLIED_ORCHESTRATION_JOBS_PHASE4_KINDS_CHECKSUM: &str = "8dfee7836b7eb966cd744240212000af5151fa27891d1268a7da52b2ce21a6bec824765704873fb1eb739a756a2138e7";
     // SHA-384 of 0175_nested_kvm_access_requests.sql.
     const APPLIED_NESTED_KVM_ACCESS_REQUESTS_CHECKSUM: &str = "f5e2343e15286d8b4e4fdec3e3363e5ed8dae53fd17b1acce025b104a382c8fc84f07db795294c6226e33b7b4f8dedb8";
+    // SHA-384 of 0176_hosted_snapshot_source_image.sql (#9028).
+    const APPLIED_HOSTED_SNAPSHOT_SOURCE_IMAGE_CHECKSUM: &str = "d128207b3cd6293efdf5e55905b9d831fb10757f965373fc3bee0ec56578e104a1775421e6613822ee61c1e34874bec8";
 
     // Applying the full embedded migration history from an empty database can
     // exceed the 5s production `MIGRATION_LOCK_TIMEOUT` on loaded CI runners,
@@ -1871,6 +1873,7 @@ mod tests {
             (173, APPLIED_HOSTED_SNAPSHOTS_R2_DISK_BACKUP_CHECKSUM),
             (174, APPLIED_ORCHESTRATION_JOBS_PHASE4_KINDS_CHECKSUM),
             (175, APPLIED_NESTED_KVM_ACCESS_REQUESTS_CHECKSUM),
+            (176, APPLIED_HOSTED_SNAPSHOT_SOURCE_IMAGE_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -2040,8 +2043,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 175
-                    && first.iter().map(|migration| migration.0).eq(1..=175)
+                first.len() == 176
+                    && first.iter().map(|migration| migration.0).eq(1..=176)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

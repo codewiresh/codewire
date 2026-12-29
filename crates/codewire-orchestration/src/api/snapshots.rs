@@ -156,16 +156,20 @@ async fn insert_snapshot(
     let inserted = sqlx::query_as::<_, SnapshotRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO hosted_snapshots
              (org_id, created_by, source_environment_id, name, idle_stop_seconds,
-              idle_suspend_seconds, idle_hibernate_seconds, region, cell_id, storage_layout)
+              idle_suspend_seconds, idle_hibernate_seconds, region, cell_id, storage_layout,
+              source_image)
          -- The source's idle stop, suspend, hibernate, immutable (region, cell_id),
-         -- and workspace storage_layout as they are now (#3384, #5529, #6647, #7668, #8023).
+         -- workspace storage_layout, and pinned image as they are now
+         -- (#3384, #5529, #6647, #7668, #8023, #9028).
          VALUES ($1, $2, $3, $4,
                  (SELECT idle_stop_seconds FROM environments WHERE id = $3),
                  (SELECT idle_suspend_seconds FROM environments WHERE id = $3),
                  (SELECT idle_hibernate_seconds FROM environments WHERE id = $3),
                  COALESCE((SELECT region FROM environments WHERE id = $3), 'eu'),
                  COALESCE((SELECT cell_id FROM environments WHERE id = $3), 'eu-1'),
-                 COALESCE((SELECT storage_layout FROM environments WHERE id = $3), 'filesystem'))
+                 COALESCE((SELECT storage_layout FROM environments WHERE id = $3), 'filesystem'),
+                 (SELECT NULLIF(BTRIM(COALESCE(project_spec->>'image', '')), '')
+                    FROM environments WHERE id = $3))
          ON CONFLICT (org_id, created_by, name) DO NOTHING
          RETURNING {COLUMNS}"
     )))

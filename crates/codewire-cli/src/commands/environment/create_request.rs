@@ -265,6 +265,7 @@ pub(crate) fn prepare_platform_env_create(
     if request.preset_id.is_none()
         && request.project_spec.preset.is_empty()
         && request.project_spec.image.is_empty()
+        && args.snapshot.is_none()
     {
         match request.project_spec.repositories.first() {
             Some(repository) if source.path().is_none() => {
@@ -290,6 +291,32 @@ mod tests {
             panic!("expected create command");
         };
         *args
+    }
+
+    #[test]
+    fn snapshot_create_without_image_leaves_image_empty_for_server_resolution() {
+        let args = parse_create_args(&["cw", "--cloud", "create", "--snapshot", "snap-1"]);
+        let (request, provenance) =
+            prepare_platform_env_create(&args, &project_file::ConfigSource::Flags).unwrap();
+        assert_eq!(request.project_spec.image, "");
+        assert!(!provenance.default_image);
+
+        let args_with_image = parse_create_args(&[
+            "cw",
+            "--cloud",
+            "create",
+            "--snapshot",
+            "snap-1",
+            "--image",
+            codewire_workspace_image::PUBLIC_IMAGE,
+        ]);
+        let (request_with_image, _) =
+            prepare_platform_env_create(&args_with_image, &project_file::ConfigSource::Flags)
+                .unwrap();
+        assert_eq!(
+            request_with_image.project_spec.image,
+            codewire_workspace_image::PUBLIC_IMAGE
+        );
     }
 
     #[test]

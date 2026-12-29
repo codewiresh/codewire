@@ -114,10 +114,24 @@ pub(crate) async fn source_snapshot_storage_layout(
     }
 }
 
-/// The image recorded on `snapshot_id`'s source environment when the caller
-/// owns the ready snapshot, falling back to the canonical workspace image if
-/// the source environment row is gone. Used when a snapshot fork omits
-/// `project_spec.image` (such as dashboard forks and SDK restores; #7133).
+/// Whether `image` is empty or an unpinned workspace alias (such as
+/// `"workspace"` sent by older CLIs on `cw --cloud create --snapshot`) that
+/// should inherit the snapshot's captured image instead of moving to the
+/// current default workspace release (#9028).
+pub(super) fn is_unpinned_workspace_alias(image: &str) -> bool {
+    let trimmed = image.trim();
+    trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "workspace" | "codewiresh/workspace" | "ghcr.io/codewiresh/workspace"
+        )
+        || trimmed == crate::sandbox::runtime_images::configured().workspace_repository()
+}
+
+/// The image recorded on `snapshot_id` (falling back to its source environment
+/// row for pre-#9028 snapshots, and to the canonical workspace image if neither
+/// is present). Used when a snapshot create omits `project_spec.image` or sends
+/// an unpinned workspace alias (#7133, #9028).
 pub(super) async fn source_snapshot_image(
     pool: &PgPool,
     org_id: &str,
@@ -125,7 +139,10 @@ pub(super) async fn source_snapshot_image(
     snapshot_id: &str,
 ) -> AppResult<Option<String>> {
     let row: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '')
+        "SELECT COALESCE(
+                    NULLIF(BTRIM(COALESCE(s.source_image, '')), ''),
+                    NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '')
+                )
            FROM hosted_snapshots s
            LEFT JOIN environments e ON e.id = s.source_environment_id
           WHERE s.id = $1 AND s.org_id = $2 AND s.created_by = $3 AND s.state = 'ready'",

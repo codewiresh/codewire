@@ -736,7 +736,20 @@ pub(crate) fn resolve_create_workspace_image(
     placed_on_host: bool,
     source_snapshot_systemd: Option<bool>,
 ) -> String {
-    let normalized = normalize_image_ref(image_ref);
+    let trimmed = image_ref.trim();
+    // A snapshot create carrying a pinned historical workspace digest must keep
+    // that digest instead of being rewritten to the newest workspace release,
+    // which would change root_generation and hide the snapshot's rootfs upperdir (#9028).
+    if source_snapshot_systemd.is_some()
+        && let Some((named, digest)) = trimmed.split_once('@')
+        && digest != codewire_workspace_image::DIGEST
+        && codewire_workspace_image::PREVIOUS_DIGESTS.contains(&digest)
+        && (named == crate::sandbox::runtime_images::configured().workspace_repository()
+            || named == codewire_workspace_image::PUBLIC_REPOSITORY)
+    {
+        return trimmed.to_owned();
+    }
+    let normalized = normalize_image_ref(trimmed);
     let legacy_systemd_upgrade = crate::sandbox::runtime_images::configured()
         .is_legacy_systemd_workspace_image(&normalized)
         && !cfg
@@ -2851,9 +2864,9 @@ pub(crate) use source_snapshot::{
     SnapshotTimeouts, admit_source_snapshot, touch_source_snapshot_last_used,
 };
 use source_snapshot::{
-    apply_source_snapshot_live_shape, fit_disk_to_source_snapshot, source_snapshot_image,
-    source_snapshot_is_systemd, source_snapshot_runtime_profile, source_snapshot_storage_layout,
-    validate_source_snapshot_request,
+    apply_source_snapshot_live_shape, fit_disk_to_source_snapshot, is_unpinned_workspace_alias,
+    source_snapshot_image, source_snapshot_is_systemd, source_snapshot_runtime_profile,
+    source_snapshot_storage_layout, validate_source_snapshot_request,
 };
 
 #[cfg(test)]
@@ -4138,6 +4151,49 @@ credentials: {profile: user/work}
             ),
             canonical
         );
+        // Snapshot creates carrying a pinned historical workspace digest keep
+        // that digest instead of upgrading to the newest release (#9028).
+        let previous_digest = codewire_workspace_image::PREVIOUS_DIGESTS[0];
+        let previous_public = format!(
+            "{}@{previous_digest}",
+            codewire_workspace_image::PUBLIC_REPOSITORY
+        );
+        assert_eq!(
+            resolve_create_workspace_image(
+                &previous_public,
+                &standard_cfg,
+                "standard",
+                false,
+                Some(true),
+            ),
+            previous_public
+        );
+        assert_eq!(
+            resolve_create_workspace_image(
+                &previous_public,
+                &standard_cfg,
+                "standard",
+                false,
+                Some(false),
+            ),
+            previous_public
+        );
+        // Non-snapshot creates still upgrade historical canonical digests.
+        assert_eq!(
+            resolve_create_workspace_image(
+                &previous_public,
+                &standard_cfg,
+                "standard",
+                false,
+                None
+            ),
+            SYSTEMD_IMAGE
+        );
+        assert!(is_unpinned_workspace_alias(""));
+        assert!(is_unpinned_workspace_alias("workspace"));
+        assert!(is_unpinned_workspace_alias("ghcr.io/codewiresh/workspace"));
+        assert!(!is_unpinned_workspace_alias(&previous_public));
+        assert!(!is_unpinned_workspace_alias("python:3.12"));
         // On a `commodity` deployment, canonical creates keep the canonical image (no per-org move).
         let commodity_cfg = SandboxWorkerCfg {
             runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),

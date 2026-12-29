@@ -260,8 +260,8 @@ fn platform_environment_names(
 
 /// `cw --cloud create --snapshot S [--count N]`: each environment is an
 /// ordinary create on a disk restored from the snapshot, with its own identity
-/// and sign-ins. A snapshot holds a disk and no image, so one starts on the
-/// workspace image unless told otherwise.
+/// and sign-ins. When `--image` is omitted, the server resolves the snapshot's
+/// captured image so the restored rootfs stays aligned with its lower image (#9028).
 pub(crate) async fn create_environments_from_platform_snapshot(
     globals: &Globals,
     mut args: EnvCreateArgs,
@@ -298,7 +298,6 @@ pub(crate) async fn create_environments_from_platform_snapshot(
     args.name_prefix = None;
     args.count = 1;
     args.no_file = true;
-    args.image.get_or_insert_with(|| "workspace".to_owned());
     let mut created: Vec<&str> = Vec::new();
     for name in &names {
         let mut one = args.clone();
