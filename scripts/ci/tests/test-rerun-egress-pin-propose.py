@@ -146,17 +146,12 @@ class RerunEgressPinProposeTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(any("::warning::" in m for m in messages))
 
-    def test_deploy_dev_workflow_wires_trigger_after_fp_tag(self) -> None:
+    def test_deploy_dev_workflow_retires_egress_pin_trigger(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         steps = workflow["jobs"]["sign-egress-image"]["steps"]
         names = [s.get("name", "") for s in steps]
-        tag_idx = names.index("Publish the cw-egress fingerprint tag")
-        trigger_idx = names.index("Trigger cw-egress image pin proposal")
-        self.assertGreater(trigger_idx, tag_idx)
-        step = steps[trigger_idx]
-        self.assertTrue(step.get("continue-on-error"))
-        self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
-        self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-egress-pin-propose.py")
+        self.assertIn("Publish the cw-egress fingerprint tag", names)
+        self.assertNotIn("Trigger cw-egress image pin proposal", names)
 
     def test_metal_worker_reruns_when_propose_finished_before_signing(self) -> None:
         api = FakeAPI(
@@ -182,17 +177,12 @@ class RerunEgressPinProposeTest(unittest.TestCase):
         self.assertEqual(api.posts, [])
         self.assertTrue(any("already handled" in m for m in messages))
 
-    def test_deploy_dev_workflow_wires_metal_worker_trigger_after_fp_tag(self) -> None:
+    def test_deploy_dev_workflow_retires_metal_worker_pin_trigger(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         steps = workflow["jobs"]["sign-metal-worker-image"]["steps"]
         names = [s.get("name", "") for s in steps]
-        tag_idx = names.index("Publish the metal-worker fingerprint tag")
-        trigger_idx = names.index("Trigger cw-metal-worker image pin proposal")
-        self.assertGreater(trigger_idx, tag_idx)
-        step = steps[trigger_idx]
-        self.assertTrue(step.get("continue-on-error"))
-        self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
-        self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-metal-worker-pin-propose.py")
+        self.assertIn("Publish the metal-worker fingerprint tag", names)
+        self.assertNotIn("Trigger cw-metal-worker image pin proposal", names)
 
     def test_pod_runtime_reruns_when_propose_finished_before_signing(self) -> None:
         api = FakeAPI(
@@ -218,17 +208,12 @@ class RerunEgressPinProposeTest(unittest.TestCase):
         self.assertEqual(api.posts, [])
         self.assertTrue(any("already handled" in m for m in messages))
 
-    def test_deploy_dev_workflow_wires_pod_runtime_trigger_after_fp_tag(self) -> None:
+    def test_deploy_dev_workflow_retires_pod_runtime_pin_trigger(self) -> None:
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         steps = workflow["jobs"]["sign-pod-runtime-image"]["steps"]
         names = [s.get("name", "") for s in steps]
-        tag_idx = names.index("Publish the pod-runtime fingerprint tag")
-        trigger_idx = names.index("Trigger pod-runtime image pin proposal")
-        self.assertGreater(trigger_idx, tag_idx)
-        step = steps[trigger_idx]
-        self.assertTrue(step.get("continue-on-error"))
-        self.assertEqual(step.get("env", {}).get("GITEA_TOKEN"), "${{ github.token }}")
-        self.assertEqual(step.get("run", "").strip(), "python3 -I -B scripts/ci/deploy/rerun-pod-runtime-pin-propose.py")
+        self.assertIn("Publish the pod-runtime fingerprint tag", names)
+        self.assertNotIn("Trigger pod-runtime image pin proposal", names)
 
 
 if __name__ == "__main__":

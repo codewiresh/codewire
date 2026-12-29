@@ -912,9 +912,9 @@ grep -Fq 'select-protected-rust-cache.sh' <<<"$pod_build_job" &&
 if grep -Eq 'sign-runtime-image-set|cosign|image-tag.sh tag|dispatch-deploy-dev' <<<"$pod_build_job"; then
   fail 'the pod-runtime build signs, tags or dispatches'
 fi
-if [[ "$(grep -cE '^    needs:.*sign-pod-runtime-image' "$WORKFLOW")" -ne 1 ]] \
+if [[ "$(grep -cE '^    needs:.*sign-pod-runtime-image' "$WORKFLOW")" -ne 2 ]] \
     || [[ "$(grep -cE '^    needs:.*build-pod-runtime-image' "$WORKFLOW")" -ne 2 ]]; then
-  fail 'a job other than the pod-runtime sign, hand-on, or additive manifest job waits for the pod-runtime jobs'
+  fail 'a job other than prepare-workspace-disk-inputs, pod-runtime sign, hand-on, or release-manifest waits for the pod-runtime jobs'
 fi
 grep -Fq "if: \${{ steps.verdict.outputs.verified == 'true' }}" <<<"$pod_sign_job" ||
   fail 'the pod-runtime sign job signs without a verified verdict'
@@ -923,10 +923,12 @@ grep -Fq 'CODEWIRE_POD_RUNTIME_CANDIDATE: ${{ needs.build-pod-runtime-image.outp
 source_check_line="$(grep -n 'pod-runtime-image-tag.sh source-digest' <<<"$pod_sign_job" | cut -d: -f1)"
 sign_line="$(grep -n 'sign-runtime-image-set.sh --pod-runtime' <<<"$pod_sign_job" | cut -d: -f1)"
 tag_line="$(grep -n 'pod-runtime-image-tag.sh tag' <<<"$pod_sign_job" | cut -d: -f1)"
-trigger_line="$(grep -n 'rerun-pod-runtime-pin-propose.py' <<<"$pod_sign_job" | cut -d: -f1)"
-[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" && -n "$trigger_line" ]] &&
-  ((source_check_line < sign_line && sign_line < tag_line && tag_line < trigger_line)) ||
-  fail 'the pod-runtime sign job does not check the source tag, then sign, then tag, then trigger pin proposal, in that order'
+[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
+  ((source_check_line < sign_line && sign_line < tag_line)) ||
+  fail 'the pod-runtime sign job does not check the source tag, then sign, then tag, in that order'
+if grep -Fq 'rerun-pod-runtime-pin-propose.py' <<<"$pod_sign_job"; then
+  fail 'the pod-runtime sign job still triggers retired per-commit bot pin proposals (#8904)'
+fi
 # The /dev/kvm device plugin's image (#6202) is built and signed the same way:
 # only on the run that holds the delivery turn, never delivered, and signed
 # only after main CI's verdict, as the build reported it.
@@ -986,10 +988,12 @@ grep -Fq 'CODEWIRE_METAL_WORKER_CANDIDATE: ${{ needs.build-metal-worker-image.ou
 source_check_line="$(grep -n 'metal-worker-image-tag.sh source-digest' <<<"$metal_worker_sign_job" | cut -d: -f1)"
 sign_line="$(grep -n 'sign-runtime-image-set.sh --metal-worker' <<<"$metal_worker_sign_job" | cut -d: -f1)"
 tag_line="$(grep -n 'metal-worker-image-tag.sh tag' <<<"$metal_worker_sign_job" | cut -d: -f1)"
-trigger_line="$(grep -n 'rerun-metal-worker-pin-propose.py' <<<"$metal_worker_sign_job" | cut -d: -f1)"
-[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" && -n "$trigger_line" ]] &&
-  ((source_check_line < sign_line && sign_line < tag_line && tag_line < trigger_line)) ||
-  fail 'the metal-worker sign job does not check the source tag, then sign, then tag, then trigger pin proposal, in that order'
+[[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
+  ((source_check_line < sign_line && sign_line < tag_line)) ||
+  fail 'the metal-worker sign job does not check the source tag, then sign, then tag, in that order'
+if grep -Fq 'rerun-metal-worker-pin-propose.py' <<<"$metal_worker_sign_job"; then
+  fail 'the metal-worker sign job still triggers retired per-commit bot pin proposals (#8904)'
+fi
 # The in-TEE SEV-SNP Trustee custody daemon image (codewire-trustee-custody, #76)
 # is built and signed the same way.
 [[ -n "$trustee_custody_build_job" && -n "$trustee_custody_sign_job" ]] || fail 'the trustee-custody build or sign job is missing'
@@ -1097,12 +1101,18 @@ signers="$(grep -l 'sign-runtime-image-set.sh' "$ROOT"/.gitea/workflows/*.yaml)"
 # waits for it.
 [[ -n "$disk_inputs_job" && -n "$disk_build_job" && -n "$disk_publish_job" && -n "$disk_sign_job" ]] ||
   fail 'a workspace disk job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$disk_inputs_job" &&
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images, sign-pod-runtime-image]' <<<"$disk_inputs_job" &&
   grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$disk_inputs_job" &&
   grep -Fq "needs.deploy-selection.outputs.workspace_disk_image_fingerprint != ''" <<<"$disk_inputs_job" ||
-  fail 'the workspace disk inputs do not wait for the delivery turn, the publish job and a fingerprint'
+  fail 'the workspace disk inputs do not wait for the delivery turn, publish job, sign-pod-runtime-image and a fingerprint'
 grep -Fq 'scripts/ci/images/check-fp-reuse.sh workspace-disk' <<<"$disk_inputs_job" ||
   fail 'the workspace disk inputs do not look for a verified signed disk of these inputs first'
+if grep -Fq 'deployments/k8s/orchestration/pod-runtime-image.digest' <<<"$disk_inputs_job"; then
+  fail 'prepare-workspace-disk-inputs still reads stale pod-runtime-image.digest from git (#8904)'
+fi
+grep -Fq 'pod-runtime-image-tag.sh fp-digest' <<<"$disk_inputs_job" &&
+  grep -Fq 'needs.sign-pod-runtime-image.outputs.signed_ref' <<<"$disk_inputs_job" ||
+  fail 'prepare-workspace-disk-inputs does not resolve pod-runtime from sign-pod-runtime-image or fp-digest'
 verify_line="$(grep -n 'verify-runtime-image-signatures.sh --pod-runtime' <<<"$disk_inputs_job" | cut -d: -f1)"
 pull_line="$(grep -n 'docker pull "$ref"' <<<"$disk_inputs_job" | cut -d: -f1)"
 [[ -n "$verify_line" && -n "$pull_line" ]] && ((verify_line < pull_line)) ||

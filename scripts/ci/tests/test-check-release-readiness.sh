@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly SCRIPT="$ROOT/scripts/ci/release/check-release-readiness.sh"
+readonly ATOMIC_BUNDLE_SCRIPT="$ROOT/scripts/ci/release/verify-dev-atomic-bundle.py"
 readonly CANARY_SCRIPT="$ROOT/scripts/ci/release/check-reliability-canary-health.py"
 readonly SWEEP_RECEIPT_SCRIPT="$ROOT/scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py"
 
@@ -13,6 +14,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 repo="$tmp/repo"
 mkdir -p "$repo/scripts/ci/release" "$repo/scripts/ci/receipts" "$repo/crates/codewire-server-core/migrations"
 install -m 0755 "$SCRIPT" "$repo/scripts/ci/release/check-release-readiness.sh"
+install -m 0755 "$ATOMIC_BUNDLE_SCRIPT" "$repo/scripts/ci/release/verify-dev-atomic-bundle.py"
 install -m 0755 "$CANARY_SCRIPT" "$repo/scripts/ci/release/check-reliability-canary-health.py"
 install -m 0755 "$SWEEP_RECEIPT_SCRIPT" "$repo/scripts/ci/receipts/verify-dev-benchmark-sweep-receipt.py"
 printf 'SELECT 1;\n' >"$repo/crates/codewire-server-core/migrations/0001_init.sql"
@@ -237,7 +239,21 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p == "/api/v1/repos/codewire/deploy/actions/runs/198/jobs":
             send_json([{"id": 1981, "name": "Commit one complete dev release", "status": "success", "attempt": 1}, {"id": 1982, "name": "Run exact-source Dev acceptance smokes", "status": "cancelled", "attempt": 1}])
         elif p == "/api/v1/repos/codewire/deploy/actions/jobs/201/logs":
-            send_text(f"2026-12-03T18:01:00Z Checked out exact Codewire source {sha}\n")
+            if mode == "atomic_v2_api":
+                send_text(
+                    f"2026-12-03T18:01:00Z Checked out exact Codewire source {sha}\n"
+                    f"2026-12-03T18:01:30Z [promote-dev] atomically promoted source {sha} as deploy commit {'a' * 40}\n"
+                )
+            else:
+                send_text(f"2026-12-03T18:01:00Z Checked out exact Codewire source {sha}\n")
+        elif p == "/api/v1/repos/codewire/deploy/raw/environments/dev/release.json":
+            ref = (qs.get("ref") or [""])[0]
+            v2_path = os.path.join(os.path.dirname(port_file), "dev-release-v2-valid.json")
+            if mode == "atomic_v2_api" and ref == "a" * 40 and os.path.isfile(v2_path):
+                with open(v2_path) as rf:
+                    send_text(rf.read())
+            else:
+                self.send_response(404); self.end_headers()
         elif p == "/api/v1/repos/codewire/deploy/actions/jobs/202/logs":
             att = (qs.get("attempt") or ["1"])[0]
             if mode == "prior_attempt_unreadable" and att == "1":
@@ -589,4 +605,144 @@ for bad_case in \
   fi
 done
 
-echo 'test-check-release-readiness: OK (55 cases)'
+# 56-65. Atomic schemaVersion 2 Dev release record bypasses stale bot pin PRs (#8904).
+main_tree="$(git -C "$repo" rev-parse "${main_sha}^{tree}")"
+atomic_v2_valid="$tmp/dev-release-v2-valid.json"
+python3 - "$atomic_v2_valid" "$main_sha" "$main_tree" <<'PY'
+import json, sys
+from pathlib import Path
+out_path, sha, tree = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+repos = {
+    "dashboard": "registry.example.invalid/codewire/dashboard",
+    "derp": "registry.example.invalid/codewire/derp",
+    "daemon": "registry.example.invalid/codewire/daemon",
+    "services": "registry.example.invalid/codewire/services",
+    "mesh": "registry.example.invalid/codewire/mesh",
+    "pod-runtime": "registry.example.invalid/codewire/pod-runtime",
+    "cw-metal-worker": "registry.example.invalid/codewire/metal-worker",
+    "cw-egress": "registry.example.invalid/codewire/egress",
+    "kvm-device-plugin": "registry.example.invalid/codewire/kvm-device-plugin",
+    "workspace": "registry.example.invalid/codewire/workspace",
+    "workspace-disk": "registry.example.invalid/codewire/workspace-disk",
+}
+images = {}
+for idx, (comp, repo_url) in enumerate(repos.items(), start=1):
+    hex_char = f"{idx:x}"
+    entry = {
+        "repository": repo_url,
+        "digest": f"sha256:{hex_char * 64}",
+        "inputFingerprint": hex_char * 64,
+        "builtFromSha": sha,
+        "osScan": (
+            {"status": "not-applicable", "scanner": "none", "dbBuilt": None}
+            if comp == "workspace-disk"
+            else {
+                "status": "pass",
+                "scanner": "47a53e3035dbbd040f3249bd2ac858617a7c8fd7",
+                "dbBuilt": "2026-12-29T06:20:37Z",
+            }
+        ),
+    }
+    if comp == "workspace-disk":
+        entry["diskMetadata"] = {
+            "workspaceImage": f"{repos['workspace']}@sha256:{'a' * 64}",
+            "verityRootHash": "b" * 64,
+            "veritySalt": "c" * 32,
+            "dmVerityRootHash": "d" * 64,
+            "dmVerityDataBlocks": 2297229,
+        }
+    images[comp] = entry
+
+doc = {
+    "schemaVersion": 2,
+    "manifestDigest": f"sha256:{'f' * 64}",
+    "source": {
+        "repository": "codewire/codewire",
+        "sha": sha,
+        "tree": tree,
+        "mainCiRun": 144035,
+    },
+    "images": images,
+}
+out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY
+
+# 56. Valid v2 Dev release record via --dev-release-record passes despite stale bot pins.
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+    --commit "$main_sha" --skip-dev-receipt --no-infra --skip-dev-sweep-receipt \
+    --dev-release-record "$atomic_v2_valid" >/dev/null \
+  || fail_test 'expected valid schemaVersion 2 Dev release record to satisfy runtime pin gate'
+
+# 57. Valid v2 Dev release record via --deploy-dir passes despite stale bot pins.
+mock_deploy="$tmp/mock-deploy"
+mkdir -p "$mock_deploy/environments/dev"
+cp "$atomic_v2_valid" "$mock_deploy/environments/dev/release.json"
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+    --commit "$main_sha" --skip-dev-receipt --no-infra --skip-dev-sweep-receipt \
+    --deploy-dir "$mock_deploy" >/dev/null \
+  || fail_test 'expected valid schemaVersion 2 Dev release record via --deploy-dir to satisfy runtime pin gate'
+
+# 58. Valid v2 Dev release record fetched from Forgejo API in Step 4c passes despite stale bot pins.
+printf 'atomic_v2_api\n' >"$mode_file"
+GITEA_TOKEN=test-token \
+GITHUB_SERVER_URL="http://127.0.0.1:${port}" \
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+    --commit "$main_sha" --infra-dir "$infra" --skip-dev-sweep-receipt >/dev/null \
+  || fail_test 'expected valid schemaVersion 2 Dev release record fetched via Forgejo API to satisfy runtime pin gate'
+
+# 59-64. Fail-closed rejection of tampered / unscanned / wrong-SHA / v1 Dev release records.
+for bad_bundle in \
+  "v1_record:doc['schemaVersion']=1" \
+  "wrong_sha:doc['source']['sha']='1'*40" \
+  "wrong_tree:doc['source']['tree']='2'*40" \
+  "missing_pod_runtime:del doc['images']['pod-runtime']" \
+  "unscanned_metal_worker:doc['images']['cw-metal-worker']['osScan']['status']='fail'" \
+  "unscanned_egress:doc['images']['cw-egress']['osScan']['status']='not-applicable'" \
+  "non_harbor_repo:doc['images']['pod-runtime']['repository']='ghcr.io/codewiresh/pod-runtime'" \
+  "mismatched_disk_ws:doc['images']['workspace-disk']['diskMetadata']['workspaceImage']='registry.example.invalid/codewire/workspace@sha256:'+'0'*64"; do
+  bname="${bad_bundle%%:*}"
+  mutation="${bad_bundle#*:}"
+  bfile="$tmp/bad-v2-${bname}.json"
+  python3 - "$atomic_v2_valid" "$bfile" "$mutation" <<'PY'
+import json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+exec(sys.argv[3], {"doc": doc})
+Path(sys.argv[2]).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY
+  if out="$(CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+     CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+     CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_ok" \
+     bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+       --commit "$main_sha" --skip-dev-receipt --no-infra --skip-dev-sweep-receipt \
+       --dev-release-record "$bfile" 2>&1)"; then
+    fail_test "bad v2 bundle case $bname was unexpectedly accepted: $out"
+  fi
+  if [[ "$out" != *'runtime-pin-stale'* ]]; then
+    fail_test "bad v2 bundle case $bname did not fall back fail-closed to runtime-pin-stale: $out"
+  fi
+done
+
+# 65. Dry-run precheck defers stale bot pins on commits that publish release-manifest:<sha>.
+mkdir -p "$repo/scripts/ci/images"
+printf '#!/usr/bin/env python3\n' >"$repo/scripts/ci/images/publish-release-manifest.py"
+git -C "$repo" add scripts/ci/images/publish-release-manifest.py
+git -C "$repo" -c commit.gpgsign=false commit -q -m "add release manifest publisher"
+manifest_sha="$(git -C "$repo" rev-parse HEAD)"
+CHECK_RELEASE_WORKSPACE_PIN_TOOL="$pin_ok" \
+CHECK_RELEASE_RUNTIME_PINS_TOOL="$runtime_pins_stale" \
+CHECK_RELEASE_SUPPORT_PAIR_TOOL="$pair_fail" \
+  bash "$repo/scripts/ci/release/check-release-readiness.sh" \
+    --commit "$manifest_sha" --dry-run-precheck >/dev/null \
+  || fail_test 'expected dry-run precheck to defer stale runtime pins on atomic-manifest commits'
+
+echo 'test-check-release-readiness: OK (65 cases)'

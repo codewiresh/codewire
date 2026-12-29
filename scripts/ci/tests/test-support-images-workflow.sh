@@ -129,14 +129,16 @@ publish_job="$(sed -n '/^  publish-support-images:/,/^  sign-support-images:/p' 
 sign_job="$(sed -n '/^  sign-support-images:/,/^  publish-confidential-probe:/p' "$WORKFLOW")"
 probe_job="$(sed -n '/^  publish-confidential-probe:/,/^  scan-support-images:/p' "$WORKFLOW")"
 scan_job="$(sed -n '/^  scan-support-images:/,/^  propose-workspace-image-pin:/p' "$WORKFLOW")"
-pin_job="$(sed -n '/^  propose-workspace-image-pin:/,/^  # The cw-egress pin/p' "$WORKFLOW")"
-egress_pin_job="$(sed -n '/^  propose-egress-image-pin:/,/^  # The cw-metal-worker pin/p' "$WORKFLOW")"
-metal_worker_pin_job="$(sed -n '/^  propose-metal-worker-image-pin:/,/^  # The pod-runtime pin/p' "$WORKFLOW")"
-pod_runtime_pin_job="$(sed -n '/^  propose-pod-runtime-image-pin:/,/^  alias-support-pair:/p' "$WORKFLOW")"
+pin_job="$(sed -n '/^  propose-workspace-image-pin:/,/^  alias-support-pair:/p' "$WORKFLOW")"
 alias_job="$(sed -n '/^  alias-support-pair:/,$p' "$WORKFLOW")"
 if grep -Fq 'publish-workspace-systemd' "$WORKFLOW" || grep -Fq 'workspace-systemd' "$WORKFLOW"; then
   fail 'retired separate workspace-systemd job must stay removed from support-images.yaml'
 fi
+for retired_pin_job in propose-egress-image-pin propose-metal-worker-image-pin propose-pod-runtime-image-pin; do
+  if grep -Eq "^  ${retired_pin_job}:" "$WORKFLOW"; then
+    fail "retired per-commit ${retired_pin_job} job must stay removed from support-images.yaml (#8904)"
+  fi
+done
 # Step outputs reach a publisher's script only through env:, never as text
 # interpolated into it. Prints each line that breaks that.
 # A step output may reach an if, a step's environment, or the job's own
@@ -586,9 +588,6 @@ done < <(grep -F 'scan-runtime-image-os.sh' <<<"$scan_job" | sed 's/^ *//')
 if grep -Eq '^    needs: .*scan-support-images' "$WORKFLOW"; then
   fail 'a job waits for the support image scan'
 fi
-# shellcheck disable=SC2016
-grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" "$WORKFLOW" ||
-  fail 'propose-egress-image-pin does not wire CODEWIRE_REQUIRE_OS_SCAN'
 
 # Harbor is the required publication; the GHCR mirror never gates delivery.
 for job_name in publish_job probe_job; do
@@ -1309,58 +1308,13 @@ if grep -qE '/actions/runs/[^ ]*/cancel' "$WORKFLOW"; then
   fail 'a support pair half cancels its own run'
 fi
 
-# The cw-egress pin proposal runs only on main's push, reads only the bot
-# token and the Harbor pull credential, and proposes only through the
-# verifying script (private-docs designs/hosted-egress.md).
-[[ -n "$egress_pin_job" ]] || fail 'the cw-egress pin proposal job is missing'
-grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$egress_pin_job" ||
-  fail 'the cw-egress pin proposal runs on more than main'"'"'s push'
-grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$egress_pin_job" &&
-  grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin' <<<"$egress_pin_job" &&
-  grep -Fq 'scripts/ci/images/propose-egress-image-pin.sh' <<<"$egress_pin_job" ||
-  fail 'the cw-egress pin proposal does not run the verifying proposer as the bot with git signing'
-grep -Fq 'persist-credentials: false' <<<"$egress_pin_job" ||
-  fail 'the cw-egress pin proposal keeps the job token in its checkout'
-if grep -Eq 'sign-runtime-image-set|egress-image-tag.sh tag|build-push|publish-image' <<<"$egress_pin_job"; then
-  fail 'the cw-egress pin proposal builds, signs, tags or publishes'
-fi
-
-# The cw-metal-worker pin proposal (#8109) follows the exact same trust
-# boundary as cw-egress: main push only, bot token + Harbor pull only, and
-# proposes only through the verifying script.
-[[ -n "$metal_worker_pin_job" ]] || fail 'the cw-metal-worker pin proposal job is missing'
-grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$metal_worker_pin_job" ||
-  fail 'the cw-metal-worker pin proposal runs on more than main'"'"'s push'
-grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$metal_worker_pin_job" &&
-  grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin' <<<"$metal_worker_pin_job" &&
-  grep -Fq 'scripts/ci/images/propose-metal-worker-image-pin.sh' <<<"$metal_worker_pin_job" ||
-  fail 'the cw-metal-worker pin proposal does not run the verifying proposer as the bot with git signing'
-grep -Fq 'persist-credentials: false' <<<"$metal_worker_pin_job" ||
-  fail 'the cw-metal-worker pin proposal keeps the job token in its checkout'
-# shellcheck disable=SC2016
-grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" <<<"$metal_worker_pin_job" ||
-  fail 'propose-metal-worker-image-pin does not wire CODEWIRE_REQUIRE_OS_SCAN'
-if grep -Eq 'sign-runtime-image-set|metal-worker-image-tag.sh tag|build-push|publish-image' <<<"$metal_worker_pin_job"; then
-  fail 'the cw-metal-worker pin proposal builds, signs, tags or publishes'
-fi
-
-# The pod-runtime pin proposal (#8109) follows the exact same trust boundary as
-# cw-egress and cw-metal-worker: main push only, bot token + Harbor pull only,
-# and proposes only through the verifying script.
-[[ -n "$pod_runtime_pin_job" ]] || fail 'the pod-runtime pin proposal job is missing'
-grep -Fq "    if: \${{ github.event_name == 'push' }}" <<<"$pod_runtime_pin_job" ||
-  fail 'the pod-runtime pin proposal runs on more than main'"'"'s push'
-grep -Fq 'scripts/ci/setup/fetch-openbao-workspace-pin-bot-token.sh' <<<"$pod_runtime_pin_job" &&
-  grep -Fq 'scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-pin' <<<"$pod_runtime_pin_job" &&
-  grep -Fq 'scripts/ci/images/propose-pod-runtime-image-pin.sh' <<<"$pod_runtime_pin_job" ||
-  fail 'the pod-runtime pin proposal does not run the verifying proposer as the bot with git signing'
-grep -Fq 'persist-credentials: false' <<<"$pod_runtime_pin_job" ||
-  fail 'the pod-runtime pin proposal keeps the job token in its checkout'
-# shellcheck disable=SC2016
-grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" <<<"$pod_runtime_pin_job" ||
-  fail 'propose-pod-runtime-image-pin does not wire CODEWIRE_REQUIRE_OS_SCAN'
-if grep -Eq 'sign-runtime-image-set|pod-runtime-image-tag.sh tag|build-push|publish-image' <<<"$pod_runtime_pin_job"; then
-  fail 'the pod-runtime pin proposal builds, signs, tags or publishes'
-fi
+# Per-commit runtime-image bot pin jobs (cw-egress, cw-metal-worker,
+# pod-runtime) are retired (#8904): Dev and Production pin those images
+# atomically via release-manifest:<source_sha>.
+for retired_script in propose-egress-image-pin.sh propose-metal-worker-image-pin.sh propose-pod-runtime-image-pin.sh; do
+  if grep -Fq "$retired_script" "$WORKFLOW"; then
+    fail "support-images.yaml still invokes retired per-commit pin proposer $retired_script"
+  fi
+done
 
 echo 'support-image workflow contract: OK'

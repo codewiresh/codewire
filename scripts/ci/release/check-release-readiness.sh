@@ -5,9 +5,18 @@
 # Checks (fail-closed):
 #   1. Candidate is a 40-char SHA on main.
 #   2. Workspace image pin is fresh and multi-platform (workspace-image-pin.py --release).
-#   2b. cw-metal-worker and pod-runtime image pins are fresh relative to their
-#       source inputs on main (check-runtime-image-pins.py; bypassable only via
-#       --allow-stale-runtime-pins).
+#   2b. Atomic verified runtime bundle or fresh runtime image pins (#8904):
+#       - When a valid schemaVersion 2 Dev release record for the exact
+#         candidate commit is present (--dev-release-record, --deploy-dir, or
+#         fetched from codewire/deploy in step 4), release cuts do not block on
+#         stale cw-metal-worker / pod-runtime bot pin PRs in codewire/codewire
+#         (digest files in codewire/codewire remain for self-host/local defaults).
+#       - Under --dry-run-precheck on commits that publish release-manifest:<sha>
+#         (scripts/ci/images/publish-release-manifest.py present), stale
+#         cw-metal-worker / pod-runtime git pins warn instead of blocking dry-run
+#         builders; full readiness verifies the Dev release record fail-closed.
+#       - Otherwise fails closed on stale cw-metal-worker / pod-runtime pins
+#         (check-runtime-image-pins.py; bypassable only via --allow-stale-runtime-pins).
 #   3. (Full mode, skipped under --dry-run-precheck):
 #      - Published support pair (base + workspace, amd64 + arm64) exists
 #        (verify-release-support-pair.sh; requires ghcr.io:443 egress, unavailable
@@ -67,6 +76,10 @@ Options:
                        Allow recent non-ok Dev canary checks while enforcing Production health
   --allow-stale-runtime-pins
                        Warn instead of failing when cw-metal-worker or pod-runtime pins lag source inputs
+  --dev-release-record PATH
+                       Path to Dev environments/dev/release.json to verify the
+                       atomic schemaVersion 2 runtime bundle (env: CHECK_RELEASE_DEV_RELEASE_RECORD)
+  --deploy-dir DIR     Check Dev environments/dev/release.json in a local codewire/deploy checkout
   --dev-soak-summary PATH
                        Require a passing ComputeSDK-parity Dev rollout-soak summary JSON
   --run-dev-soak       Run live ComputeSDK-parity Dev soak + concurrent burst gate via with-dev-smoke-auth.sh
@@ -104,6 +117,8 @@ skip_canary_health=false
 allow_recent_canary_failure=false
 allow_recent_dev_canary_failure=false
 allow_stale_runtime_pins=false
+dev_release_record="${CHECK_RELEASE_DEV_RELEASE_RECORD:-}"
+deploy_dir=''
 dev_soak_summary=''
 run_dev_soak=false
 dev_soak_duration='30'
@@ -161,6 +176,16 @@ while [[ $# -gt 0 ]]; do
     --allow-stale-runtime-pins)
       allow_stale_runtime_pins=true
       shift
+      ;;
+    --dev-release-record)
+      [[ $# -ge 2 ]] || fail '--dev-release-record requires a file path'
+      dev_release_record="$2"
+      shift 2
+      ;;
+    --deploy-dir)
+      [[ $# -ge 2 ]] || fail '--deploy-dir requires a directory path'
+      deploy_dir="$2"
+      shift 2
       ;;
     --dev-soak-summary)
       [[ $# -ge 2 ]] || fail '--dev-soak-summary requires a file path'
@@ -235,24 +260,66 @@ python3 "$workspace_pin_tool" --root "$ROOT" check --commit "$commit" --release 
   || fail "workspace image pin is stale or single-arch at $commit; land the proposed workspace pin first"
 ok "workspace image pin fresh and multi-platform at ${commit:0:12}"
 
-# 2b. Fresh cw-metal-worker and pod-runtime image pins.
-runtime_pins_tool="${CHECK_RELEASE_RUNTIME_PINS_TOOL:-$ROOT/scripts/ci/release/check-runtime-image-pins.py}"
-runtime_pins_args=(--root "$ROOT" --commit "$commit")
-if [[ "$allow_stale_runtime_pins" = true ]]; then
-  runtime_pins_args+=(--allow-stale)
+# 2b. Atomic verified runtime bundle helper (#8904).
+commit_tree="$(git -C "$ROOT" rev-parse "${commit}^{tree}" 2>/dev/null)" \
+  || fail "cannot resolve tree SHA for $commit"
+atomic_bundle_tool="${CHECK_RELEASE_ATOMIC_BUNDLE_TOOL:-$ROOT/scripts/ci/release/verify-dev-atomic-bundle.py}"
+atomic_bundle_verified=false
+atomic_bundle_detail=''
+
+verify_atomic_bundle_file() {
+  local record_path="$1"
+  [[ -f "$record_path" ]] || return 1
+  local out=''
+  if out="$(python3 -B "$atomic_bundle_tool" \
+    --commit "$commit" \
+    --source-tree "$commit_tree" \
+    --release-record "$record_path" 2>&1)"; then
+    atomic_bundle_verified=true
+    atomic_bundle_detail="${out#dev-atomic-bundle: OK: }"
+    return 0
+  fi
+  return 1
+}
+
+if [[ -n "$dev_release_record" ]]; then
+  verify_atomic_bundle_file "$dev_release_record" || true
+elif [[ -n "$deploy_dir" ]]; then
+  verify_atomic_bundle_file "$deploy_dir/environments/dev/release.json" || true
 fi
-if ! python3 "$runtime_pins_tool" "${runtime_pins_args[@]}"; then
-  fail "cw-metal-worker or pod-runtime image pin is stale at $commit (runtime-pin-stale); land the pending pin PRs or pass --allow-stale-runtime-pins"
-fi
-if [[ "$allow_stale_runtime_pins" = true ]]; then
-  ok "runtime image pins checked at ${commit:0:12} (--allow-stale-runtime-pins enabled)"
-else
-  ok "cw-metal-worker and pod-runtime image pins fresh at ${commit:0:12}"
-fi
+
+check_runtime_pins_fallback() {
+  local allow_stale="$1"
+  local runtime_pins_tool="${CHECK_RELEASE_RUNTIME_PINS_TOOL:-$ROOT/scripts/ci/release/check-runtime-image-pins.py}"
+  local -a runtime_pins_args=(--root "$ROOT" --commit "$commit")
+  if [[ "$allow_stale" = true ]]; then
+    runtime_pins_args+=(--allow-stale)
+  fi
+  if ! python3 "$runtime_pins_tool" "${runtime_pins_args[@]}"; then
+    fail "cw-metal-worker or pod-runtime image pin is stale at $commit (runtime-pin-stale); land the pending pin PRs, promote a verified schemaVersion 2 Dev release record, or pass --allow-stale-runtime-pins"
+  fi
+  if [[ "$allow_stale" = true ]]; then
+    ok "runtime image pins checked at ${commit:0:12} (stale check deferred)"
+  else
+    ok "cw-metal-worker and pod-runtime image pins fresh at ${commit:0:12}"
+  fi
+}
 
 # --dry-run-precheck runs on untrusted-light runners without ghcr.io egress,
 # so stop here before registry and Forgejo API checks.
 if [[ "$dry_run_precheck" = true ]]; then
+  if [[ "$atomic_bundle_verified" = true ]]; then
+    ok "atomic verified runtime bundle present in Dev release record ($atomic_bundle_detail)"
+  elif [[ "$allow_stale_runtime_pins" = true ]]; then
+    check_runtime_pins_fallback true
+  elif git -C "$ROOT" cat-file -e "${commit}:scripts/ci/images/publish-release-manifest.py" 2>/dev/null; then
+    # Commits on the atomic OCI release-manifest path pin runtime images via
+    # release-manifest:<source_sha> in Dev/Prod; keep self-host pin files
+    # syntactically valid here and verify the Dev release record in full mode.
+    check_runtime_pins_fallback true
+  else
+    check_runtime_pins_fallback false
+  fi
   printf 'release-readiness: PASS (dry-run precheck) for %s\n' "$commit"
   exit 0
 fi
@@ -474,6 +541,23 @@ if [[ "$skip_dev_receipt" = false ]]; then
     fi
   fi
   ok "Dev promote-dev run $dev_run_id accepted exact commit ${commit:0:12} (pod-continuity held)"
+
+  # 4c. Check the Dev release record for an atomic schemaVersion 2 runtime bundle (#8904).
+  if [[ "$atomic_bundle_verified" = false ]]; then
+    dev_deploy_commit="$(sed -nE "s/^[0-9T:.-]+Z \[promote-dev\] (atomically promoted source|source) ${commit} (as|already equals) deploy commit ([0-9a-f]{40})\$/\3/p" "$tmp/dev-c-${dev_run_id}.clean" | tail -n 1)"
+    dev_release_ref="${dev_deploy_commit:-main}"
+    if api_get "$deploy_repo" "/raw/environments/dev/release.json?ref=${dev_release_ref}" "$tmp/dev-release.json"; then
+      verify_atomic_bundle_file "$tmp/dev-release.json" || true
+    fi
+  fi
+fi
+
+# 4d. Runtime image pins: satisfied by the verified atomic v2 Dev release record,
+# or fall back fail-closed to check-runtime-image-pins.py for legacy v1 commits.
+if [[ "$atomic_bundle_verified" = true ]]; then
+  ok "atomic verified runtime bundle present in Dev release record ($atomic_bundle_detail; skipping stale codewire/codewire runtime pin check)"
+else
+  check_runtime_pins_fallback "$allow_stale_runtime_pins"
 fi
 
 # 5. Infra credential-database migration SHA-384 pins.

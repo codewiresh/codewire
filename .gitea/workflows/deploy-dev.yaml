@@ -1077,16 +1077,6 @@ jobs:
           scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
           echo "signed_ref=$CODEWIRE_EGRESS_CANDIDATE" >>"$GITHUB_OUTPUT"
 
-      # Trigger support-images.yaml's pin proposal immediately after the
-      # verified fp- tag is published, keeping the bot token bound solely to
-      # support-images.yaml on push to main (zero trust widening).
-      - name: Trigger cw-egress image pin proposal
-        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          GITEA_TOKEN: ${{ github.token }}
-        run: python3 -I -B scripts/ci/deploy/rerun-egress-pin-propose.py
-
   # The /dev/kvm device plugin's own image (#6202) is built and signed here and
   # never delivered, exactly as cw-egress is: only a merged pin in
   # deployments/k8s/kvm-device-plugin/image.digest decides what a deployment
@@ -1425,16 +1415,6 @@ jobs:
           set -euo pipefail
           scripts/ci/images/metal-worker-image-tag.sh tag "$CODEWIRE_METAL_WORKER_CANDIDATE" "$CODEWIRE_METAL_WORKER_FINGERPRINT"
           echo "signed_ref=$CODEWIRE_METAL_WORKER_CANDIDATE" >>"$GITHUB_OUTPUT"
-
-      # Trigger support-images.yaml's pin proposal immediately after the
-      # verified fp- tag is published, keeping the bot token bound solely to
-      # support-images.yaml on push to main (zero trust widening).
-      - name: Trigger cw-metal-worker image pin proposal
-        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          GITEA_TOKEN: ${{ github.token }}
-        run: python3 -I -B scripts/ci/deploy/rerun-metal-worker-pin-propose.py
 
   # The in-TEE SEV-SNP Trustee custody daemon image (`codewire-trustee-custody`,
   # #76) is built and signed here and never delivered, exactly as cw-egress,
@@ -1867,16 +1847,6 @@ jobs:
           scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
           echo "signed_ref=$CODEWIRE_POD_RUNTIME_CANDIDATE" >>"$GITHUB_OUTPUT"
 
-      # Trigger support-images.yaml's pin proposal immediately after the
-      # verified fp- tag is published, keeping the bot token bound solely to
-      # support-images.yaml on push to main (zero trust widening).
-      - name: Trigger pod-runtime image pin proposal
-        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          GITEA_TOKEN: ${{ github.token }}
-        run: python3 -I -B scripts/ci/deploy/rerun-pod-runtime-pin-propose.py
-
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then
   # pushed and signed here, and never delivered: only a merged pin of
@@ -1891,8 +1861,8 @@ jobs:
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
-    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.workspace_disk_image_fingerprint != '' }}
+    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images, sign-pod-runtime-image]
+    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.workspace_disk_image_fingerprint != '' && (needs.sign-pod-runtime-image.result == 'success' || needs.sign-pod-runtime-image.result == 'skipped') }}
     outputs:
       inputs_sha256: ${{ steps.pack.outputs.sha256 }}
     env:
@@ -1959,14 +1929,23 @@ jobs:
           shred -u -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws" 2>/dev/null ||
             rm -f -- "$RUNNER_TEMP/codewire-sccache-r2-protected.aws"
 
-      # The disk boots over the runtime of the signed pod-runtime image this
-      # source pins, checked against main CI's signature before it is pulled,
-      # with the job's pull-only Harbor identity in a private Docker config.
-      - name: Take the runtime from the pinned, signed pod-runtime image
+      # The disk boots over the runtime of this commit's verified, signed
+      # pod-runtime image (from this run's sign job or its fp- tag, #8904),
+      # checked against main CI's signature before it is pulled, with the
+      # job's pull-only Harbor identity in a private Docker config.
+      - name: Take the runtime from the verified, signed pod-runtime image
         if: ${{ steps.existing.outputs.state == 'absent' }}
+        env:
+          CODEWIRE_POD_RUNTIME_SIGNED_REF: ${{ needs.sign-pod-runtime-image.outputs.signed_ref }}
+          CODEWIRE_POD_RUNTIME_FINGERPRINT: ${{ needs.deploy-selection.outputs.pod_runtime_image_fingerprint }}
         run: |
           set -euo pipefail
-          ref="${CODEWIRE_IMAGE_REGISTRY:?}/codewire/pod-runtime@$(<deployments/k8s/orchestration/pod-runtime-image.digest)"
+          if [[ -n "${CODEWIRE_POD_RUNTIME_SIGNED_REF:-}" ]]; then
+            ref="$CODEWIRE_POD_RUNTIME_SIGNED_REF"
+          else
+            digest="$(scripts/ci/images/pod-runtime-image-tag.sh fp-digest "${CODEWIRE_POD_RUNTIME_FINGERPRINT:?}")"
+            ref="${CODEWIRE_IMAGE_REGISTRY:?}/codewire/pod-runtime@${digest}"
+          fi
           scripts/ci/images/verify-runtime-image-signatures.sh --pod-runtime "$ref" \
             scripts/ci/trust/codewire-runtime-signing.pub >/dev/null
           work="$GITHUB_WORKSPACE/.local-runtime/disk-runtime"
