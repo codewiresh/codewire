@@ -1657,31 +1657,33 @@ prune_fp="$prune_root/build/targets/archive/debug/.fingerprint"
 prune_darwin="$prune_root/build/targets/darwin/aarch64-apple-darwin/debug/deps"
 mkdir -p "$prune_deps" "$prune_fp" "$prune_darwin" "$prune_root/build/targets/archive/cargo-timings"
 printf '1\n' >"$prune_root/build/targets/archive/.build-once-epoch"
+prune_base_ts="$(($(date +%s) - 3600))"
 for idx in 1 2 3 4; do
+  prune_ts="$((prune_base_ts + idx))"
   h="$(printf '%016x' "$idx")"
   printf 'bin%s' "$idx" >"$prune_deps/codewire_orchestration-$h"
   chmod +x "$prune_deps/codewire_orchestration-$h"
   printf 'dep%s' "$idx" >"$prune_deps/codewire_orchestration-$h.d"
   mkdir -p "$prune_fp/codewire-orchestration-$h"
   printf 'fp%s' "$idx" >"$prune_fp/codewire-orchestration-$h/dep-test-bin"
-  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/codewire_orchestration-$h"
+  touch -d "@$prune_ts" "$prune_deps/codewire_orchestration-$h"
 
   lh="$(printf '1%015x' "$idx")"
   printf 'rlib%s' "$idx" >"$prune_deps/libcodewire_server_core-$lh.rlib"
   printf 'dep%s' "$idx" >"$prune_deps/libcodewire_server_core-$lh.d"
   mkdir -p "$prune_fp/codewire-server-core-$lh"
   printf 'fp%s' "$idx" >"$prune_fp/codewire-server-core-$lh/dep-lib"
-  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/libcodewire_server_core-$lh.rlib"
+  touch -d "@$prune_ts" "$prune_deps/libcodewire_server_core-$lh.rlib"
 
   tph="$(printf '2%015x' "$idx")"
   printf 'serde%s' "$idx" >"$prune_deps/libserde-$tph.rlib"
-  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_deps/libserde-$tph.rlib"
+  touch -d "@$prune_ts" "$prune_deps/libserde-$tph.rlib"
 
   printf 'rmeta%s' "$idx" >"$prune_darwin/libcodewire_cli-$lh.rmeta"
-  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_darwin/libcodewire_cli-$lh.rmeta"
+  touch -d "@$prune_ts" "$prune_darwin/libcodewire_cli-$lh.rmeta"
 
   printf '<html>%s</html>' "$idx" >"$prune_root/build/targets/archive/cargo-timings/cargo-timing-000$idx.html"
-  touch -d "2026-12-27 12:00:0$idx UTC" "$prune_root/build/targets/archive/cargo-timings/cargo-timing-000$idx.html"
+  touch -d "@$prune_ts" "$prune_root/build/targets/archive/cargo-timings/cargo-timing-000$idx.html"
 done
 BUILD_ONCE_ROOT="$prune_root" BUILD_ONCE_TEST_STOP_AFTER_TARGETS=1 \
   BUILD_ONCE_DF="$work/fake-df" FAKE_DF_TARGETS="$prune_root/build/targets" \
