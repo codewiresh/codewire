@@ -217,6 +217,9 @@ pub(crate) struct ManagedVm {
     pub(crate) direct_sleep: crate::manager_sleep::DirectSleepTracker,
     /// Active host-side `<vsock_socket>_7785` Sandbox API proxy task (#8587).
     pub(crate) api_proxy: Option<crate::api_proxy::MetalApiProxyHandle>,
+    /// Last applied `virtio-balloon` target size (MiB) from the closed-loop
+    /// memory reclaimer (#9046). Always `0` for confidential SEV-SNP VMs.
+    pub(crate) balloon_target_mib: u32,
 }
 
 pub(crate) struct LaunchingVm {
@@ -1021,9 +1024,10 @@ impl MetalVmManager {
         let _ = self.refresh_effective_total_memory_mib();
         let pressure = self.cgroups.worker_memory_pressure();
         self.memory_budget_metrics.record_pressure(pressure);
-        let (effective_ratio, _) = self
-            .memory_budget()
-            .effective_overcommit_ratio(false, pressure);
+        let budget = self.memory_budget();
+        self.memory_budget_metrics
+            .set_spillover_active(budget.is_spillover_active(pressure));
+        let (effective_ratio, _) = budget.effective_overcommit_ratio(false, pressure);
         self.memory_budget_metrics
             .set_effective_overcommit_ratio(effective_ratio);
         let memory_budget_metrics = self.memory_budget_metrics.render_prometheus()?;
@@ -1255,11 +1259,25 @@ impl MetalVmManager {
         let pressure = self.cgroups.worker_memory_pressure();
         self.memory_budget_metrics.record_pressure(pressure);
         let budget = self.memory_budget();
+        let spillover = budget.is_spillover_active(pressure);
+        self.memory_budget_metrics.set_spillover_active(spillover);
         if !budget.real_rss_within_admission_bound(pressure) {
+            if spillover {
+                self.memory_budget_metrics.record_spillover_rejection();
+            }
             if let Some((ref key, credit_mib)) = acquired_credit {
                 self.release_warm_standby_credit(key, credit_mib);
             }
             self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            if spillover {
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "memory spillover active on {}: real cgroup RSS ({} MiB) reached {}% of ceiling ({} MiB)",
+                    self.config.node_name,
+                    pressure.memory_current_mib.unwrap_or(0),
+                    crate::memory_budget::MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT,
+                    effective_total_mib,
+                )));
+            }
             return Err(WorkerError::CapacityExhausted(format!(
                 "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",
                 pressure.memory_current_mib.unwrap_or(0),
@@ -2135,6 +2153,7 @@ impl MetalVmManager {
             session.cancel_and_abort();
         }
         let handle = vm.vmm.take();
+        vm.balloon_target_mib = 0;
         Ok(StopVmAcquisition::Acquired {
             record: vm.record.clone(),
             handle,
@@ -2455,6 +2474,7 @@ impl MetalVmManager {
                     } else {
                         vm.uffd_session = uffd_session.take();
                         vm.vmm = Some(handle.clone());
+                        vm.balloon_target_mib = 0;
                         vm.api_proxy = self.spawn_vm_api_proxy(
                             vm_id,
                             &vm.vm_state_dir,

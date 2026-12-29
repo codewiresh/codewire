@@ -20,6 +20,12 @@ pub const MEMORY_PSI_SOME_AVG10_BPS_METRIC: &str = "metal_worker_memory_psi_some
 pub const MEMORY_OVERCOMMIT_CLAMPS_TOTAL_METRIC: &str =
     "metal_worker_memory_overcommit_clamps_total";
 pub const MEMORY_LIMIT_REFRESHES_TOTAL_METRIC: &str = "metal_worker_memory_limit_refreshes_total";
+pub const MEMORY_SPILLOVER_ACTIVE_METRIC: &str = "metal_worker_memory_spillover_active";
+pub const MEMORY_SPILLOVER_REJECTIONS_TOTAL_METRIC: &str =
+    "metal_worker_memory_spillover_rejections_total";
+pub const BALLOON_RECLAIM_CYCLES_TOTAL_METRIC: &str = "metal_worker_balloon_reclaim_cycles_total";
+pub const BALLOON_ADJUSTMENTS_TOTAL_METRIC: &str = "metal_worker_balloon_adjustments_total";
+pub const BALLOON_RECLAIMED_MIB_METRIC: &str = "metal_worker_balloon_reclaimed_mib";
 
 /// Bounded-cardinality Prometheus registry for `cw-metal-worker` memory budget
 /// and overcommit admission telemetry.
@@ -32,6 +38,11 @@ pub struct MemoryBudgetMetrics {
     memory_psi_some_avg10_bps: IntGauge,
     overcommit_clamps_total: IntCounterVec,
     limit_refreshes_total: IntCounter,
+    spillover_active: IntGauge,
+    spillover_rejections_total: IntCounter,
+    balloon_reclaim_cycles_total: IntCounterVec,
+    balloon_adjustments_total: IntCounterVec,
+    balloon_reclaimed_mib: IntGauge,
 }
 
 impl MemoryBudgetMetrics {
@@ -76,6 +87,37 @@ impl MemoryBudgetMetrics {
             "Total times dynamic memory.max / meminfo refresh updated effective_total_memory_mib",
         ))
         .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
+        let spillover_active = IntGauge::with_opts(Opts::new(
+            MEMORY_SPILLOVER_ACTIVE_METRIC,
+            "1 when enclosing worker cgroup RSS reached the 82% spillover admission threshold, 0 otherwise",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
+        let spillover_rejections_total = IntCounter::with_opts(Opts::new(
+            MEMORY_SPILLOVER_REJECTIONS_TOTAL_METRIC,
+            "Total active VM placements or positive resizes rejected because host RSS reached the spillover threshold",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
+        let balloon_reclaim_cycles_total = IntCounterVec::new(
+            Opts::new(
+                BALLOON_RECLAIM_CYCLES_TOTAL_METRIC,
+                "Total closed-loop virtio-balloon reclaimer cycles by host pressure zone",
+            ),
+            &["zone"],
+        )
+        .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
+        let balloon_adjustments_total = IntCounterVec::new(
+            Opts::new(
+                BALLOON_ADJUSTMENTS_TOTAL_METRIC,
+                "Total virtio-balloon resize operations by direction and result",
+            ),
+            &["direction", "result"],
+        )
+        .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
+        let balloon_reclaimed_mib = IntGauge::with_opts(Opts::new(
+            BALLOON_RECLAIMED_MIB_METRIC,
+            "Total active virtio-balloon inflation target in MiB across supervised non-confidential VMs",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register memory budget metric: {err}")))?;
 
         for collector in [
             Box::new(effective_total_mib.clone()) as Box<dyn prometheus::core::Collector>,
@@ -85,6 +127,11 @@ impl MemoryBudgetMetrics {
             Box::new(memory_psi_some_avg10_bps.clone()),
             Box::new(overcommit_clamps_total.clone()),
             Box::new(limit_refreshes_total.clone()),
+            Box::new(spillover_active.clone()),
+            Box::new(spillover_rejections_total.clone()),
+            Box::new(balloon_reclaim_cycles_total.clone()),
+            Box::new(balloon_adjustments_total.clone()),
+            Box::new(balloon_reclaimed_mib.clone()),
         ] {
             registry
                 .register(collector)
@@ -103,6 +150,18 @@ impl MemoryBudgetMetrics {
                 let _ = overcommit_clamps_total.with_label_values(&[label]).get();
             }
         }
+        for zone in ["reclaim", "hold", "release", "telemetry_unavailable"] {
+            let _ = balloon_reclaim_cycles_total
+                .with_label_values(&[zone])
+                .get();
+        }
+        for direction in ["inflate", "deflate"] {
+            for result in ["ok", "error"] {
+                let _ = balloon_adjustments_total
+                    .with_label_values(&[direction, result])
+                    .get();
+            }
+        }
 
         configured_overcommit_ratio.set(MemoryOvercommitRatio::ONE.as_f64());
         effective_overcommit_ratio.set(MemoryOvercommitRatio::ONE.as_f64());
@@ -116,6 +175,11 @@ impl MemoryBudgetMetrics {
             memory_psi_some_avg10_bps,
             overcommit_clamps_total,
             limit_refreshes_total,
+            spillover_active,
+            spillover_rejections_total,
+            balloon_reclaim_cycles_total,
+            balloon_adjustments_total,
+            balloon_reclaimed_mib,
         })
     }
 
@@ -170,6 +234,45 @@ impl MemoryBudgetMetrics {
 
     pub fn limit_refreshes_total(&self) -> u64 {
         self.limit_refreshes_total.get()
+    }
+
+    pub fn set_spillover_active(&self, active: bool) {
+        self.spillover_active.set(i64::from(active));
+    }
+
+    pub fn record_spillover_rejection(&self) {
+        self.spillover_active.set(1);
+        self.spillover_rejections_total.inc();
+    }
+
+    pub fn spillover_rejections_total(&self) -> u64 {
+        self.spillover_rejections_total.get()
+    }
+
+    pub fn record_balloon_cycle(&self, zone_label: &'static str, total_reclaimed_mib: u32) {
+        self.balloon_reclaim_cycles_total
+            .with_label_values(&[zone_label])
+            .inc();
+        self.balloon_reclaimed_mib
+            .set(i64::from(total_reclaimed_mib));
+    }
+
+    pub fn record_balloon_adjustment(&self, direction: &'static str, ok: bool) {
+        let result = if ok { "ok" } else { "error" };
+        self.balloon_adjustments_total
+            .with_label_values(&[direction, result])
+            .inc();
+    }
+
+    pub fn balloon_reclaimed_mib(&self) -> i64 {
+        self.balloon_reclaimed_mib.get()
+    }
+
+    pub fn balloon_adjustments_count(&self, direction: &'static str, ok: bool) -> u64 {
+        let result = if ok { "ok" } else { "error" };
+        self.balloon_adjustments_total
+            .with_label_values(&[direction, result])
+            .get()
     }
 
     /// Encode all registered memory-budget metrics in Prometheus text exposition format.

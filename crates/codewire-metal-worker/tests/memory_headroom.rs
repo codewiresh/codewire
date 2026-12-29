@@ -736,3 +736,308 @@ async fn overcommit_allows_standard_vms_clamps_sev_snp_to_1x_and_gates_on_psi_wi
         "{MEMORY_OVERCOMMIT_CLAMPS_TOTAL_METRIC}{{reason=\"psi_pressure\"}} 1"
     )));
 }
+
+#[tokio::test]
+async fn spillover_admission_rejects_new_vms_and_positive_resizes_at_82_percent_rss_with_metrics() {
+    use codewire_metal_worker::memory_budget_metrics::{
+        MEMORY_SPILLOVER_ACTIVE_METRIC, MEMORY_SPILLOVER_REJECTIONS_TOTAL_METRIC,
+    };
+    use codewire_metal_worker::types::ResizeVmRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384));
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-spillover-test".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 16_384,
+                max_vms: 32,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .unwrap()
+        .with_memory_overcommit_ratio(MemoryOvercommitRatio::parse("3.0").unwrap()),
+    );
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    };
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state);
+
+    // Below spillover (50% RSS): VM creation succeeds.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(8_192),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("vm-base", 2, 2_048)).await,
+        StatusCode::CREATED
+    );
+
+    // At 82% RSS (13,435 / 16,384): spillover rejects both new VM placement and
+    // positive memory resize even though nominal capacity has ample room.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(13_435),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("vm-spilled", 2, 2_048)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let resize_err = manager
+        .resize_vm(
+            "vm-base",
+            ResizeVmRequest {
+                vcpus: 2,
+                memory_mib: 4_096,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .expect_err("positive resize must fail closed during 82% spillover");
+    assert!(
+        resize_err.to_string().contains("memory spillover active"),
+        "unexpected resize error: {resize_err}"
+    );
+    assert_eq!(
+        manager.memory_budget_metrics().spillover_rejections_total(),
+        2
+    );
+
+    let metrics_resp = metrics_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(&format!("{MEMORY_SPILLOVER_ACTIVE_METRIC} 1")));
+    assert!(metrics_text.contains(&format!("{MEMORY_SPILLOVER_REJECTIONS_TOTAL_METRIC} 2")));
+
+    // Dropping below 82% restores admission immediately.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(9_000),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("vm-recovered", 2, 2_048)).await,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn closed_loop_balloon_reclaimer_inflates_holds_deflates_and_skips_sev_snp() {
+    use codewire_metal_worker::balloon_reclaimer::{BalloonPressureZone, BalloonReclaimerConfig};
+    use codewire_metal_worker::cgroup::CgroupVmStats;
+    use codewire_metal_worker::memory_budget_metrics::{
+        BALLOON_ADJUSTMENTS_TOTAL_METRIC, BALLOON_RECLAIM_CYCLES_TOTAL_METRIC,
+        BALLOON_RECLAIMED_MIB_METRIC,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::with_memory_limit_mib(16_384));
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_sev_snp_capable(true);
+    let igvm_path = dir.path().join("coconut.igvm");
+    std::fs::write(&igvm_path, b"synthetic-igvm-image").unwrap();
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-balloon-test".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 32,
+                total_memory_mib: 16_384,
+                max_vms: 32,
+                uid_base: DEFAULT_UID_BASE,
+            },
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm.clone(),
+        )
+        .unwrap()
+        .with_igvm_path(igvm_path.clone())
+        .with_memory_overcommit_ratio(MemoryOvercommitRatio::parse("3.0").unwrap()),
+    );
+    let state = ServerState {
+        manager: Arc::clone(&manager),
+        auth_token: Arc::new(TEST_TOKEN.to_owned()),
+    };
+    let app = build_router(state.clone());
+    let metrics_app = build_metrics_router(state);
+
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+
+    // Launch an idle standard VM, a hot standard VM, and a confidential SEV-SNP VM.
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("vm-idle", 2, 4_096)).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post_create_vm(&app, &make_create_req("vm-hot", 2, 4_096)).await,
+        StatusCode::CREATED
+    );
+    let mut conf_req = make_create_req("vm-sev", 2, 4_096);
+    conf_req.confidential = Some(
+        ConfidentialLaunchSpec::from_init_data(
+            "version = \"0.1.0\"\nalgorithm = \"sha256\"\n".to_owned(),
+            Some(igvm_path.display().to_string()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(post_create_vm(&app, &conf_req).await, StatusCode::CREATED);
+
+    let idle_cg = PathBuf::from("/sys/fs/cgroup/cw-metal-worker.slice/vm-vm-idle");
+    let hot_cg = PathBuf::from("/sys/fs/cgroup/cw-metal-worker.slice/vm-vm-hot");
+    let sev_cg = PathBuf::from("/sys/fs/cgroup/cw-metal-worker.slice/vm-vm-sev");
+    cgroups.set_stats(
+        &idle_cg,
+        CgroupVmStats {
+            memory_current_bytes: 512 * 1024 * 1024,
+            ..CgroupVmStats::default()
+        },
+    );
+    cgroups.set_stats(
+        &hot_cg,
+        CgroupVmStats {
+            memory_current_bytes: 3_900 * 1024 * 1024,
+            ..CgroupVmStats::default()
+        },
+    );
+    cgroups.set_stats(
+        &sev_cg,
+        CgroupVmStats {
+            memory_current_bytes: 512 * 1024 * 1024,
+            ..CgroupVmStats::default()
+        },
+    );
+
+    let cfg = BalloonReclaimerConfig {
+        enabled: true,
+        ..BalloonReclaimerConfig::default()
+    };
+
+    // 1. At 72% host RSS -> Reclaim inflates only `vm-idle` by 256 MiB.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(11_800),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    let s1 = manager.reclaim_balloon_once(&cfg).await;
+    assert_eq!(s1.zone, Some(BalloonPressureZone::Reclaim));
+    assert_eq!(s1.succeeded, 1);
+    assert_eq!(s1.failed, 0);
+    assert_eq!(s1.total_reclaimed_mib, 256);
+    assert_eq!(vmm.balloon_bytes("vm-idle"), 256 * 1024 * 1024);
+    assert_eq!(vmm.balloon_bytes("vm-hot"), 0);
+    assert_eq!(vmm.balloon_bytes("vm-sev"), 0);
+
+    // 2. At 67% host RSS -> Hold band: no churn while `vm-idle` stays idle.
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(11_000),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    let s2 = manager.reclaim_balloon_once(&cfg).await;
+    assert_eq!(s2.zone, Some(BalloonPressureZone::Hold));
+    assert_eq!(s2.attempted, 0);
+    assert_eq!(s2.total_reclaimed_mib, 256);
+
+    // 3. `vm-idle` suddenly becomes hot (3,900 MiB RSS) while still in Hold ->
+    // defensive deflation immediately returns its RAM.
+    cgroups.set_stats(
+        &idle_cg,
+        CgroupVmStats {
+            memory_current_bytes: 3_900 * 1024 * 1024,
+            ..CgroupVmStats::default()
+        },
+    );
+    let s3 = manager.reclaim_balloon_once(&cfg).await;
+    assert_eq!(s3.zone, Some(BalloonPressureZone::Hold));
+    assert_eq!(s3.succeeded, 1);
+    assert_eq!(s3.total_reclaimed_mib, 0);
+    assert_eq!(vmm.balloon_bytes("vm-idle"), 0);
+
+    // 4. `vm-idle` cools down again, inflates at 72%, then host drops to 60% ->
+    // Release band deflates back to 0.
+    cgroups.set_stats(
+        &idle_cg,
+        CgroupVmStats {
+            memory_current_bytes: 512 * 1024 * 1024,
+            ..CgroupVmStats::default()
+        },
+    );
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(11_800),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    let s4 = manager.reclaim_balloon_once(&cfg).await;
+    assert_eq!(s4.total_reclaimed_mib, 256);
+
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(9_800), // 59.8% < 65%
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    let s5 = manager.reclaim_balloon_once(&cfg).await;
+    assert_eq!(s5.zone, Some(BalloonPressureZone::Release));
+    assert_eq!(s5.succeeded, 1);
+    assert_eq!(s5.total_reclaimed_mib, 0);
+    assert_eq!(vmm.balloon_bytes("vm-idle"), 0);
+    assert_eq!(vmm.balloon_bytes("vm-sev"), 0);
+
+    // Verify Prometheus /metrics exports all balloon reclaimer counters & gauge.
+    let metrics_resp = metrics_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains(&format!(
+        "{BALLOON_RECLAIM_CYCLES_TOTAL_METRIC}{{zone=\"reclaim\"}} 2"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "{BALLOON_RECLAIM_CYCLES_TOTAL_METRIC}{{zone=\"hold\"}} 2"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "{BALLOON_RECLAIM_CYCLES_TOTAL_METRIC}{{zone=\"release\"}} 1"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "{BALLOON_ADJUSTMENTS_TOTAL_METRIC}{{direction=\"inflate\",result=\"ok\"}} 2"
+    )));
+    assert!(metrics_text.contains(&format!(
+        "{BALLOON_ADJUSTMENTS_TOTAL_METRIC}{{direction=\"deflate\",result=\"ok\"}} 2"
+    )));
+    assert!(metrics_text.contains(&format!("{BALLOON_RECLAIMED_MIB_METRIC} 0")));
+}

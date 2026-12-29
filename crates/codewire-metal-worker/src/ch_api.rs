@@ -215,6 +215,8 @@ struct ResizePayload {
     desired_vcpus: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     desired_ram: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desired_balloon: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -717,8 +719,25 @@ pub async fn vm_resize(
     let body = serde_json::to_vec(&ResizePayload {
         desired_vcpus,
         desired_ram: desired_ram_bytes,
+        desired_balloon: None,
     })
     .map_err(|err| WorkerError::Vmm(format!("encode vm.resize: {err}")))?;
+    put_json(api_socket, "/api/v1/vm.resize", Some(&body), timeout).await
+}
+
+/// Adjust a running Cloud Hypervisor VMM's `virtio-balloon` target size in
+/// place (`PUT /api/v1/vm.resize` with `desired_balloon`).
+pub async fn vm_resize_balloon(
+    api_socket: &Path,
+    desired_balloon_bytes: u64,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    let body = serde_json::to_vec(&ResizePayload {
+        desired_vcpus: None,
+        desired_ram: None,
+        desired_balloon: Some(desired_balloon_bytes),
+    })
+    .map_err(|err| WorkerError::Vmm(format!("encode vm.resize balloon: {err}")))?;
     put_json(api_socket, "/api/v1/vm.resize", Some(&body), timeout).await
 }
 

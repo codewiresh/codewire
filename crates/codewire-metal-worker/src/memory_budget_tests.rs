@@ -483,3 +483,39 @@ fn overcommit_budget_clamps_sev_snp_to_1x_and_gates_on_live_rss_and_psi() {
     active.store(0, Ordering::Release);
     assert!(!budget.can_admit_vm(16_384, 0, false));
 }
+
+#[test]
+fn spillover_threshold_blocks_admission_at_82_percent_and_allows_below() {
+    let active = Arc::new(AtomicU32::new(0));
+    let pressure = Arc::new(std::sync::Mutex::new(WorkerMemoryPressure::default()));
+    let pressure_read = Arc::clone(&pressure);
+    let budget = WorkerMemoryBudget::new(
+        16_384,
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
+        PER_VM_MEMORY_OVERHEAD_MIB,
+        Arc::clone(&active),
+    )
+    .with_overcommit_ratio(MemoryOvercommitRatio::parse("3.0").unwrap())
+    .with_pressure_reader(Arc::new(move || *pressure_read.lock().unwrap()));
+
+    // 81.99% (13,434 / 16,384): below 82% spillover threshold -> admission still
+    // permitted (at 1.0x since >= 80% clamps overcommit).
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(13_434),
+        memory_psi_some_avg10_bps: Some(0),
+    };
+    assert!(!budget.is_spillover_active(budget.memory_pressure()));
+    assert!(budget.real_rss_within_admission_bound(budget.memory_pressure()));
+    assert!(budget.can_admit_vm(1_024, 0, false));
+
+    // 82.00% (13,435 / 16,384 = 82.0007%): spillover active -> admission fails
+    // closed for both standard and confidential VMs even with 0 active MiB.
+    *pressure.lock().unwrap() = WorkerMemoryPressure {
+        memory_current_mib: Some(13_435),
+        memory_psi_some_avg10_bps: Some(0),
+    };
+    assert!(budget.is_spillover_active(budget.memory_pressure()));
+    assert!(!budget.real_rss_within_admission_bound(budget.memory_pressure()));
+    assert!(!budget.can_admit_vm(1_024, 0, false));
+    assert!(!budget.can_admit_vm(1_024, 0, true));
+}

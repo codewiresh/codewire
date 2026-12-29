@@ -45,8 +45,28 @@ pub const MIN_MEMORY_OVERCOMMIT_RATIO_BPS: u32 = 10_000;
 pub const MAX_MEMORY_OVERCOMMIT_RATIO_BPS: u32 = 50_000;
 
 /// Enclosing worker cgroup real RSS percentage (`memory.current / effective_total`)
+/// at or above which closed-loop `virtio-balloon` reclaim begins inflating
+/// eligible non-confidential VM balloons.
+pub const BALLOON_RECLAIM_TRIGGER_RSS_PERCENT: u8 = 70;
+
+/// Enclosing worker cgroup real RSS percentage below which the closed-loop
+/// `virtio-balloon` reclaimer gradually deflates previously inflated balloons
+/// back toward zero (5% hysteresis band below [`BALLOON_RECLAIM_TRIGGER_RSS_PERCENT`]).
+pub const BALLOON_RECLAIM_RELEASE_RSS_PERCENT: u8 = 65;
+
+/// Enclosing worker cgroup memory PSI `some avg10` threshold in basis points
+/// (`5.00% = 500 bps`) at or above which closed-loop `virtio-balloon` reclaim
+/// begins gently reclaiming slack ahead of the `10.00%` overcommit clamp.
+pub const BALLOON_RECLAIM_TRIGGER_PSI_SOME_AVG10_BPS: u32 = 500;
+
+/// Enclosing worker cgroup real RSS percentage (`memory.current / effective_total`)
 /// at or above which memory overcommit admission fails closed to `1.0x`.
 pub const OVERCOMMIT_MAX_REAL_RSS_PERCENT: u8 = 80;
+
+/// Enclosing worker cgroup real RSS percentage (`memory.current / effective_total`)
+/// at or above which new active VM placement and positive memory resize are
+/// rejected so the scheduler spills over new VMs to peer nodes with headroom.
+pub const MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT: u8 = 82;
 
 /// Enclosing worker cgroup memory PSI `some avg10` threshold in basis points
 /// (`10.00% = 1000 bps`) at or above which memory overcommit admission fails
@@ -777,10 +797,27 @@ impl WorkerMemoryBudget {
         WarmPoolPressureAction::AllowRefill
     }
 
+    /// Returns `true` when enclosing cgroup real RSS has reached or exceeded
+    /// [`MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT`] (82%), signaling that new
+    /// active VM placements and positive memory resizes must spill over to
+    /// peer nodes rather than pushing this host toward OOM.
+    pub fn is_spillover_active(&self, pressure: WorkerMemoryPressure) -> bool {
+        let total = u64::from(self.effective_total_memory_mib());
+        pressure.memory_current_mib.is_some_and(|current_mib| {
+            total == 0
+                || u64::from(current_mib).saturating_mul(100)
+                    >= total.saturating_mul(u64::from(MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT))
+        })
+    }
+
     /// Fail-closed admission check on real kernel cgroup RSS: refuse new active
-    /// VM placement when the enclosing cgroup has less than
+    /// VM placement when the enclosing cgroup has reached the spillover
+    /// threshold ([`MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT`]) or has less than
     /// `worker_memory_headroom_mib` remaining below `effective_total_memory_mib`.
     pub fn real_rss_within_admission_bound(&self, pressure: WorkerMemoryPressure) -> bool {
+        if self.is_spillover_active(pressure) {
+            return false;
+        }
         let effective_total = self.effective_total_memory_mib();
         match pressure.memory_current_mib {
             Some(current_mib) => {

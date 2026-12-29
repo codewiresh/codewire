@@ -559,6 +559,7 @@ impl MetalVmManager {
         );
         vm.replacing = true;
         let old_handle = vm.vmm.take();
+        vm.balloon_target_mib = 0;
         Ok(ReplaceOutcome::Acquired(Box::new(ReplaceAcquisition {
             record: vm.record.clone(),
             old_handle,
@@ -670,9 +671,23 @@ impl MetalVmManager {
             let pressure = self.cgroups.worker_memory_pressure();
             self.memory_budget_metrics.record_pressure(pressure);
             let budget = self.memory_budget();
+            let spillover = budget.is_spillover_active(pressure);
+            self.memory_budget_metrics.set_spillover_active(spillover);
             if !budget.real_rss_within_admission_bound(pressure) {
+                if spillover {
+                    self.memory_budget_metrics.record_spillover_rejection();
+                }
                 if add_vcpus > 0 {
                     self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                }
+                if spillover {
+                    return Err(WorkerError::CapacityExhausted(format!(
+                        "memory spillover active on {}: real cgroup RSS ({} MiB) reached {}% of ceiling ({} MiB)",
+                        self.config.node_name,
+                        pressure.memory_current_mib.unwrap_or(0),
+                        crate::memory_budget::MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT,
+                        effective_total_mib,
+                    )));
                 }
                 return Err(WorkerError::CapacityExhausted(format!(
                     "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",

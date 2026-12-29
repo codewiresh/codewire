@@ -1542,6 +1542,7 @@ impl MetalVmManager {
             confidential,
             direct_sleep: crate::manager_sleep::DirectSleepTracker::default(),
             api_proxy,
+            balloon_target_mib: 0,
         };
 
         {

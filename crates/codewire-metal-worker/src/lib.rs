@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod api_proxy;
+pub mod balloon_reclaimer;
 pub mod cgroup;
 pub mod ch_api;
 pub mod confidential;

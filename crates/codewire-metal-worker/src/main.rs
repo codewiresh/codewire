@@ -422,6 +422,11 @@ async fn async_main() -> anyhow::Result<()> {
             codewire_metal_worker::memory_budget::CW_METAL_MEMORY_OVERCOMMIT_RATIO_ENV
         ),
     };
+    let balloon_reclaimer_config =
+        codewire_metal_worker::balloon_reclaimer::BalloonReclaimerConfig::from_env(
+            memory_overcommit_ratio,
+        )
+        .map_err(|msg| anyhow::anyhow!("configure closed-loop virtio-balloon reclaimer: {msg}"))?;
     let max_vms = env_or(cli.max_vms, "CW_METAL_MAX_VMS", 1_500, |s| {
         s.parse().map_err(Into::into)
     })?;
@@ -793,6 +798,24 @@ async fn async_main() -> anyhow::Result<()> {
             loop {
                 interval.tick().await;
                 let _ = telemetry_manager.poll_telemetry_once().await;
+            }
+        });
+    }
+    if balloon_reclaimer_config.enabled {
+        let balloon_manager = Arc::clone(&manager);
+        let balloon_cfg = balloon_reclaimer_config.clone();
+        tracing::info!(
+            trigger_rss_percent = balloon_cfg.trigger_rss_percent,
+            release_rss_percent = balloon_cfg.release_rss_percent,
+            poll_interval_secs = balloon_cfg.poll_interval.as_secs(),
+            "starting closed-loop virtio-balloon memory reclaimer"
+        );
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(balloon_cfg.poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = balloon_manager.reclaim_balloon_once(&balloon_cfg).await;
             }
         });
     }

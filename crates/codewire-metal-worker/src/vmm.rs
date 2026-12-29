@@ -836,6 +836,22 @@ pub trait VmmBackend: Send + Sync {
         )
         .await
     }
+    /// Adjust a running non-confidential VMM's `virtio-balloon` target size
+    /// (`PUT /api/v1/vm.resize` with `desired_balloon`) for closed-loop host
+    /// memory reclaim.
+    async fn resize_balloon(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        desired_balloon_bytes: u64,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_resize_balloon(
+            &handle.api_socket,
+            desired_balloon_bytes,
+            ch_api::DEFAULT_CH_API_TIMEOUT,
+        )
+        .await
+    }
     /// Request persistent workspace disk growth for a running VMM (#8550).
     /// Defaults to [`DiskResizeOutcome::RequiresRestart`] so offline `e2fsck`
     /// + `resize2fs` expands `state.raw` safely before the replacement boots.
@@ -1462,6 +1478,7 @@ pub struct InProcessVmmBackend {
     fail_send_migration: AtomicBool,
     fail_receive_migration: AtomicBool,
     fail_resize: AtomicBool,
+    fail_balloon: AtomicBool,
     online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
     inline_async_access: AtomicBool,
@@ -1474,6 +1491,8 @@ pub struct InProcessVmmBackend {
     confinement_override: Mutex<Option<crate::admission::VmmConfinementPosture>>,
     supervisor_pids: Mutex<HashMap<String, u32>>,
     auxiliary_supervisor_pids: Mutex<HashMap<String, Vec<u32>>>,
+    balloon_bytes: Mutex<HashMap<String, u64>>,
+    balloon_calls: Mutex<Vec<(String, u64)>>,
 }
 
 impl InProcessVmmBackend {
@@ -1483,6 +1502,7 @@ impl InProcessVmmBackend {
             fail_send_migration: AtomicBool::new(false),
             fail_receive_migration: AtomicBool::new(false),
             fail_resize: AtomicBool::new(false),
+            fail_balloon: AtomicBool::new(false),
             online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
             inline_async_access: AtomicBool::new(false),
@@ -1495,6 +1515,8 @@ impl InProcessVmmBackend {
             confinement_override: Mutex::new(None),
             supervisor_pids: Mutex::new(HashMap::new()),
             auxiliary_supervisor_pids: Mutex::new(HashMap::new()),
+            balloon_bytes: Mutex::new(HashMap::new()),
+            balloon_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -1541,6 +1563,31 @@ impl InProcessVmmBackend {
     /// rollback behavior on failed in-place resize (#8550).
     pub fn set_fail_resize(&self, fail: bool) {
         self.fail_resize.store(fail, Ordering::Release);
+    }
+
+    /// Inject a synthetic `vm.resize` (`desired_balloon`) failure for tests.
+    pub fn set_fail_balloon(&self, fail: bool) {
+        self.fail_balloon.store(fail, Ordering::Release);
+    }
+
+    /// Last recorded `desired_balloon` target (bytes) applied to `vm_id`.
+    pub fn balloon_bytes(&self, vm_id: &str) -> u64 {
+        self.balloon_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Drain all recorded `(vm_id, desired_balloon_bytes)` calls.
+    pub fn take_balloon_calls(&self) -> Vec<(String, u64)> {
+        std::mem::take(
+            &mut *self
+                .balloon_calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Configure whether `resize_disk` simulates online completion or
@@ -1713,6 +1760,28 @@ impl VmmBackend for InProcessVmmBackend {
                 "injected vm.resize failure for VM {vm_id}"
             )));
         }
+        Ok(())
+    }
+
+    async fn resize_balloon(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+        desired_balloon_bytes: u64,
+    ) -> Result<(), WorkerError> {
+        self.balloon_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((vm_id.to_owned(), desired_balloon_bytes));
+        if self.fail_balloon.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(format!(
+                "injected vm.resize balloon failure for VM {vm_id}"
+            )));
+        }
+        self.balloon_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), desired_balloon_bytes);
         Ok(())
     }
 
