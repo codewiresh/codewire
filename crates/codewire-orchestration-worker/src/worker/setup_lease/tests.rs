@@ -51,10 +51,21 @@ fn locked_row(
     state: &str,
     setup_phase: i32,
 ) -> LockedSetupRow {
+    locked_row_with_stop_reason(generation, desired_state, state, None, setup_phase)
+}
+
+fn locked_row_with_stop_reason(
+    generation: i64,
+    desired_state: &str,
+    state: &str,
+    stop_reason: Option<&str>,
+    setup_phase: i32,
+) -> LockedSetupRow {
     LockedSetupRow {
         generation,
         desired_state: desired_state.into(),
         state: state.into(),
+        stop_reason: stop_reason.map(str::to_owned),
         since_accepted_secs: None,
         setup_phase,
         setup_complete: false,
@@ -113,12 +124,13 @@ fn classify_control_flow_exit_handles_between_exec_states() {
     for row in [&healthy, &stopped, &stopping, &newer_gen] {
         assert_eq!(
             classify_control_flow_exit(row, &claimed, true, 2).unwrap(),
-            ControlFlowExitAction::ClearClaimed
+            ControlFlowExitAction::ClearOwner
         );
     }
 
     // Own running lease between execs: do not suspend a healthy running
-    // Sandbox, but reap when leaving started/running.
+    // Sandbox, hand off hibernate stops without reaping, and reap when
+    // leaving started/running for a non-hibernate reason.
     assert_eq!(
         classify_control_flow_exit(&healthy, &running, true, 2).unwrap(),
         ControlFlowExitAction::NoOp
@@ -133,6 +145,35 @@ fn classify_control_flow_exit_handles_between_exec_states() {
     );
     assert_eq!(
         classify_control_flow_exit(&stopping, &running, true, 2).unwrap(),
+        ControlFlowExitAction::MarkReaping
+    );
+
+    for reason in [
+        "hibernate_user",
+        "hibernate_idle",
+        "hibernate_maintenance",
+        "hibernate_migrate",
+        "hibernate_budget",
+    ] {
+        for state in ["running", "stopping"] {
+            let hibernating = locked_row_with_stop_reason(3, "stopped", state, Some(reason), 2);
+            assert_eq!(
+                classify_control_flow_exit(&hibernating, &running, true, 2).unwrap(),
+                ControlFlowExitAction::ClearOwner,
+                "hibernate stop ({reason}, state={state}) must clear setup owner without reaping"
+            );
+        }
+        // Destroying an environment with a stale hibernate stop_reason still reaps.
+        let destroying = locked_row_with_stop_reason(3, "destroyed", "running", Some(reason), 2);
+        assert_eq!(
+            classify_control_flow_exit(&destroying, &running, true, 2).unwrap(),
+            ControlFlowExitAction::MarkReaping,
+            "destroy must still reap even with stop_reason={reason}"
+        );
+    }
+    let plain_stop = locked_row_with_stop_reason(3, "stopped", "running", Some("user"), 2);
+    assert_eq!(
+        classify_control_flow_exit(&plain_stop, &running, true, 2).unwrap(),
         ControlFlowExitAction::MarkReaping
     );
 
@@ -151,6 +192,65 @@ fn classify_control_flow_exit_handles_between_exec_states() {
     let wrong_phase_row = locked_row(3, "started", "running", 3);
     let err = classify_control_flow_exit(&wrong_phase_row, &claimed, true, 2).unwrap_err();
     assert!(super::super::activity_authority::is_authority_lost(&err));
+}
+
+#[test]
+fn classify_mark_current_reaping_defers_to_hibernate_stop() {
+    let id = identity(3, "setup", 1);
+    let claimed = lease_with_status(id.clone(), Some("run-a"), 2, SetupLeaseStatus::Claimed);
+    let running = lease_with_status(id.clone(), Some("run-a"), 2, SetupLeaseStatus::Running);
+    let reaping = lease_with_status(id, Some("run-a"), 2, SetupLeaseStatus::Reaping);
+
+    let healthy = locked_row(3, "started", "running", 2);
+    let plain_stop = locked_row_with_stop_reason(3, "stopped", "running", Some("user"), 2);
+    let destroy = locked_row_with_stop_reason(3, "destroyed", "running", Some("hibernate_user"), 2);
+
+    assert_eq!(
+        classify_mark_current_reaping(&healthy, &claimed),
+        MarkCurrentReapingAction::NoOp
+    );
+    assert_eq!(
+        classify_mark_current_reaping(&healthy, &running),
+        MarkCurrentReapingAction::MarkReaping
+    );
+    assert_eq!(
+        classify_mark_current_reaping(&plain_stop, &running),
+        MarkCurrentReapingAction::MarkReaping
+    );
+    assert_eq!(
+        classify_mark_current_reaping(&destroy, &running),
+        MarkCurrentReapingAction::MarkReaping
+    );
+    assert_eq!(
+        classify_mark_current_reaping(&plain_stop, &reaping),
+        MarkCurrentReapingAction::AlreadyReaping
+    );
+
+    for reason in [
+        "hibernate_user",
+        "hibernate_idle",
+        "hibernate_maintenance",
+        "hibernate_migrate",
+        "hibernate_budget",
+    ] {
+        for state in ["running", "stopping"] {
+            let hibernating = locked_row_with_stop_reason(3, "stopped", state, Some(reason), 2);
+            assert_eq!(
+                classify_mark_current_reaping(&hibernating, &claimed),
+                MarkCurrentReapingAction::NoOp
+            );
+            assert_eq!(
+                classify_mark_current_reaping(&hibernating, &running),
+                MarkCurrentReapingAction::ClearOwnerForHibernate,
+                "mid-exec hibernate stop ({reason}, state={state}) must not reap live VM"
+            );
+            assert_eq!(
+                classify_mark_current_reaping(&hibernating, &reaping),
+                MarkCurrentReapingAction::ClearOwnerForHibernate,
+                "reaping lease during hibernate stop ({reason}, state={state}) must clear without stopping VM"
+            );
+        }
+    }
 }
 
 #[test]
@@ -865,11 +965,85 @@ async fn db_between_exec_control_flow_exit_and_teardown() {
     .execute(&pool)
     .await
     .unwrap();
-    let third = SetupPhaseAuthority::new(authority, identity(generation, "setup-3", 1)).unwrap();
+    let third =
+        SetupPhaseAuthority::new(authority.clone(), identity(generation, "setup-3", 1)).unwrap();
     assert_eq!(
         third.prepare_phase(1).await.unwrap(),
         PhasePreparation::Ready(PhaseAcquire::Acquired)
     );
+
+    // 4. Hibernate stop handoff: neither between-exec exit, mid-exec reaping,
+    // nor begin_reap may tear down the live VM when `desired_state = 'stopped'`
+    // has a hibernate stop_reason.
+    third.mark_running(1, "pod-hibernate-1").await.unwrap();
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'stopped', stop_reason = 'hibernate_user' WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(third.prepare_control_flow_exit(1).await.unwrap(), None);
+    assert_eq!(read_status().await, None);
+
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'started', state = 'running', stop_reason = NULL WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fourth =
+        SetupPhaseAuthority::new(authority.clone(), identity(generation, "setup-4", 1)).unwrap();
+    assert_eq!(
+        fourth.prepare_phase(1).await.unwrap(),
+        PhasePreparation::Ready(PhaseAcquire::Acquired)
+    );
+    fourth.mark_running(1, "pod-hibernate-2").await.unwrap();
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'stopped', stop_reason = 'hibernate_user' WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fourth.mark_current_reaping(1).await.unwrap(), None);
+    assert_eq!(read_status().await, None);
+
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'started', state = 'running', stop_reason = NULL WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fifth = SetupPhaseAuthority::new(authority, identity(generation, "setup-5", 1)).unwrap();
+    assert_eq!(
+        fifth.prepare_phase(1).await.unwrap(),
+        PhasePreparation::Ready(PhaseAcquire::Acquired)
+    );
+    fifth.mark_running(1, "pod-hibernate-3").await.unwrap();
+    let pre_hibernate_reaping = fifth
+        .mark_current_reaping(1)
+        .await
+        .unwrap()
+        .expect("running lease enters reaping before hibernate is requested");
+    sqlx::query(
+        "UPDATE environments SET desired_state = 'stopped', stop_reason = 'hibernate_user' WHERE id = $1",
+    )
+    .bind(&environment_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let begin_reap_err = fifth
+        .begin_reap(&pre_hibernate_reaping)
+        .await
+        .err()
+        .expect("begin_reap must refuse to scale down a VM requested to hibernate");
+    assert!(super::super::activity_authority::is_authority_lost(
+        &begin_reap_err
+    ));
+    assert_eq!(read_status().await, None);
 
     for (table, id) in [
         ("environments", &environment_id),

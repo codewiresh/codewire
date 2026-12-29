@@ -86,6 +86,7 @@ struct LockedSetupRow {
     generation: i64,
     desired_state: String,
     state: String,
+    stop_reason: Option<String>,
     since_accepted_secs: Option<f64>,
     setup_phase: i32,
     setup_complete: bool,
@@ -103,6 +104,7 @@ struct LockedEnvironmentRow {
     generation: i64,
     desired_state: String,
     state: String,
+    stop_reason: Option<String>,
     since_accepted_secs: Option<f64>,
 }
 
@@ -489,7 +491,10 @@ impl SetupPhaseAuthority {
 
     /// Serialize the bounded scale-to-zero request against every setup lease
     /// transition and exec attachment. Teardown authority is intentionally
-    /// tied to the persisted old tuple even after it loses current generation.
+    /// tied to the persisted old tuple even after it loses current generation,
+    /// except when a hibernate stop has been requested: in that case setup
+    /// must not scale the live VM down ahead of `environment.stop` arming
+    /// daemon hibernate.
     pub async fn begin_reap(&self, old_owner: &SetupLeaseRecord) -> anyhow::Result<SetupReapGuard> {
         let mut tx = self.pool.begin().await?;
         set_guard_timeouts(&mut tx).await?;
@@ -501,6 +506,11 @@ impl SetupPhaseAuthority {
             || owner.status != SetupLeaseStatus::Reaping
             || owner.pod_uid != old_owner.pod_uid
         {
+            return Err(AuthorityLost.into());
+        }
+        if is_hibernate_stop_requested(&row) {
+            clear_owner(&mut tx, &self.environment_id, &owner).await?;
+            tx.commit().await?;
             return Err(AuthorityLost.into());
         }
         Ok(SetupReapGuard { tx })
@@ -592,16 +602,27 @@ impl SetupPhaseAuthority {
         if !self.holds(&owner) || owner.phase != phase {
             return Err(AuthorityLost.into());
         }
-        if owner.status == SetupLeaseStatus::Claimed {
-            tx.commit().await?;
-            return Ok(None);
+        match classify_mark_current_reaping(&row, &owner) {
+            MarkCurrentReapingAction::NoOp => {
+                tx.commit().await?;
+                Ok(None)
+            }
+            MarkCurrentReapingAction::ClearOwnerForHibernate => {
+                clear_owner(&mut tx, &self.environment_id, &owner).await?;
+                tx.commit().await?;
+                Ok(None)
+            }
+            MarkCurrentReapingAction::MarkReaping => {
+                mark_reaping(&mut tx, &self.environment_id, &owner).await?;
+                owner.status = SetupLeaseStatus::Reaping;
+                tx.commit().await?;
+                Ok(Some(owner))
+            }
+            MarkCurrentReapingAction::AlreadyReaping => {
+                tx.commit().await?;
+                Ok(Some(owner))
+            }
         }
-        if owner.status == SetupLeaseStatus::Running {
-            mark_reaping(&mut tx, &self.environment_id, &owner).await?;
-            owner.status = SetupLeaseStatus::Reaping;
-        }
-        tx.commit().await?;
-        Ok(Some(owner))
     }
 
     /// Prepare a cancellation/authority-loss exit that happened between
@@ -612,9 +633,13 @@ impl SetupPhaseAuthority {
     ///   for the next attempt or replacement run to recover without suspending
     ///   a healthy Sandbox (every exec this activity launched has already
     ///   exited).
+    /// - A `running` lease on a Sandbox transitioning into a hibernate stop is
+    ///   cleared without reaping so `environment.stop` can arm daemon hibernate
+    ///   before scaling the guest down.
     /// - A `running` lease on a Sandbox that has left `started`/`running`
-    ///   becomes `reaping` and must be followed by the no-Pod fence and
-    ///   [`Self::finish_teardown_after_no_pod`] before the activity returns.
+    ///   for a non-hibernate reason becomes `reaping` and must be followed by
+    ///   the no-Pod fence and [`Self::finish_teardown_after_no_pod`] before
+    ///   the activity returns.
     /// - A `reaping` lease already entered the teardown path (for example
     ///   during an exec wait) and is not re-suspended.
     pub async fn prepare_control_flow_exit(
@@ -635,7 +660,7 @@ impl SetupPhaseAuthority {
                 tx.commit().await?;
                 Ok(None)
             }
-            ControlFlowExitAction::ClearClaimed => {
+            ControlFlowExitAction::ClearOwner => {
                 clear_owner(&mut tx, &self.environment_id, &owner).await?;
                 tx.commit().await?;
                 Ok(None)
@@ -939,10 +964,44 @@ fn takeover_allowed(
                 || (current.activity_id == owned.activity_id && current.attempt > owned.attempt)))
 }
 
+/// Whether the environment is transitioning into a hibernate stop whose live
+/// VM must be handed off intact to `environment.stop` so it can arm daemon
+/// hibernate before scaling the guest down.
+fn is_hibernate_stop_requested(row: &LockedSetupRow) -> bool {
+    row.desired_state == "stopped"
+        && super::lifecycle::hibernate::hibernate_reason_for_stop(row.stop_reason.as_deref())
+            .is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkCurrentReapingAction {
+    NoOp,
+    ClearOwnerForHibernate,
+    MarkReaping,
+    AlreadyReaping,
+}
+
+fn classify_mark_current_reaping(
+    row: &LockedSetupRow,
+    owner: &SetupLeaseRecord,
+) -> MarkCurrentReapingAction {
+    if owner.status == SetupLeaseStatus::Claimed {
+        return MarkCurrentReapingAction::NoOp;
+    }
+    if is_hibernate_stop_requested(row) {
+        return MarkCurrentReapingAction::ClearOwnerForHibernate;
+    }
+    match owner.status {
+        SetupLeaseStatus::Claimed => MarkCurrentReapingAction::NoOp,
+        SetupLeaseStatus::Running => MarkCurrentReapingAction::MarkReaping,
+        SetupLeaseStatus::Reaping => MarkCurrentReapingAction::AlreadyReaping,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlFlowExitAction {
     NoOp,
-    ClearClaimed,
+    ClearOwner,
     MarkReaping,
 }
 
@@ -961,10 +1020,15 @@ fn classify_control_flow_exit(
         return Err(AuthorityLost.into());
     }
     match owner.status {
-        SetupLeaseStatus::Claimed => Ok(ControlFlowExitAction::ClearClaimed),
+        SetupLeaseStatus::Claimed => Ok(ControlFlowExitAction::ClearOwner),
         SetupLeaseStatus::Running => {
             if row.desired_state == "started" && row.state == "running" {
                 Ok(ControlFlowExitAction::NoOp)
+            } else if is_hibernate_stop_requested(row) {
+                // Leave the live VM running so `environment.stop` can arm
+                // daemon hibernate before scaling down instead of reaping
+                // the guest with `hibernate_armed=false`.
+                Ok(ControlFlowExitAction::ClearOwner)
             } else {
                 Ok(ControlFlowExitAction::MarkReaping)
             }
@@ -1005,7 +1069,7 @@ async fn lock_setup_rows_optional(
     // A joined `FOR UPDATE OF e, b` does not promise which relation PostgreSQL
     // locks first and can deadlock with lifecycle transactions.
     let environment = sqlx::query_as::<_, LockedEnvironmentRow>(
-        "SELECT environment_operation_generation AS generation, desired_state, state,
+        "SELECT environment_operation_generation AS generation, desired_state, state, stop_reason,
                 EXTRACT(EPOCH FROM (clock_timestamp() - created_at))::float8 AS since_accepted_secs
            FROM environments WHERE id = $1 FOR UPDATE",
     )
@@ -1037,6 +1101,7 @@ async fn lock_setup_rows_optional(
         generation: environment.generation,
         desired_state: environment.desired_state,
         state: environment.state,
+        stop_reason: environment.stop_reason,
         since_accepted_secs: environment.since_accepted_secs,
         setup_phase: backend.setup_phase,
         setup_complete: backend.setup_complete,
