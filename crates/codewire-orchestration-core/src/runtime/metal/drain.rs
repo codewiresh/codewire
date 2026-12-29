@@ -153,7 +153,7 @@ impl MetalDriver {
     /// unreachable peers with a warning.
     pub async fn list_capacities(&self) -> Vec<NodeCapacity> {
         self.scheduler
-            .list_capacities(&self.client, &self.config)
+            .list_capacities(&self.control_client(), &self.config)
             .await
     }
 
@@ -167,7 +167,7 @@ impl MetalDriver {
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/cordon", ep.base_url.trim_end_matches('/'));
         let resp: NodeCordonResponse = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -192,7 +192,7 @@ impl MetalDriver {
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/uncordon", ep.base_url.trim_end_matches('/'));
         let resp: NodeCordonResponse = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -216,7 +216,7 @@ impl MetalDriver {
             .find(|ep| ep.node_name == node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
-        self.client
+        self.control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()

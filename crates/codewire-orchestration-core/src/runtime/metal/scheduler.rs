@@ -862,7 +862,7 @@ impl MetalDriver {
         let candidates = self
             .scheduler
             .rank_candidates(
-                &self.client,
+                &self.control_client(),
                 &self.config,
                 &req.organization_id,
                 req.resources,
@@ -902,7 +902,7 @@ impl MetalDriver {
                 .is_some()
                 && !self
                     .scheduler
-                    .node_supports_inline_async_access(&self.client, &self.config, idx)
+                    .node_supports_inline_async_access(&self.control_client(), &self.config, idx)
                     .await
             {
                 tracing::warn!(
@@ -924,7 +924,7 @@ impl MetalDriver {
                 req.confidential.is_some(),
             );
             let raw_response = match self
-                .client
+                .control_client()
                 .post(&url)
                 .timeout(create_timeout)
                 .bearer_auth(&self.config.auth_token)

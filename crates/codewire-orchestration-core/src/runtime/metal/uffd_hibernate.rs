@@ -547,7 +547,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(UFFD_SNAPSHOT_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
@@ -573,7 +573,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .delete(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
@@ -592,7 +592,7 @@ impl MetalDriver {
         let ep = &self.config.endpoints[idx];
         let url = format!("{}/v1/vms/{vm_id}", ep.base_url.trim_end_matches('/'));
         let resp = self
-            .client
+            .control_client()
             .delete(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)

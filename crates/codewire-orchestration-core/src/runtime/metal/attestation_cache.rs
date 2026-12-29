@@ -245,7 +245,7 @@ impl MetalDriver {
         let ep = &self.config.endpoints[idx];
         let url = format!("{}/v1/attest", ep.base_url.trim_end_matches('/'));
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&AttestRequest {

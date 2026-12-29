@@ -10,8 +10,8 @@
 //!   SSH tunnels) distributed round-robin across independent TCP+mTLS H2
 //!   connections.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use codewire_metal_worker::types::NodeCapacity;
@@ -21,15 +21,40 @@ use tokio::task::JoinHandle;
 
 use super::config::MetalDriverConfig;
 use super::scheduler::MetalScheduler;
-use super::tls;
+use super::tls::{self, LoadedMetalTlsMaterial, MetalTlsConfig};
 
 const WATCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const WATCH_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const WATCH_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_NDJSON_LINE_BYTES: usize = 512 * 1024;
+/// Default interval for checking mounted mTLS client certificate, private key,
+/// and CA bundle files for cert-manager rotations.
+pub(super) const DEFAULT_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 /// Number of independent bulk HTTP/2 connections per worker for `cw cp`,
 /// port-forwarding, daemon bulk streams, and SSH tunnels.
 pub(super) const BULK_H2_LANE_COUNT: usize = 4;
+
+/// Prometheus counter tracking `MetalWorkerPool` mTLS client-cert/CA reload
+/// outcomes (`result="ok"|"error"`).
+pub const METAL_WORKER_TLS_RELOADS_METRIC: &str = "codewire_metal_worker_tls_reloads_total";
+
+static METAL_WORKER_TLS_RELOADS: OnceLock<prometheus::IntCounterVec> = OnceLock::new();
+
+fn observe_metal_tls_reload(result: &'static str) {
+    METAL_WORKER_TLS_RELOADS
+        .get_or_init(|| {
+            prometheus::register_int_counter_vec!(
+                prometheus::Opts::new(
+                    METAL_WORKER_TLS_RELOADS_METRIC,
+                    "Total MetalWorkerPool mTLS client certificate and CA reload attempts.",
+                ),
+                &["result"]
+            )
+            .expect("metal worker TLS reload metric registration must be unique")
+        })
+        .with_label_values(&[result])
+        .inc();
+}
 
 /// Traffic class used to route multiplexed H2 tunnels onto isolated HTTP/2
 /// connections per worker.
@@ -50,9 +75,7 @@ impl TunnelTrafficClass {
     }
 }
 
-/// Persistent multiplexed H2 worker pool and background capacity watcher
-/// lifecycle guard owned by [`super::MetalDriver`].
-pub(super) struct MetalWorkerPool {
+struct WorkerClientSet {
     /// Control-plane client with bounded `request_timeout`.
     control_client: reqwest::Client,
     /// Dedicated low-latency HTTP/2 streaming client (no whole-request body
@@ -62,10 +85,49 @@ pub(super) struct MetalWorkerPool {
     /// so concurrent bulk transfers stripe across multiple TCP+mTLS H2
     /// connections without HoL-blocking interactive traffic.
     bulk_h2_clients: Vec<reqwest::Client>,
-    bulk_lane_cursor: AtomicUsize,
     /// Legacy HTTP/1.1-only client kept strictly for rolling-upgrade fallback
     /// to `GET /v1/vms/{id}/connect/{target}`.
     legacy_upgrade_client: reqwest::Client,
+}
+
+impl WorkerClientSet {
+    fn build(
+        request_timeout: Duration,
+        all_plaintext: bool,
+        tls_material: Option<&LoadedMetalTlsMaterial>,
+    ) -> anyhow::Result<Self> {
+        let control_client =
+            tls::build_metal_http_client_from_material(request_timeout, tls_material)?;
+        let interactive_h2_client = tls::build_metal_interactive_h2_http_client_from_material(
+            request_timeout,
+            all_plaintext,
+            tls_material,
+        )?;
+        let mut bulk_h2_clients = Vec::with_capacity(BULK_H2_LANE_COUNT);
+        for _ in 0..BULK_H2_LANE_COUNT {
+            bulk_h2_clients.push(tls::build_metal_bulk_h2_http_client_from_material(
+                request_timeout,
+                all_plaintext,
+                tls_material,
+            )?);
+        }
+        let legacy_upgrade_client =
+            tls::build_metal_tunnel_http_client_from_material(request_timeout, tls_material)?;
+
+        Ok(Self {
+            control_client,
+            interactive_h2_client,
+            bulk_h2_clients,
+            legacy_upgrade_client,
+        })
+    }
+}
+
+/// Persistent multiplexed H2 worker pool and background capacity watcher
+/// lifecycle guard owned by [`super::MetalDriver`].
+pub(super) struct MetalWorkerPool {
+    clients: Arc<RwLock<WorkerClientSet>>,
+    bulk_lane_cursor: AtomicUsize,
     shutdown: Arc<AtomicBool>,
     watcher_handles: Vec<JoinHandle<()>>,
 }
@@ -75,33 +137,38 @@ impl MetalWorkerPool {
         config: &MetalDriverConfig,
         scheduler: Arc<MetalScheduler>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_tls_reload_interval(config, scheduler, DEFAULT_TLS_RELOAD_INTERVAL)
+    }
+
+    pub(super) fn new_with_tls_reload_interval(
+        config: &MetalDriverConfig,
+        scheduler: Arc<MetalScheduler>,
+        tls_reload_interval: Duration,
+    ) -> anyhow::Result<Self> {
         let all_plaintext = config.tls.is_none()
             && config
                 .endpoints
                 .iter()
                 .all(|ep| ep.base_url.starts_with("http://"));
 
-        // Control RPCs carry a bounded `config.request_timeout`, while the
-        // dedicated interactive H2 lane and sharded bulk H2 lanes use no
-        // whole-request body timeout.
-        let control_client =
-            tls::build_metal_http_client(config.request_timeout, config.tls.as_ref())?;
-        let interactive_h2_client = tls::build_metal_interactive_h2_http_client(
+        // Load mounted TLS/mTLS files once so all lanes share an atomic
+        // snapshot of the same cert/key/CA generation.
+        let initial_tls_material = config
+            .tls
+            .as_ref()
+            .map(LoadedMetalTlsMaterial::load)
+            .transpose()?;
+        let initial_digest = initial_tls_material
+            .as_ref()
+            .map(LoadedMetalTlsMaterial::digest);
+
+        let initial_clients = WorkerClientSet::build(
             config.request_timeout,
             all_plaintext,
-            config.tls.as_ref(),
+            initial_tls_material.as_ref(),
         )?;
-        let mut bulk_h2_clients = Vec::with_capacity(BULK_H2_LANE_COUNT);
-        for _ in 0..BULK_H2_LANE_COUNT {
-            bulk_h2_clients.push(tls::build_metal_bulk_h2_http_client(
-                config.request_timeout,
-                all_plaintext,
-                config.tls.as_ref(),
-            )?);
-        }
-
-        let legacy_upgrade_client =
-            tls::build_metal_tunnel_http_client(config.request_timeout, config.tls.as_ref())?;
+        let prewarm_control_client_init = initial_clients.control_client.clone();
+        let clients = Arc::new(RwLock::new(initial_clients));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut watcher_handles = Vec::new();
 
@@ -109,9 +176,27 @@ impl MetalWorkerPool {
         // subscribe to push-based capacity heartbeats whenever constructed
         // inside a Tokio runtime.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let (Some(tls_cfg), Some(digest)) = (config.tls.clone(), initial_digest) {
+                let clients_for_reload = Arc::clone(&clients);
+                let shutdown_for_reload = Arc::clone(&shutdown);
+                let request_timeout = config.request_timeout;
+                watcher_handles.push(handle.spawn(async move {
+                    run_tls_reload_loop(
+                        tls_cfg,
+                        request_timeout,
+                        all_plaintext,
+                        digest,
+                        tls_reload_interval,
+                        clients_for_reload,
+                        shutdown_for_reload,
+                    )
+                    .await;
+                }));
+            }
+
             for (idx, ep) in config.endpoints.iter().enumerate() {
-                let watch_client = interactive_h2_client.clone();
-                let prewarm_control_client = control_client.clone();
+                let watch_clients = Arc::clone(&clients);
+                let prewarm_control_client = prewarm_control_client_init.clone();
                 let base_url = ep.base_url.trim_end_matches('/').to_owned();
                 let node_name = ep.node_name.clone();
                 let auth_token = config.auth_token.clone();
@@ -132,7 +217,7 @@ impl MetalWorkerPool {
                         node_name,
                         base_url,
                         auth_token,
-                        watch_client,
+                        watch_clients,
                         scheduler,
                         shutdown_flag,
                     )
@@ -142,33 +227,39 @@ impl MetalWorkerPool {
         }
 
         Ok(Self {
-            control_client,
-            interactive_h2_client,
-            bulk_h2_clients,
+            clients,
             bulk_lane_cursor: AtomicUsize::new(0),
-            legacy_upgrade_client,
             shutdown,
             watcher_handles,
         })
     }
 
-    pub(super) fn control_client(&self) -> &reqwest::Client {
-        &self.control_client
+    pub(super) fn control_client(&self) -> reqwest::Client {
+        self.clients
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .control_client
+            .clone()
     }
 
-    pub(super) fn h2_tunnel_client(&self, traffic_class: TunnelTrafficClass) -> &reqwest::Client {
+    pub(super) fn h2_tunnel_client(&self, traffic_class: TunnelTrafficClass) -> reqwest::Client {
+        let guard = self.clients.read().unwrap_or_else(PoisonError::into_inner);
         match traffic_class {
-            TunnelTrafficClass::Interactive => &self.interactive_h2_client,
+            TunnelTrafficClass::Interactive => guard.interactive_h2_client.clone(),
             TunnelTrafficClass::Bulk => {
                 let lane = self.bulk_lane_cursor.fetch_add(1, Ordering::Relaxed)
-                    % self.bulk_h2_clients.len();
-                &self.bulk_h2_clients[lane]
+                    % guard.bulk_h2_clients.len();
+                guard.bulk_h2_clients[lane].clone()
             }
         }
     }
 
-    pub(super) fn legacy_upgrade_client(&self) -> &reqwest::Client {
-        &self.legacy_upgrade_client
+    pub(super) fn legacy_upgrade_client(&self) -> reqwest::Client {
+        self.clients
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .legacy_upgrade_client
+            .clone()
     }
 }
 
@@ -181,12 +272,117 @@ impl Drop for MetalWorkerPool {
     }
 }
 
+async fn run_tls_reload_loop(
+    tls_cfg: MetalTlsConfig,
+    request_timeout: Duration,
+    all_plaintext: bool,
+    mut last_digest: [u8; 32],
+    reload_interval: Duration,
+    clients: Arc<RwLock<WorkerClientSet>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        tokio::time::sleep(reload_interval).await;
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let cfg = tls_cfg.clone();
+        let clients_ref = Arc::clone(&clients);
+        let prev_digest = last_digest;
+        let outcome = tokio::task::spawn_blocking(move || {
+            try_reload_tls_material(
+                &cfg,
+                request_timeout,
+                all_plaintext,
+                prev_digest,
+                &clients_ref,
+            )
+        })
+        .await;
+        match outcome {
+            Ok(Some(new_digest)) => {
+                last_digest = new_digest;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "metal worker mTLS reload task failed; keeping last valid identity"
+                );
+                observe_metal_tls_reload("error");
+            }
+        }
+    }
+}
+
+/// Checks mounted TLS/mTLS files for changes and atomically swaps the
+/// `WorkerClientSet` when a valid rotated cert/key/CA is detected.
+///
+/// Returns `Some(new_digest)` on a successful swap, or `None` when the files
+/// are unchanged or a transient read/parse/build error occurred (preserving the
+/// last valid identity).
+fn try_reload_tls_material(
+    tls_cfg: &MetalTlsConfig,
+    request_timeout: Duration,
+    all_plaintext: bool,
+    last_digest: [u8; 32],
+    clients: &RwLock<WorkerClientSet>,
+) -> Option<[u8; 32]> {
+    let material = match LoadedMetalTlsMaterial::load(tls_cfg) {
+        Ok(material) => material,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to read metal worker mTLS material; keeping last valid identity"
+            );
+            observe_metal_tls_reload("error");
+            return None;
+        }
+    };
+    let new_digest = material.digest();
+    if new_digest == last_digest {
+        return None;
+    }
+
+    let next_clients = match WorkerClientSet::build(request_timeout, all_plaintext, Some(&material))
+    {
+        Ok(next_clients) => next_clients,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to build metal worker HTTP clients from rotated mTLS material; keeping last valid identity"
+            );
+            observe_metal_tls_reload("error");
+            return None;
+        }
+    };
+
+    // Atomically publish the new client set without tearing down in-flight
+    // requests or pre-warming every lane at once (zero connection storm).
+    *clients.write().unwrap_or_else(PoisonError::into_inner) = next_clients;
+    observe_metal_tls_reload("ok");
+    tracing::info!(
+        tls_digest = %digest_prefix_hex(&new_digest),
+        "reloaded metal worker mTLS client pool from rotated TLS files"
+    );
+    Some(new_digest)
+}
+
+fn digest_prefix_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 async fn run_worker_capacity_watcher(
     idx: usize,
     node_name: String,
     base_url: String,
     auth_token: String,
-    client: reqwest::Client,
+    clients: Arc<RwLock<WorkerClientSet>>,
     scheduler: Arc<MetalScheduler>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -194,6 +390,11 @@ async fn run_worker_capacity_watcher(
     let mut backoff = WATCH_INITIAL_BACKOFF;
 
     while !shutdown.load(Ordering::Acquire) {
+        let client = clients
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interactive_h2_client
+            .clone();
         match run_watch_stream(idx, &watch_url, &auth_token, &client, &scheduler, &shutdown).await {
             WatchOutcome::EndedAfterData => {
                 backoff = WATCH_INITIAL_BACKOFF;

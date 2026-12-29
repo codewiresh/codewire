@@ -174,7 +174,7 @@ impl MetalDriver {
         };
         let publisher = self.overlay_publisher.clone();
         let endpoints = self.config.endpoints.clone();
-        let client = self.client.clone();
+        let client = self.control_client();
         let auth_token = self.config.auth_token.clone();
         let timeout = self.config.request_timeout;
         let req = SyncOverlayRouteRequest {
@@ -530,7 +530,7 @@ impl MetalDriver {
             target_base_url.trim_end_matches('/'),
             source_record.vm_id
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&prepare_req)
@@ -559,7 +559,7 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/migrate/transfer",
             source_base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&TransferMigrationRequest {
@@ -591,7 +591,7 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/migrate/quiesce-and-fence",
             source_base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&QuiesceAndFenceRequest {
@@ -635,7 +635,7 @@ impl MetalDriver {
                 let url = format!("{}/v1/overlay/routes", ep.base_url.trim_end_matches('/'));
                 let is_required = ep.node_name == target_node;
                 let node_name = ep.node_name.clone();
-                let client = self.client.clone();
+                let client = self.control_client();
                 let auth_token = self.config.auth_token.clone();
                 let req = req.clone();
                 async move {
@@ -706,7 +706,7 @@ impl MetalDriver {
             return;
         };
         let publisher = self.overlay_publisher.clone();
-        let client = self.client.clone();
+        let client = self.control_client();
         let auth_token = self.config.auth_token.clone();
         let timeout = self.config.request_timeout;
         handle.spawn(async move {
@@ -801,7 +801,7 @@ impl MetalDriver {
                 "{}/v1/overlay/routes/remove",
                 ep.base_url.trim_end_matches('/')
             );
-            let client = self.client.clone();
+            let client = self.control_client();
             let auth_token = self.config.auth_token.clone();
             let req = req.clone();
             async move {
@@ -829,7 +829,7 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/migrate/commit",
             target_base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&CommitMigrationRequest {
@@ -854,7 +854,7 @@ impl MetalDriver {
         );
         // Best-effort cleanup of staged target VM after pre-cutover failure.
         let _ = self
-            .client
+            .control_client()
             .post(&abort_url)
             .bearer_auth(&self.config.auth_token)
             .json(&AbortMigrationRequest {

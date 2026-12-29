@@ -43,7 +43,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
@@ -84,7 +84,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(timeout)
             .bearer_auth(&self.config.auth_token)
@@ -119,7 +119,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let mut req = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(timeout)
             .bearer_auth(&self.config.auth_token);
@@ -163,7 +163,7 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/restore-generation",
             ep.base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&SetRestoreGenerationRequest {
@@ -203,7 +203,7 @@ impl MetalDriver {
                 ep.base_url.trim_end_matches('/')
             );
             if let Ok(resp) = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -229,7 +229,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -264,7 +264,7 @@ impl MetalDriver {
                 ep.base_url.trim_end_matches('/')
             );
             if let Ok(resp) = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -292,7 +292,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()

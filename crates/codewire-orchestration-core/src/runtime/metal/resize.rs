@@ -156,7 +156,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&SetDesiredSizeRequest {
@@ -201,7 +201,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(timeout.max(self.config.request_timeout))
             .bearer_auth(&self.config.auth_token)
@@ -337,7 +337,7 @@ impl MetalDriver {
         let expected_claim_uid =
             (!volume.claim_uid.trim().is_empty()).then(|| volume.claim_uid.clone());
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&GrowDiskRequest {
@@ -440,7 +440,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&ReplaceVmRequest {

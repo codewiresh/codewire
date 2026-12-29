@@ -149,7 +149,7 @@ impl MetalDriver {
         for (idx, ep) in self.config.endpoints.iter().enumerate() {
             let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
             let Ok(resp) = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -334,7 +334,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -370,7 +370,7 @@ impl MetalDriver {
         let (effective_req, inline_binding_skipped_for_capability) = if req.inline_binding.is_some()
             && !self
                 .scheduler
-                .node_supports_inline_async_access(&self.client, &self.config, idx)
+                .node_supports_inline_async_access(&self.control_client(), &self.config, idx)
                 .await
         {
             tracing::warn!(
@@ -398,7 +398,7 @@ impl MetalDriver {
             req.confidential.is_some(),
         );
         let resp = match self
-            .client
+            .control_client()
             .post(&url)
             .timeout(create_timeout)
             .bearer_auth(&self.config.auth_token)
@@ -473,7 +473,7 @@ impl MetalDriver {
         };
         let t_post = std::time::Instant::now();
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
@@ -563,7 +563,7 @@ impl MetalDriver {
         let req = ClearCaptureRequest {
             volume_mode: to_worker_volume_mode(opts.volume_mode)?,
         };
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
@@ -621,7 +621,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -653,7 +653,7 @@ impl MetalDriver {
             "{}/v1/captures/{kept_name}/promote",
             ep.base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -681,7 +681,7 @@ impl MetalDriver {
                 ep.base_url.trim_end_matches('/')
             );
             let resp = match self
-                .client
+                .control_client()
                 .delete(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -754,7 +754,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(R2_DISK_TRANSFER_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
@@ -781,7 +781,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .timeout(R2_DISK_TRANSFER_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
@@ -820,7 +820,7 @@ impl MetalDriver {
         Ok(self
             .scheduler
             .is_node_eligible(
-                &self.client,
+                &self.control_client(),
                 &self.config,
                 idx,
                 org_id,
@@ -860,7 +860,7 @@ impl MetalDriver {
             && self
                 .scheduler
                 .is_node_eligible(
-                    &self.client,
+                    &self.control_client(),
                     &self.config,
                     lidx,
                     &req.organization_id,
@@ -897,7 +897,7 @@ impl MetalDriver {
             None => {
                 self.scheduler
                     .rank_candidates(
-                        &self.client,
+                        &self.control_client(),
                         &self.config,
                         &req.organization_id,
                         req.resources,

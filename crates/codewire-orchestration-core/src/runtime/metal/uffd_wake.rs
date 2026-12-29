@@ -182,7 +182,7 @@ impl MetalDriver {
             req.snapshot_id
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .header(SNAPSHOT_ORG_HEADER, &req.organization_id)
@@ -210,7 +210,7 @@ impl MetalDriver {
                 ep.base_url.trim_end_matches('/')
             );
             let resp = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .header(SNAPSHOT_ORG_HEADER, organization_id)
@@ -327,7 +327,7 @@ impl MetalDriver {
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));
         let create_result = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&create_req)
@@ -407,7 +407,7 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/uffd/fault",
             ep.base_url.trim_end_matches('/')
         );
-        self.client
+        self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&DemandFaultRequest { guest_offset })
@@ -432,7 +432,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()

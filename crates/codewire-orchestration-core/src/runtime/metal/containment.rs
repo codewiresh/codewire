@@ -27,7 +27,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -51,7 +51,7 @@ impl MetalDriver {
             .ok_or_else(|| anyhow::anyhow!("unknown metal-v2 worker node {node_name:?}"))?;
         let url = format!("{}/v1/telemetry", ep.base_url.trim_end_matches('/'));
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -105,7 +105,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
@@ -134,7 +134,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
@@ -165,7 +165,7 @@ impl MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)

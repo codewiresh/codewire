@@ -190,7 +190,6 @@ pub(super) struct VmMigrationCredentials {
 /// [`RuntimeDriver`] talking directly to `cw-metal-worker` DaemonSet nodes
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
-    client: reqwest::Client,
     worker_pool: worker_pool::MetalWorkerPool,
     config: MetalDriverConfig,
     next_endpoint: AtomicUsize,
@@ -313,12 +312,10 @@ impl MetalDriver {
             scheduler::DEFAULT_CAPACITY_CACHE_TTL,
         ));
         let worker_pool = worker_pool::MetalWorkerPool::new(&config, Arc::clone(&scheduler))?;
-        let client = worker_pool.control_client().clone();
         let route_cache = route_cache::MetalRouteCache::from_env();
         let overlay_publisher =
             codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher::from_env().map(Arc::new);
         Ok(Self {
-            client,
             worker_pool,
             config,
             next_endpoint: AtomicUsize::new(0),
@@ -355,6 +352,10 @@ impl MetalDriver {
     ) -> Self {
         self.overlay_publisher = publisher;
         self
+    }
+
+    pub(super) fn control_client(&self) -> reqwest::Client {
+        self.worker_pool.control_client()
     }
 
     pub(super) fn is_vm_migrating(&self, vm_id: &str) -> bool {
@@ -443,7 +444,7 @@ impl MetalDriver {
         let ep = &self.config.endpoints[idx];
         let url = format!("{}/v1/vms/{vm_id}", ep.base_url.trim_end_matches('/'));
         let resp = self
-            .client
+            .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -519,7 +520,7 @@ impl MetalDriver {
         for ep in &self.config.endpoints {
             let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
             let cap: NodeCapacity = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -753,7 +754,7 @@ impl RuntimePools for MetalDriver {
     async fn confidential_hosts(&self, _placement: &Placement) -> Option<u32> {
         Some(
             self.scheduler
-                .sev_snp_host_count(&self.client, &self.config)
+                .sev_snp_host_count(&self.control_client(), &self.config)
                 .await,
         )
     }
@@ -1209,7 +1210,7 @@ impl RuntimeLifecycle for MetalDriver {
         };
         let url = format!("{}/v1/volumes", ep.base_url.trim_end_matches('/'));
         let response = self
-            .client
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .json(&req)
@@ -1240,7 +1241,7 @@ impl RuntimeLifecycle for MetalDriver {
             ep.base_url.trim_end_matches('/')
         );
         let response = self
-            .client
+            .control_client()
             .delete(&url)
             .bearer_auth(&self.config.auth_token)
             .send()
@@ -1453,7 +1454,7 @@ impl RuntimeLifecycle for MetalDriver {
         for (idx, ep) in self.config.endpoints.iter().enumerate() {
             let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
             let records: Vec<VmRecord> = self
-                .client
+                .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -1628,7 +1629,7 @@ impl RuntimeLifecycle for MetalDriver {
         if let Some((idx, rec)) = self.find_vm(&vm_id).await? {
             let ep = &self.config.endpoints[idx];
             let url = format!("{}/v1/vms/{vm_id}", ep.base_url.trim_end_matches('/'));
-            self.client
+            self.control_client()
                 .delete(&url)
                 .bearer_auth(&self.config.auth_token)
                 .send()
@@ -2229,7 +2230,7 @@ impl RuntimeAttestation for MetalDriver {
         };
         Ok(self
             .scheduler
-            .node_transport_zone(&self.client, &self.config, idx)
+            .node_transport_zone(&self.control_client(), &self.config, idx)
             .await)
     }
 

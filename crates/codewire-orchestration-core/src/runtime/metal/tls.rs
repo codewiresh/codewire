@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use codewire_metal_worker::types::{VmPhase, VmRecord};
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 /// Optional PEM CA certificate path used to verify `https://` `cw-metal-worker`
 /// endpoints.
@@ -84,12 +86,89 @@ fn non_empty_path(raw: Option<String>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// In-memory snapshot of mounted TLS/mTLS PEM files loaded once for atomic
+/// client pool construction and change detection.
+pub(super) struct LoadedMetalTlsMaterial {
+    ca_pem: Option<Vec<u8>>,
+    client_cert_pem: Option<Vec<u8>>,
+    client_key_pem: Option<Zeroizing<Vec<u8>>>,
+    digest: [u8; 32],
+}
+
+impl LoadedMetalTlsMaterial {
+    /// Read configured CA and client identity PEM files from disk and compute
+    /// a content digest for rotation detection.
+    pub(super) fn load(tls: &MetalTlsConfig) -> anyhow::Result<Self> {
+        let ca_pem = match &tls.ca_cert_path {
+            Some(ca_path) => Some(
+                std::fs::read(ca_path)
+                    .with_context(|| format!("read {CW_METAL_TLS_CA_CERT_PATH_ENV} {ca_path:?}"))?,
+            ),
+            None => None,
+        };
+        let (client_cert_pem, client_key_pem) = match (&tls.client_cert_path, &tls.client_key_path)
+        {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_pem = std::fs::read(cert_path).with_context(|| {
+                    format!("read {CW_METAL_TLS_CLIENT_CERT_PATH_ENV} {cert_path:?}")
+                })?;
+                let key_pem = Zeroizing::new(std::fs::read(key_path).with_context(|| {
+                    format!("read {CW_METAL_TLS_CLIENT_KEY_PATH_ENV} {key_path:?}")
+                })?);
+                (Some(cert_pem), Some(key_pem))
+            }
+            (Some(_), None) | (None, Some(_)) => bail!(
+                "both {CW_METAL_TLS_CLIENT_CERT_PATH_ENV} and {CW_METAL_TLS_CLIENT_KEY_PATH_ENV} must be set for mTLS"
+            ),
+            (None, None) => (None, None),
+        };
+
+        let mut hasher = Sha256::new();
+        hash_opt_bytes(&mut hasher, ca_pem.as_deref());
+        hash_opt_bytes(&mut hasher, client_cert_pem.as_deref());
+        hash_opt_bytes(&mut hasher, client_key_pem.as_ref().map(|k| k.as_slice()));
+        let digest: [u8; 32] = hasher.finalize().into();
+
+        Ok(Self {
+            ca_pem,
+            client_cert_pem,
+            client_key_pem,
+            digest,
+        })
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+fn hash_opt_bytes(hasher: &mut Sha256, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(data) => {
+            hasher.update([1_u8]);
+            hasher.update((data.len() as u64).to_le_bytes());
+            hasher.update(data);
+        }
+        None => hasher.update([0_u8]),
+    }
+}
+
 /// Build the `reqwest::Client` used by `MetalDriver`, applying any configured
 /// CA root certificate and mTLS client identity. Fails closed on missing files
 /// or invalid PEM material.
+#[cfg(test)]
 pub(super) fn build_metal_http_client(
     timeout: Duration,
     tls: Option<&MetalTlsConfig>,
+) -> anyhow::Result<reqwest::Client> {
+    let material = tls.map(LoadedMetalTlsMaterial::load).transpose()?;
+    build_metal_http_client_from_material(timeout, material.as_ref())
+}
+
+/// Build the control-plane `reqwest::Client` from preloaded TLS material.
+pub(super) fn build_metal_http_client_from_material(
+    timeout: Duration,
+    tls: Option<&LoadedMetalTlsMaterial>,
 ) -> anyhow::Result<reqwest::Client> {
     build_metal_http_client_inner(
         Some(timeout),
@@ -102,10 +181,10 @@ pub(super) fn build_metal_http_client(
 
 /// Build an HTTP/2-pooled `reqwest::Client` for the dedicated low-latency
 /// interactive lane (capacity watch + interactive exec/terminal tunnels).
-pub(super) fn build_metal_interactive_h2_http_client(
+pub(super) fn build_metal_interactive_h2_http_client_from_material(
     connect_timeout: Duration,
     http2_prior_knowledge: bool,
-    tls: Option<&MetalTlsConfig>,
+    tls: Option<&LoadedMetalTlsMaterial>,
 ) -> anyhow::Result<reqwest::Client> {
     let mode = if http2_prior_knowledge {
         HttpProtocolMode::Http2PriorKnowledge
@@ -124,10 +203,10 @@ pub(super) fn build_metal_interactive_h2_http_client(
 /// Build an HTTP/2-pooled `reqwest::Client` for one bulk data lane (`cw cp`,
 /// daemon file/port-forward streams, and SSH tunnels) with large H2 windows
 /// and no whole-request body timeout.
-pub(super) fn build_metal_bulk_h2_http_client(
+pub(super) fn build_metal_bulk_h2_http_client_from_material(
     connect_timeout: Duration,
     http2_prior_knowledge: bool,
-    tls: Option<&MetalTlsConfig>,
+    tls: Option<&LoadedMetalTlsMaterial>,
 ) -> anyhow::Result<reqwest::Client> {
     let mode = if http2_prior_knowledge {
         HttpProtocolMode::Http2PriorKnowledge
@@ -140,9 +219,9 @@ pub(super) fn build_metal_bulk_h2_http_client(
 /// Build an HTTP/1.1-only `reqwest::Client` for legacy `Upgrade` stream
 /// tunnels (`GET /v1/vms/{vm_id}/connect/{target}`) used only as a rolling-
 /// upgrade fallback when talking to an older worker without H2 tunnels.
-pub(super) fn build_metal_tunnel_http_client(
+pub(super) fn build_metal_tunnel_http_client_from_material(
     connect_timeout: Duration,
-    tls: Option<&MetalTlsConfig>,
+    tls: Option<&LoadedMetalTlsMaterial>,
 ) -> anyhow::Result<reqwest::Client> {
     build_metal_http_client_inner(
         None,
@@ -171,7 +250,7 @@ fn build_metal_http_client_inner(
     connect_timeout: Duration,
     protocol_mode: HttpProtocolMode,
     window_profile: Http2WindowProfile,
-    tls: Option<&MetalTlsConfig>,
+    tls: Option<&LoadedMetalTlsMaterial>,
 ) -> anyhow::Result<reqwest::Client> {
     let (stream_window, conn_window) = match window_profile {
         Http2WindowProfile::Interactive => (
@@ -216,16 +295,12 @@ fn build_metal_http_client_inner(
         }
     }
     if let Some(tls) = tls {
-        if let Some(ca_path) = &tls.ca_cert_path {
-            let ca_pem = std::fs::read(ca_path)
-                .with_context(|| format!("read {CW_METAL_TLS_CA_CERT_PATH_ENV} {:?}", ca_path))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&ca_pem).with_context(|| {
-                format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV} {:?}", ca_path)
-            })?;
+        if let Some(ca_pem) = &tls.ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(ca_pem)
+                .with_context(|| format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV}"))?;
             anyhow::ensure!(
                 !certs.is_empty(),
-                "{CW_METAL_TLS_CA_CERT_PATH_ENV} {:?} contains no certificates",
-                ca_path
+                "{CW_METAL_TLS_CA_CERT_PATH_ENV} contains no certificates"
             );
             // Disable public WebPKI root certificates when an internal CA is
             // pinned so only the private cluster CA can authenticate workers.
@@ -234,30 +309,17 @@ fn build_metal_http_client_inner(
                 builder = builder.add_root_certificate(cert);
             }
         }
-        match (&tls.client_cert_path, &tls.client_key_path) {
-            (Some(cert_path), Some(key_path)) => {
-                let mut combined = std::fs::read(cert_path).with_context(|| {
-                    format!("read {CW_METAL_TLS_CLIENT_CERT_PATH_ENV} {:?}", cert_path)
-                })?;
-                if !combined.ends_with(b"\n") {
-                    combined.push(b'\n');
-                }
-                let key_pem = std::fs::read(key_path).with_context(|| {
-                    format!("read {CW_METAL_TLS_CLIENT_KEY_PATH_ENV} {:?}", key_path)
-                })?;
-                combined.extend_from_slice(&key_pem);
-                let identity = reqwest::Identity::from_pem(&combined).with_context(|| {
-                    format!(
-                        "parse mTLS client identity from {:?} and {:?}",
-                        cert_path, key_path
-                    )
-                })?;
-                builder = builder.identity(identity);
+        if let (Some(cert_pem), Some(key_pem)) = (&tls.client_cert_pem, &tls.client_key_pem) {
+            let mut combined =
+                Zeroizing::new(Vec::with_capacity(cert_pem.len() + key_pem.len() + 1));
+            combined.extend_from_slice(cert_pem);
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
             }
-            (Some(_), None) | (None, Some(_)) => bail!(
-                "both {CW_METAL_TLS_CLIENT_CERT_PATH_ENV} and {CW_METAL_TLS_CLIENT_KEY_PATH_ENV} must be set for mTLS"
-            ),
-            (None, None) => {}
+            combined.extend_from_slice(key_pem);
+            let identity =
+                reqwest::Identity::from_pem(&combined).context("parse mTLS client identity PEM")?;
+            builder = builder.identity(identity);
         }
     }
     builder.build().context("build MetalDriver HTTP client")
