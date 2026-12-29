@@ -47,6 +47,7 @@ declare -A expected=(
   [design_fixtures]=false
   [tooling]=false
   [rust_compile]=false
+  [rust_stack_frames]=false
   [rust_sdk_package]=false
   [rust_shards]=false
   [rust_features]=false
@@ -140,6 +141,18 @@ elif [ "$tested_tree_receipt" = fallback ]; then
       || [ "${expected[services_runtime]}" = true ]; then
     expected[rust_compile]=true
   fi
+  # Orchestration stack-frame verification builds the optimized --profile ci
+  # binary in its own parallel job off the xlarge build VM so it never contends
+  # with Build test archives or Rust checks (infra#1534).
+  if [ "${expected[rust_compile]}" = true ] \
+      && selected_any \
+        rust_pkg_codewire_orchestration \
+        rust_pkg_codewire_orchestration_worker \
+        rust_pkg_codewire_server_core \
+        rust_workspace \
+        contracts_proto; then
+    expected[rust_stack_frames]=true
+  fi
 
   # A future trusted selector token must never silently create no work merely
   # because this dispatch registry has not learned it yet. Unknown tokens take
@@ -178,7 +191,7 @@ elif [ "$tested_tree_receipt" = fallback ]; then
 fi
 
 for group in \
-    policy contracts standard design_fixtures tooling rust_compile rust_sdk_package rust_shards rust_features \
+    policy contracts standard design_fixtures tooling rust_compile rust_stack_frames rust_sdk_package rust_shards rust_features \
     rust_transport database \
     services_control services_runtime edge_kind; do
   value="${expected[$group]}"

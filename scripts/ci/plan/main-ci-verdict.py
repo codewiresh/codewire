@@ -48,6 +48,11 @@ REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SCHEMA = "codewire.main-ci-verdict/v1"
 PREFIX = "CODEWIRE_MAIN_CI_VERDICT="
 MARKER_RE = re.compile(re.escape(PREFIX) + r"([A-Za-z0-9+/=]+)")
+MQ_RECEIPT_SCHEMA = "codewire.ci-verification-receipt/v1"
+MQ_RECEIPT_PREFIX = "CODEWIRE_CI_VERIFICATION_RECEIPT="
+MQ_RECEIPT_RE = re.compile(re.escape(MQ_RECEIPT_PREFIX) + r"([A-Za-z0-9+/=]+)")
+MQ_PRETTYREF_RE = re.compile(r"^mq/[0-9A-Za-z._-]+$")
+MQ_REF_RE = re.compile(r"^refs/heads/mq/[0-9A-Za-z._-]+$")
 SUPERSEDED_PREFIX = "main CI verdict: not verified; superseded by "
 SUPERSEDED_RE = re.compile(re.escape(SUPERSEDED_PREFIX) + r"([0-9a-f]{40})")
 WORKFLOW = "ci.yaml"
@@ -322,36 +327,155 @@ def marker_matches(
     return None
 
 
-def verdict(api: ForgejoAPI, sha: str, tree: str) -> Verdict:
-    """The one predicate: is this main commit verified by its own push run?"""
+def mq_push_runs(api: ForgejoAPI, workflow: str, sha: str) -> list[tuple[dict[str, Any], str]]:
+    """Successful push runs on refs/heads/mq/* for exactly this commit."""
+    runs = bounded(
+        api.get_json(
+            f"/actions/runs?head_sha={sha}&workflow_id={workflow}&page=1&limit={API_LIMIT}"
+        ),
+        "workflow_runs",
+    )
+    matched: list[tuple[dict[str, Any], str]] = []
+    for run in runs:
+        if (run.get("head_sha") or run.get("commit_sha")) != sha:
+            continue
+        if (run.get("trigger_event") or run.get("event")) != "push":
+            continue
+        if positive_id(run) is None or state_of(run) != "success":
+            continue
+        prettyref = run.get("prettyref") or ""
+        path = run.get("path") or ""
+        mq_ref = ""
+        if isinstance(prettyref, str) and MQ_PRETTYREF_RE.fullmatch(prettyref):
+            mq_ref = f"refs/heads/{prettyref}"
+        elif isinstance(path, str) and path.startswith(f"{workflow}@"):
+            candidate_ref = path[len(f"{workflow}@"):]
+            if MQ_REF_RE.fullmatch(candidate_ref):
+                mq_ref = candidate_ref
+        if mq_ref:
+            matched.append((run, mq_ref))
+    return matched
+
+
+def mq_receipt_matches(
+    document: Any,
+    repository: str,
+    mq_ref: str,
+    run_id: int,
+    attempt: int,
+    parent_sha: str,
+    sha: str,
+    tree: str,
+) -> bool:
+    """True when an mq/ push verification receipt binds this exact commit and base."""
+    if not isinstance(document, dict):
+        return False
+    expected = {
+        "schema": MQ_RECEIPT_SCHEMA,
+        "repository": repository,
+        "event": "push",
+        "ref": mq_ref,
+        "workflow_path": f"{WORKFLOW}@{mq_ref}",
+        "run": {"id": run_id, "attempt": attempt, "job": REQUIRED_JOB},
+        "source": {"base_commit": parent_sha, "head_commit": sha, "head_tree": tree},
+    }
+    return set(document) == set(expected) and all(
+        document.get(key) == value for key, value in expected.items()
+    )
+
+
+def mq_verdict(
+    api: ForgejoAPI,
+    sha: str,
+    tree: str,
+    *,
+    first_parent=None,
+) -> Verdict | None:
+    """Return a VERIFIED verdict from an exact-commit mq/* push run, or None."""
+    parent_lookup = first_parent or git_first_parent
+    try:
+        parent_sha = parent_lookup(sha)
+    except Unproven:
+        return None
+    if not parent_sha or not HEX40_RE.fullmatch(parent_sha):
+        return None
+    candidates = mq_push_runs(api, WORKFLOW, sha)
+    if not candidates:
+        return None
+    run, mq_ref = max(candidates, key=lambda item: item[0]["id"])
+    run_id = run["id"]
+    required = named_job(jobs_of(api, run_id), REQUIRED_JOB, run_id)
+    if state_of(required) != "success":
+        return None
+    log = api.get_text(f"/actions/jobs/{required['id']}/logs")
+    markers = MQ_RECEIPT_RE.findall(log)
+    if len(markers) != 1:
+        return None
+    try:
+        document = decode_marker(markers[0])
+    except Unproven:
+        return None
+    if not mq_receipt_matches(
+        document, api.repository, mq_ref, run_id, job_attempt(required), parent_sha, sha, tree
+    ):
+        return None
+    return Verdict(VERIFIED, "verified", run_id, f"exact merge-queue {mq_ref} verification")
+
+
+def verdict(
+    api: ForgejoAPI,
+    sha: str,
+    tree: str,
+    *,
+    allow_mq_verdict: bool = False,
+    first_parent=None,
+) -> Verdict:
+    """The one predicate: is this main commit verified by its own push run?
+
+    When allow_mq_verdict is True (used by deploy-dev.yaml), an exact-commit
+    verified merge-queue push run (refs/heads/mq/*) with a matching
+    CODEWIRE_CI_VERIFICATION_RECEIPT satisfies the verdict while main's push
+    run is pending, missing, or superseded, so Dev delivery never blocks on a
+    redundant main push re-run. A failed main push run is never overridden.
+    """
     if not HEX40_RE.fullmatch(sha) or not HEX40_RE.fullmatch(tree):
         raise Unproven("invalid-commit")
     candidates = main_push_runs(api, WORKFLOW, sha)
     if not candidates:
-        return Verdict(MISSING, "run-not-found")
-    run = max(candidates, key=lambda candidate: candidate["id"])
-    run_id = run["id"]
-    required = named_job(jobs_of(api, run_id), REQUIRED_JOB, run_id)
-    state = state_of(required)
-    if state in ("not-started", "running"):
-        return Verdict(PENDING, "run-pending", run_id)
-    if state != "success":
-        return Verdict(FAILED, "run-not-successful", run_id)
-    log = api.get_text(f"/actions/jobs/{required['id']}/logs")
-    markers = MARKER_RE.findall(log)
-    if not markers:
-        if SUPERSEDED_RE.search(log):
-            return Verdict(SUPERSEDED, "run-superseded", run_id)
-        # A run that predates the marker, or one that verified nothing.
-        return Verdict(UNVERIFIED, "run-has-no-verdict", run_id)
-    if len(markers) != 1:
-        raise Unproven("verdict-marker-count-invalid")
-    basis = marker_matches(
-        decode_marker(markers[0]), api.repository, run_id, job_attempt(required), sha, tree
-    )
-    if basis is None:
-        raise Unproven("verdict-marker-mismatch")
-    return Verdict(VERIFIED, "verified", run_id, basis)
+        main_result = Verdict(MISSING, "run-not-found")
+    else:
+        run = max(candidates, key=lambda candidate: candidate["id"])
+        run_id = run["id"]
+        required = named_job(jobs_of(api, run_id), REQUIRED_JOB, run_id)
+        state = state_of(required)
+        if state in ("not-started", "running"):
+            main_result = Verdict(PENDING, "run-pending", run_id)
+        elif state != "success":
+            return Verdict(FAILED, "run-not-successful", run_id)
+        else:
+            log = api.get_text(f"/actions/jobs/{required['id']}/logs")
+            markers = MARKER_RE.findall(log)
+            if not markers:
+                if SUPERSEDED_RE.search(log):
+                    main_result = Verdict(SUPERSEDED, "run-superseded", run_id)
+                else:
+                    # A run that predates the marker, or one that verified nothing.
+                    main_result = Verdict(UNVERIFIED, "run-has-no-verdict", run_id)
+            elif len(markers) != 1:
+                raise Unproven("verdict-marker-count-invalid")
+            else:
+                basis = marker_matches(
+                    decode_marker(markers[0]), api.repository, run_id, job_attempt(required), sha, tree
+                )
+                if basis is None:
+                    raise Unproven("verdict-marker-mismatch")
+                return Verdict(VERIFIED, "verified", run_id, basis)
+
+    if allow_mq_verdict and main_result.state in (PENDING, MISSING, SUPERSEDED):
+        mq_result = mq_verdict(api, sha, tree, first_parent=first_parent)
+        if mq_result is not None:
+            return mq_result
+    return main_result
 
 
 def git_output(*args: str) -> str:
@@ -539,7 +663,12 @@ def command_emit(_: argparse.Namespace) -> int:
 def command_check(args: argparse.Namespace) -> int:
     output = os.environ.get("GITHUB_OUTPUT") if args.github_output else None
     try:
-        result = verdict(ForgejoAPI.from_environ(os.environ), args.sha, args.tree)
+        result = verdict(
+            ForgejoAPI.from_environ(os.environ),
+            args.sha,
+            args.tree,
+            allow_mq_verdict=args.allow_mq_verdict,
+        )
     except Unproven as exc:
         print(f"::error::cannot read main CI's verdict for {args.sha} ({exc}); signing nothing",
               file=sys.stderr)
@@ -578,6 +707,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     check.add_argument("--sha", required=True)
     check.add_argument("--tree", required=True)
     check.add_argument("--github-output", action="store_true")
+    check.add_argument("--allow-mq-verdict", action="store_true")
     check.set_defaults(handler=command_check)
     base = commands.add_parser("base")
     base.add_argument("--head", required=True)

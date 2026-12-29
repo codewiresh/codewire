@@ -494,4 +494,95 @@ grep -Fq 'full main verification required (receipt-control-change)' "$TMP/mq_sol
   exit 1
 }
 
+# Solo merge-queue fast-forward when the PR was cut from an older main,
+# and PR CI verified the exact merged tree onto newer_main (merge-onto-base.sh
+# + checkout-merged-tree.sh).
+mq_merged_solo="$(printf 'feat: solo merged squash (#42)\n\nReviewed-on: #42\n' \
+  | git -C "$repo" commit-tree "$(git -C "$repo" rev-parse "${mq_squash}^{tree}")" -p "$newer_main")"
+mq_merged_tree="$(git -C "$repo" rev-parse "${mq_merged_solo}^{tree}")"
+
+run_mq_merged_case() {
+  local name="$1" expected="$2" merged_base_in_receipt="$3" include_merged="$4"
+  local output="$TMP/${name}.out" log="$TMP/${name}.log"
+  local receipt_json receipt_b64
+  if [ "$include_merged" = true ]; then
+    receipt_json="$(jq -cn \
+      --arg repository codewire/codewire \
+      --argjson pr 42 \
+      --arg workflow 'ci.yaml@refs/pull/42/head' \
+      --arg base "$base_sha" \
+      --arg head "$tested_head" \
+      --arg tree "$tested_tree" \
+      --arg merged_base "$merged_base_in_receipt" \
+      --arg merged_tree "$mq_merged_tree" '
+        {
+          schema: "codewire.ci-verification-receipt/v1",
+          repository: $repository,
+          event: "pull_request",
+          pull_request: $pr,
+          workflow_path: $workflow,
+          run: {id: 501, attempt: 1, job: "Required verification"},
+          source: {base_commit: $base, head_commit: $head, head_tree: $tree},
+          merged: {base_commit: $merged_base, tree: $merged_tree}
+        }
+      ')"
+  else
+    receipt_json="$(jq -cn \
+      --arg repository codewire/codewire \
+      --argjson pr 42 \
+      --arg workflow 'ci.yaml@refs/pull/42/head' \
+      --arg base "$base_sha" \
+      --arg head "$tested_head" \
+      --arg tree "$tested_tree" '
+        {
+          schema: "codewire.ci-verification-receipt/v1",
+          repository: $repository,
+          event: "pull_request",
+          pull_request: $pr,
+          workflow_path: $workflow,
+          run: {id: 501, attempt: 1, job: "Required verification"},
+          source: {base_commit: $base, head_commit: $head, head_tree: $tree}
+        }
+      ')"
+  fi
+  receipt_b64="$(printf '%s' "$receipt_json" | base64 -w0)"
+  git -C "$repo" checkout -q --detach "$mq_merged_solo"
+  : > "$output"
+  if ! (cd "$repo" && env \
+      PATH="$mock_bin:$PATH" \
+      FIXTURE_MODE=success \
+      FIXTURE_MERGE_SHA="$mq_merged_solo" \
+      FIXTURE_HEAD_SHA="$tested_head" \
+      FIXTURE_BASE_SHA="$base_sha" \
+      FIXTURE_PR_NUMBER=42 \
+      FIXTURE_RECEIPT_B64="$receipt_b64" \
+      FIXTURE_MQ_RECEIPT_B64='' \
+      GITEA_TOKEN=fixture-token \
+      PUSH_VERIFIED_BASE='' \
+      PUSH_BASE="$newer_main" \
+      VERIFICATION_SELECTION='|valid:v3|policy|rust|complete|' \
+      GITHUB_EVENT_NAME=push \
+      GITHUB_REF='refs/heads/mq/1798381001789' \
+      GITHUB_SHA="$mq_merged_solo" \
+      GITHUB_REPOSITORY=codewire/codewire \
+      GITHUB_SERVER_URL=https://git.test \
+      GITHUB_OUTPUT="$output" \
+      VERIFICATION_REMOTE=origin \
+      "$CHECK") >"$log" 2>&1; then
+    echo "$name: mq merged receipt checker returned failure" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  grep -Fxq "tested_tree_receipt=${expected}" "$output" || {
+    echo "$name: expected ${expected}" >&2
+    cat "$output" >&2
+    cat "$log" >&2
+    exit 1
+  }
+}
+
+run_mq_merged_case mq_solo_merged_accepted accepted "$newer_main" true
+run_mq_merged_case mq_solo_merged_wrong_base fallback "$base_sha" true
+run_mq_merged_case mq_solo_merged_missing_field fallback "$newer_main" false
+
 echo 'tested-tree receipt fixtures: green'

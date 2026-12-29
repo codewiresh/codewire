@@ -101,6 +101,8 @@ git diff --name-only "$parent_sha" "$canonical_sha" > "$changed_paths" \
 while IFS= read -r path; do
   case "$path" in
     .gitea/workflows/ci.yaml|\
+    scripts/ci/select/checkout-merged-tree.sh|\
+    scripts/ci/select/merge-onto-base.sh|\
     scripts/ci/select/select-verification.sh|\
     scripts/ci/select/main-push-switch.sh|\
     scripts/ci/select/emit-verification-matrices.sh|\
@@ -370,13 +372,28 @@ fetched_head="$(git rev-parse --verify "${receipt_ref}^{commit}" 2>/dev/null)" \
   || fallback_or_mq 'tested-head-commit-unavailable'
 [ "$fetched_head" = "$tested_head" ] || fallback_or_mq 'stale-tested-head'
 
-merge_base="$(git merge-base "$tested_head" "$parent_sha" 2>/dev/null)" \
-  || fallback_or_mq 'tested-base-unavailable'
-[ "$merge_base" = "$parent_sha" ] || fallback_or_mq 'tested-base-parent-mismatch'
-
 tested_tree="$(git rev-parse "${tested_head}^{tree}")" \
   || fallback_or_mq 'tested-tree-unavailable'
-[ "$canonical_tree" = "$tested_tree" ] || fallback_or_mq 'tested-tree-mismatch'
+
+receipt_match_mode='direct'
+merge_base="$(git merge-base "$tested_head" "$parent_sha" 2>/dev/null || true)"
+if [ "$merge_base" = "$parent_sha" ] && [ "$canonical_tree" = "$tested_tree" ]; then
+  receipt_match_mode='direct'
+else
+  # PR CI builds and tests the PR head merged onto current main
+  # (merge-onto-base.sh + checkout-merged-tree.sh). Accept that exact merged
+  # tree when git merge-tree proves merging tested_head onto parent_sha
+  # produces canonical_tree byte-for-byte and the PR receipt binds both.
+  merge_out=''
+  if ! merge_out="$(git merge-tree --write-tree "$parent_sha" "$tested_head" 2>/dev/null)"; then
+    fallback_or_mq 'tested-base-parent-mismatch'
+  fi
+  computed_merged_tree="$(head -n 1 <<<"$merge_out")"
+  if [[ ! "$computed_merged_tree" =~ ^[0-9a-f]{40}$ ]] || [ "$computed_merged_tree" != "$canonical_tree" ]; then
+    fallback_or_mq 'tested-tree-mismatch'
+  fi
+  receipt_match_mode='merged'
+fi
 
 runs_json="$tmp/runs.json"
 # Forgejo stores force-updated PR runs as pull_request_sync even though the API
@@ -425,29 +442,65 @@ receipt_failure=''
 read_required_job_receipt "$tested_run" "$tested_head" "$jobs_json" "$job_log" "$receipt_json" \
   || fallback "$receipt_failure"
 
-if ! jq -e \
-    --arg repository "$repository" \
-    --arg workflow "$workflow_path" \
-    --argjson pr "$pr_number" \
-    --argjson run "$tested_run" \
-    --argjson attempt "$run_attempt" \
-    --arg base "$parent_sha" \
-    --arg head "$tested_head" \
-    --arg tree "$tested_tree" '
-      select(type == "object")
-      | select(.schema == "codewire.ci-verification-receipt/v1")
-      | select(.repository == $repository and .event == "pull_request")
-      | select(.pull_request == $pr and .workflow_path == $workflow)
-      | select(.run == {id: $run, attempt: $attempt, job: "Required verification"})
-      | select(.source == {base_commit: $base, head_commit: $head, head_tree: $tree})
-      | select((keys | sort) == ["event", "pull_request", "repository", "run", "schema", "source", "workflow_path"])
-    ' "$receipt_json" >/dev/null; then
-  fallback 'verification-receipt-mismatch'
+if [ "$receipt_match_mode" = direct ]; then
+  if ! jq -e \
+      --arg repository "$repository" \
+      --arg workflow "$workflow_path" \
+      --argjson pr "$pr_number" \
+      --argjson run "$tested_run" \
+      --argjson attempt "$run_attempt" \
+      --arg base "$parent_sha" \
+      --arg head "$tested_head" \
+      --arg tree "$tested_tree" '
+        select(type == "object")
+        | select(.schema == "codewire.ci-verification-receipt/v1")
+        | select(.repository == $repository and .event == "pull_request")
+        | select(.pull_request == $pr and .workflow_path == $workflow)
+        | select(.run == {id: $run, attempt: $attempt, job: "Required verification"})
+        | select(.source == {base_commit: $base, head_commit: $head, head_tree: $tree})
+        | select(
+            (keys | sort) == ["event", "pull_request", "repository", "run", "schema", "source", "workflow_path"]
+            or (
+              (keys | sort) == ["event", "merged", "pull_request", "repository", "run", "schema", "source", "workflow_path"]
+              and .merged == {base_commit: $base, tree: $tree}
+            )
+          )
+      ' "$receipt_json" >/dev/null; then
+    fallback 'verification-receipt-mismatch'
+  fi
+else
+  if ! jq -e \
+      --arg repository "$repository" \
+      --arg workflow "$workflow_path" \
+      --argjson pr "$pr_number" \
+      --argjson run "$tested_run" \
+      --argjson attempt "$run_attempt" \
+      --arg base "$parent_sha" \
+      --arg head "$tested_head" \
+      --arg head_tree "$tested_tree" \
+      --arg merged_tree "$canonical_tree" '
+        select(type == "object")
+        | select(.schema == "codewire.ci-verification-receipt/v1")
+        | select(.repository == $repository and .event == "pull_request")
+        | select(.pull_request == $pr and .workflow_path == $workflow)
+        | select(.run == {id: $run, attempt: $attempt, job: "Required verification"})
+        | select(
+            (.source | type == "object")
+            and ((.source | keys | sort) == ["base_commit", "head_commit", "head_tree"])
+            and (.source.base_commit | type == "string" and test("^[0-9a-f]{40}$"))
+            and .source.head_commit == $head
+            and .source.head_tree == $head_tree
+          )
+        | select(.merged == {base_commit: $base, tree: $merged_tree})
+        | select((keys | sort) == ["event", "merged", "pull_request", "repository", "run", "schema", "source", "workflow_path"])
+      ' "$receipt_json" >/dev/null; then
+    fallback_or_mq 'verification-receipt-mismatch'
+  fi
 fi
 
 receipt='accepted'
 reason='exact-tested-tree'
-printf 'tested-tree receipt: PR #%s head %s run %s base %s tree %s accepted for %s\n' \
-  "$pr_number" "$tested_head" "$tested_run" "$parent_sha" "$tested_tree" \
-  "$canonical_sha"
+printf 'tested-tree receipt: PR #%s head %s run %s base %s tree %s (%s) accepted for %s\n' \
+  "$pr_number" "$tested_head" "$tested_run" "$parent_sha" "$canonical_tree" \
+  "$receipt_match_mode" "$canonical_sha"
 emit_outputs

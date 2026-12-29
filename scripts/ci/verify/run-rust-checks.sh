@@ -103,11 +103,13 @@ if [ "${CW_PACKAGE_SELECTED:-}" = true ]; then
     scripts/ci/verify/check-darwin-cross.sh --cli
 fi
 
-if selected rust_pkg_codewire_orchestration \
-    || selected rust_pkg_codewire_orchestration_worker \
-    || selected rust_pkg_codewire_server_core \
-    || selected rust_workspace \
-    || selected contracts_proto; then
+if [ "${RUST_CHECKS_SKIP_ORCHESTRATION_STACK_FRAMES:-false}" != true ] && {
+  selected rust_pkg_codewire_orchestration \
+      || selected rust_pkg_codewire_orchestration_worker \
+      || selected rust_pkg_codewire_server_core \
+      || selected rust_workspace \
+      || selected contracts_proto
+}; then
   phase 'orchestration stack frames' env CARGO_TARGET_DIR="$orchestration_stack_target" \
     python3 -I -B scripts/ci/verify/check-orchestration-stack-frames.py --build
 fi

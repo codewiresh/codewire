@@ -276,4 +276,9 @@ for selection in \
     fail "orchestration stack check ran in wrong folder for $selection: $(cat "$work/state/env")"
 done
 
+# When ci.yaml dispatches the dedicated rust-stack-frames job, rust-checks skips
+# the inline stack-frame check so it does not contend on the xlarge build VM.
+selection_case '|rust|rust_pkg_codewire_orchestration|' 'compile-all-targets|feature-graph checks|' \
+  RUST_CHECKS_SKIP_ORCHESTRATION_STACK_FRAMES=true
+
 echo 'test-run-rust-checks: the checks start at once in their own folders, print in a fixed order, fail on any failure without stopping the others, and keep their selection'

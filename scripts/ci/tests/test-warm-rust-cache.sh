@@ -250,7 +250,7 @@ jobs = yaml.safe_load(open(sys.argv[1]))["jobs"]
 # build runner's own warm folder, so they do not use it; the packages shard
 # does, for the build it falls back to when its test archive is missing. The
 # Rust SDK package job keeps its registry dependencies there (infra#1534).
-expected = {"contracts", "standard", "rust-sdk-package", "rust-packages", "rust-features",
+expected = {"contracts", "standard", "rust-stack-frames", "rust-sdk-package", "rust-packages", "rust-features",
             "rust-transport", "database", "services-control", "services-runtime"}
 # Archive-backed jobs that compile nothing when their test archive is ready
 # acquire a warm compile seat only on an archive miss (#3013).
@@ -285,7 +285,10 @@ for name, job in jobs.items():
         # On a pull request a costly job first asks whether a check of its run has
         # already failed (fail-fast-watch.py --at-start); the checkout comes before.
         before = index - 1
-        if steps[before].get("name") == "Stop if a check of this run has already failed":
+        while before >= 0 and steps[before].get("name") in (
+            "Check out merged PR tree",
+            "Stop if a check of this run has already failed",
+        ):
             before -= 1
         checkout = steps[before]
         assert str(checkout.get("uses", "")).startswith("noel/actions-checkout@"), name

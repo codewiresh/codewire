@@ -552,8 +552,8 @@ class WorkflowTests(unittest.TestCase):
 
     AT_START = "Stop if a check of this run has already failed"
     # The jobs that cost a build machine, a test runner or a Kind runner.
-    COSTLY = {"rust-compile", "rust-checks", "rust-packages", "rust-features", "rust-transport", "database",
-              "services-control", "services-runtime", "kind-workspace", "kind-product", "kind-daemon",
+    COSTLY = {"rust-compile", "rust-checks", "rust-stack-frames", "rust-packages", "rust-features", "rust-transport",
+              "database", "services-control", "services-runtime", "kind-workspace", "kind-product", "kind-daemon",
               "kind-smokes", "edge-kind"}
 
     def test_on_a_pull_request_every_costly_job_asks_at_its_start(self) -> None:

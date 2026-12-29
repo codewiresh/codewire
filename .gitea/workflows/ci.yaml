@@ -146,6 +146,10 @@ jobs:
       design_fixtures_expected: ${{ steps.dispatch.outputs.design_fixtures_expected || steps.dispatch.outputs.standard_expected }}
       tooling_expected: ${{ steps.dispatch.outputs.tooling_expected }}
       rust_compile_expected: ${{ steps.dispatch.outputs.rust_compile_expected }}
+      # Orchestration stack-frame verification runs in its own parallel job
+      # off the xlarge build VM; a trusted base that predates the split leaves
+      # this false so rust-checks runs it inline.
+      rust_stack_frames_expected: ${{ steps.dispatch.outputs.rust_stack_frames_expected || 'false' }}
       # A trusted base that predates the separate shard decision runs the
       # shards with the Rust group.
       rust_shards_expected: ${{ steps.dispatch.outputs.rust_shards_expected || steps.dispatch.outputs.rust_transport_expected }}
@@ -618,6 +622,14 @@ jobs:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 0
 
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
+
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -661,6 +673,14 @@ jobs:
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 0
+
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
 
       # On a main push or a pull request in a metal guest, start from that
       # guest's warm Rust and Go caches (infra#1534); anywhere else this
@@ -759,6 +779,14 @@ jobs:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 0
 
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
+
       - name: Select the warm Rust cache
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         env:
@@ -807,6 +835,14 @@ jobs:
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 0
+
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
 
       # On a main push or a pull request in a metal guest, start from that
       # guest's warm Rust and Go caches (infra#1534); anywhere else this
@@ -923,6 +959,14 @@ jobs:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 1
 
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
+
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/bound-cargo-jobs.sh
@@ -975,6 +1019,14 @@ jobs:
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
           fetch-depth: 0
+
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
 
       - name: Bound cargo jobs by memory
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
@@ -1342,11 +1394,98 @@ jobs:
         env:
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
           CW_PACKAGE_SELECTED: ${{ needs.verification-selection.outputs.cw_package_selected }}
+          RUST_CHECKS_SKIP_ORCHESTRATION_STACK_FRAMES: ${{ needs.verification-selection.outputs.rust_stack_frames_expected == 'true' && 'true' || 'false' }}
         run: scripts/ci/setup/build-once.sh checks
 
       - name: Put the build folder on disk
         if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/build-once.sh finish
+
+  rust-stack-frames:
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only its warm Rust seat.
+    # Build the optimized --profile ci codewire-orchestration binary and verify
+    # x86_64 stack frame bounds in its own parallel job off the xlarge build VM
+    # (on the untrusted-medium-parallel warm VM for PR/mq runs, and main's
+    # medium-parallel pool on main pushes), eliminating the 444s opt-level=3
+    # contention against Build test archives and Rust checks (infra#1534).
+    name: Orchestration stack frames
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL') }}
+    timeout-minutes: 30
+    needs: [verification-selection]
+    if: ${{ needs.verification-selection.outputs.rust_stack_frames_expected == 'true' }}
+    env:
+      CARGO_HOME: ${{ github.workspace }}/target/ci-rust-cargo-home
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-cache/orchestration-stack
+    steps:
+      - name: Reuse exact PR-head content verification
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt == 'accepted' }}
+        run: echo 'orchestration stack-frame verification inherited from the exact tested PR-head tree'
+
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        with:
+          ref: ${{ needs.verification-selection.outputs.source_sha }}
+          fetch-depth: 0
+
+      - name: Stop if a check of this run has already failed
+        if: ${{ github.event_name == 'pull_request' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ci/select/fail-fast-watch.py --at-start
+
+      - name: Check out merged PR tree
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' && needs.verification-selection.outputs.merge_onto != '' }}
+        env:
+          MERGE_ONTO: ${{ needs.verification-selection.outputs.merge_onto }}
+          MERGED_TREE: ${{ needs.verification-selection.outputs.merged_tree }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/select/checkout-merged-tree.sh
+
+      - name: Select the warm Rust cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          CODEWIRE_WARM_CACHE_EPOCH: ${{ vars.CODEWIRE_WARM_CACHE_EPOCH }}
+        run: scripts/ci/setup/select-warm-rust-cache.sh
+
+      - name: Bound cargo jobs by memory
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/bound-cargo-jobs.sh
+
+      - name: Verify sealed Rust toolchain
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/assert-ci-runner-image.sh
+
+      - name: Install pinned protoc for Rust compilation
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        env:
+          CODEWIRE_TOOL_CACHE: ${{ github.workspace }}/target/ci-rust-cargo-home/codewire-tools
+        run: |
+          set -euo pipefail
+          protoc_sha=6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7
+          mkdir -p "$CODEWIRE_TOOL_CACHE"
+          cached_protoc="$CODEWIRE_TOOL_CACHE/protoc-$protoc_sha.zip"
+          protoc_zip=/tmp/protoc.zip
+          if [ -f "$cached_protoc" ] && [ "$(sha256sum "$cached_protoc" | cut -d' ' -f1)" = "$protoc_sha" ]; then
+            protoc_zip="$cached_protoc"
+          else
+            scripts/ci/release/fetch-pinned.sh "https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip" \
+              6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7 /tmp/protoc.zip
+            cp -f -- /tmp/protoc.zip "$cached_protoc.partial.$$"
+            mv -f -- "$cached_protoc.partial.$$" "$cached_protoc"
+          fi
+          rm -rf "$HOME/.proto-tools/protoc"
+          mkdir -p "$HOME/.proto-tools/protoc"
+          unzip -o -q "$protoc_zip" -d "$HOME/.proto-tools/protoc"
+          echo "$HOME/.proto-tools/protoc/bin" >> "$GITHUB_PATH"
+          "$HOME/.proto-tools/protoc/bin/protoc" --version
+
+      - name: Check orchestration stack frames
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: python3 -I -B scripts/ci/verify/check-orchestration-stack-frames.py --build
+
+      - name: Report the warm Rust cache
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/finish-warm-rust-cache.sh
 
   rust-packages:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential.
@@ -2893,6 +3032,7 @@ jobs:
       - tooling
       - rust-compile
       - rust-checks
+      - rust-stack-frames
       - rust-sdk-package
       - rust-packages
       - rust-features
@@ -2931,6 +3071,8 @@ jobs:
           VERIFICATION_RUST_COMPILE_RESULT: ${{ needs.rust-compile.result }}
           # Rust checks run in their own parallel job on every run (main, PR, mq).
           VERIFICATION_RUST_CHECKS_RESULT: ${{ needs.rust-checks.result }}
+          VERIFICATION_RUST_STACK_FRAMES_EXPECTED: ${{ needs.verification-selection.outputs.rust_stack_frames_expected }}
+          VERIFICATION_RUST_STACK_FRAMES_RESULT: ${{ needs.rust-stack-frames.result }}
           VERIFICATION_RUST_SDK_PACKAGE_EXPECTED: ${{ needs.verification-selection.outputs.rust_sdk_package_expected }}
           VERIFICATION_RUST_SDK_PACKAGE_RESULT: ${{ needs.rust-sdk-package.result }}
           VERIFICATION_RUST_SHARDS_EXPECTED: ${{ needs.verification-selection.outputs.rust_shards_expected }}
@@ -2971,6 +3113,8 @@ jobs:
           CODEWIRE_BASE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || needs.verification-selection.outputs.push_base }}
           CODEWIRE_HEAD_COMMIT: ${{ needs.verification-selection.outputs.ci_head_commit }}
           CODEWIRE_HEAD_TREE: ${{ needs.verification-selection.outputs.ci_head_tree }}
+          CODEWIRE_MERGED_BASE: ${{ github.event_name == 'pull_request' && needs.verification-selection.outputs.merge_onto || '' }}
+          CODEWIRE_MERGED_TREE: ${{ github.event_name == 'pull_request' && needs.verification-selection.outputs.merged_tree || '' }}
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
         run: scripts/ci/receipts/emit-verification-receipt.py
 

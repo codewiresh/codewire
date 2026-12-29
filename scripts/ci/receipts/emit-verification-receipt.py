@@ -66,7 +66,7 @@ def build_receipt(env: Mapping[str, str]) -> dict[str, object]:
     }
     if event == "pull_request":
         pr_number = require(env, "CODEWIRE_PR_NUMBER", POSITIVE_RE)
-        return {
+        receipt: dict[str, object] = {
             "schema": RECEIPT_SCHEMA,
             "repository": repository,
             "event": "pull_request",
@@ -75,6 +75,16 @@ def build_receipt(env: Mapping[str, str]) -> dict[str, object]:
             "run": run_info,
             "source": source_info,
         }
+        merged_base = env.get("CODEWIRE_MERGED_BASE", "")
+        merged_tree = env.get("CODEWIRE_MERGED_TREE", "")
+        if merged_base or merged_tree:
+            if not HEX40_RE.fullmatch(merged_base) or not HEX40_RE.fullmatch(merged_tree):
+                raise ReceiptError("receipt merged base/tree inputs are invalid")
+            receipt["merged"] = {
+                "base_commit": merged_base,
+                "tree": merged_tree,
+            }
+        return receipt
     if event == "push":
         ref = require(env, "GITHUB_REF", MQ_REF_RE)
         return {

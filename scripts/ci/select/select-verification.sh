@@ -1058,6 +1058,7 @@ if [ "$event_selected" = false ]; then
       scripts/dev/pre-push.sh|scripts/dev/preflight-push.sh|\
       scripts/dev/preflight-environment.sh|scripts/dev/cpu-slice.sh|scripts/dev/preflight-lock.sh|\
       scripts/dev/preflight-release-receipts.py|scripts/dev/test-preflight-release-receipts.py|\
+      scripts/ci/select/checkout-merged-tree.sh|\
       scripts/ci/select/emit-verification-matrices.sh|\
       scripts/ci/select/require-verification-results.sh|\
       scripts/ci/select/main-push-switch.sh|\

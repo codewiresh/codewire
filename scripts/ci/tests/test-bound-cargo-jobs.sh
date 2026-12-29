@@ -77,7 +77,7 @@ jobs = yaml.safe_load(open(sys.argv[1]))["jobs"]
 # (build-once.sh prepare).
 sized = {name for name, job in jobs.items()
          if "_HEAVY ||" in str(job.get("runs-on", "")) or "_MEDIUM ||" in str(job.get("runs-on", ""))}
-assert len(sized) == 12, sorted(sized)
+assert len(sized) == 13, sorted(sized)
 for name in sized:
     job = jobs[name]
     assert "CARGO_BUILD_JOBS" not in (job.get("env") or {}), name
@@ -98,6 +98,7 @@ for name in sized:
     # run has already failed, and the warm cache selection come before it.
     for earlier in steps[checkout + 1:index]:
         assert earlier.get("name") in ("Stop if a check of this run has already failed",
+                                       "Check out merged PR tree",
                                        "Select the warm Rust cache"), (name, earlier.get("name"))
 for name, job in jobs.items():
     if name not in sized:

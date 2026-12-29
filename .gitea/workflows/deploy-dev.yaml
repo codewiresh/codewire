@@ -339,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Each candidate is the exact digest its build job's Bake pushed, passed
       # through this run's job outputs. Publication confirms that each
@@ -979,7 +979,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it. The fp- alias is
@@ -1161,7 +1161,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it. The fp- alias is
@@ -1333,7 +1333,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it. The fp- alias is
@@ -1505,7 +1505,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       - name: Sign the exact trustee-custody image this run built
         id: sign
@@ -1774,7 +1774,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it. The fp- alias is
@@ -2175,7 +2175,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       # Signs nothing a tag points at: only the push's reported digest, and
       # only while this commit's source tag still names it.
@@ -2229,7 +2229,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -B scripts/ci/plan/main-ci-verdict.py check \
-            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
+            --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output --allow-mq-verdict
 
       - name: Require this commit to move Dev forward before signing
         id: descent-before-signing

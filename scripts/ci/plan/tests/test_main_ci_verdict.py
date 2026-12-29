@@ -502,5 +502,97 @@ class VerifiedBaseTests(unittest.TestCase):
         self.assertIn("selecting all product verification", log)
 
 
+class MqVerdictTests(unittest.TestCase):
+    PARENT = "9" * 40
+    MQ_REF = "refs/heads/mq/1798491213063"
+    MQ_PRETTY = "mq/1798491213063"
+
+    def mq_receipt(
+        self,
+        *,
+        run_id: int = 77,
+        attempt: int = 1,
+        parent: str = PARENT,
+        sha: str = SHA,
+        tree: str = TREE,
+        ref: str = MQ_REF,
+        repository: str = fx.REPOSITORY,
+    ) -> str:
+        import base64
+        import json
+
+        doc = {
+            "schema": "codewire.ci-verification-receipt/v1",
+            "repository": repository,
+            "event": "push",
+            "ref": ref,
+            "workflow_path": f"ci.yaml@{ref}",
+            "run": {"id": run_id, "attempt": attempt, "job": "Required verification"},
+            "source": {"base_commit": parent, "head_commit": sha, "head_tree": tree},
+        }
+        encoded = base64.b64encode(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).decode()
+        return f"CODEWIRE_CI_VERIFICATION_RECEIPT={encoded}"
+
+    def mq_run(self, run_id: int = 77, prettyref: str = MQ_PRETTY, status: str = "success") -> dict:
+        return fx.run(SHA, run_id=run_id, event="push", trigger_event="push", prettyref=prettyref, status=status)
+
+    def test_allow_mq_verdict_accepts_exact_commit_mq_run_when_main_is_pending_missing_or_superseded(self) -> None:
+        superseded_log = fx.log_lines(
+            f"main CI verdict: not verified; superseded by {OTHER}, whose run verifies this commit's changes",
+        )
+        cases = {
+            "missing": ([self.mq_run()], {77: fx.ci_jobs(77)}, {fx.required_job_id(77): fx.log_lines(self.mq_receipt())}),
+            "pending": (
+                [fx.run(SHA, run_id=41, status="running"), self.mq_run()],
+                {41: fx.ci_jobs(41, required="running"), 77: fx.ci_jobs(77)},
+                {fx.required_job_id(77): fx.log_lines(self.mq_receipt())},
+            ),
+            "superseded": (
+                [fx.run(SHA, run_id=41, status="success"), self.mq_run()],
+                {41: fx.ci_jobs(41), 77: fx.ci_jobs(77)},
+                {fx.required_job_id(41): superseded_log, fx.required_job_id(77): fx.log_lines(self.mq_receipt())},
+            ),
+        }
+        for label, (runs, jobs, logs) in cases.items():
+            with self.subTest(case=label):
+                forgejo = fx.FakeForgejo({"ci.yaml": runs}, jobs, logs)
+                # Without allow_mq_verdict, MQ runs never count.
+                self.assertFalse(verdicts.verdict(forgejo, SHA, TREE).verified)
+                # With allow_mq_verdict, the exact MQ receipt satisfies the verdict.
+                result = verdicts.verdict(
+                    forgejo, SHA, TREE, allow_mq_verdict=True, first_parent=lambda _: self.PARENT
+                )
+                self.assertTrue(result.verified)
+                self.assertEqual(result.run_id, 77)
+                self.assertIn(self.MQ_REF, result.basis or "")
+
+    def test_allow_mq_verdict_never_overrides_failed_main_run(self) -> None:
+        forgejo = fx.FakeForgejo(
+            {"ci.yaml": [fx.run(SHA, run_id=41, status="failure"), self.mq_run()]},
+            {41: fx.ci_jobs(41, required="failure"), 77: fx.ci_jobs(77)},
+            {fx.required_job_id(77): fx.log_lines(self.mq_receipt())},
+        )
+        result = verdicts.verdict(forgejo, SHA, TREE, allow_mq_verdict=True, first_parent=lambda _: self.PARENT)
+        self.assertEqual((result.state, result.run_id), (verdicts.FAILED, 41))
+
+    def test_allow_mq_verdict_rejects_mismatched_or_untrusted_mq_receipts(self) -> None:
+        bad_cases = {
+            "wrong base": (self.mq_run(), fx.log_lines(self.mq_receipt(parent=OTHER))),
+            "wrong tree": (self.mq_run(), fx.log_lines(self.mq_receipt(tree=OTHER))),
+            "non-mq ref": (self.mq_run(prettyref="feature/other"), fx.log_lines(self.mq_receipt(ref="refs/heads/feature/other"))),
+            "missing receipt": (self.mq_run(), fx.log_lines("required verification succeeded")),
+            "duplicate receipt": (self.mq_run(), fx.log_lines(self.mq_receipt(), self.mq_receipt())),
+        }
+        for label, (run, log) in bad_cases.items():
+            with self.subTest(case=label):
+                forgejo = fx.FakeForgejo(
+                    {"ci.yaml": [run]},
+                    {77: fx.ci_jobs(77)},
+                    {fx.required_job_id(77): log},
+                )
+                result = verdicts.verdict(forgejo, SHA, TREE, allow_mq_verdict=True, first_parent=lambda _: self.PARENT)
+                self.assertEqual(result.state, verdicts.MISSING)
+
+
 if __name__ == "__main__":
     unittest.main()
