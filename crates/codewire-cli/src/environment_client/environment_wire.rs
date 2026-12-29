@@ -45,6 +45,13 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         error_reason: empty_to_none(value.error_reason),
         error_code: empty_to_none(value.error_code),
         stop_reason: empty_to_none(value.stop_reason),
+        max_cost_nano_usd: value.max_cost_nano_usd,
+        budget_action: empty_to_none(value.budget_action),
+        cumulative_cost_nano_usd: value.cumulative_cost_nano_usd,
+        budget_exceeded_at: value
+            .budget_exceeded_at
+            .into_option()
+            .map(timestamp_to_rfc3339),
         idle_stop_seconds: value.idle_stop_seconds,
         idle_stop_enforced: value.idle_stop_enforced,
         idle_suspend_seconds: value.idle_suspend_seconds,

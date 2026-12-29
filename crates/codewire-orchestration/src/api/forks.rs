@@ -522,6 +522,8 @@ pub(crate) async fn admit_fork_environment(
         isolation_tier: String::new(),
         dedicated_cpu: source.dedicated_cpu,
         nested_kvm: false,
+        max_cost_nano_usd: None,
+        budget_action: None,
         project_spec: target_spec.clone(),
         expected_profile_revision: input.expected_profile_revision,
         confirm_personal_credentials: input.confirm_personal_credentials,

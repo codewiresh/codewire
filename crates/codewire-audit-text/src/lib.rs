@@ -268,6 +268,9 @@ fn platform_reason(reason: AuditPlatformReason, idle_stop_seconds: u32) -> Optio
         AuditPlatformReason::AUDIT_PLATFORM_REASON_EXPIRED => {
             "its auto-delete time came".to_owned()
         }
+        AuditPlatformReason::AUDIT_PLATFORM_REASON_BUDGET_EXCEEDED => {
+            "it reached its spend ceiling".to_owned()
+        }
     })
 }
 

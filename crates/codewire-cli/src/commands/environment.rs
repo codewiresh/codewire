@@ -30,8 +30,10 @@ mod update;
 use cp::handle_unified_environment_cp;
 pub(crate) use cpu::{local_vm_vcpus, local_vm_vcpus_from_millicores, parse_resize_cpu};
 pub(crate) use create_org::{CreateOrganization, organization_display_label};
+#[cfg(test)]
+pub(crate) use create_request::parse_max_cost_usd;
 pub(crate) use create_request::{
-    env_create_request_from_args, parse_create_memory, prepare_platform_env_create,
+    env_create_request_from_args, format_nano_usd, parse_create_memory, prepare_platform_env_create,
 };
 #[cfg(test)]
 pub(crate) use idle_stop::format_env_idle_stop_text;
@@ -1347,6 +1349,11 @@ async fn handle_unified_environment_create(
     host_placement::refuse_local(&args, placement == Some(EnvironmentPlacement::Local))?;
     if placement == Some(EnvironmentPlacement::Local) && args.region.is_some() {
         anyhow::bail!("--region applies only to cloud sandboxes, not --local");
+    }
+    if placement == Some(EnvironmentPlacement::Local)
+        && (args.max_cost.is_some() || args.on_budget.is_some())
+    {
+        anyhow::bail!("--max-cost and --on-budget apply only to cloud sandboxes, not --local");
     }
     if args.environment_type == EnvironmentTypeArg::Host {
         #[cfg(unix)]

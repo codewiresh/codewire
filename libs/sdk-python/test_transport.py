@@ -367,6 +367,8 @@ class TransportTestCase(unittest.TestCase):
                 "isolation_tier": "confidential",
                 "dedicated_cpu": False,
                 "nested_kvm": False,
+                "budget_action": "",
+                "cumulative_cost_nano_usd": 0,
                 "visibility": "organization",
                 "recoverable": True,
                 "state_changed_at": "2026-01-01T00:00:00Z",

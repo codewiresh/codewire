@@ -15,6 +15,7 @@
 pub mod abandoned_leases;
 pub mod activity_authority;
 pub mod billing_sessions;
+pub mod budget_stop;
 pub mod checkpoints;
 pub mod cloudflare;
 pub mod confidential_progress;

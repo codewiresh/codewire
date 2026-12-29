@@ -118,6 +118,7 @@ pub(crate) enum HibernateReason {
     User,
     Idle { idle_seconds: i32 },
     Maintenance,
+    Budget,
 }
 
 impl HibernateReason {
@@ -125,6 +126,7 @@ impl HibernateReason {
         match reason {
             "idle" => Self::Idle { idle_seconds },
             "maintenance" => Self::Maintenance,
+            "budget" => Self::Budget,
             _ => Self::User,
         }
     }
@@ -133,6 +135,7 @@ impl HibernateReason {
         match stop_reason {
             "hibernate_idle" => Self::Idle { idle_seconds: 0 },
             "hibernate_maintenance" => Self::Maintenance,
+            "hibernate_budget" => Self::Budget,
             "hibernate_user" => Self::User,
             _ => Self::from_hibernated(hibernate_reason, 0),
         }
@@ -148,6 +151,8 @@ pub(crate) enum StateDetail {
     None,
     /// Stopped itself after being idle for this many seconds (#3384).
     IdleStop(i32),
+    /// Stopped because cumulative spend reached its configured spend ceiling (#9014).
+    BudgetExceeded,
     /// Currently transitioning into hibernate (`stop_reason` is a hibernate
     /// reason, or `hibernated_at` was just written before `state` flipped to
     /// `stopped`; #6927, #7010).
@@ -161,7 +166,7 @@ pub(crate) enum StateDetail {
 pub(crate) fn is_hibernate_stop_reason(reason: &str) -> bool {
     matches!(
         reason,
-        "hibernate_user" | "hibernate_idle" | "hibernate_maintenance"
+        "hibernate_user" | "hibernate_idle" | "hibernate_maintenance" | "hibernate_budget"
     )
 }
 
@@ -181,6 +186,9 @@ pub(crate) fn detail_from_proto(environment: &codewire_client::Environment) -> S
         if environment.stop_reason == "idle" {
             return StateDetail::IdleStop(environment.idle_stop_seconds);
         }
+        if environment.stop_reason == "budget_exceeded" {
+            return StateDetail::BudgetExceeded;
+        }
         return StateDetail::None;
     }
     let stopping_like = state == Some(EnvironmentState::Stopping)
@@ -190,6 +198,9 @@ pub(crate) fn detail_from_proto(environment: &codewire_client::Environment) -> S
             &environment.stop_reason,
             &environment.hibernate_reason,
         ));
+    }
+    if stopping_like && environment.stop_reason == "budget_exceeded" {
+        return StateDetail::BudgetExceeded;
     }
     StateDetail::None
 }
@@ -210,6 +221,9 @@ pub(crate) fn detail_from_environment(
         if stop_reason == "idle" {
             return StateDetail::IdleStop(environment.idle_stop_seconds);
         }
+        if stop_reason == "budget_exceeded" {
+            return StateDetail::BudgetExceeded;
+        }
         return StateDetail::None;
     }
     let stopping_like = environment.state == "stopping"
@@ -221,6 +235,9 @@ pub(crate) fn detail_from_environment(
             stop_reason,
             hibernate_reason,
         ));
+    }
+    if stopping_like && stop_reason == "budget_exceeded" {
+        return StateDetail::BudgetExceeded;
     }
     StateDetail::None
 }
@@ -269,6 +286,11 @@ fn hibernating_message(environment: &str, name: &str, reason: HibernateReason) -
                 "{environment} {name} is hibernating for maintenance; restore it once maintenance finishes"
             )
         }
+        HibernateReason::Budget => {
+            format!(
+                "{environment} {name} is hibernating after reaching its spend ceiling (budget_exceeded); workspace disk remains intact at $0"
+            )
+        }
         HibernateReason::User => {
             format!("{environment} {name} is hibernating; restore it once it has hibernated")
         }
@@ -289,6 +311,11 @@ fn hibernated_message(environment: &str, name: &str, reason: HibernateReason) ->
         HibernateReason::Maintenance => {
             format!(
                 "{environment} {name} is hibernated for maintenance; processes and files are saved"
+            )
+        }
+        HibernateReason::Budget => {
+            format!(
+                "{environment} {name} is hibernated after reaching its spend ceiling (budget_exceeded); processes and files are saved at $0"
             )
         }
         HibernateReason::User => {
@@ -333,7 +360,19 @@ pub(crate) fn state_error(
             ),
             start,
         ),
+        (Some(EnvironmentState::Stopped), StateDetail::BudgetExceeded) => (
+            format!(
+                "{environment} {name} stopped because it reached its spend ceiling (budget_exceeded); workspace disk remains intact at $0"
+            ),
+            info,
+        ),
         (Some(EnvironmentState::Stopped), _) => (format!("{environment} {name} is stopped"), start),
+        (Some(EnvironmentState::Stopping), StateDetail::BudgetExceeded) => (
+            format!(
+                "{environment} {name} is stopping because it reached its spend ceiling (budget_exceeded); workspace disk remains intact at $0"
+            ),
+            info,
+        ),
         (Some(EnvironmentState::Stopping), _) => (
             format!("{environment} {name} is stopping; start it once it has stopped"),
             info,

@@ -1391,12 +1391,15 @@ fn state_cell(entry: &UnifiedEnvironmentListEntry, now: time::OffsetDateTime) ->
     } else if entry.hibernated {
         match entry.hibernate_reason.as_deref() {
             Some("idle") => "hibernated (idle)".to_owned(),
+            Some("budget") => "hibernated (budget_exceeded)".to_owned(),
             Some("maintenance") => "hibernated (maintenance)".to_owned(),
             _ => "hibernated".to_owned(),
         }
     } else if entry.restart.restarted && !entry.restart.recorded() {
         format!("{} (restarted)", display_str(&entry.state))
-    } else if let Some(reason @ ("idle" | "credit" | "suspended")) = entry.stop_reason.as_deref() {
+    } else if let Some(reason @ ("idle" | "credit" | "suspended" | "budget_exceeded")) =
+        entry.stop_reason.as_deref()
+    {
         format!("{} ({reason})", display_str(&entry.state))
     } else {
         display_str(&entry.state).to_owned()

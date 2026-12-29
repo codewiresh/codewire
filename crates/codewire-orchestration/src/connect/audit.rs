@@ -341,6 +341,9 @@ fn proto_reason(reason: Option<PlatformReason>) -> AuditPlatformReason {
             AuditPlatformReason::AUDIT_PLATFORM_REASON_SOURCES_CHANGED
         }
         Some(PlatformReason::Expired) => AuditPlatformReason::AUDIT_PLATFORM_REASON_EXPIRED,
+        Some(PlatformReason::BudgetExceeded) => {
+            AuditPlatformReason::AUDIT_PLATFORM_REASON_BUDGET_EXCEEDED
+        }
     }
 }
 

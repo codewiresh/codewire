@@ -127,6 +127,7 @@ pub enum PlatformReason {
     ConfigurationChanged,
     SourcesChanged,
     Expired,
+    BudgetExceeded,
 }
 
 /// A size as `cw` words it: `2 vCPU · 4 GiB RAM`.

@@ -86,6 +86,20 @@ pub(crate) struct EnvCreateArgs {
     )]
     pub(crate) idle_hibernate: Option<String>,
     #[arg(
+        long = "max-cost",
+        value_name = "USD",
+        help = "Stop or hibernate the cloud sandbox once cumulative spend reaches this USD ceiling (for example 2.50 or $0.50); disk stays intact at $0"
+    )]
+    pub(crate) max_cost: Option<String>,
+    #[arg(
+        long = "on-budget",
+        value_name = "ACTION",
+        value_parser = ["stop", "hibernate"],
+        requires = "max_cost",
+        help = "Action when --max-cost is reached: stop (default) or hibernate (standard cloud VM only)"
+    )]
+    pub(crate) on_budget: Option<String>,
+    #[arg(
         long,
         value_name = "CPU",
         help = "CPU cores (for example 2, 0.5, or 500m; a local VM rounds up to whole cores)"

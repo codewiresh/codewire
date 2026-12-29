@@ -186,6 +186,35 @@ pub(crate) fn format_env_info_text_at(
             "Notice:        Stopped because the organization or creator account was suspended. Files are kept.\n",
         );
     }
+    if environment.stop_reason.as_deref() == Some("budget_exceeded") && !environment.hibernated() {
+        let detail = match environment.max_cost_nano_usd {
+            Some(limit) => format!(
+                "Stopped because cumulative spend reached the {} ceiling. Workspace disk remains intact at $0.",
+                format_nano_usd(limit)
+            ),
+            None => "Stopped because cumulative spend reached the configured spend ceiling. Workspace disk remains intact at $0.".to_owned(),
+        };
+        output.push_str(&format!("Notice:        {detail}\n"));
+    }
+    if let Some(max_cost_nano_usd) = environment.max_cost_nano_usd {
+        let action = environment
+            .budget_action
+            .as_deref()
+            .and_then(trimmed_str)
+            .unwrap_or("stop");
+        output.push_str(&format!(
+            "MaxCost:       {} (on budget: {action}, spent: {})\n",
+            format_nano_usd(max_cost_nano_usd),
+            format_nano_usd(environment.cumulative_cost_nano_usd),
+        ));
+    }
+    if let Some(budget_exceeded_at) = environment
+        .budget_exceeded_at
+        .as_deref()
+        .and_then(trimmed_str)
+    {
+        output.push_str(&format!("BudgetExceededAt: {budget_exceeded_at}\n"));
+    }
     // Only a cloud sandbox stops, suspends, or hibernates itself for being idle (#3384, #5529, #6647).
     if environment.environment_type == "sandbox" {
         let unenforced = super::idle_stop::unenforced_note(environment).is_some();
@@ -459,5 +488,133 @@ mod tests {
         let running_text = format_env_info_text(&env);
         assert!(!running_text.contains("WaitStage:"), "{running_text}");
         assert!(!running_text.contains("WaitReason:"), "{running_text}");
+    }
+
+    #[test]
+    fn max_cost_parsing_and_formatting_cover_valid_and_invalid_values() {
+        assert_eq!(parse_max_cost_usd("2.50").unwrap(), 2_500_000_000);
+        assert_eq!(parse_max_cost_usd("$0.50").unwrap(), 500_000_000);
+        assert_eq!(parse_max_cost_usd("10").unwrap(), 10_000_000_000);
+        assert_eq!(parse_max_cost_usd("0.0001").unwrap(), 100_000);
+        assert_eq!(parse_max_cost_usd(".25").unwrap(), 250_000_000);
+
+        assert!(parse_max_cost_usd("").is_err());
+        assert!(parse_max_cost_usd("0").is_err());
+        assert!(parse_max_cost_usd("0.00").is_err());
+        assert!(parse_max_cost_usd("-1.00").is_err());
+        assert!(parse_max_cost_usd("abc").is_err());
+        assert!(parse_max_cost_usd("1.0000000001").is_err());
+
+        assert_eq!(format_nano_usd(0), "$0.00");
+        assert_eq!(format_nano_usd(500_000_000), "$0.50");
+        assert_eq!(format_nano_usd(2_500_000_000), "$2.50");
+        assert_eq!(format_nano_usd(1_234_500_000), "$1.2345");
+    }
+
+    #[test]
+    fn cw_create_parses_max_cost_and_on_budget_flags() {
+        use clap::Parser as _;
+
+        let cli = crate::Cli::try_parse_from([
+            "cw",
+            "create",
+            "--no-file",
+            "--max-cost",
+            "2.50",
+            "--on-budget",
+            "hibernate",
+        ])
+        .expect("parse cw create --max-cost --on-budget");
+        let crate::Command::Create(args) = cli.command else {
+            panic!("expected Create command");
+        };
+        let req = env_create_request_from_args(&args).expect("build create request");
+        assert_eq!(req.max_cost_nano_usd, Some(2_500_000_000));
+        assert_eq!(req.budget_action.as_deref(), Some("hibernate"));
+
+        // --on-budget without --max-cost must be refused by clap.
+        assert!(
+            crate::Cli::try_parse_from(["cw", "create", "--no-file", "--on-budget", "stop"])
+                .is_err()
+        );
+        // Invalid --on-budget value must be refused by clap.
+        assert!(
+            crate::Cli::try_parse_from([
+                "cw",
+                "create",
+                "--no-file",
+                "--max-cost",
+                "1.00",
+                "--on-budget",
+                "destroy",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cw_info_and_wait_expose_budget_exceeded_stop_reason_and_json() {
+        let env = Environment {
+            id: "env_budget_1".into(),
+            name: Some("ci-job".into()),
+            environment_type: "sandbox".into(),
+            state: "stopped".into(),
+            desired_state: "stopped".into(),
+            stop_reason: Some("budget_exceeded".into()),
+            max_cost_nano_usd: Some(2_500_000_000),
+            budget_action: Some("stop".into()),
+            cumulative_cost_nano_usd: 2_510_000_000,
+            budget_exceeded_at: Some("2026-12-29T08:00:00Z".into()),
+            ..Default::default()
+        };
+
+        let text = format_env_info_text(&env);
+        assert!(text.contains("StopReason:    budget_exceeded\n"), "{text}");
+        assert!(
+            text.contains("MaxCost:       $2.50 (on budget: stop, spent: $2.51)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("BudgetExceededAt: 2026-12-29T08:00:00Z\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Workspace disk remains intact at $0."),
+            "{text}"
+        );
+
+        let json = serde_json::to_value(&env).expect("serialize env info json");
+        assert_eq!(json["stop_reason"], "budget_exceeded");
+        assert_eq!(json["max_cost_nano_usd"], 2_500_000_000_i64);
+        assert_eq!(json["budget_action"], "stop");
+        assert_eq!(json["cumulative_cost_nano_usd"], 2_510_000_000_i64);
+        assert_eq!(json["budget_exceeded_at"], "2026-12-29T08:00:00Z");
+
+        let (wait_msg, wait_json) = crate::commands::sessions::format_wait_stop_reason(
+            &env,
+            &anyhow::anyhow!("sandbox stopped"),
+        )
+        .expect("wait stop reason");
+        assert!(wait_msg.contains("budget_exceeded"), "{wait_msg}");
+        assert!(wait_msg.contains("$0"), "{wait_msg}");
+        assert_eq!(wait_json["stop_reason"], "budget_exceeded");
+        assert_eq!(wait_json["max_cost_nano_usd"], 2_500_000_000_i64);
+
+        let detail = crate::commands::core::refusal::detail_from_environment(&env);
+        assert_eq!(
+            detail,
+            crate::commands::core::refusal::StateDetail::BudgetExceeded
+        );
+        let refusal_err = crate::commands::core::refusal::state_error(
+            crate::output::VmLocation::Cloud,
+            "ci-job",
+            Some(codewire_client::EnvironmentState::Stopped),
+            detail,
+        )
+        .expect("refusal state error");
+        assert!(
+            format!("{refusal_err:#}").contains("budget_exceeded"),
+            "{refusal_err:#}"
+        );
     }
 }

@@ -48,6 +48,10 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     67: "wait_stage",
     68: "wait_reason",
     69: "nested_kvm",
+    70: "max_cost_nano_usd",
+    71: "budget_action",
+    72: "cumulative_cost_nano_usd",
+    73: "budget_exceeded_at",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -81,6 +85,8 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     50: "cache_scope",
     51: "volumes",
     52: "nested_kvm",
+    53: "max_cost_nano_usd",
+    54: "budget_action",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

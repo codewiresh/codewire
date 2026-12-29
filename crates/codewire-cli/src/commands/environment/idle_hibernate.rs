@@ -62,6 +62,9 @@ pub(crate) fn hibernated_notice(environment: &Environment) -> Option<String> {
             codewire_project::idle_stop_words(environment.idle_hibernate_seconds)
         ),
         Some("idle") => "Hibernated after being idle.".to_owned(),
+        Some("budget") => {
+            "Hibernated after reaching its configured spend ceiling (budget_exceeded). Workspace disk remains intact at $0.".to_owned()
+        }
         Some("maintenance") => {
             return Some(format!(
                 "Hibernated for scheduled node maintenance. Processes and files are saved and will restore automatically (or run `cw start {name}` once maintenance finishes)."

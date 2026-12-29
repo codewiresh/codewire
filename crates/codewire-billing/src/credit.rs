@@ -375,6 +375,42 @@ pub fn usage_nano_eur(rates: Rates, windows: &[SessionWindow]) -> i64 {
     i64::try_from(numerator / DENOMINATOR).unwrap_or(i64::MAX)
 }
 
+/// Per-environment drawn spend in nano-USD for one metering tick, grouped by
+/// `environment_id` in deterministic order.
+pub fn per_environment_usage_nano_usd(
+    rates: Rates,
+    rate_card: &str,
+    sessions: &[(&str, SessionWindow)],
+) -> Vec<(String, i64)> {
+    if rate_card == UNLIMITED_RATE_CARD || sessions.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: std::collections::BTreeMap<&str, Vec<SessionWindow>> =
+        std::collections::BTreeMap::new();
+    for (env_id, window) in sessions {
+        grouped.entry(*env_id).or_default().push(*window);
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(env_id, windows)| {
+            let cost = usage_nano_eur(rates, &windows);
+            (cost > 0).then(|| (env_id.to_owned(), cost))
+        })
+        .collect()
+}
+
+/// Whether an environment's cumulative spend has reached or exceeded its
+/// configured spend ceiling.
+pub const fn spend_ceiling_exceeded(
+    cumulative_cost_nano_usd: i64,
+    max_cost_nano_usd: Option<i64>,
+) -> bool {
+    match max_cost_nano_usd {
+        Some(limit) if limit > 0 => cumulative_cost_nano_usd >= limit,
+        _ => false,
+    }
+}
+
 /// One run of the draw.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DrawSummary {
@@ -462,6 +498,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         .await?;
     type Row = (
         String,
+        String,
         i32,
         i32,
         i32,
@@ -471,7 +508,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         String,
     );
     let due: Vec<Row> = sqlx::query_as(
-        r#"SELECT id, cpu_millicores, memory_mib, disk_gib,
+        r#"SELECT id, environment_id, cpu_millicores, memory_mib, disk_gib,
                   COALESCE(credit_drawn_through, started_at),
                   LEAST(COALESCE(ended_at, last_observed_at), $2),
                   rate_kind IN ('paused', 'hibernated'),
@@ -489,7 +526,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .await?;
     let due: Vec<Row> = due
         .into_iter()
-        .filter(|(_, _, _, _, from, to, _, _)| to > from)
+        .filter(|(_, _, _, _, _, from, to, _, _)| to > from)
         .collect();
 
     type SnapshotRow = (String, i64, OffsetDateTime, OffsetDateTime);
@@ -521,7 +558,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     let windows: Vec<SessionWindow> = due
         .iter()
         .map(
-            |(_, cpu, memory, disk, from, to, paused, runtime_tier)| SessionWindow {
+            |(_, _, cpu, memory, disk, from, to, paused, runtime_tier)| SessionWindow {
                 cpu_millicores: *cpu,
                 memory_mib: *memory,
                 disk_gib: *disk,
@@ -568,13 +605,13 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     if amount > 0 {
         let started = due
             .iter()
-            .map(|row| row.4)
+            .map(|row| row.5)
             .chain(due_snapshots.iter().map(|row| row.2))
             .min()
             .unwrap_or(now);
         let ended = due
             .iter()
-            .map(|row| row.5)
+            .map(|row| row.6)
             .chain(due_snapshots.iter().map(|row| row.3))
             .max()
             .unwrap_or(now);
@@ -592,7 +629,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     }
     if !due.is_empty() {
         let ids: Vec<String> = due.iter().map(|row| row.0.clone()).collect();
-        let through: Vec<OffsetDateTime> = due.iter().map(|row| row.5).collect();
+        let through: Vec<OffsetDateTime> = due.iter().map(|row| row.6).collect();
         sqlx::query(
             r#"UPDATE sandbox_running_sessions s
                SET credit_drawn_through = d.through
@@ -603,6 +640,28 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         .bind(&through)
         .execute(&mut *transaction)
         .await?;
+
+        let env_sessions: Vec<(&str, SessionWindow)> = due
+            .iter()
+            .zip(windows.iter())
+            .map(|(row, window)| (row.1.as_str(), *window))
+            .collect();
+        let env_costs = per_environment_usage_nano_usd(rates, &rate_card, &env_sessions);
+        if !env_costs.is_empty() {
+            let env_ids: Vec<String> = env_costs.iter().map(|(id, _)| id.clone()).collect();
+            let costs: Vec<i64> = env_costs.iter().map(|(_, cost)| *cost).collect();
+            sqlx::query(
+                r#"UPDATE environments e
+                   SET cumulative_cost_nano_usd = e.cumulative_cost_nano_usd + d.cost
+                   FROM UNNEST($1::text[], $2::bigint[]) AS d(id, cost)
+                   WHERE e.id = d.id"#,
+            )
+            .bind(&env_ids)
+            .bind(&costs)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        enforce_environment_spend_ceilings(&mut transaction, organization_id, now).await?;
     }
     if !due_snapshots.is_empty() {
         let snap_ids: Vec<String> = due_snapshots.iter().map(|row| row.0.clone()).collect();
@@ -621,6 +680,85 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     transaction.commit().await?;
     record_draw_metrics(rates, &rate_card, &windows);
     Ok(amount)
+}
+
+/// Evaluates per-sandbox spend ceilings for `organization_id`: any started
+/// environment whose `cumulative_cost_nano_usd >= max_cost_nano_usd` is marked
+/// `budget_exceeded_at = now` and recorded with a `budget_exceeded` audit event
+/// in the same transaction. The orchestration reconciler then stops or
+/// hibernates the sandbox while keeping its disk intact at $0 (#9014).
+async fn enforce_environment_spend_ceilings(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    now: OffsetDateTime,
+) -> anyhow::Result<usize> {
+    type BreachedRow = (String, String, i64, i64, String);
+    let breached: Vec<BreachedRow> = sqlx::query_as(
+        r#"SELECT id, created_by, max_cost_nano_usd, cumulative_cost_nano_usd, budget_action
+           FROM environments
+           WHERE org_id = $1
+             AND max_cost_nano_usd IS NOT NULL
+             AND cumulative_cost_nano_usd >= max_cost_nano_usd
+             AND budget_exceeded_at IS NULL
+             AND desired_state = 'started'
+             AND state NOT IN ('stopped', 'stopping', 'destroyed', 'destroying', 'error', 'archived')
+           ORDER BY id
+           FOR UPDATE"#,
+    )
+    .bind(organization_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    for (env_id, created_by, max_cost_nano_usd, cumulative_cost_nano_usd, budget_action) in
+        &breached
+    {
+        if !spend_ceiling_exceeded(*cumulative_cost_nano_usd, Some(*max_cost_nano_usd)) {
+            continue;
+        }
+        sqlx::query(
+            r#"UPDATE environments
+               SET budget_exceeded_at = $2
+               WHERE id = $1
+                 AND budget_exceeded_at IS NULL"#,
+        )
+        .bind(env_id)
+        .bind(now)
+        .execute(&mut **transaction)
+        .await?;
+
+        sqlx::query(
+            r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+               VALUES (gen_random_uuid()::text, $1, 'budget_exceeded', $2,
+                       jsonb_build_object(
+                           'organization_id', $3::text,
+                           'environment_id', $4::text,
+                           'max_cost_nano_usd', $5::bigint,
+                           'cumulative_cost_nano_usd', $6::bigint,
+                           'budget_action', $7::text
+                       ),
+                       'warning')"#,
+        )
+        .bind(now)
+        .bind(created_by)
+        .bind(organization_id)
+        .bind(env_id)
+        .bind(*max_cost_nano_usd)
+        .bind(*cumulative_cost_nano_usd)
+        .bind(budget_action)
+        .execute(&mut **transaction)
+        .await?;
+
+        tracing::warn!(
+            organization_id,
+            environment_id = %env_id,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+            budget_action = %budget_action,
+            "credit metering: environment reached spend ceiling"
+        );
+    }
+
+    Ok(breached.len())
 }
 
 pub(crate) async fn record_usage_draw(
@@ -4354,5 +4492,186 @@ mod tests {
                 .get(),
             gvisor_eur_mid
         );
+    }
+
+    #[test]
+    fn per_environment_usage_and_spend_ceiling_threshold_enforcement() {
+        let rates = Rates {
+            cpu_per_vcpu_hour: 40_000_000,
+            gvisor_cpu_per_vcpu_hour: 20_000_000,
+            reserved_cpu_per_vcpu_hour: 80_000_000,
+            confidential_cpu_per_vcpu_hour: 80_000_000,
+            memory_per_gib_hour: 10_000_000,
+            disk_per_gib_hour: 100_000,
+            parked_storage_per_gib_hour: 0,
+            snapshot_storage_per_gib_hour: 109_589,
+            gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
+        };
+        let running = SessionWindow {
+            cpu_millicores: 2_000,
+            memory_mib: 4_096,
+            disk_gib: 100,
+            microseconds: 3_600_000_000, // 1 hour
+            paused: false,
+            compute_multiplier_bps: BASIS_POINTS_FULL,
+            runtime_tier: RuntimeTier::Standard,
+        };
+        let paused = SessionWindow {
+            paused: true,
+            ..running
+        };
+        let per_env = per_environment_usage_nano_usd(
+            rates,
+            "regular",
+            &[("env_b", running), ("env_a", running), ("env_a", paused)],
+        );
+        // 2 vCPU * 40M + 4 GiB * 10M + 100 GiB * 100k = 130_000_000 nano-USD;
+        // paused disk is $0 (parked_storage_per_gib_hour == 0).
+        assert_eq!(
+            per_env,
+            vec![
+                ("env_a".to_owned(), 130_000_000),
+                ("env_b".to_owned(), 130_000_000),
+            ]
+        );
+        assert!(
+            per_environment_usage_nano_usd(rates, UNLIMITED_RATE_CARD, &[("env_a", running)])
+                .is_empty()
+        );
+
+        assert!(!spend_ceiling_exceeded(130_000_000, None));
+        assert!(!spend_ceiling_exceeded(130_000_000, Some(0)));
+        assert!(!spend_ceiling_exceeded(129_999_999, Some(130_000_000)));
+        assert!(spend_ceiling_exceeded(130_000_000, Some(130_000_000)));
+        assert!(spend_ceiling_exceeded(130_000_001, Some(130_000_000)));
+    }
+
+    #[tokio::test]
+    async fn db_spend_ceiling_marks_budget_exceeded_and_emits_audit_event_once() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user = format!("user_budget_{suffix}");
+        let org = format!("org_budget_{suffix}");
+        let env_id = format!("env_budget_{suffix}");
+        let session_id = format!("sess_budget_{suffix}");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user)
+            .bind(format!("{user}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, rate_card) \
+             VALUES ($1, $1, $2, $3, 'regular')",
+        )
+        .bind(&org)
+        .bind(format!("budget-{}", &suffix[..8]))
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) \
+             VALUES ($1, $1, 'Preset', 'ready', '{}'::jsonb)",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, preset_id, state, \
+             desired_state, project_spec, max_cost_nano_usd, budget_action) \
+             VALUES ($1, $2, $3, 'sandbox', $2, 'running', 'started', '{}'::jsonb, 1000, 'stop')",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_running_sessions \
+             (id, organization_id, environment_id, runtime_type, runtime_uid, runtime_name, \
+              runtime_namespace, cpu_millicores, memory_mib, disk_gib, started_at, last_observed_at) \
+             VALUES ($1, $2, $3, 'kubernetes', $1, $1, 'default', 2000, 4096, 120, \
+                     now() - interval '10 minutes', now())",
+        )
+        .bind(&session_id)
+        .bind(&org)
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let drawn = draw_organization(&pool, &org).await.unwrap();
+        assert!(drawn > 1000, "expected drawn > 1000, got {drawn}");
+
+        let (cum_cost, exceeded_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT cumulative_cost_nano_usd, budget_exceeded_at FROM environments WHERE id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(cum_cost >= 1000);
+        assert!(exceeded_at.is_some());
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_logs \
+             WHERE action = 'budget_exceeded' AND metadata->>'environment_id' = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 1);
+
+        // Second metering tick must not emit a duplicate audit event.
+        sqlx::query(
+            "UPDATE sandbox_running_sessions SET last_observed_at = now() + interval '1 minute' WHERE id = $1",
+        )
+        .bind(&session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let _ = draw_organization(&pool, &org).await.unwrap();
+        let audit_count_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_logs \
+             WHERE action = 'budget_exceeded' AND metadata->>'environment_id' = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count_after, 1);
+
+        sqlx::query("DELETE FROM audit_logs WHERE metadata->>'environment_id' = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

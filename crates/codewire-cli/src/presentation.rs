@@ -14,6 +14,10 @@ pub struct EnvironmentHost {
     pub name: String,
 }
 
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Environment {
@@ -41,9 +45,23 @@ pub struct Environment {
     pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-    /// Why a stopped environment was stopped: user, credit, idle, systemd_refused, or suspended (#3384, #6107).
+    /// Why a stopped environment was stopped: user, credit, idle, budget_exceeded,
+    /// systemd_refused, or suspended (#3384, #6107, #9014).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Optional per-sandbox cumulative spend ceiling in nano-USD (#9014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_nano_usd: Option<i64>,
+    /// Action taken when cumulative spend reaches `max_cost_nano_usd`:
+    /// `stop` (default) or `hibernate` (#9014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_action: Option<String>,
+    /// Cumulative metered compute spend for this Sandbox in nano-USD (#9014).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub cumulative_cost_nano_usd: i64,
+    /// When cumulative spend reached `max_cost_nano_usd`, RFC 3339 (#9014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_exceeded_at: Option<String>,
     /// Seconds with no activity before a cloud sandbox stops; 0 never does.
     #[serde(default)]
     pub idle_stop_seconds: i32,
@@ -593,6 +611,13 @@ pub struct CreateEnvironmentRequest {
     pub dedicated_cpu: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested_kvm: bool,
+    /// Optional per-sandbox cumulative spend ceiling in nano-USD (#9014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_nano_usd: Option<i64>,
+    /// Action taken when cumulative spend reaches `max_cost_nano_usd`:
+    /// `stop` (default) or `hibernate` (#9014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_action: Option<String>,
     /// Optional opt-in shared build cache scope (`user`, `shared`, or `shared/<slug>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,

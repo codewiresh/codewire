@@ -68,6 +68,13 @@ pub(super) fn create_body(
         },
         dedicated_cpu: request.dedicated_cpu,
         nested_kvm: request.nested_kvm,
+        max_cost_nano_usd: request.max_cost_nano_usd,
+        budget_action: request
+            .budget_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase),
         project_spec,
         expected_profile_revision: request.expected_profile_revision,
         confirm_personal_credentials: request.confirm_personal_credentials,

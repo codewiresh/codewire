@@ -144,6 +144,11 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(68, "wait_reason", ZERO),
     // Hosted Metal V2 per-sandbox nested KVM opt-in; local VMs carry nested_kvm in local metadata.
     field(69, "nested_kvm", ZERO),
+    // Per-sandbox spend ceiling and cumulative metered spend are hosted-only; local VMs are free.
+    field(70, "max_cost_nano_usd", ZERO),
+    field(71, "budget_action", ZERO),
+    field(72, "cumulative_cost_nano_usd", ZERO),
+    field(73, "budget_exceeded_at", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

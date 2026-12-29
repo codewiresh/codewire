@@ -1195,7 +1195,14 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
         let mut output = Vec::new();
         let mut started_at = initial.started_at.clone();
         loop {
-            let replay = target.read_output(&initial.session_id, offset).await?;
+            let replay = match target.read_output(&initial.session_id, offset).await {
+                Ok(replay) => replay,
+                Err(error) => {
+                    return Err(
+                        enrich_wait_error_with_stop_reason(&target, args.output, error).await,
+                    );
+                }
+            };
             if replay.history_gap {
                 history_gap = true;
                 if matches!(args.output, OutputFormat::Text) {
@@ -1217,7 +1224,14 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
                 }
             }
             offset = replay.next_offset;
-            let current = target.get(&initial.session_id).await?;
+            let current = match target.get(&initial.session_id).await {
+                Ok(current) => current,
+                Err(error) => {
+                    return Err(
+                        enrich_wait_error_with_stop_reason(&target, args.output, error).await,
+                    );
+                }
+            };
             if !started_at.is_empty() && current.started_at != started_at {
                 anyhow::bail!(
                     "session restarted during wait; completion of the selected run is unknown"
@@ -1251,6 +1265,76 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
     tokio::time::timeout(timeout, future)
         .await
         .context("wait timed out; no completion confirmed")?
+}
+
+/// Formats a stopped-environment wait error with its `stop_reason` (and optional
+/// JSON payload when `cw wait -o json` is used, #9014).
+pub(crate) fn format_wait_stop_reason(
+    environment: &crate::presentation::Environment,
+    error: &anyhow::Error,
+) -> Option<(String, serde_json::Value)> {
+    let reason = environment
+        .stop_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let label = environment
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&environment.id);
+    let message = match reason {
+        "budget_exceeded" => format!(
+            "environment {label} stopped because it reached its spend ceiling (stop_reason: budget_exceeded); workspace disk remains intact at $0"
+        ),
+        "hibernate_budget" => format!(
+            "environment {label} hibernated because it reached its spend ceiling (stop_reason: hibernate_budget); workspace disk remains intact at $0"
+        ),
+        other => format!("environment {label} stopped (stop_reason: {other}): {error}"),
+    };
+    let payload = serde_json::json!({
+        "status": "stopped",
+        "environment_id": environment.id,
+        "state": environment.state,
+        "stop_reason": reason,
+        "hibernate_reason": environment.hibernate_reason,
+        "max_cost_nano_usd": environment.max_cost_nano_usd,
+        "cumulative_cost_nano_usd": environment.cumulative_cost_nano_usd,
+        "error": message,
+    });
+    Some((message, payload))
+}
+
+async fn enrich_wait_error_with_stop_reason(
+    target: &EnvironmentSessionTarget,
+    output: OutputFormat,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let EnvironmentSessionTarget::Platform {
+        org_id,
+        environment_id,
+        client,
+        ..
+    } = target
+    else {
+        return error;
+    };
+    let Ok(environment) = EnvironmentClient::from_client((**client).clone())
+        .get_environment(org_id, environment_id)
+        .await
+    else {
+        return error;
+    };
+    if let Some((message, payload)) = format_wait_stop_reason(&environment, &error) {
+        if matches!(output, OutputFormat::Json)
+            && let Ok(rendered) = serde_json::to_string_pretty(&payload)
+        {
+            println!("{rendered}");
+        }
+        return anyhow::anyhow!(message);
+    }
+    error
 }
 
 #[cfg(unix)]

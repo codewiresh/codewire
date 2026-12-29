@@ -48,6 +48,7 @@ class AuditPlatformReason(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     AUDIT_PLATFORM_REASON_CONFIGURATION_CHANGED: _ClassVar[AuditPlatformReason]
     AUDIT_PLATFORM_REASON_SOURCES_CHANGED: _ClassVar[AuditPlatformReason]
     AUDIT_PLATFORM_REASON_EXPIRED: _ClassVar[AuditPlatformReason]
+    AUDIT_PLATFORM_REASON_BUDGET_EXCEEDED: _ClassVar[AuditPlatformReason]
 
 class AuditProtocol(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -84,6 +85,7 @@ AUDIT_PLATFORM_REASON_NODE_LOST: AuditPlatformReason
 AUDIT_PLATFORM_REASON_CONFIGURATION_CHANGED: AuditPlatformReason
 AUDIT_PLATFORM_REASON_SOURCES_CHANGED: AuditPlatformReason
 AUDIT_PLATFORM_REASON_EXPIRED: AuditPlatformReason
+AUDIT_PLATFORM_REASON_BUDGET_EXCEEDED: AuditPlatformReason
 AUDIT_PROTOCOL_UNSPECIFIED: AuditProtocol
 AUDIT_PROTOCOL_DNS: AuditProtocol
 AUDIT_PROTOCOL_TCP: AuditProtocol

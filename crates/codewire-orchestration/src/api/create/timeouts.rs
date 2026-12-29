@@ -21,6 +21,43 @@ pub(super) fn validate_bounds(body: &CreateEnvironmentBody) -> AppResult<()> {
         body.idle_suspend_seconds.unwrap_or(0),
         body.idle_hibernate_seconds.unwrap_or(0),
     )?;
+    validate_spend_ceiling_bounds(body)?;
+    Ok(())
+}
+
+/// Validates `max_cost_nano_usd` and `budget_action` syntax and pairing before
+/// runtime profile resolution (#9014).
+pub(super) fn validate_spend_ceiling_bounds(body: &CreateEnvironmentBody) -> AppResult<()> {
+    if let Some(max_cost) = body.max_cost_nano_usd
+        && max_cost <= 0
+    {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_max_cost",
+            "max_cost_nano_usd must be positive",
+        ));
+    }
+    if let Some(action) = body
+        .budget_action
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if body.max_cost_nano_usd.is_none() {
+            return Err(coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_budget_action",
+                "budget_action requires max_cost_nano_usd",
+            ));
+        }
+        if !matches!(action, "stop" | "hibernate") {
+            return Err(super::super::environments::coded_owned(
+                StatusCode::BAD_REQUEST,
+                "invalid_budget_action",
+                format!("unsupported budget_action '{action}': expected 'stop' or 'hibernate'"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -47,6 +84,16 @@ pub(crate) fn validate(
             isolation_tier,
             seconds,
         )?;
+    }
+    if body.budget_action.as_deref() == Some("hibernate")
+        && (body.placement_host.is_some()
+            || !crate::sandbox::template::supports_vm_sleep(runtime_profile, isolation_tier))
+    {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_budget_action",
+            "budget_action 'hibernate' requires a standard cloud VM sandbox",
+        ));
     }
     Ok(())
 }
@@ -182,5 +229,73 @@ mod tests {
         assert!(validate_bounds(&inverted).is_err());
         assert!(validate(&hibernate(300), "standard", "standard").is_ok());
         assert!(validate(&hibernate(300), "commodity", "standard").is_err());
+    }
+
+    #[test]
+    fn spend_ceiling_validation_accepts_stop_and_hibernate_and_refuses_invalid() {
+        let with_budget = |max_cost, action: Option<&str>| CreateEnvironmentBody {
+            max_cost_nano_usd: max_cost,
+            budget_action: action.map(str::to_owned),
+            ..Default::default()
+        };
+
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), None),
+                "standard",
+                "standard"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), Some("stop")),
+                "standard",
+                "standard"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), Some("hibernate")),
+                "standard",
+                "standard"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), Some("hibernate")),
+                "metal-v2",
+                "standard"
+            )
+            .is_ok()
+        );
+
+        // Non-positive max_cost, budget_action without max_cost, or unknown action refused.
+        assert!(validate(&with_budget(Some(0), None), "standard", "standard").is_err());
+        assert!(validate(&with_budget(Some(-1), None), "standard", "standard").is_err());
+        assert!(validate(&with_budget(None, Some("stop")), "standard", "standard").is_err());
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), Some("destroy")),
+                "standard",
+                "standard"
+            )
+            .is_err()
+        );
+
+        // Hibernate requires a standard VM sandbox (not confidential or host).
+        assert!(
+            validate(
+                &with_budget(Some(500_000_000), Some("hibernate")),
+                "metal-v2",
+                "confidential"
+            )
+            .is_err()
+        );
+        let mut on_host = with_budget(Some(500_000_000), Some("hibernate"));
+        on_host.placement_host = Some("host-1".into());
+        assert!(validate(&on_host, "standard", "standard").is_err());
     }
 }

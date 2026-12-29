@@ -1,7 +1,7 @@
 ---
 title: Usage and costs
 description: Per-second billing for cloud sandboxes, checking balance with cw cost, what happens when credit runs out, and the Billing page.
-updated: 2026-12-28
+updated: 2026-12-29
 weight: 4
 aliases: ["/reference/subscription-plans"]
 ---
@@ -70,6 +70,22 @@ See [Resources and limits](@/environments/resources.md) for active sandbox quota
 ## When credit runs out
 
 When an organization's credit reaches zero, `cw create`, `cw start`, and `cw --cloud snapshot create` exit `1` (with JSON error code `credit_exhausted`), and running cloud sandboxes stop 24 hours later. Local VMs (`cw create --local`) stay free and unaffected.
+
+## Per-sandbox spend ceiling (`--max-cost`)
+
+You can cap the cumulative compute spend of an individual cloud sandbox or CI job at creation time with `--max-cost <USD>` and optional `--on-budget stop|hibernate`:
+
+```sh
+cw create --max-cost 2.50                           # stop when cumulative spend reaches $2.50 (default)
+cw create --max-cost 5.00 --on-budget hibernate     # hibernate a standard cloud VM at $5.00
+```
+
+During each billing metering tick, Codewire compares the sandbox's cumulative metered compute spend (vCPU, memory, and running disk) against `max_cost_nano_usd`. When the ceiling is reached:
+
+- **What stops:** the sandbox's running compute (vCPU, memory, and active runtime) is stopped (default, `stop_reason: budget_exceeded`) or hibernated (`--on-budget hibernate`, `hibernate_reason: budget`, supported on standard cloud VMs).
+- **What stays intact at $0:** the sandbox's workspace disk remains intact and costs **$0** while stopped or hibernated, so you can inspect files, restart, or snapshot your work later.
+- **Audit and inspection:** Codewire emits a `budget_exceeded` audit event, exposes `stop_reason`, `max_cost_nano_usd`, `budget_action`, `cumulative_cost_nano_usd`, and `budget_exceeded_at` in `cw info [-o json]`, and surfaces the `stop_reason` in `cw wait` if a sandbox stops while a command is waiting on it.
+- **Local VMs:** local VMs (`cw create --local`) are free, so `--max-cost` and `--on-budget` apply only to cloud sandboxes.
 
 ## The Billing page
 

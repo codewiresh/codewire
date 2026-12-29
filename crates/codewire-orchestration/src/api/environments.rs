@@ -118,6 +118,13 @@ pub struct Environment {
     pub isolation_tier: String,
     pub dedicated_cpu: bool,
     pub nested_kvm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost_nano_usd: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_action: Option<String>,
+    pub cumulative_cost_nano_usd: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_exceeded_at: Option<String>,
     pub desktop_wallpaper: EnvironmentDesktopWallpaper,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
@@ -255,6 +262,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.cpu_millicores, e.memory_mb, e.disk_gb, e.isolation_tier,
     (e.dedicated_cpu OR e.isolation_tier = 'confidential') AS dedicated_cpu,
     e.nested_kvm,
+    e.max_cost_nano_usd, e.budget_action, e.cumulative_cost_nano_usd, e.budget_exceeded_at,
     e.desktop_wallpaper,
     e.cache_scope,
     e.total_running_seconds,
@@ -488,6 +496,14 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         isolation_tier: row.try_get("isolation_tier")?,
         dedicated_cpu: row.try_get("dedicated_cpu")?,
         nested_kvm: row.try_get("nested_kvm")?,
+        max_cost_nano_usd: row.try_get("max_cost_nano_usd")?,
+        budget_action: {
+            let max_cost: Option<i64> = row.try_get("max_cost_nano_usd")?;
+            let action: String = row.try_get("budget_action")?;
+            max_cost.map(|_| action)
+        },
+        cumulative_cost_nano_usd: row.try_get("cumulative_cost_nano_usd")?,
+        budget_exceeded_at: format_time_opt(row.try_get("budget_exceeded_at")?),
         desktop_wallpaper,
         cache_scope: row.try_get("cache_scope")?,
         volumes: Vec::new(),
@@ -2444,6 +2460,10 @@ mod tests {
             disk_gb: 10,
             dedicated_cpu: false,
             nested_kvm: false,
+            max_cost_nano_usd: None,
+            budget_action: None,
+            cumulative_cost_nano_usd: 0,
+            budget_exceeded_at: None,
             desktop_wallpaper: EnvironmentDesktopWallpaper::Anime,
             cache_scope: None,
             volumes: Vec::new(),

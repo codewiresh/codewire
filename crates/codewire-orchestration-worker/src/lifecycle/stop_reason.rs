@@ -13,6 +13,8 @@ pub enum StopReason {
     SystemdRefused,
     /// Its organization or creator's account was suspended by an administrator.
     Suspended,
+    /// Its cumulative metered spend reached its configured spend ceiling.
+    BudgetExceeded,
 }
 
 impl StopReason {
@@ -23,6 +25,7 @@ impl StopReason {
             Self::Idle => "idle",
             Self::SystemdRefused => "systemd_refused",
             Self::Suspended => "suspended",
+            Self::BudgetExceeded => "budget_exceeded",
         }
     }
 }

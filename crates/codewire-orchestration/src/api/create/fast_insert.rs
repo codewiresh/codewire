@@ -143,13 +143,13 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
                     labels, visibility,
                     parent_environment_id, root_environment_id,
                     spawn_depth, spawn_max_depth, spawn_max_children,
-                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope,
+                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action,
                     state, environment_operation_generation)
                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                       CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
                       $25, $26, $27, $28, $29, $48, $49, $51, $61,
-                      COALESCE((SELECT storage_layout FROM leased_slot), $52), $59, $60,
+                      COALESCE((SELECT storage_layout FROM leased_slot), $52), $59, $60, $62, $63,
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 'creating' ELSE 'pending' END,
                       CASE WHEN EXISTS (SELECT 1 FROM leased_slot) THEN 1 ELSE 0 END
                  FROM name_free
@@ -358,6 +358,8 @@ pub(super) async fn try_combined_plain_direct_warm_insert(
         .bind(p.body.desktop_wallpaper.as_str())
         .bind(p.body.cache_scope.as_deref())
         .bind(p.body.nested_kvm)
+        .bind(p.body.max_cost_nano_usd)
+        .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;
@@ -473,12 +475,12 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
                     labels, visibility,
                     parent_environment_id, root_environment_id,
                     spawn_depth, spawn_max_depth, spawn_max_children,
-                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope,
+                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action,
                     state, environment_operation_generation)
                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                       CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                      $25, $26, $27, $28, $29, $30, $31, $32, $47, $33, $34, $35,
+                      $25, $26, $27, $28, $29, $30, $31, $32, $47, $33, $34, $35, $48, $49,
                       'creating', 1
                  FROM name_free
                RETURNING id, state, desired_state, recoverable, state_changed_at,
@@ -584,6 +586,8 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(check_name_free)
         .bind(p.body.nested_kvm)
+        .bind(p.body.max_cost_nano_usd)
+        .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
         .fetch_optional(&mut **transaction)
         .await
         .map_err(insert_refused)?;
@@ -670,12 +674,12 @@ pub(super) async fn try_combined_credentialed_metal_v2_insert(
                     labels, visibility,
                     parent_environment_id, root_environment_id,
                     spawn_depth, spawn_max_depth, spawn_max_children,
-                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope,
+                    region, cell_id, dedicated_cpu, nested_kvm, storage_layout, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action,
                     state, environment_operation_generation)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
                        CASE WHEN $12::int IS NOT NULL THEN NOW() + make_interval(secs => $12::int) END,
                        $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                       $25, $26, $27, $28, $29, $30, $31, $32, $50, $33, $34, $35,
+                       $25, $26, $27, $28, $29, $30, $31, $32, $50, $33, $34, $35, $51, $52,
                        'creating', 1)
                RETURNING id, state, desired_state, recoverable, state_changed_at,
                          retry_count, environment_operation_generation, shutdown_at,
@@ -791,6 +795,8 @@ pub(super) async fn try_combined_credentialed_metal_v2_insert(
         .bind(&transition_meta)
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(p.body.nested_kvm)
+        .bind(p.body.max_cost_nano_usd)
+        .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
         .fetch_one(&mut **transaction)
         .await
         .map_err(insert_refused)?;

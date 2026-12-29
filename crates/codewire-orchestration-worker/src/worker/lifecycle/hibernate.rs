@@ -78,14 +78,15 @@ pub(crate) async fn load_hibernate_state(
 }
 
 /// Maps `stop_reason` on a hibernate-requested stop to the stored
-/// `hibernate_reason` (`user`, `idle`, `maintenance`, or `migrate`), or `None`
-/// for an ordinary stop.
+/// `hibernate_reason` (`user`, `idle`, `maintenance`, `migrate`, or `budget`),
+/// or `None` for an ordinary stop.
 pub(crate) fn hibernate_reason_for_stop(stop_reason: Option<&str>) -> Option<&'static str> {
     match stop_reason {
         Some("hibernate_user") => Some("user"),
         Some("hibernate_idle") => Some("idle"),
         Some("hibernate_maintenance") => Some("maintenance"),
         Some("hibernate_migrate") => Some("migrate"),
+        Some("hibernate_budget") => Some("budget"),
         _ => None,
     }
 }

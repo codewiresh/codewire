@@ -2,6 +2,86 @@
 
 use super::*;
 
+const NANO_USD_PER_USD: i64 = 1_000_000_000;
+
+/// Parses a positive USD spend ceiling (for example `2.50`, `$0.50`, or `10`)
+/// into exact nano-USD without floating-point rounding drift.
+pub(crate) fn parse_max_cost_usd(raw: &str) -> anyhow::Result<i64> {
+    let trimmed = raw.trim().strip_prefix('$').unwrap_or(raw.trim()).trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("spend ceiling must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        anyhow::bail!("spend ceiling must be positive");
+    }
+    let (whole_str, frac_str) = match trimmed.split_once('.') {
+        Some((w, f)) => {
+            if f.contains('.') {
+                anyhow::bail!("invalid USD amount '{raw}'");
+            }
+            (w, f)
+        }
+        None => (trimmed, ""),
+    };
+    if (whole_str.is_empty() && frac_str.is_empty())
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        anyhow::bail!("invalid USD amount '{raw}' (expected a positive number such as 2.50)");
+    }
+    if frac_str.len() > 9 {
+        anyhow::bail!("too many decimal places in '{raw}' (at most 9)");
+    }
+    let whole: i64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str
+            .parse::<i64>()
+            .map_err(|_| anyhow::anyhow!("USD amount '{raw}' is out of range"))?
+    };
+    let frac: i64 = if frac_str.is_empty() {
+        0
+    } else {
+        let mut padded = String::with_capacity(9);
+        padded.push_str(frac_str);
+        while padded.len() < 9 {
+            padded.push('0');
+        }
+        padded
+            .parse::<i64>()
+            .map_err(|_| anyhow::anyhow!("USD amount '{raw}' is out of range"))?
+    };
+    let total = whole
+        .checked_mul(NANO_USD_PER_USD)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| anyhow::anyhow!("USD amount '{raw}' is out of range"))?;
+    if total <= 0 {
+        anyhow::bail!("spend ceiling must be greater than 0");
+    }
+    Ok(total)
+}
+
+/// Formats nano-USD as a concise USD string (at least two decimal places,
+/// preserving finer sub-cent precision when present).
+pub(crate) fn format_nano_usd(nano_usd: i64) -> String {
+    let negative = nano_usd < 0;
+    let abs = nano_usd.unsigned_abs();
+    let whole = abs / 1_000_000_000;
+    let frac = abs % 1_000_000_000;
+    let frac_str = format!("{frac:09}");
+    let trimmed = frac_str.trim_end_matches('0');
+    let decimals = if trimmed.len() <= 2 {
+        &frac_str[..2]
+    } else {
+        trimmed
+    };
+    if negative {
+        format!("-${whole}.{decimals}")
+    } else {
+        format!("${whole}.{decimals}")
+    }
+}
+
 /// The request from the flags and the files `--file` names, if any. Nothing
 /// is searched for: `cw init` and direct request construction use this; a
 /// create selects its file first ([`project_file::select_from`]).
@@ -84,6 +164,20 @@ pub(crate) fn env_create_request_from_source(
         idle_suspend_seconds.unwrap_or(0),
         idle_hibernate_seconds.unwrap_or(0),
     )?;
+    let max_cost_nano_usd = args
+        .max_cost
+        .as_deref()
+        .map(parse_max_cost_usd)
+        .transpose()
+        .context("invalid --max-cost")?;
+    let budget_action = args
+        .on_budget
+        .as_deref()
+        .and_then(trimmed_str)
+        .map(str::to_ascii_lowercase);
+    if budget_action.is_some() && max_cost_nano_usd.is_none() {
+        anyhow::bail!("--on-budget requires --max-cost");
+    }
     let tailscale = resolve_create_tailscale(args, file_tailscale)?;
     if let Some(preset) = &args.preset_slug {
         project_spec.preset = preset.trim().to_owned();
@@ -164,6 +258,8 @@ pub(crate) fn env_create_request_from_source(
             isolation_tier: args.isolation.clone().unwrap_or_default(),
             dedicated_cpu: args.reserved_cpu || file_reserved_cpu.unwrap_or(false),
             nested_kvm: args.nested_kvm,
+            max_cost_nano_usd,
+            budget_action,
             cache_scope,
             region: trimmed_optional(args.region.clone()),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),

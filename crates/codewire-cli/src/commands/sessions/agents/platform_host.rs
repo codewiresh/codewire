@@ -1098,11 +1098,35 @@ async fn await_location(
                     scope = *current;
                     continue;
                 }
-                Moved::Stopped => anyhow::bail!(
-                    "managed message {} was sent before its environment stopped; {}",
-                    location.message_id,
-                    stopped_with_environment(&location.environment_id, &location.session_id)
-                ),
+                Moved::Stopped => {
+                    let stop_reason = client
+                        .get_environment(codewire_client::GetEnvironmentRequest {
+                            org_id: location.org_id.clone(),
+                            environment_id: location.environment_id.clone(),
+                            ..Default::default()
+                        })
+                        .await
+                        .ok()
+                        .and_then(|resp| resp.environment.into_option())
+                        .map(|env| env.stop_reason)
+                        .filter(|reason| !reason.trim().is_empty());
+                    if let Some(reason) = stop_reason {
+                        anyhow::bail!(
+                            "managed message {} was sent before its environment stopped (stop_reason: {}); {}",
+                            location.message_id,
+                            reason,
+                            stopped_with_environment(
+                                &location.environment_id,
+                                &location.session_id
+                            )
+                        );
+                    }
+                    anyhow::bail!(
+                        "managed message {} was sent before its environment stopped; {}",
+                        location.message_id,
+                        stopped_with_environment(&location.environment_id, &location.session_id)
+                    )
+                }
                 Moved::No => return Err(error.into()),
             },
         };

@@ -94,6 +94,11 @@ pub struct CreateEnvironmentBody {
     pub dedicated_cpu: bool,
     /// Per-sandbox hosted Metal V2 nested KVM opt-in (#9010).
     pub nested_kvm: bool,
+    /// Optional per-sandbox cumulative spend ceiling in nano-USD (#9014).
+    pub max_cost_nano_usd: Option<i64>,
+    /// Action taken when cumulative spend reaches `max_cost_nano_usd`:
+    /// `"stop"` (default) or `"hibernate"` (#9014).
+    pub budget_action: Option<String>,
     pub project_spec: codewire_project::ProjectSpec,
     pub expected_profile_revision: Option<u64>,
     pub confirm_personal_credentials: bool,
@@ -1559,11 +1564,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
+                            region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38, $40, $41)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1624,6 +1629,8 @@ async fn insert_environment_attempt(
                         .bind(p.body.desktop_wallpaper.as_str())
                         .bind(p.body.cache_scope.as_deref())
                         .bind(p.body.nested_kvm)
+                        .bind(p.body.max_cost_nano_usd)
+                        .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
                         .fetch_one(&mut *transaction)
                         .await
                         .map_err(insert_refused)?;
@@ -1649,11 +1656,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
+                                region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38, $40, $41)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1710,6 +1717,8 @@ async fn insert_environment_attempt(
                         .bind(p.body.desktop_wallpaper.as_str())
                         .bind(p.body.cache_scope.as_deref())
                         .bind(p.body.nested_kvm)
+                        .bind(p.body.max_cost_nano_usd)
+                        .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
                         .fetch_one(&mut *transaction)
                         .await
                         .map_err(insert_refused)?;
@@ -1803,11 +1812,11 @@ async fn insert_environment_attempt(
                      labels, visibility,
                      parent_environment_id, root_environment_id,
                      spawn_depth, spawn_max_depth, spawn_max_children,
-                     region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
+                     region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope, max_cost_nano_usd, budget_action)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                      CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                      $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                     $24, $25, $26, $27, $28, $32, $33, $34, $43, $35, $36, $37, $38)
+                     $24, $25, $26, $27, $28, $32, $33, $34, $43, $35, $36, $37, $38, $44, $45)
                  RETURNING id, state, desired_state, recoverable, state_changed_at,
                            retry_count, environment_operation_generation, shutdown_at,
                            total_running_seconds, created_at, protected
@@ -1880,6 +1889,8 @@ async fn insert_environment_attempt(
                 .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
                 .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
                 .bind(p.body.nested_kvm)
+                .bind(p.body.max_cost_nano_usd)
+                .bind(p.body.budget_action.as_deref().unwrap_or("stop"))
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(insert_refused)?;
@@ -2105,6 +2116,13 @@ fn build_plain_inserted_environment_with_selection(
         isolation_tier: p.isolation_tier.to_owned(),
         dedicated_cpu,
         nested_kvm: p.body.nested_kvm,
+        max_cost_nano_usd: p.body.max_cost_nano_usd,
+        budget_action: p
+            .body
+            .max_cost_nano_usd
+            .map(|_| p.body.budget_action.as_deref().unwrap_or("stop").to_owned()),
+        cumulative_cost_nano_usd: 0,
+        budget_exceeded_at: None,
         desktop_wallpaper: p.body.desktop_wallpaper,
         cache_scope: p.body.cache_scope.clone(),
         volumes: Vec::new(),

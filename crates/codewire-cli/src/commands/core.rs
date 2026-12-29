@@ -937,6 +937,8 @@ pub(crate) fn env_create_request_from_init_args(
         idle_stop: args.idle_stop.clone(),
         idle_suspend: args.idle_suspend.clone(),
         idle_hibernate: args.idle_hibernate.clone(),
+        max_cost: None,
+        on_budget: None,
         cpu: args.cpu.clone(),
         memory: args.memory.map(|value| value.to_string()),
         disk: args.disk.map(|value| value.to_string()),

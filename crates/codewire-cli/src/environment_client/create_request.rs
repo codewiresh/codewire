@@ -53,6 +53,8 @@ pub(super) fn proto_create_environment_request(
         region: request.region.clone(),
         dedicated_cpu: request.dedicated_cpu,
         nested_kvm: request.nested_kvm,
+        max_cost_nano_usd: request.max_cost_nano_usd,
+        budget_action: request.budget_action.clone(),
         cache_scope: request.cache_scope.clone(),
         tailscale: request
             .tailscale
@@ -100,6 +102,10 @@ pub(super) fn create_environment_request_from_proto(
         },
         dedicated_cpu: value.dedicated_cpu,
         nested_kvm: value.nested_kvm,
+        max_cost_nano_usd: value.max_cost_nano_usd,
+        budget_action: value
+            .budget_action
+            .filter(|action| !action.trim().is_empty()),
         cache_scope: value.cache_scope.filter(|scope| !scope.is_empty()),
         project_spec,
         expected_profile_revision: value.expected_profile_revision,
