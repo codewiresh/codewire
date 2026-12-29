@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Metal V2 parity phase:
 #   1. --no-profile create + immediate cw exec (attempt 1, no retries)
-#      + non-empty workspace logs parity gate (cw env daemon logs)
+#      + non-empty workspace logs parity gate (cw daemon logs)
 #   1b. direct-UDP tailnet transport gate (`cw doctor tailnet --expect direct_udp`)
 #       so Metal V2 cannot silently regress to DERP (unless --skip-metal-v2-direct-udp)
 #   2. suspend -> resume + immediate cw exec (attempt 1, no retries)
@@ -37,17 +37,17 @@ smoke_metal_v2_logs_non_empty() {
   local err_file="$SMOKE_PHASE_TMP/mv2-logs-${check}-${env_id}.err"
   local rc=0
 
-  smoke_cw_timeout "$SMOKE_EXEC_TIMEOUT_SECONDS" --cloud env daemon logs "$env_id" \
+  smoke_cw_timeout "$SMOKE_EXEC_TIMEOUT_SECONDS" --cloud daemon logs "$env_id" \
     >"$out_file" 2>"$err_file" || rc=$?
   if [[ "$rc" == 124 ]]; then
-    smoke_fail_check "$check" "logs_timeout" "cw env daemon logs timed out after ${SMOKE_EXEC_TIMEOUT_SECONDS}s on ${env_id}"
+    smoke_fail_check "$check" "logs_timeout" "cw daemon logs timed out after ${SMOKE_EXEC_TIMEOUT_SECONDS}s on ${env_id}"
   fi
   if [[ "$rc" != 0 ]]; then
     cat "$err_file" >&2 || true
-    smoke_fail_check "$check" "logs_failed" "cw env daemon logs exited ${rc} on ${env_id}"
+    smoke_fail_check "$check" "logs_failed" "cw daemon logs exited ${rc} on ${env_id}"
   fi
   if ! grep -q '[^[:space:]]' "$out_file"; then
-    smoke_fail_check "$check" "logs_empty" "cw env daemon logs returned empty output on ${env_id}"
+    smoke_fail_check "$check" "logs_empty" "cw daemon logs returned empty output on ${env_id}"
   fi
 }
 

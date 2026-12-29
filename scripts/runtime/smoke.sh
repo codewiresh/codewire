@@ -570,8 +570,9 @@ if [[ "$_any_mutating" == "1" ]]; then
   smoke_configure_auth
 fi
 
-mkdir -p "$ROOT/.tmp"
-SMOKE_WORK_DIR="$(mktemp -d "$ROOT/.tmp/unified-smoke.XXXXXX")"
+SMOKE_TMP_BASE="${TMPDIR:-$ROOT/.tmp}"
+mkdir -p "$SMOKE_TMP_BASE"
+SMOKE_WORK_DIR="$(mktemp -d "${SMOKE_TMP_BASE%/}/unified-smoke.XXXXXX")"
 SMOKE_RUN_ID="$(date -u +%Y%m%d%H%M%S)-$$"
 trap 'rm -rf -- "$SMOKE_WORK_DIR"' EXIT
 
